@@ -10,8 +10,11 @@
 //! — we do *not* fork the database (see the design notes). New indicators are
 //! added via the [`IndicatorRegistry`], the same plugin pattern used elsewhere.
 //!
-//! The reference indicators here ([`Sma`], [`Rsi`]) are pure Rust; a fuller
-//! catalog (e.g. the `yata` crate) plugs in behind the same trait.
+//! Two pure-Rust reference indicators ([`Sma`], [`Rsi`]) sit alongside the full
+//! period-parameterised **`yata` catalog** (~20 methods) wrapped behind the same
+//! trait via a generic adapter: moving averages (ema, wma, rma, swma, wsma, hma,
+//! trima, smm, vidya, lin-reg), momentum (momentum, roc, derivative, integral,
+//! cci), and dispersion (st-dev, mean/median-abs-dev, hl-delta, lin-volatility).
 //!
 //! ## What this crate teaches (Rust)
 //! - Modeling streaming computation as a small stateful trait.
@@ -175,25 +178,58 @@ impl IndicatorRegistry {
     /// rest of yata's indicators is one line each.
     pub fn with_builtins() -> Self {
         use yata::core::PeriodType;
-        use yata::methods::{EMA, WMA};
+        use yata::methods::{
+            Derivative, HighestLowestDelta, Integral, LinReg, LinearVolatility, MeanAbsDev,
+            MedianAbsDev, Momentum, RateOfChange, StDev, Vidya, CCI, EMA, HMA, RMA, SMM, SWMA,
+            TRIMA, WMA, WSMA,
+        };
 
         let mut r = IndicatorRegistry::new();
-        // Pure-Rust reference indicators.
+
+        // Pure-Rust reference indicators (the teaching implementations).
         r.register("sma", |p| Ok(Box::new(Sma::new(period(p)?)?)));
         r.register("rsi", |p| Ok(Box::new(Rsi::new(period(p)?)?)));
-        // yata-backed indicators via the generic adapter.
-        r.register("ema", |p| {
-            Ok(Box::new(yata_adapter::YataMethod::<EMA>::new(
-                "ema",
-                period(p)? as PeriodType,
-            )))
-        });
-        r.register("wma", |p| {
-            Ok(Box::new(yata_adapter::YataMethod::<WMA>::new(
-                "wma",
-                period(p)? as PeriodType,
-            )))
-        });
+
+        // The yata catalog, wrapped behind the same `Indicator` trait via the
+        // generic adapter. `reg!(name, Type)` registers one period-parameterised
+        // yata method.
+        macro_rules! reg {
+            ($name:literal, $ty:ty) => {
+                r.register($name, |p| {
+                    Ok(Box::new(yata_adapter::YataMethod::<$ty>::new(
+                        $name,
+                        period(p)? as PeriodType,
+                    )))
+                });
+            };
+        }
+
+        // Moving averages / smoothers.
+        reg!("ema", EMA);
+        reg!("wma", WMA);
+        reg!("rma", RMA);
+        reg!("swma", SWMA);
+        reg!("wsma", WSMA);
+        reg!("hma", HMA);
+        reg!("trima", TRIMA);
+        reg!("smm", SMM); // simple moving median
+        reg!("vidya", Vidya);
+        reg!("lin-reg", LinReg);
+
+        // Momentum / rate-of-change family.
+        reg!("momentum", Momentum);
+        reg!("roc", RateOfChange);
+        reg!("derivative", Derivative);
+        reg!("integral", Integral);
+        reg!("cci", CCI);
+
+        // Volatility / dispersion.
+        reg!("st-dev", StDev);
+        reg!("mean-abs-dev", MeanAbsDev);
+        reg!("median-abs-dev", MedianAbsDev);
+        reg!("hl-delta", HighestLowestDelta);
+        reg!("lin-volatility", LinearVolatility);
+
         r
     }
 
@@ -339,5 +375,29 @@ mod tests {
         // After warm-up the EMA produces a value within the data's range.
         let v = last.expect("warmed up");
         assert!((1.0..=5.0).contains(&v));
+    }
+
+    #[test]
+    fn catalog_is_broad_and_every_indicator_warms_up() {
+        let reg = IndicatorRegistry::with_builtins();
+        // We expose the full period-parameterised yata catalog plus native ones.
+        assert!(
+            reg.available().len() >= 20,
+            "expected a broad catalog, got {}",
+            reg.available().len()
+        );
+        // Every registered indicator builds and eventually produces a value.
+        for name in reg.available() {
+            let mut ind = reg
+                .build(name, &serde_json::json!({ "period": 5 }))
+                .unwrap_or_else(|_| panic!("indicator '{name}' should build"));
+            let mut last = None;
+            for v in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] {
+                if let Some(x) = ind.next(v) {
+                    last = Some(x);
+                }
+            }
+            assert!(last.is_some(), "indicator '{name}' never produced a value");
+        }
     }
 }

@@ -3515,7 +3515,9 @@ dependencies = [
 name = "quant-strategy"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "quant-core",
+ "quant-ta",
  "rust_decimal",
  "tracing",
 ]

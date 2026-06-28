@@ -10,9 +10,10 @@ AI is never in the trading hot path. Every market is reached through **MCP
 servers** (typed, structured in/out), data lives in an **embedded SurrealDB**,
 and the whole thing is a single Rust workspace.
 
-New here? Read **[docs/DESIGN.md](docs/DESIGN.md)** — it explains every part in
-plain language, with the diagram below. For the technical recap (crate map,
-execution models, verified flows) see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+New here? Read **[docs/DESIGN.md](docs/DESIGN.md)** (plain language) and
+**[docs/HOWTO.md](docs/HOWTO.md)** (how the bot works + adding/mixing strategies).
+For the technical recap see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**, and
+for level-by-level docs see **[docs/levels/](docs/levels/README.md)**.
 
 ![architecture](docs/architecture.svg)
 
@@ -35,7 +36,7 @@ A Cargo workspace of small, focused crates (`crates/`):
 - **quant-ta** — technical-analysis indicators (the `yata` catalog) behind one incremental trait.
 - **quant-script** — embedded **Lua** scripting (write strategies without recompiling).
 - **quant-engine** — deterministic risk checks, sizing, routing (the kill switch); includes a `PaperBroker` for forward testing.
-- **quant-llm** — pluggable `LlmProvider`: deterministic offline **heuristic** (default), **Ollama** local-Llama, and an **embedded GGUF Llama** backend via `llama-cpp-2` (build `--features llama`, set `QUANT_LLAMA_MODEL`).
+- **quant-llm** — pluggable `LlmProvider`: deterministic offline **heuristic** (default), **Ollama** local-Llama, **Claude** (Anthropic cloud Messages API; key from `$ANTHROPIC_API_KEY`), and an **embedded GGUF Llama** backend via `llama-cpp-2` (build `--features llama`, set `QUANT_LLAMA_MODEL`).
 - **quant-agent** — gathers market context, asks the LLM for a structured view, **proposes** a risk-checked trade (never trades directly).
 - **quant-api** — HTTP API (axum) under `/api`, with a `/api/events` SSE stream for a real-time monitoring UI.
 - **quant-bus** — messaging transport (NATS / RobustMQ-`mq9` substrate): request-reply (agent service) **and** pub/sub (run events streamed for monitoring UIs).

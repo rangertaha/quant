@@ -8,6 +8,9 @@
 //!   **This is the default.**
 //! - [`OllamaProvider`] — a real **local Llama** model served by [Ollama] over
 //!   HTTP (offline, on your machine). Select it with `provider = "ollama"`.
+//! - [`ClaudeProvider`] — Anthropic's **Claude** over the cloud Messages API.
+//!   Select it with `provider = "claude"`; the API key is read from the
+//!   `ANTHROPIC_API_KEY` environment variable (never from config files).
 //! - [`EchoProvider`] — a trivial stub used in tests.
 //!
 //! A fully embedded GGUF backend (`llama-cpp-2`) is a future addition behind a
@@ -102,6 +105,11 @@ impl Registry {
         registry.register("echo", || Box::new(EchoProvider));
         registry.register("heuristic", || Box::new(HeuristicProvider));
         registry.register("ollama", || Box::new(OllamaProvider::default()));
+        // Anthropic Claude (cloud). Key from $ANTHROPIC_API_KEY, model from
+        // $QUANT_CLAUDE_MODEL (defaults to a current Claude model). `anthropic`
+        // is an alias for the same backend.
+        registry.register("claude", || Box::new(ClaudeProvider::from_env()));
+        registry.register("anthropic", || Box::new(ClaudeProvider::from_env()));
         // Embedded GGUF Llama — only when compiled with `--features llama`.
         #[cfg(feature = "llama")]
         registry.register("llama", || Box::new(LlamaProvider::from_env()));
@@ -275,6 +283,135 @@ impl LlmProvider for OllamaProvider {
     }
 }
 
+/// Anthropic **Claude** over the cloud [Messages API]. Unlike the local backends
+/// this one needs network and an API key — but it's the strongest reasoner, so
+/// it's the escape hatch when the offline model isn't good enough.
+///
+/// **Security:** the API key is read from the `ANTHROPIC_API_KEY` environment
+/// variable only — never from a config file (matching how live-trading creds are
+/// handled). Build always succeeds; if the key is missing we only fail when the
+/// model is actually called, so the rest of the system still runs offline.
+///
+/// [Messages API]: https://docs.anthropic.com/en/api/messages
+pub struct ClaudeProvider {
+    http: reqwest::Client,
+    /// `None` until a key is present in the environment.
+    api_key: Option<String>,
+    model: String,
+}
+
+impl Default for ClaudeProvider {
+    fn default() -> Self {
+        ClaudeProvider::from_env()
+    }
+}
+
+impl ClaudeProvider {
+    /// The Anthropic API version header value. Pinned for a stable request shape.
+    const API_VERSION: &'static str = "2023-06-01";
+
+    /// Read the key from `$ANTHROPIC_API_KEY` and the model from
+    /// `$QUANT_CLAUDE_MODEL` (falling back to a current default).
+    pub fn from_env() -> Self {
+        let api_key = std::env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty());
+        let model =
+            std::env::var("QUANT_CLAUDE_MODEL").unwrap_or_else(|_| "claude-sonnet-4-6".to_string());
+        ClaudeProvider {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(120))
+                .build()
+                .expect("reqwest client builds"),
+            api_key,
+            model,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for ClaudeProvider {
+    fn name(&self) -> &str {
+        "claude"
+    }
+
+    async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse> {
+        let key = self.api_key.as_ref().ok_or_else(|| {
+            anyhow!("ANTHROPIC_API_KEY is not set (Claude provider needs it in the environment)")
+        })?;
+
+        // Build the system prompt. Fold structured context and any JSON-schema
+        // request into it — the Messages API has no separate "json mode", so we
+        // instruct the model to emit JSON when a schema is asked for.
+        let mut system = req.system.clone().unwrap_or_default();
+        if let Some(context) = &req.context {
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str("Market context (JSON):\n");
+            system.push_str(&context.to_string());
+        }
+        if let Some(schema) = &req.json_schema {
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(
+                "Respond with ONLY a single JSON object (no prose, no code fences) \
+                 matching this JSON schema:\n",
+            );
+            system.push_str(&schema.to_string());
+        }
+
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "max_tokens": req.max_tokens,
+            "temperature": req.temperature,
+            "messages": [{ "role": "user", "content": req.prompt }],
+        });
+        if !system.is_empty() {
+            body["system"] = serde_json::Value::String(system);
+        }
+
+        let resp = self
+            .http
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", key)
+            .header("anthropic-version", Self::API_VERSION)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("Anthropic request failed: {e}"))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Anthropic returned {status}: {detail}"));
+        }
+
+        // Messages API: { "content": [ { "type": "text", "text": "..." }, ... ] }
+        #[derive(Deserialize)]
+        struct Block {
+            #[serde(default)]
+            text: String,
+        }
+        #[derive(Deserialize)]
+        struct MessagesResponse {
+            content: Vec<Block>,
+        }
+        let parsed: MessagesResponse = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("bad Anthropic JSON: {e}"))?;
+        let text = parsed
+            .content
+            .into_iter()
+            .map(|b| b.text)
+            .collect::<Vec<_>>()
+            .join("");
+        Ok(LlmResponse { text })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +436,28 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&out.text).unwrap();
         assert_eq!(v["side"], "buy");
         assert!(v["confidence"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn claude_is_registered() {
+        let reg = Registry::with_builtins();
+        assert!(reg.build("claude").is_some());
+        assert!(reg.build("anthropic").is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn claude_errors_clearly_without_a_key() {
+        // No network call should happen when the key is absent.
+        let provider = ClaudeProvider {
+            http: reqwest::Client::new(),
+            api_key: None,
+            model: "claude-sonnet-4-6".to_string(),
+        };
+        let err = provider
+            .complete(&LlmRequest::prompt("hi"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ANTHROPIC_API_KEY"));
     }
 
     #[tokio::test(flavor = "current_thread")]

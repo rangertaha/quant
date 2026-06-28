@@ -223,7 +223,8 @@ impl Default for LlmConfig {
     fn default() -> Self {
         LlmConfig {
             // Deterministic, offline, no-model default so the agent works out of
-            // the box. Set `provider = "ollama"` to use a real local Llama model.
+            // the box. Set `provider = "ollama"` for a real local Llama model, or
+            // `provider = "claude"` for Anthropic (key from $ANTHROPIC_API_KEY).
             provider: "heuristic".into(),
             model_path: None,
             model: None,
