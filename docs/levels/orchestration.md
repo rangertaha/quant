@@ -4,6 +4,8 @@
 
 > Two deterministic engines (no LLM at runtime) and the dispatcher between them.
 
+📊 Diagram: [orchestration.svg](../orchestration.svg) — batch DAG vs streaming graph.
+
 ## Where it sits
 ```
    GraphSpec ──► quant-orchestrator ──┬─ Batch ─► quant-dag   (+ quant-handlers tasks)

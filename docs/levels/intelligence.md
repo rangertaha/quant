@@ -4,6 +4,8 @@
 
 > The LLM that **plans** — and never trades. Propose-only by construction.
 
+📊 Diagram: [agent-flow.svg](../agent-flow.svg) — propose → deterministic risk gate.
+
 ## Where it sits
 ```
    candles ─► indicators ─► prompt+context ─► LLM ─► {side, confidence, rationale}

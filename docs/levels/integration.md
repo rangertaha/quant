@@ -4,6 +4,8 @@
 
 > Talking to the outside world — venues, market data, execution.
 
+📊 Diagram: [mcp-backbone.svg](../mcp-backbone.svg) — the typed integration layer.
+
 ## Where it sits
 ```
    engines/agent ──► quant-data ───REST/WebSocket/signed orders──► Coinbase

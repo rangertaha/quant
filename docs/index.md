@@ -4,7 +4,7 @@
 - **[HOWTO.md](HOWTO.md)** — how the bot works + adding & **mixing** strategies (with code).
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — technical recap: crate map, execution models, verified flows.
 - **[levels/](levels/README.md)** — **telescoping docs**: System → Layer → Crate → Module.
-- **[architecture.svg](architecture.svg)** · **[execution-models.svg](execution-models.svg)** — diagrams.
+- **[diagrams.md](diagrams.md)** — the diagram gallery: system overview, trade loop, MCP backbone, engines, agent flow.
 - **Project plan & milestones** — see the plan referenced from the top-level `README.md`.
 
 ## Quick map

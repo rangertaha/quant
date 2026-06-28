@@ -12,8 +12,10 @@ and the whole thing is a single Rust workspace.
 
 New here? Read **[docs/DESIGN.md](docs/DESIGN.md)** (plain language) and
 **[docs/HOWTO.md](docs/HOWTO.md)** (how the bot works + adding/mixing strategies).
-For the technical recap see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**, and
-for level-by-level docs see **[docs/levels/](docs/levels/README.md)**.
+For the technical recap see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**, for
+level-by-level docs see **[docs/levels/](docs/levels/README.md)**, and for the full
+**[diagram gallery](docs/diagrams.md)** (system, trade loop, MCP backbone, engines,
+agent flow).
 
 ![architecture](docs/architecture.svg)
 

@@ -13,8 +13,7 @@ next — pick your altitude.
 
 ## Level 0 — System
 - **[ARCHITECTURE.md](../ARCHITECTURE.md)** — crate map, execution models, verified flows.
-- **[architecture.svg](../architecture.svg)** — the 24-crate diagram.
-- **[execution-models.svg](../execution-models.svg)** — the four ways code runs.
+- **[diagrams.md](../diagrams.md)** — the full diagram gallery (overview · trade loop · MCP backbone · engines · agent flow).
 - **[DESIGN.md](../DESIGN.md)** — plain-language intro to every part.
 
 ## Level 1 — Layers
