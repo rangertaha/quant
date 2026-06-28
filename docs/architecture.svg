@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="980" viewBox="0 0 1120 980" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,3 L0,6 z" fill="#555"/>
+    </marker>
+    <style>
+      .lbl  { font-size: 13px; font-weight: bold; fill: #1a1a1a; }
+      .sub  { font-size: 10.5px; fill: #444; }
+      .layer{ font-size: 12px; font-weight: bold; fill: #777; }
+      .edge { stroke: #555; stroke-width: 1.4; fill: none; marker-end: url(#arrow); }
+      .edged{ stroke: #888; stroke-width: 1.4; stroke-dasharray: 5 4; fill: none; marker-end: url(#arrow); }
+      rect  { rx: 7; ry: 7; stroke-width: 1.5; }
+    </style>
+  </defs>
+
+  <text x="560" y="34" text-anchor="middle" font-size="22" font-weight="bold" fill="#111">quant — architecture (24 crates)</text>
+  <text x="560" y="54" text-anchor="middle" font-size="12" fill="#777">LLM plans · deterministic engines execute · one trait set, many implementations</text>
+
+  <!-- Interfaces -->
+  <text x="30" y="86" class="layer">INTERFACES</text>
+  <rect x="30"  y="92" width="200" height="56" fill="#e8f0fe" stroke="#3b6fd4"/>
+  <text x="130" y="116" text-anchor="middle" class="lbl">quant-cli</text>
+  <text x="130" y="134" text-anchor="middle" class="sub">the `quant` binary</text>
+  <rect x="244" y="92" width="220" height="56" fill="#e8f0fe" stroke="#3b6fd4"/>
+  <text x="354" y="116" text-anchor="middle" class="lbl">quant-api</text>
+  <text x="354" y="134" text-anchor="middle" class="sub">HTTP + SSE under /api</text>
+  <rect x="478" y="92" width="232" height="56" fill="#e8f0fe" stroke="#3b6fd4"/>
+  <text x="594" y="116" text-anchor="middle" class="lbl">quant-bus</text>
+  <text x="594" y="134" text-anchor="middle" class="sub">NATS req-reply + events (mq9)</text>
+  <rect x="740" y="92" width="350" height="56" fill="#fff" stroke="#999" stroke-dasharray="4 3"/>
+  <text x="915" y="113" text-anchor="middle" class="sub">web / desktop UI · NATS / RobustMQ broker</text>
+  <text x="915" y="131" text-anchor="middle" class="sub">· Ollama server (optional)</text>
+
+  <!-- Intelligence -->
+  <text x="30" y="180" class="layer">INTELLIGENCE (plans only)</text>
+  <rect x="30"  y="186" width="330" height="58" fill="#fdecea" stroke="#d4453b"/>
+  <text x="195" y="210" text-anchor="middle" class="lbl">quant-agent</text>
+  <text x="195" y="228" text-anchor="middle" class="sub">propose-only: context → proposal / graph</text>
+  <rect x="380" y="186" width="330" height="58" fill="#fdecea" stroke="#d4453b"/>
+  <text x="545" y="210" text-anchor="middle" class="lbl">quant-llm</text>
+  <text x="545" y="228" text-anchor="middle" class="sub">heuristic · ollama · llama (GGUF)</text>
+
+  <!-- Orchestration -->
+  <text x="30" y="276" class="layer">ORCHESTRATION</text>
+  <rect x="30" y="282" width="680" height="50" fill="#eafaf1" stroke="#27a567"/>
+  <text x="370" y="305" text-anchor="middle" class="lbl">quant-orchestrator</text>
+  <text x="370" y="322" text-anchor="middle" class="sub">dispatch GraphSpec · run many concurrently · cron</text>
+
+  <!-- Engines -->
+  <text x="30" y="360" class="layer">EXECUTION ENGINES (no LLM)</text>
+  <rect x="30"  y="366" width="330" height="64" fill="#eafaf1" stroke="#27a567"/>
+  <text x="195" y="390" text-anchor="middle" class="lbl">quant-dag</text>
+  <text x="195" y="407" text-anchor="middle" class="sub">BATCH (Terraform-style plan/apply)</text>
+  <text x="195" y="422" text-anchor="middle" class="sub">backfills · backtests · reports</text>
+  <rect x="380" y="366" width="330" height="64" fill="#eafaf1" stroke="#27a567"/>
+  <text x="545" y="390" text-anchor="middle" class="lbl">quant-stream</text>
+  <text x="545" y="407" text-anchor="middle" class="sub">STREAMING operator graph</text>
+  <text x="545" y="422" text-anchor="middle" class="sub">channels · drop-shutdown · live hot-swap</text>
+
+  <!-- Foundation (right column) -->
+  <text x="744" y="276" class="layer">FOUNDATION</text>
+  <rect x="744" y="282" width="346" height="44" fill="#f7f7f7" stroke="#444"/>
+  <text x="917" y="303" text-anchor="middle" class="lbl">quant-core</text>
+  <text x="917" y="319" text-anchor="middle" class="sub">domain types + mode-parity traits</text>
+  <rect x="744" y="334" width="346" height="44" fill="#f7f7f7" stroke="#444"/>
+  <text x="917" y="355" text-anchor="middle" class="lbl">quant-config</text>
+  <text x="917" y="371" text-anchor="middle" class="sub">layered: /etc → user → -c (surreal/mcp/llm/risk/api/nats/live)</text>
+
+  <!-- Logic / plug-ins -->
+  <text x="30" y="458" class="layer">PLUG-IN LOGIC (registries)</text>
+  <rect x="30"  y="464" width="160" height="34" fill="#fef6e0" stroke="#e0a92b"/>
+  <text x="110" y="486" text-anchor="middle" class="lbl">quant-strategy</text>
+  <rect x="200" y="464" width="160" height="34" fill="#fef6e0" stroke="#e0a92b"/>
+  <text x="280" y="486" text-anchor="middle" class="lbl">quant-ta <tspan class="sub">(yata)</tspan></text>
+  <rect x="370" y="464" width="170" height="34" fill="#fef6e0" stroke="#e0a92b"/>
+  <text x="455" y="486" text-anchor="middle" class="lbl">quant-script <tspan class="sub">(Lua)</tspan></text>
+  <rect x="550" y="464" width="160" height="34" fill="#fef6e0" stroke="#e0a92b"/>
+  <text x="630" y="486" text-anchor="middle" class="lbl">quant-engine <tspan class="sub">risk</tspan></text>
+  <rect x="744" y="464" width="346" height="34" fill="#fef6e0" stroke="#e0a92b"/>
+  <text x="917" y="486" text-anchor="middle" class="lbl">quant-backtest <tspan class="sub">long/short · Sharpe · drawdown</tspan></text>
+
+  <rect x="30"  y="504" width="330" height="34" fill="#fef6e0" stroke="#e0a92b"/>
+  <text x="195" y="526" text-anchor="middle" class="lbl">quant-handlers <tspan class="sub">DAG tasks: backfill, backtest</tspan></text>
+  <rect x="380" y="504" width="330" height="34" fill="#fef6e0" stroke="#e0a92b"/>
+  <text x="545" y="526" text-anchor="middle" class="lbl">quant-operators <tspan class="sub">source · strategy · sink (+registry)</tspan></text>
+
+  <!-- Integration + storage -->
+  <text x="30" y="566" class="layer">TALK TO THE WORLD · REMEMBER</text>
+  <rect x="30"  y="572" width="220" height="58" fill="#eef0f2" stroke="#6b7280"/>
+  <text x="140" y="596" text-anchor="middle" class="lbl">quant-mcp</text>
+  <text x="140" y="614" text-anchor="middle" class="sub">MCP client (rmcp)</text>
+  <rect x="264" y="572" width="230" height="58" fill="#eef0f2" stroke="#6b7280"/>
+  <text x="379" y="596" text-anchor="middle" class="lbl">quant-store</text>
+  <text x="379" y="614" text-anchor="middle" class="sub">embedded SurrealDB</text>
+  <rect x="508" y="572" width="232" height="58" fill="#eef0f2" stroke="#6b7280"/>
+  <text x="624" y="596" text-anchor="middle" class="lbl">quant-data</text>
+  <text x="624" y="614" text-anchor="middle" class="sub">REST · websocket · signed broker</text>
+
+  <!-- MCP providers -->
+  <text x="30" y="664" class="layer">MCP PROVIDERS — separate processes, structured I/O</text>
+  <rect x="30"  y="670" width="170" height="48" fill="#f3e8fd" stroke="#8b3bd4"/>
+  <text x="115" y="692" text-anchor="middle" class="lbl">mcp-coinbase</text>
+  <text x="115" y="708" text-anchor="middle" class="sub">crypto (real)</text>
+  <rect x="214" y="670" width="150" height="48" fill="#f3e8fd" stroke="#8b3bd4"/>
+  <text x="289" y="692" text-anchor="middle" class="lbl">mcp-kalshi</text>
+  <text x="289" y="708" text-anchor="middle" class="sub">events</text>
+  <rect x="378" y="670" width="180" height="48" fill="#f3e8fd" stroke="#8b3bd4"/>
+  <text x="468" y="692" text-anchor="middle" class="lbl">mcp-polymarket</text>
+  <text x="468" y="708" text-anchor="middle" class="sub">events</text>
+  <rect x="572" y="670" width="168" height="48" fill="#f3e8fd" stroke="#8b3bd4"/>
+  <text x="656" y="692" text-anchor="middle" class="lbl">mcp-massive</text>
+  <text x="656" y="708" text-anchor="middle" class="sub">news (data only)</text>
+
+  <!-- External -->
+  <text x="30" y="752" class="layer">REAL VENUES / DATA</text>
+  <rect x="30" y="758" width="710" height="44" fill="#fff" stroke="#999" stroke-dasharray="4 3"/>
+  <text x="385" y="785" text-anchor="middle" class="sub">Coinbase · Kalshi · Polymarket · Massive.com  —  REST + websockets</text>
+
+  <!-- Edges -->
+  <path class="edge" d="M130,148 L190,184"/>
+  <path class="edge" d="M354,148 L300,280"/>
+  <path class="edge" d="M594,148 L195,184"/>
+  <path class="edge" d="M360,215 L380,215"/>
+  <path class="edge" d="M195,244 L320,280"/>
+  <path class="edge" d="M300,332 L195,364"/>
+  <path class="edge" d="M430,332 L545,364"/>
+  <path class="edge" d="M195,430 L195,462"/>
+  <path class="edge" d="M545,430 L545,502"/>
+  <path class="edge" d="M195,538 L140,570"/>
+  <path class="edge" d="M545,538 L545,560 L624,570"/>
+  <path class="edged" d="M140,630 L115,668"/>
+  <path class="edged" d="M150,630 L289,668"/>
+  <path class="edged" d="M160,630 L468,668"/>
+  <path class="edged" d="M170,630 L656,668"/>
+  <path class="edge" d="M115,718 L120,756"/>
+  <path class="edge" d="M289,718 L300,756"/>
+  <path class="edge" d="M468,718 L470,756"/>
+  <path class="edge" d="M656,718 L640,756"/>
+  <path class="edge" d="M624,630 L660,756"/>
+</svg>

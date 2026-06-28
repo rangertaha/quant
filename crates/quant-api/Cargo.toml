@@ -1,0 +1,29 @@
+[package]
+name = "quant-api"
+description = "HTTP API surface for a future web or desktop frontend."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+quant-core = { workspace = true }
+quant-dag = { workspace = true }
+quant-store = { workspace = true }
+quant-handlers = { workspace = true }
+quant-orchestrator = { workspace = true }
+quant-strategy = { workspace = true }
+quant-ta = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+
+# Embedded SurrealDB data (created at runtime)
+/data/
+
+# Backup files from rustfmt
+**/*.rs.bk
+
+# MSVC debug info
+*.pdb
+
+# Local env / secrets
+.env
+.env.*
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

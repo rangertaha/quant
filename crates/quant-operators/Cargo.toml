@@ -1,0 +1,22 @@
+[package]
+name = "quant-operators"
+description = "Production stream operators (websocket source, strategy, paper sink) for the quant-stream graph."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+quant-core = { workspace = true }
+quant-stream = { workspace = true }
+quant-data = { workspace = true }
+quant-strategy = { workspace = true }
+quant-engine = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+rust_decimal = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }

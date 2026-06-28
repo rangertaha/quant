@@ -1,0 +1,22 @@
+[package]
+name = "quant-handlers"
+description = "Real DAG task handlers (backfill, backtest) wired to the store and data source."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+quant-core = { workspace = true }
+quant-dag = { workspace = true }
+quant-store = { workspace = true }
+quant-data = { workspace = true }
+quant-strategy = { workspace = true }
+quant-backtest = { workspace = true }
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+tracing = { workspace = true }

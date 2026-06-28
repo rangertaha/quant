@@ -1,0 +1,20 @@
+[package]
+name = "quant-script"
+description = "Embedded Lua scripting: write strategies/handlers in Lua without recompiling Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+quant-core = { workspace = true }
+rust_decimal = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+# Vendored Lua 5.4 (built from source) keeps the single-binary, no-system-deps
+# property. `send` makes the Lua state movable across threads/tasks.
+mlua = { version = "0.10", features = ["lua54", "vendored", "send"] }
+
+[dev-dependencies]
+chrono = { workspace = true }

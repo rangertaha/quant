@@ -1,0 +1,73 @@
+# Cargo workspace root for `quant`.
+#
+# TEACHES (Rust): a *workspace* groups many related crates so they share one
+# `Cargo.lock`, one `target/` build directory, and one set of dependency
+# versions. Each subdirectory under `crates/` is its own crate (library or
+# binary). The `[workspace.dependencies]` table below declares versions once;
+# member crates opt in with `serde = { workspace = true }` so every crate uses
+# the exact same version — no drift.
+
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+# Shared package metadata. Members inherit these with `version.workspace = true`.
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Rangertaha"]
+repository = "https://github.com/Rangertaha/quant"
+
+[workspace.dependencies]
+# --- Internal crates (path deps; versions tracked by the workspace) ---
+quant-core = { path = "crates/quant-core" }
+quant-config = { path = "crates/quant-config" }
+quant-store = { path = "crates/quant-store" }
+quant-mcp = { path = "crates/quant-mcp" }
+quant-dag = { path = "crates/quant-dag" }
+quant-stream = { path = "crates/quant-stream" }
+quant-operators = { path = "crates/quant-operators" }
+quant-data = { path = "crates/quant-data" }
+quant-handlers = { path = "crates/quant-handlers" }
+quant-strategy = { path = "crates/quant-strategy" }
+quant-backtest = { path = "crates/quant-backtest" }
+quant-engine = { path = "crates/quant-engine" }
+quant-llm = { path = "crates/quant-llm" }
+quant-agent = { path = "crates/quant-agent" }
+quant-api = { path = "crates/quant-api" }
+quant-bus = { path = "crates/quant-bus" }
+quant-orchestrator = { path = "crates/quant-orchestrator" }
+quant-ta = { path = "crates/quant-ta" }
+quant-script = { path = "crates/quant-script" }
+
+# --- Third-party (one version for the whole workspace) ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-std", "process"] }
+axum = "0.8"
+tokio-stream = { version = "0.1", features = ["sync"] }
+rmcp = { version = "1.8", features = ["server", "client", "macros", "transport-io", "transport-child-process", "schemars"] }
+schemars = "1.0"
+async-nats = "0.49"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+rust_decimal = { version = "1", features = ["serde"] }
+rust_decimal_macros = "1"
+chrono = { version = "0.4", features = ["serde"] }
+toml = "0.8"
+directories = "5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+
+[profile.release]
+# Smaller, faster release binary — good defaults for a single-binary tool.
+lto = "thin"

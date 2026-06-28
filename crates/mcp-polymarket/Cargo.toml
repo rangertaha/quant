@@ -1,0 +1,17 @@
+[package]
+name = "mcp-polymarket"
+description = "MCP server (provider) for Polymarket: on-chain prediction-market data, streams, execution. Structured I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# NOTE: the `rmcp` server SDK + the Polymarket client land at M1/M5.

@@ -1,9 +1,11 @@
-# <Plan Title>
+# Quant
 
 > Fill in each section. Delete the italic prompts as you go. Keep it scannable.
 
 ## Context
-_Why are we doing this? What problem or need does it address? What prompted it, and what's the intended outcome?_
+
+
+
 
 - **Problem / need:**
 - **Trigger:**

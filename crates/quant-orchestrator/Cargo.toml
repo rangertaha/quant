@@ -1,0 +1,22 @@
+[package]
+name = "quant-orchestrator"
+description = "Unified entry point that dispatches a GraphSpec to the batch (quant-dag) or streaming (quant-stream) engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+quant-core = { workspace = true }
+quant-dag = { workspace = true }
+quant-stream = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
