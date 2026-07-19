@@ -38,6 +38,37 @@ pub enum Error {
     #[error("venue returned {status}: {body}")]
     VenueRejected { status: u16, body: String },
 
+    #[error("not a valid signal name: {0} (expected lowercase [a-z0-9_], e.g. funding_rate)")]
+    InvalidSignalName(String),
+
+    /// A value claiming to have been knowable before the thing it describes.
+    /// Refused at construction — no downstream filter can repair it.
+    #[error(
+        "SIGNAL_LOOKAHEAD: signal {name} available at {ts_available} \
+         but refers to {ts_event}, which is later"
+    )]
+    SignalLookahead {
+        name: String,
+        ts_event: DateTime<Utc>,
+        ts_available: DateTime<Utc>,
+    },
+
+    #[error("bad value for signal {name}: {reason}")]
+    BadSignalValue { name: String, reason: String },
+
+    #[error("signal {0} is not registered by any source")]
+    UnknownSignal(String),
+
+    #[error("signal {name} is stale: last value refers to {last}, budget is {budget}s")]
+    StaleSignal {
+        name: String,
+        last: DateTime<Utc>,
+        budget: i64,
+    },
+
+    #[error("signal {name} has no recorded history before {needed} — it cannot be backtested")]
+    InsufficientSignalHistory { name: String, needed: DateTime<Utc> },
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
@@ -57,6 +88,11 @@ impl Error {
             Error::VenueUnavailable(_) => "VENUE.UNAVAILABLE",
             Error::VenueRateLimited => "VENUE.RATE_LIMITED",
             Error::VenueRejected { .. } => "VENUE.REJECTED",
+            Error::InvalidSignalName(_) => "VALIDATION.UNKNOWN_SIGNAL",
+            Error::UnknownSignal(_) => "VALIDATION.UNKNOWN_SIGNAL",
+            Error::InsufficientSignalHistory { .. } => "VALIDATION.INSUFFICIENT_HISTORY",
+            Error::SignalLookahead { .. } | Error::BadSignalValue { .. } => "DATA.BAD_SIGNAL",
+            Error::StaleSignal { .. } => "DATA.SIGNAL_STALE",
             Error::Io(_) | Error::Other(_) => "INTERNAL",
         }
     }
@@ -76,5 +112,10 @@ impl Error {
             Some("LIVE") => 40,
             _ => 1,
         }
+    }
+
+    /// Alerting severity, derived from the code — never re-decided here.
+    pub fn severity(&self) -> crate::core::Severity {
+        crate::core::severity_of(self.code())
     }
 }

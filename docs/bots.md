@@ -1,9 +1,13 @@
 # Bots
 
 > **Status: mixed.** The Rhai host, `config()`/`on_bar()`, `target()`, sleeves,
-> and the indicator API are implemented (`src/script/`). Signals, `on_command`,
-> and `on_timer` are not — they depend on event variants that do not exist yet
-> (see [architecture](architecture.md#where-the-code-differs)).
+> and the indicator API are implemented (`src/script/`). **Signal subscription
+> and publishing are implemented** (M7): `subscribe:` in `config()`,
+> `ctx.signal(name)`, and `ctx.publish(name, value)` all work, with the
+> point-in-time and one-bar-lag guarantees enforced below. What remains is the
+> live-loop wiring (the supervisor feeding a running bot from a `SignalSource`)
+> and the `on_signal`/`on_command`/`on_timer` handlers, which still depend on
+> event delivery that is not yet in the loop.
 > See [index.md](index.md).
 
 A bot is a sandboxed [Rhai](https://rhai.rs) script plus a config entry. The

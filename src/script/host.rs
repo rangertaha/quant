@@ -1,13 +1,25 @@
 //! The host API a bot script sees, and nothing else.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
+use chrono::Duration;
 use rhai::{Dynamic, Engine, Map, Scope, AST};
 use rust_decimal::prelude::ToPrimitive;
 
+use crate::core::signal::{SignalDatum, SignalKind, SignalName, SignalSpec};
 use crate::core::{Bar, Error, Result};
 use crate::data::indicators::{Ema, Indicator, Sma};
 use crate::strategy::Strategy;
+
+/// Shared handle to a script's current signal values and its pending
+/// publications.
+///
+/// A `Mutex` not because two threads touch it — the event loop is
+/// single-threaded — but because Rhai's registered functions must be `Sync`
+/// under the crate's `sync` feature, and the accessor closures capture a clone
+/// of this. The lock is always uncontended.
+type Shared<T> = Arc<Mutex<T>>;
 
 /// One indicator a script declared, e.g. `sma(20)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +51,16 @@ pub struct BotConfig {
     pub timeframe: String,
     /// Ordered so behaviour is deterministic regardless of script layout.
     pub indicators: BTreeMap<String, IndicatorSpec>,
+    /// Signals this bot reads with `ctx.signal(name)`. Validated against the
+    /// registry and against recorded history at submission — a bot subscribing
+    /// to a signal that does not exist, or has no history over its backtest
+    /// window, is refused before it runs.
+    pub subscribe: Vec<SignalName>,
+    /// Signals this bot produces with `ctx.publish(name, value)`. Declared, not
+    /// inferred: the publish/subscribe graph must be knowable at submission to
+    /// reject a cycle, and a value inferred at runtime is one the cycle check
+    /// never saw.
+    pub publishes: Vec<SignalSpec>,
 }
 
 /// A compiled bot.
@@ -49,6 +71,12 @@ pub struct RhaiBot {
     config: BotConfig,
     indicators: BTreeMap<String, Box<dyn Indicator>>,
     last_target: Option<f64>,
+    /// The value of each subscribed signal, as the host staged it for the
+    /// current bar. Read by `ctx.signal(name)`. A signal not present here reads
+    /// as `()` — see `signal_or` for the safe-default idiom.
+    current_signals: Shared<BTreeMap<String, Dynamic>>,
+    /// Values the script published this bar, drained by the host afterwards.
+    published: Shared<Vec<(String, Dynamic)>>,
 }
 
 impl RhaiBot {
@@ -78,6 +106,57 @@ impl RhaiBot {
             });
         }
 
+        // Signal access. The value comes from `current_signals`, which the host
+        // stages before each `on_bar` — NOT from `ctx`, so a script cannot forge
+        // a signal by writing into its own context map.
+        let current_signals: Shared<BTreeMap<String, Dynamic>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let published: Shared<Vec<(String, Dynamic)>> = Arc::new(Mutex::new(Vec::new()));
+
+        let reads = current_signals.clone();
+        // `ctx.signal("regime")` -> `signal(ctx, "regime")`. The `ctx` map is
+        // taken by `&mut` and ignored: it exists only to make the method syntax
+        // in docs/bots.md resolve. Absent -> `()`, which compares unequal to any
+        // real value, so `ctx.signal("x") == "risk_off"` is safely false when
+        // the signal has not arrived.
+        engine.register_fn("signal", move |_ctx: &mut Map, name: &str| -> Dynamic {
+            reads
+                .lock()
+                .expect("uncontended")
+                .get(name)
+                .cloned()
+                .unwrap_or(Dynamic::UNIT)
+        });
+
+        let reads_or = current_signals.clone();
+        // For a numeric signal, `ctx.signal("funding") > 0.01` would raise a
+        // type error when the value is absent (`() > f64`). `signal_or` gives a
+        // script a safe default: `ctx.signal_or("funding", 0.0) > 0.01`.
+        engine.register_fn(
+            "signal_or",
+            move |_ctx: &mut Map, name: &str, default: Dynamic| -> Dynamic {
+                reads_or
+                    .lock()
+                    .expect("uncontended")
+                    .get(name)
+                    .cloned()
+                    .unwrap_or(default)
+            },
+        );
+
+        let sink = published.clone();
+        // `ctx.publish("regime", "risk_off")`. Collected here; the host applies
+        // the one-bar lag and the cycle check elsewhere, so there is no path by
+        // which publishing here can bypass either.
+        engine.register_fn(
+            "publish",
+            move |_ctx: &mut Map, name: &str, value: Dynamic| {
+                sink.lock()
+                    .expect("uncontended")
+                    .push((name.to_string(), value));
+            },
+        );
+
         let ast = engine
             .compile(source)
             .map_err(|e| Error::Other(anyhow::anyhow!("VALIDATION.SCRIPT_COMPILE_ERROR: {e}")))?;
@@ -102,6 +181,8 @@ impl RhaiBot {
             config,
             indicators,
             last_target: None,
+            current_signals,
+            published,
         })
     }
 
@@ -147,16 +228,193 @@ impl RhaiBot {
             }
         }
 
+        let subscribe = Self::read_subscribe(&map)?;
+        let publishes = Self::read_publishes(&map)?;
+
         Ok(BotConfig {
             instrument: get_str("instrument"),
             timeframe: get_str("timeframe"),
             indicators,
+            subscribe,
+            publishes,
         })
+    }
+
+    /// Parse `subscribe: ["funding_rate", "regime"]`.
+    fn read_subscribe(map: &Map) -> Result<Vec<SignalName>> {
+        let Some(list) = map.get("subscribe") else {
+            return Ok(Vec::new());
+        };
+        let arr = list.clone().try_cast::<rhai::Array>().ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "VALIDATION.BAD_CONFIG: `subscribe` must be an array of signal names"
+            ))
+        })?;
+
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item.into_string().map_err(|_| {
+                Error::Other(anyhow::anyhow!(
+                    "VALIDATION.BAD_CONFIG: `subscribe` entries must be strings"
+                ))
+            })?;
+            let name = SignalName::new(s)?;
+            // A bot listing the same signal twice is a copy-paste slip, not a
+            // second subscription. Reject it rather than stage the value twice.
+            if out.contains(&name) {
+                return Err(Error::Other(anyhow::anyhow!(
+                    "VALIDATION.BAD_CONFIG: signal '{name}' subscribed twice"
+                )));
+            }
+            out.push(name);
+        }
+        Ok(out)
+    }
+
+    /// Parse `publish: #{ regime: #{ kind: "text", staleness: "2h" } }`.
+    ///
+    /// Staleness is required, not defaulted — a publisher must state how long
+    /// its value stays meaningful, exactly as an external `SignalSource` must
+    /// (see `SignalSpec`). Silently defaulting it would let a consumer's
+    /// freshness check pass on a figure the publisher never vouched for.
+    fn read_publishes(map: &Map) -> Result<Vec<SignalSpec>> {
+        let Some(decl) = map.get("publish") else {
+            return Ok(Vec::new());
+        };
+        let decl = decl.clone().try_cast::<Map>().ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "VALIDATION.BAD_CONFIG: `publish` must be a map of name -> declaration"
+            ))
+        })?;
+
+        let mut out = Vec::with_capacity(decl.len());
+        for (name, spec) in decl {
+            let spec = spec.try_cast::<Map>().ok_or_else(|| {
+                Error::Other(anyhow::anyhow!(
+                    "VALIDATION.BAD_CONFIG: publish '{name}' must be like \
+                     #{{ kind: \"text\", staleness: \"2h\" }}"
+                ))
+            })?;
+            let kind_str = spec
+                .get("kind")
+                .and_then(|v| v.clone().into_string().ok())
+                .unwrap_or_default();
+            let kind: SignalKind = kind_str.parse().map_err(|_| {
+                Error::Other(anyhow::anyhow!(
+                    "VALIDATION.BAD_CONFIG: publish '{name}' kind must be \"float\" or \"text\""
+                ))
+            })?;
+            let staleness = spec
+                .get("staleness")
+                .and_then(|v| v.clone().into_string().ok())
+                .ok_or_else(|| {
+                    Error::Other(anyhow::anyhow!(
+                        "VALIDATION.BAD_CONFIG: publish '{name}' must declare `staleness`, e.g. \"2h\""
+                    ))
+                })?;
+            out.push(SignalSpec::new(
+                name.to_string(),
+                kind,
+                parse_duration(&staleness)?,
+            )?);
+        }
+        Ok(out)
     }
 
     pub fn config(&self) -> &BotConfig {
         &self.config
     }
+
+    /// Stage a signal's current value for the next `on_bar`.
+    ///
+    /// The host calls this for each subscribed signal before driving the bar,
+    /// having already applied the one-bar visibility lag and the freshness
+    /// check. By the time a value reaches here it is one the bot may legitimately
+    /// act on; the script cannot second-guess or bypass that.
+    pub fn set_signal(&mut self, name: &SignalName, value: &SignalDatum) {
+        let dynamic = match value {
+            SignalDatum::Float(v) => Dynamic::from_float(*v),
+            SignalDatum::Text(s) => s.clone().into(),
+        };
+        self.current_signals
+            .lock()
+            .expect("uncontended")
+            .insert(name.to_string(), dynamic);
+    }
+
+    /// Forget every staged signal.
+    ///
+    /// Called between bars so a value that has fallen out of visibility or gone
+    /// stale is genuinely gone — leaving the previous bar's value staged would
+    /// let a bot read a figure the freshness check already rejected.
+    pub fn clear_signals(&mut self) {
+        self.current_signals.lock().expect("uncontended").clear();
+    }
+
+    /// Take everything the last `on_bar` published.
+    ///
+    /// Values the script could not have produced as a declared type (a `publish`
+    /// of an array, say) are dropped with a warning rather than propagated —
+    /// the same stance `collect` takes toward a misbehaving external source.
+    pub fn drain_published(&mut self) -> Vec<(SignalName, SignalDatum)> {
+        let raw = std::mem::take(&mut *self.published.lock().expect("uncontended"));
+        let mut out = Vec::with_capacity(raw.len());
+        for (name, value) in raw {
+            let Ok(name) = SignalName::new(name) else {
+                continue;
+            };
+            let datum = if value.is_float() {
+                value.as_float().ok().map(SignalDatum::Float)
+            } else if value.is_int() {
+                // A script literal `1` is an int; treat it as a float signal.
+                value.as_int().ok().map(|i| SignalDatum::Float(i as f64))
+            } else if value.is_string() {
+                value.into_string().ok().map(SignalDatum::Text)
+            } else {
+                None
+            };
+            match datum {
+                Some(d) => out.push((name, d)),
+                None => tracing::warn!(
+                    bot = %self.name,
+                    signal = %name,
+                    "DATA.BAD_SIGNAL: published a value that is neither number nor text"
+                ),
+            }
+        }
+        out
+    }
+}
+
+/// Parse a compact duration like `30s`, `5m`, `2h`, `1d`.
+///
+/// A dedicated tiny parser rather than a dependency: the grammar is one number
+/// and one unit, and the failure message should name the field, not surface a
+/// library's error.
+pub fn parse_duration(s: &str) -> Result<Duration> {
+    let s = s.trim();
+    let (num, unit) = s.split_at(
+        s.find(|c: char| !c.is_ascii_digit())
+            .ok_or_else(|| bad_duration(s))?,
+    );
+    let n: i64 = num.parse().map_err(|_| bad_duration(s))?;
+    if n <= 0 {
+        return Err(bad_duration(s));
+    }
+    let dur = match unit {
+        "s" => Duration::seconds(n),
+        "m" => Duration::minutes(n),
+        "h" => Duration::hours(n),
+        "d" => Duration::days(n),
+        _ => return Err(bad_duration(s)),
+    };
+    Ok(dur)
+}
+
+fn bad_duration(s: &str) -> Error {
+    Error::Other(anyhow::anyhow!(
+        "VALIDATION.BAD_CONFIG: '{s}' is not a duration (use e.g. 30s, 5m, 2h, 1d)"
+    ))
 }
 
 impl Strategy for RhaiBot {
@@ -346,6 +604,192 @@ mod tests {
         "#;
         let mut bot = RhaiBot::compile("t", src).unwrap();
         assert_eq!(bot.on_bar(&bar(100.0, 0)), None, "no such function exists");
+    }
+
+    // -- signals -----------------------------------------------------------
+
+    #[test]
+    fn subscribe_is_read_from_config() {
+        let src = r#"
+            fn config() {
+                #{ indicators: #{ a: sma(1) },
+                   subscribe: ["funding_rate", "regime"] }
+            }
+            fn on_bar(ctx) { 0.0 }
+        "#;
+        let bot = RhaiBot::compile("t", src).unwrap();
+        let names: Vec<String> = bot
+            .config()
+            .subscribe
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(names, vec!["funding_rate", "regime"]);
+    }
+
+    #[test]
+    fn a_bad_signal_name_in_subscribe_is_rejected_at_compile() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, subscribe: ["Funding Rate"] } }
+            fn on_bar(ctx) { 0.0 }
+        "#;
+        assert!(RhaiBot::compile("t", src).is_err());
+    }
+
+    #[test]
+    fn subscribing_to_the_same_signal_twice_is_rejected() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, subscribe: ["regime", "regime"] } }
+            fn on_bar(ctx) { 0.0 }
+        "#;
+        assert!(RhaiBot::compile("t", src).is_err());
+    }
+
+    /// The documented text idiom: `ctx.signal("regime") == "risk_off"`.
+    #[test]
+    fn a_script_reads_a_staged_text_signal() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, subscribe: ["regime"] } }
+            fn on_bar(ctx) {
+                if ctx.signal("regime") == "risk_off" { 0.0 } else { 1.0 }
+            }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+
+        // No signal staged yet: the guard is false, target is 1.0.
+        assert_eq!(bot.on_bar(&bar(100.0, 0)), Some(1.0));
+
+        bot.set_signal(
+            &SignalName::new("regime").unwrap(),
+            &SignalDatum::Text("risk_off".into()),
+        );
+        assert_eq!(bot.on_bar(&bar(100.0, 1)), Some(0.0), "risk_off flattens");
+    }
+
+    /// An absent signal reads as `()`, which is safely unequal to any value.
+    #[test]
+    fn an_absent_signal_compares_unequal_rather_than_erroring() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, subscribe: ["regime"] } }
+            fn on_bar(ctx) {
+                if ctx.signal("regime") == "risk_off" { 0.0 } else { 1.0 }
+            }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        assert_eq!(
+            bot.on_bar(&bar(100.0, 0)),
+            Some(1.0),
+            "no error, guard false"
+        );
+    }
+
+    /// The float idiom needs a default, or `() > 0.01` would raise a type error.
+    #[test]
+    fn signal_or_gives_a_numeric_default_when_absent() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, subscribe: ["funding_rate"] } }
+            fn on_bar(ctx) {
+                if ctx.signal_or("funding_rate", 0.0) > 0.01 { 0.0 } else { 1.0 }
+            }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        assert_eq!(
+            bot.on_bar(&bar(100.0, 0)),
+            Some(1.0),
+            "default 0.0, not > 0.01"
+        );
+
+        bot.set_signal(
+            &SignalName::new("funding_rate").unwrap(),
+            &SignalDatum::Float(0.02),
+        );
+        assert_eq!(bot.on_bar(&bar(100.0, 1)), Some(0.0), "0.02 > 0.01");
+    }
+
+    /// A staged value must not linger: once cleared, the guard falls back.
+    #[test]
+    fn cleared_signals_are_forgotten() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, subscribe: ["regime"] } }
+            fn on_bar(ctx) {
+                if ctx.signal("regime") == "risk_off" { 0.0 } else { 1.0 }
+            }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        bot.set_signal(
+            &SignalName::new("regime").unwrap(),
+            &SignalDatum::Text("risk_off".into()),
+        );
+        assert_eq!(bot.on_bar(&bar(100.0, 0)), Some(0.0));
+
+        bot.clear_signals();
+        assert_eq!(
+            bot.on_bar(&bar(100.0, 1)),
+            Some(1.0),
+            "value no longer staged"
+        );
+    }
+
+    #[test]
+    fn a_script_publishes_a_value() {
+        let src = r#"
+            fn config() {
+                #{ indicators: #{ a: sma(1) },
+                   publish: #{ regime: #{ kind: "text", staleness: "2h" } } }
+            }
+            fn on_bar(ctx) {
+                ctx.publish("regime", "risk_off");
+                1.0
+            }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+
+        assert_eq!(bot.config().publishes.len(), 1);
+        assert_eq!(bot.config().publishes[0].name.as_str(), "regime");
+
+        bot.on_bar(&bar(100.0, 0));
+        let published = bot.drain_published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].0.as_str(), "regime");
+        assert_eq!(published[0].1, SignalDatum::Text("risk_off".into()));
+
+        assert!(bot.drain_published().is_empty(), "drained, not repeated");
+    }
+
+    #[test]
+    fn publish_without_staleness_is_rejected() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, publish: #{ regime: #{ kind: "text" } } } }
+            fn on_bar(ctx) { 0.0 }
+        "#;
+        let err = RhaiBot::compile("t", src).err().expect("must fail");
+        assert!(err.to_string().contains("staleness"), "{err}");
+    }
+
+    #[test]
+    fn a_published_int_literal_becomes_a_float_signal() {
+        let src = r#"
+            fn config() {
+                #{ indicators: #{ a: sma(1) },
+                   publish: #{ score: #{ kind: "float", staleness: "1h" } } }
+            }
+            fn on_bar(ctx) { ctx.publish("score", 42); 0.0 }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        bot.on_bar(&bar(100.0, 0));
+        assert_eq!(bot.drain_published()[0].1, SignalDatum::Float(42.0));
+    }
+
+    #[test]
+    fn duration_strings_parse() {
+        assert_eq!(parse_duration("30s").unwrap(), Duration::seconds(30));
+        assert_eq!(parse_duration("5m").unwrap(), Duration::minutes(5));
+        assert_eq!(parse_duration("2h").unwrap(), Duration::hours(2));
+        assert_eq!(parse_duration("1d").unwrap(), Duration::days(1));
+        assert!(parse_duration("2h30m").is_err(), "single unit only");
+        assert!(parse_duration("0h").is_err(), "must be positive");
+        assert!(parse_duration("h").is_err(), "needs a number");
+        assert!(parse_duration("5").is_err(), "needs a unit");
     }
 }
 

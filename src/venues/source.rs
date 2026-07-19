@@ -1,0 +1,120 @@
+//! The `DataSource` port: a venue that serves historical bars.
+//!
+//! This trait is the whole reason a second venue exists. A port with one
+//! implementation is a guess — nothing forces it to describe *venues* rather
+//! than *Coinbase*. The Kraken adapter is what makes it honest, and it does so
+//! by disagreeing with Coinbase in three concrete ways the port must absorb:
+//!
+//! - **Symbol vocabulary.** Coinbase trades `BTC-USD`; Kraken calls the same
+//!   pair `XBTUSD`. The engine's `Symbol` is neither — each adapter translates.
+//! - **Timeframe menu.** Coinbase offers a 6-hour candle; Kraken does not. So
+//!   `supported_timeframes` cannot be a constant shared by both.
+//! - **Error signalling.** Coinbase reports failure with an HTTP status; Kraken
+//!   returns HTTP 200 with an `error` array in the body. A port modelled only
+//!   on Coinbase would read a Kraken error as success.
+//!
+//! Anything that survives all three is a real abstraction.
+
+use async_trait::async_trait;
+
+use crate::core::{Bar, Error, Result, Symbol, TimeRange, Timeframe, Venue};
+
+/// A venue that can serve historical candles for backfill.
+///
+/// Deliberately *not* a broker. A data source reads the market; a `Broker`
+/// changes it. Today Coinbase happens to implement both, which is exactly what
+/// lets the two responsibilities blur — keeping the traits separate means a
+/// pure data provider (Polygon, say — see PLAN.md) can be added with no broker
+/// attached, and the compiler enforces that a backfill never accidentally holds
+/// something that can place an order.
+#[async_trait]
+pub trait DataSource: Send + Sync {
+    /// Which venue this serves. Bars it returns carry this in `Bar::venue`.
+    fn venue(&self) -> Venue;
+
+    /// The timeframes this venue actually offers.
+    ///
+    /// Per-venue, not a shared constant: declaring it is what lets a request
+    /// for a timeframe the venue does not serve fail at submission rather than
+    /// after a fetch returns nothing.
+    fn supported_timeframes(&self) -> &'static [Timeframe];
+
+    /// Fetch every bar in `range`, paginating as the venue requires.
+    ///
+    /// Contract every implementation must honour, so a caller can treat two
+    /// venues identically:
+    ///
+    /// - bars are oldest-first, de-duplicated by `ts_open`, and clamped to
+    ///   `range`;
+    /// - malformed rows are dropped at the boundary, never returned;
+    /// - an unsupported timeframe is `Error::UnsupportedTimeframe`, checked
+    ///   before any request goes out.
+    async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>>;
+
+    /// Default guard every implementation shares: reject a timeframe this venue
+    /// does not offer, naming the venue.
+    ///
+    /// A provided method rather than copy-pasted into each adapter — the check
+    /// is identical, only the menu differs, and the menu comes from
+    /// `supported_timeframes`.
+    fn ensure_supported(&self, tf: Timeframe) -> Result<()> {
+        if self.supported_timeframes().contains(&tf) {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedTimeframe {
+                venue: self.venue().to_string(),
+                timeframe: tf.to_string(),
+            })
+        }
+    }
+}
+
+/// Construct the data source for a venue.
+///
+/// The one place that maps a `Venue` to its adapter. A new venue is wired in
+/// here and nowhere else; every caller takes a `Box<dyn DataSource>` and never
+/// learns which one it holds.
+pub fn for_venue(venue: Venue) -> Box<dyn DataSource> {
+    match venue {
+        Venue::Coinbase => Box::new(super::Coinbase::new()),
+        Venue::Kraken => Box::new(super::Kraken::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_factory_returns_a_source_for_each_venue() {
+        assert_eq!(for_venue(Venue::Coinbase).venue(), Venue::Coinbase);
+        assert_eq!(for_venue(Venue::Kraken).venue(), Venue::Kraken);
+    }
+
+    /// The two venues genuinely disagree on their menus — the property that
+    /// makes `supported_timeframes` a method rather than a shared constant.
+    #[test]
+    fn the_two_venues_offer_different_timeframes() {
+        let coinbase = for_venue(Venue::Coinbase);
+        let kraken = for_venue(Venue::Kraken);
+
+        assert!(
+            coinbase.supported_timeframes().contains(&Timeframe::H6),
+            "Coinbase offers a 6-hour candle"
+        );
+        assert!(
+            !kraken.supported_timeframes().contains(&Timeframe::H6),
+            "Kraken does not — the abstraction must absorb this"
+        );
+    }
+
+    #[test]
+    fn ensure_supported_rejects_a_timeframe_the_venue_lacks() {
+        let kraken = for_venue(Venue::Kraken);
+        let err = kraken
+            .ensure_supported(Timeframe::H6)
+            .expect_err("unsupported");
+        assert_eq!(err.code(), "VALIDATION.UNSUPPORTED_TIMEFRAME");
+        assert!(err.to_string().contains("kraken"), "names the venue: {err}");
+    }
+}

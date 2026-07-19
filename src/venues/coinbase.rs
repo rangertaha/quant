@@ -7,11 +7,13 @@
 
 use std::time::Duration;
 
+use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 
 use crate::core::{Bar, Error, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue};
+use crate::venues::source::DataSource;
 
 const BASE: &str = "https://api.exchange.coinbase.com";
 
@@ -48,60 +50,6 @@ impl Coinbase {
     pub fn with_base(mut self, base: impl Into<String>) -> Self {
         self.base = base.into();
         self
-    }
-
-    /// Timeframes Coinbase actually offers. Declaring this is what lets
-    /// `quant validate` reject a bad request at submission rather than at the
-    /// first bar.
-    pub fn supported_timeframes() -> &'static [Timeframe] {
-        &[
-            Timeframe::M1,
-            Timeframe::M5,
-            Timeframe::M15,
-            Timeframe::H1,
-            Timeframe::H6,
-            Timeframe::D1,
-        ]
-    }
-
-    /// Fetch every bar in `range`, paginating as needed.
-    ///
-    /// Coinbase caps a response at 300 candles, so a multi-year backfill is
-    /// many requests. Pagination walks forward from `range.start`; each window
-    /// is clamped so the final request cannot overshoot `range.end`.
-    pub async fn candles(
-        &self,
-        symbol: &Symbol,
-        tf: Timeframe,
-        range: TimeRange,
-    ) -> Result<Vec<Bar>> {
-        if !Self::supported_timeframes().contains(&tf) {
-            return Err(Error::UnsupportedTimeframe {
-                venue: Venue::Coinbase.to_string(),
-                timeframe: tf.to_string(),
-            });
-        }
-
-        let window = chrono::Duration::seconds(tf.seconds() * MAX_CANDLES_PER_REQUEST);
-        let mut out: Vec<Bar> = Vec::new();
-        let mut cursor = tf.bucket_start(range.start);
-
-        while cursor < range.end {
-            let chunk_end = std::cmp::min(cursor + window, range.end);
-            let mut chunk = self.fetch_window(symbol, tf, cursor, chunk_end).await?;
-            out.append(&mut chunk);
-
-            // Always advance, even on an empty response — a venue with no data
-            // for a window would otherwise loop forever.
-            cursor = chunk_end;
-        }
-
-        // Oldest-first, de-duplicated, clamped: overlapping windows and venue
-        // quirks both produce repeats.
-        out.sort_by_key(|b| b.ts_open);
-        out.dedup_by_key(|b| b.ts_open);
-        out.retain(|b| range.contains(b.ts_open));
-        Ok(out)
     }
 
     async fn fetch_window(
@@ -150,6 +98,55 @@ impl Coinbase {
             .iter()
             .filter_map(|row| row_to_bar(symbol, tf, row))
             .collect())
+    }
+}
+
+#[async_trait]
+impl DataSource for Coinbase {
+    fn venue(&self) -> Venue {
+        Venue::Coinbase
+    }
+
+    /// Coinbase offers the full menu, including a 6-hour candle Kraken lacks.
+    fn supported_timeframes(&self) -> &'static [Timeframe] {
+        &[
+            Timeframe::M1,
+            Timeframe::M5,
+            Timeframe::M15,
+            Timeframe::H1,
+            Timeframe::H6,
+            Timeframe::D1,
+        ]
+    }
+
+    /// Fetch every bar in `range`, paginating as needed.
+    ///
+    /// Coinbase caps a response at 300 candles, so a multi-year backfill is
+    /// many requests. Pagination walks forward from `range.start`; each window
+    /// is clamped so the final request cannot overshoot `range.end`.
+    async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>> {
+        self.ensure_supported(tf)?;
+
+        let window = chrono::Duration::seconds(tf.seconds() * MAX_CANDLES_PER_REQUEST);
+        let mut out: Vec<Bar> = Vec::new();
+        let mut cursor = tf.bucket_start(range.start);
+
+        while cursor < range.end {
+            let chunk_end = std::cmp::min(cursor + window, range.end);
+            let mut chunk = self.fetch_window(symbol, tf, cursor, chunk_end).await?;
+            out.append(&mut chunk);
+
+            // Always advance, even on an empty response — a venue with no data
+            // for a window would otherwise loop forever.
+            cursor = chunk_end;
+        }
+
+        // Oldest-first, de-duplicated, clamped: overlapping windows and venue
+        // quirks both produce repeats.
+        out.sort_by_key(|b| b.ts_open);
+        out.dedup_by_key(|b| b.ts_open);
+        out.retain(|b| range.contains(b.ts_open));
+        Ok(out)
     }
 }
 

@@ -78,12 +78,14 @@ impl fmt::Display for Symbol {
 #[serde(rename_all = "lowercase")]
 pub enum Venue {
     Coinbase,
+    Kraken,
 }
 
 impl Venue {
     pub fn as_str(&self) -> &'static str {
         match self {
             Venue::Coinbase => "coinbase",
+            Venue::Kraken => "kraken",
         }
     }
 }
@@ -99,6 +101,7 @@ impl std::str::FromStr for Venue {
     fn from_str(s: &str) -> Result<Self> {
         match s.to_lowercase().as_str() {
             "coinbase" => Ok(Venue::Coinbase),
+            "kraken" => Ok(Venue::Kraken),
             other => Err(Error::UnknownVenue(other.to_string())),
         }
     }

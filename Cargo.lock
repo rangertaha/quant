@@ -2751,6 +2751,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "arrow",
+ "async-trait",
  "axum",
  "base64",
  "chrono",

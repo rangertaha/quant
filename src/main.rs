@@ -10,7 +10,6 @@ use clap::{Parser, Subcommand};
 
 use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
-use quant::venues::Coinbase;
 
 #[derive(Parser)]
 #[command(
@@ -116,6 +115,9 @@ enum Backfill {
         symbol: String,
         #[arg(long, default_value = "1h")]
         tf: String,
+        /// Which venue to fetch from
+        #[arg(long, default_value = "coinbase")]
+        venue: String,
         /// Inclusive start, YYYY-MM-DD
         #[arg(long)]
         from: String,
@@ -171,9 +173,10 @@ async fn run() -> Result<()> {
             Backfill::Run {
                 symbol,
                 tf,
+                venue,
                 from,
                 to,
-            } => backfill(&catalog, &symbol, &tf, &from, to.as_deref()).await,
+            } => backfill(&catalog, &symbol, &tf, &venue, &from, to.as_deref()).await,
             Backfill::Status => status(&catalog),
             Backfill::Verify => verify(&catalog),
             Backfill::Bars {
@@ -641,11 +644,13 @@ async fn backfill(
     catalog: &Catalog,
     symbol: &str,
     tf: &str,
+    venue: &str,
     from: &str,
     to: Option<&str>,
 ) -> Result<()> {
     let symbol = Symbol::new(symbol)?;
     let tf: Timeframe = tf.parse()?;
+    let venue: Venue = venue.parse()?;
     let range = TimeRange::new(
         parse_date(from)?,
         match to {
@@ -655,7 +660,7 @@ async fn backfill(
     )?;
 
     // Only fetch what is missing. Re-running is cheap by construction.
-    let missing = catalog.missing_ranges(Venue::Coinbase, &symbol, tf, range)?;
+    let missing = catalog.missing_ranges(venue, &symbol, tf, range)?;
     if missing.is_empty() {
         println!("  {symbol} {tf}  already complete for that range — nothing to fetch");
         return Ok(());
@@ -666,14 +671,16 @@ async fn backfill(
         .map(|r| (r.end - r.start).num_seconds() / tf.seconds())
         .sum();
     println!(
-        "  {symbol} {tf}  fetching {} range(s), ~{total_bars} bars",
+        "  {venue} {symbol} {tf}  fetching {} range(s), ~{total_bars} bars",
         missing.len()
     );
 
-    let venue = Coinbase::new();
+    // The one place a venue becomes a concrete adapter. Everything below treats
+    // it as a `DataSource` and never learns which venue it is.
+    let source = quant::venues::for_venue(venue);
     let mut written = 0usize;
     for r in missing {
-        let bars = venue.candles(&symbol, tf, r).await?;
+        let bars = source.candles(&symbol, tf, r).await?;
         if bars.is_empty() {
             continue;
         }
@@ -687,7 +694,7 @@ async fn backfill(
         );
     }
 
-    let report = catalog.verify(Venue::Coinbase, &symbol, tf)?;
+    let report = catalog.verify(venue, &symbol, tf)?;
     println!(
         "\n  ✓ {written} bars written · {} stored total",
         report.bars

@@ -7,4 +7,4 @@
 
 mod host;
 
-pub use host::{BotConfig, IndicatorSpec, RhaiBot};
+pub use host::{parse_duration, BotConfig, IndicatorSpec, RhaiBot};

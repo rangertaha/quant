@@ -223,5 +223,37 @@ From v1 (`git show archive/v0:...` — everything is pushed to origin):
 - v1 archived: all commits pushed to `origin/feat/quant-trading-system`;
   tag `archive/v0` before wiping so `git show archive/v0:<path>` still works
 - Extract `quant-data`'s Coinbase client to a scratch file before the wipe
-- Deferred: second venue, execution algos (TWAP/VWAP), LLM agent as signal
+- Deferred: execution algos (TWAP/VWAP), LLM agent as signal
   source, web UI, nng/gRPC transports, WASM bots, walk-forward automation
+
+### Backlog — brokers
+
+Each implements the `Broker` port. The first non-Coinbase one is what forces
+the port to be honest; the rest should then be additive.
+
+| Broker | Notes |
+|---|---|
+| Coinbase | **Done (M6, dry-run)** — HMAC signing + arming gates; real submission deliberately unbuilt |
+| Kraken | Spot crypto. Closest shape to Coinbase, so the cheapest second venue |
+| Binance | Spot crypto, largest venue; region-gated, needs a base-URL switch |
+| Kalshi | **Event contracts, not spot.** Positions are yes/no contracts settling at 0 or 1 — a target in `[-1, 1]` does not obviously map onto them. Resolve that before implementing |
+| Polymarket | Event contracts, on-chain settlement. Adds a wallet/signing path no other broker needs |
+| Robinhood | Equities + crypto. No official trading API; assess whether a supported path exists at all |
+| eToro | Social/CFD. API access is partner-gated — check availability before scheduling |
+| Uphold | Multi-asset. Simple REST, but confirm it exposes the order types the sizer emits |
+
+Two of these are not merely "another venue": **Kalshi and Polymarket are
+event-contract venues**, and the target-centric engine assumes a continuous
+position. That mapping is a design question, not an adapter — it belongs in a
+plan of its own rather than being discovered mid-implementation.
+
+### Backlog — data source plugins
+
+| Source | Notes |
+|---|---|
+| Polygon.io | Equities/options/crypto aggregates + historical. Would exercise `DataSource` against a non-venue provider — data with no broker attached |
+| Massive | Confirm which service this is and what it offers before scoping |
+
+A data provider that is not also a broker is the useful test of the
+`DataSource`/`Broker` split: today Coinbase implements both, which lets the two
+ports blur together without anything failing.

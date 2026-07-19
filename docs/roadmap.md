@@ -166,15 +166,37 @@ registry that `compare` needs.
 
 ---
 
-### M7 — Signals & plugins ○
+### M7 — Signals & plugins ◐
 `SignalSource`, signal history recording, a second venue, notifiers.
 
-Not started. Note that `SignalSource`, `Notifier`, and `Job` are described as
-traits in [architecture.md](architecture.md) but do not exist in `src/` —
-they arrive with this milestone.
+Delivered:
 
-The second venue is what defines the real `DataSource` trait shape — written
-from two concrete cases rather than guessed from one.
+- **Signals** (`src/core/signal.rs`, `src/signals/`). `SignalValue` carries
+  `ts_event` and `ts_available`; the constructor refuses a value knowable
+  before it happened, so lookahead cannot be built. `SignalStore`
+  (`src/data/signals.rs`) records history to Parquet and serves point-in-time
+  reads keyed on `ts_available` — a backtest cannot see a figure, or a later
+  revision of it, before it was published. `SignalSource`/`SignalRegistry`/
+  `SignalBook` are the port, the what-exists check, and the decision-time view.
+- **Bot access.** `config()` declares `subscribe: [...]` and `publish: #{…}`;
+  `ctx.signal(name)` reads, `ctx.publish(name, value)` writes. The one-bar lag
+  lives in `SignalBook::visible_at` (a `<`), and cycles are rejected at
+  submission by `SignalGraph`.
+- **Second venue.** Kraken (`src/venues/kraken.rs`), against the extracted
+  `DataSource` port (`src/venues/source.rs`). It stresses the port where
+  Coinbase could not: `BTC`↔`XBT`, no 6-hour candle, and errors delivered as
+  HTTP 200 with an `error` array. `quant backfill run --venue kraken` reaches it.
+- **Notifiers** (`src/notify/`). `Notifier` routes by `Severity`
+  (`src/core/status.rs`), derived from the status code — never string matching.
+  `NotificationBus` drops on a full bounded queue rather than blocking the loop.
+
+Not yet wired into the live event loop: signals are recorded and read
+point-in-time, but the supervisor does not yet merge a `SignalSource` stream
+into the running bar loop or persist bot publications forward. That, plus
+`on_signal`/`Job`, is the remainder of M7.
+
+The second venue defined the real `DataSource` shape — written from two
+concrete cases rather than guessed from one.
 
 ---
 

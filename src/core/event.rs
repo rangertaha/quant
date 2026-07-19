@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 
+use crate::core::signal::SignalValue;
 use crate::core::types::{Bar, Price, Quantity, Symbol};
 
 /// A fill returned by a broker.
@@ -24,10 +25,16 @@ pub enum Side {
 }
 
 /// Anything that can influence a decision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// TEACHES (Rust): this is `PartialEq` but deliberately **not** `Eq`. A
+/// `SignalValue` can carry an `f64`, and `f64` has no total equality — the
+/// compiler will not let us claim otherwise. Rather than work around it (a
+/// hand-written `Eq`, or storing floats as bits), the type states the truth.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Bar(Bar),
     Fill(Fill),
+    Signal(SignalValue),
 }
 
 impl Event {
@@ -35,10 +42,19 @@ impl Event {
     ///
     /// For a bar this is `ts_close`, never `ts_open` — see `Bar`'s docs. Using
     /// the bucket start would expose a whole bar of future data.
+    ///
+    /// For a signal this is `ts_available`, never `ts_event` — see
+    /// `SignalValue`'s docs. Ordering on `ts_event` would place a figure into
+    /// the stream at the moment it *describes* rather than the moment it could
+    /// have been read, handing every bot the contents of a publication that had
+    /// not happened yet. Both cases are the same mistake in different clothes:
+    /// the timestamp that orders an event is *when it became knowable*, not
+    /// what period it labels.
     pub fn ts(&self) -> DateTime<Utc> {
         match self {
             Event::Bar(b) => b.ts_close,
             Event::Fill(f) => f.ts,
+            Event::Signal(s) => s.ts_available,
         }
     }
 
@@ -46,11 +62,17 @@ impl Event {
     ///
     /// `Fill` sorts before `Bar` so a strategy always observes its resulting
     /// position before deciding on the bar that arrives at the same instant.
+    /// `Signal` sorts after `Bar` so that within one timestamp a bot decides on
+    /// the bar first and a signal published from that decision lands after it —
+    /// which is what makes the one-bar publish/consume lag in docs/bots.md hold
+    /// regardless of bot iteration order.
+    ///
     /// Without a defined total order, "deterministic" has no meaning.
     pub fn rank(&self) -> u8 {
         match self {
             Event::Fill(_) => 0,
             Event::Bar(_) => 1,
+            Event::Signal(_) => 2,
         }
     }
 }
@@ -67,4 +89,124 @@ pub struct Tick {
     pub symbol: Symbol,
     pub price: Price,
     pub size: Quantity,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::signal::{SignalDatum, SignalName};
+    use crate::core::{Timeframe, Venue};
+    use chrono::TimeZone;
+    use rust_decimal_macros::dec;
+
+    fn t(secs: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(secs, 0).single().unwrap()
+    }
+
+    fn sym() -> Symbol {
+        Symbol::new("BTC-USD").unwrap()
+    }
+
+    /// A bar whose CLOSE lands on `close_secs`.
+    fn bar_closing_at(close_secs: i64) -> Event {
+        Event::Bar(Bar::new(
+            Venue::Coinbase,
+            sym(),
+            Timeframe::H1,
+            t(close_secs - 3_600),
+            Price(dec!(100)),
+            Price(dec!(100)),
+            Price(dec!(100)),
+            Price(dec!(100)),
+            Quantity(dec!(1)),
+        ))
+    }
+
+    fn fill_at(secs: i64) -> Event {
+        Event::Fill(Fill {
+            ts: t(secs),
+            symbol: sym(),
+            side: Side::Buy,
+            qty: Quantity(dec!(1)),
+            price: Price(dec!(100)),
+            fee: Price(dec!(0)),
+        })
+    }
+
+    fn signal(ts_event: i64, ts_available: i64) -> Event {
+        Event::Signal(
+            SignalValue::new(
+                SignalName::new("funding_rate").unwrap(),
+                t(ts_event),
+                t(ts_available),
+                SignalDatum::Float(0.01),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The property the honesty of a signal-driven backtest rests on.
+    ///
+    /// A figure *for* 08:00 published at 08:05 must enter the stream at 08:05.
+    /// Ordering it at 08:00 would hand every bot the contents of a publication
+    /// that had not happened yet.
+    #[test]
+    fn a_signal_is_ordered_by_when_it_became_knowable() {
+        let s = signal(1_000, 1_300);
+        assert_eq!(s.ts(), t(1_300), "ts_available orders it, not ts_event");
+    }
+
+    #[test]
+    fn a_bar_is_ordered_by_its_close() {
+        assert_eq!(bar_closing_at(3_600).ts(), t(3_600));
+    }
+
+    /// A late-published signal must not overtake the bar it would have
+    /// influenced. Sorted by ts_event it would land before the 08:00 bar;
+    /// sorted by ts_available it correctly lands after.
+    #[test]
+    fn a_late_signal_lands_after_the_bar_it_did_not_precede() {
+        let mut events = vec![
+            signal(3_600, 5_400), // refers to 01:00, published 01:30
+            bar_closing_at(3_600),
+        ];
+        sort_events(&mut events);
+
+        assert!(
+            matches!(events[0], Event::Bar(_)),
+            "the bar the bot could actually see comes first"
+        );
+        assert!(matches!(events[1], Event::Signal(_)));
+    }
+
+    /// Fill(0) < Bar(1) < Signal(2), all at one instant.
+    #[test]
+    fn events_sharing_a_timestamp_have_a_defined_order() {
+        let mut events = vec![signal(3_600, 3_600), bar_closing_at(3_600), fill_at(3_600)];
+        sort_events(&mut events);
+
+        assert!(matches!(events[0], Event::Fill(_)), "position first");
+        assert!(matches!(events[1], Event::Bar(_)), "then the decision");
+        assert!(
+            matches!(events[2], Event::Signal(_)),
+            "a signal published from that decision lands after it"
+        );
+    }
+
+    /// Sorting must not depend on the order events happened to arrive in, or
+    /// replay would reproduce a different sequence than the live run.
+    #[test]
+    fn the_total_order_is_independent_of_arrival_order() {
+        let canonical = {
+            let mut e = vec![fill_at(3_600), bar_closing_at(3_600), signal(3_600, 3_600)];
+            sort_events(&mut e);
+            e
+        };
+        let reversed = {
+            let mut e = vec![signal(3_600, 3_600), bar_closing_at(3_600), fill_at(3_600)];
+            sort_events(&mut e);
+            e
+        };
+        assert_eq!(canonical, reversed);
+    }
 }
