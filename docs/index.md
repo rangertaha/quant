@@ -15,30 +15,53 @@ A plugin-centric, event-driven trading system in Rust. Trading bots are Rhai
 scripts submitted to a long-running server. One process, zero required
 services.
 
-## Start here
+## Documentation map
 
-New to the project? **[quickstart.md](quickstart.md)** takes you from a clone to
-a backtest on real data in five commands. Then read in the order below.
+Grouped by what you're trying to do. Each document is marked **● built** ·
+**◐ mixed** · **○ design** — read that mark before trusting a signature.
 
-## Read in this order
+**Shortest path in:** [quickstart](quickstart.md) → [architecture](architecture.md)
+→ [bots](bots.md). Everything else is reference you reach for when you need it.
 
-| Document | Covers | Status |
+**Start here**
+
+| Document | Covers | |
 |---|---|---|
-| [quickstart.md](quickstart.md) | Clone → backfill → backtest, with real output | ● built |
-| [architecture.md](architecture.md) | Core design, invariants, the event loop, plugin ports | ◐ mixed |
-| [bots.md](bots.md) | Writing bots: the Rhai API, sleeves, signals, commands | ◐ mixed |
-| [storage.md](storage.md) | Parquet + SQLite + DataFusion, and why the split | ● built |
-| [api.md](api.md) | HTTP control plane: submission, commands, jobs | ◐ mixed |
-| [cli.md](cli.md) | CLI surface, UX conventions, exit codes | ◐ mixed |
-| [config.md](config.md) | Config/data locations, first-run, plugin config loading | ○ design |
-| [backtest.md](backtest.md) | Fill model, portfolio backtest, validation, metrics | ● built |
-| [status-codes.md](status-codes.md) | Bot lifecycle FSM and the status code catalogue | ◐ mixed |
-| [security.md](security.md) | API keys, credentials, risk tiers, the kill switch | ◐ mixed |
-| [ui.md](ui.md) | Dashboard + Tauri desktop app, Lightweight Charts (post-M5) | ○ design |
-| [roadmap.md](roadmap.md) | Build order and what "done" means per milestone | ● current |
-| [testing.md](testing.md) | Coverage policy, the invariant catalogue, mutation testing | ◐ mixed |
-| [extending.md](extending.md) | Recipes: adding a venue, indicator, risk check, job… | ◐ mixed |
-| [rust.md](rust.md) | Guided tour of the Rust patterns this design uses | ● built |
+| [quickstart.md](quickstart.md) | Clone → backfill → backtest, with real output | ● |
+
+**Understand the design**
+
+| Document | Covers | |
+|---|---|---|
+| [architecture.md](architecture.md) | Event loop, the risk gate, plugin ports, backtest/live parity | ◐ |
+| [bots.md](bots.md) | The Rhai API, and why bots emit targets, never orders | ◐ |
+| [backtest.md](backtest.md) | Fill model, portfolio backtest, validation, metrics | ● |
+| [storage.md](storage.md) | Parquet + SQLite + DataFusion, event sourcing | ● |
+
+**Reference**
+
+| Document | Covers | |
+|---|---|---|
+| [cli.md](cli.md) | Command surface, the promotion ladder, exit codes | ◐ |
+| [api.md](api.md) | HTTP control plane: submission, commands, secrets | ◐ |
+| [config.md](config.md) | Config/data locations, first run | ○ |
+| [status-codes.md](status-codes.md) | Bot lifecycle FSM and the status-code catalogue | ◐ |
+| [rust.md](rust.md) | Guided tour of the Rust patterns this design uses | ● |
+
+**Operate & extend**
+
+| Document | Covers | |
+|---|---|---|
+| [security.md](security.md) | Credentials, arming gates, risk tiers, the kill switch | ◐ |
+| [testing.md](testing.md) | Coverage policy, the invariant catalogue, mutation testing | ◐ |
+| [extending.md](extending.md) | Recipes: adding a venue, indicator, risk check, job | ◐ |
+
+**Where it's going**
+
+| Document | Covers | |
+|---|---|---|
+| [roadmap.md](roadmap.md) | M0–M9, done-criteria, and where each milestone stands | ● |
+| [ui.md](ui.md) | Dashboard + Tauri desktop app (post-M5) | ○ |
 
 ● built — describes code that exists.
 ◐ mixed — partly built; the document flags which parts are not.

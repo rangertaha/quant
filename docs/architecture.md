@@ -6,6 +6,16 @@
 > are collected under [Where the code differs](#where-the-code-differs).
 > See [index.md](index.md).
 
+## Contents
+
+- [The shape](#the-shape) · [Threading](#threading) — the runtime model
+- [The event loop](#the-event-loop) · [The pipeline: target → order](#the-pipeline-target--order) — how a bar becomes an order
+- [Backtest / paper / live parity](#backtest--paper--live-parity) — one core, three modes
+- [Plugin ports](#plugin-ports) · [BrokerRouter](#brokerrouter--many-brokers-one-engine) · [Deliberately not pluggable](#deliberately-not-pluggable) — the edges
+- [Core types](#core-types) · [Crash-only](#crash-only) — data and recovery
+- [Layout](#layout) · [The dependency rule](#the-dependency-rule) — where code lives, and what may import what
+- [Where the code differs](#where-the-code-differs) — the standing gap between this document and `src/`
+
 ## The shape
 
 ```mermaid
@@ -135,6 +145,30 @@ seq:        monotonic, assigned at ingress, persisted in the log
 bar that arrives at the same instant.
 
 ### Replay is a fold, never a re-execution
+
+Two different reconstruction paths, and conflating them is how a restart fires
+historical orders. Positions and P&L are a **fold** over recorded outcome events
+— no bot, no broker. Bot and indicator state is **not** re-derived by re-running
+the loop; it is loaded from the latest snapshot and warmed forward over recent
+bars.
+
+```mermaid
+flowchart TB
+    subgraph log["append-only event log"]
+        direction LR
+        E1["Order*"] --- E2["Fill"] --- E3["CommandApplied"] --- E4["BotSnapshot"]
+    end
+    E2 --> FOLD["fold — pure, no side effects"]
+    E3 --> FOLD
+    FOLD --> STATE["positions · portfolio · P&L"]
+    E4 --> WARM["load snapshot<br/>+ warm forward"]
+    WARM --> BOTSTATE["bot & indicator state"]
+    STATE -.->|"reconciled against venue on startup"| VENUE["venue truth"]
+```
+
+The `Broker` is absent from both paths — in replay the engine is constructed
+with `Execution::Replay`, so "replay sent an order" is not a bug to test for; it
+is code that does not compile:
 
 ```rust
 /// TEACHES (Rust): the type system can make a whole category of mistake
@@ -742,18 +776,22 @@ Two consequences worth stating, because they are the ones that decay first:
   `CoinbaseBroker`. This is what lets `SimulatedBroker` substitute cleanly, and
   it is the whole basis of backtest/live parity.
 
-v1 stated no rule and produced a CLI that reached fifteen crates. This one is
-**checkable, not aspirational** — a test asserts the layering, and CI fails on a
-violation:
+v1 stated no rule and produced a CLI that reached fifteen crates. The rule here
+holds today — `engine` does not import `venues`, `venues` does not import
+`engine` — but **by inspection, not by a check**. The intended guard is a test
+that greps the module tree and fails CI on a violation:
 
 ```rust
-#[test]
+#[test]  // designed, not yet written
 fn dependencies_point_inward() {
     assert_no_import("src/core",   &["crate::engine", "crate::store", "crate::venues"]);
     assert_no_import("src/venues", &["crate::engine", "crate::script"]);
     assert_no_import("src/engine", &["crate::venues", "crate::server", "crate::cli"]);
 }
 ```
+
+Until it exists, this is the same kind of aspirational rule that decayed in v1 —
+worth writing precisely *because* an unenforced boundary is only a comment.
 
 ### When to split into crates
 

@@ -522,6 +522,23 @@ $ quant events -f --bot btc_sma
 
 ## The ladder
 
+Five rungs, each a stricter test than the last. Everything left of the wall runs
+on simulated fills; only `live` moves money — and it swaps just the clock and
+the broker to get there.
+
+```mermaid
+flowchart LR
+    subgraph sim["no money at risk — simulated fills"]
+        direction LR
+        V["validate<br/><i>would it be accepted?</i>"] --> B["backtest<br/><i>in-sample</i>"]
+        B --> F["foretest<br/><i>held-out</i>"] --> P["paper<br/><i>live feed</i>"]
+    end
+    P ==>|"the wall"| L["live<br/><b>real money</b>"]
+```
+
+Only `backtest` and `paper` run today; the rest is designed — see
+[What is implemented](#what-is-implemented).
+
 | Verb | Clock | Broker | Data | Money |
 |---|---|---|---|---|
 | `validate` | — | — | checks only, no run | no |
