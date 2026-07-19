@@ -4,10 +4,12 @@ pub mod commands;
 pub mod http;
 pub mod jobs;
 pub mod runner;
+pub mod runs;
 pub mod secrets;
 pub mod supervisor;
 
 pub use commands::{Command, CommandResult, Selector};
 pub use jobs::{Job, JobCtx, JobOutcome, JobRecord, JobState, Jobs};
+pub use runs::{RunArtifact, RunKind, RunStore, RunSummary};
 pub use secrets::{Secret, SecretStore};
 pub use supervisor::{BotHandle, BotState, Supervisor, Tick};

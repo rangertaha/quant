@@ -8,7 +8,7 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -104,8 +104,148 @@ pub fn router(state: Shared) -> Router {
         .route("/secrets", get(list_secrets).post(set_secret))
         .route("/secrets/{name}", delete(remove_secret))
         .route("/secrets/{name}/test", post(test_secret))
+        // Dashboard surface — read-only and unauthenticated by design (M8,
+        // docs/ui.md): the page renders runs and bars, which are not secrets.
+        // Mutations still go through the authenticated routes above.
+        .route("/", get(dashboard))
+        .route("/runs", get(list_runs))
+        .route("/runs/{id}", get(get_run))
+        .route("/bars", get(get_bars))
         .route("/health", get(|| async { "ok" }))
         .with_state(state)
+}
+
+/// The single-page dashboard. Self-contained HTML — one page renders a backtest,
+/// paper, or live run, differing only by the run id it is pointed at.
+async fn dashboard() -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        include_str!("dashboard.html"),
+    )
+        .into_response()
+}
+
+/// `GET /runs` — every run's summary, newest first.
+async fn list_runs(
+    State(state): State<Shared>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let store = crate::server::runs::RunStore::new(&state.data_dir);
+    let runs = store.list().map_err(internal)?;
+    Ok(Json(json!({ "runs": runs })))
+}
+
+/// `GET /runs/:id` — the full artifact for one run.
+async fn get_run(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let store = crate::server::runs::RunStore::new(&state.data_dir);
+    match store.get(&id).map_err(internal)? {
+        Some(artifact) => {
+            let value = serde_json::to_value(artifact).map_err(|e| ApiError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "INTERNAL",
+                message: e.to_string(),
+            })?;
+            Ok(Json(value))
+        }
+        None => Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            code: "RUN.NOT_FOUND",
+            message: format!("no such run: {id}"),
+        }),
+    }
+}
+
+/// Query for `GET /bars`.
+#[derive(Deserialize)]
+struct BarsQuery {
+    symbol: String,
+    #[serde(default = "default_tf")]
+    tf: String,
+    #[serde(default = "default_venue")]
+    venue: String,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+fn default_tf() -> String {
+    "1h".into()
+}
+fn default_venue() -> String {
+    "coinbase".into()
+}
+
+/// `GET /bars?symbol=BTC-USD&tf=1h[&venue=&from=&to=]` — OHLC for charting.
+///
+/// Returns candles in the shape a charting library consumes: `time` as Unix
+/// seconds (the bar's open), plus OHLCV. Bad query values are a `400` — a
+/// malformed request, not a domain no.
+async fn get_bars(
+    State(state): State<Shared>,
+    Query(q): Query<BarsQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let symbol = crate::core::Symbol::new(&q.symbol).map_err(bad_request)?;
+    let tf: crate::core::Timeframe = q.tf.parse().map_err(bad_request)?;
+    let venue: crate::core::Venue = q.venue.parse().map_err(bad_request)?;
+
+    let catalog = crate::data::Catalog::new(&state.data_dir);
+    let mut bars = catalog.read(venue, &symbol, tf).map_err(internal)?;
+
+    // Optional window. A bad date is a client error.
+    if let Some(from) = q.from.as_deref() {
+        let from = parse_day(from).map_err(bad_request)?;
+        bars.retain(|b| b.ts_open >= from);
+    }
+    if let Some(to) = q.to.as_deref() {
+        let to = parse_day(to).map_err(bad_request)?;
+        bars.retain(|b| b.ts_open < to);
+    }
+
+    use rust_decimal::prelude::ToPrimitive;
+    let candles: Vec<_> = bars
+        .iter()
+        .map(|b| {
+            json!({
+                "time": b.ts_open.timestamp(),
+                "open": b.open.0.to_f64().unwrap_or(0.0),
+                "high": b.high.0.to_f64().unwrap_or(0.0),
+                "low": b.low.0.to_f64().unwrap_or(0.0),
+                "close": b.close.0.to_f64().unwrap_or(0.0),
+                "volume": b.volume.0.to_f64().unwrap_or(0.0),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "symbol": symbol.as_str(),
+        "timeframe": tf.as_str(),
+        "venue": venue.as_str(),
+        "bars": candles,
+    })))
+}
+
+fn parse_day(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    use chrono::TimeZone;
+    let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|e| Error::Other(anyhow::anyhow!("bad date '{s}': {e}")))?;
+    Ok(chrono::Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).expect("midnight")))
+}
+
+fn internal(e: Error) -> ApiError {
+    ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL",
+        message: e.to_string(),
+    }
+}
+
+fn bad_request(e: Error) -> ApiError {
+    ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: e.code(),
+        message: e.to_string(),
+    }
 }
 
 async fn list_bots(
@@ -588,5 +728,154 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    // -- dashboard surface -------------------------------------------------
+
+    fn state_in(dir: &std::path::Path) -> Shared {
+        Arc::new(AppState {
+            supervisor: Arc::new(Mutex::new(Supervisor::new(Decimal::from(100_000)))),
+            secrets: Mutex::new(SecretStore::new()),
+            token: "test-token".into(),
+            applied: Mutex::new(Default::default()),
+            last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
+            jobs: Jobs::new(),
+            data_dir: dir.to_path_buf(),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_is_served_as_html() {
+        let resp = dashboard().await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap();
+        assert!(ct.to_str().unwrap().starts_with("text/html"));
+    }
+
+    /// Dashboard reads need no token — they are public by design.
+    #[tokio::test]
+    async fn runs_and_bars_are_public() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state_in(dir.path());
+        // No Authorization header, yet these succeed.
+        assert!(list_runs(State(s.clone())).await.is_ok());
+        let bars = get_bars(
+            State(s),
+            Query(BarsQuery {
+                symbol: "BTC-USD".into(),
+                tf: "1h".into(),
+                venue: "coinbase".into(),
+                from: None,
+                to: None,
+            }),
+        )
+        .await;
+        assert!(
+            bars.is_ok(),
+            "bars on an empty catalogue is an empty list, not an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_written_run_is_listed_and_fetchable() {
+        use crate::server::runs::{RunArtifact, RunKind, RunStore, RunSummary};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        store
+            .write(&RunArtifact {
+                summary: RunSummary {
+                    id: "bt_1".into(),
+                    kind: RunKind::Backtest,
+                    symbol: "BTC-USD".into(),
+                    timeframe: "1h".into(),
+                    created: chrono::DateTime::from_timestamp(1_000, 0).unwrap(),
+                    ending_equity: 11_000.0,
+                    total_return: 0.1,
+                },
+                metrics: json!({ "sharpe": 1.0 }),
+                equity: vec![],
+                fills: vec![],
+                decisions: vec![],
+                rejections: vec![],
+            })
+            .unwrap();
+
+        let s = state_in(dir.path());
+        let listed = list_runs(State(s.clone())).await.unwrap().0;
+        assert_eq!(listed["runs"][0]["id"], "bt_1");
+
+        let one = get_run(State(s.clone()), Path("bt_1".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(one["kind"], "backtest");
+        assert_eq!(one["metrics"]["sharpe"], 1.0);
+
+        let missing = get_run(State(s), Path("nope".into()))
+            .await
+            .expect_err("404");
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert_eq!(missing.code, "RUN.NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn bars_reflect_the_catalogue_and_reject_a_bad_symbol() {
+        use crate::core::{Bar, Price, Quantity, Symbol, Timeframe, Venue};
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = crate::data::Catalog::new(dir.path());
+        let bars: Vec<_> = (0..3)
+            .map(|i| {
+                let p = Price(Decimal::from(100));
+                Bar::new(
+                    Venue::Coinbase,
+                    Symbol::new("BTC-USD").unwrap(),
+                    Timeframe::H1,
+                    chrono::DateTime::from_timestamp(1_704_117_600 + i * 3600, 0).unwrap(),
+                    p,
+                    p,
+                    p,
+                    p,
+                    Quantity(Decimal::ONE),
+                )
+            })
+            .collect();
+        catalog.write(&bars).unwrap();
+
+        let s = state_in(dir.path());
+        let body = get_bars(
+            State(s.clone()),
+            Query(BarsQuery {
+                symbol: "BTC-USD".into(),
+                tf: "1h".into(),
+                venue: "coinbase".into(),
+                from: None,
+                to: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(body["bars"].as_array().unwrap().len(), 3);
+        assert_eq!(body["bars"][0]["time"], 1_704_117_600);
+
+        // A malformed symbol is a client error, not a domain no.
+        let err = get_bars(
+            State(s),
+            Query(BarsQuery {
+                symbol: "NOTPAIR".into(),
+                tf: "1h".into(),
+                venue: "coinbase".into(),
+                from: None,
+                to: None,
+            }),
+        )
+        .await
+        .expect_err("bad symbol");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 }

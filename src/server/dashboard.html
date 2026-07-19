@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>quant</title>
+<!--
+  The M8 dashboard. One self-contained page — no build step, no external
+  request — that renders a backtest, paper, or live run identically, differing
+  only by the run id it is pointed at (docs/ui.md). It reads the public routes
+  GET /runs, GET /runs/:id, and GET /bars, and draws the price candles, fill
+  markers, and equity curve on a canvas. A richer chart library (Lightweight
+  Charts) can replace the drawing code later; the data contract already fits it.
+-->
+<style>
+  :root {
+    --bg: #f7f8fa; --panel: #ffffff; --ink: #1c2230; --muted: #6b7280;
+    --line: #e4e7ec; --up: #12a15a; --down: #d5433a; --accent: #2f6df6;
+    --eq: #2f6df6; --grid: #eef1f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e1116; --panel: #161b22; --ink: #e6edf3; --muted: #8b949e;
+      --line: #222833; --up: #2ea767; --down: #e0524a; --accent: #4d8bff;
+      --eq: #4d8bff; --grid: #1a2029;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 12px 18px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header .brand { font-weight: 700; letter-spacing: .02em; font-size: 16px; }
+  header .brand .dot { color: var(--accent); }
+  select {
+    background: var(--bg); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 10px; font: inherit; max-width: 340px;
+  }
+  .spacer { flex: 1; }
+  .badge { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.2; }
+  .badge .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  .badge .v { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 16px; }
+  .pos { color: var(--up); } .neg { color: var(--down); }
+  .kind {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .05em;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted);
+  }
+  main { padding: 16px; display: grid; gap: 16px; grid-template-columns: 1fr; max-width: 1200px; margin: 0 auto; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .card h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; }
+  /* Explicit heights: a canvas with only width:100% would otherwise preserve
+     its intrinsic aspect ratio and grow far too tall. */
+  canvas { width: 100%; display: block; }
+  #price { height: 360px; }
+  #eq { height: 180px; }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px 16px; }
+  .metric .k { color: var(--muted); font-size: 12px; }
+  .metric .v { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 16px; }
+  .empty { color: var(--muted); padding: 40px 0; text-align: center; }
+  footer { color: var(--muted); font-size: 12px; text-align: center; padding: 16px; }
+  .legend { display: flex; gap: 14px; color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+  .legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">quant<span class="dot">·</span></div>
+    <select id="runPicker" aria-label="run"></select>
+    <span id="kind" class="kind" hidden></span>
+    <div class="spacer"></div>
+    <div class="badge"><span class="k">equity</span><span id="equity" class="v">—</span></div>
+    <div class="badge"><span class="k">return</span><span id="return" class="v">—</span></div>
+  </header>
+
+  <main>
+    <div id="emptyState" class="empty" hidden>
+      No runs yet. Produce one — e.g. <code>quant backtest BTC-USD --bot strategies/btc_sma.rhai</code> — then reload.
+    </div>
+
+    <div class="card" id="priceCard" hidden>
+      <h2 id="priceTitle">price</h2>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--up)"></span>up</span>
+        <span><span class="sw" style="background:var(--down)"></span>down</span>
+        <span><span class="sw" style="background:var(--up)"></span>buy fill ▲</span>
+        <span><span class="sw" style="background:var(--down)"></span>sell fill ▼</span>
+      </div>
+      <canvas id="price" height="360"></canvas>
+    </div>
+
+    <div class="card" id="equityCard" hidden>
+      <h2>equity</h2>
+      <canvas id="eq" height="180"></canvas>
+    </div>
+
+    <div class="card" id="metricsCard" hidden>
+      <h2>metrics</h2>
+      <div id="metrics" class="metrics"></div>
+    </div>
+  </main>
+
+  <footer>quant dashboard · one page renders backtest, paper &amp; live</footer>
+
+<script>
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const fmtMoney = (n) => n == null ? "—" : n.toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+const fmtPct = (n) => n == null ? "—" : (n * 100).toFixed(2) + "%";
+
+// Metrics we surface, in order, with a formatter each.
+const METRIC_ROWS = [
+  ["total_return", "return", fmtPct],
+  ["sharpe", "sharpe", (v) => v.toFixed(2)],
+  ["max_drawdown", "max drawdown", fmtPct],
+  ["win_rate", "win rate", fmtPct],
+  ["trades", "trades", (v) => String(v)],
+  ["round_trips", "round trips", (v) => String(v)],
+  ["fees", "fees", fmtMoney],
+  ["cost_ratio", "cost / gross", fmtPct],
+  ["time_in_market", "time in market", fmtPct],
+  ["starting_equity", "start equity", fmtMoney],
+  ["ending_equity", "end equity", fmtMoney],
+];
+
+async function getJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(url + " → " + r.status);
+  return r.json();
+}
+
+// --- canvas helpers -------------------------------------------------------
+
+// Size a canvas for crisp lines on HiDPI, returning a scaled 2D context.
+function prepare(canvas) {
+  const ratio = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight || canvas.height;
+  canvas.width = Math.round(w * ratio);
+  canvas.height = Math.round(h * ratio);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+
+function niceExtent(min, max) {
+  if (min === max) { min -= 1; max += 1; }
+  const pad = (max - min) * 0.08;
+  return [min - pad, max + pad];
+}
+
+// --- rendering ------------------------------------------------------------
+
+let current = null; // { artifact, bars }
+
+function drawPrice() {
+  if (!current) return;
+  const { artifact, bars } = current;
+  const { ctx, w, h } = prepare($("price"));
+  if (!bars.length) { emptyChart(ctx, w, h, "no bars stored for this instrument"); return; }
+
+  const padL = 56, padR = 12, padT = 10, padB = 22;
+  const plotW = w - padL - padR, plotH = h - padT - padB;
+
+  const lows = bars.map((b) => b.low), highs = bars.map((b) => b.high);
+  const [lo, hi] = niceExtent(Math.min(...lows), Math.max(...highs));
+  const t0 = bars[0].time, t1 = bars[bars.length - 1].time;
+  const span = Math.max(1, t1 - t0);
+  const x = (t) => padL + ((t - t0) / span) * plotW;
+  const y = (p) => padT + (1 - (p - lo) / (hi - lo)) * plotH;
+
+  grid(ctx, padL, padT, plotW, plotH, lo, hi, (p) => p.toLocaleString(undefined, { maximumFractionDigits: 0 }));
+
+  // Candles. Body width scales with spacing but is clamped so sparse and dense
+  // series both read cleanly.
+  const bw = Math.max(1, Math.min(9, (plotW / bars.length) * 0.7));
+  for (const b of bars) {
+    const up = b.close >= b.open;
+    ctx.strokeStyle = ctx.fillStyle = up ? css("--up") : css("--down");
+    const cx = x(b.time);
+    ctx.beginPath(); ctx.moveTo(cx, y(b.high)); ctx.lineTo(cx, y(b.low)); ctx.stroke();
+    const yo = y(b.open), yc = y(b.close);
+    ctx.fillRect(cx - bw / 2, Math.min(yo, yc), bw, Math.max(1, Math.abs(yc - yo)));
+  }
+
+  // Fill markers: buy triangle below the bar, sell triangle above.
+  for (const f of artifact.fills) {
+    const cx = x(f.ts_secs), up = f.side === "buy";
+    ctx.fillStyle = up ? css("--up") : css("--down");
+    const py = y(f.price) + (up ? 12 : -12), s = 5;
+    ctx.beginPath();
+    if (up) { ctx.moveTo(cx, py - s); ctx.lineTo(cx - s, py + s); ctx.lineTo(cx + s, py + s); }
+    else    { ctx.moveTo(cx, py + s); ctx.lineTo(cx - s, py - s); ctx.lineTo(cx + s, py - s); }
+    ctx.closePath(); ctx.fill();
+  }
+
+  timeAxis(ctx, t0, t1, x, padT + plotH, w);
+}
+
+function drawEquity() {
+  if (!current) return;
+  const pts = current.artifact.equity;
+  const { ctx, w, h } = prepare($("eq"));
+  if (!pts.length) { emptyChart(ctx, w, h, "no equity curve for this run"); return; }
+
+  const padL = 56, padR = 12, padT = 10, padB = 22;
+  const plotW = w - padL - padR, plotH = h - padT - padB;
+  const vals = pts.map((p) => p.equity);
+  const [lo, hi] = niceExtent(Math.min(...vals), Math.max(...vals));
+  const t0 = pts[0].ts_secs, t1 = pts[pts.length - 1].ts_secs;
+  const span = Math.max(1, t1 - t0);
+  const x = (t) => padL + ((t - t0) / span) * plotW;
+  const y = (v) => padT + (1 - (v - lo) / (hi - lo)) * plotH;
+
+  grid(ctx, padL, padT, plotW, plotH, lo, hi, fmtMoney);
+
+  // Area + line.
+  ctx.beginPath();
+  pts.forEach((p, i) => { const px = x(p.ts_secs), py = y(p.equity); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
+  ctx.lineTo(x(t1), padT + plotH); ctx.lineTo(x(t0), padT + plotH); ctx.closePath();
+  ctx.fillStyle = css("--eq") + "22"; ctx.fill();
+
+  ctx.beginPath();
+  pts.forEach((p, i) => { const px = x(p.ts_secs), py = y(p.equity); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
+  ctx.strokeStyle = css("--eq"); ctx.lineWidth = 1.5; ctx.stroke();
+
+  timeAxis(ctx, t0, t1, x, padT + plotH, w);
+}
+
+function grid(ctx, padL, padT, plotW, plotH, lo, hi, fmt) {
+  ctx.strokeStyle = css("--grid"); ctx.fillStyle = css("--muted");
+  ctx.lineWidth = 1; ctx.font = "11px ui-sans-serif, system-ui";
+  ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  const rows = 4;
+  for (let i = 0; i <= rows; i++) {
+    const gy = padT + (i / rows) * plotH, val = hi - (i / rows) * (hi - lo);
+    ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(padL + plotW, gy); ctx.stroke();
+    ctx.fillText(fmt(val), padL - 6, gy);
+  }
+}
+
+function timeAxis(ctx, t0, t1, x, baseY, w) {
+  ctx.fillStyle = css("--muted"); ctx.font = "11px ui-sans-serif, system-ui";
+  ctx.textBaseline = "top";
+  const ticks = 4;
+  for (let i = 0; i <= ticks; i++) {
+    const t = t0 + (i / ticks) * (t1 - t0);
+    const label = new Date(t * 1000).toISOString().slice(0, 10);
+    ctx.textAlign = i === 0 ? "left" : i === ticks ? "right" : "center";
+    ctx.fillText(label, Math.min(Math.max(x(t), 2), w - 2), baseY + 5);
+  }
+}
+
+function emptyChart(ctx, w, h, msg) {
+  ctx.fillStyle = css("--muted"); ctx.font = "13px ui-sans-serif, system-ui";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(msg, w / 2, h / 2);
+}
+
+// --- data flow ------------------------------------------------------------
+
+async function selectRun(id) {
+  const artifact = await getJSON("/runs/" + encodeURIComponent(id));
+  // Pre-compute epoch seconds for the canvas, from the RFC3339 timestamps.
+  artifact.equity.forEach((p) => (p.ts_secs = Date.parse(p.ts) / 1000));
+  artifact.fills.forEach((f) => (f.ts_secs = Date.parse(f.ts) / 1000));
+
+  // Bars for this run's instrument, clipped to the run's time window so the
+  // price and equity charts share a time axis.
+  let bars = [];
+  try {
+    const resp = await getJSON("/bars?symbol=" + encodeURIComponent(artifact.symbol) + "&tf=" + encodeURIComponent(artifact.timeframe));
+    bars = resp.bars;
+    if (artifact.equity.length) {
+      const from = artifact.equity[0].ts_secs, to = artifact.equity[artifact.equity.length - 1].ts_secs;
+      const win = bars.filter((b) => b.time >= from - 1 && b.time <= to + 1);
+      if (win.length) bars = win;
+    }
+  } catch (e) { /* no catalogue for this symbol — chart shows the note */ }
+
+  current = { artifact, bars };
+
+  $("priceCard").hidden = $("equityCard").hidden = $("metricsCard").hidden = false;
+  $("kind").hidden = false; $("kind").textContent = artifact.kind;
+  $("priceTitle").textContent = artifact.symbol + " · " + artifact.timeframe;
+  $("equity").textContent = fmtMoney(artifact.ending_equity);
+  const ret = $("return");
+  ret.textContent = fmtPct(artifact.total_return);
+  ret.className = "v " + (artifact.total_return >= 0 ? "pos" : "neg");
+
+  renderMetrics(artifact.metrics);
+  redraw();
+}
+
+function renderMetrics(m) {
+  const host = $("metrics"); host.innerHTML = "";
+  for (const [key, label, fmt] of METRIC_ROWS) {
+    if (m[key] == null) continue;
+    const el = document.createElement("div");
+    el.className = "metric";
+    el.innerHTML = '<div class="k">' + label + '</div><div class="v">' + fmt(m[key]) + "</div>";
+    host.appendChild(el);
+  }
+}
+
+function redraw() { drawPrice(); drawEquity(); }
+window.addEventListener("resize", redraw);
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redraw);
+
+async function init() {
+  let runs = [];
+  try { runs = (await getJSON("/runs")).runs; } catch (e) { /* server down; leave empty */ }
+
+  if (!runs.length) { $("emptyState").hidden = false; return; }
+
+  const picker = $("runPicker");
+  for (const r of runs) {
+    const opt = document.createElement("option");
+    opt.value = r.id;
+    const when = r.created ? r.created.slice(0, 16).replace("T", " ") : "";
+    opt.textContent = `${r.kind} · ${r.symbol} ${r.timeframe} · ${when} · ${fmtPct(r.total_return)}`;
+    picker.appendChild(opt);
+  }
+  picker.addEventListener("change", () => selectRun(picker.value));
+  selectRun(runs[0].id);
+}
+
+init();
+</script>
+</body>
+</html>
