@@ -17,7 +17,9 @@ import {
 } from 'lightweight-charts'
 import type { Bar } from '../types'
 import type { ChartType, Crosshair, DrawTool, IndicatorConfig } from '../lib/chartConfig'
-import { ema, rsi, sma, type LinePoint } from '../lib/indicators'
+import type { LinePoint } from '../lib/indicators'
+import { indicatorById, instanceLabel } from '../lib/indicatorRegistry'
+import type { Palette } from '../lib/themes'
 
 const toLine = (pts: LinePoint[]) => pts.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
 
@@ -26,19 +28,20 @@ interface Props {
   chartType: ChartType
   indicators: IndicatorConfig
   tool: DrawTool
+  palette: Palette
   onCrosshair?: (c: Crosshair | undefined) => void
 }
 
-const SMA_COLORS = ['#4c9aff', '#f5a623', '#9b59b6']
-const EMA_COLORS = ['#2ecc71', '#e74c3c', '#1abc9c']
+// A hex color with an alpha suffix, for translucent fills/volume bars.
+const alpha = (hex: string, a: string) => `${hex}${a}`
 
-export function Chart({ bars, chartType, indicators, tool, onCrosshair }: Props) {
+export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const mainRef = useRef<ISeriesApi<'Candlestick' | 'Line' | 'Area' | 'Bar'> | null>(null)
   const volumeRef = useRef<ISeriesApi<'Histogram'> | null>(null)
-  const overlaysRef = useRef<ISeriesApi<'Line'>[]>([])
-  const rsiRef = useRef<ISeriesApi<'Line'> | null>(null)
+  // Every indicator series (overlay or lower-pane), rebuilt from the registry.
+  const indicatorSeriesRef = useRef<ISeriesApi<'Line'>[]>([])
   const priceLinesRef = useRef<IPriceLine[]>([])
 
   // Latest props for imperative subscriptions, without re-subscribing.
@@ -46,26 +49,30 @@ export function Chart({ bars, chartType, indicators, tool, onCrosshair }: Props)
   toolRef.current = tool
   const barsRef = useRef(bars)
   barsRef.current = bars
+  // Latest palette for imperative (re)builds, without threading it through deps.
+  const paletteRef = useRef(palette)
+  paletteRef.current = palette
 
   // Create the chart once.
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
+    const p = paletteRef.current
 
     const chart = createChart(el, {
       layout: {
-        background: { type: ColorType.Solid, color: '#131722' },
-        textColor: '#b2b5be',
+        background: { type: ColorType.Solid, color: p['--bg'] },
+        textColor: p['--text-dim'],
         fontFamily: 'Inter, system-ui, sans-serif',
-        panes: { separatorColor: '#2a2e39' },
+        panes: { separatorColor: p['--border'] },
       },
       grid: {
-        vertLines: { color: '#1e222d' },
-        horzLines: { color: '#1e222d' },
+        vertLines: { color: p['--bg-2'] },
+        horzLines: { color: p['--bg-2'] },
       },
       crosshair: { mode: CrosshairMode.Normal },
-      rightPriceScale: { borderColor: '#2a2e39' },
-      timeScale: { borderColor: '#2a2e39', timeVisible: true, secondsVisible: false },
+      rightPriceScale: { borderColor: p['--border'] },
+      timeScale: { borderColor: p['--border'], timeVisible: true, secondsVisible: false },
       autoSize: true,
     })
     chartRef.current = chart
@@ -90,7 +97,7 @@ export function Chart({ bars, chartType, indicators, tool, onCrosshair }: Props)
       if (price == null) return
       const line = mainRef.current.createPriceLine({
         price,
-        color: '#f5a623',
+        color: paletteRef.current['--warn'],
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,
@@ -104,8 +111,7 @@ export function Chart({ bars, chartType, indicators, tool, onCrosshair }: Props)
       chartRef.current = null
       mainRef.current = null
       volumeRef.current = null
-      rsiRef.current = null
-      overlaysRef.current = []
+      indicatorSeriesRef.current = []
       priceLinesRef.current = []
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -119,10 +125,12 @@ export function Chart({ bars, chartType, indicators, tool, onCrosshair }: Props)
     }
   }, [tool])
 
-  // (Re)create the main price series when the chart type changes.
+  // (Re)create the main price series when the chart type OR palette changes, so
+  // a theme switch recolors the candles/line and redraws.
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
+    const p = palette
     if (mainRef.current) {
       chart.removeSeries(mainRef.current)
       mainRef.current = null
@@ -131,27 +139,46 @@ export function Chart({ bars, chartType, indicators, tool, onCrosshair }: Props)
 
     if (chartType === 'candles') {
       mainRef.current = chart.addSeries(CandlestickSeries, {
-        upColor: '#26a69a',
-        downColor: '#ef5350',
+        upColor: p['--up'],
+        downColor: p['--down'],
         borderVisible: false,
-        wickUpColor: '#26a69a',
-        wickDownColor: '#ef5350',
+        wickUpColor: p['--up'],
+        wickDownColor: p['--down'],
       })
     } else if (chartType === 'bars') {
-      mainRef.current = chart.addSeries(BarSeries, { upColor: '#26a69a', downColor: '#ef5350' })
+      mainRef.current = chart.addSeries(BarSeries, { upColor: p['--up'], downColor: p['--down'] })
     } else if (chartType === 'line') {
-      mainRef.current = chart.addSeries(LineSeries, { color: '#4c9aff', lineWidth: 2 })
+      mainRef.current = chart.addSeries(LineSeries, { color: p['--accent'], lineWidth: 2 })
     } else {
       mainRef.current = chart.addSeries(AreaSeries, {
-        lineColor: '#4c9aff',
-        topColor: 'rgba(76,154,255,0.4)',
-        bottomColor: 'rgba(76,154,255,0.02)',
+        lineColor: p['--accent'],
+        topColor: alpha(p['--accent'], '66'),
+        bottomColor: alpha(p['--accent'], '05'),
         lineWidth: 2,
       })
     }
     syncData()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chartType])
+  }, [chartType, palette])
+
+  // Recolor the chart frame (background, grid, axes) on a theme change.
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
+    chart.applyOptions({
+      layout: {
+        background: { type: ColorType.Solid, color: palette['--bg'] },
+        textColor: palette['--text-dim'],
+        panes: { separatorColor: palette['--border'] },
+      },
+      grid: {
+        vertLines: { color: palette['--bg-2'] },
+        horzLines: { color: palette['--bg-2'] },
+      },
+      rightPriceScale: { borderColor: palette['--border'] },
+      timeScale: { borderColor: palette['--border'] },
+    })
+  }, [palette])
 
   // Push data whenever bars or indicator config change.
   useEffect(() => {
@@ -194,51 +221,35 @@ export function Chart({ bars, chartType, indicators, tool, onCrosshair }: Props)
         bars.map((b) => ({
           time: b.time as UTCTimestamp,
           value: b.volume,
-          color: b.close >= b.open ? '#26a69a55' : '#ef535055',
+          color: alpha(paletteRef.current[b.close >= b.open ? '--up' : '--down'], '55'),
         })),
       )
       volumeRef.current = vol
     }
 
-    // MA overlays (pane 0).
-    for (const s of overlaysRef.current) chart.removeSeries(s)
-    overlaysRef.current = []
-    indicators.smaPeriods.forEach((p, i) => {
-      const line = chart.addSeries(LineSeries, {
-        color: SMA_COLORS[i % SMA_COLORS.length],
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        title: `SMA ${p}`,
-      })
-      line.setData(toLine(sma(bars, p)))
-      overlaysRef.current.push(line)
-    })
-    indicators.emaPeriods.forEach((p, i) => {
-      const line = chart.addSeries(LineSeries, {
-        color: EMA_COLORS[i % EMA_COLORS.length],
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        title: `EMA ${p}`,
-      })
-      line.setData(toLine(ema(bars, p)))
-      overlaysRef.current.push(line)
-    })
-
-    // RSI in a lower pane (pane 1).
-    if (rsiRef.current) {
-      chart.removeSeries(rsiRef.current)
-      rsiRef.current = null
-    }
-    if (indicators.rsiPeriod) {
-      const rsiSeries = chart.addSeries(
+    // Indicators, from the registry. Overlays draw on the price pane (0);
+    // each lower-pane indicator gets its own pane (1, 2, …). Adding an
+    // indicator to the app is adding a registry entry — nothing changes here.
+    for (const s of indicatorSeriesRef.current) chart.removeSeries(s)
+    indicatorSeriesRef.current = []
+    let lowerPane = 0
+    for (const item of indicators.items) {
+      const def = indicatorById(item.defId)
+      if (!def) continue
+      const paneIndex = def.pane === 'lower' ? ++lowerPane : 0
+      const line = chart.addSeries(
         LineSeries,
-        { color: '#c678dd', lineWidth: 1, priceLineVisible: false, title: `RSI ${indicators.rsiPeriod}` },
-        1,
+        {
+          color: def.color,
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          title: instanceLabel(def, item.params),
+        },
+        paneIndex,
       )
-      rsiSeries.setData(toLine(rsi(bars, indicators.rsiPeriod)))
-      rsiRef.current = rsiSeries
+      line.setData(toLine(def.compute(bars, item.params)))
+      indicatorSeriesRef.current.push(line)
     }
 
     if (bars.length) chart.timeScale().fitContent()

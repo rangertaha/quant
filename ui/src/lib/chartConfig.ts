@@ -3,17 +3,20 @@
 
 export type ChartType = 'candles' | 'line' | 'area' | 'bars'
 
+/** One indicator instance placed on the chart (a registry def + its params). */
+export interface ActiveIndicator {
+  instanceId: string
+  defId: string
+  params: Record<string, number>
+}
+
 export interface IndicatorConfig {
-  smaPeriods: number[]
-  emaPeriods: number[]
-  rsiPeriod: number | null
+  items: ActiveIndicator[]
   showVolume: boolean
 }
 
 export const DEFAULT_INDICATORS: IndicatorConfig = {
-  smaPeriods: [20],
-  emaPeriods: [],
-  rsiPeriod: null,
+  items: [{ instanceId: 'sma-default', defId: 'sma', params: { period: 20 } }],
   showVolume: true,
 }
 

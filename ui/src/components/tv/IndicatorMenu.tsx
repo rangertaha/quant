@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import type { IndicatorConfig } from '../../lib/chartConfig'
+import type { ActiveIndicator, IndicatorConfig } from '../../lib/chartConfig'
+import { INDICATORS, defaultParams, indicatorById } from '../../lib/indicatorRegistry'
 
 interface Props {
   indicators: IndicatorConfig
@@ -7,67 +7,74 @@ interface Props {
   onClose: () => void
 }
 
-const SMA_OPTIONS = [9, 20, 50, 200]
-const EMA_OPTIONS = [9, 12, 26, 50]
-
-// A compact indicator picker (the TradingView "Indicators" dialog, minimal).
+// Registry-driven indicator picker. The catalogue on top is the registry; the
+// list below is what's active on the chart. Adding an indicator to the app is
+// adding an entry to indicatorRegistry.ts — this menu needs no change.
 export function IndicatorMenu({ indicators, onChange, onClose }: Props) {
-  const [rsi, setRsi] = useState(indicators.rsiPeriod ?? 14)
+  const add = (defId: string) => {
+    const def = indicatorById(defId)
+    if (!def) return
+    const item: ActiveIndicator = {
+      instanceId: crypto.randomUUID(),
+      defId,
+      params: defaultParams(def),
+    }
+    onChange({ ...indicators, items: [...indicators.items, item] })
+  }
 
-  const toggle = (list: number[], p: number): number[] =>
-    list.includes(p) ? list.filter((x) => x !== p) : [...list, p]
+  const remove = (instanceId: string) =>
+    onChange({ ...indicators, items: indicators.items.filter((i) => i.instanceId !== instanceId) })
+
+  const setParam = (instanceId: string, key: string, value: number) =>
+    onChange({
+      ...indicators,
+      items: indicators.items.map((i) =>
+        i.instanceId === instanceId ? { ...i, params: { ...i.params, [key]: value } } : i,
+      ),
+    })
 
   return (
     <div className="menu-backdrop" onClick={onClose}>
       <div className="menu" onClick={(e) => e.stopPropagation()}>
         <div className="menu-title">Indicators</div>
 
-        <div className="menu-section">SMA</div>
+        <div className="menu-section">Add</div>
         <div className="menu-row">
-          {SMA_OPTIONS.map((p) => (
-            <button
-              key={p}
-              className={`chip ${indicators.smaPeriods.includes(p) ? 'active' : ''}`}
-              onClick={() => onChange({ ...indicators, smaPeriods: toggle(indicators.smaPeriods, p) })}
-            >
-              {p}
+          {INDICATORS.map((def) => (
+            <button key={def.id} className="chip" onClick={() => add(def.id)}>
+              + {def.label}
             </button>
           ))}
         </div>
 
-        <div className="menu-section">EMA</div>
-        <div className="menu-row">
-          {EMA_OPTIONS.map((p) => (
-            <button
-              key={p}
-              className={`chip ${indicators.emaPeriods.includes(p) ? 'active' : ''}`}
-              onClick={() => onChange({ ...indicators, emaPeriods: toggle(indicators.emaPeriods, p) })}
-            >
-              {p}
-            </button>
-          ))}
-        </div>
-
-        <div className="menu-section">RSI (lower pane)</div>
-        <div className="menu-row">
-          <input
-            className="input"
-            type="number"
-            min={2}
-            max={100}
-            value={rsi}
-            style={{ width: 64 }}
-            onChange={(e) => setRsi(Number(e.target.value))}
-          />
-          <button
-            className={`chip ${indicators.rsiPeriod ? 'active' : ''}`}
-            onClick={() =>
-              onChange({ ...indicators, rsiPeriod: indicators.rsiPeriod ? null : rsi })
-            }
-          >
-            {indicators.rsiPeriod ? 'On' : 'Off'}
-          </button>
-        </div>
+        <div className="menu-section">On chart</div>
+        {indicators.items.length === 0 && <div className="muted">none</div>}
+        {indicators.items.map((item) => {
+          const def = indicatorById(item.defId)
+          if (!def) return null
+          return (
+            <div key={item.instanceId} className="active-indicator">
+              <span className="ai-swatch" style={{ background: def.color }} />
+              <span className="ai-label">{def.label}</span>
+              {def.params.map((p) => (
+                <input
+                  key={p.key}
+                  className="input"
+                  type="number"
+                  min={p.min}
+                  max={p.max}
+                  style={{ width: 60 }}
+                  value={item.params[p.key] ?? p.default}
+                  onChange={(e) => setParam(item.instanceId, p.key, Number(e.target.value))}
+                />
+              ))}
+              <span className="ai-pane">{def.pane === 'lower' ? 'pane' : 'overlay'}</span>
+              <button className="ai-remove" onClick={() => remove(item.instanceId)}>
+                ×
+              </button>
+            </div>
+          )
+        })}
 
         <div className="menu-section">Overlays</div>
         <label className="checkbox">
@@ -78,8 +85,6 @@ export function IndicatorMenu({ indicators, onChange, onClose }: Props) {
           />
           <span>Volume</span>
         </label>
-
-        <p className="muted">More indicators &amp; Pine-equivalent (rhai) coming — see plan.</p>
       </div>
     </div>
   )

@@ -183,6 +183,25 @@ export class QuantClient {
     return this.request<unknown>('/commands', { method: 'POST', body: cmd, auth: true })
   }
 
+  async botSource(name: string): Promise<{ name: string; source: string | null; scripted: boolean }> {
+    return this.request(`/bots/${encodeURIComponent(name)}/source`, { auth: true })
+  }
+
+  async botActions(name: string): Promise<string[]> {
+    const r = await this.request<{ actions: string[] }>(
+      `/bots/${encodeURIComponent(name)}/actions`,
+      { auth: true },
+    )
+    return r.actions ?? []
+  }
+
+  async runBotAction(name: string, action: string): Promise<unknown> {
+    return this.request(
+      `/bots/${encodeURIComponent(name)}/actions/${encodeURIComponent(action)}`,
+      { method: 'POST', auth: true },
+    )
+  }
+
   async jobs(): Promise<unknown[]> {
     const r = await this.request<{ jobs: unknown[] }>('/jobs', { auth: true })
     return r.jobs ?? []

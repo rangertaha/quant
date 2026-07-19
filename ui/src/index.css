@@ -1,14 +1,16 @@
 :root {
-  --bg: #0e1117;
-  --bg-2: #12161d;
-  --bg-3: #161b23;
-  --panel: #12161d;
-  --border: #232a35;
-  --border-2: #2a3340;
-  --text: #c9d1d9;
-  --text-dim: #8b949e;
-  --text-muted: #6b7481;
-  --accent: #4c9aff;
+  /* Defaults for first paint (TradingView Dark). useTheme() overwrites these on
+     :root at runtime from the active theme — see ui/src/lib/themes.ts. */
+  --bg: #131722;
+  --bg-2: #1b1f2a;
+  --bg-3: #2a2e39;
+  --panel: #1b1f2a;
+  --border: #2a2e39;
+  --border-2: #363a45;
+  --text: #d1d4dc;
+  --text-dim: #b2b5be;
+  --text-muted: #787b86;
+  --accent: #2962ff;
   --up: #26a69a;
   --down: #ef5350;
   --danger: #e5534b;
