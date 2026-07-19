@@ -48,6 +48,9 @@ enum Command {
         from: Option<String>,
         #[arg(long)]
         to: Option<String>,
+        /// Run a Rhai bot instead of the built-in sma_cross
+        #[arg(long)]
+        bot: Option<PathBuf>,
         #[arg(long, default_value_t = 20)]
         fast: usize,
         #[arg(long, default_value_t = 50)]
@@ -144,6 +147,7 @@ async fn run() -> Result<()> {
             tf,
             from,
             to,
+            bot,
             fast,
             slow,
             cash,
@@ -155,6 +159,7 @@ async fn run() -> Result<()> {
             &tf,
             from.as_deref(),
             to.as_deref(),
+            bot.as_deref(),
             fast,
             slow,
             cash,
@@ -171,6 +176,7 @@ fn backtest(
     tf: &str,
     from: Option<&str>,
     to: Option<&str>,
+    bot: Option<&std::path::Path>,
     fast: usize,
     slow: usize,
     cash: f64,
@@ -212,9 +218,27 @@ fn backtest(
         sizer: SizerConfig::default(),
     };
 
-    let mut strategy = SmaCross::new(fast, slow);
+    // Same runner either way — the strategy is the only thing that varies.
+    let mut compiled;
+    let mut scripted;
+    let (strategy, label): (&mut dyn quant::strategy::Strategy, String) = match bot {
+        Some(path) => {
+            let source = std::fs::read_to_string(path)?;
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "bot".into());
+            scripted = quant::script::RhaiBot::compile(name.clone(), &source)?;
+            (&mut scripted, format!("{name}.rhai"))
+        }
+        None => {
+            compiled = SmaCross::new(fast, slow);
+            (&mut compiled, format!("sma_cross({fast},{slow})"))
+        }
+    };
+
     let started = std::time::Instant::now();
-    let result = run_backtest(&bars, &mut strategy, &config)?;
+    let result = run_backtest(&bars, strategy, &config)?;
     let elapsed = started.elapsed();
 
     let m = &result.metrics;
@@ -223,9 +247,10 @@ fn backtest(
 
     println!();
     println!(
-        "  {} {} · sma_cross({fast},{slow}) · {} bars · {} .. {} · {:.2?}",
+        "  {} {} · {} · {} bars · {} .. {} · {:.2?}",
         symbol,
         tf,
+        label,
         m.bars,
         first.ts_open.format("%Y-%m-%d"),
         last.ts_close.format("%Y-%m-%d"),

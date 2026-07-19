@@ -7,5 +7,6 @@ pub mod backtest;
 pub mod core;
 pub mod data;
 pub mod engine;
+pub mod script;
 pub mod strategy;
 pub mod venues;

@@ -37,6 +37,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6"
 
+# --- embedded scripting: sandboxed by default, operation limits built in ---
+rhai = { version = "1", features = ["sync", "no_custom_syntax"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = "3"
