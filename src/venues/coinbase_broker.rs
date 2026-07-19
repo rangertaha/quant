@@ -348,7 +348,8 @@ mod tests {
         };
         assert!(armed.is_armed(), "the fully-armed case must pass");
 
-        let cases: [(fn(&mut ArmingGates), &str); 4] = [
+        type Break = fn(&mut ArmingGates);
+        let cases: [(Break, &str); 4] = [
             (|g| g.kill_switch = true, "LIVE.KILL_SWITCH_ENGAGED"),
             (|g| g.live_enabled = false, "LIVE.NOT_ENABLED"),
             (|g| g.dry_run = true, "LIVE.DRY_RUN"),
