@@ -1,0 +1,278 @@
+# Configuration
+
+> Status: design. See [index.md](index.md).
+
+Config and data locations follow each platform's conventions, and differ by
+whether the process runs as a user or as a system service. Nothing is written
+to the current directory, and nothing is invented that the platform already
+standardizes.
+
+## Locations
+
+### Linux — XDG Base Directory spec
+
+| | User | System (root / service) |
+|---|---|---|
+| **Config** | `$XDG_CONFIG_HOME/quant` → `~/.config/quant` | `/etc/quant` |
+| **Data** (bars, runs) | `$XDG_DATA_HOME/quant` → `~/.local/share/quant` | `/var/lib/quant` |
+| **State** (`state.db`) | `$XDG_STATE_HOME/quant` → `~/.local/state/quant` | `/var/lib/quant` |
+| **Logs** | `$XDG_STATE_HOME/quant/logs` | `/var/log/quant` |
+| **Runtime** (socket, pid) | `$XDG_RUNTIME_DIR/quant` | `/run/quant` |
+
+### macOS
+
+| | User | System |
+|---|---|---|
+| Config | `~/Library/Application Support/quant` | `/Library/Application Support/quant` |
+| Data | `~/Library/Application Support/quant/data` | `/Library/Application Support/quant/data` |
+| Logs | `~/Library/Logs/quant` | `/var/log/quant` |
+
+### Windows
+
+| | User | System (service) |
+|---|---|---|
+| Config | `%APPDATA%\quant` | `%PROGRAMDATA%\quant` |
+| Data | `%LOCALAPPDATA%\quant` | `%PROGRAMDATA%\quant\data` |
+| Logs | `%LOCALAPPDATA%\quant\logs` | `%PROGRAMDATA%\quant\logs` |
+
+Resolved via the [`directories`](https://docs.rs/directories) crate rather than
+hand-rolled paths, so platform conventions are inherited rather than
+approximated.
+
+## Which set is used
+
+Resolution order, first match wins:
+
+```
+1.  --config <path>            explicit flag
+2.  $QUANT_CONFIG_DIR          environment
+3.  euid == 0                  -> system paths
+4.  otherwise                  -> user paths
+```
+
+**Why `euid` and not "is there an `/etc/quant`":** a systemd unit running as a
+dedicated non-root `quant` user must still use system paths. That case is
+handled by `QUANT_CONFIG_DIR` in the unit's `Environment=`, which is explicit
+and auditable — rather than inferring intent from a file's existence, which
+silently changes behavior when someone creates a directory.
+
+`quant config path` prints every resolved location and why, which is the first
+thing to run when something is not where you expect:
+
+```
+$ quant config path
+
+  mode      user  (euid 1000)
+  config    ~/.config/quant/config.toml          exists
+  plugins   ~/.config/quant/conf.d/              3 files
+  secrets   ~/.config/quant/secrets.toml         exists, 0600
+  data      ~/.local/share/quant/                4.2 GB
+  state     ~/.local/state/quant/state.db        18 MB
+  logs      ~/.local/state/quant/logs/
+  runtime   /run/user/1000/quant/
+```
+
+## First run creates it
+
+Any command run without a config creates one, reports what it did, and
+continues — it does not error out and make you go read documentation.
+
+```
+$ quant
+
+  No config found. Created:
+    ~/.config/quant/config.toml     defaults, commented
+    ~/.config/quant/conf.d/         plugin drop-ins
+    ~/.local/share/quant/           data
+    ~/.local/state/quant/           state
+
+  No venue configured yet. Next:
+    quant secret set coinbase.paper.key
+    quant plugin set coinbase base_url=… 
+    quant plugin test coinbase
+```
+
+Rules for the generated file:
+
+- **Every option present and commented**, with the default shown. A config you
+  can read is a config you can change without searching docs.
+- **Directories created with correct modes** — `0700` for config and state,
+  `0600` for `secrets.toml`.
+- **Nothing secret in `config.toml`.** Credentials live in the `SecretStore`
+  (separate file, `0600`, or keyring). This keeps `config.toml` safe to paste
+  into an issue.
+- **Live trading off.** `kill_switch = true`, `live.enabled = false`,
+  `dry_run = true` — a freshly generated config cannot trade.
+
+## Layout
+
+```toml
+# ~/.config/quant/config.toml
+
+[paths]
+# data_dir = "~/.local/share/quant"    # override if bars live on a bigger disk
+# state_db = "~/.local/state/quant/state.db"
+
+[server]
+bind = "127.0.0.1:8088"                # refuses 0.0.0.0 without tls.cert
+# tls_cert = "/etc/quant/tls/cert.pem"
+
+[risk]
+kill_switch          = true            # must be explicitly disengaged
+max_order_notional   = 1000.0
+global_max_instrument_pct = 0.30
+daily_loss_pct       = 0.05
+daily_boundary_utc   = "00:00"
+rebalance_band_bps   = 50
+
+[live]
+enabled         = false
+dry_run         = true
+size_multiplier = 0.1
+
+[bots.btc_sma]
+script     = "strategies/btc_sma.rhai"
+instrument = "BTC-USD@coinbase"
+allocation = 0.4
+```
+
+### Plugin config: `conf.d/` drop-ins
+
+Plugin settings live either in `[plugins.<name>]` sections of the main file or —
+preferred — as one file per plugin, the standard Unix drop-in pattern:
+
+```
+~/.config/quant/
+  config.toml
+  conf.d/
+    coinbase.toml
+    telegram.toml
+    funding_rate.toml
+  secrets.toml          0600
+```
+
+```toml
+# conf.d/coinbase.toml
+[plugin]
+enabled = true
+
+[config]
+base_url             = "https://api.exchange.coinbase.com"
+rate_limit_rps       = 10
+ws_reconnect_backoff = "5s"
+
+[secrets]
+# names only — values live in the SecretStore, never here
+api_key    = "coinbase.live.key"
+api_secret = "coinbase.live.secret"
+```
+
+One file per plugin means adding a venue is adding a file, config can be
+managed per-plugin by configuration management, and a broken plugin config
+cannot corrupt the main file.
+
+## Plugin config loading at startup
+
+Every registered plugin has its config loaded, validated, and resolved before
+the engine starts. This is fail-fast: a misconfigured venue must not be
+discovered at the first order.
+
+```mermaid
+flowchart TB
+    A["enumerate plugins<br/>inventory::iter"] --> B["load conf.d/&lt;name&gt;.toml<br/>+ [plugins.name] sections"]
+    B --> C["validate against declared FieldSpec<br/>required · types · enums"]
+    C --> D["resolve Secret fields<br/>from SecretStore by name"]
+    D --> E["apply defaults for unset optionals"]
+    E --> F{"required missing<br/>or invalid?"}
+    F -->|yes| G["FAIL FAST<br/>PLUGIN.MISSING_REQUIRED<br/>PLUGIN.BAD_CONFIG"]
+    F -->|no| H["construct plugin<br/>register in runtime"]
+    H --> I["optional connectivity test<br/>non-blocking, sets health"]
+```
+
+Ordering rules that matter:
+
+- **Validation is total and happens before anything constructs.** All plugins
+  are validated, then all are constructed — so startup reports *every*
+  configuration error at once rather than one per restart.
+- **Secrets resolve by name, never by value.** `conf.d` holds the secret's
+  *name*; the value comes from the `SecretStore`. A missing secret is
+  `SECRET.NOT_FOUND` at startup, not a 401 at the first signed request.
+- **Connectivity tests do not block startup.** A venue being unreachable sets
+  `health: unreachable` and raises `VENUE.UNAVAILABLE` (retryable); it must not
+  prevent the engine from starting and managing existing positions.
+- **A disabled plugin is still validated.** Otherwise `enabled = true` becomes a
+  discovery mechanism for config errors.
+- **Unknown fields are an error** (`PLUGIN.UNKNOWN_FIELD`), not ignored. A typo'd
+  `rate_limit_rp` that silently keeps the default is exactly the kind of thing
+  found after it costs something.
+
+Startup output makes the resolved state visible:
+
+```
+$ quant server start
+
+  config    ~/.config/quant/config.toml
+  plugins   coinbase      ok    DataSource+Broker   connected
+            telegram      ok    Notifier            —
+            funding_rate  ok    SignalSource        connected
+            kraken        SKIP  disabled
+  secrets   4 resolved, 0 missing
+  bots      btc_sma RUNNING · eth_mr RUNNING · experiment PAUSED
+  risk      kill switch OFF · live DISARMED (dry_run)
+
+  listening 127.0.0.1:8088
+```
+
+## Precedence
+
+For any single value, first match wins:
+
+```
+1.  command-line flag
+2.  environment variable        QUANT_RISK_KILL_SWITCH=false
+3.  user config                 ~/.config/quant/config.toml
+4.  system config               /etc/quant/config.toml
+5.  compiled-in default
+```
+
+User config **overrides** system config per-key rather than replacing the file,
+so an operator can adjust one setting without copying the whole thing.
+
+**Exception: safety settings only ratchet toward safe.** A user config may set
+`kill_switch = true` when the system config says `false`, never the reverse.
+Same for `live.enabled`, `dry_run`, and every risk limit — a per-user override
+can tighten a limit but not loosen one. Otherwise a system-wide policy is
+advisory, which is not a policy.
+
+## Commands
+
+```bash
+quant config path              # every resolved location, and why
+quant config show              # effective config, with the source of each value
+quant config show --defaults   # everything, including unset
+quant config init              # create missing files (idempotent)
+quant config edit              # $EDITOR, validate on save
+quant config validate          # check without applying
+quant config diff              # effective vs on-disk (unapplied live changes)
+```
+
+`quant config show` annotates provenance, which is what you actually need when a
+value is not what you expect:
+
+```
+$ quant config show risk
+
+  [risk]
+  kill_switch                true    ← default
+  max_order_notional       1000.0    ← ~/.config/quant/config.toml:12
+  global_max_instrument_pct  0.30    ← /etc/quant/config.toml:8
+  daily_loss_pct             0.03    ← QUANT_RISK_DAILY_LOSS_PCT
+```
+
+## Migration
+
+The config carries a `version`. On startup, an older version is migrated
+in-place with a timestamped backup alongside it, and the migration is logged.
+An unknown *newer* version is a hard error — a newer binary's config
+half-understood by an older binary is how a risk limit silently reverts to a
+default.

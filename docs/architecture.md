@@ -1,0 +1,608 @@
+# Architecture
+
+> Status: design. See [index.md](index.md).
+
+## The shape
+
+```mermaid
+flowchart TB
+    subgraph edges["PLUGINS — touch the outside world"]
+        DS["DataSource<br/>coinbase"]
+        BR["Broker<br/>simulated · coinbase"]
+        SS["SignalSource<br/>funding_rate · fear_greed"]
+        IND["Indicator<br/>ema · rsi"]
+        BOT["Bot<br/>*.rhai"]
+        JOB["Job<br/>backfill · backtest"]
+        NOT["Notifier<br/>telegram"]
+        SEC["SecretStore<br/>env · file · keyring"]
+    end
+
+    subgraph core["FIXED CORE — enforces invariants"]
+        EL["event loop · clock"]
+        OSM["order state machine"]
+        ALLOC["allocator"]
+        RISK["risk gate"]
+        PORT["portfolio accounting"]
+        LOG["event log"]
+    end
+
+    DS --> EL
+    SS --> EL
+    IND --> EL
+    BOT --> EL
+    EL --> ALLOC --> RISK --> OSM --> BR
+    OSM --> PORT --> LOG
+    JOB -.-> core
+    NOT -.-> core
+    SEC -.-> core
+```
+
+Everything that touches the outside world is a plugin. Everything that enforces
+an invariant is not.
+
+## Threading
+
+A **single-threaded core**. The event loop, all bot logic, the allocator, risk,
+and execution dispatch run on one thread in a defined order. Network I/O,
+Parquet writes, and venue adapters run on async runtimes and feed the loop over
+channels.
+
+```mermaid
+flowchart TB
+    subgraph async["ASYNC / THREADED — I/O only"]
+        WS[websockets]
+        REST[REST]
+        DB[SQLite]
+        PQ[Parquet I/O]
+    end
+    subgraph single["SINGLE THREAD — deterministic"]
+        LOOP["event loop → bots → allocator → risk → exec"]
+    end
+    WS -->|mpsc| LOOP
+    REST -->|mpsc| LOOP
+    LOOP -->|mpsc| DB
+    LOOP -->|mpsc| PQ
+```
+
+This is not a performance compromise, it is the point. A given sequence of
+events always produces an identical sequence of orders, so a session can be
+replayed bit-for-bit. Independently scheduled components on a work-stealing
+runtime would make interleaving nondeterministic, and live bugs would become
+unfalsifiable — you could never prove you fixed one.
+
+## The event loop
+
+```rust
+enum Event {
+    Bar(Bar),
+    Tick(Tick),
+    Signal(SignalValue),
+    Fill(Fill),
+    Timer(TimerId),
+    Command(BotCommand),
+}
+
+for event in source {          // history | live feed | merged with signals
+    log.append(&event);                              // 1. DURABLE FIRST
+    data.handle(&event);
+    for bot in bots_in_id_order(&mut bots) {         // 2. fixed iteration order
+        bot.on_event(&event);                        //    -> targets
+    }
+    allocator.scale(&mut targets);                   // 3. sleeve bounds
+    let mut orders = sizer.plan(&targets, &state);   // 4. TARGET -> ORDER  (see below)
+    risk.evaluate(&mut orders, &mut provisional);    // 5. the gate
+    log.append_orders(&orders).fsync();              // 6. DURABLE BEFORE DISPATCH
+    exec.dispatch(&orders);                          // 7. only now touch the venue
+}
+```
+
+Two orderings in that loop are load-bearing and were wrong in an earlier draft:
+
+- **`log.append` precedes `exec.dispatch`, with an fsync between.** A crash
+  between dispatching and logging leaves a live order at the venue with no
+  record of it — unrecoverable by replay, and the exact failure
+  [storage.md](storage.md) forbids. Orders are logged as intent *before* the
+  broker is called; the `ClientOrderId` in that record is what makes recovery
+  possible.
+- **Bots iterate in a fixed order** (sorted by `BotId`, stable across
+  restarts). Iteration order decides which bot hits a rate limit first and
+  which publishes a signal first; leaving it to hash order is nondeterminism.
+
+**Commands and signals are events.** An operator pausing a bot enters the same
+loop as a market tick and lands in the same log — so replaying a session
+reproduces manual interventions too. A side channel that mutates bot state from
+another thread would silently break reproducibility.
+
+### Total event order
+
+Nanosecond timestamps collide — a `Bar` and a `Timer` at the bar boundary, a
+`Command` arriving in the same nanosecond. "Timestamp order" is therefore not a
+total order, and a partial order makes determinism undefinable.
+
+The total order is `(ts_ns, kind_rank, seq)`, applied by the **same merge code
+in all three modes**:
+
+```
+kind_rank:  Fill(0) < Bar(1) < Signal(2) < Timer(3) < Command(4)
+seq:        monotonic, assigned at ingress, persisted in the log
+```
+
+`Fill` sorts first so a bot always observes its position before deciding on the
+bar that arrives at the same instant.
+
+### Replay is a fold, never a re-execution
+
+```rust
+/// TEACHES (Rust): the type system can make a whole category of mistake
+/// unreachable. In replay the engine is constructed with no `Broker` at all —
+/// not a broker that ignores writes, but `Option::None`. "Replay accidentally
+/// sent an order" is then not a bug you test for; it is code that does not
+/// compile.
+pub enum Execution { Live(Box<dyn Broker>), Replay }
+```
+
+Replay folds `Order*`, `Fill`, and `CommandApplied` events into projections. It
+**never invokes bots, the allocator, the sizer, risk, or execution.** Without
+this rule, restarting after 90 days of logged bars would re-run the pipeline and
+emit thousands of historical orders at current prices.
+
+Bot and indicator state is *not* reconstructed by re-running the loop — it is
+restored from periodic `BotSnapshot` events and warmed forward. See
+[bots.md](bots.md#restart-and-warm-up).
+
+### Target → order: the sizer
+
+The stage between the allocator and the gate, and the one an earlier draft
+omitted entirely. Six defects traced back to its absence, because this is where
+every conversion from *intent* to *executable order* belongs:
+
+```mermaid
+flowchart TB
+    T["targets<br/><i>fraction of sleeve, per bot</i>"]
+    N["net across bots<br/>+ spot clamp"]
+    D["delta vs current venue position"]
+    BP["clip to buying power<br/><i>free quote − holds − fee headroom</i>"]
+    RD["round to tick / precision<br/><i>toward reducing exposure</i>"]
+    MN["min-notional + deadband gate"]
+    O["orders"]
+    T --> N --> D --> BP --> RD --> MN --> O
+```
+
+| Stage | Rule |
+|---|---|
+| **Net** | One venue order per instrument per tick; offsetting intents cross internally |
+| **Spot clamp** | Aggregate target below zero on spot clamps to zero, `RISK.NET_SHORT_CLAMPED` |
+| **Delta** | Order size is `target − current`, never `target` |
+| **Buying power** | Clip to free quote minus holds minus fee headroom; `RISK.BUYING_POWER_CLIPPED` rather than a venue reject |
+| **Rounding** | To tick size and base precision, always *toward* reducing exposure |
+| **Deadband** | Emit only if `|delta| > max(band_bps × sleeve, min_notional)`. Without it, equity drift alone generates an order every bar — roughly 9.5%/yr in fees on a flat position |
+| **Min notional** | Below the floor, accumulate the shortfall rather than rejecting forever; `RISK.BELOW_MIN_NOTIONAL` (Info) |
+
+`band_bps` is recorded in `meta.json`; `quant compare` refuses runs that differ.
+
+The sizer is **fixed core, not a plugin.** It is where sizing lives, and sizing
+being unbypassable is the design's central claim.
+
+## The pipeline: target → order
+
+```mermaid
+flowchart LR
+    A["<b>bot</b><br/>ctx.target(0.5)<br/><i>intent only</i>"]
+    B["<b>allocator</b><br/>× sleeve<br/><i>0.5 × 0.4 equity</i>"]
+    C["<b>risk</b><br/>per-bot + global<br/><i>may reject</i>"]
+    D["<b>router</b><br/>venue by config<br/><i>bot never names it</i>"]
+    E["<b>broker</b><br/>Simulated · Coinbase"]
+    A --> B --> C --> D --> E
+```
+
+A bot expresses a *target position* and cannot place an order. Sizing, sleeve
+scaling, and risk are downstream and unbypassable. This is the single most
+important structural property: in v1, `Engine::evaluate` only ever saw LLM
+proposals while every strategy order went straight to a broker with sizing
+inlined at four separate call sites.
+
+## Backtest / paper / live parity
+
+The three modes differ in exactly two components:
+
+| | Clock | Broker | Event source |
+|---|---|---|---|
+| Backtest | `TestClock` (event-driven) | `SimulatedBroker` | Parquet replay |
+| Paper | `LiveClock` | `PaperBroker` | Live websocket |
+| Live | `LiveClock` | `CoinbaseBroker` | Live websocket |
+
+Everything else — bot script, indicators, allocator, sizer, risk, execution
+logic, event log schema — is identical. Any shortcut that makes one mode
+special becomes a place where live diverges from what was validated.
+
+**Live-only knobs are brokers, not flags.** `size_multiplier` and `dry_run` are
+otherwise a third axis of difference, and one that changes which risk branches
+fire — a strategy validated at full size and run at 0.1 exercises entirely
+different sleeve and concentration paths. Instead they wrap:
+
+```rust
+ScaledBroker  { inner: Box<dyn Broker>, multiplier: Decimal }
+DryRunBroker  { inner: Box<dyn Broker> }   // logs and acks, never sends
+```
+
+The difference stays exactly "clock + broker," and the multiplier is recorded
+in `meta.json` so `quant compare` refuses a mismatch.
+
+### Bar construction is the same code in all modes
+
+An earlier draft had backtest reading pre-aggregated Parquet bars while
+paper/live built bars locally from the trade websocket. That is a body of
+code — bucket boundaries, late and out-of-order ticks, empty bars, reconnect
+gaps — running in two of three modes and **exercised by no backtest**. It also
+makes the two series genuinely different data:
+
+> The websocket reconnects with a 5s gap at 14:59:56. The locally built 14:00
+> bar closes at 61,180 instead of the venue's official 61,204. EMA(26) has
+> infinite memory, so the error decays but never resolves — every subsequent
+> crossover is displaced. `quant compare` reports the resulting price
+> differences as *slippage*, so the paper→live gate passes or fails for the
+> wrong reason.
+
+Three rules close it:
+
+**Aggregation is a pure function in the core**, driven by event timestamps
+rather than the clock, so it is directly testable and identical everywhere:
+
+```rust
+/// TEACHES (Rust): a pure function of its inputs — no clock, no I/O, no `&mut
+/// self`. That is what makes it trivially testable and impossible to behave
+/// differently in backtest than in live. Purity is a correctness tool here,
+/// not a style preference.
+pub fn aggregate(ticks: &[Tick], tf: Timeframe) -> Vec<Bar>
+```
+
+**The venue's official candle is authoritative for indicator input.** After each
+bar closes, the official candle is fetched and compared; divergence beyond
+tolerance emits `DATA.BAR_MISMATCH` with the delta. Locally aggregated bars
+drive intrabar reaction only — never indicator state. The mismatch rate is
+recorded in `metrics.json` so it is separable from slippage.
+
+**Ticks are recorded in live and paper runs**, which enables the parity test
+below.
+
+### Verifying parity — `quant verify-parity`
+
+`quant compare` measures *outcomes* (slippage, P&L). It cannot detect the
+failure that matters most: the same script making **different decisions** in
+backtest than in live. Nothing asserted that property, so principle 2 was
+unverifiable — and an unverifiable principle is not a principle.
+
+Every run records a **decision trace**: the ordered `(bar, target)` sequence
+each bot produced. Then:
+
+```bash
+quant verify-parity <live-run>
+```
+
+replays that run's recorded ticks through `TestClock` + `SimulatedBroker` and
+**byte-diffs the target sequence** against what the live run produced. A diff,
+not a statistic:
+
+```
+$ quant verify-parity 2026-07-19T14:22-a3f9
+
+  8,760 bars · 247 decisions
+  ✓ bar sequence      identical
+  ✗ target sequence   1 divergence
+
+    bar 4,102  2023-06-14T08:00Z
+      live      target 1.0
+      replay    target 0.0
+      cause     ema_fast 61,204.11 vs 61,198.72  (DATA.BAR_MISMATCH at 07:00)
+```
+
+This is the test that makes "same code, three modes" a checked property. It
+also catches fill-timing divergence — a simulated fill arriving at the next bar
+open while a live fill arrives mid-bar changes what `ctx.position()` returns,
+and a bot branching on position would double-enter in one mode and not the
+other.
+
+### Verifying the risk gate — principle 1
+
+"Exactly one path to a broker" is a reachability property, and testing that the
+gate *works* does not test that it is the only way through. Made structural:
+
+```rust
+// engine/execution/mod.rs — the ONLY module that owns a Broker.
+pub(in crate::engine::execution) struct Executor { broker: Box<dyn Broker> }
+
+// Everything outside gets this instead — reads only, no submit.
+pub struct BrokerView<'a>(&'a dyn Broker);
+```
+
+A second call site reaching `Broker::submit` is then a **privacy error at
+compile time**, not a code-review catch. A CI grep for `\.submit\(` outside
+that module is the backstop.
+
+### Preventing lookahead
+
+- **Bots ask the clock for time; they never call `now()`.**
+- **A bot can only see data at or before the current event's timestamp.**
+
+That second rule is only sound if bar timestamps mean what the guard assumes.
+Venues (Coinbase included) key candles by **bucket start**, so a 1h bar labelled
+`14:00` passes a `ts <= now` guard at 14:00:00 while carrying the close, high,
+low, and volume for the whole 14:00–15:00 hour. A bot would decide at 14:00
+using the 14:00 close and, per the next-open fill model, transact at the 15:00
+open — the price it already used to decide.
+
+The failure is invisible: walk-forward, deflated Sharpe, and the paper-vs-backtest
+gate all pass, because the bias is in the data plumbing rather than the strategy.
+`quant compare` would report it as slippage.
+
+**So bars carry both timestamps, and the event timestamp is `ts_close`:**
+
+```rust
+pub struct Bar {
+    pub ts_open:  u64,   // bucket start — what the venue returns
+    pub ts_close: u64,   // bucket end — THE EVENT TIMESTAMP
+    pub open: Price, pub high: Price, pub low: Price, pub close: Price,
+    pub volume: Quantity,
+}
+```
+
+A test asserts that a bot handler invoked at clock `T` cannot reach any bar
+with `ts_close > T`. Joins against fills use `ts_close`.
+
+## Plugin ports
+
+```rust
+pub trait Clock: Send + Sync     { fn now_ns(&self) -> u64; }
+pub trait Indicator: Send        { fn update(&mut self, v: f64) -> Option<f64>;
+                                   fn reset(&mut self);
+                                   fn is_converged(&self) -> bool; }
+pub trait RiskCheck: Send + Sync {
+    fn applies(&self, reducing: bool) -> bool;   // exemptions are COMPUTED
+    fn check(&self, o: &Order, s: &ProvisionalState) -> Verdict;  // Allow|Reduce|Reject
+}
+
+#[async_trait] pub trait DataSource: Send + Sync {
+    fn venue(&self) -> Venue;
+    fn capabilities(&self) -> VenueCapabilities;
+    async fn candles(&self, s: &Symbol, tf: Timeframe, r: TimeRange) -> Result<Vec<Bar>>;
+    async fn subscribe(&self, s: &Symbol) -> Result<BoxStream<'static, MarketEvent>>;
+}
+
+#[async_trait] pub trait Broker: Send + Sync {
+    fn venue(&self) -> Venue;
+    async fn submit(&self, o: &Order) -> Result<VenueOrderId>;
+    async fn cancel(&self, id: &VenueOrderId) -> Result<()>;
+    async fn positions(&self) -> Result<Vec<Position>>;
+    async fn balances(&self) -> Result<Vec<Balance>>;      // incl. amount on hold
+    async fn open_orders(&self) -> Result<Vec<VenueOrder>>; // REQUIRED — see below
+    async fn cancel_all(&self, instrument: &InstrumentId) -> Result<()>;
+}
+
+#[async_trait] pub trait SignalSource: Send + Sync {
+    fn signals(&self) -> Vec<SignalSpec>;
+    async fn stream(&self) -> BoxStream<'static, SignalValue>;
+}
+
+#[async_trait] pub trait Job: Send + Sync { fn kind(&self) -> &str; async fn run(&self, p: Params, c: Ctx) -> Result<Value>; }
+#[async_trait] pub trait Notifier: Send + Sync { async fn send(&self, n: &Notification) -> Result<()>; }
+pub trait SecretStore: Send + Sync { fn get(&self, key: &str) -> Result<Option<Secret>>; }
+// Transports move bytes only. They hand the handler an AuthenticatedEnvelope
+// carrying a verified principal; the handler refuses an unauthenticated one
+// regardless of transport, so a transport plugin cannot remove auth.
+#[async_trait] pub trait ControlTransport: Send + Sync {
+    async fn serve(&self, h: Arc<CommandHandler>) -> Result<()>;
+}
+```
+
+### Deliberately not pluggable
+
+| Fixed | Why |
+|---|---|
+| Event loop and clock | Determinism and replay |
+| Order state machine | Every illegal transition allowed is a corrupted position |
+| The risk **gate** | The safety argument is "exactly one path, and it passes risk" |
+| Portfolio accounting | One definition of position and P&L, or the numbers are opinions |
+| Event log | The audit trail cannot be optional |
+
+The nuance that makes this workable: the risk *gate* is fixed, the risk
+*checks* are a plugin list. You can add a check; you cannot remove the gate.
+
+That claim only holds with three properties an earlier draft lacked — an empty
+check list returning `Allow` unconditionally is not a gate:
+
+```rust
+/// The MANDATORY prelude is compiled in, not addressable by `disable_plugin`
+/// or `set_plugin_config`. Plugin checks append to it, never replace it.
+fn mandatory() -> Vec<Box<dyn RiskCheck>> {
+    vec![KillSwitch, DailyLoss, GlobalConcentration, SleeveCap, SpotClamp,
+         OrderStateMachine]
+}
+
+pub fn evaluate(
+    orders: &mut [Order],
+    provisional: &mut ProvisionalState,   // 1. MUTATES between orders
+    plugins: &[Box<dyn RiskCheck>],
+) -> Vec<Verdict> {
+    let checks = mandatory().into_iter().chain(plugins.iter().cloned());
+    orders.iter().map(|o| {
+        let reducing = provisional.would_reduce_exposure(o);   // 2. computed, not named
+        for c in &checks {
+            if c.applies(reducing) {
+                match c.check(o, provisional) {
+                    Verdict::Reject(r) => return Verdict::Reject(r),
+                    Verdict::Reduce(q) => { /* monotonic, never sign-flipping */ }
+                    Verdict::Allow => {}
+                }
+            }
+        }
+        provisional.apply(o);              // 3. next order sees this one
+        Verdict::Allow
+    }).collect()
+}
+```
+
+1. **A mandatory prelude.** `RiskCheck` is a plugin port, and plugins are
+   disableable over the API — so without a compiled-in set, `disable_plugin` on
+   the concentration check silently empties the gate. `disable_plugin` refuses
+   `kind: RiskCheck` outright, and a startup assertion verifies the mandatory
+   set is non-empty.
+2. **Exemptions are computed, not named.** There is no "`flatten` is exempt"
+   rule. A check declares whether it applies to exposure-*reducing* orders, and
+   reducing is `|position_after| < |position_before|` **evaluated after
+   netting** — not inferred from the command verb. Under netting, flattening a
+   short-notional bot *buys*, so a name-based carve-out would let the kill
+   switch be bypassed by the one command guaranteed to be used during an
+   incident. It also fixes the converse: `set_target 0.0` on the operator bot
+   is reducing and now passes, where a name-based rule would have blocked it.
+3. **Provisional state mutates between orders in a tick.** Two bots each adding
+   12% BTC against a frozen snapshot showing 10% both compute "22%, under the
+   30% cap" and land at 34%. Exposure counts filled positions *plus* working
+   orders *plus* resting protective orders.
+
+The batch is evaluated in a deterministic order — exposure-reducing first, then
+by `BotId` — so *which* order gets rejected is replayable.
+
+## Registration
+
+Compile-time via [`inventory`](https://docs.rs/inventory). A plugin
+self-registers where it is defined — no central match statement, no dynamic
+loading, no ABI problem, full type safety.
+
+```rust
+inventory::submit! {
+    IndicatorPlugin { name: "ema", build: |p| Box::new(Ema::new(p.period)) }
+}
+```
+
+Rust has no stable ABI, so "plugin" means a compiled-in trait impl in a
+registry. Adding a venue is a module plus a registration plus a rebuild.
+
+## Core types
+
+- **Fixed-point `Price`/`Quantity`** with per-instrument precision. Never floats
+  for money — accumulated error produces orders venues reject on tick size.
+- **Typed IDs**: `BotId`, `InstrumentId`, `ClientOrderId`, `VenueOrderId`. The
+  client/venue split is what makes retries idempotent.
+- **Nanosecond `u64` timestamps**, UTC.
+
+### Order state machine
+
+FIX-derived — decades of edge cases, free. Illegal transitions are rejected,
+not silently applied.
+
+```mermaid
+stateDiagram-v2
+    [*] --> New
+    New --> PendingNew : submitted
+    PendingNew --> Accepted : venue ack
+    PendingNew --> Rejected : venue reject
+    Accepted --> PartiallyFilled : partial fill
+    PartiallyFilled --> PartiallyFilled : more fills
+    PartiallyFilled --> Filled : complete
+    Accepted --> Filled : complete fill
+    Accepted --> Canceled : cancel ack
+    PartiallyFilled --> Canceled : cancel ack
+    Accepted --> Expired : TIF elapsed
+    Filled --> [*]
+    Canceled --> [*]
+    Rejected --> [*]
+    Expired --> [*]
+```
+
+## Crash-only
+
+The process is designed to be killed, not shut down gracefully. On restart it
+replays the event log to rebuild state, then reconciles against the venue.
+
+### Reconcile orders *before* positions
+
+`open_orders()` is not optional, because on spot a resting protective order
+**holds the base balance** — those coins are not sellable by another order.
+
+> `btc_sma` is long 0.4 BTC behind an engine-placed stop-limit sell at 58,000.
+> Volatility spikes, the operator runs `quant cmd flatten --all`, and the market
+> sell is rejected: `INSUFFICIENT_FUNDS`, because all 0.4 BTC is on hold. The
+> kill switch failed at the exact moment it existed for.
+
+A second failure needs the same fix: crash after the venue accepts a stop but
+before its `VenueOrderId` is logged. Positions reconcile clean, everything looks
+healthy, and the engine cannot see the orphan — so it places a *second* stop.
+Price hits 58,000 and one of them liquidates another bot's sleeve.
+
+So startup reconciles in order:
+
+1. **`open_orders()`** — adopt every order matching a known `ClientOrderId`,
+   cancel every unknown one before anything else runs
+2. **`positions()` / `balances()`** — compare against replayed state
+3. Only then accept new orders
+
+`flatten` is likewise two-phase: **cancel-all with acknowledgement** (including
+protective orders) → verify free balance → market out. Protective orders carry
+a `ClientOrderId` derived deterministically from `(bot_id, position_epoch)`, so
+re-placing after a crash is idempotent rather than additive.
+
+### Spot has balances, not positions
+
+Coinbase spot reports balances. If the account also holds coins you did not put
+there, naive reconciliation is unusable in both directions: it either halts
+forever on a mismatch that is not an error, or — far worse — treats the balance
+as the bot's position and `flatten --all` sells your long-term holdings and
+books them as bot P&L.
+
+A **`managed_baseline`** per asset is snapshotted when the venue is armed and
+persisted in the event log. Reconciliation compares `venue_balance − baseline`
+against internal position, and flatten means "trade down to baseline," never
+"sell the balance." Changing the baseline is an explicit operator command with
+its own event.
+
+### Reconciliation writes to the log
+
+State is a projection of the log — but a stop that triggered while the process
+was dead produces a fill that is in *no* event. Without recording it, state is
+really a projection of `log ⋈ venue`, replay is not exact, and the verification
+test "replay reproduces final state" passes only when reconciliation was a
+no-op. **The test would be green exactly when the failure it should catch is
+absent.**
+
+So reconciliation appends `ExternalFill` / `PositionAdjusted` events carrying
+the venue snapshot *before* halting. State is then genuinely `f(log)`, replay is
+exact, and an operator accepting the venue's number is itself an auditable
+`reconcile_accept` command — which is also the documented exit from
+`VENUE.RECONCILE_MISMATCH`, a state that otherwise has no way out.
+
+### One engine per account
+
+The global risk tier is only global within a process. Two `quant` processes
+against one API key each enforce "max 30% of equity in one instrument" against
+their own projection, and the account sits at 60% — reintroducing at the process
+level exactly the composition failure sleeves exist to prevent.
+
+An **exclusive advisory lock on `state.db`** is acquired before any broker is
+constructed; a second instance refuses to start with `LIVE.INSTANCE_LOCKED`.
+Backtest and foretest runs use run-scoped databases and are unaffected.
+
+## Layout
+
+Start as **one crate with modules**. v1's 24 crates were the disease, not the
+cure — split a module out when compile time or genuine reuse demands it.
+
+```
+src/
+  core/     types, Event, ports, Secret
+  data/     Parquet catalog, DataFusion, indicators
+  venues/   coinbase: REST, websocket, HMAC, broker
+  engine/   event loop, clock, allocator, risk, portfolio, execution
+  script/   Rhai host API, bot runtime
+  store/    SQLite event log + projections
+  server/   axum control plane, supervisor, job runner
+  cli/      quant binary
+```
+
+## A note on traits and timing
+
+v1 defined `MarketData` with two implementors, and the MCP one was never
+called — the trait existed to have a second implementor rather than because two
+callers needed to vary. Write the Coinbase adapter concretely, add a second
+venue, and let the trait shape fall out of what the two genuinely share. Venues
+differ in pagination, timeframe menus, symbol formats, tick sizes, and auth in
+ways that are hard to guess in advance.

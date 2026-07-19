@@ -1,0 +1,292 @@
+# Status codes & lifecycles
+
+> Status: design. See [index.md](index.md).
+
+Every state a bot or job can be in, and every reason an action can be refused,
+is a stable machine-readable code. This is what makes alerting policy a lookup
+instead of a regex over log strings, and what makes the audit log queryable.
+
+## Bot lifecycle
+
+A finite state machine, same discipline as the FIX-style order state machine.
+Illegal transitions are rejected rather than silently corrupting state.
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> VALIDATING
+    VALIDATING --> REJECTED : validation failed
+    VALIDATING --> WARMING : ok
+    WARMING --> RUNNING : indicators warm
+    WARMING --> FAILED : script error
+    RUNNING --> PAUSED : pause
+    PAUSED --> RUNNING : resume
+    RUNNING --> WARMING : param change (re-warm)
+    PAUSED --> WARMING : param change (re-warm)
+    RUNNING --> FLATTENING : flatten / stop
+    PAUSED --> FLATTENING : flatten / stop
+    RUNNING --> FAILED : script error / timeout
+    FAILED --> FLATTENING : auto-flatten sleeve
+    FLATTENING --> STOPPED : positions closed
+    REJECTED --> [*]
+    STOPPED --> [*]
+```
+
+| State | Meaning |
+|---|---|
+| `PENDING` | Submitted, queued for validation |
+| `VALIDATING` | Compiling script, checking config, data, signals, cycles |
+| `REJECTED` | Failed validation — never ran, terminal |
+| `WARMING` | Loading history, warming indicators; not yet trading |
+| `RUNNING` | Active |
+| `PAUSED` | No new entries; still manages open positions |
+| `FLATTENING` | Closing positions |
+| `FAILED` | Error; sleeve auto-flattened |
+| `STOPPED` | Clean stop, no positions, terminal |
+
+**Policy:** failures escalate rather than liquidating on first offence. A first
+`SCRIPT.TIMEOUT` moves the bot to `PAUSED` with its position and protective
+orders intact; repeated timeouts, or any failure while the position is
+*unprotected*, go to `FAILED` + flatten. `SCRIPT.RUNTIME_ERROR` and
+`SCRIPT.OPERATION_LIMIT` flatten immediately — those are structural breakage,
+not slowness. See [bots.md](bots.md#lifecycle-and-isolation).
+
+## Job lifecycle
+
+Jobs are finite, report progress, and produce a result — unlike bots, which are
+long-lived and hold positions.
+
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED
+    QUEUED --> RUNNING : slot available
+    QUEUED --> CANCELLED : cancelled before start
+    RUNNING --> SUCCEEDED : complete
+    RUNNING --> PARTIAL : incomplete but usable
+    RUNNING --> FAILED : error
+    RUNNING --> CANCELLED : cancelled
+    SUCCEEDED --> [*]
+    PARTIAL --> [*]
+    FAILED --> [*]
+    CANCELLED --> [*]
+```
+
+| State | Meaning |
+|---|---|
+| `QUEUED` | Accepted, awaiting a runner slot |
+| `RUNNING` | Executing; reports `progress` (0.0–1.0) and a message |
+| `SUCCEEDED` | Completed, result available |
+| `PARTIAL` | Completed with gaps — e.g. backfill got 2020–2023 but the venue has no 2019 data. **Usable, but the caller must know.** |
+| `FAILED` | Terminal error, result unusable |
+| `CANCELLED` | Stopped by operator |
+
+`PARTIAL` matters: a backfill that silently returns less than requested is how
+you end up backtesting three years while believing you tested five.
+
+## Code format
+
+Namespaced strings, not numerics — readable in logs, self-documenting, no
+central registry needed to avoid collisions.
+
+```
+NAMESPACE.SPECIFIC_REASON
+```
+
+### Metadata drives behavior
+
+```rust
+pub struct StatusSpec {
+    pub code:      &'static str,
+    pub severity:  Severity,     // Info | Warn | Error | Critical
+    pub retryable: bool,
+    pub halts_bot: bool,
+}
+```
+
+Alerting, retry, and halt behavior are derived from the code rather than
+hand-coded at each call site. Adding a code means declaring its policy once.
+
+## Catalogue
+
+### `VALIDATION.*` — submission-time, bot never runs
+
+| Code | Meaning |
+|---|---|
+| `VALIDATION.SCRIPT_COMPILE_ERROR` | Rhai failed to compile |
+| `VALIDATION.MISSING_HANDLER` | No `config()` or `on_bar()` |
+| `VALIDATION.BAD_CONFIG` | Config does not match schema |
+| `VALIDATION.UNKNOWN_INSTRUMENT` | Instrument not offered by the venue |
+| `VALIDATION.UNSUPPORTED_TIMEFRAME` | Venue capability mismatch |
+| `VALIDATION.UNKNOWN_SIGNAL` | Subscribed signal not registered |
+| `VALIDATION.INSUFFICIENT_HISTORY` | Not enough data to backtest |
+| `VALIDATION.CYCLE_DETECTED` | Publish/subscribe graph is cyclic |
+| `VALIDATION.ALLOCATION_EXCEEDED` | Sleeves would sum above `1 − fee_headroom` |
+| `VALIDATION.SLEEVE_EXCEEDS_GLOBAL_CAP` | Sleeve > global concentration cap; bot could never fill |
+| `VALIDATION.DUPLICATE_NAME` | Bot name already exists |
+
+### `RISK.*` — order refused by the gate
+
+| Code | Severity | Halts |
+|---|---|---|
+| `RISK.ORDER_NOTIONAL_EXCEEDED` | Warn | no |
+| `RISK.SLEEVE_EXCEEDED` | Warn | no |
+| `RISK.GLOBAL_CONCENTRATION` | Warn | no |
+| `RISK.PRICE_COLLAR` | Warn | no |
+| `RISK.RATE_LIMIT` | Warn | no |
+| `RISK.NET_SHORT_CLAMPED` | Warn | no |
+| `RISK.BUYING_POWER_CLIPPED` | Warn | no |
+| `RISK.BELOW_MIN_NOTIONAL` | Info | no |
+| `RISK.DAILY_LOSS_HALT` | **Critical** | **all bots** |
+| `RISK.KILL_SWITCH` | Critical | all bots |
+
+Checks in the **mandatory prelude** — kill switch, daily loss, global
+concentration, sleeve cap, spot clamp, order state machine — are compiled in and
+cannot be disabled or reconfigured via `disable_plugin` or
+`set_plugin_config`. Plugin checks append to that set; they never replace it.
+`disable_plugin` refuses `kind: RiskCheck` outright, and a startup assertion
+verifies the mandatory set is non-empty.
+
+### `SCRIPT.*` — bot runtime failure
+
+| Code | Meaning |
+|---|---|
+| `SCRIPT.RUNTIME_ERROR` | Uncaught error in a handler |
+| `SCRIPT.TIMEOUT` | Handler exceeded its time budget |
+| `SCRIPT.OPERATION_LIMIT` | Rhai operation cap hit — likely a runaway loop |
+| `SCRIPT.BAD_TARGET` | `target()` non-finite (NaN/inf) or outside `[-1, 1]` |
+
+`RUNTIME_ERROR`, `OPERATION_LIMIT`, and `BAD_TARGET` flatten immediately.
+`TIMEOUT` escalates — see the policy above.
+
+**`BAD_TARGET` checks `is_finite()` before the range test.** Every IEEE-754
+comparison with NaN is false, so a naive `x > 1.0 || x < -1.0` passes NaN
+straight through to the allocator.
+
+### `JOB.*`
+
+| Code | Retryable | Meaning |
+|---|---|---|
+| `JOB.UNKNOWN_TYPE` | no | Not a registered job type |
+| `JOB.BAD_PARAMS` | no | Parameters failed schema validation |
+| `JOB.ALREADY_RUNNING` | no | Identical job in flight — deduped |
+| `JOB.TIMEOUT` | yes | Exceeded its time budget |
+| `JOB.CANCELLED` | no | Stopped by operator |
+| `JOB.UPSTREAM_FAILED` | yes | Venue unavailable mid-backfill |
+| `JOB.PARTIAL_RANGE` | no | Completed, but venue had no data for part of the range |
+| `JOB.NO_DATA` | no | Requested range returned nothing |
+| `JOB.INSUFFICIENT_HISTORY` | no | Backtest requested beyond available data |
+
+### `VENUE.*` — external
+
+| Code | Retryable |
+|---|---|
+| `VENUE.UNAVAILABLE` | yes |
+| `VENUE.RATE_LIMITED` | yes |
+| `VENUE.AUTH_FAILED` | no — halts trading, alerts |
+| `VENUE.REJECTED` | no |
+| `VENUE.INSUFFICIENT_FUNDS` | no |
+| `VENUE.RECONCILE_MISMATCH` | no — **Critical**, halts new orders |
+
+### `DATA.*`
+
+| Code | Meaning |
+|---|---|
+| `DATA.STALE_FEED` | No tick within the expected interval |
+| `DATA.GAP_DETECTED` | Missing bars in the catalog |
+| `DATA.BAD_OHLC` | e.g. `high < close` |
+| `DATA.SIGNAL_STALE` | Subscribed signal past its freshness budget |
+| `DATA.WARMUP_DIVERGENCE` | Snapshot and re-warmed indicator state disagree |
+| `DATA.BAR_MISMATCH` | Locally aggregated bar differs from the venue's official candle |
+| `DATA.PARITY_DIVERGENCE` | Replay produced a different target sequence than the live run |
+| `DATA.SNAPSHOT_MISMATCH` | Snapshot disagrees with replay-from-genesis — **Critical**, blocks truncation |
+
+### `COMMAND.*`
+
+| Code | Meaning |
+|---|---|
+| `COMMAND.UNKNOWN_ACTION` | Not a registered action |
+| `COMMAND.NO_MATCH` | Selector matched zero targets |
+| `COMMAND.INVALID_STATE` | e.g. resume on a `FAILED` bot |
+| `COMMAND.NOT_ACCEPTED` | Script declares no matching `on_command` |
+| `COMMAND.DUPLICATE` | Idempotency key already applied |
+
+### `SECRET.*`
+
+| Code | Meaning |
+|---|---|
+| `SECRET.NOT_FOUND` | No such secret name |
+| `SECRET.TEST_FAILED` | Credential rejected by the venue |
+| `SECRET.IN_USE` | Delete refused — a running bot depends on it |
+
+### `LIVE.*`
+
+| Code | Meaning |
+|---|---|
+| `LIVE.INSTANCE_LOCKED` | Another engine holds the `state.db` lock — one engine per account |
+| `LIVE.NOT_ENABLED` | `live.enabled` is false |
+| `LIVE.KILL_SWITCH_ENGAGED` | Kill switch must be explicitly disengaged |
+| `LIVE.GATES_NOT_CLEARED` | Config has not passed its promotion gates |
+| `LIVE.NO_CREDENTIALS` | Venue credentials absent or untested |
+
+### `PLUGIN.*`
+
+| Code | Meaning |
+|---|---|
+| `PLUGIN.NOT_FOUND` | No such plugin registered |
+| `PLUGIN.BAD_CONFIG` | Value failed the declared field schema |
+| `PLUGIN.MISSING_REQUIRED` | A required field is unset |
+| `PLUGIN.UNKNOWN_FIELD` | Field not in the plugin's schema |
+| `PLUGIN.TEST_FAILED` | Config valid, but connectivity check failed |
+| `PLUGIN.IN_USE` | Disable refused — running bots depend on it (use `force`) |
+| `PLUGIN.RESTART_REQUIRED` | Applied, but a field with `apply: Restart` changed |
+
+## Rejection payload
+
+Never a bare string. Always code + message + context:
+
+```json
+{
+  "code": "RISK.GLOBAL_CONCENTRATION",
+  "message": "order would put BTC-USD at 34% of equity, limit 30%",
+  "context": {
+    "bot": "btc_sma",
+    "instrument": "BTC-USD",
+    "current": 0.28,
+    "would_be": 0.34,
+    "limit": 0.30
+  }
+}
+```
+
+The context object is what makes a rejection actionable without opening the
+source.
+
+## HTTP status vs domain status
+
+Do not conflate them.
+
+| Situation | HTTP | Body |
+|---|---|---|
+| Command processed, action refused | `200` | domain code |
+| Bot submission refused at validation | `200` | `VALIDATION.*` code |
+| Bot name already exists | `409` | `VALIDATION.DUPLICATE_NAME` |
+| Bulk command, mixed outcomes | `207` | per-item codes |
+| Malformed request, bad JSON, unknown field | `400` | — |
+| Missing or invalid auth token | `401` | — |
+| Bot or job not found | `404` | — |
+| Duplicate idempotency key | `200` | original result, `COMMAND.DUPLICATE` |
+| Internal failure | `500` | — |
+
+A correctly processed refusal is a success at the transport layer. The request
+worked; the answer was no.
+
+## Why this pays off
+
+- **Alerting is a lookup, not a regex.** `VENUE.UNAVAILABLE` retries silently;
+  `RISK.DAILY_LOSS_HALT` pages you; `SCRIPT.RUNTIME_ERROR` waits until morning.
+- **The audit log becomes queryable.** "How often did risk reject this bot last
+  month, and why?" is a SQL query because codes are structured.
+- **Retryability is a property of the code**, declared once rather than
+  re-decided at each call site.
+- **Enumerating the codes forces you to enumerate the failure modes**, which is
+  most of the value before a line is written.
