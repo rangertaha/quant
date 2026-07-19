@@ -3,19 +3,25 @@
 # Targets are self-documenting: any target with a `## ...` comment shows up in
 # `make help` (the default). Add a new target + `## description` and it appears
 # automatically. Run `make` or `make help` to list everything.
+#
+# NOTE: v2 is at the design stage — see PLAN.md and docs/. The `docs-*` targets
+# work today. The cargo targets run against whatever is in the tree; the v2
+# implementation starts at M0 (see docs/roadmap.md).
 
-# Use bash and fail fast on errors / unset vars / failed pipes.
 SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 
-# The crate that builds the `quant` binary.
-BIN := quant-cli
 CARGO ?= cargo
 
-# Default symbol/strategy for the run-* convenience targets (override on the CLI,
-# e.g. `make backtest STRATEGY=combo SYMBOL=ETH-USD`).
-SYMBOL   ?= BTC-USD
-STRATEGY ?= sma-cross
+# Defaults for the run-* convenience targets. Override on the CLI, e.g.
+#   make backtest BOT=strategies/eth_mr.rhai FROM=2022-01-01
+SYMBOL ?= BTC-USD
+TF     ?= 1h
+FROM   ?= 2023-01-01
+TO     ?= 2024-01-01
+BOT    ?= strategies/btc_sma.rhai
+
+DOCS := $(wildcard docs/*.md) PLAN.md
 
 .DEFAULT_GOAL := help
 
@@ -24,11 +30,11 @@ STRATEGY ?= sma-cross
 # ---------------------------------------------------------------------------
 
 .PHONY: build
-build: ## Compile the whole workspace (debug)
+build: ## Compile the workspace (debug)
 	$(CARGO) build --workspace
 
 .PHONY: release
-release: ## Compile the workspace optimized (release)
+release: ## Compile the workspace optimized
 	$(CARGO) build --workspace --release
 
 .PHONY: test
@@ -47,63 +53,124 @@ fmt-check: ## Check formatting without modifying files
 clippy: ## Lint with clippy, denying all warnings
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
+.PHONY: audit
+audit: ## Check dependencies for known vulnerabilities
+	$(CARGO) audit
+
+.PHONY: doc
+doc: ## Build and open the rustdoc API docs
+	$(CARGO) doc --workspace --no-deps --open
+
 .PHONY: check
-check: fmt-check clippy test ## Run the full local gate: fmt + clippy + test
+check: fmt-check clippy test docs-check ## Full local gate: fmt + clippy + test + docs
 
 .PHONY: ci
 ci: check ## Alias for `check` — what CI runs
 
-.PHONY: doc
-doc: ## Build and open the API docs (rustdoc)
-	$(CARGO) doc --workspace --no-deps --open
+# ---------------------------------------------------------------------------
+# Documentation consistency — these run today, no code required
+# ---------------------------------------------------------------------------
 
-.PHONY: llama
-llama: ## Compile-check the embedded GGUF Llama backend (needs cmake/clang)
-	$(CARGO) check -p $(BIN) --features llama
+.PHONY: docs-check
+docs-check: docs-fences docs-codes docs-links docs-stale ## All documentation checks
+	@echo "docs: ok"
+
+.PHONY: docs-fences
+docs-fences: ## Every ``` fence is closed
+	@fail=0; for f in $(DOCS); do \
+	  n=$$(grep -c '^```' "$$f" || true); \
+	  if [ $$((n % 2)) -ne 0 ]; then echo "  unbalanced fences: $$f"; fail=1; fi; \
+	done; [ $$fail -eq 0 ] || { echo "docs-fences: FAIL"; exit 1; }
+
+.PHONY: docs-codes
+docs-codes: ## Every referenced status code exists in the catalogue
+	@grep -ohE '`(VALIDATION|RISK|SCRIPT|JOB|VENUE|DATA|COMMAND|SECRET|PLUGIN|LIVE)\.[A-Z_]+`' \
+	   $(DOCS) | tr -d '`' | sort -u > /tmp/quant-used.txt; \
+	 grep -ohE '^\| `(VALIDATION|RISK|SCRIPT|JOB|VENUE|DATA|COMMAND|SECRET|PLUGIN|LIVE)\.[A-Z_]+`' \
+	   docs/status-codes.md | tr -d '|` ' | sort -u > /tmp/quant-cat.txt; \
+	 orphans=$$(comm -23 /tmp/quant-used.txt /tmp/quant-cat.txt); \
+	 if [ -n "$$orphans" ]; then \
+	   echo "  referenced but not in docs/status-codes.md:"; \
+	   echo "$$orphans" | sed 's/^/    /'; echo "docs-codes: FAIL"; exit 1; \
+	 fi
+
+.PHONY: docs-links
+docs-links: ## Internal doc links resolve
+	@fail=0; for l in $$(grep -ohE '\]\([a-z0-9-]+\.md' docs/*.md | tr -d '](' | sort -u); do \
+	  [ -f "docs/$$l" ] || { echo "  broken link: docs/$$l"; fail=1; }; \
+	done; [ $$fail -eq 0 ] || { echo "docs-links: FAIL"; exit 1; }
+
+.PHONY: docs-stale
+docs-stale: ## No references to renamed or removed surfaces
+	@fail=0; \
+	for pat in '\-\-mode ' 'quant data ' 'PUT /plugins' 'date_trunc' 'bot submit'; do \
+	  if grep -rn "$$pat" $(DOCS) >/dev/null 2>&1; then \
+	    echo "  stale reference '$$pat':"; grep -rn "$$pat" $(DOCS) | sed 's/^/    /'; fail=1; \
+	  fi; \
+	done; [ $$fail -eq 0 ] || { echo "docs-stale: FAIL"; exit 1; }
+
+.PHONY: docs-stats
+docs-stats: ## Line and diagram counts per document
+	@printf "%-24s %6s %6s\n" DOCUMENT LINES DIAGRAMS; \
+	for f in $(DOCS); do \
+	  printf "%-24s %6s %6s\n" "$$f" \
+	    "$$(wc -l < $$f)" "$$(grep -c '^```mermaid' $$f || true)"; \
+	done
 
 # ---------------------------------------------------------------------------
-# Run the `quant` binary
+# Run the `quant` binary — the promotion ladder (docs/cli.md)
 # ---------------------------------------------------------------------------
 
 .PHONY: run
-run: ## Print CLI help (pass args with `make run ARGS="agent --symbol BTC-USD"`)
-	$(CARGO) run -q -p $(BIN) -- $(ARGS)
+run: ## Run the CLI (pass args: make run ARGS="bot list")
+	$(CARGO) run -q -- $(ARGS)
 
-.PHONY: strategies
-strategies: ## List available strategies
-	$(CARGO) run -q -p $(BIN) -- strategies
+.PHONY: backfill
+backfill: ## Backfill candles (SYMBOL= TF= FROM= TO=)
+	$(CARGO) run -q -- backfill $(SYMBOL) --tf $(TF) --from $(FROM) --to $(TO)
 
-.PHONY: indicators
-indicators: ## List available technical-analysis indicators
-	$(CARGO) run -q -p $(BIN) -- indicators
+.PHONY: verify
+verify: ## Check the catalogue for gaps, duplicates, bad OHLC
+	$(CARGO) run -q -- backfill verify
+
+.PHONY: validate
+validate: ## Validate a bot without running it (BOT=)
+	$(CARGO) run -q -- validate $(BOT)
 
 .PHONY: backtest
-backtest: ## Backtest a strategy offline (STRATEGY=, SYMBOL=)
-	$(CARGO) run -q -p $(BIN) -- backtest --strategy $(STRATEGY)
+backtest: ## Backtest in-sample (BOT= FROM= TO=)
+	$(CARGO) run -q -- backtest $(BOT) --from $(FROM) --to $(TO)
 
-.PHONY: ingest
-ingest: ## Backfill real Coinbase candles into the store (SYMBOL=)
-	$(CARGO) run -q -p $(BIN) -- ingest --symbol $(SYMBOL)
+.PHONY: foretest
+foretest: ## Backtest on held-out data (BOT= FROM= TO=)
+	$(CARGO) run -q -- foretest $(BOT) --from $(FROM) --to $(TO)
 
-.PHONY: agent
-agent: ## Have the agent reason about a symbol and propose a trade (SYMBOL=)
-	$(CARGO) run -q -p $(BIN) -- agent --symbol $(SYMBOL)
+.PHONY: paper
+paper: ## Paper-trade on the live feed (BOT=)
+	$(CARGO) run -q -- paper $(BOT)
 
 .PHONY: serve
-serve: ## Start the HTTP API (http://127.0.0.1:8088/api ; SSE at /api/events)
-	$(CARGO) run -q -p $(BIN) -- serve
+serve: ## Start the control-plane server
+	$(CARGO) run -q -- server start
 
-.PHONY: config
-config: ## Print the resolved (layered) configuration
-	$(CARGO) run -q -p $(BIN) -- config
+.PHONY: config-path
+config-path: ## Print every resolved config and data location
+	$(CARGO) run -q -- config path
+
+# `live` is deliberately absent. Trading real money is not a make target —
+# it confirms interactively and must be typed on purpose. See docs/cli.md.
 
 # ---------------------------------------------------------------------------
 # Housekeeping
 # ---------------------------------------------------------------------------
 
 .PHONY: clean
-clean: ## Remove build artifacts (target/)
+clean: ## Remove build artifacts
 	$(CARGO) clean
+
+.PHONY: clean-runs
+clean-runs: ## Delete local run artifacts (runs/)
+	rm -rf runs/
 
 .PHONY: help
 help: ## Show this help

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: ["**"]
   pull_request:
 
 env:
@@ -10,6 +10,17 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # Runs today — v2 is at the design stage, and these checks keep the
+  # specification internally consistent. See docs/index.md.
+  docs:
+    name: docs consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fences, status codes, links, stale references
+        run: make docs-check
+
   check:
     name: fmt · clippy · test
     runs-on: ubuntu-latest
@@ -31,23 +42,5 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        # Network/live tests are #[ignore]d, so the suite runs offline.
+        # Network and live-venue tests are #[ignore]d, so the suite runs offline.
         run: cargo test --workspace
-
-  llama-feature:
-    name: build (embedded GGUF llama)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install llama.cpp build deps
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
-
-      - name: Check the optional llama feature compiles
-        run: cargo check -p quant-cli --features llama

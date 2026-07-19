@@ -34,6 +34,22 @@ services.
 The full plan, including the v1 post-mortem that motivates these choices, is
 in [../PLAN.md](../PLAN.md).
 
+## Keeping these documents honest
+
+`make docs-check` runs four checks, and CI runs them too:
+
+| Check | Verifies |
+|---|---|
+| `docs-fences` | Every ` ``` ` fence is closed |
+| `docs-codes` | Every referenced `NAMESPACE.CODE` exists in [status-codes.md](status-codes.md) |
+| `docs-links` | Every internal `.md` link resolves |
+| `docs-stale` | No references to renamed or removed surfaces |
+
+`docs-codes` and `docs-stale` earn their place: a design this size drifts, and
+both caught real inconsistencies during the audit — a status code referenced
+but never catalogued, and endpoints that survived a rename in one document but
+not another.
+
 ## The one-paragraph version
 
 A single process runs an event loop on one thread. Market data, signals, fills,
