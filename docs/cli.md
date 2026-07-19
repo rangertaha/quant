@@ -1,6 +1,47 @@
 # CLI
 
-> Status: design. See [index.md](index.md).
+> **Status: mostly design.** Five commands are implemented; the rest of this
+> document is the target surface. See [index.md](index.md).
+
+## What is implemented
+
+This is the entire real surface today, verified against `quant --help`:
+
+```bash
+quant backfill run <SYMBOL> [--tf --from --to]   # fetch candles
+quant backfill status                            # what is stored, and where
+quant backfill verify                            # gaps, duplicates, bad OHLC
+quant backfill bars --sql "<DataFusion SQL>"     # query stored bars
+
+quant backtest <SYMBOL> [--tf --from --to --bot --fast --slow
+                         --cash --fee-bps --slippage-bps]
+
+quant paper <SYMBOL> --bot <script> [--tf --bars --record <file>]
+
+quant verify-parity --ticks <file> --bot <script> [--symbol --tf]
+
+quant serve [--bind --bot name=script.rhai:sleeve --equity]
+```
+
+The only global flag is `--data-dir` (env `QUANT_DATA_DIR`). Also read:
+`QUANT_LOG`, `QUANT_TOKEN`. `--from`/`--to` accept absolute dates and relative
+offsets like `2y` or `30d` — but **not** `last-monday`, which appears later in
+this document.
+
+Two divergences from what follows: fetching requires the `run` subcommand
+(`quant backfill run BTC-USD`, not `quant backfill BTC-USD`), and `paper` takes
+an instrument with `--bot`, not a bare script path. `gaps` is reserved but
+unimplemented.
+
+**Everything below this section is unimplemented** unless it appears above:
+the promotion ladder (`validate`, `foretest`, `live`), every management noun
+(`bot`, `run`, `ctl`, `plugin`, `secret`, `config`, `venue`, `position`,
+`order`, `job`, `events`, `risk`, `reconcile`, `account`), the emergency verbs
+(`flatten`, `kill`, `panic`), `top`, `compare`, bare `quant` as a dashboard,
+and every global flag other than `--data-dir`. It is retained as the design
+target, not as documentation of behaviour.
+
+---
 
 CLI nouns mirror API routes, so the two surfaces teach each other:
 `/bots` ↔ `quant bot`, `/secrets` ↔ `quant secret`, `/commands` ↔ `quant ctl`.
@@ -342,8 +383,11 @@ The payoff for the status-code catalogue: scripts branch on *why*.
 | `20` | `RISK.*` — refused by the gate |
 | `30` | `VENUE.*` — external (check `retryable`) |
 | `40` | `LIVE.*` — a live-trading gate blocked it |
-| `41` | Auth failure |
-| `50` | `COMMAND.NO_MATCH` — selector matched nothing |
+| `41` | Auth failure — *not yet mapped* |
+| `50` | `COMMAND.NO_MATCH` — selector matched nothing — *not yet mapped* |
+
+`0`, `10`, `20`, `30`, `40` are implemented in `src/core/error.rs`; everything
+else currently exits `1`, except usage errors, where `2` comes from clap.
 
 ```bash
 quant ctl flatten --all || case $? in
@@ -518,6 +562,13 @@ will do.
 
 Both reach the same `run()` below, and a test proves it, so the two forms cannot
 fork the pipeline.
+
+> **Not implemented.** The real entry point is
+> `backtest::run(&[Bar], &mut dyn Strategy, &BacktestConfig) -> Result<BacktestResult>`
+> — no clock or broker injection, no `RunId`. `quant paper` runs its own inline
+> loop and does *not* call it, so the "all verbs reach one function" invariant
+> is currently unenforced. Collapsing these two paths is the work that makes the
+> signature below real.
 
 ```rust
 /// TEACHES (Rust): every ladder verb builds the same call. The trait objects

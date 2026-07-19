@@ -1,6 +1,10 @@
 # Architecture
 
-> Status: design. See [index.md](index.md).
+> **Status: mixed.** The principles here hold and the module boundaries are
+> real, but many signatures below are still the *designed* shape rather than
+> the built one. Divergences are flagged inline with a blockquote; the largest
+> are collected under [Where the code differs](#where-the-code-differs).
+> See [index.md](index.md).
 
 ## The shape
 
@@ -201,6 +205,41 @@ important structural property: in v1, `Engine::evaluate` only ever saw LLM
 proposals while every strategy order went straight to a broker with sizing
 inlined at four separate call sites.
 
+The same path over time, for one bar — note where an intent can quietly become
+*nothing* (deadband) or a hard *stop* (risk reject):
+
+```mermaid
+sequenceDiagram
+    participant Bar
+    participant Bot as Bot (Rhai)
+    participant Alloc as Allocator
+    participant Sizer
+    participant Risk as Risk gate
+    participant Router as BrokerRouter
+    participant Broker
+
+    Bar->>Bot: on_bar(ctx) — indicators + close
+    Bot-->>Alloc: target 0.5 (intent, not an order)
+    Alloc->>Sizer: 0.5 × sleeve → target notional
+    Note over Sizer: net → delta → buying power →<br/>round → deadband → min-notional
+    alt delta within deadband
+        Sizer-->>Bar: no order — nothing to do
+    else order produced
+        Sizer->>Risk: Order{venue, symbol, side, qty}
+        alt any check rejects
+            Risk-->>Bar: Reject (RISK.*) — logged, no order
+        else Allow / Reduce
+            Risk->>Router: submit(order, reference, ts)
+            Router->>Broker: dispatch by order.venue
+            Broker-->>Bar: Fill (price, fee)
+        end
+    end
+```
+
+The bot appears once, at the top, and never again — it has no handle on any
+participant below it. That is the structural claim made literal: there is no
+arrow a script can draw to the broker.
+
 ## Backtest / paper / live parity
 
 The three modes differ in exactly two components:
@@ -393,6 +432,49 @@ pub trait SecretStore: Send + Sync { fn get(&self, key: &str) -> Result<Option<S
     async fn serve(&self, h: Arc<CommandHandler>) -> Result<()>;
 }
 ```
+
+> **Most of the block above is design.** What exists in `src/`:
+>
+> - **`Broker`** is real but far smaller — synchronous, one method:
+>   `fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill>`.
+>   No `venue()`, `cancel`, `positions`, `open_orders`, or `cancel_all`; the
+>   order carries its own venue. `balances()` and `open_orders()` exist as
+>   inherent methods on `CoinbaseBroker`, not on the trait — which is why the
+>   two-phase flatten and startup reconciliation described later are not yet
+>   implementable as written.
+> - **`Clock`** is real but returns `DateTime<Utc>`, not `u64` nanos.
+> - **`RiskCheck`** is real, in `src/engine/risk/`.
+> - **`SecretStore`** is a concrete struct (`src/server/secrets.rs`), not a trait.
+> - **`DataSource`, `SignalSource`, `Job`, `Notifier`, `ControlTransport`,
+>   `Indicator` as a port** — none exist. `src/venues/coinbase.rs` is a concrete
+>   struct with inherent methods. The `DataSource` shape is meant to be derived
+>   from a second venue rather than guessed from one; see [roadmap](roadmap.md) M7.
+
+### `BrokerRouter` — many brokers, one engine
+
+The router is what makes the pipeline's "router" box concrete. It holds a
+`BTreeMap<Venue, Box<dyn Broker>>` and dispatches on `order.venue`:
+
+```rust
+router.register(Venue::Coinbase, Box::new(SimulatedBroker::default()));
+router.submit(&order, reference, ts)?;   // routed by order.venue
+```
+
+Registering the same venue twice **replaces** rather than accumulating. An
+order naming an unregistered venue is a hard error — `VENUE.NOT_CONFIGURED` —
+never a silent drop, because a dropped order is indistinguishable from a bot
+that chose not to trade.
+
+`BTreeMap` rather than `HashMap` so iteration order is deterministic, which the
+single-threaded-replay property depends on.
+
+Two wrappers compose with any broker:
+
+- **`PaperBroker`** — real prices, simulated fills. A test asserts it produces
+  fills identical to `SimulatedBroker`.
+- **`ScaledBroker<B>`** — multiplies order quantity by a constant. Deliberately
+  a *broker* rather than a live-only flag, so "start at 10% size" stays inside
+  the clock-plus-broker seam instead of becoming a branch in the engine.
 
 ### Deliberately not pluggable
 
@@ -587,38 +669,51 @@ Start as **one crate with modules**. v1's 24 crates were the disease, not the
 cure — split a module out when compile time or genuine reuse demands it, not
 before.
 
+What exists today (`‡` marks designed-but-absent):
+
 ```
 src/
   core/         no dependencies — the vocabulary everything else speaks
-    types.rs      Price, Quantity, Bar, Order, Position, typed IDs
-    event.rs      Event enum, total ordering
-    ports.rs      DataSource, Broker, Indicator, RiskCheck, Job, …
-    secret.rs     Secret newtype (redacts on Debug/Display/Serialize)
-    status.rs     the status-code catalogue + StatusSpec
+    types.rs      Price, Quantity, Symbol, Bar, Venue, Timeframe
+    event.rs      Event enum, total ordering, Tick, Fill, Side
+    error.rs      Error + exit-code mapping
+    ports.rs    ‡ DataSource, Indicator, Job … — ports live with their users
+    secret.rs   ‡ the Secret newtype is in server/secrets.rs
+    status.rs   ‡ no catalogue type; codes are string literals
 
-  store/        SQLite: append-only log, projections, snapshots
-  data/         Parquet catalog, DataFusion, indicators (incremental + UDWF)
-  venues/       adapters: coinbase (REST, websocket, HMAC, broker)
+  store/        SQLite: append-only log, projections
+  data/         Parquet catalog, DataFusion query, indicators, udwf
+  venues/       adapters: coinbase (REST), coinbase_ws, coinbase_broker
+  backtest/     the backtest run loop, metrics, parity
+  strategy/     the Strategy trait and the built-in sma_cross
 
-  engine/       the fixed core — see below
+  engine/       the fixed core
     clock.rs      TestClock | LiveClock
-    loop.rs       the single-threaded event loop
+    broker.rs     Broker trait, Simulated/Paper/Scaled, BrokerRouter
     allocator.rs  targets → sleeve-scaled targets
     sizer.rs      targets → orders (net, delta, buying power, round, deadband)
     risk/         the gate: mandatory prelude + plugin checks
-    portfolio.rs  positions, shadow books, P&L attribution
-    execution/    OWNS the Broker. Nothing else may.
-    recovery.rs   replay, reconciliation, instance lock
+    portfolio.rs  positions, P&L
+    loop.rs     ‡ the loop lives in backtest/ and inline in main.rs/server/
+    execution/  ‡ not a module — see below
+    recovery.rs ‡ no replay-on-startup, no instance lock
 
   script/       Rhai host API, bot runtime, sandbox limits
-  server/       axum control plane, supervisor, job runner
-  cli/          the quant binary
+  server/       axum control plane, supervisor, runner, commands, secrets
+  main.rs       the quant binary (a single file, not a cli/ module)
 ```
 
 `engine/` was previously one box holding seven responsibilities — the shape
 that let v1's `quant-api` end up depending on seven crates. Each file above has
-one job, and `execution/` is the only one that may construct a `Broker`
-(enforced by module privacy, see [above](#verifying-the-risk-gate--principle-1)).
+one job.
+
+> **The `execution/` privacy trick is not implemented.** The design calls for
+> `pub(in crate::engine::execution) struct Executor` so that a second call site
+> reaching `Broker::submit` is a *compile* error. Today `Broker` is a public
+> trait and `submit` is called directly from `main.rs` and `server/runner.rs`.
+> Both call sites do route through the risk gate, so the invariant holds by
+> convention — but convention is exactly what failed in v1, where the gate
+> existed and guarded nothing. Restoring the privacy boundary is open work.
 
 ### The dependency rule
 
@@ -683,3 +778,30 @@ callers needed to vary. Write the Coinbase adapter concretely, add a second
 venue, and let the trait shape fall out of what the two genuinely share. Venues
 differ in pagination, timeframe menus, symbol formats, tick sizes, and auth in
 ways that are hard to guess in advance.
+
+This document was written before the code, so several sections above still
+describe the guess rather than the result. The list below is the standing
+difference; it should shrink, not grow.
+
+## Where the code differs
+
+| Section | Designed | Actual |
+|---|---|---|
+| Event loop | `Event` has `Tick`, `Signal`, `Timer`, `Command`, and a `seq` | `Event` is `Bar` and `Fill` only; `Tick` is a separate struct |
+| Total order | 5 kind ranks | 2 ranks: `Fill(0) < Bar(1)` |
+| Event log | loop appends every event, fsyncs orders | loop never touches the log; `store/` is unused outside its own tests |
+| Timestamps | `u64` nanos | `chrono::DateTime<Utc>` throughout |
+| Typed IDs | `BotId`, `InstrumentId`, `ClientOrderId`, `VenueOrderId` | only `Symbol`; ids are `String` |
+| Order lifecycle | an `OrderState` machine | flat `Order` struct, no lifecycle |
+| `Broker` | async, 7 methods | sync, 1 method (`submit`) |
+| `Execution` enum | `Live(Box<dyn Broker>) \| Replay` | does not exist |
+| `aggregate` | `(ticks, tf)`, pure | `(ticks, tf, venue, now)` — takes a clock reading |
+| Risk prelude | `+ SleeveCap, SpotClamp, OrderStateMachine` | `+ OrderRate`; `SleeveCap` exported but not mandatory |
+| Registration | compile-time via `inventory` | hand-written `registry()` in `data/udwf.rs`; `inventory` is not a dependency |
+| Reconciliation | writes `ExternalFill` / `PositionAdjusted` records | those record variants do not exist |
+| `managed_baseline` | specified | not implemented |
+| Dependency rule | `#[test] fn dependencies_point_inward()` | no such test; the rule currently holds by inspection only |
+
+The last row is the one worth acting on first: an unenforced architectural rule
+is a comment. `make docs-check` compares documents to each other and never to
+`src/`, which is how everything in this table drifted while CI stayed green.

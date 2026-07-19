@@ -1,6 +1,10 @@
 # Testing
 
-> Status: design. See [index.md](index.md).
+> **Status: mixed.** 204 tests pass across unit tests and three integration
+> suites (`tests/parity.rs`, `tests/recovery.rs`, `tests/supervisor.rs`). The
+> `Broker` conformance suite described below **does not exist yet**, and neither
+> does the `dependencies_point_inward()` architecture test.
+> See [index.md](index.md).
 
 Two separate obligations. **Coverage** says every line ran. **Invariants** say
 the system is correct. Coverage is necessary and nowhere near sufficient — a
@@ -98,7 +102,7 @@ invisible to it. Each is a named test that must exist.
 | Event order is total | Property test: shuffle equal-timestamp events, assert identical output |
 | Bot iteration order is stable across restarts | Sorted by `BotId` |
 
-## The `Broker` conformance suite
+## The `Broker` conformance suite *(not yet implemented)*
 
 One suite, run against **every** `Broker` implementation — `SimulatedBroker`,
 `PaperBroker`, `CoinbaseBroker`, and any venue added later.

@@ -1,6 +1,10 @@
 # Bots
 
-> Status: design. See [index.md](index.md).
+> **Status: mixed.** The Rhai host, `config()`/`on_bar()`, `target()`, sleeves,
+> and the indicator API are implemented (`src/script/`). Signals, `on_command`,
+> and `on_timer` are not — they depend on event variants that do not exist yet
+> (see [architecture](architecture.md#where-the-code-differs)).
+> See [index.md](index.md).
 
 A bot is a sandboxed [Rhai](https://rhai.rs) script plus a config entry. The
 same script runs unchanged in backtest, paper, and live.
@@ -32,6 +36,47 @@ fn on_command(ctx, cmd) {         // optional — operator commands
     if cmd.name == "half" { ctx.target(ctx.current_target() * 0.5) }
 }
 ```
+
+> **What runs today is smaller.** The example above is the target shape. In the
+> current build a bot has two handlers — `config()` and `on_bar(ctx)` — `on_bar`
+> **returns a bare float** rather than calling `ctx.target(x)`, `ctx` exposes
+> only the declared indicators and `close`, and the only indicators are `sma`
+> and `ema`. Signals, `on_signal`, `on_command`, and `ctx.current_target()` are
+> designed but not implemented. The two runnable examples below use only what
+> exists.
+
+### Runnable examples
+
+Two verified strategies live in [`strategies/`](../strategies/); both are what
+`docs/quickstart.md` runs against real data.
+
+**`btc_sma.rhai`** — the minimal bot. All-or-nothing on an SMA crossover:
+
+```rhai
+fn config() {
+    #{ instrument: "BTC-USD", timeframe: "1h",
+       indicators: #{ fast: sma(20), slow: sma(50) } }
+}
+
+fn on_bar(ctx) {
+    if ctx.fast > ctx.slow { 1.0 } else { 0.0 }
+}
+```
+
+**`btc_ema_band.rhai`** — three exposure tiers from one EMA spread, showing a
+*fractional* target and that a bot is a stateless function of the bar (it never
+reads its own position):
+
+```rhai
+fn on_bar(ctx) {
+    let spread = (ctx.fast - ctx.slow) / ctx.slow;
+    if      spread >= 0.01 { 1.0 }   // strong trend — full
+    else if spread >  0.0  { 0.5 }   // weak trend — half
+    else                   { 0.0 }   // flat
+}
+```
+
+Run either with `quant backtest BTC-USD --bot strategies/<file>.rhai`.
 
 ## `target()`, not `buy()`
 
@@ -232,7 +277,9 @@ pub trait Indicator: Send {
 /// TEACHES (Rust): a blanket impl applies to EVERY type satisfying the bound.
 /// Writing a divergent hand-rolled UDWF is not "discouraged" — there is no
 /// place to put one, because this impl already covers the whole trait.
-impl<T: Indicator + Default + 'static> WindowUDFImpl for IncrementalUdwf<T> {
+// The real type is NOT generic: it holds a `fn(usize) -> Box<dyn Indicator>`
+// builder, so one non-generic wrapper serves every indicator. See udwf.rs.
+impl WindowUDFImpl for IncrementalUdwf {
     fn evaluate_all(&mut self, values: &[ArrayRef], rows: usize) -> Result<ArrayRef> {
         self.inner.reset();                       // per PARTITION, see below
         Ok(Arc::new((0..rows)

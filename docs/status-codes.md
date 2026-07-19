@@ -1,6 +1,10 @@
 # Status codes & lifecycles
 
-> Status: design. See [index.md](index.md).
+> **Status: mixed.** The catalogue is the design target and most codes are not
+> yet emitted by any code path. Codes that are live today: the `LIVE.*` arming
+> gates, `VENUE.NOT_CONFIGURED`, and the `RISK.*` codes from the mandatory
+> prelude. There is no status-code *type* — codes are string literals.
+> See [index.md](index.md).
 
 Every state a bot or job can be in, and every reason an action can be refused,
 is a stable machine-readable code. This is what makes alerting policy a lookup
@@ -186,6 +190,11 @@ straight through to the allocator.
 | `VENUE.REJECTED` | no |
 | `VENUE.INSUFFICIENT_FUNDS` | no |
 | `VENUE.RECONCILE_MISMATCH` | no — **Critical**, halts new orders |
+| `VENUE.NOT_CONFIGURED` | no — no broker registered for the order's venue |
+
+`VENUE.NOT_CONFIGURED` is raised by `BrokerRouter` when an order names a venue
+that has no registered broker. It is an error rather than a no-op on purpose: a
+silently dropped order is indistinguishable from a bot that chose not to trade.
 
 ### `DATA.*`
 
@@ -227,6 +236,21 @@ straight through to the allocator.
 | `LIVE.KILL_SWITCH_ENGAGED` | Kill switch must be explicitly disengaged |
 | `LIVE.GATES_NOT_CLEARED` | Config has not passed its promotion gates |
 | `LIVE.NO_CREDENTIALS` | Venue credentials absent or untested |
+| `LIVE.DRY_RUN` | `live.dry_run` is set — order simulated, nothing sent |
+| `LIVE.NOT_IMPLEMENTED` | Every gate passed, but armed submission is deliberately unbuilt |
+
+The first four `LIVE.*` codes above are the [arming gates](security.md#arming-gates),
+checked in a fixed order; only the first failing gate is reported.
+
+`LIVE.DRY_RUN` is the one refusal that still returns `Ok(Fill)`: the order is
+recorded, a synthetic fill at the reference price (zero fee) is returned, and
+the engine proceeds exactly as it would live. That is what makes dry-run a
+faithful rehearsal rather than a separate code path.
+
+`LIVE.NOT_IMPLEMENTED` is returned when all four gates pass. The armed submit
+path is intentionally unbuilt — the error carries the JSON body that *would*
+have been sent, so the request can be inspected without a venue existing to
+receive it. See the [roadmap](roadmap.md) for when this closes.
 
 ### `PLUGIN.*`
 

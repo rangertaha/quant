@@ -1,6 +1,9 @@
 # Storage & data
 
-> Status: design. See [index.md](index.md).
+> **Status: built.** The Parquet catalogue, DataFusion query layer, and SQLite
+> event log all exist. Caveat: the event log and projections are exercised by
+> `tests/recovery.rs` but are **not yet wired into any runnable command** —
+> nothing outside `src/store/` references them. See [index.md](index.md).
 
 Two stores, split by access pattern, with one query layer over both. Zero
 services.

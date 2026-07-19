@@ -1,6 +1,9 @@
 # Configuration
 
-> Status: design. See [index.md](index.md).
+> **Status: design — none of this is implemented.** There is no TOML config
+> loading anywhere in `src/`. Configuration today is CLI flags plus three
+> environment variables: `QUANT_DATA_DIR`, `QUANT_LOG`, `QUANT_TOKEN`.
+> See [index.md](index.md).
 
 Config and data locations follow each platform's conventions, and differ by
 whether the process runs as a user or as a system service. Nothing is written

@@ -1,6 +1,9 @@
 # Extending quant
 
-> Status: design. See [index.md](index.md).
+> **Status: design.** These recipes describe the intended extension points.
+> Most of the ports they name — `DataSource`, `SignalSource`, `Job`, `Notifier`
+> — do not exist yet, and registration is not the `inventory`-based mechanism
+> shown below. Each recipe flags what is real. See [index.md](index.md).
 
 Recipes for each extension point: the files to touch, in order, and the test
 that must pass. If a recipe here needs more than the steps listed, the port is
@@ -14,6 +17,17 @@ machine, determinism, or the event log — see
 ## Add a venue
 
 The largest recipe, and the one that defines whether the ports are right.
+
+> **How this actually works today.** There is no `DataSource` trait and no
+> plugin registry. `src/venues/coinbase.rs` is a concrete struct with inherent
+> methods; a second venue is added by writing another one and registering its
+> broker with `BrokerRouter::register(venue, broker)`. Only `Broker` is a real
+> trait, and it has a single method — `submit`. `open_orders` and `balances`
+> exist as inherent methods on `CoinbaseBroker`.
+>
+> That is deliberate sequencing, not an oversight: the `DataSource` shape is
+> meant to fall out of two concrete venues rather than be guessed from one
+> (see [roadmap](roadmap.md) M7). The recipe below is what it should become.
 
 ```
 src/venues/kraken/
@@ -38,7 +52,7 @@ src/venues/kraken/
    inventory::submit! { VenuePlugin { name: "kraken", build: Kraken::new } }
    ```
 5. **Add a `conf.d/kraken.toml`** example to the docs.
-6. **Pass the `Broker` conformance suite** — 21 cases every adapter must
+6. **Pass the `Broker` conformance suite** *(not yet written)* — 21 cases every adapter must
    satisfy, including the simulator. See
    [testing.md](testing.md#the-broker-conformance-suite). A venue that has not
    recorded a pass **cannot be enabled for live trading**.
@@ -80,17 +94,31 @@ impl Indicator for Atr {
     fn is_converged(&self) -> bool { self.samples >= 5 * self.period }
 }
 
-register_indicator!("atr", Atr);   // registers the incremental form AND the UDWF
+// then add one line to registry() in src/data/udwf.rs:
+("atr", |p| Box::new(Atr::new(p))),
 ```
 
-That is the whole recipe. One macro emits both registrations, so `atr(high, 14)`
-works in SQL and `Atr::update` works in the live loop — **the same code**, not
-two implementations that agree today.
+That is the whole recipe. The single entry registers both forms, so
+`atr(high, 14)` works in SQL and `Atr::update` works in the live loop — **the
+same code**, not two implementations that agree today.
 
-**Tests:** the generic registry test covers you automatically — it iterates
-`inventory::iter::<IndicatorPlugin>()` and asserts UDWF output equals
-incremental output, bit-for-bit, over real bars. A new indicator cannot ship
-untested.
+> The design called for a `register_indicator!` macro over `inventory`. The
+> real mechanism is a hand-edited `registry()` returning
+> `Vec<(&str, IndicatorBuilder)>`, where `IndicatorBuilder` is a plain
+> `fn(usize) -> Box<dyn Indicator>` function pointer. Using a function pointer
+> rather than a generic parameter is what lets one non-generic `IncrementalUdwf`
+> serve every indicator, keeping the registry a single `Vec`.
+>
+> `inventory` is not a dependency. Currently registered: `sma`, `ema`.
+
+**Tests:** the registry test covers you automatically — it iterates `registry()`
+and asserts UDWF output equals incremental output, **bit-for-bit** (not within a
+tolerance), over real bars across periods 5/14/20/50. A new indicator cannot
+ship untested.
+
+The SQL signature is fixed: `Signature::exact([Float64, Int64])`, i.e.
+`sma(close, 20)`. The period must be an integer *literal* — a non-literal
+silently falls back to 14.
 
 Two things to get right:
 

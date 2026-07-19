@@ -1,47 +1,73 @@
 # Roadmap
 
-> Status: design. See [index.md](index.md).
+> Status: current as of M6 (dry-run). See [index.md](index.md).
 
 Deliberately front-loads the end-to-end path. **M1 is the milestone v1 never
 reached**, and it comes before any server, plugin registry, or scripting layer.
 
+## Where things stand
+
+| | Milestone | State |
+|---|---|---|
+| M0 | Data | ● done |
+| M1 | Honest backtest | ● done |
+| M2 | Rhai | ● done |
+| M3 | Risk, sleeves, sizer, log | ◐ risk and sizer done; the log is **not wired in** |
+| M4 | Live feed + paper | ◐ paper and parity done; `compare` and candle reconciliation missing |
+| M5 | Server | ◐ supervisor, commands, secrets done; no watched directory, no jobs |
+| M6 | Live | ◐ signing and arming done; **submission deliberately unbuilt** |
+| M7–M9 | Signals, UI, research | ○ not started |
+
+Each milestone below carries the same marker, with the specific gaps named. A
+milestone is not "done" because the code exists — it is done when its stated
+criterion is checkable, and several below are not yet.
+
 ## Milestones
 
-### M0 — Data
+### M0 — Data ●
 Coinbase REST → Parquet. Idempotent, incremental, gap detection. DataFusion
 queries it.
 
 ```bash
-quant backfill BTC-USD --tf 1h --from 2020-01-01 --to 2024-01-01
+quant backfill run BTC-USD --tf 1h --from 2020-01-01 --to 2024-01-01
 quant backfill status
 quant backfill verify
 ```
 
 **Done when:** real BTC candles are on disk, `verify` reports no gaps or bad
-OHLC, and a DataFusion query returns them.
+OHLC, and a DataFusion query returns them. — **Met.** `Catalog::verify`,
+`catalog.series()`, and the DataFusion `Query` layer are in `src/data/`.
+Fetching requires the `run` subcommand; the bare `quant backfill BTC-USD` form
+shown in [cli.md](cli.md) does not parse.
 
 ---
 
-### M1 — Honest backtest
+### M1 — Honest backtest ●
 Event loop, `TestClock`, one **hardcoded Rust** strategy, `SimulatedBroker`,
 real fees and slippage, metrics and tearsheet.
 
 **Done when:** results come from real BTC data. Not sample data, not generated
 data, not a sine wave. This gate is the entire point of the milestone ordering.
+— **Met**, via `src/backtest/`, `TestClock`, `sma_cross`, and `SimulatedBroker`
+at 60bps fee / 5bps slippage. Output is a plain-text summary block; there is no
+tearsheet artifact.
 
 ---
 
-### M2 — Rhai
+### M2 — Rhai ●
 The same backtest, strategy now a script. Proves the host API and `target()`
 semantics.
 
 **Done when:** a `.rhai` bot produces identical results to the M1 hardcoded
 strategy, and a test asserts the DataFusion UDWF output equals the incremental
-indicator output over real bars.
+indicator output over real bars. — **Met.** `src/script/host.rs` hosts the bot;
+`src/data/udwf.rs` registers `sma` and `ema` as window functions, and the
+parity test asserts *bit-equality* (not a tolerance) between the SQL and live
+paths across periods 5/14/20/50.
 
 ---
 
-### M3 — Risk, sleeves, sizer, log
+### M3 — Risk, sleeves, sizer, log ◐
 Allocator, the **sizer** (net → delta → buying power → rounding → deadband →
 min-notional), both risk tiers, SQLite event log, snapshots + archival, state
 as a projection.
@@ -50,9 +76,19 @@ as a projection.
 exactly what was there before — *and* a snapshot verified against
 replay-from-genesis agrees.
 
+**Not met.** The allocator, sizer, and both risk tiers are real
+(`src/engine/`). `EventLog` and `Projection` exist in `src/store/` and
+`tests/recovery.rs` exercises the replay property — but **nothing outside
+`src/store/` references them.** The log is not wired into `main.rs`, the
+backtest, the server, or the engine, so the criterion holds inside a unit test
+and for no runnable command. There is no restart-replay path.
+
+Also: `SleeveCap` is exported but **not** in the mandatory risk prelude, which
+is `KillSwitch, DailyLoss, GlobalConcentration, OrderRate`.
+
 ---
 
-### M4 — Live feed + paper
+### M4 — Live feed + paper ◐
 Websocket, `LiveClock`, `PaperBroker`, tick→bar aggregation as a **pure
 function in the core**, raw tick recording, official-candle reconciliation.
 
@@ -62,9 +98,20 @@ function in the core**, raw tick recording, official-candle reconciliation.
 after replaying the recorded ticks. The last one is the gate — outcome
 similarity is not decision equality.
 
+**Partly met.** `quant paper` runs an M2 script on the live feed, `--record`
+captures ticks, and `src/data/aggregate.rs` does tick→bar. Gaps:
+
+- **`quant compare` does not exist** — no run registry, so nothing to compare.
+- `verify-parity` is a **top-level** command taking a tick file, not
+  `quant run verify-parity <run-id>`.
+- It currently replays the same script against *itself* rather than diffing
+  against a recorded live decision trace. That catches nondeterminism in the
+  replay path but is weaker than the stated gate.
+- Official-candle reconciliation (`DATA.BAR_MISMATCH`) is unimplemented.
+
 ---
 
-### M5 — Server
+### M5 — Server ◐
 axum control plane, supervisor, multiple bots, `/commands`, jobs, `/secrets`.
 
 Bots load from a watched directory first; `POST /bots` after. A file drop is
@@ -80,26 +127,59 @@ websocket subscription, `quant cmd flatten --all` closes everything atomically,
 and a venue key can be rotated via `POST /secrets` without a restart —
 verified with `POST /secrets/:name/test` before arming.
 
+**Mostly met.** `quant serve` runs axum with the supervisor; three bots on
+distinct sleeves sharing one subscription is covered by `tests/supervisor.rs`,
+including flatten-all and flatten-while-killed. Token auth and the
+bind-`0.0.0.0`-without-TLS refusal both ship. Gaps:
+
+- **No watched directory and no `POST /bots`.** Bots load only from
+  `--bot name=script.rhai:sleeve` at startup; `/bots` is GET-only.
+- **No jobs** — no runner, no `/jobs` route.
+- **No `quant cmd` client.** Flatten is reachable only by `POST /commands`, so
+  the done-criterion's exact invocation does not exist.
+
+Routes that do exist: `GET /bots`, `GET /account`, `POST /commands`,
+`GET|POST /secrets`, `DELETE /secrets/{name}`, `POST /secrets/{name}/test`,
+`GET /health`.
+
 ---
 
-### M6 — Live
+### M6 — Live ◐ (dry-run)
 Coinbase broker (HMAC), reconciliation on startup, all gates in place.
 
 **Done when:** one real order executes at minimum size, reconciliation matches
 the venue, and `quant compare <live> <backtest>` runs.
 
+**Not met, deliberately.** `src/venues/coinbase_broker.rs` implements HMAC
+signing, the four [arming gates](security.md#arming-gates), balance and
+open-order reads, and `test_credentials()`. Everything up to the last step is
+testable now.
+
+The last step is absent on purpose: with all four gates passed, `submit`
+returns `LIVE.NOT_IMPLEMENTED` carrying the JSON body it *would* have sent.
+**No code path in this repository can place a real order**, and the broker is
+not reachable from the CLI at all.
+
+Remaining for M6: wire the broker into a `quant live` command behind config,
+implement armed submission, add startup reconciliation, and build the run
+registry that `compare` needs.
+
 ---
 
-### M7 — Signals & plugins
+### M7 — Signals & plugins ○
 `SignalSource`, signal history recording, a second venue, notifiers.
+
+Not started. Note that `SignalSource`, `Notifier`, and `Job` are described as
+traits in [architecture.md](architecture.md) but do not exist in `src/` —
+they arrive with this milestone.
 
 The second venue is what defines the real `DataSource` trait shape — written
 from two concrete cases rather than guessed from one.
 
 ---
 
-### M8 — Dashboard
-Single-page web UI served as static files by the same axum process. Charts via
+### M8 — Dashboard ○
+Not started — there is no UI code in the repository. Single-page web UI served as static files by the same axum process. Charts via
 [Lightweight Charts](https://www.tradingview.com/lightweight-charts/)
 (Apache-2.0): candles, fill markers, position lines, equity, drawdown.
 
@@ -114,8 +194,8 @@ See [ui.md](ui.md).
 
 ---
 
-### M9 — Desktop app (Tauri)
-The same Lightweight Charts frontend packaged natively. **The app is always a
+### M9 — Desktop app (Tauri) ○
+Not started. The same Lightweight Charts frontend packaged natively. **The app is always a
 client; the engine is never inside it** — a trading engine must outlive the
 window.
 

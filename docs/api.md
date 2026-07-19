@@ -1,6 +1,11 @@
 # Control plane
 
-> Status: design. See [index.md](index.md).
+> **Status: mixed.** Implemented routes: `GET /bots`, `GET /account`,
+> `POST /commands`, `GET|POST /secrets`, `DELETE /secrets/{name}`,
+> `POST /secrets/{name}/test`, `GET /health` — with token auth and a refusal to
+> bind `0.0.0.0` without TLS. **Not implemented:** `POST /bots` (bots load only
+> from `--bot` at startup), every `/jobs` route, `/runs`, and `/bars`.
+> See [index.md](index.md).
 
 HTTP via [axum](https://github.com/tokio-rs/axum). Reads are REST; mutations are
 commands.

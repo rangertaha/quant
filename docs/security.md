@@ -1,22 +1,33 @@
 # Credentials & safety
 
-> Status: design. See [index.md](index.md).
+> **Status: mixed.** The secret store, `Secret` redaction, HMAC signing, the
+> arming gates, and the risk gate are implemented. Config-file-driven gates,
+> the instance lock, reconciliation-on-startup, and encryption at rest are not.
+> See [index.md](index.md).
 
 Two separate concerns: protecting API keys, and preventing the system from
 losing money through its own bugs. The second is the larger risk.
 
 ## API keys and credentials
 
-`SecretStore` is a plugin port. Default is `File` (mode 0600) or `Env`.
+`SecretStore` is a concrete store over an in-memory map, loaded from a file
+(mode 0600). Additional backends — keyring, age, Vault — are not implemented.
 
 ```rust
 pub struct Secret(String);   // redacts on Debug, Display, Serialize
 
-pub trait SecretStore: Send + Sync {
-    fn get(&self, key: &str) -> Result<Option<Secret>>;
+impl Secret {
+    pub fn expose(&self) -> &str;    // deliberately awkward, so it greps
+    pub fn fingerprint(&self) -> String;  // sha256:<10 hex>, identifies without revealing
 }
-// Env | File | Keyring | Age | Vault
+
+pub struct SecretStore { /* BTreeMap<String, Secret> */ }
+// set (also the rotation path) | get | remove | list -> Vec<SecretInfo>
+// load_file(path): `name = value` lines; a missing file is an empty store, not an error
 ```
+
+`list` returns `SecretInfo { name, set, fingerprint }` — never a value. The
+fingerprint is what lets you confirm *which* key is loaded without revealing it.
 
 ### The unattended-restart constraint
 
@@ -100,6 +111,10 @@ Managing credentials makes an unauthenticated API a credential endpoint.
 and returns success or the error — no credential material. Verify a key works
 *before* enabling live trading, rather than discovering it at the first order.
 
+> The venue side of this exists: `CoinbaseBroker::test_credentials()` does a
+> signed `GET /accounts` and maps 401/403 to a plain `false`. **The HTTP handler
+> is not wired to it yet** — the endpoint above is still design.
+
 Rotation while positions are open is safe: adapters pick up the new credential
 on the next request, and open orders are venue-side state unaffected by the
 client's key.
@@ -158,7 +173,61 @@ size_multiplier = 0.1     # start small
 ```
 
 Plus credentials present. v1 got this right and it is carried forward
-unchanged.
+unchanged. `size_multiplier` is not a gate — it is `ScaledBroker`, a broker
+wrapper that multiplies quantity, so starting small stays inside the "clock +
+broker" seam instead of becoming a live-only branch.
+
+### Arming gates
+
+The four conditions above are implemented as `ArmingGates` on the live broker —
+a separate, testable type rather than a chain of `if`s inside the submit path,
+so "did we check everything?" is answerable by reading one function.
+
+| Gate | Default | Code when it blocks |
+|---|---|---|
+| `kill_switch` | `true` | `LIVE.KILL_SWITCH_ENGAGED` |
+| `live_enabled` | `false` | `LIVE.NOT_ENABLED` |
+| `dry_run` | `true` | `LIVE.DRY_RUN` |
+| `credentials_tested` | `false` | `LIVE.NO_CREDENTIALS` |
+
+A freshly constructed broker cannot trade — every default is the safe one, and
+each must be flipped deliberately. Gates are checked in the order above and only
+the first failure is reported.
+
+The check runs **before the request is built**, so a disarmed broker cannot
+reach the network by any path. The test that proves this points the broker's
+base URL at `http://127.0.0.1:1` and asserts a dry-run submit still succeeds.
+
+When a gate blocks, the order is recorded and a synthetic fill at the reference
+price (zero fee) is returned, so the engine behaves identically to live. See
+[status-codes](status-codes.md#live) for why that is `Ok`, not an error.
+
+### Armed submission is unbuilt
+
+When all four gates pass, `submit` returns `LIVE.NOT_IMPLEMENTED` carrying the
+JSON body it *would* have sent. **No code path in this repository can place a
+real order.** Signing, arming, and reconciliation are testable now; the last
+step is deliberately absent until the roadmap closes it.
+
+### Request signing
+
+Coinbase Exchange, base `https://api.exchange.coinbase.com`:
+
+```
+CB-ACCESS-SIGN = base64(HMAC_SHA256(base64_decode(secret),
+                                    timestamp + method + path + body))
+```
+
+Sent with `CB-ACCESS-KEY`, `CB-ACCESS-TIMESTAMP`, and `CB-ACCESS-PASSPHRASE`.
+The base64 **decode** of the secret is load-bearing — Coinbase secrets are
+base64-encoded bytes, and signing the literal string silently produces a valid
+HMAC that the venue rejects.
+
+Reconciliation reads (`GET /accounts`, `GET /orders?status=open`) require
+credentials but are **not** gated on arming — you can inspect an account without
+arming to trade. They error rather than returning an empty book, since "no
+credentials" and "no positions" must never look alike. Read open orders *before*
+positions: a resting stop holds base balance on spot.
 
 ## Script sandbox
 

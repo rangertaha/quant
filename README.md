@@ -5,14 +5,18 @@
 > An event-driven algorithmic trading system in Rust. Bots are sandboxed Rhai
 > scripts. One process, zero required services.
 
-> **Status: design, not implementation.** This repository currently contains a
-> specification — `PLAN.md` and [`docs/`](docs/index.md). Commands shown below
-> are the intended surface, not things you can run today. Implementation starts
-> at M0 ([roadmap](docs/roadmap.md)).
+> **Status: M0–M5 implemented, M6 in dry-run.** Backtesting, Rhai bots, paper
+> trading on a live feed, the risk gate, and the control plane all run today.
+> Live order submission does **not** — the Coinbase broker signs, arms, and
+> refuses at the last step by design ([roadmap](docs/roadmap.md)).
 >
-> That disclaimer is deliberate. The previous version's README described a
-> working backtester that in fact ran on generated sine waves. Nothing here
-> claims to work until the code earns it.
+> `docs/` began as a specification and parts of it still describe the intended
+> surface rather than the built one. Each document says which it is; ["What
+> runs today"](#what-runs-today) below is the authoritative list.
+>
+> That care is deliberate. The previous version's README described a working
+> backtester that in fact ran on generated sine waves. Nothing here claims to
+> work until the code earns it.
 
 ## What it is
 
@@ -43,12 +47,103 @@ paper trader, or a live trader, with no change to bot code.
 6. **Rigid core, pluggable edges** — plugins touch the world, the core enforces
 7. **Write indicators once** — the live struct is wrapped as a DataFusion UDWF
 
+Principles 1, 2, 3 and 7 are enforced by tests today — including a parity check
+that the SQL and live forms of an indicator agree bit-for-bit, and one that
+replayed ticks produce an identical decision sequence. Principles 4 and 5 are
+**not yet wired in**: the event log exists and is tested, but no runnable
+command appends to it, so the diagram above describes the target loop rather
+than the one that runs. [architecture](docs/architecture.md#where-the-code-differs)
+tracks the gap.
+
+## Quickstart
+
+Clone to a backtest on real Coinbase data in five commands — no config, no
+services, no keys:
+
+```bash
+cargo build --release
+export QUANT_DATA_DIR="$PWD/.quant-data"
+quant backfill run BTC-USD --tf 1h --from 30d   # fetch real candles
+quant backfill verify                           # no gaps, no bad OHLC
+quant backtest BTC-USD --tf 1h --fast 10 --slow 30
+```
+
+```
+  BTC-USD 1h · sma_cross(10,30) · 720 bars · 2026-06-19 .. 2026-07-19 · 440.70µs
+
+     return       -8.14%        Sharpe        -4.87
+     max DD        8.14%        trades            6
+     fees        345.38         costs           74% of gross
+
+  ⚠  costs are 74% of gross P&L — the edge is thin relative to fees
+```
+
+The full walkthrough — running your own strategy, querying with SQL, paper
+trading — is in **[docs/quickstart.md](docs/quickstart.md)**.
+
+## What runs today
+
+```bash
+# data — fetch, inspect, and query the catalogue with SQL
+quant backfill run BTC-USD --tf 1h --from 2y
+quant backfill verify
+quant backfill bars --sql "select * from bars where close > 60000 limit 10"
+
+# backtest, either the built-in sma_cross or a Rhai bot
+quant backtest BTC-USD --from 2023-01-01 --to 2024-01-01 --fast 20 --slow 50
+quant backtest BTC-USD --bot strategies/btc_sma.rhai
+
+# paper-trade on the live Coinbase feed; record ticks for later replay
+quant paper BTC-USD --bot strategies/btc_sma.rhai --record ticks.jsonl
+
+# prove backtest and live make the SAME decisions from the same ticks
+quant verify-parity --ticks ticks.jsonl --bot strategies/btc_sma.rhai
+
+# control plane: supervises many bots, exposes commands and secrets
+quant serve --bind 127.0.0.1:8088 --bot btc=strategies/btc_sma.rhai:0.4
+```
+
+`--from` accepts absolute dates and relative offsets (`2y`, `30d`).
+
+Live trading is **not** reachable from the CLI. The Coinbase broker exists and
+is fully disarmed; see [security](docs/security.md#arming-gates).
+
+## Still designed, not built
+
+The [cli](docs/cli.md) document specifies a much larger surface — the promotion
+ladder (`validate`, `foretest`, `live`), the `bot`/`run`/`secret`/`plugin`
+nouns, `flatten`, `kill`, `top`, and the embedded-vs-client dispatch. None of
+that is implemented yet. Treat it as the target, not the manual.
+
+## Bots
+
+A bot is a sandboxed [Rhai](https://rhai.rs) script. `on_bar` returns a
+**target** — a fraction of the bot's capital sleeve — never an order:
+
+```rhai
+fn config() {
+    #{ instrument: "BTC-USD", timeframe: "1h",
+       indicators: #{ fast: sma(20), slow: sma(50) } }
+}
+
+fn on_bar(ctx) {
+    if ctx.fast > ctx.slow { 1.0 } else { 0.0 }
+}
+```
+
+A script cannot place an order, size a position, name a broker, or reach the
+network, disk, or credentials — so a bad script is a bad trade, never a blown
+account. Two runnable examples are in [`strategies/`](strategies/); the full
+API is in [bots](docs/bots.md).
+
 ## Documentation
 
-Start with [docs/index.md](docs/index.md).
+Start with [docs/index.md](docs/index.md), which marks each document as built,
+mixed, or design — several below still specify more than exists.
 
 | Document | Covers |
 |---|---|
+| [quickstart](docs/quickstart.md) | Clone → backfill → backtest, with real captured output |
 | [architecture](docs/architecture.md) | Event loop, plugin ports, what is *not* pluggable |
 | [bots](docs/bots.md) | Rhai API, sleeves, netting, signals, commands |
 | [storage](docs/storage.md) | Parquet + SQLite + DataFusion, event sourcing |
@@ -63,66 +158,26 @@ Start with [docs/index.md](docs/index.md).
 | [extending](docs/extending.md) | Recipes: adding a venue, indicator, risk check, job |
 | [rust](docs/rust.md) | Guided tour of the Rust patterns used |
 | [roadmap](docs/roadmap.md) | M0–M9, with explicit done-criteria |
-
-## Intended CLI
-
-```bash
-# data
-quant backfill BTC-USD --tf 1h --from 2020-01-01
-quant backfill verify
-
-# the promotion ladder — flat verbs, so `quant live` is unmistakable
-quant validate strategies/btc_sma.rhai
-quant backtest strategies/btc_sma.rhai --from 2023-01-01 --to 2024-01-01
-quant foretest strategies/btc_sma.rhai --from 2024-01-01 --to 2025-01-01
-quant paper    strategies/btc_sma.rhai
-quant live     strategies/btc_sma.rhai
-
-# a registered bot runs with its configured instrument, sleeve and params
-quant bot add strategies/btc_sma.rhai --alloc 0.4
-quant bot backtest btc_sma
-
-# management nests by noun
-quant bot list · quant run compare · quant plugin test · quant secret set
-
-# emergency — flat, never prompts
-quant flatten --all
-quant kill
-```
-
-A bot:
-
-```rhai
-fn config() {
-    #{ instrument: "BTC-USD", timeframe: "1h",
-       indicators: #{ fast: ema(12), slow: ema(26), rsi: rsi(14) } }
-}
-
-fn on_bar(ctx) {
-    if ctx.fast > ctx.slow && ctx.rsi < 70 { ctx.target(1.0) }
-    else if ctx.fast < ctx.slow           { ctx.target(0.0) }
-}
-```
-
-`target()` is a fraction of the bot's capital sleeve. A script cannot place an
-order, size a position, name a broker, or reach the network, disk, or
-credentials — so a bad script is a bad trade, never a blown account.
+| [contributing](CONTRIBUTING.md) | Build, the CI gate, the doc-status convention |
 
 ## Development
 
-There is **no crate yet** — v1's workspace was removed and archived. `make`
-currently offers the documentation checks; the cargo targets start working at
-M0.
+A single crate, `quant`. 204 tests pass.
 
 ```bash
 make help          # list every target
-make docs-check    # fence balance, status codes, links, stale refs — works today
-make check         # fmt + clippy + test + docs (cargo parts land at M0)
+make test          # cargo test
+make check         # fmt + clippy + test + coverage + docs — what CI runs
+make docs-check    # fence balance, status codes, links, stale refs
+make run ARGS="backfill status"
 ```
 
 `make docs-check` is not decoration: it verifies every referenced status code
 exists in the catalogue, every internal link resolves, and no renamed surface
 lingers. It runs in CI.
+
+Its blind spot is why the docs drifted: it checks documents against each other,
+never against `src/`. A claim can be internally consistent and still false.
 
 ## Prior version
 
