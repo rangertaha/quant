@@ -9,7 +9,6 @@
 //! So there is one implementation and two access paths, and the wrapper is
 //! generic: a hand-written, divergent window function has nowhere to live.
 
-use std::any::Any;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Float64Array};
@@ -73,10 +72,6 @@ impl std::hash::Hash for IncrementalUdwf {
 }
 
 impl WindowUDFImpl for IncrementalUdwf {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         &self.name
     }
@@ -93,10 +88,7 @@ impl WindowUDFImpl for IncrementalUdwf {
         let period = args
             .input_exprs()
             .get(1)
-            .and_then(|e| {
-                e.as_any()
-                    .downcast_ref::<datafusion::physical_expr::expressions::Literal>()
-            })
+            .and_then(|e| e.downcast_ref::<datafusion::physical_expr::expressions::Literal>())
             .and_then(|lit| match lit.value() {
                 datafusion::common::ScalarValue::Int64(Some(n)) => Some(*n as usize),
                 _ => None,

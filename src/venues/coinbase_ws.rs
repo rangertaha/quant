@@ -30,7 +30,7 @@ pub async fn stream_trades(symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()
         "product_ids": [symbol.as_str()],
         "channels": ["matches"],
     });
-    ws.send(Message::Text(subscribe.to_string()))
+    ws.send(Message::Text(subscribe.to_string().into()))
         .await
         .map_err(|e| Error::VenueUnavailable(format!("subscribe: {e}")))?;
 
