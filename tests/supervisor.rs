@@ -300,3 +300,231 @@ fn a_sleeve_larger_than_the_global_cap_can_never_fill() {
         .iter()
         .any(|(_, c)| *c == "RISK.GLOBAL_CONCENTRATION"));
 }
+
+// ---------------------------------------------------------------------------
+// Signals wired through the live loop
+// ---------------------------------------------------------------------------
+
+use chrono::Duration;
+use quant::core::signal::{SignalDatum, SignalName, SignalValue};
+use quant::core::SignalSpec;
+
+fn name(s: &str) -> SignalName {
+    SignalName::new(s).unwrap()
+}
+
+/// A bot that flattens whenever an external `regime` signal reads `risk_off`.
+///
+/// `sma(1)` converges on the first bar, so the script runs from bar 0 and the
+/// tests do not have to warm an indicator before exercising signals.
+fn regime_aware() -> &'static str {
+    r#"
+    fn config() { #{ instrument: "BTC-USD", timeframe: "1h",
+                     indicators: #{ a: sma(1) },
+                     subscribe: ["regime"] } }
+    fn on_bar(ctx) {
+        if ctx.signal("regime") == "risk_off" { 0.0 } else { 1.0 }
+    }
+    "#
+}
+
+/// **An external signal reaches a running bot and changes its decision.**
+#[test]
+fn a_subscribed_bot_reads_an_external_signal() {
+    let mut s = Supervisor::new(dec!(100000));
+    s.register_source_signals(
+        "feed",
+        &[SignalSpec::text("regime", Duration::hours(6)).unwrap()],
+    )
+    .unwrap();
+    s.add(
+        BotHandle::new(
+            "risk",
+            sym(),
+            Box::new(RhaiBot::compile("risk", regime_aware()).unwrap()),
+        ),
+        dec!(0.2),
+    )
+    .unwrap();
+
+    // No signal yet: the bot wants to be long, so it emits a buy.
+    let tick = s.on_bar(&bar(100.0, 0));
+    assert_eq!(tick.orders.len(), 1, "long with no regime signal");
+    assert_eq!(s.get("risk").unwrap().last_target, Some(1.0));
+
+    // A risk_off regime becomes available at the first bar's close, so it is
+    // visible from the second bar (the one-bar lag). The bot should now flatten.
+    let regime = SignalValue::immediate(
+        name("regime"),
+        bar(100.0, 0).ts_close,
+        SignalDatum::Text("risk_off".into()),
+    )
+    .unwrap();
+    s.observe_signal(regime).unwrap();
+
+    s.on_bar(&bar(100.0, 1));
+    assert_eq!(
+        s.get("risk").unwrap().last_target,
+        Some(0.0),
+        "risk_off flattens the bot"
+    );
+}
+
+/// **The one-bar lag, end to end.** A value observed at a bar's close must not
+/// be visible to a decision on that same close.
+#[test]
+fn an_external_signal_is_not_visible_on_the_bar_it_arrives() {
+    let mut s = Supervisor::new(dec!(100000));
+    s.register_source_signals(
+        "feed",
+        &[SignalSpec::text("regime", Duration::hours(6)).unwrap()],
+    )
+    .unwrap();
+    s.add(
+        BotHandle::new(
+            "risk",
+            sym(),
+            Box::new(RhaiBot::compile("risk", regime_aware()).unwrap()),
+        ),
+        dec!(0.2),
+    )
+    .unwrap();
+
+    // Observe risk_off available exactly at bar 0's close, then decide on bar 0.
+    let b0 = bar(100.0, 0);
+    s.observe_signal(
+        SignalValue::immediate(
+            name("regime"),
+            b0.ts_close,
+            SignalDatum::Text("risk_off".into()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    s.on_bar(&b0);
+    assert_eq!(
+        s.get("risk").unwrap().last_target,
+        Some(1.0),
+        "a value available at this close is not readable on this close"
+    );
+}
+
+/// A signal past its freshness budget is not staged — the bot reads the safe
+/// default rather than acting on a stale figure.
+#[test]
+fn a_stale_signal_is_not_staged() {
+    let mut s = Supervisor::new(dec!(100000));
+    // Budget of one hour.
+    s.register_source_signals(
+        "feed",
+        &[SignalSpec::text("regime", Duration::hours(1)).unwrap()],
+    )
+    .unwrap();
+    s.add(
+        BotHandle::new(
+            "risk",
+            sym(),
+            Box::new(RhaiBot::compile("risk", regime_aware()).unwrap()),
+        ),
+        dec!(0.2),
+    )
+    .unwrap();
+
+    // risk_off refers to bar 0's close; by bar 3 it is three hours old.
+    s.observe_signal(
+        SignalValue::immediate(
+            name("regime"),
+            bar(100.0, 0).ts_close,
+            SignalDatum::Text("risk_off".into()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let _ = s.on_bar(&bar(100.0, 1)); // still fresh here (1h old) → flat
+    assert_eq!(s.get("risk").unwrap().last_target, Some(0.0));
+
+    let _ = s.on_bar(&bar(100.0, 3)); // 3h old, past the 1h budget → not staged
+    assert_eq!(
+        s.get("risk").unwrap().last_target,
+        Some(1.0),
+        "a stale regime is dropped, so the bot goes long again"
+    );
+}
+
+/// **Bot-to-bot, end to end.** A publisher sets `regime`; a consumer reads it —
+/// but only on the bar after it was published.
+#[test]
+fn one_bot_publishes_a_signal_another_consumes() {
+    let publisher = r#"
+        fn config() { #{ instrument: "BTC-USD", timeframe: "1h",
+                         indicators: #{ a: sma(1) },
+                         publish: #{ regime: #{ kind: "text", staleness: "6h" } } } }
+        fn on_bar(ctx) { ctx.publish("regime", "risk_off"); 1.0 }
+    "#;
+
+    let mut s = Supervisor::new(dec!(100000));
+    // The publisher's declared signal must be registered so the consumer can
+    // subscribe and so the published value validates.
+    s.register_signal_specs(&[SignalSpec::text("regime", Duration::hours(6)).unwrap()])
+        .unwrap();
+
+    // "aaa" sorts before "zzz", so the publisher runs first each bar — but the
+    // lag must make that irrelevant.
+    s.add(
+        BotHandle::new(
+            "aaa_pub",
+            sym(),
+            Box::new(RhaiBot::compile("p", publisher).unwrap()),
+        ),
+        dec!(0.1),
+    )
+    .unwrap();
+    s.add(
+        BotHandle::new(
+            "zzz_con",
+            sym(),
+            Box::new(RhaiBot::compile("c", regime_aware()).unwrap()),
+        ),
+        dec!(0.1),
+    )
+    .unwrap();
+
+    // Bar 0: publisher emits risk_off at this close; consumer cannot see it yet.
+    let tick = s.on_bar(&bar(100.0, 0));
+    assert_eq!(
+        tick.published.len(),
+        1,
+        "the publication is surfaced to persist"
+    );
+    assert_eq!(tick.published[0].name, name("regime"));
+    assert_eq!(
+        s.get("zzz_con").unwrap().last_target,
+        Some(1.0),
+        "consumer has not seen the signal on the publishing bar"
+    );
+
+    // Bar 1: now the consumer reads risk_off and flattens.
+    s.on_bar(&bar(100.0, 1));
+    assert_eq!(
+        s.get("zzz_con").unwrap().last_target,
+        Some(0.0),
+        "one bar later, the published signal is visible and flattens the consumer"
+    );
+}
+
+/// An out-of-band value for a signal no source registered is refused, so a
+/// stray feed cannot inject an unknown signal into the book.
+#[test]
+fn an_unregistered_external_signal_is_refused() {
+    let mut s = Supervisor::new(dec!(100000));
+    let stray = SignalValue::immediate(
+        name("regime"),
+        bar(100.0, 0).ts_close,
+        SignalDatum::Text("x".into()),
+    )
+    .unwrap();
+    let err = s.observe_signal(stray).expect_err("must refuse");
+    assert_eq!(err.code(), "VALIDATION.UNKNOWN_SIGNAL");
+}

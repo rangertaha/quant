@@ -65,17 +65,31 @@ impl SignalRegistry {
     /// up. That is the class of nondeterminism docs/architecture.md rules out,
     /// so it is an error rather than a last-writer-wins.
     pub fn register(&mut self, source: &dyn SignalSource) -> Result<()> {
-        for spec in source.signals() {
-            if let Some((_, owner)) = self.specs.get(&spec.name) {
-                return Err(Error::Other(anyhow::anyhow!(
-                    "VALIDATION.DUPLICATE_NAME: signal '{}' is claimed by both \
-                     '{owner}' and '{}'",
-                    spec.name,
-                    source.name()
-                )));
+        self.register_specs(source.name(), &source.signals())
+    }
+
+    /// Register a list of specs under a named owner.
+    ///
+    /// The spec-level entry point, for producers that are not a `SignalSource`
+    /// object — a bot declaring what it publishes, an external feed described by
+    /// config. Re-registering the *same* owner with the *same* spec is a no-op,
+    /// so a bot reloaded from a watched directory does not collide with itself;
+    /// a *different* owner claiming a name still conflicts.
+    pub fn register_specs(&mut self, owner: &str, specs: &[SignalSpec]) -> Result<()> {
+        for spec in specs {
+            match self.specs.get(&spec.name) {
+                Some((existing, prev)) if prev == owner && existing == spec => continue,
+                Some((_, prev)) => {
+                    return Err(Error::Other(anyhow::anyhow!(
+                        "VALIDATION.DUPLICATE_NAME: signal '{}' is claimed by both \
+                         '{prev}' and '{owner}'",
+                        spec.name,
+                    )))
+                }
+                None => {}
             }
             self.specs
-                .insert(spec.name.clone(), (spec, source.name().to_string()));
+                .insert(spec.name.clone(), (spec.clone(), owner.to_string()));
         }
         Ok(())
     }

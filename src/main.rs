@@ -193,7 +193,9 @@ async fn run() -> Result<()> {
             bars,
             record,
         } => paper(&symbol, &tf, &bot, bars, record.as_deref()).await,
-        Command::Serve { bind, bots, equity } => serve(&bind, &bots, equity).await,
+        Command::Serve { bind, bots, equity } => {
+            serve(&bind, &bots, equity, catalog.root().to_path_buf()).await
+        }
         Command::VerifyParity {
             ticks,
             bot,
@@ -348,7 +350,8 @@ async fn paper(
 }
 
 /// Start the control plane.
-async fn serve(bind: &str, bots: &[String], equity: f64) -> Result<()> {
+async fn serve(bind: &str, bots: &[String], equity: f64, data_dir: PathBuf) -> Result<()> {
+    use quant::data::SignalStore;
     use quant::server::http::{serve as http_serve, AppState};
     use quant::server::supervisor::{BotHandle, Supervisor};
     use quant::server::SecretStore;
@@ -409,8 +412,13 @@ async fn serve(bind: &str, bots: &[String], equity: f64) -> Result<()> {
     {
         let tf: Timeframe = "1m".parse()?;
         println!("  feed  {instrument} {tf} (one subscription, shared)");
+        // Bot publications are recorded forward into the same catalogue a
+        // backtest reads, so a signal published live accrues history.
+        let signals = SignalStore::new(data_dir);
         tokio::spawn(async move {
-            if let Err(e) = quant::server::runner::run(supervisor, last_price, instrument, tf).await
+            if let Err(e) =
+                quant::server::runner::run(supervisor, last_price, instrument, tf, Some(signals))
+                    .await
             {
                 tracing::error!("feed stopped: {e}");
             }

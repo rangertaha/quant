@@ -10,9 +10,11 @@ use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 
-use crate::core::{Bar, Price, Result, Symbol, Venue};
+use crate::core::signal::{SignalDatum, SignalName, SignalValue};
+use crate::core::{Bar, Price, Result, SignalSpec, Symbol, Venue};
 use crate::engine::risk::{Gate, ProvisionalState, Verdict};
 use crate::engine::{Allocator, Order, Sizer, SizerConfig};
+use crate::signals::{SignalBook, SignalRegistry};
 use crate::strategy::Strategy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,11 @@ impl BotHandle {
 pub struct Tick {
     pub orders: Vec<(String, Order)>,
     pub rejections: Vec<(String, &'static str)>,
+    /// Signals bots published during this bar, already stamped with
+    /// `ts_available = bar.ts_close` and observed forward for the next bar. The
+    /// caller persists these to the `SignalStore` so their history accrues —
+    /// a bot-published signal is recorded on exactly the same path as a venue's.
+    pub published: Vec<SignalValue>,
 }
 
 pub struct Supervisor {
@@ -75,6 +82,14 @@ pub struct Supervisor {
     pub sizer: Sizer,
     pub equity: Decimal,
     pub kill_switch: bool,
+    /// Every signal the running bots may read or write, with its spec. Built as
+    /// bots are added (their `publish` declarations) and as external sources are
+    /// registered. A value for an unregistered signal is refused, so a bot can
+    /// never read one nobody vouched for.
+    registry: SignalRegistry,
+    /// The current value of each signal, as of the last observation. Read at
+    /// decision time through the one-bar visibility lag.
+    book: SignalBook,
 }
 
 impl Supervisor {
@@ -86,6 +101,8 @@ impl Supervisor {
             sizer: Sizer::new(SizerConfig::default()),
             equity,
             kill_switch: false,
+            registry: SignalRegistry::new(),
+            book: SignalBook::new(),
         }
     }
 
@@ -95,8 +112,111 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Register the signals a bot publishes, so other bots may subscribe and so
+    /// a published value can be validated against a declared type. Idempotent
+    /// per name; a second source claiming the same name is an error (see
+    /// `SignalRegistry::register`).
+    pub fn register_signal_specs(&mut self, specs: &[SignalSpec]) -> Result<()> {
+        self.registry.register_specs("bots", specs)
+    }
+
+    /// Register the signals an external source produces (funding rate, regime
+    /// feed, …). The runner calls this at startup for each configured source.
+    pub fn register_source_signals(&mut self, source: &str, specs: &[SignalSpec]) -> Result<()> {
+        self.registry.register_specs(source, specs)
+    }
+
+    /// Ingest one externally-produced signal value into the book.
+    ///
+    /// Refused if no source registered the name or the value's type disagrees
+    /// with the spec — the same gate `collect` applies, here so an out-of-band
+    /// feed cannot smuggle in an unknown or mistyped signal.
+    pub fn observe_signal(&mut self, value: SignalValue) -> Result<()> {
+        let spec = self
+            .registry
+            .spec(&value.name)
+            .ok_or_else(|| crate::core::Error::UnknownSignal(value.name.to_string()))?;
+        if !spec.accepts(&value) {
+            return Err(crate::core::Error::BadSignalValue {
+                name: value.name.to_string(),
+                reason: format!(
+                    "source produced {} but signal is declared {}",
+                    value.value.kind(),
+                    spec.kind
+                ),
+            });
+        }
+        self.book.observe(value);
+        Ok(())
+    }
+
+    /// The current value of a signal, ignoring the visibility lag. For
+    /// `quant status`, never for a decision.
+    pub fn peek_signal(&self, name: &SignalName) -> Option<&SignalValue> {
+        self.book.peek(name)
+    }
+
     pub fn get(&self, name: &str) -> Option<&BotHandle> {
         self.bots.iter().find(|b| b.name == name)
+    }
+
+    /// Stage bot `i`'s subscribed signals as of `bar.ts_close`.
+    ///
+    /// Values are resolved to owned data *before* the bot is touched, so the
+    /// borrow of the book and registry ends before the borrow of the bot
+    /// begins. A signal that is unregistered, not yet visible, or stale is
+    /// simply not staged — the script then reads it as `()`.
+    fn stage_signals(&mut self, i: usize, bar: &Bar) {
+        self.bots[i].strategy.clear_signals();
+        let subs = self.bots[i].strategy.subscriptions().to_vec();
+        for name in subs {
+            let staged: Option<SignalDatum> = match self.registry.spec(&name) {
+                Some(spec) => match self.book.get(&name, bar.ts_close, spec) {
+                    Ok(Some(value)) => Some(value.value.clone()),
+                    Ok(None) => None,
+                    Err(e) => {
+                        tracing::warn!(
+                            bot = %self.bots[i].name, signal = %name,
+                            "{}: not staging a stale signal", e.code()
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            if let Some(datum) = staged {
+                self.bots[i].strategy.set_signal(&name, &datum);
+            }
+        }
+    }
+
+    /// Take whatever bot `i` published this bar, stamp it, and observe it
+    /// forward.
+    ///
+    /// Every value is stamped `ts_event = ts_available = bar.ts_close` — a bot
+    /// publishes about *now*, at the close it just decided on. Observed into the
+    /// book at that instant, it becomes visible only from the next bar (the `<`
+    /// in `SignalBook::visible_at`), which is the one-bar lag that makes
+    /// bot-to-bot order-independent. Each accepted value is also handed to the
+    /// caller in `out.published` to persist to the history store.
+    fn drain_bot_publications(&mut self, i: usize, bar: &Bar, out: &mut Tick) {
+        let published = self.bots[i].strategy.drain_published();
+        let bot_name = self.bots[i].name.clone();
+        for (name, datum) in published {
+            let value = match SignalValue::immediate(name.clone(), bar.ts_close, datum) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(bot = %bot_name, signal = %name,
+                        "{}: dropping malformed published value", e.code());
+                    continue;
+                }
+            };
+            match self.observe_signal(value.clone()) {
+                Ok(()) => out.published.push(value),
+                Err(e) => tracing::warn!(bot = %bot_name, signal = %name,
+                    "{}: dropping published signal", e.code()),
+            }
+        }
     }
 
     /// Feed one closed bar to every bot watching that instrument.
@@ -113,15 +233,25 @@ impl Supervisor {
 
         let mut names: Vec<usize> = (0..self.bots.len()).collect();
         names.sort_by_key(|&i| self.bots[i].name.clone());
+        let running: Vec<usize> = names
+            .into_iter()
+            .filter(|&i| {
+                self.bots[i].state == BotState::Running && self.bots[i].instrument == bar.symbol
+            })
+            .collect();
 
-        for i in names {
-            let bot = &mut self.bots[i];
-            if bot.state != BotState::Running || bot.instrument != bar.symbol {
-                continue;
-            }
-            let Some(target) = bot.strategy.on_bar(bar) else {
+        for &i in &running {
+            // Stage this bot's subscribed signals from the book AS IT STANDS AT
+            // THE START OF THE BAR. Draining every bot's publications is deferred
+            // to after the whole decision pass (below), so a value one bot
+            // publishes this bar cannot overwrite the previous-bar value another
+            // bot is about to read — the one-bar lag would otherwise be defeated
+            // by iteration order, the exact nondeterminism it exists to remove.
+            self.stage_signals(i, bar);
+            let Some(target) = self.bots[i].strategy.on_bar(bar) else {
                 continue;
             };
+            let bot = &mut self.bots[i];
             bot.last_target = Some(target);
 
             // A bot's target is a fraction of ITS OWN sleeve.
@@ -146,6 +276,13 @@ impl Supervisor {
                 order_index.insert(bot.name.clone(), proposed.len());
                 proposed.push((bot.name.clone(), order));
             }
+        }
+
+        // Publications, drained only now that every bot has decided. Observed
+        // into the book here, they carry `ts_available = bar.ts_close` and so
+        // become visible from the NEXT bar — never this one.
+        for &i in &running {
+            self.drain_bot_publications(i, bar, &mut out);
         }
 
         // One risk pass over the batch, with provisional state mutating between

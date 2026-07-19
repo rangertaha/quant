@@ -324,66 +324,6 @@ impl RhaiBot {
     pub fn config(&self) -> &BotConfig {
         &self.config
     }
-
-    /// Stage a signal's current value for the next `on_bar`.
-    ///
-    /// The host calls this for each subscribed signal before driving the bar,
-    /// having already applied the one-bar visibility lag and the freshness
-    /// check. By the time a value reaches here it is one the bot may legitimately
-    /// act on; the script cannot second-guess or bypass that.
-    pub fn set_signal(&mut self, name: &SignalName, value: &SignalDatum) {
-        let dynamic = match value {
-            SignalDatum::Float(v) => Dynamic::from_float(*v),
-            SignalDatum::Text(s) => s.clone().into(),
-        };
-        self.current_signals
-            .lock()
-            .expect("uncontended")
-            .insert(name.to_string(), dynamic);
-    }
-
-    /// Forget every staged signal.
-    ///
-    /// Called between bars so a value that has fallen out of visibility or gone
-    /// stale is genuinely gone — leaving the previous bar's value staged would
-    /// let a bot read a figure the freshness check already rejected.
-    pub fn clear_signals(&mut self) {
-        self.current_signals.lock().expect("uncontended").clear();
-    }
-
-    /// Take everything the last `on_bar` published.
-    ///
-    /// Values the script could not have produced as a declared type (a `publish`
-    /// of an array, say) are dropped with a warning rather than propagated —
-    /// the same stance `collect` takes toward a misbehaving external source.
-    pub fn drain_published(&mut self) -> Vec<(SignalName, SignalDatum)> {
-        let raw = std::mem::take(&mut *self.published.lock().expect("uncontended"));
-        let mut out = Vec::with_capacity(raw.len());
-        for (name, value) in raw {
-            let Ok(name) = SignalName::new(name) else {
-                continue;
-            };
-            let datum = if value.is_float() {
-                value.as_float().ok().map(SignalDatum::Float)
-            } else if value.is_int() {
-                // A script literal `1` is an int; treat it as a float signal.
-                value.as_int().ok().map(|i| SignalDatum::Float(i as f64))
-            } else if value.is_string() {
-                value.into_string().ok().map(SignalDatum::Text)
-            } else {
-                None
-            };
-            match datum {
-                Some(d) => out.push((name, d)),
-                None => tracing::warn!(
-                    bot = %self.name,
-                    signal = %name,
-                    "DATA.BAD_SIGNAL: published a value that is neither number nor text"
-                ),
-            }
-        }
-        out
-    }
 }
 
 /// Parse a compact duration like `30s`, `5m`, `2h`, `1d`.
@@ -420,6 +360,70 @@ fn bad_duration(s: &str) -> Error {
 impl Strategy for RhaiBot {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn subscriptions(&self) -> &[SignalName] {
+        &self.config.subscribe
+    }
+
+    /// Stage a signal's current value for the next `on_bar`.
+    ///
+    /// The supervisor calls this for each subscribed signal before driving the
+    /// bar, having already applied the one-bar visibility lag and the freshness
+    /// check. By the time a value reaches here it is one the bot may legitimately
+    /// act on; the script cannot second-guess or bypass that.
+    fn set_signal(&mut self, name: &SignalName, value: &SignalDatum) {
+        let dynamic = match value {
+            SignalDatum::Float(v) => Dynamic::from_float(*v),
+            SignalDatum::Text(s) => s.clone().into(),
+        };
+        self.current_signals
+            .lock()
+            .expect("uncontended")
+            .insert(name.to_string(), dynamic);
+    }
+
+    /// Forget every staged signal.
+    ///
+    /// Called between bars so a value that has fallen out of visibility or gone
+    /// stale is genuinely gone — leaving the previous bar's value staged would
+    /// let a bot read a figure the freshness check already rejected.
+    fn clear_signals(&mut self) {
+        self.current_signals.lock().expect("uncontended").clear();
+    }
+
+    /// Take everything the last `on_bar` published.
+    ///
+    /// Values the script could not have produced as a declared type (a `publish`
+    /// of an array, say) are dropped with a warning rather than propagated —
+    /// the same stance `collect` takes toward a misbehaving external source.
+    fn drain_published(&mut self) -> Vec<(SignalName, SignalDatum)> {
+        let raw = std::mem::take(&mut *self.published.lock().expect("uncontended"));
+        let mut out = Vec::with_capacity(raw.len());
+        for (name, value) in raw {
+            let Ok(name) = SignalName::new(name) else {
+                continue;
+            };
+            let datum = if value.is_float() {
+                value.as_float().ok().map(SignalDatum::Float)
+            } else if value.is_int() {
+                // A script literal `1` is an int; treat it as a float signal.
+                value.as_int().ok().map(|i| SignalDatum::Float(i as f64))
+            } else if value.is_string() {
+                value.into_string().ok().map(SignalDatum::Text)
+            } else {
+                None
+            };
+            match datum {
+                Some(d) => out.push((name, d)),
+                None => tracing::warn!(
+                    bot = %self.name,
+                    signal = %name,
+                    "DATA.BAD_SIGNAL: published a value that is neither number nor text"
+                ),
+            }
+        }
+        out
     }
 
     fn on_bar(&mut self, bar: &Bar) -> Option<f64> {

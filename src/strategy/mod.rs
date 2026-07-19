@@ -3,7 +3,7 @@
 pub mod sma_cross;
 pub use sma_cross::SmaCross;
 
-use crate::core::Bar;
+use crate::core::{Bar, SignalDatum, SignalName};
 
 /// TEACHES (Rust): the return type is the design. A strategy hands back a
 /// target — a fraction of equity in `[-1, 1]` — and has no way to express an
@@ -14,4 +14,36 @@ pub trait Strategy: Send {
 
     /// Called once per closed bar. `None` means "no change".
     fn on_bar(&mut self, bar: &Bar) -> Option<f64>;
+
+    // -- signals ----------------------------------------------------------
+    //
+    // Default no-ops so a strategy that reads no signals — the hardcoded Rust
+    // ones — costs nothing and stays unaware of the machinery. The supervisor
+    // drives these around each `on_bar`; only a bot that subscribed or
+    // published does any work.
+
+    /// The signals this strategy reads. The supervisor stages exactly these
+    /// before `on_bar`, and nothing else — a strategy cannot read a signal it
+    /// did not declare, because the supervisor never stages one.
+    fn subscriptions(&self) -> &[SignalName] {
+        &[]
+    }
+
+    /// Stage a signal's current value for the next `on_bar`.
+    ///
+    /// Called only with a value the supervisor has already confirmed is visible
+    /// (past the one-bar lag) and fresh (within the signal's staleness budget).
+    fn set_signal(&mut self, _name: &SignalName, _value: &SignalDatum) {}
+
+    /// Forget every staged signal. Called before each bar's staging so a value
+    /// that has gone stale or invisible is genuinely gone, not left lingering
+    /// from the previous bar.
+    fn clear_signals(&mut self) {}
+
+    /// Take whatever the last `on_bar` published. The supervisor stamps each
+    /// value's `ts_available` with the bar close and observes it forward, so no
+    /// other bot can read it until the next bar.
+    fn drain_published(&mut self) -> Vec<(SignalName, SignalDatum)> {
+        Vec::new()
+    }
 }

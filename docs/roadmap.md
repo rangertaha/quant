@@ -169,6 +169,15 @@ registry that `compare` needs.
 ### M7 — Signals & plugins ◐
 `SignalSource`, signal history recording, a second venue, notifiers.
 
+Delivered, and now **wired into the live loop**: the supervisor stages each
+bot's subscribed signals through the one-bar visibility lag and freshness check
+before `on_bar`, drains publications afterward (deferred to the end of the bar
+so a value one bot publishes cannot overwrite the previous-bar value another is
+about to read), and records both external and bot-published values forward into
+the same `SignalStore` a backtest reads point-in-time. `runner::ingest_signals`
+polls external sources; `serve` persists live publications. See
+`tests/supervisor.rs` for the end-to-end lag, freshness, and bot-to-bot tests.
+
 Delivered:
 
 - **Signals** (`src/core/signal.rs`, `src/signals/`). `SignalValue` carries
@@ -190,10 +199,10 @@ Delivered:
   (`src/core/status.rs`), derived from the status code — never string matching.
   `NotificationBus` drops on a full bounded queue rather than blocking the loop.
 
-Not yet wired into the live event loop: signals are recorded and read
-point-in-time, but the supervisor does not yet merge a `SignalSource` stream
-into the running bar loop or persist bot publications forward. That, plus
-`on_signal`/`Job`, is the remainder of M7.
+Remaining: the `on_signal`/`Job` handlers, and constructing external
+`SignalSource`s from deploy config (the mechanism — `ingest_signals` — exists
+and is tested; no source is wired from config yet, so there is nothing to poll
+in `serve` until one is declared).
 
 The second venue defined the real `DataSource` shape — written from two
 concrete cases rather than guessed from one.
