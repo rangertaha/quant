@@ -8,6 +8,7 @@ pub mod core;
 pub mod data;
 pub mod engine;
 pub mod script;
+pub mod server;
 pub mod store;
 pub mod strategy;
 pub mod venues;

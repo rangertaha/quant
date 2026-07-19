@@ -44,6 +44,10 @@ rhai = { version = "1", features = ["sync", "no_custom_syntax"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["trace"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
