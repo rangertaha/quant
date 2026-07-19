@@ -1,0 +1,335 @@
+//! The data jobs: `verify` and `backfill`.
+//!
+//! Both wrap the catalogue operations the CLI already exposes, so `POST /jobs`
+//! and `quant backfill` drive the same code — the CLI-parity invariant means a
+//! job cannot become a second, divergent path to the same work.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::{json, Value};
+
+use crate::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
+use crate::data::Catalog;
+use crate::server::jobs::{Job, JobCtx, JobOutcome};
+
+/// Map a job type string to its implementation.
+///
+/// The one place a kind becomes a job — a new job is wired in here and is then
+/// reachable over HTTP and the CLI with no route to add. An unknown kind is
+/// `None`, which the HTTP layer turns into `JOB.UNKNOWN_TYPE`.
+pub fn build_job(kind: &str, data_dir: PathBuf) -> Option<Arc<dyn Job>> {
+    match kind {
+        "verify" => Some(Arc::new(VerifyJob { data_dir })),
+        "backfill" => Some(Arc::new(BackfillJob { data_dir })),
+        _ => None,
+    }
+}
+
+// -- shared param parsing ---------------------------------------------------
+
+fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
+    params.get(key).and_then(|v| v.as_str()).ok_or_else(|| {
+        Error::Other(anyhow::anyhow!(
+            "JOB.BAD_PARAMS: missing string field '{key}'"
+        ))
+    })
+}
+
+fn parse_symbol(params: &Value) -> Result<Symbol> {
+    Symbol::new(required_str(params, "symbol")?)
+}
+
+fn parse_timeframe(params: &Value) -> Result<Timeframe> {
+    // Default to 1h, matching the CLI.
+    params
+        .get("timeframe")
+        .and_then(|v| v.as_str())
+        .unwrap_or("1h")
+        .parse()
+}
+
+fn parse_venue(params: &Value) -> Result<Venue> {
+    params
+        .get("venue")
+        .and_then(|v| v.as_str())
+        .unwrap_or("coinbase")
+        .parse()
+}
+
+fn parse_date(s: &str) -> Result<chrono::DateTime<Utc>> {
+    use chrono::TimeZone;
+    let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|e| Error::Other(anyhow::anyhow!("JOB.BAD_PARAMS: bad date '{s}': {e}")))?;
+    Ok(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).expect("midnight is valid")))
+}
+
+// -- verify -----------------------------------------------------------------
+
+/// Check stored bars for gaps, duplicates, and malformed rows.
+///
+/// Always `SUCCEEDED`, never `PARTIAL`: the job's task is to *report* on the
+/// catalogue, and it completes that whether or not the data is clean. The gaps
+/// live in the result, where a caller inspects them — a dirty catalogue is a
+/// finding, not a failed verification.
+pub struct VerifyJob {
+    pub data_dir: PathBuf,
+}
+
+#[async_trait]
+impl Job for VerifyJob {
+    fn kind(&self) -> &str {
+        "verify"
+    }
+
+    async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
+        let symbol = parse_symbol(&params)?;
+        let tf = parse_timeframe(&params)?;
+        let venue = parse_venue(&params)?;
+
+        ctx.progress(0.1, "reading catalogue");
+        let catalog = Catalog::new(&self.data_dir);
+        let report = catalog.verify(venue, &symbol, tf)?;
+        ctx.progress(1.0, "verified");
+
+        Ok(JobOutcome::done(json!({
+            "venue": venue.as_str(),
+            "symbol": symbol.as_str(),
+            "timeframe": tf.as_str(),
+            "bars": report.bars,
+            "gaps": report.gaps.len(),
+            "duplicates": report.duplicates,
+            "malformed": report.malformed,
+            "clean": report.is_clean(),
+        })))
+    }
+}
+
+// -- backfill ---------------------------------------------------------------
+
+/// Fetch candles into the catalogue, filling only what is missing.
+///
+/// Returns `PARTIAL` when the venue could not supply the whole requested range
+/// — a gap remaining after the fetch means the data simply does not exist
+/// upstream, and a caller must know before backtesting over it.
+pub struct BackfillJob {
+    pub data_dir: PathBuf,
+}
+
+#[async_trait]
+impl Job for BackfillJob {
+    fn kind(&self) -> &str {
+        "backfill"
+    }
+
+    async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
+        let symbol = parse_symbol(&params)?;
+        let tf = parse_timeframe(&params)?;
+        let venue = parse_venue(&params)?;
+        let from = parse_date(required_str(&params, "from")?)?;
+        let to = match params.get("to").and_then(|v| v.as_str()) {
+            Some(s) => parse_date(s)?,
+            None => Utc::now(),
+        };
+        let range = TimeRange::new(from, to)?;
+
+        let catalog = Catalog::new(&self.data_dir);
+        let missing = catalog.missing_ranges(venue, &symbol, tf, range)?;
+        if missing.is_empty() {
+            ctx.progress(1.0, "already complete");
+            return Ok(JobOutcome::done(json!({
+                "venue": venue.as_str(),
+                "symbol": symbol.as_str(),
+                "timeframe": tf.as_str(),
+                "fetched": 0,
+                "note": "range already stored",
+            })));
+        }
+
+        let source = crate::venues::for_venue(venue);
+        let total = missing.len();
+        let mut fetched = 0usize;
+        for (i, r) in missing.iter().enumerate() {
+            ctx.progress(
+                i as f64 / total as f64,
+                format!("fetching range {} of {total}", i + 1),
+            );
+            let bars = source.candles(&symbol, tf, *r).await?;
+            if !bars.is_empty() {
+                fetched += bars.len();
+                catalog.write(&bars)?;
+            }
+        }
+
+        ctx.progress(0.95, "verifying");
+        let report = catalog.verify(venue, &symbol, tf)?;
+        let value = json!({
+            "venue": venue.as_str(),
+            "symbol": symbol.as_str(),
+            "timeframe": tf.as_str(),
+            "fetched": fetched,
+            "stored": report.bars,
+            "gaps_remaining": report.gaps.len(),
+        });
+
+        // A gap the venue could not fill means the range is not fully available
+        // upstream — PARTIAL, so the caller does not backtest a hole.
+        Ok(if report.gaps.is_empty() {
+            JobOutcome::done(value)
+        } else {
+            JobOutcome::partial(value)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Price, Quantity};
+    use crate::server::jobs::{JobState, Jobs};
+    use chrono::TimeZone;
+    use rust_decimal_macros::dec;
+    use std::time::Duration;
+
+    fn sym() -> Symbol {
+        Symbol::new("BTC-USD").unwrap()
+    }
+
+    fn bar_at(secs: i64) -> crate::core::Bar {
+        crate::core::Bar::new(
+            Venue::Coinbase,
+            sym(),
+            Timeframe::H1,
+            Utc.timestamp_opt(secs, 0).unwrap(),
+            Price(dec!(100)),
+            Price(dec!(110)),
+            Price(dec!(90)),
+            Price(dec!(105)),
+            Quantity(dec!(1)),
+        )
+    }
+
+    async fn wait(jobs: &Jobs, id: &str) -> crate::server::jobs::JobRecord {
+        for _ in 0..200 {
+            let rec = jobs.get(id).unwrap();
+            if rec.state.is_terminal() {
+                return rec;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("job never finished");
+    }
+
+    #[test]
+    fn build_job_maps_known_kinds_and_rejects_the_rest() {
+        assert!(build_job("verify", PathBuf::from("/tmp")).is_some());
+        assert!(build_job("backfill", PathBuf::from("/tmp")).is_some());
+        assert!(build_job("nonsense", PathBuf::from("/tmp")).is_none());
+    }
+
+    /// **The verify job over a real catalogue** — fully offline.
+    #[tokio::test]
+    async fn verify_job_reports_a_clean_catalogue() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(dir.path());
+        let bars: Vec<_> = (0..24).map(|i| bar_at(1_704_117_600 + i * 3600)).collect();
+        catalog.write(&bars).unwrap();
+
+        let jobs = Jobs::new();
+        let job = build_job("verify", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(job, json!({ "symbol": "BTC-USD", "timeframe": "1h" }), "v1");
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Succeeded);
+        let result = rec.result.unwrap();
+        assert_eq!(result["bars"], 24);
+        assert_eq!(result["clean"], true);
+    }
+
+    #[tokio::test]
+    async fn verify_job_reports_gaps_as_a_finding_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(dir.path());
+        // 0, 1, then a hole, then 4.
+        catalog
+            .write(
+                &[0, 1, 4]
+                    .iter()
+                    .map(|i| bar_at(1_704_117_600 + i * 3600))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+
+        let jobs = Jobs::new();
+        let job = build_job("verify", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(job, json!({ "symbol": "BTC-USD" }), "v2");
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(
+            rec.state,
+            JobState::Succeeded,
+            "verify completes even on a dirty catalogue"
+        );
+        assert_eq!(rec.result.unwrap()["gaps"], 1);
+    }
+
+    #[tokio::test]
+    async fn verify_job_rejects_a_missing_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new();
+        let job = build_job("verify", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(job, json!({ "timeframe": "1h" }), "v3");
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Failed);
+        assert!(rec.error.unwrap().contains("JOB.BAD_PARAMS"));
+    }
+
+    /// **The backfill job over an already-complete range** — no network: nothing
+    /// is missing, so it succeeds having fetched zero.
+    #[tokio::test]
+    async fn backfill_job_over_a_stored_range_fetches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(dir.path());
+        // Store every hourly bar of 2024-01-01, so the whole day is contiguous.
+        let start = Utc
+            .with_ymd_and_hms(2024, 1, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let bars: Vec<_> = (0..24).map(|i| bar_at(start + i * 3600)).collect();
+        catalog.write(&bars).unwrap();
+
+        let jobs = Jobs::new();
+        let job = build_job("backfill", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            json!({ "symbol": "BTC-USD", "timeframe": "1h",
+                    "from": "2024-01-01", "to": "2024-01-02" }),
+            "b1",
+        );
+
+        // The requested day is fully stored, so nothing is missing — the job
+        // completes offline having fetched zero.
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Succeeded);
+        assert_eq!(rec.result.unwrap()["fetched"], 0);
+    }
+
+    #[tokio::test]
+    async fn backfill_job_rejects_a_bad_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new();
+        let job = build_job("backfill", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            json!({ "symbol": "BTC-USD", "from": "not-a-date" }),
+            "b2",
+        );
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Failed);
+        assert!(rec.error.unwrap().contains("JOB.BAD_PARAMS"));
+    }
+}

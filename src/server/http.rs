@@ -17,8 +17,11 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 
+use std::path::PathBuf;
+
 use crate::core::{Error, Price, Result};
 use crate::server::commands::{Action, Command, CommandResult, ItemResult};
+use crate::server::jobs::{build_job, Jobs};
 use crate::server::secrets::SecretStore;
 use crate::server::supervisor::Supervisor;
 
@@ -34,12 +37,17 @@ pub struct AppState {
     /// second market sell.
     pub applied: Mutex<std::collections::BTreeMap<String, CommandResult>>,
     pub last_price: Arc<Mutex<Decimal>>,
+    /// Submitted jobs and their live state.
+    pub jobs: Jobs,
+    /// Catalogue root, so a data job knows where to read and write.
+    pub data_dir: PathBuf,
 }
 
 type Shared = Arc<AppState>;
 
 /// A domain rejection is a SUCCESS at the transport layer: the request worked,
 /// the answer was no. 4xx is reserved for malformed requests.
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -91,6 +99,8 @@ pub fn router(state: Shared) -> Router {
         .route("/bots", get(list_bots))
         .route("/account", get(account))
         .route("/commands", post(run_command))
+        .route("/jobs", get(list_jobs).post(submit_job))
+        .route("/jobs/{id}", get(get_job))
         .route("/secrets", get(list_secrets).post(set_secret))
         .route("/secrets/{name}", delete(remove_secret))
         .route("/secrets/{name}/test", post(test_secret))
@@ -134,6 +144,64 @@ async fn account(
         "allocated": sup.allocator.total_allocated().to_string(),
         "exposure": sup.exposure("BTC-USD", Price(price)).to_string(),
     })))
+}
+
+/// `POST /jobs { "type": "backfill", ... }` — submit a typed operation.
+///
+/// The whole body is handed to the job as its params; the job reads the fields
+/// it needs. An unknown `type` is a client error (`400`), not a domain no —
+/// there is no such operation to run.
+async fn submit_job(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+
+    let kind = body.get("type").and_then(|v| v.as_str()).ok_or(ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "JOB.BAD_PARAMS",
+        message: "missing job \"type\"".into(),
+    })?;
+
+    let job = build_job(kind, state.data_dir.clone()).ok_or(ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "JOB.UNKNOWN_TYPE",
+        message: format!("no such job type: {kind}"),
+    })?;
+
+    // A UUID seeds the id here — the registry stays free of ambient randomness.
+    let id = state
+        .jobs
+        .submit(job, body, &uuid::Uuid::new_v4().to_string());
+    Ok(Json(json!({ "id": id, "state": "QUEUED" })))
+}
+
+/// `GET /jobs/:id` — status, progress, and result once terminal.
+async fn get_job(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    match state.jobs.get(&id) {
+        Some(rec) => Ok(Json(rec.to_json())),
+        None => Err(ApiError {
+            status: StatusCode::NOT_FOUND,
+            code: "JOB.NOT_FOUND",
+            message: format!("no such job: {id}"),
+        }),
+    }
+}
+
+/// `GET /jobs` — every submitted job.
+async fn list_jobs(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let jobs: Vec<_> = state.jobs.list().iter().map(|r| r.to_json()).collect();
+    Ok(Json(json!({ "jobs": jobs })))
 }
 
 async fn run_command(
@@ -369,6 +437,8 @@ mod tests {
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
+            jobs: Jobs::new(),
+            data_dir: std::env::temp_dir(),
         })
     }
 
@@ -415,5 +485,108 @@ mod tests {
         let fut = serve(state(), addr, false);
         let timed = tokio::time::timeout(std::time::Duration::from_millis(80), fut).await;
         assert!(timed.is_err(), "should still be serving, not rejected");
+    }
+
+    // -- jobs over HTTP ---------------------------------------------------
+
+    async fn poll_job(s: &Shared, id: &str) -> serde_json::Value {
+        for _ in 0..200 {
+            let body = get_job(State(s.clone()), bearer("test-token"), Path(id.to_string()))
+                .await
+                .unwrap()
+                .0;
+            let terminal = matches!(
+                body["state"].as_str(),
+                Some("SUCCEEDED") | Some("PARTIAL") | Some("FAILED")
+            );
+            if terminal {
+                return body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("job never finished");
+    }
+
+    #[tokio::test]
+    async fn a_submitted_job_runs_and_is_fetchable_by_id() {
+        // A temp catalogue with a clean day of bars, so the verify job succeeds.
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = crate::data::Catalog::new(dir.path());
+        let start = 1_704_067_200i64; // 2024-01-01T00:00Z
+        let bars: Vec<_> = (0..24)
+            .map(|i| {
+                crate::core::Bar::new(
+                    crate::core::Venue::Coinbase,
+                    crate::core::Symbol::new("BTC-USD").unwrap(),
+                    crate::core::Timeframe::H1,
+                    chrono::TimeZone::timestamp_opt(&chrono::Utc, start + i * 3600, 0).unwrap(),
+                    Price(Decimal::from(100)),
+                    Price(Decimal::from(110)),
+                    Price(Decimal::from(90)),
+                    Price(Decimal::from(105)),
+                    crate::core::Quantity(Decimal::from(1)),
+                )
+            })
+            .collect();
+        catalog.write(&bars).unwrap();
+
+        let s = Arc::new(AppState {
+            supervisor: Arc::new(Mutex::new(Supervisor::new(Decimal::from(100_000)))),
+            secrets: Mutex::new(SecretStore::new()),
+            token: "test-token".into(),
+            applied: Mutex::new(Default::default()),
+            last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
+            jobs: Jobs::new(),
+            data_dir: dir.path().to_path_buf(),
+        });
+
+        let submitted = submit_job(
+            State(s.clone()),
+            bearer("test-token"),
+            Json(json!({ "type": "verify", "symbol": "BTC-USD", "timeframe": "1h" })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(submitted["state"], "QUEUED");
+        let id = submitted["id"].as_str().unwrap();
+
+        let done = poll_job(&s, id).await;
+        assert_eq!(done["state"], "SUCCEEDED");
+        assert_eq!(done["result"]["bars"], 24);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_job_type_is_a_client_error() {
+        let s = state();
+        let err = submit_job(
+            State(s),
+            bearer("test-token"),
+            Json(json!({ "type": "teleport" })),
+        )
+        .await
+        .expect_err("unknown type");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "JOB.UNKNOWN_TYPE");
+    }
+
+    #[tokio::test]
+    async fn fetching_an_unknown_job_is_404() {
+        let s = state();
+        let err = get_job(State(s), bearer("test-token"), Path("job_nope".into()))
+            .await
+            .expect_err("not found");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn jobs_require_authentication() {
+        let s = state();
+        assert!(list_jobs(State(s.clone()), bearer("wrong")).await.is_err());
+        assert!(
+            submit_job(State(s), bearer("wrong"), Json(json!({ "type": "verify" })))
+                .await
+                .is_err()
+        );
     }
 }

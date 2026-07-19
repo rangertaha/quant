@@ -451,6 +451,8 @@ async fn serve(
         token,
         applied: Mutex::new(Default::default()),
         last_price: last_price.clone(),
+        jobs: quant::server::jobs::Jobs::new(),
+        data_dir: data_dir.clone(),
     });
 
     // Drive the bots from a live feed, if any of them named an instrument.

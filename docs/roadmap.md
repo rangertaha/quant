@@ -206,9 +206,18 @@ Delivered:
   <file.toml>` registers the spec, spawns the producer, and the runner ingests
   it each loop. Example: `strategies/signals/funding_rate.toml`.
 
-Remaining: the `on_signal`/`Job` handlers. Only the generic HTTP source exists
-so far; a websocket-backed or webhook-receiver source would reuse the same
-`ChannelSignalSource` bridge.
+- **`on_signal`** (`src/script/host.rs`, `src/server/supervisor.rs`). A bot's
+  optional `on_signal(ctx, sig)` fires the instant a subscribed signal arrives,
+  sizing and risk-gating any target exactly as a bar would — the immediate path,
+  which deliberately bypasses the one-bar lag that governs `ctx.signal` in
+  `on_bar`.
+- **Jobs** (`src/server/jobs/`). A `Job` trait with progress reporting and a
+  registry that runs each on its own task; `verify` and `backfill` implemented,
+  reachable at `POST /jobs` / `GET /jobs/:id`. `PARTIAL` is distinct from
+  `SUCCEEDED`, so a backfill that could not fill a gap says so.
+
+Remaining: a websocket-backed or webhook-receiver signal source (both reuse the
+`ChannelSignalSource` bridge), and the `backtest`/`sweep` job types.
 
 The second venue defined the real `DataSource` shape — written from two
 concrete cases rather than guessed from one.
