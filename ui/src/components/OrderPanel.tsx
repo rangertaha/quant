@@ -24,8 +24,14 @@ export function OrderPanel({ client, bots, onDone }: Props) {
   const [result, setResult] = useState<string>()
 
   const send = async (action: Action) => {
-    if (action === 'kill' && !dryRun) {
-      if (!confirm('Kill halts all bots. Continue?')) return
+    // Non-dry-run destructive actions confirm first: both send real orders /
+    // halt trading, so a stray click must not fire them.
+    if (!dryRun && (action === 'kill' || action === 'flatten')) {
+      const msg =
+        action === 'kill'
+          ? 'Kill halts all bots. Continue?'
+          : 'Flatten sends market orders to close live positions. Continue?'
+      if (!confirm(msg)) return
     }
     const cmd: Command = {
       action,

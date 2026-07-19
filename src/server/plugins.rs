@@ -1,6 +1,6 @@
 //! Plugin configuration — schema, validation, and the `conf.d` store.
 //!
-//! Realizes the model in [docs/config.md](../../docs/config.md): every plugin
+//! Realizes the model in [docs/reference/config.md](../../docs/reference/config.md): every plugin
 //! declares its config as a [`FieldSpec`] list; values default from the plugin's
 //! `conf.d/<name>.toml` drop-in and are overridable via the API. Credentials are
 //! **never** stored here — a `Secret` field holds the *name* of an entry in the
@@ -10,7 +10,7 @@
 //! This is the first slice: the schema, validation (unknown/typed/enum), and a
 //! read/write conf.d store behind `GET/PUT /plugins`. Startup fail-fast wiring,
 //! the full precedence chain, and connectivity health are deferred — see
-//! docs/desktop-app-plan.md.
+//! docs/planning/desktop-app-plan.md.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -229,7 +229,7 @@ pub struct PluginStore {
 
 impl PluginStore {
     /// `config_dir` is the platform config directory; drop-ins live in its
-    /// `conf.d/` subdirectory (docs/config.md).
+    /// `conf.d/` subdirectory (docs/reference/config.md).
     pub fn new(config_dir: impl AsRef<Path>) -> Self {
         PluginStore {
             dir: config_dir.as_ref().join("conf.d"),
@@ -240,10 +240,31 @@ impl PluginStore {
         self.dir.join(format!("{name}.toml"))
     }
 
+    /// Reject a name that could escape `conf.d/` when joined into a path.
+    ///
+    /// Every caller today passes a static registry name (the HTTP layer resolves
+    /// `descriptor(&name)` before touching the store), so this never fires — it
+    /// is defense-in-depth against a future caller that threads an untrusted
+    /// `:name` straight through to `load`/`save`. A bare `[A-Za-z0-9_-]` name
+    /// cannot contain `/`, `\`, or `..`.
+    fn checked(name: &str) -> Result<()> {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(Error::Other(anyhow::anyhow!(
+                "PLUGIN.BAD_CONFIG: invalid plugin name '{name}'"
+            )));
+        }
+        Ok(())
+    }
+
     /// Load a plugin's saved config, or defaults if it has no drop-in yet. A
     /// malformed file is an error, not a silent default — a typo that reverted a
     /// setting is exactly what must not pass unnoticed.
     pub fn load(&self, name: &str) -> Result<PluginConfig> {
+        Self::checked(name)?;
         let path = self.path(name);
         if !path.exists() {
             return Ok(PluginConfig::default());
@@ -262,6 +283,7 @@ impl PluginStore {
     /// hand-repaired. `rename` within the same directory is atomic, so a reader
     /// sees either the old file or the complete new one, never a partial.
     pub fn save(&self, name: &str, cfg: &PluginConfig) -> Result<()> {
+        Self::checked(name)?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::Other(anyhow::anyhow!("mkdir {}: {e}", self.dir.display())))?;
         let text = toml::to_string_pretty(cfg)
@@ -334,7 +356,7 @@ pub fn descriptor_json(
 /// Every configurable plugin and its schema.
 ///
 /// Hand-written, like [`crate::data::udwf::registry`] — adding a plugin is
-/// adding an entry here. (The `inventory`-based discovery in docs/extending.md
+/// adding an entry here. (The `inventory`-based discovery in docs/guide/extending.md
 /// remains aspirational; a table is the real mechanism today.)
 pub fn registry() -> Vec<PluginDescriptor> {
     vec![
@@ -535,6 +557,23 @@ mod tests {
         let cfg = store.load("coinbase").unwrap();
         assert!(cfg.plugin.enabled);
         assert!(cfg.config.is_empty());
+    }
+
+    /// Defense-in-depth: a name that could escape `conf.d/` is refused, so a
+    /// future caller wiring an untrusted `:name` through cannot traverse.
+    #[test]
+    fn a_name_that_could_traverse_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(dir.path());
+        for bad in ["../evil", "a/b", "..", "foo.bar", ""] {
+            assert!(store.load(bad).is_err(), "load must reject {bad:?}");
+            assert!(
+                store.save(bad, &PluginConfig::default()).is_err(),
+                "save must reject {bad:?}"
+            );
+        }
+        // A normal registry name is still fine.
+        assert!(store.load("coinbase").is_ok());
     }
 
     #[test]

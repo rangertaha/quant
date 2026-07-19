@@ -3,6 +3,7 @@ import './App.css'
 import { QuantClient } from './lib/api'
 import { loadConnection, saveConnection, type Connection } from './lib/settings'
 import { usePolling } from './lib/usePolling'
+import { useTheme } from './lib/useTheme'
 import {
   DEFAULT_INDICATORS,
   type ChartType,
@@ -32,7 +33,11 @@ const DEFAULT_WATCH = ['BTC-USD', 'ETH-USD', 'SOL-USD']
 function loadWatch(): string[] {
   try {
     const raw = localStorage.getItem(WATCH_KEY)
-    return raw ? (JSON.parse(raw) as string[]) : [...DEFAULT_WATCH]
+    if (!raw) return [...DEFAULT_WATCH]
+    const parsed = JSON.parse(raw)
+    // Guard the shape: a non-array (a prior bug, or a hand-edited value) would
+    // otherwise reach `watch.map`/`.includes` and throw across the whole app.
+    return Array.isArray(parsed) ? (parsed as string[]) : [...DEFAULT_WATCH]
   } catch {
     return [...DEFAULT_WATCH]
   }
@@ -52,6 +57,7 @@ export default function App() {
   const [hover, setHover] = useState<Crosshair>()
   const [bottomOpen, setBottomOpen] = useState(true)
 
+  const theme = useTheme()
   const client = useMemo(() => new QuantClient(connection), [connection])
 
   useEffect(() => {
@@ -120,6 +126,7 @@ export default function App() {
               chartType={chartType}
               indicators={indicators}
               tool={tool}
+              palette={theme.palette}
               onCrosshair={setHover}
             />
           </div>
@@ -136,7 +143,7 @@ export default function App() {
                 tabs={[
                   { key: 'runs', label: 'Runs', content: <RunsPanel runs={runs.data} error={runs.error} /> },
                   { key: 'jobs', label: 'Jobs', content: <JobsPanel jobs={jobs} /> },
-                  { key: 'rhai', label: 'Rhai', content: <RhaiPanel bots={bots.data} /> },
+                  { key: 'rhai', label: 'Rhai', content: <RhaiPanel client={client} bots={bots.data} /> },
                 ]}
               />
             )}
@@ -200,6 +207,7 @@ export default function App() {
         <SettingsModal
           connection={connection}
           onSave={saveConn}
+          theme={theme}
           onClose={() => setModal(null)}
         />
       )}

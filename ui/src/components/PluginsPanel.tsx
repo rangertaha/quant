@@ -76,7 +76,9 @@ export function PluginsPanel({ client }: Props) {
       if (!draft || !(f.key in draft.fields)) continue
       const v = draft.fields[f.key]
       if (f.type === 'secret') {
-        if (String(v).trim()) update.secrets![f.key] = String(v).trim()
+        // Only a real string binds a secret name; guarding on `typeof` avoids
+        // sending "undefined"/"[object Object]" from a stray non-string draft.
+        if (typeof v === 'string' && v.trim()) update.secrets![f.key] = v.trim()
       } else {
         update.config![f.key] = v
       }

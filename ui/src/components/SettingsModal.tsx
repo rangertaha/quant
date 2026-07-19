@@ -1,28 +1,33 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { QuantClient } from '../lib/api'
 import type { Connection } from '../lib/settings'
+import type { ThemeControls } from '../lib/useTheme'
 import { SecretsPanel } from './SecretsPanel'
 import { PluginsPanel } from './PluginsPanel'
+import { AppearancePanel } from './AppearancePanel'
 
 interface Props {
   connection: Connection
   onSave: (c: Connection) => void
+  theme: ThemeControls
   onClose: () => void
 }
 
-type Tab = 'connection' | 'plugins' | 'secrets'
+type Tab = 'connection' | 'appearance' | 'plugins' | 'secrets'
 
-export function SettingsModal({ connection, onSave, onClose }: Props) {
+export function SettingsModal({ connection, onSave, theme, onClose }: Props) {
   const [tab, setTab] = useState<Tab>('connection')
   const [draft, setDraft] = useState<Connection>(connection)
   const [testMsg, setTestMsg] = useState<string>()
 
   // A client bound to the *draft* connection, so Secrets/Plugins tabs and the
   // connection test act against what you're editing, not the saved value.
-  const client = new QuantClient({
-    baseUrl: draft.baseUrl.replace(/\/+$/, ''),
-    token: draft.token,
-  })
+  // Memoized on the draft: a fresh client identity each render would re-arm the
+  // Secrets/Plugins load effects (their deps key on `client`) on every keystroke.
+  const client = useMemo(
+    () => new QuantClient({ baseUrl: draft.baseUrl.replace(/\/+$/, ''), token: draft.token }),
+    [draft.baseUrl, draft.token],
+  )
 
   const test = async () => {
     setTestMsg('Testing…')
@@ -45,7 +50,7 @@ export function SettingsModal({ connection, onSave, onClose }: Props) {
         </div>
 
         <div className="tabs">
-          {(['connection', 'plugins', 'secrets'] as Tab[]).map((t) => (
+          {(['connection', 'appearance', 'plugins', 'secrets'] as Tab[]).map((t) => (
             <button key={t} className={`tab ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}>
               {t[0].toUpperCase() + t.slice(1)}
             </button>
@@ -94,6 +99,7 @@ export function SettingsModal({ connection, onSave, onClose }: Props) {
             </div>
           )}
 
+          {tab === 'appearance' && <AppearancePanel theme={theme} />}
           {tab === 'plugins' && <PluginsPanel client={client} />}
           {tab === 'secrets' && <SecretsPanel client={client} />}
         </div>
