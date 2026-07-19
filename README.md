@@ -108,10 +108,14 @@ credentials — so a bad script is a bad trade, never a blown account.
 
 ## Development
 
+There is **no crate yet** — v1's workspace was removed and archived. `make`
+currently offers the documentation checks; the cargo targets start working at
+M0.
+
 ```bash
 make help          # list every target
 make docs-check    # fence balance, status codes, links, stale refs — works today
-make check         # fmt + clippy + test + docs
+make check         # fmt + clippy + test + docs (cargo parts land at M0)
 ```
 
 `make docs-check` is not decoration: it verifies every referenced status code

@@ -1,9 +1,0 @@
-{
-  "mcpServers": {
-    "quant-coinbase": {
-      "command": "./target/debug/mcp-coinbase",
-      "args": [],
-      "env": {}
-    }
-  }
-}

@@ -21,9 +21,13 @@ jobs:
       - name: Fences, status codes, links, stale references
         run: make docs-check
 
+  # Skipped until M0 creates the crate. v1's workspace was removed (archive/v0),
+  # so there is nothing to build yet — and a permanently-red badge trains you to
+  # ignore CI, which is worse than having none.
   check:
     name: fmt · clippy · test
     runs-on: ubuntu-latest
+    if: hashFiles('Cargo.toml') != ''
     steps:
       - uses: actions/checkout@v4
 

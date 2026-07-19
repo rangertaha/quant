@@ -4,9 +4,10 @@
 # `make help` (the default). Add a new target + `## description` and it appears
 # automatically. Run `make` or `make help` to list everything.
 #
-# NOTE: v2 is at the design stage — see PLAN.md and docs/. The `docs-*` targets
-# work today. The cargo targets run against whatever is in the tree; the v2
-# implementation starts at M0 (see docs/roadmap.md).
+# NOTE: v2 is at the design stage — see PLAN.md and docs/. Only the `docs-*`
+# targets work today; there is no crate yet. v1's workspace was removed and is
+# archived at tag archive/v0. The cargo targets below start working at M0
+# (see docs/roadmap.md).
 
 SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
