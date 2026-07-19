@@ -40,6 +40,9 @@ directories = "6"
 # --- embedded scripting: sandboxed by default, operation limits built in ---
 rhai = { version = "1", features = ["sync", "no_custom_syntax"] }
 
+# --- durable event log: transactional, fsync per commit, one file ---
+rusqlite = { version = "0.37", features = ["bundled"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = "3"

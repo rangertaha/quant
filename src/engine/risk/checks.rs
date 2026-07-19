@@ -1,0 +1,144 @@
+//! The mandatory prelude.
+
+use rust_decimal::Decimal;
+
+use crate::engine::broker::Order;
+use crate::engine::risk::{ProvisionalState, RiskCheck, Verdict};
+
+/// Halts everything. Exposure-reducing orders still pass — that is precisely
+/// when you need them.
+pub struct KillSwitch;
+
+impl RiskCheck for KillSwitch {
+    fn name(&self) -> &'static str {
+        "RISK.KILL_SWITCH"
+    }
+    fn applies(&self, reducing: bool) -> bool {
+        !reducing
+    }
+    fn check(&self, _o: &Order, _p: Decimal, s: &ProvisionalState) -> Verdict {
+        if s.kill_switch {
+            Verdict::Reject("RISK.KILL_SWITCH")
+        } else {
+            Verdict::Allow
+        }
+    }
+}
+
+/// Mark-to-market loss against the day's opening equity.
+pub struct DailyLoss {
+    pub max_pct: Decimal,
+}
+
+impl Default for DailyLoss {
+    fn default() -> Self {
+        DailyLoss {
+            max_pct: Decimal::try_from(0.05).unwrap_or_default(),
+        }
+    }
+}
+
+impl RiskCheck for DailyLoss {
+    fn name(&self) -> &'static str {
+        "RISK.DAILY_LOSS_HALT"
+    }
+    fn applies(&self, reducing: bool) -> bool {
+        !reducing
+    }
+    fn check(&self, _o: &Order, _p: Decimal, s: &ProvisionalState) -> Verdict {
+        if s.day_start_equity <= Decimal::ZERO {
+            return Verdict::Allow;
+        }
+        let loss = (s.day_start_equity - s.equity) / s.day_start_equity;
+        if loss >= self.max_pct {
+            Verdict::Reject("RISK.DAILY_LOSS_HALT")
+        } else {
+            Verdict::Allow
+        }
+    }
+}
+
+/// Total exposure to one instrument, across every bot.
+///
+/// Per-bot limits do not compose: three bots each within their own sleeve can
+/// collectively concentrate the whole account in one instrument.
+pub struct GlobalConcentration {
+    pub max_pct: Decimal,
+}
+
+impl Default for GlobalConcentration {
+    fn default() -> Self {
+        GlobalConcentration {
+            max_pct: Decimal::try_from(0.30).unwrap_or_default(),
+        }
+    }
+}
+
+impl RiskCheck for GlobalConcentration {
+    fn name(&self) -> &'static str {
+        "RISK.GLOBAL_CONCENTRATION"
+    }
+    fn applies(&self, reducing: bool) -> bool {
+        !reducing
+    }
+    fn check(&self, o: &Order, p: Decimal, s: &ProvisionalState) -> Verdict {
+        if s.equity <= Decimal::ZERO {
+            return Verdict::Allow;
+        }
+        let after = (s.exposure_of(o.symbol.as_str()) + s.delta(o) * p).abs();
+        if after / s.equity > self.max_pct {
+            Verdict::Reject("RISK.GLOBAL_CONCENTRATION")
+        } else {
+            Verdict::Allow
+        }
+    }
+}
+
+/// Runaway-loop protection.
+pub struct OrderRate {
+    pub max_per_second: u32,
+}
+
+impl Default for OrderRate {
+    fn default() -> Self {
+        OrderRate { max_per_second: 10 }
+    }
+}
+
+impl RiskCheck for OrderRate {
+    fn name(&self) -> &'static str {
+        "RISK.RATE_LIMIT"
+    }
+    fn applies(&self, _reducing: bool) -> bool {
+        true
+    }
+    fn check(&self, _o: &Order, _p: Decimal, s: &ProvisionalState) -> Verdict {
+        if s.orders_this_second >= self.max_per_second {
+            Verdict::Reject("RISK.RATE_LIMIT")
+        } else {
+            Verdict::Allow
+        }
+    }
+}
+
+/// A per-bot cap, added as a plugin check.
+pub struct SleeveCap {
+    pub bot: String,
+    pub max_notional: Decimal,
+}
+
+impl RiskCheck for SleeveCap {
+    fn name(&self) -> &'static str {
+        "RISK.SLEEVE_EXCEEDED"
+    }
+    fn applies(&self, reducing: bool) -> bool {
+        !reducing
+    }
+    fn check(&self, o: &Order, p: Decimal, _s: &ProvisionalState) -> Verdict {
+        if (o.qty.0 * p).abs() > self.max_notional {
+            Verdict::Reject("RISK.SLEEVE_EXCEEDED")
+        } else {
+            Verdict::Allow
+        }
+    }
+}
