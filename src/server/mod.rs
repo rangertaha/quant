@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod http;
+pub mod runner;
 pub mod secrets;
 pub mod supervisor;
 

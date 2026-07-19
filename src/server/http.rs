@@ -23,7 +23,9 @@ use crate::server::secrets::SecretStore;
 use crate::server::supervisor::Supervisor;
 
 pub struct AppState {
-    pub supervisor: Mutex<Supervisor>,
+    /// Shared with the feed runner: HTTP commands and market data drive the
+    /// same supervisor, so a `flatten` lands against live positions.
+    pub supervisor: Arc<Mutex<Supervisor>>,
     pub secrets: Mutex<SecretStore>,
     /// Bootstrap token. It comes from file or env — never from the API, which
     /// would be a circular dependency that locks you out.
@@ -31,7 +33,7 @@ pub struct AppState {
     /// Applied idempotency keys, so a retried flatten is a no-op rather than a
     /// second market sell.
     pub applied: Mutex<std::collections::BTreeMap<String, CommandResult>>,
-    pub last_price: Mutex<Decimal>,
+    pub last_price: Arc<Mutex<Decimal>>,
 }
 
 type Shared = Arc<AppState>;
@@ -91,6 +93,7 @@ pub fn router(state: Shared) -> Router {
         .route("/commands", post(run_command))
         .route("/secrets", get(list_secrets).post(set_secret))
         .route("/secrets/{name}", delete(remove_secret))
+        .route("/secrets/{name}/test", post(test_secret))
         .route("/health", get(|| async { "ok" }))
         .with_state(state)
 }
@@ -288,6 +291,40 @@ async fn remove_secret(
     Ok(Json(json!({ "name": name, "removed": removed })))
 }
 
+/// Verify a credential works, WITHOUT returning it.
+///
+/// The point is to find out a key is wrong before arming live trading, rather
+/// than at the first order. The response carries ok/error only — never
+/// material.
+async fn test_secret(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let store = state.secrets.lock().expect("secrets lock");
+    match store.get(&name) {
+        None => Ok(Json(json!({
+            "name": name,
+            "ok": false,
+            "code": "SECRET.NOT_FOUND"
+        }))),
+        Some(secret) => {
+            // A real venue probe lands with the live broker at M6. Until then
+            // this validates shape, which still catches an empty or truncated
+            // paste — the common case.
+            let plausible = secret.expose().len() >= 8;
+            Ok(Json(json!({
+                "name": name,
+                "ok": plausible,
+                "fingerprint": secret.fingerprint(),
+                "code": if plausible { serde_json::Value::Null }
+                        else { json!("SECRET.TEST_FAILED") },
+            })))
+        }
+    }
+}
+
 /// Bind and serve.
 ///
 /// Refuses a non-loopback bind without TLS: secrets over plain HTTP are
@@ -327,11 +364,11 @@ mod tests {
 
     fn state() -> Shared {
         Arc::new(AppState {
-            supervisor: Mutex::new(Supervisor::new(Decimal::from(100_000))),
+            supervisor: Arc::new(Mutex::new(Supervisor::new(Decimal::from(100_000)))),
             secrets: Mutex::new(SecretStore::new()),
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
-            last_price: Mutex::new(Decimal::from(42_000)),
+            last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
         })
     }
 

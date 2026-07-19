@@ -381,13 +381,38 @@ async fn serve(bind: &str, bots: &[String], equity: f64) -> Result<()> {
         .parse()
         .map_err(|e| Error::Other(anyhow::anyhow!("bad --bind {bind}: {e}")))?;
 
+    // The supervisor is shared: the HTTP handlers read and command it while
+    // the feed drives it. One subscription, fanned out in-process — N bots on
+    // one instrument cost exactly one websocket connection.
+    let supervisor = Arc::new(Mutex::new(sup));
+    let last_price = Arc::new(Mutex::new(Decimal::from(42_000)));
+
     let state = Arc::new(AppState {
-        supervisor: Mutex::new(sup),
+        supervisor: supervisor.clone(),
         secrets: Mutex::new(SecretStore::new()),
         token,
         applied: Mutex::new(Default::default()),
-        last_price: Mutex::new(Decimal::from(42_000)),
+        last_price: last_price.clone(),
     });
+
+    // Drive the bots from a live feed, if any of them named an instrument.
+    if let Some(instrument) = state
+        .supervisor
+        .lock()
+        .expect("supervisor lock")
+        .bots
+        .first()
+        .map(|b| b.instrument.clone())
+    {
+        let tf: Timeframe = "1m".parse()?;
+        println!("  feed  {instrument} {tf} (one subscription, shared)");
+        tokio::spawn(async move {
+            if let Err(e) = quant::server::runner::run(supervisor, last_price, instrument, tf).await
+            {
+                tracing::error!("feed stopped: {e}");
+            }
+        });
+    }
 
     http_serve(state, addr, false).await
 }
