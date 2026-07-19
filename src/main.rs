@@ -60,6 +60,10 @@ enum Command {
         /// Bots to supervise: name=script.rhai:sleeve
         #[arg(long = "bot")]
         bots: Vec<String>,
+        /// External signal source config files (TOML). Repeatable — one file
+        /// per source, the conf.d drop-in pattern from docs/config.md.
+        #[arg(long = "signal-source")]
+        signal_sources: Vec<PathBuf>,
         #[arg(long, default_value_t = 100_000.0)]
         equity: f64,
     },
@@ -193,8 +197,20 @@ async fn run() -> Result<()> {
             bars,
             record,
         } => paper(&symbol, &tf, &bot, bars, record.as_deref()).await,
-        Command::Serve { bind, bots, equity } => {
-            serve(&bind, &bots, equity, catalog.root().to_path_buf()).await
+        Command::Serve {
+            bind,
+            bots,
+            signal_sources,
+            equity,
+        } => {
+            serve(
+                &bind,
+                &bots,
+                &signal_sources,
+                equity,
+                catalog.root().to_path_buf(),
+            )
+            .await
         }
         Command::VerifyParity {
             ticks,
@@ -350,11 +366,18 @@ async fn paper(
 }
 
 /// Start the control plane.
-async fn serve(bind: &str, bots: &[String], equity: f64, data_dir: PathBuf) -> Result<()> {
+async fn serve(
+    bind: &str,
+    bots: &[String],
+    signal_sources: &[PathBuf],
+    equity: f64,
+    data_dir: PathBuf,
+) -> Result<()> {
     use quant::data::SignalStore;
     use quant::server::http::{serve as http_serve, AppState};
     use quant::server::supervisor::{BotHandle, Supervisor};
     use quant::server::SecretStore;
+    use quant::signals::{ChannelSignalSource, HttpSignalSource, SignalSource, SignalSourceConfig};
     use rust_decimal::Decimal;
     use std::sync::{Arc, Mutex};
 
@@ -383,6 +406,35 @@ async fn serve(bind: &str, bots: &[String], equity: f64, data_dir: PathBuf) -> R
         println!("  bot {name} · sleeve {sleeve} · {path}");
     }
 
+    // External signal sources, one TOML file each (docs/config.md conf.d). Each
+    // becomes a producer task feeding a channel the runner drains. A disabled
+    // source is still parsed and validated, so `enabled = false` never becomes
+    // the way a config error hides.
+    let mut sources: Vec<Box<dyn SignalSource>> = Vec::new();
+    for path in signal_sources {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| Error::Other(anyhow::anyhow!("reading {}: {e}", path.display())))?;
+        let cfg: SignalSourceConfig = toml::from_str(&text).map_err(|e| {
+            Error::Other(anyhow::anyhow!(
+                "PLUGIN.BAD_CONFIG: {}: {e}",
+                path.display()
+            ))
+        })?;
+        let http = HttpSignalSource::from_config(&cfg)?; // validates even if disabled
+        if !cfg.enabled {
+            println!("  signal {} · SKIP (disabled)", cfg.name);
+            continue;
+        }
+        // Register the spec so bots may subscribe and the ingested value
+        // validates, then split into the drained side (a ChannelSignalSource the
+        // runner polls) and the produced side (a poll loop on its own task).
+        sup.register_source_signals(&cfg.name, std::slice::from_ref(&http.spec))?;
+        let (chan, tx) = ChannelSignalSource::new(cfg.name.clone(), vec![http.spec.clone()], 256);
+        sources.push(Box::new(chan));
+        println!("  signal {} · {} · every {}", cfg.name, cfg.url, cfg.poll);
+        tokio::spawn(quant::signals::http::poll_loop(http, tx));
+    }
+
     let addr: std::net::SocketAddr = bind
         .parse()
         .map_err(|e| Error::Other(anyhow::anyhow!("bad --bind {bind}: {e}")))?;
@@ -402,27 +454,43 @@ async fn serve(bind: &str, bots: &[String], equity: f64, data_dir: PathBuf) -> R
     });
 
     // Drive the bots from a live feed, if any of them named an instrument.
-    if let Some(instrument) = state
+    let feed_instrument = state
         .supervisor
         .lock()
         .expect("supervisor lock")
         .bots
         .first()
-        .map(|b| b.instrument.clone())
-    {
+        .map(|b| b.instrument.clone());
+
+    if let Some(instrument) = feed_instrument {
         let tf: Timeframe = "1m".parse()?;
         println!("  feed  {instrument} {tf} (one subscription, shared)");
         // Bot publications are recorded forward into the same catalogue a
         // backtest reads, so a signal published live accrues history.
         let signals = SignalStore::new(data_dir);
         tokio::spawn(async move {
-            if let Err(e) =
-                quant::server::runner::run(supervisor, last_price, instrument, tf, Some(signals))
-                    .await
+            if let Err(e) = quant::server::runner::run(
+                supervisor,
+                last_price,
+                instrument,
+                tf,
+                Some(signals),
+                sources,
+            )
+            .await
             {
                 tracing::error!("feed stopped: {e}");
             }
         });
+    } else if !sources.is_empty() {
+        // Sources are drained by the feed loop, which only starts when a bot
+        // names an instrument. Configured sources with no bot to drive would
+        // fill their channels and stall — say so rather than fail silently.
+        println!(
+            "  ⚠  {} signal source(s) configured but no bot names an instrument — \
+             the feed that drains them will not start",
+            sources.len()
+        );
     }
 
     http_serve(state, addr, false).await

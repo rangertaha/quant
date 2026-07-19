@@ -1,0 +1,13 @@
+# An external signal source, in the conf.d drop-in format (docs/config.md).
+#
+# One file per source: `quant serve --signal-source strategies/signals/funding_rate.toml`.
+# The engine GETs `url` every `poll`, pulls the value at `value_path` out of the
+# JSON, and makes it available to any bot that declares `subscribe: ["funding_rate"]`.
+
+name       = "funding_rate"   # the signal name bots subscribe to
+kind       = "float"          # "float" or "text"
+staleness  = "8h"             # a value older than this is not staged for a decision
+url        = "https://api.example.com/v1/funding/BTC-USD"
+value_path = "data.rate"      # dot path; numeric segments index arrays (e.g. "rates.0.value")
+poll       = "5m"             # how often to fetch
+enabled    = true             # a disabled source is still validated, never silently ignored

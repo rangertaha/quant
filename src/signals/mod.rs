@@ -9,8 +9,12 @@
 //! - [`SignalBook`] — the live view. Answers "what is the value right now" at
 //!   decision time, and refuses to answer with something stale.
 
+pub mod channel;
+pub mod http;
 pub mod published;
 
+pub use channel::ChannelSignalSource;
+pub use http::{HttpSignalSource, SignalSourceConfig};
 pub use published::PublishedSignals;
 
 use std::collections::BTreeMap;

@@ -23,6 +23,8 @@ async-trait = "0.1"
 # --- serialization ---
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Deploy config for signal sources — the conf.d drop-in format from docs/config.md.
+toml = "0.8"
 
 # --- domain ---
 # Base-10 fixed point. NEVER f64 for money — see docs/rust.md.

@@ -119,12 +119,15 @@ pub fn ingest_signals(
 ///
 /// `signals`, when given, records bot publications forward so their history
 /// accrues live — the same store a later backtest reads point-in-time.
+/// `sources` are external signal feeds (see [`ingest_signals`]); their
+/// producers run on their own tasks and hand values over channels drained here.
 pub async fn run(
     state: Arc<Mutex<Supervisor>>,
     last_price: Arc<Mutex<Decimal>>,
     symbol: Symbol,
     tf: Timeframe,
     signals: Option<SignalStore>,
+    mut sources: Vec<Box<dyn SignalSource>>,
 ) -> Result<()> {
     let clock = LiveClock;
     let mut router = BrokerRouter::new();
@@ -147,6 +150,16 @@ pub async fn run(
     while let Some(tick) = rx.recv().await {
         *last_price.lock().expect("price lock") = tick.price.0;
         ticks.push(tick);
+
+        // Drain external signal feeds before deciding, so a value that arrived
+        // since the last tick is in the book by the time a bot reads it. Done
+        // under one lock, separate from the per-bar loop below.
+        if !sources.is_empty() {
+            let mut sup = state.lock().expect("supervisor lock");
+            if let Err(e) = ingest_signals(&mut sup, &mut sources, signals.as_ref(), clock.now()) {
+                tracing::error!("signal ingest failed: {e}");
+            }
+        }
 
         // Only CLOSED buckets are visible; the in-progress bar is withheld.
         let bars = aggregate(&ticks, tf, Venue::Coinbase, clock.now());
@@ -457,5 +470,67 @@ mod tests {
             "unregistered value refused"
         );
         assert!(store.read(&name).unwrap().is_empty(), "nothing recorded");
+    }
+
+    /// **End to end through the channel adapter.** A producer sends a value over
+    /// a channel; `ingest_signals` drains the `ChannelSignalSource`, observes it,
+    /// and a subscribed bot reads it on the next bar — the exact path a deploy's
+    /// HTTP source config produces.
+    #[tokio::test]
+    async fn a_channel_fed_source_reaches_a_bot_through_the_loop() {
+        use crate::signals::ChannelSignalSource;
+
+        const CONSUMER: &str = r#"
+            fn config() { #{ instrument: "BTC-USD", timeframe: "1h",
+                             indicators: #{ a: sma(1) },
+                             subscribe: ["regime"] } }
+            fn on_bar(ctx) {
+                if ctx.signal("regime") == "risk_off" { 0.0 } else { 1.0 }
+            }
+        "#;
+
+        let mut sup = Supervisor::new(dec!(100000));
+        let spec = SignalSpec::text("regime", Duration::hours(6)).unwrap();
+        sup.register_source_signals("feed", std::slice::from_ref(&spec))
+            .unwrap();
+        sup.add(
+            BotHandle::new(
+                "con",
+                sym(),
+                Box::new(RhaiBot::compile("con", CONSUMER).unwrap()),
+            ),
+            dec!(0.1),
+        )
+        .unwrap();
+        let mut broker = router_with_sim();
+
+        let (chan, tx) = ChannelSignalSource::new("feed", vec![spec], 8);
+        let mut sources: Vec<Box<dyn SignalSource>> = vec![Box::new(chan)];
+
+        // The producer publishes risk_off, available at bar 0's close.
+        let b0 = bar(100.0, 0);
+        tx.send(
+            SignalValue::immediate(
+                SignalName::new("regime").unwrap(),
+                b0.ts_close,
+                SignalDatum::Text("risk_off".into()),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // Bar 0: value ingested but not yet visible (the one-bar lag).
+        ingest_signals(&mut sup, &mut sources, None, Utc::now()).unwrap();
+        drive_bar(&mut sup, &mut broker, &b0, Utc::now(), None).unwrap();
+        assert_eq!(sup.get("con").unwrap().last_target, Some(1.0));
+
+        // Bar 1: risk_off is now visible, so the bot flattens.
+        drive_bar(&mut sup, &mut broker, &bar(100.0, 1), Utc::now(), None).unwrap();
+        assert_eq!(
+            sup.get("con").unwrap().last_target,
+            Some(0.0),
+            "the channel-fed signal flattened the bot one bar later"
+        );
     }
 }

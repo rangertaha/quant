@@ -198,11 +198,17 @@ Delivered:
 - **Notifiers** (`src/notify/`). `Notifier` routes by `Severity`
   (`src/core/status.rs`), derived from the status code — never string matching.
   `NotificationBus` drops on a full bounded queue rather than blocking the loop.
+- **External sources from deploy config.** A TOML file per source
+  (`SignalSourceConfig`, `deny_unknown_fields`) declares a generic HTTP feed;
+  `HttpSignalSource` polls it on its own task and hands values to a
+  `ChannelSignalSource` (`src/signals/channel.rs`) — the sync/async bridge the
+  design calls for, mirroring `coinbase_ws`. `quant serve --signal-source
+  <file.toml>` registers the spec, spawns the producer, and the runner ingests
+  it each loop. Example: `strategies/signals/funding_rate.toml`.
 
-Remaining: the `on_signal`/`Job` handlers, and constructing external
-`SignalSource`s from deploy config (the mechanism — `ingest_signals` — exists
-and is tested; no source is wired from config yet, so there is nothing to poll
-in `serve` until one is declared).
+Remaining: the `on_signal`/`Job` handlers. Only the generic HTTP source exists
+so far; a websocket-backed or webhook-receiver source would reuse the same
+`ChannelSignalSource` bridge.
 
 The second venue defined the real `DataSource` shape — written from two
 concrete cases rather than guessed from one.
