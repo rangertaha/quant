@@ -60,7 +60,8 @@ Grouped by what you're trying to do. Each document is marked **● built** ·
 
 | Document | Covers | |
 |---|---|---|
-| [roadmap.md](roadmap.md) | M0–M9, done-criteria, and where each milestone stands | ● |
+| [roadmap.md](roadmap.md) | M0–M11, done-criteria, and where each milestone stands | ● |
+| [training.md](training.md) | Model-driven bots: train as a job, serve as a signal | ○ |
 | [ui.md](ui.md) | Dashboard + Tauri desktop app (post-M5) | ○ |
 
 ● built — describes code that exists.

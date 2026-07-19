@@ -282,6 +282,27 @@ live chart with **no new order paths**. `placeOrder` last.
 
 See [ui.md](ui.md#later-trading-terminal-inside-the-tauri-app-m10).
 
+---
+
+### M11 — Model-driven bots (training) ○
+Classic ML models fit over catalogue features, saved as versioned artifacts, and
+served back into the live loop as signals. No new engine surface — training is a
+`train` **job**, the model is a **`ModelStore`** artifact in the Parquet
+catalogue, and inference is a **`ModelSignalSource`** a normal bot reads with
+`ctx.signal`. The full design, and the four invariants it must not break
+(no-lookahead training, deterministic inference, version-pinned results, sandbox
+intact), are in **[training.md](training.md)**.
+
+Depends only on what M7 shipped (jobs, the signal port, the DataFusion catalogue),
+so it can start any time — but not before the four rails are accepted, since
+retrofitting them is how ML-in-trading goes silently wrong.
+
+**Done when:** a `train` job fits a `logistic` model on real BTC features, the
+artifact round-trips through `ModelStore` (save → load → identical predictions),
+a `ModelSignalSource` drives a bot end-to-end in a backtest, and `verify-parity`
+shows that bot makes identical decisions in replay — i.e. inference is
+deterministic. Walk-forward evaluation, not in-sample scoring.
+
 ## Promotion path
 
 Per strategy, not per milestone:
@@ -324,8 +345,9 @@ Not milestones, but what keeps iteration fast as strategy count grows:
 ## Deferred
 
 Second venue beyond M7, execution algos (TWAP/VWAP), the LLM agent as a
-`SignalSource` (never as an order path), nng/gRPC transports, WASM
-bots, prediction markets, futures/perps.
+`SignalSource` (never as an order path — the same seam M11 uses for classic
+models, see [training.md](training.md)), nng/gRPC transports, WASM bots,
+prediction markets, futures/perps.
 
 ## Explicitly not doing
 
