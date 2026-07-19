@@ -196,6 +196,10 @@ From v1 (`git show archive/v0:...` — everything is pushed to origin):
 - [ ] Coverage: **100% line+branch on `core/` and `engine/`** (the money paths),
       tiered floors elsewhere, enforced in CI and never allowed to decrease.
       Uncovered lines carry `// COVERAGE: <reason>`. See docs/testing.md.
+- [ ] Broker conformance: **every** `Broker` impl passes the same 21-case suite —
+      simulated, paper and live alike. If the simulator passes a case a venue
+      fails, the backtests model a broker that does not exist. A venue without a
+      recorded pass cannot be enabled for live trading.
 - [ ] Mutation: **zero surviving mutants** in `engine/risk/`, `engine/sizer.rs`,
       `engine/portfolio.rs`. 100% coverage with surviving mutants in the risk
       gate is worse than an honest 80% — it produces confidence, not caution.

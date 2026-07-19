@@ -41,6 +41,18 @@ src/venues/kraken/
 
 **Tests that must pass:**
 
+6. **Pass the `Broker` conformance suite** — 21 cases every adapter must
+   satisfy, including the simulator. See
+   [testing.md](testing.md#the-broker-conformance-suite). A venue that has not
+   recorded a pass **cannot be enabled for live trading**.
+
+   Its value is comparative: if `SimulatedBroker` passes a case your venue
+   fails, the backtests are modelling a broker that does not exist. Cases a
+   venue genuinely cannot exercise are skipped via its declared
+   `VenueCapabilities`, never by editing the suite.
+
+Plus the adapter-specific checks:
+
 | Test | Why |
 |---|---|
 | `capabilities()` matches what the venue actually accepts | Validation is only as good as this |

@@ -98,6 +98,92 @@ invisible to it. Each is a named test that must exist.
 | Event order is total | Property test: shuffle equal-timestamp events, assert identical output |
 | Bot iteration order is stable across restarts | Sorted by `BotId` |
 
+## The `Broker` conformance suite
+
+One suite, run against **every** `Broker` implementation — `SimulatedBroker`,
+`PaperBroker`, `CoinbaseBroker`, and any venue added later.
+
+That is the point. If `SimulatedBroker` passes a case that `CoinbaseBroker`
+fails, **your backtest is modelling a broker that does not exist** — and that
+divergence is exactly what the whole parity argument is meant to prevent. The
+suite is the executable definition of the port; the trait signature is only its
+shape.
+
+Provenance: the cases below are derived from
+[TradingView's Broker API](https://www.tradingview.com/charting-library-docs/latest/api/interfaces/Charting_Library.IBrokerTerminal/),
+which enumerates what a broker contract must handle after many integrations.
+We borrow the *checklist*, not the dependency — the vocabulary below is ours.
+
+### Discovery — state that predates this process
+
+The obligation v1 had no answer for. A broker must be able to report what
+already exists, or restart and reconciliation are both blind.
+
+| # | Case | Must hold |
+|---|---|---|
+| B1 | `open_orders()` after a restart | Returns orders placed by a previous process, including resting protective orders |
+| B2 | `positions()` / `balances()` after a restart | Reflects venue truth, not our memory |
+| B3 | An order we never placed appears | Surfaced, not ignored — adopted by `ClientOrderId` or reported as unknown |
+| B4 | `balances()` with a resting stop | Reports the amount **on hold** separately from free balance |
+
+### Lifecycle — every state reachable and reported
+
+| # | Case | Must hold |
+|---|---|---|
+| B5 | Each `OrderStatus` is produced by some scenario | `New → PendingNew → Accepted → PartiallyFilled → Filled \| Canceled \| Rejected \| Expired` |
+| B6 | Illegal transitions | Rejected, never silently applied |
+| B7 | Partial fills | Emit **multiple** executions whose quantities sum exactly to the filled quantity |
+| B8 | Cancel of a partially-filled order | The filled portion stays; only the remainder cancels |
+| B9 | Fill and order updates are distinct events | An execution is its own record with its own price, qty and timestamp |
+
+### Adversarial — what venues actually do
+
+These are where adapters differ, and where money is lost.
+
+| # | Case | Must hold |
+|---|---|---|
+| B10 | Ack arrives **after** our timeout | The order is not double-sent; `ClientOrderId` makes the retry idempotent |
+| B11 | Duplicate fill delivered twice | Applied once — position does not double |
+| B12 | Events arrive out of order (fill before ack) | Final state is correct regardless of arrival order |
+| B13 | Reconnect mid-order | Order is rediscovered via `open_orders()`, not re-sent |
+| B14 | Reject after partial fill | Filled portion retained, remainder rejected |
+| B15 | Order below min notional | Rejected before submission, `RISK.BELOW_MIN_NOTIONAL` |
+| B16 | Quantity finer than base precision | Rounded toward reducing exposure, never up |
+| B17 | Price off tick size | Rounded to a valid tick, or rejected — never sent invalid |
+
+### Accounting
+
+| # | Case | Must hold |
+|---|---|---|
+| B18 | Fee reported with **currency** | A fee paid in base vs quote changes the resulting position |
+| B19 | Fee in base asset | Position reflects the credited amount, not the ordered amount |
+| B20 | `cancel_all(instrument)` | Cancels protective orders too, and acknowledges before the caller proceeds |
+| B21 | Spot: sell exceeding free balance | Rejected locally, never sent |
+
+### Running it
+
+```rust
+/// TEACHES (Rust): a generic test function over `B: Broker` runs the same
+/// assertions against every implementation. Adding a venue means adding one
+/// line here — and the suite immediately holds it to the same contract as
+/// the simulator the backtests trust.
+fn broker_conformance<B: Broker>(broker: B, caps: VenueCapabilities) { /* B1..B21 */ }
+
+#[test] fn simulated() { broker_conformance(SimulatedBroker::new(), sim_caps()) }
+#[test] fn paper()     { broker_conformance(PaperBroker::new(),     sim_caps()) }
+#[test] #[ignore = "needs a paper API key"]
+fn coinbase()          { broker_conformance(CoinbaseBroker::paper(), coinbase_caps()) }
+```
+
+The live-venue run is `#[ignore]`d so CI stays offline; it runs manually against
+a paper key before any venue is promoted to live. **A venue that has not passed
+the suite cannot be enabled for live trading** — `quant plugin test` checks for
+a recorded pass.
+
+Cases that a venue genuinely cannot exercise (no stop orders, say) are skipped
+**via its declared `VenueCapabilities`**, never by editing the suite. A skip is
+then a documented venue limitation rather than a hole someone opened.
+
 ## Property-based testing
 
 Use `proptest` where the input space is large and the invariant is simple —
