@@ -255,13 +255,23 @@ impl PluginStore {
     }
 
     /// Persist a plugin's config to its drop-in, creating `conf.d/` if needed.
+    ///
+    /// Written atomically — to a `.tmp` sibling, then renamed over the target —
+    /// because [`load`](Self::load) hard-errors on malformed TOML: a torn write
+    /// from a crash mid-`write` would otherwise brick that plugin's config until
+    /// hand-repaired. `rename` within the same directory is atomic, so a reader
+    /// sees either the old file or the complete new one, never a partial.
     pub fn save(&self, name: &str, cfg: &PluginConfig) -> Result<()> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::Other(anyhow::anyhow!("mkdir {}: {e}", self.dir.display())))?;
         let text = toml::to_string_pretty(cfg)
             .map_err(|e| Error::Other(anyhow::anyhow!("serialize {name}: {e}")))?;
-        std::fs::write(self.path(name), text)
-            .map_err(|e| Error::Other(anyhow::anyhow!("write {name}: {e}")))
+        let path = self.path(name);
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text)
+            .map_err(|e| Error::Other(anyhow::anyhow!("write {}: {e}", tmp.display())))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| Error::Other(anyhow::anyhow!("rename {}: {e}", path.display())))
     }
 }
 

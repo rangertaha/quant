@@ -21,38 +21,40 @@ export function usePolling<T>(
   const [data, setData] = useState<T>()
   const [error, setError] = useState<Error>()
   const [loading, setLoading] = useState(false)
-  const alive = useRef(true)
+  // A monotonic token identifying the current arming. Each fetch captures the
+  // value live at its start; the effect cleanup bumps it. A response is applied
+  // only if its token still matches — so a request left in flight when `deps`
+  // change (or on unmount) cannot overwrite the newer arming's data. Without
+  // this, switching symbol BTC→ETH while the BTC request is pending would land
+  // BTC's bars into the ETH view once it resolved.
+  const generation = useRef(0)
   // Keep the latest fetcher without making it a dep of the effect.
   const fetcherRef = useRef(fetcher)
   fetcherRef.current = fetcher
 
   const run = useCallback(async () => {
+    const gen = generation.current
     setLoading(true)
     try {
       const result = await fetcherRef.current()
-      if (alive.current) {
+      if (gen === generation.current) {
         setData(result)
         setError(undefined)
       }
     } catch (e) {
-      if (alive.current) setError(e as Error)
+      if (gen === generation.current) setError(e as Error)
     } finally {
-      if (alive.current) setLoading(false)
+      if (gen === generation.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    alive.current = true
     run()
-    if (intervalMs > 0) {
-      const id = setInterval(run, intervalMs)
-      return () => {
-        alive.current = false
-        clearInterval(id)
-      }
-    }
+    const id = intervalMs > 0 ? setInterval(run, intervalMs) : undefined
     return () => {
-      alive.current = false
+      // Invalidate any fetch still in flight from this arming.
+      generation.current += 1
+      if (id) clearInterval(id)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [run, intervalMs, ...deps])
