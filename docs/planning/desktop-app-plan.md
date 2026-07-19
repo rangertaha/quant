@@ -99,7 +99,37 @@ indicators, …) is configured with **defaults from the config file** and
     at construction) is documented but unwritten; only `CoinbaseBroker::Credentials`
     is shaped to receive `Secret`s.
 
-## 4. Bot management — 🟡 state; ⛔ code/actions
+## 5. Customizable theme — done
+`ui/src/lib/themes.ts` theme registry (TradingView Dark, Midnight, Matrix, Light) —
+a theme is a set of CSS custom properties; adding one = one entry. `useTheme()`
+applies the palette to `:root` (all `var(--x)` update live) and returns it so the
+chart canvas recolors too (background/grid/axes/candles/volume/drawings react to
+theme changes). Settings -> Appearance: pick a preset, customize individual swatches
+(bg/panel/border/text/accent/up/down) with color pickers, persisted locally. All app
+CSS migrated off hardcoded hex onto the variable palette.
+
+## X. Cross-cutting: highly modular, extensible architecture (directive)
+Every feature axis should be a **registry** — adding a capability = adding one entry,
+mirroring the backend (`udwf::registry()`, `server::plugins::registry()`). Targets:
+- **Indicator registry** (frontend) — `IndicatorDef {id,label,pane,params,compute}`; chart +
+  menu render from it. ✅ landing this pass. Adding an indicator = one entry.
+- **Panel registry** — tabbed panels (Watchlist/Details/Bots/Runs/Jobs/Rhai) register with
+  metadata; layout renders from the list. (next)
+- **Drawing-tool registry** — tools declare id/glyph/behavior. (next)
+- **Chart-type registry**; **command/action registry** driven by server `/bots/{n}/actions`.
+- Backend already registry-based; keep new plugin kinds/venues/indicators additive.
+
+## 4. Bot management — 🟡 state ✅ · source view ✅ · custom actions ✅ (slice 1)
+**Landed this pass:** `Strategy::source()/actions()/run_action()` (defaults for Rust bots);
+`RhaiBot` retains source + captures `fn action_*` at compile; `Supervisor::run_action`;
+endpoints `GET /bots/{name}/source`, `GET /bots/{name}/actions`,
+`POST /bots/{name}/actions/{action}` (sandboxed — actions return values, cannot place
+orders). Frontend Rhai tab loads source (read-only) + runs actions. Tests green.
+**Deferred (slice 2):** `PUT /bots/{name}/source` with compile + `Supervisor::reload`
+(swap strategy, preserve position/state, reject instrument change); action arguments;
+host-fn effect channel if actions must mutate trading state.
+
+## 4-old. Bot management — original gap analysis
 **Requested:** manage bots, change state, **edit code**, **add registered actions**,
 **execute custom registered actions** — custom actions are registered from rhai
 scripts and show up in the App UI.

@@ -2,7 +2,7 @@
 
 > **Status: built.** `quant backtest` runs on real stored bars with the fill
 > model below (60bps fee, 5bps slippage, next-bar-open reference). Output is a
-> plain-text summary; there is no tearsheet artifact. See [index.md](index.md).
+> plain-text summary; there is no tearsheet artifact. See [index.md](../index.md).
 
 The place backtests lie is the fill model. This document pins it down, because
 "real fees and slippage" is not a specification.

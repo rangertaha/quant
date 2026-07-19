@@ -1,7 +1,7 @@
 # Quickstart
 
 > **Status: built.** Every command and every block of output below was captured
-> from a real run on this repository. See [index.md](index.md).
+> from a real run on this repository. See [index.md](../index.md).
 
 From a clone to a backtest on real Coinbase data in five commands. No config
 files, no services, no API keys — backtesting and backfill need none.
@@ -32,7 +32,7 @@ export QUANT_DATA_DIR="$PWD/.quant-data"
 ```
 
 Omit this and quant uses your platform's data directory — see
-[config.md](config.md).
+[config.md](../reference/config.md).
 
 ## 3. Backfill real candles
 
@@ -135,7 +135,7 @@ account. Run it with `--bot`:
 quant backtest BTC-USD --tf 1h --bot strategies/btc_sma.rhai
 ```
 
-See [bots.md](bots.md) for the full scripting API.
+See [bots.md](../bots/index.md) for the full scripting API.
 
 ## Query the catalogue with SQL
 
@@ -165,16 +165,16 @@ volume`. Omit `--sql` for a plain formatted listing with `--limit`.
 
 | You want to… | Read |
 |---|---|
-| Understand the design and the one risk gate | [architecture.md](architecture.md) |
-| Write a strategy | [bots.md](bots.md) |
-| Paper-trade on the live feed | [cli.md](cli.md) — `quant paper` |
-| Know exactly what runs vs. what's designed | [roadmap.md](roadmap.md) |
-| See how backtest and live stay identical | `quant verify-parity` in [cli.md](cli.md) |
+| Understand the design and the one risk gate | [architecture.md](../architecture/index.md) |
+| Write a strategy | [bots.md](../bots/index.md) |
+| Paper-trade on the live feed | [cli.md](../cli/index.md) — `quant paper` |
+| Know exactly what runs vs. what's designed | [roadmap.md](../planning/roadmap.md) |
+| See how backtest and live stay identical | `quant verify-parity` in [cli.md](../cli/index.md) |
 
 ## What you cannot do yet
 
 **Trade real money.** The Coinbase live broker exists, signs requests, and
 enforces four arming gates — but the final submit step is deliberately unbuilt,
 and the broker is not reachable from the CLI. See
-[security.md](security.md#arming-gates). Paper trading (`quant paper`) runs on
+[security.md](../ops/security.md#arming-gates). Paper trading (`quant paper`) runs on
 the live feed with simulated fills and is the furthest the ladder goes today.

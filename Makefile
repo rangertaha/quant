@@ -21,7 +21,7 @@ FROM   ?= 2023-01-01
 TO     ?= 2024-01-01
 BOT    ?= strategies/btc_sma.rhai
 
-DOCS := $(wildcard docs/*.md) PLAN.md
+DOCS := $(shell find docs -name '*.md') PLAN.md
 
 .DEFAULT_GOAL := help
 
@@ -104,17 +104,26 @@ docs-codes: ## Every referenced status code exists in the catalogue
 	@grep -ohE '`(VALIDATION|RISK|SCRIPT|JOB|VENUE|DATA|COMMAND|SECRET|PLUGIN|LIVE)\.[A-Z_]+`' \
 	   $(DOCS) | tr -d '`' | sort -u > /tmp/quant-used.txt; \
 	 grep -ohE '^\| `(VALIDATION|RISK|SCRIPT|JOB|VENUE|DATA|COMMAND|SECRET|PLUGIN|LIVE)\.[A-Z_]+`' \
-	   docs/status-codes.md | tr -d '|` ' | sort -u > /tmp/quant-cat.txt; \
+	   docs/reference/status-codes.md | tr -d '|` ' | sort -u > /tmp/quant-cat.txt; \
 	 orphans=$$(comm -23 /tmp/quant-used.txt /tmp/quant-cat.txt); \
 	 if [ -n "$$orphans" ]; then \
-	   echo "  referenced but not in docs/status-codes.md:"; \
+	   echo "  referenced but not in docs/reference/status-codes.md:"; \
 	   echo "$$orphans" | sed 's/^/    /'; echo "docs-codes: FAIL"; exit 1; \
 	 fi
 
 .PHONY: docs-links
-docs-links: ## Internal doc links resolve
-	@fail=0; for l in $$(grep -ohE '\]\([a-z0-9-]+\.md' docs/*.md | tr -d '](' | sort -u); do \
-	  [ -f "docs/$$l" ] || { echo "  broken link: docs/$$l"; fail=1; }; \
+docs-links: ## Internal doc links resolve (relative, nested-dir aware)
+	@fail=0; \
+	for f in $(DOCS); do \
+	  dir=$$(dirname "$$f"); \
+	  for l in $$(grep -ohE '\]\([^)]*\.md[^)]*\)' "$$f" | sed -E 's/^\]\(//; s/\).*$$//; s/#.*$$//' | sort -u); do \
+	    case "$$l" in \
+	      http*) continue ;; \
+	      /*) target="$$l" ;; \
+	      *) target="$$dir/$$l" ;; \
+	    esac; \
+	    [ -f "$$target" ] || { echo "  broken link in $$f -> $$l"; fail=1; }; \
+	  done; \
 	done; [ $$fail -eq 0 ] || { echo "docs-links: FAIL"; exit 1; }
 
 .PHONY: docs-stale

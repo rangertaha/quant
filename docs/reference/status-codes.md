@@ -6,7 +6,7 @@
 > prelude. Codes are still string literals, but M7 added `Severity` and
 > `severity_of(code)` in `src/core/status.rs` — so the *alerting policy* below
 > is real even though the full `StatusSpec` type is not.
-> See [index.md](index.md).
+> See [index.md](../index.md).
 
 Every state a bot or job can be in, and every reason an action can be refused,
 is a stable machine-readable code. This is what makes alerting policy a lookup
@@ -55,7 +55,7 @@ stateDiagram-v2
 orders intact; repeated timeouts, or any failure while the position is
 *unprotected*, go to `FAILED` + flatten. `SCRIPT.RUNTIME_ERROR` and
 `SCRIPT.OPERATION_LIMIT` flatten immediately — those are structural breakage,
-not slowness. See [bots.md](bots.md#lifecycle-and-isolation).
+not slowness. See [bots.md](../bots/lifecycle.md#lifecycle-and-isolation).
 
 ## Job lifecycle
 
@@ -250,7 +250,7 @@ silently dropped order is indistinguishable from a bot that chose not to trade.
 | `LIVE.DRY_RUN` | `live.dry_run` is set — order simulated, nothing sent |
 | `LIVE.NOT_IMPLEMENTED` | Every gate passed, but armed submission is deliberately unbuilt |
 
-The first four `LIVE.*` codes above are the [arming gates](security.md#arming-gates),
+The first four `LIVE.*` codes above are the [arming gates](../ops/security.md#arming-gates),
 checked in a fixed order; only the first failing gate is reported.
 
 `LIVE.DRY_RUN` is the one refusal that still returns `Ok(Fill)`: the order is
@@ -261,7 +261,7 @@ faithful rehearsal rather than a separate code path.
 `LIVE.NOT_IMPLEMENTED` is returned when all four gates pass. The armed submit
 path is intentionally unbuilt — the error carries the JSON body that *would*
 have been sent, so the request can be inspected without a venue existing to
-receive it. See the [roadmap](roadmap.md) for when this closes.
+receive it. See the [roadmap](../planning/roadmap.md) for when this closes.
 
 ### `PLUGIN.*`
 

@@ -1,6 +1,6 @@
 # Roadmap
 
-> Status: current as of M6 (dry-run). See [index.md](index.md).
+> Status: current as of M6 (dry-run). See [index.md](../index.md).
 
 Deliberately front-loads the end-to-end path. **M1 is the milestone v1 never
 reached**, and it comes before any server, plugin registry, or scripting layer.
@@ -38,7 +38,7 @@ quant backfill verify
 OHLC, and a DataFusion query returns them. — **Met.** `Catalog::verify`,
 `catalog.series()`, and the DataFusion `Query` layer are in `src/data/`.
 Fetching requires the `run` subcommand; the bare `quant backfill BTC-USD` form
-shown in [cli.md](cli.md) does not parse.
+shown in [cli.md](../cli/index.md) does not parse.
 
 ---
 
@@ -151,7 +151,7 @@ Coinbase broker (HMAC), reconciliation on startup, all gates in place.
 the venue, and `quant compare <live> <backtest>` runs.
 
 **Not met, deliberately.** `src/venues/coinbase_broker.rs` implements HMAC
-signing, the four [arming gates](security.md#arming-gates), balance and
+signing, the four [arming gates](../ops/security.md#arming-gates), balance and
 open-order reads, and `test_credentials()`. Everything up to the last step is
 testable now.
 
@@ -293,7 +293,7 @@ TradingView Trading Terminal hosted inside the Tauri app, implementing
 `IBrokerTerminal` against quant's HTTP API — chart-driven discretionary order
 entry, which is the one capability Lightweight Charts does not cover.
 
-Cheaper than it looks: the [`Broker` conformance suite](testing.md#the-broker-conformance-suite)
+Cheaper than it looks: the [`Broker` conformance suite](../ops/testing.md#the-broker-conformance-suite)
 is already derived from that spec, so the port satisfies the contract before the
 adapter is written.
 

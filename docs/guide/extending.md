@@ -6,7 +6,7 @@
 > `POST /jobs`) — with Kraken as the second venue. Registration is still not the
 > `inventory`-based mechanism shown below (it is a hand-written table), and jobs
 > are API-only — there is no CLI job verb yet. Each recipe flags what is real.
-> See [index.md](index.md).
+> See [index.md](../index.md).
 
 Recipes for each extension point: the files to touch, in order, and the test
 that must pass. If a recipe here needs more than the steps listed, the port is
@@ -15,7 +15,7 @@ wrong — fix the port rather than the recipe.
 The rule underneath all of them: **plugins touch the outside world, the core
 enforces invariants.** Nothing here can weaken the risk gate, the order state
 machine, determinism, or the event log — see
-[architecture.md](architecture.md#deliberately-not-pluggable).
+[architecture.md](../architecture/ports.md#deliberately-not-pluggable).
 
 ## Add a venue
 
@@ -58,7 +58,7 @@ src/venues/kraken/
 5. **Add a `conf.d/kraken.toml`** example to the docs.
 6. **Pass the `Broker` conformance suite** *(not yet written)* — 21 cases every adapter must
    satisfy, including the simulator. See
-   [testing.md](testing.md#the-broker-conformance-suite). A venue that has not
+   [testing.md](../ops/testing.md#the-broker-conformance-suite). A venue that has not
    recorded a pass **cannot be enabled for live trading**.
 
    Its value is comparative: if `SimulatedBroker` passes a case your venue
@@ -152,7 +152,7 @@ inventory::submit! { RiskPlugin { name: "max_leverage", build: MaxLeverage::from
 
 1. Implement `RiskCheck`. **`applies(reducing)` is not optional** — a check that
    blocks exposure-*reducing* orders will block `flatten` during an incident.
-2. Add the status code to [status-codes.md](status-codes.md) with its severity,
+2. Add the status code to [status-codes.md](../reference/status-codes.md) with its severity,
    retryability, and halt policy. A code without a `StatusSpec` has no alerting
    behavior.
 3. Register it.

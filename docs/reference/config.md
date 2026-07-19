@@ -6,7 +6,7 @@
 > `quant serve --signal-source <file.toml>` parses a per-source `SignalSourceConfig`
 > (`deny_unknown_fields`), which is the pattern this document describes below.
 > The rest — `config.toml`, the data-location resolution, plugin config loading
-> — is not implemented. See [index.md](index.md).
+> — is not implemented. See [index.md](../index.md).
 
 Config and data locations follow each platform's conventions, and differ by
 whether the process runs as a user or as a system service. Nothing is written

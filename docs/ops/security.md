@@ -3,7 +3,7 @@
 > **Status: mixed.** The secret store, `Secret` redaction, HMAC signing, the
 > arming gates, and the risk gate are implemented. Config-file-driven gates,
 > the instance lock, reconciliation-on-startup, and encryption at rest are not.
-> See [index.md](index.md).
+> See [index.md](../index.md).
 
 Two separate concerns: protecting API keys, and preventing the system from
 losing money through its own bugs. The second is the larger risk.
@@ -200,7 +200,7 @@ base URL at `http://127.0.0.1:1` and asserts a dry-run submit still succeeds.
 
 When a gate blocks, the order is recorded and a synthetic fill at the reference
 price (zero fee) is returned, so the engine behaves identically to live. See
-[status-codes](status-codes.md#live) for why that is `Ok`, not an error.
+[status-codes](../reference/status-codes.md#live) for why that is `Ok`, not an error.
 
 ### Armed submission is unbuilt
 

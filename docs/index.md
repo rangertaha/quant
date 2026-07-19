@@ -17,52 +17,56 @@ services.
 
 ## Documentation map
 
-Grouped by what you're trying to do. Each document is marked **● built** ·
-**◐ mixed** · **○ design** — read that mark before trusting a signature.
+The docs are nested by area — a directory per topic, broken into one file per
+component. Each is marked **● built** · **◐ mixed** · **○ design** — read that
+mark before trusting a signature. Split sections have an `index.md` overview
+plus the component files listed beside them.
 
-**Shortest path in:** [quickstart](quickstart.md) → [architecture](architecture.md)
-→ [bots](bots.md). Everything else is reference you reach for when you need it.
+**Shortest path in:** [quickstart](guide/quickstart.md) →
+[architecture](architecture/index.md) → [bots](bots/index.md). Everything else
+is reference you reach for when you need it.
 
 **Start here**
 
-| Document | Covers | |
+| Area | Covers | |
 |---|---|---|
-| [quickstart.md](quickstart.md) | Clone → backfill → backtest, with real output | ● |
+| [guide/quickstart.md](guide/quickstart.md) | Clone → backfill → backtest, with real output | ● |
 
-**Understand the design**
+**Understand the design** — [architecture/](architecture/index.md)
 
-| Document | Covers | |
+| Area | Covers | |
 |---|---|---|
-| [architecture.md](architecture.md) | Event loop, the risk gate, plugin ports, backtest/live parity | ◐ |
-| [bots.md](bots.md) | The Rhai API, and why bots emit targets, never orders | ◐ |
-| [backtest.md](backtest.md) | Fill model, portfolio backtest, validation, metrics | ● |
-| [storage.md](storage.md) | Parquet + SQLite + DataFusion, event sourcing | ● |
+| [architecture/](architecture/index.md) | [event-loop](architecture/event-loop.md) · [pipeline](architecture/pipeline.md) · [parity](architecture/parity.md) · [ports](architecture/ports.md) · [recovery](architecture/recovery.md) · [layout](architecture/layout.md) · [divergences](architecture/divergences.md) | ◐ |
+| [bots/](bots/index.md) | anatomy (index) · [sleeves](bots/sleeves.md) · [netting](bots/netting.md) · [signals](bots/signals.md) · [commands](bots/commands.md) · [lifecycle](bots/lifecycle.md) | ◐ |
+| [data/backtest.md](data/backtest.md) | Fill model, portfolio backtest, validation, metrics | ● |
+| [data/storage.md](data/storage.md) | Parquet + SQLite + DataFusion, event sourcing | ● |
 
 **Reference**
 
-| Document | Covers | |
+| Area | Covers | |
 |---|---|---|
-| [cli.md](cli.md) | Command surface, the promotion ladder, exit codes | ◐ |
-| [api.md](api.md) | HTTP control plane: submission, commands, secrets | ◐ |
-| [config.md](config.md) | Config/data locations, first run | ○ |
-| [status-codes.md](status-codes.md) | Bot lifecycle FSM and the status-code catalogue | ◐ |
-| [rust.md](rust.md) | Guided tour of the Rust patterns this design uses | ● |
+| [cli/](cli/index.md) | [ladder](cli/ladder.md) · [commands](cli/commands.md) · [ux](cli/ux.md) · [exit-codes](cli/exit-codes.md) | ◐ |
+| [api/](api/index.md) | [routes](api/routes.md) · [commands](api/commands.md) · [plugins](api/plugins.md) | ◐ |
+| [reference/config.md](reference/config.md) | Config/data locations, first run | ○ |
+| [reference/status-codes.md](reference/status-codes.md) | Bot lifecycle FSM and the status-code catalogue | ◐ |
+| [reference/rust.md](reference/rust.md) | Guided tour of the Rust patterns this design uses | ● |
 
 **Operate & extend**
 
-| Document | Covers | |
+| Area | Covers | |
 |---|---|---|
-| [security.md](security.md) | Credentials, arming gates, risk tiers, the kill switch | ◐ |
-| [testing.md](testing.md) | Coverage policy, the invariant catalogue, mutation testing | ◐ |
-| [extending.md](extending.md) | Recipes: adding a venue, indicator, risk check, job | ◐ |
+| [ops/security.md](ops/security.md) | Credentials, arming gates, risk tiers, the kill switch | ◐ |
+| [ops/testing.md](ops/testing.md) | Coverage policy, the invariant catalogue, mutation testing | ◐ |
+| [guide/extending.md](guide/extending.md) | Recipes: adding a venue, indicator, risk check, job | ◐ |
 
-**Where it's going**
+**Where it's going** — [planning/](planning/roadmap.md)
 
-| Document | Covers | |
+| Area | Covers | |
 |---|---|---|
-| [roadmap.md](roadmap.md) | M0–M11, done-criteria, and where each milestone stands | ● |
-| [training.md](training.md) | Model-driven bots: train as a job, serve as a signal | ○ |
-| [ui.md](ui.md) | Dashboard + Tauri desktop app (post-M5) | ○ |
+| [planning/roadmap.md](planning/roadmap.md) | M0–M11, done-criteria, and where each milestone stands | ● |
+| [planning/training.md](planning/training.md) | Model-driven bots: train as a job, serve as a signal | ○ |
+| [planning/ui.md](planning/ui.md) | Dashboard + Tauri desktop app (post-M5) | ○ |
+| [planning/desktop-app-plan.md](planning/desktop-app-plan.md) | The Tauri desktop client — phased plan | ○ |
 
 ● built — describes code that exists.
 ◐ mixed — partly built; the document flags which parts are not.
@@ -93,7 +97,7 @@ in [../PLAN.md](../PLAN.md).
 | Check | Verifies |
 |---|---|
 | `docs-fences` | Every ` ``` ` fence is closed |
-| `docs-codes` | Every referenced `NAMESPACE.CODE` exists in [status-codes.md](status-codes.md) |
+| `docs-codes` | Every referenced `NAMESPACE.CODE` exists in [status-codes.md](reference/status-codes.md) |
 | `docs-links` | Every internal `.md` link resolves |
 | `docs-stale` | No references to renamed or removed surfaces |
 

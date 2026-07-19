@@ -73,19 +73,19 @@ This section records **what was decided and why**. The descriptions live in
 
 | Decision | Rationale | Detail |
 |---|---|---|
-| Bots emit **target positions**, never orders | Makes the risk gate unbypassable by construction rather than convention. v1's gate only ever saw LLM proposals while every strategy order went straight to a broker. | [bots.md](docs/bots.md) |
-| **Single-threaded deterministic core**, async only at I/O edges | Replayability. Independently scheduled engines on a work-stealing runtime make interleaving nondeterministic and live bugs unfalsifiable. | [architecture.md](docs/architecture.md#threading) |
-| Backtest / paper / live differ **only by clock + broker** | Any mode-specific path is where live silently diverges from what was validated. Live-only knobs (`size_multiplier`, `dry_run`) are brokers, not flags. | [architecture.md](docs/architecture.md#backtest--paper--live-parity) |
-| **Commands and signals are events** | Replay reproduces manual intervention. A side channel mutating state breaks reproducibility invisibly. | [architecture.md](docs/architecture.md#the-event-loop) |
-| **Append-only log; state is a projection** | Crash-only recovery with no trusted in-memory bookkeeping. Reconciliation results are themselves events, or replay is not exact. | [storage.md](docs/storage.md) |
-| **Parquet for bars, SQLite for state, DataFusion over both** | Orders are OLTP (mutable, transactional, point lookups); bars are OLAP. One store cannot serve both well. DataFusion is the query layer, not a store. | [storage.md](docs/storage.md#why-not-one-store) |
-| Indicators **written once**, wrapped as a DataFusion UDWF via blanket impl | A second implementation is inexpressible, so research and live are the same arithmetic by construction rather than by test. | [bots.md](docs/bots.md#indicators) |
-| **Rhai**, not Lua or Python | Pure Rust (no C toolchain), sandboxed by default, operation limits and timeouts built in — a runaway loop must not stall the event loop while positions are open. | [bots.md](docs/bots.md) |
-| **The server is optional** | Discovery reuses the instance lock that already prevents two engines racing one account. No command requires a daemon. | [cli.md](docs/cli.md#the-server-is-optional) |
-| Flat verbs for the ladder, nouns for management | `quant live` must be unmistakable; emergency commands must be short. | [cli.md](docs/cli.md#structure) |
-| **HTTP/axum** for the control plane, not nng/NATS | A monitoring UI eventually needs it; `curl` matters most when things are wrong; pure Rust; the hot path never touches a socket. | [api.md](docs/api.md) |
-| **One crate with modules**, dependencies pointing inward | v1's 24 crates were the disease. Splitting is justified by compile time or external reuse, not by feeling cleaner. | [architecture.md](docs/architecture.md#layout) |
-| **Lightweight Charts**, not TradingView Trading Terminal | Apache-2.0 vs licensed; TT still needs a separate datafeed; its Broker API is order-centric, which fits awkwardly onto a target-centric engine. | [ui.md](docs/ui.md) |
+| Bots emit **target positions**, never orders | Makes the risk gate unbypassable by construction rather than convention. v1's gate only ever saw LLM proposals while every strategy order went straight to a broker. | [bots.md](docs/bots/index.md) |
+| **Single-threaded deterministic core**, async only at I/O edges | Replayability. Independently scheduled engines on a work-stealing runtime make interleaving nondeterministic and live bugs unfalsifiable. | [architecture.md](docs/architecture/index.md#threading) |
+| Backtest / paper / live differ **only by clock + broker** | Any mode-specific path is where live silently diverges from what was validated. Live-only knobs (`size_multiplier`, `dry_run`) are brokers, not flags. | [architecture.md](docs/architecture/parity.md#backtest--paper--live-parity) |
+| **Commands and signals are events** | Replay reproduces manual intervention. A side channel mutating state breaks reproducibility invisibly. | [architecture.md](docs/architecture/event-loop.md#the-event-loop) |
+| **Append-only log; state is a projection** | Crash-only recovery with no trusted in-memory bookkeeping. Reconciliation results are themselves events, or replay is not exact. | [storage.md](docs/data/storage.md) |
+| **Parquet for bars, SQLite for state, DataFusion over both** | Orders are OLTP (mutable, transactional, point lookups); bars are OLAP. One store cannot serve both well. DataFusion is the query layer, not a store. | [storage.md](docs/data/storage.md#why-not-one-store) |
+| Indicators **written once**, wrapped as a DataFusion UDWF via blanket impl | A second implementation is inexpressible, so research and live are the same arithmetic by construction rather than by test. | [bots.md](docs/bots/sleeves.md#indicators) |
+| **Rhai**, not Lua or Python | Pure Rust (no C toolchain), sandboxed by default, operation limits and timeouts built in — a runaway loop must not stall the event loop while positions are open. | [bots.md](docs/bots/index.md) |
+| **The server is optional** | Discovery reuses the instance lock that already prevents two engines racing one account. No command requires a daemon. | [cli.md](docs/cli/commands.md#the-server-is-optional) |
+| Flat verbs for the ladder, nouns for management | `quant live` must be unmistakable; emergency commands must be short. | [cli.md](docs/cli/index.md#structure) |
+| **HTTP/axum** for the control plane, not nng/NATS | A monitoring UI eventually needs it; `curl` matters most when things are wrong; pure Rust; the hot path never touches a socket. | [api.md](docs/api/index.md) |
+| **One crate with modules**, dependencies pointing inward | v1's 24 crates were the disease. Splitting is justified by compile time or external reuse, not by feeling cleaner. | [architecture.md](docs/architecture/layout.md#layout) |
+| **Lightweight Charts**, not TradingView Trading Terminal | Apache-2.0 vs licensed; TT still needs a separate datafeed; its Broker API is order-centric, which fits awkwardly onto a target-centric engine. | [ui.md](docs/planning/ui.md) |
 
 ## Corrections from the design audit
 
@@ -195,7 +195,7 @@ From v1 (`git show archive/v0:...` — everything is pushed to origin):
 - [ ] Build/lint: `cargo build && cargo clippy -- -D warnings && cargo fmt --check`
 - [ ] Coverage: **100% line+branch on `core/` and `engine/`** (the money paths),
       tiered floors elsewhere, enforced in CI and never allowed to decrease.
-      Uncovered lines carry `// COVERAGE: <reason>`. See docs/testing.md.
+      Uncovered lines carry `// COVERAGE: <reason>`. See docs/ops/testing.md.
 - [ ] Broker conformance: **every** `Broker` impl passes the same 21-case suite —
       simulated, paper and live alike. If the simulator passes a case a venue
       fails, the backtests model a broker that does not exist. A venue without a

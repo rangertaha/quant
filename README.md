@@ -9,7 +9,7 @@
 > point-in-time signals, a second venue (Kraken), background jobs, the risk gate,
 > and the control plane all run today. Live order submission does **not** — the
 > Coinbase broker signs, arms, and refuses at the last step by design
-> ([roadmap](docs/roadmap.md)).
+> ([roadmap](docs/planning/roadmap.md)).
 >
 > `docs/` began as a specification and parts of it still describe the intended
 > surface rather than the built one. Each document says which it is; ["What
@@ -74,7 +74,7 @@ events in the running loop with M7, so principle 4 is now live for signals
 (commands still route through the API). Principle 5 is the standing gap: the
 append-only log exists and is tested, but no runnable command appends to it yet,
 so restart-from-log replay is not reachable.
-[architecture](docs/architecture.md#where-the-code-differs) tracks it.
+[architecture](docs/architecture/divergences.md#where-the-code-differs) tracks it.
 
 ## Quickstart
 
@@ -100,7 +100,7 @@ quant backtest BTC-USD --tf 1h --fast 10 --slow 30
 ```
 
 The full walkthrough — running your own strategy, querying with SQL, paper
-trading — is in **[docs/quickstart.md](docs/quickstart.md)**.
+trading — is in **[docs/guide/quickstart.md](docs/guide/quickstart.md)**.
 
 ## What runs today
 
@@ -131,11 +131,11 @@ quant serve --bind 127.0.0.1:8088 \
 selects the data source (`coinbase` or `kraken`).
 
 Live trading is **not** reachable from the CLI. The Coinbase broker exists and
-is fully disarmed; see [security](docs/security.md#arming-gates).
+is fully disarmed; see [security](docs/ops/security.md#arming-gates).
 
 ## Still designed, not built
 
-The [cli](docs/cli.md) document specifies a much larger surface — the promotion
+The [cli](docs/cli/index.md) document specifies a much larger surface — the promotion
 ladder (`validate`, `foretest`, `live`), the `bot`/`run`/`secret`/`plugin`
 nouns, `flatten`, `kill`, `top`, and the embedded-vs-client dispatch. None of
 that is implemented yet. Treat it as the target, not the manual.
@@ -161,32 +161,32 @@ network, disk, or credentials — so a bad script is a bad trade, never a blown
 account. Bots can also `subscribe` to external signals and `publish` their own
 (`ctx.signal(name)` / `ctx.publish(name, value)`), with a one-bar visibility lag
 that makes lookahead unbuildable. Two runnable examples are in
-[`strategies/`](strategies/); the full API is in [bots](docs/bots.md).
+[`strategies/`](strategies/); the full API is in [bots](docs/bots/index.md).
 
 ## Documentation
 
 [docs/index.md](docs/index.md) is the full map, grouped by task and marking each
 document **● built · ◐ mixed · ○ design**. Shortest path in:
-[quickstart](docs/quickstart.md) → [architecture](docs/architecture.md) →
-[bots](docs/bots.md).
+[quickstart](docs/guide/quickstart.md) → [architecture](docs/architecture/index.md) →
+[bots](docs/bots/index.md).
 
 | Document | Covers | |
 |---|---|---|
-| [quickstart](docs/quickstart.md) | Clone → backfill → backtest, with real captured output | ● |
-| [architecture](docs/architecture.md) | Event loop, the risk gate, plugin ports, parity | ◐ |
-| [bots](docs/bots.md) | Rhai API, sleeves, netting, signals | ◐ |
-| [storage](docs/storage.md) | Parquet + SQLite + DataFusion, event sourcing | ● |
-| [backtest](docs/backtest.md) | Fill model, portfolio backtest, validation | ● |
-| [cli](docs/cli.md) | Command surface, the ladder, exit codes | ◐ |
-| [api](docs/api.md) | HTTP control plane, jobs, secrets | ◐ |
-| [config](docs/config.md) | Locations, first run, conf.d signal sources | ○ |
-| [status-codes](docs/status-codes.md) | Lifecycles, severity, the code catalogue | ◐ |
-| [security](docs/security.md) | Credentials, arming gates, the kill switch | ◐ |
-| [ui](docs/ui.md) | Dashboard and Tauri app (Lightweight Charts) | ○ |
-| [testing](docs/testing.md) | Coverage policy, invariant catalogue, mutation testing | ◐ |
-| [extending](docs/extending.md) | Recipes: adding a venue, indicator, risk check, job | ◐ |
-| [rust](docs/rust.md) | Guided tour of the Rust patterns used | ● |
-| [roadmap](docs/roadmap.md) | M0–M9, done-criteria, and where each stands | ● |
+| [quickstart](docs/guide/quickstart.md) | Clone → backfill → backtest, with real captured output | ● |
+| [architecture](docs/architecture/index.md) | Event loop, the risk gate, plugin ports, parity | ◐ |
+| [bots](docs/bots/index.md) | Rhai API, sleeves, netting, signals | ◐ |
+| [storage](docs/data/storage.md) | Parquet + SQLite + DataFusion, event sourcing | ● |
+| [backtest](docs/data/backtest.md) | Fill model, portfolio backtest, validation | ● |
+| [cli](docs/cli/index.md) | Command surface, the ladder, exit codes | ◐ |
+| [api](docs/api/index.md) | HTTP control plane, jobs, secrets | ◐ |
+| [config](docs/reference/config.md) | Locations, first run, conf.d signal sources | ○ |
+| [status-codes](docs/reference/status-codes.md) | Lifecycles, severity, the code catalogue | ◐ |
+| [security](docs/ops/security.md) | Credentials, arming gates, the kill switch | ◐ |
+| [ui](docs/planning/ui.md) | Dashboard and Tauri app (Lightweight Charts) | ○ |
+| [testing](docs/ops/testing.md) | Coverage policy, invariant catalogue, mutation testing | ◐ |
+| [extending](docs/guide/extending.md) | Recipes: adding a venue, indicator, risk check, job | ◐ |
+| [rust](docs/reference/rust.md) | Guided tour of the Rust patterns used | ● |
+| [roadmap](docs/planning/roadmap.md) | M0–M9, done-criteria, and where each stands | ● |
 | [contributing](CONTRIBUTING.md) | Build, the CI gate, the doc-status convention | ● |
 
 ## Development
