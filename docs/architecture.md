@@ -144,6 +144,10 @@ seq:        monotonic, assigned at ingress, persisted in the log
 `Fill` sorts first so a bot always observes its position before deciding on the
 bar that arrives at the same instant.
 
+> Today the enum carries `Fill(0) < Bar(1) < Signal(2)` — the first three ranks,
+> the M7 `Signal` variant included. `Timer` and `Command` are not yet events,
+> and there is no persisted `seq`.
+
 ### Replay is a fold, never a re-execution
 
 Two different reconstruction paths, and conflating them is how a restart fires
@@ -479,10 +483,13 @@ pub trait SecretStore: Send + Sync { fn get(&self, key: &str) -> Result<Option<S
 > - **`Clock`** is real but returns `DateTime<Utc>`, not `u64` nanos.
 > - **`RiskCheck`** is real, in `src/engine/risk/`.
 > - **`SecretStore`** is a concrete struct (`src/server/secrets.rs`), not a trait.
-> - **`DataSource`, `SignalSource`, `Job`, `Notifier`, `ControlTransport`,
->   `Indicator` as a port** — none exist. `src/venues/coinbase.rs` is a concrete
->   struct with inherent methods. The `DataSource` shape is meant to be derived
->   from a second venue rather than guessed from one; see [roadmap](roadmap.md) M7.
+> - **`DataSource`** (`src/venues/source.rs`), **`SignalSource`**
+>   (`src/core/signal.rs`), and **`Notifier`** (`src/notify/`) now exist — added
+>   in M7. The `DataSource` shape was derived from a second venue (Kraken)
+>   rather than guessed from one, exactly as intended.
+> - **`Job`, `ControlTransport`, and `Indicator` as a port** still do not exist.
+>   Indicators are registered by a hand-written table (see
+>   [extending.md](extending.md#add-an-indicator)), not through a trait object.
 
 ### `BrokerRouter` — many brokers, one engine
 
@@ -709,15 +716,18 @@ What exists today (`‡` marks designed-but-absent):
 src/
   core/         no dependencies — the vocabulary everything else speaks
     types.rs      Price, Quantity, Symbol, Bar, Venue, Timeframe
-    event.rs      Event enum, total ordering, Tick, Fill, Side
+    event.rs      Event enum (Bar, Fill, Signal), total ordering, Tick, Side
     error.rs      Error + exit-code mapping
-    ports.rs    ‡ DataSource, Indicator, Job … — ports live with their users
+    signal.rs     SignalValue, SignalSource port, SignalBook (M7)
+    status.rs     Severity + severity_of(code) — the alerting policy
+    ports.rs    ‡ Indicator, Job … — remaining ports live with their users
     secret.rs   ‡ the Secret newtype is in server/secrets.rs
-    status.rs   ‡ no catalogue type; codes are string literals
 
   store/        SQLite: append-only log, projections
-  data/         Parquet catalog, DataFusion query, indicators, udwf
-  venues/       adapters: coinbase (REST), coinbase_ws, coinbase_broker
+  data/         Parquet catalog, DataFusion query, indicators, udwf, signals
+  venues/       adapters: coinbase (REST/ws/broker), kraken, source (DataSource)
+  notify/       Notifier, severity-routed; webhook sink (M7)
+  signals/      SignalStore wiring, published-signal bookkeeping (M7)
   backtest/     the backtest run loop, metrics, parity
   strategy/     the Strategy trait and the built-in sma_cross
 
@@ -825,8 +835,8 @@ difference; it should shrink, not grow.
 
 | Section | Designed | Actual |
 |---|---|---|
-| Event loop | `Event` has `Tick`, `Signal`, `Timer`, `Command`, and a `seq` | `Event` is `Bar` and `Fill` only; `Tick` is a separate struct |
-| Total order | 5 kind ranks | 2 ranks: `Fill(0) < Bar(1)` |
+| Event loop | `Event` has `Tick`, `Signal`, `Timer`, `Command`, and a `seq` | `Event` is `Bar`, `Fill`, `Signal`; no `Timer`/`Command`/`seq`; `Tick` is a separate struct |
+| Total order | 5 kind ranks | 3 ranks: `Fill(0) < Bar(1) < Signal(2)` |
 | Event log | loop appends every event, fsyncs orders | loop never touches the log; `store/` is unused outside its own tests |
 | Timestamps | `u64` nanos | `chrono::DateTime<Utc>` throughout |
 | Typed IDs | `BotId`, `InstrumentId`, `ClientOrderId`, `VenueOrderId` | only `Symbol`; ids are `String` |

@@ -3,7 +3,9 @@
 > **Status: mixed.** The catalogue is the design target and most codes are not
 > yet emitted by any code path. Codes that are live today: the `LIVE.*` arming
 > gates, `VENUE.NOT_CONFIGURED`, and the `RISK.*` codes from the mandatory
-> prelude. There is no status-code *type* — codes are string literals.
+> prelude. Codes are still string literals, but M7 added `Severity` and
+> `severity_of(code)` in `src/core/status.rs` — so the *alerting policy* below
+> is real even though the full `StatusSpec` type is not.
 > See [index.md](index.md).
 
 Every state a bot or job can be in, and every reason an action can be refused,
@@ -109,6 +111,13 @@ pub struct StatusSpec {
 
 Alerting, retry, and halt behavior are derived from the code rather than
 hand-coded at each call site. Adding a code means declaring its policy once.
+
+> **Partly real (M7).** `severity_of(code) -> Severity` in
+> `src/core/status.rs` derives severity from the code — a specific code first,
+> then its namespace, defaulting a `LIVE.*` code no one has seen yet to
+> `Critical`. That is the `severity` field of the spec above, live and tested.
+> `retryable` and `halts_bot` are not yet a declared type — the full
+> `StatusSpec` remains design.
 
 ## Catalogue
 

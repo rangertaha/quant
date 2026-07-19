@@ -1,9 +1,11 @@
 # Extending quant
 
-> **Status: design.** These recipes describe the intended extension points.
-> Most of the ports they name — `DataSource`, `SignalSource`, `Job`, `Notifier`
-> — do not exist yet, and registration is not the `inventory`-based mechanism
-> shown below. Each recipe flags what is real. See [index.md](index.md).
+> **Status: mixed.** M7 landed three of the ports these recipes name —
+> `DataSource` (`src/venues/source.rs`), `SignalSource` (`src/core/signal.rs`),
+> and `Notifier` (`src/notify/`) — with Kraken as the second venue. `Job` still
+> does not exist, and registration is not the `inventory`-based mechanism shown
+> below (it is a hand-written table). Each recipe flags what is real.
+> See [index.md](index.md).
 
 Recipes for each extension point: the files to touch, in order, and the test
 that must pass. If a recipe here needs more than the steps listed, the port is
@@ -18,16 +20,17 @@ machine, determinism, or the event log — see
 
 The largest recipe, and the one that defines whether the ports are right.
 
-> **How this actually works today.** There is no `DataSource` trait and no
-> plugin registry. `src/venues/coinbase.rs` is a concrete struct with inherent
-> methods; a second venue is added by writing another one and registering its
-> broker with `BrokerRouter::register(venue, broker)`. Only `Broker` is a real
-> trait, and it has a single method — `submit`. `open_orders` and `balances`
-> exist as inherent methods on `CoinbaseBroker`.
+> **How this actually works today.** M7 extracted a real `DataSource` port
+> (`src/venues/source.rs`) once a second venue — Kraken (`src/venues/kraken.rs`)
+> — forced its shape. `quant backfill run --venue kraken` reaches it. Kraken is
+> what a new adapter should resemble: it handles the divergences Coinbase never
+> exposed (`BTC`↔`XBT`, no 6-hour candle, errors returned as HTTP 200 with an
+> `error` array). Brokers are still registered separately via
+> `BrokerRouter::register(venue, broker)`, and `Broker` remains a
+> single-method trait (`submit`); `open_orders`/`balances` are inherent methods.
 >
-> That is deliberate sequencing, not an oversight: the `DataSource` shape is
-> meant to fall out of two concrete venues rather than be guessed from one
-> (see [roadmap](roadmap.md) M7). The recipe below is what it should become.
+> The file layout below is still aspirational — Kraken lives in a single
+> `kraken.rs`, not a directory — but the port it implements is now real.
 
 ```
 src/venues/kraken/

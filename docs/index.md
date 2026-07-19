@@ -1,6 +1,6 @@
 # quant — documentation
 
-> **Status: M0–M5 built, M6 in dry-run.** These documents began as a
+> **Status: M0–M5 built, M6 in dry-run, M7 partial.** These documents began as a
 > specification written before the code. Much of it now exists; some of it
 > still does not. **Every document is marked below with which it is** — read
 > that column before trusting a signature or a command.
@@ -71,9 +71,12 @@ What exists today, concretely: the catalogue and DataFusion query layer, the
 backtest engine and its metrics, Rhai bots, incremental indicators wrapped as
 SQL window functions, the sizer and both risk tiers, paper trading on a live
 Coinbase feed, backtest/live decision parity, the supervisor and control plane,
-and a Coinbase live broker that is fully disarmed. What does not: config files,
-the event log wired into any runnable command, jobs, the UI, and live order
-submission.
+a Coinbase live broker that is fully disarmed, and — new in M7 — point-in-time
+signals (subscribe/publish from bots), a second venue (Kraken) behind the
+`DataSource` port, and severity-routed notifiers. What does not: config files,
+the event log wired into any runnable command, jobs, the UI, live order
+submission, and the live-loop wiring that would feed a running bot from a
+`SignalSource`.
 
 The full plan, including the v1 post-mortem that motivates these choices, is
 in [../PLAN.md](../PLAN.md).

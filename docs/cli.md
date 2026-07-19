@@ -8,7 +8,7 @@
 This is the entire real surface today, verified against `quant --help`:
 
 ```bash
-quant backfill run <SYMBOL> [--tf --from --to]   # fetch candles
+quant backfill run <SYMBOL> [--tf --from --to --venue]  # fetch candles
 quant backfill status                            # what is stored, and where
 quant backfill verify                            # gaps, duplicates, bad OHLC
 quant backfill bars --sql "<DataFusion SQL>"     # query stored bars
@@ -26,7 +26,8 @@ quant serve [--bind --bot name=script.rhai:sleeve --equity]
 The only global flag is `--data-dir` (env `QUANT_DATA_DIR`). Also read:
 `QUANT_LOG`, `QUANT_TOKEN`. `--from`/`--to` accept absolute dates and relative
 offsets like `2y` or `30d` — but **not** `last-monday`, which appears later in
-this document.
+this document. `backfill run --venue` selects the data source (`coinbase`
+default, or `kraken`, added in M7).
 
 Two divergences from what follows: fetching requires the `run` subcommand
 (`quant backfill run BTC-USD`, not `quant backfill BTC-USD`), and `paper` takes
