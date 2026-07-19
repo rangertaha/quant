@@ -58,12 +58,25 @@ clippy: ## Lint with clippy, denying all warnings
 audit: ## Check dependencies for known vulnerabilities
 	$(CARGO) audit
 
+.PHONY: coverage
+coverage: ## Coverage report (HTML, opens locally)
+	$(CARGO) llvm-cov --workspace --html --open
+
+.PHONY: coverage-check
+coverage-check: ## Enforce the tiered coverage thresholds (docs/testing.md)
+	$(CARGO) llvm-cov --workspace --fail-under-lines 95 --fail-under-regions 90
+
+.PHONY: mutants
+mutants: ## Mutation-test the money paths — surviving mutants are untested lines
+	$(CARGO) mutants --in-place --file 'src/engine/risk/**' \
+	                 --file 'src/engine/sizer.rs' --file 'src/engine/portfolio.rs'
+
 .PHONY: doc
 doc: ## Build and open the rustdoc API docs
 	$(CARGO) doc --workspace --no-deps --open
 
 .PHONY: check
-check: fmt-check clippy test docs-check ## Full local gate: fmt + clippy + test + docs
+check: fmt-check clippy test coverage-check docs-check ## Full gate: fmt + clippy + test + coverage + docs
 
 .PHONY: ci
 ci: check ## Alias for `check` — what CI runs

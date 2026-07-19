@@ -48,3 +48,9 @@ jobs:
       - name: Test
         # Network and live-venue tests are #[ignore]d, so the suite runs offline.
         run: cargo test --workspace
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Coverage thresholds (docs/testing.md)
+        run: make coverage-check

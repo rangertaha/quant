@@ -193,6 +193,12 @@ From v1 (`git show archive/v0:...` — everything is pushed to origin):
 ## Verification
 
 - [ ] Build/lint: `cargo build && cargo clippy -- -D warnings && cargo fmt --check`
+- [ ] Coverage: **100% line+branch on `core/` and `engine/`** (the money paths),
+      tiered floors elsewhere, enforced in CI and never allowed to decrease.
+      Uncovered lines carry `// COVERAGE: <reason>`. See docs/testing.md.
+- [ ] Mutation: **zero surviving mutants** in `engine/risk/`, `engine/sizer.rs`,
+      `engine/portfolio.rs`. 100% coverage with surviving mutants in the risk
+      gate is worse than an honest 80% — it produces confidence, not caution.
 - [ ] Tests: `verify-parity` — same script, same ticks, **identical target
       sequence** in live and replay (a byte-diff, not a statistic)
 - [ ] Tests: snapshot == replay-from-genesis, asserted before any truncation
