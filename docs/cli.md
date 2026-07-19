@@ -20,8 +20,13 @@ quant paper <SYMBOL> --bot <script> [--tf --bars --record <file>]
 
 quant verify-parity --ticks <file> --bot <script> [--symbol --tf]
 
-quant serve [--bind --bot name=script.rhai:sleeve --equity]
+quant serve [--bind --bot name=script.rhai:sleeve --equity
+             --signal-source <file.toml>]   # repeatable, one file per source
 ```
+
+`serve` exposes jobs at `POST /jobs` / `GET /jobs/{id}` (backfill, verify) —
+API-only, there is no `quant jobs` verb. `--signal-source` registers an external
+HTTP signal feed from a conf.d-style TOML file (M7).
 
 The only global flag is `--data-dir` (env `QUANT_DATA_DIR`). Also read:
 `QUANT_LOG`, `QUANT_TOKEN`. `--from`/`--to` accept absolute dates and relative

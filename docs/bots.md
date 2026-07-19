@@ -1,13 +1,15 @@
 # Bots
 
-> **Status: mixed.** The Rhai host, `config()`/`on_bar()`, `target()`, sleeves,
-> and the indicator API are implemented (`src/script/`). **Signal subscription
-> and publishing are implemented** (M7): `subscribe:` in `config()`,
-> `ctx.signal(name)`, and `ctx.publish(name, value)` all work, with the
-> point-in-time and one-bar-lag guarantees enforced below. What remains is the
-> live-loop wiring (the supervisor feeding a running bot from a `SignalSource`)
-> and the `on_signal`/`on_command`/`on_timer` handlers, which still depend on
-> event delivery that is not yet in the loop.
+> **Status: mixed.** The Rhai host, `config()`/`on_bar()`, sleeves, and the
+> indicator API are implemented (`src/script/`). **Signals are now wired into
+> the live loop** (M7): `subscribe:` in `config()`, `ctx.signal(name)`,
+> `ctx.signal_or(name, default)`, and `ctx.publish(name, value)` all work; the
+> supervisor stages subscribed signals through the one-bar visibility lag before
+> `on_bar` and drains publications after, and an optional `on_signal(ctx, sig)`
+> fires on arrival for an immediate reaction. What remains is `on_command` and
+> `on_timer`, which depend on `Command`/`Timer` events that the loop does not
+> carry yet, and `ctx.target(x)`/`ctx.current_target()` — a handler still sets a
+> target by **returning a bare float**, not by calling `ctx.target()`.
 > See [index.md](index.md).
 
 A bot is a sandboxed [Rhai](https://rhai.rs) script plus a config entry. The
@@ -41,13 +43,14 @@ fn on_command(ctx, cmd) {         // optional — operator commands
 }
 ```
 
-> **What runs today is smaller.** The example above is the target shape. In the
-> current build a bot has two handlers — `config()` and `on_bar(ctx)` — `on_bar`
-> **returns a bare float** rather than calling `ctx.target(x)`, `ctx` exposes
-> only the declared indicators and `close`, and the only indicators are `sma`
-> and `ema`. Signals, `on_signal`, `on_command`, and `ctx.current_target()` are
-> designed but not implemented. The two runnable examples below use only what
-> exists.
+> **What runs today is close, with two differences.** A handler **returns a bare
+> float** rather than calling `ctx.target(x)`; a non-float return means "no
+> change," and the value is clamped to `[-1, 1]`. `ctx` exposes the declared
+> indicators, `close`, and — since M7 — `ctx.signal(name)` / `ctx.signal_or` /
+> `ctx.publish`. Handlers: `config()`, `on_bar(ctx)`, and the optional
+> `on_signal(ctx, sig)`. The only indicators are `sma` and `ema`. Still not
+> built: `on_command`, `on_timer`, and `ctx.current_target()`. The two runnable
+> examples below use only what exists.
 
 ### Runnable examples
 

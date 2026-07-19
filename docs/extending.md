@@ -1,10 +1,11 @@
 # Extending quant
 
-> **Status: mixed.** M7 landed three of the ports these recipes name —
+> **Status: mixed.** M7 landed four of the ports these recipes name —
 > `DataSource` (`src/venues/source.rs`), `SignalSource` (`src/core/signal.rs`),
-> and `Notifier` (`src/notify/`) — with Kraken as the second venue. `Job` still
-> does not exist, and registration is not the `inventory`-based mechanism shown
-> below (it is a hand-written table). Each recipe flags what is real.
+> `Notifier` (`src/notify/`), and `Job` (`src/server/jobs/`, reachable at
+> `POST /jobs`) — with Kraken as the second venue. Registration is still not the
+> `inventory`-based mechanism shown below (it is a hand-written table), and jobs
+> are API-only — there is no CLI job verb yet. Each recipe flags what is real.
 > See [index.md](index.md).
 
 Recipes for each extension point: the files to touch, in order, and the test
@@ -168,6 +169,12 @@ central claim.
 
 ## Add a job
 
+> **Real (M7).** The `Job` trait, a registry that runs each job on its own task
+> with progress, and the `PARTIAL`-vs-`SUCCEEDED` distinction all exist in
+> `src/server/jobs/`; `backfill` and `verify` ship. Two gaps from the recipe
+> below: jobs are reachable at `POST /jobs` **only** (no CLI verb yet), and the
+> `backtest`/`sweep` job types are not built.
+
 ```rust
 #[async_trait]
 impl Job for ExportJob {
@@ -186,8 +193,8 @@ impl Job for ExportJob {
 3. **Return `PARTIAL`, not `SUCCEEDED`, when the result is incomplete.** A
    backfill that silently returns four years when asked for five is how you
    backtest a range you do not have.
-4. Register. It becomes available at `POST /jobs {type:"export"}` and on the CLI
-   automatically — no route to add.
+4. Register. It becomes available at `POST /jobs {type:"export"}` — no route to
+   add. (A CLI job verb is designed but not yet built.)
 
 ## Add a notifier
 

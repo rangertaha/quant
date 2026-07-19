@@ -1,9 +1,12 @@
 # Configuration
 
-> **Status: design — none of this is implemented.** There is no TOML config
-> loading anywhere in `src/`. Configuration today is CLI flags plus three
-> environment variables: `QUANT_DATA_DIR`, `QUANT_LOG`, `QUANT_TOKEN`.
-> See [index.md](index.md).
+> **Status: mostly design.** Configuration today is CLI flags plus three
+> environment variables: `QUANT_DATA_DIR`, `QUANT_LOG`, `QUANT_TOKEN`. The one
+> piece of file config that exists is the **conf.d signal-source drop-in** (M7):
+> `quant serve --signal-source <file.toml>` parses a per-source `SignalSourceConfig`
+> (`deny_unknown_fields`), which is the pattern this document describes below.
+> The rest — `config.toml`, the data-location resolution, plugin config loading
+> — is not implemented. See [index.md](index.md).
 
 Config and data locations follow each platform's conventions, and differ by
 whether the process runs as a user or as a system service. Nothing is written

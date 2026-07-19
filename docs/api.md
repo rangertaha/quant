@@ -1,11 +1,13 @@
 # Control plane
 
 > **Status: mixed.** Implemented routes: `GET /bots`, `GET /account`,
-> `POST /commands`, `GET|POST /secrets`, `DELETE /secrets/{name}`,
-> `POST /secrets/{name}/test`, `GET /health` — with token auth and a refusal to
-> bind `0.0.0.0` without TLS. **Not implemented:** `POST /bots` (bots load only
-> from `--bot` at startup), every `/jobs` route, `/runs`, and `/bars`.
-> See [index.md](index.md).
+> `POST /commands`, `GET|POST /jobs`, `GET /jobs/{id}`, `GET|POST /secrets`,
+> `DELETE /secrets/{name}`, `POST /secrets/{name}/test`, `GET /health` — with
+> token auth and a refusal to bind `0.0.0.0` without TLS. Jobs (M7) run
+> `backfill` and `verify` on their own tasks with progress, and report `PARTIAL`
+> distinctly from `SUCCEEDED`; the `backtest` and `sweep` job types are not yet
+> built. **Not implemented:** `POST /bots` (bots load only from `--bot` at
+> startup), `/runs`, and `/bars`. See [index.md](index.md).
 
 HTTP via [axum](https://github.com/tokio-rs/axum). Reads are REST; mutations are
 commands.

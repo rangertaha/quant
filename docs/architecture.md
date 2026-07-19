@@ -487,7 +487,8 @@ pub trait SecretStore: Send + Sync { fn get(&self, key: &str) -> Result<Option<S
 >   (`src/core/signal.rs`), and **`Notifier`** (`src/notify/`) now exist — added
 >   in M7. The `DataSource` shape was derived from a second venue (Kraken)
 >   rather than guessed from one, exactly as intended.
-> - **`Job`, `ControlTransport`, and `Indicator` as a port** still do not exist.
+> - **`Job`** now exists too (`src/server/jobs/`), reachable at `POST /jobs`.
+> - **`ControlTransport` and `Indicator` as a port** still do not exist.
 >   Indicators are registered by a hand-written table (see
 >   [extending.md](extending.md#add-an-indicator)), not through a trait object.
 
@@ -720,14 +721,14 @@ src/
     error.rs      Error + exit-code mapping
     signal.rs     SignalValue, SignalSource port, SignalBook (M7)
     status.rs     Severity + severity_of(code) — the alerting policy
-    ports.rs    ‡ Indicator, Job … — remaining ports live with their users
+    ports.rs    ‡ no shared ports module — each port lives with its user
     secret.rs   ‡ the Secret newtype is in server/secrets.rs
 
   store/        SQLite: append-only log, projections
   data/         Parquet catalog, DataFusion query, indicators, udwf, signals
   venues/       adapters: coinbase (REST/ws/broker), kraken, source (DataSource)
   notify/       Notifier, severity-routed; webhook sink (M7)
-  signals/      SignalStore wiring, published-signal bookkeeping (M7)
+  signals/      SignalStore wiring, HTTP + channel sources, publish bookkeeping (M7)
   backtest/     the backtest run loop, metrics, parity
   strategy/     the Strategy trait and the built-in sma_cross
 
@@ -743,7 +744,7 @@ src/
     recovery.rs ‡ no replay-on-startup, no instance lock
 
   script/       Rhai host API, bot runtime, sandbox limits
-  server/       axum control plane, supervisor, runner, commands, secrets
+  server/       axum control plane, supervisor, runner, commands, secrets, jobs/ (M7)
   main.rs       the quant binary (a single file, not a cli/ module)
 ```
 

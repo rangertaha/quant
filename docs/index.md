@@ -71,12 +71,14 @@ What exists today, concretely: the catalogue and DataFusion query layer, the
 backtest engine and its metrics, Rhai bots, incremental indicators wrapped as
 SQL window functions, the sizer and both risk tiers, paper trading on a live
 Coinbase feed, backtest/live decision parity, the supervisor and control plane,
-a Coinbase live broker that is fully disarmed, and — new in M7 — point-in-time
-signals (subscribe/publish from bots), a second venue (Kraken) behind the
-`DataSource` port, and severity-routed notifiers. What does not: config files,
-the event log wired into any runnable command, jobs, the UI, live order
-submission, and the live-loop wiring that would feed a running bot from a
-`SignalSource`.
+and a Coinbase live broker that is fully disarmed. M7 added point-in-time
+signals wired into the live loop (subscribe/publish from bots, the one-bar
+visibility lag, plus an `on_signal` immediate path), external HTTP signal
+sources loaded from conf.d TOML, a second venue (Kraken) behind the `DataSource`
+port, severity-routed notifiers, and jobs (`backfill`/`verify` via `POST /jobs`).
+What does not: general config files (`config.toml`), the event log wired into
+any runnable command, the UI, live order submission, and — the remainder of M7 —
+websocket/webhook signal sources and the `backtest`/`sweep` job types.
 
 The full plan, including the v1 post-mortem that motivates these choices, is
 in [../PLAN.md](../PLAN.md).
