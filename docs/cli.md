@@ -339,7 +339,7 @@ quant data status | verify | gaps BTC-USD
 quant data bars BTC-USD --tf 1h --from 1w        # GET /bars
 
 # bots
-quant bot list | show <n> | logs <n> -f | submit <script> | rm <n>
+quant bot list | show <n> | logs <n> -f | add <script> | rm <n>
 
 # control  (all mutations -> POST /commands)
 quant ctl pause | resume | flatten | set | kill --engage|--release
