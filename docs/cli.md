@@ -18,9 +18,38 @@ noun's verbs.
 
 The split between the first two: **flat verbs are operations that run and
 produce a result** — `backfill`, `validate`, `backtest`, `foretest`, `paper`,
-`live`. **Nouns are things you inspect and manage** — `data`, `bot`, `run`,
-`plugin`, `secret`. So it is `quant backfill BTC-USD` (an operation) but
-`quant data status` (inspecting what you have).
+`live`. **Nouns are things you inspect and manage** — `bot`, `run`, `plugin`,
+`secret`.
+
+### `backfill` is both, and that is unambiguous
+
+`quant backfill BTC-USD` runs the operation; `quant backfill status` inspects
+it. The parse rule: **`status`, `verify`, `gaps`, and `bars` are reserved
+words**, everything else in that position is an instrument. Instruments always
+contain a `-` (`BTC-USD`), so the two cannot collide, and an unrecognized
+bare word errors with a suggestion rather than silently backfilling nothing.
+
+Same shape as `git stash` / `git stash list`.
+
+### Two ways to run the ladder, and the difference matters
+
+```bash
+quant backtest strategies/btc_sma.rhai    # a FILE — defaults, full capital, no sleeve
+quant bot backtest btc_sma                # a REGISTERED BOT — its instrument,
+                                          # sleeve, allocation and params
+```
+
+The script-path form is for iterating on a file that is not registered yet —
+fast, no config, no allocation. The bot-scoped form runs what would actually
+happen in production, because it applies the bot's configured sleeve.
+
+**This distinction is the point.** A strategy that looks good at full capital
+can behave differently at a 40% sleeve once the sizer's deadband and
+min-notional gate apply. `quant bot backtest` is therefore the form that
+matters before promotion; `quant backtest <file>` is the development loop.
+
+Both reach the same `run()` function — a test proves it, so the two forms
+cannot fork the pipeline.
 
 ## The server is optional
 
@@ -41,8 +70,9 @@ with a CLI and a server both writing state.
 
 | Command class | No server running | Server running |
 |---|---|---|
-| `backtest` `foretest` `validate` `research` `backfill` `data` | **Embedded** — always, never contacts anything | Still embedded (run-scoped DB, no lock contention) |
+| `backtest` `foretest` `validate` `research` `backfill` | **Embedded** — always, never contacts anything | Still embedded (run-scoped DB, no lock contention) |
 | `bot list` `account` `position` `order` `run` `events` | Reads `state.db` **read-only** | Queries the server |
+| `bot backtest` `bot foretest` | Embedded, reads the bot's config from `state.db` | Embedded (does not disturb the running bot) |
 | `ctl *` `flatten` `kill` | `✗ No engine running` — nothing to control | Sends the command |
 | `paper` `live` | **Embedded, foreground** — acquires the lock | `✗ LIVE.INSTANCE_LOCKED` — submit as a bot instead |
 
@@ -321,7 +351,7 @@ goal: a capability reachable only over HTTP cannot be used over SSH during an
 incident, and one reachable only from the CLI cannot be used by the dashboard.
 
 ```bash
-# execute strategies bots without server
+# ad-hoc: a script file, run with defaults (no sleeve, full capital)
 quant validate strategies/btc_sma.rhai
 quant backtest strategies/btc_sma.rhai --from 2023-01-01 --to 2024-01-01
 quant foretest strategies/btc_sma.rhai --from 2024-01-01 --to 2025-01-01
@@ -333,13 +363,17 @@ quant flatten --all
 quant kill
 quant panic                          # kill + flatten
 
-# data backfills
-quant backfill BTC-USD --tf 1h --from 2020-01-01
-quant backfills status | verify | gaps BTC-USD
-quant backfill bars BTC-USD --tf 1h --from 1w      
+# data / backfills
+quant backfill BTC-USD --tf 1h --from 2020-01-01   # the operation
+quant backfill status                              # what exists, with gaps
+quant backfill verify                              # duplicates, gaps, bad OHLC
+quant backfill gaps BTC-USD
+quant backfill bars BTC-USD --tf 1h --from 1w      # GET /bars
 
 # bots
 quant bot list | show <n> | logs <n> -f | add <script> | rm <n>
+
+# registered bot: runs with ITS configured instrument, sleeve and params
 quant bot validate <bot>
 quant bot backtest <bot> --from 2023-01-01 --to 2024-01-01
 quant bot foretest <bot> --from 2024-01-01 --to 2025-01-01
@@ -449,6 +483,29 @@ publish/subscribe cycles. It answers "would this be accepted?" without running.
 read**. The run registry carries `n_trials` forward so deflated Sharpe is
 computed against the cumulative trial count across everything that has touched
 that range.
+
+`paper` and `live` take no range — they run forward from now.
+
+### Script-path form vs bot-scoped form
+
+Every ladder verb has a bot-scoped twin. They differ only in where config comes
+from:
+
+```bash
+quant backtest strategies/btc_sma.rhai    # a FILE — defaults, full capital
+quant bot backtest btc_sma                # a REGISTERED BOT — its instrument,
+                                          # sleeve, allocation, params
+```
+
+**Run the bot-scoped form before promotion.** A strategy that looks good at full
+capital can behave differently at a 40% sleeve, because sleeve size changes what
+the sizer's deadband and min-notional gate actually do — a $4 rebalance inside a
+$800 sleeve is dropped, where the same signal at full capital trades. The
+script-path form is the development loop; the bot-scoped form is what production
+will do.
+
+Both reach the same `run()` below, and a test proves it, so the two forms cannot
+fork the pipeline.
 
 ```rust
 /// TEACHES (Rust): every ladder verb builds the same call. The trait objects

@@ -152,8 +152,8 @@ from genesis would legitimately disagree and the assertion would be useless.
 
 ```bash
 quant backfill BTC-USD --tf 1h --from 2020-01-01   # idempotent, fetches only gaps
-quant data status                                    # what exists, with gaps
-quant data verify                                    # missing bars, duplicates, bad OHLC
+quant backfill status                                # what exists, with gaps
+quant backfill verify                                # duplicates, gaps, bad OHLC
 ```
 
 Rules:

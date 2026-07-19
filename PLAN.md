@@ -417,7 +417,7 @@ pub trait RiskCheck: Send + Sync {
 Deliberately front-loads the end-to-end path. **M1 is the milestone v1 never
 reached**, and it comes before any server, plugin registry, or scripting.
 
-1. **M0 — Data.** Coinbase REST → Parquet. `quant backfill` / `quant data status|verify`.
+1. **M0 — Data.** Coinbase REST → Parquet. `quant backfill` / `quant backfill status|verify`.
    Idempotent, incremental, gap detection. DataFusion queries it.
 2. **M1 — Honest backtest.** Event loop, `TestClock`, one *hardcoded Rust*
    strategy, `SimulatedBroker`, real fees + slippage, metrics + tearsheet.
@@ -498,7 +498,7 @@ From v1 (`git show archive/v0:...` — everything is pushed to origin):
       bit-equality, generic over the whole plugin registry;
       order state machine rejects illegal transitions; risk gate rejects
       over-limit orders; event-log replay reproduces final state exactly
-- [ ] Manual: `quant backfill BTC-USD --from 2023-01-01 && quant data verify`
+- [ ] Manual: `quant backfill BTC-USD --from 2023-01-01 && quant backfill verify`
 - [ ] Manual: `quant backtest strategies/btc_sma.rhai --from 2023-01-01` on **real** data
 - [ ] Manual: same script under `quant paper`, then `quant compare` — slippage
       within tolerance of backtest assumption

@@ -13,8 +13,8 @@ queries it.
 
 ```bash
 quant backfill BTC-USD --tf 1h --from 2020-01-01 --to 2024-01-01
-quant data status
-quant data verify
+quant backfill status
+quant backfill verify
 ```
 
 **Done when:** real BTC candles are on disk, `verify` reports no gaps or bad
