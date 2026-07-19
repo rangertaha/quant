@@ -3,6 +3,7 @@
 //! M0 surface only: `backfill`, `backfill status`, `backfill verify`.
 //! See docs/cli.md for where the rest is going.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
@@ -10,6 +11,29 @@ use clap::{Parser, Subcommand};
 
 use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
+
+/// The `quant` wordmark in ASCII (figlet, "slant"). Shown at the top of `--help`
+/// and printed when the control plane starts. Raw string so the backslashes and
+/// backtick in the art stay literal.
+const WORDMARK: &str = r"                           __
+  ____ ___  ______ _____  / /_
+ / __ `/ / / / __ `/ __ \/ __/
+/ /_/ / /_/ / /_/ / / / / /_
+\__, /\__,_/\__,_/_/ /_/\__/
+  /_/";
+
+/// Print the startup banner: wordmark, version, and one-line tagline. Colour is
+/// used only when stdout is a terminal, so a redirected log or a pipe stays
+/// free of escape codes.
+fn print_banner() {
+    let v = env!("CARGO_PKG_VERSION");
+    if std::io::stdout().is_terminal() {
+        println!("\n\x1b[36;1m{WORDMARK}\x1b[0m");
+        println!("  \x1b[2mv{v} · event-driven algorithmic trading\x1b[0m\n");
+    } else {
+        println!("\n{WORDMARK}\n  v{v} · event-driven algorithmic trading\n");
+    }
+}
 
 /// Reused across commands so the timeframe help lists the valid values in one
 /// place. `Timeframe`'s own `FromStr` still does the parsing and error.
@@ -21,6 +45,7 @@ const DATE_HELP: &str = "Date as YYYY-MM-DD";
 #[command(
     name = "quant",
     version,
+    before_help = WORDMARK,
     about = "An event-driven algorithmic trading system",
     long_about = "quant — an event-driven algorithmic trading system.\n\n\
         One binary takes a strategy from historical backtest, to paper trading \
@@ -147,9 +172,13 @@ enum Command {
         /// A bot to supervise, as name=script.rhai:sleeve. Repeatable.
         #[arg(long = "bot", value_name = "SPEC")]
         bots: Vec<String>,
-        /// An external signal source TOML file (conf.d drop-in). Repeatable.
+        /// An external HTTP-polling signal source TOML file (conf.d drop-in).
+        /// Repeatable.
         #[arg(long = "signal-source", value_name = "FILE")]
         signal_sources: Vec<PathBuf>,
+        /// A websocket signal source TOML file (conf.d drop-in). Repeatable.
+        #[arg(long = "ws-signal-source", value_name = "FILE")]
+        ws_signal_sources: Vec<PathBuf>,
         /// Total account equity the sizer allocates against
         #[arg(long, default_value_t = 100_000.0, value_name = "AMOUNT")]
         equity: f64,
