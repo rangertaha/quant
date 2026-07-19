@@ -321,7 +321,7 @@ goal: a capability reachable only over HTTP cannot be used over SSH during an
 incident, and one reachable only from the CLI cannot be used by the dashboard.
 
 ```bash
-# execute strategies, if server is present, submit to server, otherwise execute without server
+# execute strategies bots without server
 quant validate strategies/btc_sma.rhai
 quant backtest strategies/btc_sma.rhai --from 2023-01-01 --to 2024-01-01
 quant foretest strategies/btc_sma.rhai --from 2024-01-01 --to 2025-01-01
@@ -333,13 +333,18 @@ quant flatten --all
 quant kill
 quant panic                          # kill + flatten
 
-# data
+# data backfills
 quant backfill BTC-USD --tf 1h --from 2020-01-01
-quant data status | verify | gaps BTC-USD
-quant data bars BTC-USD --tf 1h --from 1w        # GET /bars
+quant backfills status | verify | gaps BTC-USD
+quant backfill bars BTC-USD --tf 1h --from 1w      
 
 # bots
 quant bot list | show <n> | logs <n> -f | add <script> | rm <n>
+quant bot validate <bot>
+quant bot backtest <bot> --from 2023-01-01 --to 2024-01-01
+quant bot foretest <bot> --from 2024-01-01 --to 2025-01-01
+quant bot paper    <bot> --from 2024-01-01 --to 2025-01-01
+quant bot live     <bot> --from 2024-01-01 --to 2025-01-01
 
 # control  (all mutations -> POST /commands)
 quant ctl pause | resume | flatten | set | kill --engage|--release
