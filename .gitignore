@@ -1,21 +1,78 @@
-# Rust build artifacts
+# ---- Rust -------------------------------------------------------------------
 /target/
-
-# Embedded SurrealDB data (created at runtime)
-/data/
-
-# Backup files from rustfmt
+**/target/
 **/*.rs.bk
-
-# MSVC debug info
 *.pdb
 
-# Local env / secrets
+# Cargo.lock IS committed — this workspace produces a binary, so the lock is
+# part of build reproducibility, not noise.
+
+# ---- Runtime data (see docs/storage.md) --------------------------------------
+# Parquet catalog: bars, signal history, archived fills
+/data/
+
+# SQLite event log + projections, and its WAL sidecars
+state.db
+state.db-wal
+state.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Run artifacts: trades, equity curves, metrics, config snapshots
+/runs/
+
+# Repo-local dev config. Real config lives in the OS config dir (docs/config.md).
+/config.toml
+/conf.d/
+
+# ---- Secrets — never commit --------------------------------------------------
+# Credentials are kept out of config.toml by design, but be defensive: a stray
+# secrets file in the working tree must not be committable by accident.
+secrets.toml
+*secrets.toml
 .env
 .env.*
+!.env.example
+*.pem
+*.p12
+id_rsa*
 
-# Editor / OS
+# ---- Claude Code -------------------------------------------------------------
+# Project config (settings.json, skills/, agents/) IS committed so the setup is
+# shared. Only user-local overrides are ignored.
+.claude/settings.local.json
+.claude/*.local.json
+
+# ---- Frontend (M8 dashboard) -------------------------------------------------
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# ---- Desktop app (M9, Tauri) -------------------------------------------------
+/src-tauri/target/
+/src-tauri/gen/
+
+# ---- Profiling & coverage ----------------------------------------------------
+*.profraw
+*.profdata
+/coverage/
+tarpaulin-report.*
+flamegraph.svg
+perf.data
+perf.data.old
+
+# ---- Editors -----------------------------------------------------------------
 .idea/
-.vscode/
+.vscode/*
+!.vscode/extensions.json
 *.swp
+*.swo
+*~
+.direnv/
+
+# ---- OS ----------------------------------------------------------------------
 .DS_Store
+Thumbs.db
+desktop.ini
