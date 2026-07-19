@@ -10,21 +10,161 @@ use std::sync::{Arc, Mutex};
 use rust_decimal::Decimal;
 use tokio::sync::mpsc;
 
+use crate::backtest::Metrics;
 use crate::core::event::Tick;
 use crate::core::signal::SignalValue;
-use crate::core::{Price, Result, Symbol, Timeframe, Venue};
+use crate::core::{Bar, Price, Result, Symbol, Timeframe, Venue};
 use crate::data::aggregate::aggregate;
 use crate::data::SignalStore;
 use crate::engine::clock::{Clock, LiveClock};
-use crate::engine::{BrokerRouter, FillConfig, PaperBroker};
+use crate::engine::{BrokerRouter, FillConfig, PaperBroker, Portfolio};
+use crate::server::runs::{DecisionPoint, EquityPoint, RunArtifact, RunFill, RunKind, RunStore};
 use crate::server::supervisor::Supervisor;
 use crate::signals::SignalSource;
+
+/// Accumulates a live session into the same run-artifact shape a backtest and a
+/// paper session produce, and rewrites it each bar so the dashboard shows the
+/// session as it unfolds.
+///
+/// Marks a portfolio to market at every bar close — the same curve, fills, and
+/// metrics (`Metrics::compute`) a backtest reports, so "watching live" and
+/// "reviewing a backtest" really are one screen pointed at a different run.
+/// Rewriting the whole artifact per bar is O(bars) and fine for the sessions a
+/// single-process supervisor runs; a very long session would want an append
+/// path, noted for later.
+struct LiveRecorder {
+    store: RunStore,
+    id: String,
+    symbol: String,
+    timeframe: String,
+    created: chrono::DateTime<chrono::Utc>,
+    folio: Portfolio,
+    starting: Decimal,
+    equity_curve: Vec<Decimal>,
+    equity: Vec<EquityPoint>,
+    fills: Vec<RunFill>,
+    decisions: Vec<DecisionPoint>,
+    trades: usize,
+    round_trips: usize,
+    wins: usize,
+    bars_in_market: usize,
+    fees: Decimal,
+    periods_per_year: f64,
+}
+
+impl LiveRecorder {
+    fn new(
+        store: RunStore,
+        symbol: &Symbol,
+        tf: Timeframe,
+        starting: Decimal,
+        created: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        let id = format!(
+            "live_{}_{}",
+            symbol.as_str().to_lowercase().replace('-', ""),
+            created.format("%Y%m%dT%H%M%S")
+        );
+        LiveRecorder {
+            store,
+            id,
+            symbol: symbol.as_str().to_string(),
+            timeframe: tf.as_str().to_string(),
+            created,
+            folio: Portfolio::new(starting),
+            starting,
+            equity_curve: Vec::new(),
+            equity: Vec::new(),
+            fills: Vec::new(),
+            decisions: Vec::new(),
+            trades: 0,
+            round_trips: 0,
+            wins: 0,
+            bars_in_market: 0,
+            fees: Decimal::ZERO,
+            // Seconds in a Julian year over the bar length — the backtest's
+            // annualiser, so the live Sharpe is computed identically.
+            periods_per_year: 31_557_600.0 / tf.seconds() as f64,
+        }
+    }
+
+    /// Fold one closed bar into the session and persist the updated artifact.
+    ///
+    /// `net_target` is the portfolio-level target across bots — the sum of each
+    /// bot's latest target — recorded as the decision overlay.
+    fn on_bar(&mut self, bar: &Bar, outcome: &BarOutcome, net_target: f64) -> Result<()> {
+        use rust_decimal::prelude::ToPrimitive;
+
+        let before = self.folio.qty;
+        for fill in &outcome.fills {
+            self.folio.apply(fill);
+            self.trades += 1;
+            self.fees += fill.fee.0;
+            self.fills.push(RunFill {
+                ts: fill.ts,
+                side: match fill.side {
+                    crate::core::event::Side::Buy => "buy".into(),
+                    crate::core::event::Side::Sell => "sell".into(),
+                },
+                qty: fill.qty.0.to_f64().unwrap_or(0.0),
+                price: fill.price.0.to_f64().unwrap_or(0.0),
+                fee: fill.fee.0.to_f64().unwrap_or(0.0),
+            });
+        }
+        // A round trip completes when the position returns to flat.
+        if !before.is_zero() && self.folio.qty.is_zero() {
+            self.round_trips += 1;
+            if self.folio.equity(bar.close) > self.starting {
+                self.wins += 1;
+            }
+        }
+
+        let eq = self.folio.equity(bar.close);
+        self.equity_curve.push(eq);
+        self.equity.push(EquityPoint {
+            ts: bar.ts_close,
+            equity: eq.to_f64().unwrap_or(0.0),
+        });
+        if !self.folio.qty.is_zero() {
+            self.bars_in_market += 1;
+        }
+        self.decisions.push(DecisionPoint {
+            ts: bar.ts_close,
+            target: net_target,
+        });
+
+        let metrics = Metrics::compute(
+            &self.equity_curve,
+            self.trades,
+            self.round_trips,
+            self.wins,
+            self.fees,
+            self.bars_in_market,
+            self.periods_per_year,
+        );
+        let artifact = RunArtifact::from_session(
+            &self.id,
+            RunKind::Live,
+            &self.symbol,
+            &self.timeframe,
+            self.created,
+            self.equity.clone(),
+            self.fills.clone(),
+            self.decisions.clone(),
+            &metrics,
+        );
+        self.store.write(&artifact)
+    }
+}
 
 /// What one closed bar produced.
 #[derive(Debug, Default, PartialEq)]
 pub struct BarOutcome {
     pub filled: Vec<(String, Decimal)>,
     pub rejected: Vec<(String, &'static str)>,
+    /// The full fills, with price and fee — what a live run records and what
+    /// `filled` (bot + signed qty) summarizes.
+    pub fills: Vec<crate::core::event::Fill>,
     /// Signals bots published this bar, already persisted (if a store was
     /// given) and observed forward. Surfaced for logging and tests.
     pub published: Vec<SignalValue>,
@@ -94,6 +234,7 @@ fn dispatch_orders(
         };
         supervisor.apply_fill(&bot, signed);
         outcome.filled.push((bot, signed));
+        outcome.fills.push(fill);
     }
     Ok(())
 }
@@ -161,6 +302,7 @@ pub async fn run(
     tf: Timeframe,
     signals: Option<SignalStore>,
     mut sources: Vec<Box<dyn SignalSource>>,
+    runs: Option<RunStore>,
 ) -> Result<()> {
     let clock = LiveClock;
     let mut router = BrokerRouter::new();
@@ -168,6 +310,14 @@ pub async fn run(
         Venue::Coinbase,
         Box::new(PaperBroker::new(FillConfig::default())),
     );
+
+    // If a run store was given, record this session as a live run — the same
+    // artifact shape a backtest and a paper run write, so it appears in the
+    // dashboard beside them and updates as bars close.
+    let mut recorder = runs.map(|store| {
+        let starting = state.lock().expect("supervisor lock").equity;
+        LiveRecorder::new(store, &symbol, tf, starting, clock.now())
+    });
 
     let (tx, mut rx) = mpsc::channel::<Tick>(4096);
     let feed_symbol = symbol.clone();
@@ -215,14 +365,27 @@ pub async fn run(
         }
 
         for bar in &bars[emitted..] {
-            let mut sup = state.lock().expect("supervisor lock");
-            match drive_bar(&mut sup, &mut router, bar, clock.now(), signals.as_ref()) {
+            // Drive the bar and read the portfolio-level target in one lock, so
+            // the recorded decision reflects the state that produced the fills.
+            let (outcome, net_target) = {
+                let mut sup = state.lock().expect("supervisor lock");
+                let outcome = drive_bar(&mut sup, &mut router, bar, clock.now(), signals.as_ref());
+                let net_target = sup.bots.iter().filter_map(|b| b.last_target).sum::<f64>();
+                (outcome, net_target)
+            };
+
+            match outcome {
                 Ok(outcome) => {
                     for (bot, qty) in &outcome.filled {
                         tracing::info!(bot = %bot, qty = %qty, price = %bar.close, "fill");
                     }
                     for (bot, code) in &outcome.rejected {
                         tracing::warn!(bot = %bot, code = %code, "order refused");
+                    }
+                    if let Some(rec) = recorder.as_mut() {
+                        if let Err(e) = rec.on_bar(bar, &outcome, net_target) {
+                            tracing::warn!("could not record live run: {e}");
+                        }
                     }
                 }
                 Err(e) => tracing::error!("bar failed: {e}"),
@@ -605,5 +768,59 @@ mod tests {
             Some(0.0),
             "the channel-fed signal flattened the bot one bar later"
         );
+    }
+
+    // -- live run recording -----------------------------------------------
+
+    /// **A live session writes the same artifact shape a backtest does.** The
+    /// recorder folds a bar's fills into a marked-to-market curve and persists a
+    /// Live run the dashboard renders like any other.
+    #[test]
+    fn the_live_recorder_writes_a_run_the_dashboard_can_read() {
+        use crate::core::event::{Fill, Side};
+        use crate::server::runs::RunKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        let mut rec = LiveRecorder::new(
+            store,
+            &sym(),
+            Timeframe::H1,
+            dec!(10000),
+            Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
+        );
+
+        // Bar 0: a buy fill; the session goes long.
+        let mut o0 = BarOutcome::default();
+        o0.fills.push(Fill {
+            ts: bar(100.0, 0).ts_close,
+            symbol: sym(),
+            side: Side::Buy,
+            qty: Quantity(dec!(10)),
+            price: Price(dec!(100)),
+            fee: Price(dec!(1)),
+        });
+        rec.on_bar(&bar(100.0, 0), &o0, 1.0).unwrap();
+
+        // Bar 1: no fill, price rises — equity marks up.
+        rec.on_bar(&bar(110.0, 1), &BarOutcome::default(), 1.0)
+            .unwrap();
+
+        // The run is on disk, shaped like any other, and marked to market.
+        let read = RunStore::new(dir.path());
+        let listed = read.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, RunKind::Live);
+
+        let art = read.get(&listed[0].id).unwrap().unwrap();
+        assert_eq!(art.equity.len(), 2, "one point per bar");
+        assert_eq!(art.fills.len(), 1);
+        assert_eq!(art.fills[0].side, "buy");
+        // 10 units bought at 100 (fee 1), marked at 110 → equity rose.
+        assert!(
+            art.equity[1].equity > art.equity[0].equity,
+            "a rising price marks the long position up"
+        );
+        assert!(art.metrics.get("sharpe").is_some());
     }
 }

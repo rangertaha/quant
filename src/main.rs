@@ -185,6 +185,10 @@ enum Command {
         /// A websocket signal source TOML file (conf.d drop-in). Repeatable.
         #[arg(long = "ws-signal-source", value_name = "FILE")]
         ws_signal_sources: Vec<PathBuf>,
+        /// A webhook signal source TOML file (conf.d drop-in): values arrive by
+        /// POST /signals/<name> rather than being fetched. Repeatable.
+        #[arg(long = "webhook-signal", value_name = "FILE")]
+        webhook_signals: Vec<PathBuf>,
         /// Total account equity the sizer allocates against
         #[arg(long, default_value_t = 100_000.0, value_name = "AMOUNT")]
         equity: f64,
@@ -317,12 +321,13 @@ async fn run() -> Result<()> {
             bot,
             bars,
             record,
-        } => paper(&symbol, &tf, &bot, bars, record.as_deref()).await,
+        } => paper(&catalog, &symbol, &tf, &bot, bars, record.as_deref()).await,
         Command::Serve {
             bind,
             bots,
             signal_sources,
             ws_signal_sources,
+            webhook_signals,
             equity,
         } => {
             serve(
@@ -330,6 +335,7 @@ async fn run() -> Result<()> {
                 &bots,
                 &signal_sources,
                 &ws_signal_sources,
+                &webhook_signals,
                 equity,
                 catalog.root().to_path_buf(),
             )
@@ -385,17 +391,22 @@ fn completions(shell: clap_complete::Shell) {
 
 /// Paper trading: the live feed, the same runner, simulated fills.
 async fn paper(
+    catalog: &Catalog,
     symbol: &str,
     tf: &str,
     bot_path: &std::path::Path,
     max_bars: Option<usize>,
     record: Option<&std::path::Path>,
 ) -> Result<()> {
-    use quant::core::event::Tick;
+    use quant::core::event::{Side, Tick};
     use quant::data::aggregate::aggregate;
     use quant::engine::clock::{Clock, LiveClock};
     use quant::engine::{Broker, FillConfig, PaperBroker, Portfolio, Sizer, SizerConfig};
+    use quant::server::runs::{
+        DecisionPoint, EquityPoint, RunArtifact, RunFill, RunKind, RunStore,
+    };
     use quant::strategy::Strategy;
+    use rust_decimal::prelude::ToPrimitive;
     use rust_decimal::Decimal;
 
     let symbol = Symbol::new(symbol)?;
@@ -411,7 +422,8 @@ async fn paper(
 
     let clock = LiveClock;
     let mut broker = PaperBroker::new(FillConfig::default());
-    let mut portfolio = Portfolio::new(Decimal::from(10_000));
+    let starting_cash = Decimal::from(10_000);
+    let mut portfolio = Portfolio::new(starting_cash);
     let sizer = Sizer::new(SizerConfig::default());
 
     println!("  {name} · {symbol} {tf} · paper · connecting…");
@@ -428,6 +440,16 @@ async fn paper(
     let mut seen = 0usize;
     let mut emitted = 0usize;
     let mut pending: Option<quant::engine::Order> = None;
+
+    // Accumulate the SAME series a backtest produces, so this session writes an
+    // identically-shaped run artifact the dashboard renders like any other.
+    let mut equity_curve: Vec<Decimal> = Vec::new();
+    let mut equity: Vec<EquityPoint> = Vec::new();
+    let mut fills: Vec<RunFill> = Vec::new();
+    let mut decisions: Vec<DecisionPoint> = Vec::new();
+    let (mut trades, mut round_trips, mut wins, mut bars_in_market) =
+        (0usize, 0usize, 0usize, 0usize);
+    let mut fees = Decimal::ZERO;
 
     while let Some(tick) = rx.recv().await {
         if seen == 0 {
@@ -447,9 +469,31 @@ async fn paper(
         }
 
         for bar in &bars[emitted..] {
+            let position_before = portfolio.qty;
             if let Some(order) = pending.take() {
                 let fill = broker.submit(&order, bar.open, clock.now())?;
                 portfolio.apply(&fill);
+                trades += 1;
+                fees += fill.fee.0;
+                // A round trip completes when a position returns to flat; count
+                // it a win if equity rose over the trip — the same shape the
+                // backtest metrics use.
+                if !position_before.is_zero() && portfolio.qty.is_zero() {
+                    round_trips += 1;
+                    if portfolio.equity(bar.open) > starting_cash {
+                        wins += 1;
+                    }
+                }
+                fills.push(RunFill {
+                    ts: fill.ts,
+                    side: match fill.side {
+                        Side::Buy => "buy".into(),
+                        Side::Sell => "sell".into(),
+                    },
+                    qty: fill.qty.0.to_f64().unwrap_or(0.0),
+                    price: fill.price.0.to_f64().unwrap_or(0.0),
+                    fee: fill.fee.0.to_f64().unwrap_or(0.0),
+                });
                 println!(
                     "    FILL  {:?} {} @ {}  fee {}",
                     fill.side, fill.qty, fill.price, fill.fee
@@ -461,7 +505,23 @@ async fn paper(
                     bar.ts_close.format("%H:%M"),
                     bar.close
                 );
+                decisions.push(DecisionPoint {
+                    ts: bar.ts_close,
+                    target,
+                });
                 pending = sizer.plan(bar.venue, &bar.symbol, target, bar.close, &portfolio);
+            }
+
+            // Mark-to-market at the close, one point per bar — the curve the
+            // metrics and the dashboard both read.
+            let eq = portfolio.equity(bar.close);
+            equity_curve.push(eq);
+            equity.push(EquityPoint {
+                ts: bar.ts_close,
+                equity: eq.to_f64().unwrap_or(0.0),
+            });
+            if !portfolio.qty.is_zero() {
+                bars_in_market += 1;
             }
         }
         emitted = bars.len();
@@ -489,17 +549,53 @@ async fn paper(
         println!("  recorded {} ticks -> {}", ticks.len(), path.display());
     }
 
+    let last_price = ticks
+        .last()
+        .map(|t| t.price)
+        .unwrap_or(quant::core::Price(Decimal::ZERO));
     println!(
         "\n  {} ticks · {} closed bars · equity {:.2}",
         seen,
         emitted,
-        portfolio.equity(
-            ticks
-                .last()
-                .map(|t| t.price)
-                .unwrap_or(quant::core::Price(Decimal::ZERO))
-        )
+        portfolio.equity(last_price)
     );
+
+    // Write the run artifact, identically shaped to a backtest's, so the paper
+    // session shows up in the dashboard beside them. Skipped if no bar closed —
+    // there is nothing to render.
+    if !equity_curve.is_empty() {
+        let metrics = quant::backtest::Metrics::compute(
+            &equity_curve,
+            trades,
+            round_trips,
+            wins,
+            fees,
+            bars_in_market,
+            // Seconds in a Julian year over the bar length — the same annualiser
+            // the backtest uses.
+            31_557_600.0 / tf.seconds() as f64,
+        );
+        let run_id = format!(
+            "paper_{}_{}",
+            symbol.as_str().to_lowercase().replace('-', ""),
+            Utc::now().format("%Y%m%dT%H%M%S")
+        );
+        let artifact = RunArtifact::from_session(
+            &run_id,
+            RunKind::Paper,
+            symbol.as_str(),
+            tf.as_str(),
+            Utc::now(),
+            equity,
+            fills,
+            decisions,
+            &metrics,
+        );
+        match RunStore::new(catalog.root()).write(&artifact) {
+            Ok(()) => println!("  run saved · {run_id}  (view in `quant serve` dashboard)"),
+            Err(e) => eprintln!("  ⚠  could not save run artifact: {e}"),
+        }
+    }
     Ok(())
 }
 
@@ -509,6 +605,7 @@ async fn serve(
     bots: &[String],
     signal_sources: &[PathBuf],
     ws_signal_sources: &[PathBuf],
+    webhook_signals: &[PathBuf],
     equity: f64,
     data_dir: PathBuf,
 ) -> Result<()> {
@@ -519,7 +616,8 @@ async fn serve(
     use quant::server::supervisor::{BotHandle, Supervisor};
     use quant::server::SecretStore;
     use quant::signals::{
-        ChannelSignalSource, HttpSignalSource, SignalSource, SignalSourceConfig, WsSignalSource,
+        ChannelSignalSource, HttpSignalSource, SignalSource, SignalSourceConfig,
+        WebhookSignalSource, WebhookSignalSourceConfig, WebhookSink, WsSignalSource,
         WsSignalSourceConfig,
     };
     use rust_decimal::Decimal;
@@ -603,6 +701,37 @@ async fn serve(
         tokio::spawn(quant::signals::ws::stream_loop(ws, tx));
     }
 
+    // Webhook signal sources: values arrive by POST /signals/<name>, so there is
+    // no producer task — the HTTP handler is the producer. Each still registers a
+    // spec and a drained ChannelSignalSource exactly as above; its sink (the
+    // source that parses a request, plus the channel sender) goes into the map
+    // the handler looks the name up in.
+    let mut webhooks = std::collections::HashMap::new();
+    for path in webhook_signals {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| Error::Other(anyhow::anyhow!("reading {}: {e}", path.display())))?;
+        let cfg: WebhookSignalSourceConfig = toml::from_str(&text).map_err(|e| {
+            Error::Other(anyhow::anyhow!(
+                "PLUGIN.BAD_CONFIG: {}: {e}",
+                path.display()
+            ))
+        })?;
+        let hook = WebhookSignalSource::from_config(&cfg)?; // validates even if disabled
+        if !cfg.enabled {
+            println!("  signal {} · SKIP (disabled)", cfg.name);
+            continue;
+        }
+        let spec = hook.spec.clone();
+        sup.register_source_signals(&cfg.name, std::slice::from_ref(&spec))?;
+        let (chan, tx) = ChannelSignalSource::new(cfg.name.clone(), vec![spec.clone()], 256);
+        sources.push(Box::new(chan));
+        println!(
+            "  signal {} · POST /signals/{} · webhook",
+            cfg.name, cfg.name
+        );
+        webhooks.insert(spec.name.clone(), WebhookSink { source: hook, tx });
+    }
+
     let addr: std::net::SocketAddr = bind
         .parse()
         .map_err(|e| Error::Other(anyhow::anyhow!("bad --bind {bind}: {e}")))?;
@@ -621,6 +750,8 @@ async fn serve(
         last_price: last_price.clone(),
         jobs: quant::server::jobs::Jobs::new(),
         data_dir: data_dir.clone(),
+        config_dir: data_dir.clone(),
+        webhooks,
     });
 
     // Drive the bots from a live feed, if any of them named an instrument.
@@ -637,6 +768,7 @@ async fn serve(
         println!("  feed  {instrument} {tf} (one subscription, shared)");
         // Bot publications are recorded forward into the same catalogue a
         // backtest reads, so a signal published live accrues history.
+        let runs = quant::server::runs::RunStore::new(data_dir.clone());
         let signals = SignalStore::new(data_dir);
         tokio::spawn(async move {
             if let Err(e) = quant::server::runner::run(
@@ -646,6 +778,7 @@ async fn serve(
                 tf,
                 Some(signals),
                 sources,
+                Some(runs),
             )
             .await
             {

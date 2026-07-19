@@ -213,6 +213,8 @@ silently dropped order is indistinguishable from a bot that chose not to trade.
 | `DATA.GAP_DETECTED` | Missing bars in the catalog |
 | `DATA.BAD_OHLC` | e.g. `high < close` |
 | `DATA.SIGNAL_STALE` | Subscribed signal past its freshness budget |
+| `DATA.BAD_SIGNAL` | A signal value is the wrong type, non-finite, or knowable before its event |
+| `DATA.SINK_UNAVAILABLE` | A pushed signal could not be queued — the runner is not draining |
 | `DATA.WARMUP_DIVERGENCE` | Snapshot and re-warmed indicator state disagree |
 | `DATA.BAR_MISMATCH` | Locally aggregated bar differs from the venue's official candle |
 | `DATA.PARITY_DIVERGENCE` | Replay produced a different target sequence than the live run |

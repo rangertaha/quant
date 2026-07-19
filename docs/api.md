@@ -1,13 +1,14 @@
 # Control plane
 
 > **Status: mixed.** Implemented routes: `GET /bots`, `GET /account`,
-> `POST /commands`, `GET|POST /jobs`, `GET /jobs/{id}`, `GET|POST /secrets`,
-> `DELETE /secrets/{name}`, `POST /secrets/{name}/test`, `GET /health` — with
-> token auth and a refusal to bind `0.0.0.0` without TLS. Jobs (M7) run
-> `backfill`, `verify`, `backtest`, and `sweep` on their own tasks with progress,
-> and report `PARTIAL` distinctly from `SUCCEEDED`. **Not implemented:**
-> `POST /bots` (bots load only from `--bot` at startup), `/runs`, and `/bars`.
-> See [index.md](index.md).
+> `POST /commands`, `GET|POST /jobs`, `GET /jobs/{id}`, `POST /signals/{name}`,
+> `GET|POST /secrets`, `DELETE /secrets/{name}`, `POST /secrets/{name}/test`,
+> `GET /health`, plus the M8 dashboard reads `GET /`, `GET /runs`,
+> `GET /runs/{id}`, `GET /bars` — with token auth on mutations and a refusal to
+> bind `0.0.0.0` without TLS. Jobs (M7) run `backfill`, `verify`, `backtest`, and
+> `sweep` on their own tasks with progress, and report `PARTIAL` distinctly from
+> `SUCCEEDED`. **Not implemented:** `POST /bots` (bots load only from `--bot` at
+> startup). See [index.md](index.md).
 
 HTTP via [axum](https://github.com/tokio-rs/axum). Reads are REST; mutations are
 commands.
@@ -45,6 +46,7 @@ GET  /reconcile                venue vs internal state, with diff
 POST /bots      {name, script, config}    submit — validate, compile, start
                                           (replace = delete_bot then re-submit)
 POST /jobs      {type, params}            backfill | verify | backtest | sweep
+POST /signals/:name {value, ts_event?}    push to a webhook signal source
 POST /commands  {action, select, ...}     ALL mutations
 
 GET    /secrets                           names + metadata, NEVER values
@@ -318,6 +320,29 @@ clock and broker differ. Both reach the one `backtest::run` the CLI drives, so
 the paths cannot diverge — with no `bot`, the built-in `sma_cross` runs over the
 `fast`/`slow` periods, which is also what `sweep` grid-searches and ranks by
 Sharpe. If those paths diverged, the whole design would leak.
+
+## Signals
+
+Signals reach the engine three ways, all landing on the same point-in-time store
+a backtest reads: an HTTP poller and a websocket the engine *pulls* from, and a
+webhook it *receives* on.
+
+```json
+POST /signals/tv_alert { "value": 1.0 }
+POST /signals/funding  { "value": "0.0125", "ts_event": "2024-01-01T08:00:00Z" }
+```
+
+The sink must have been registered from a `--webhook-signal` config at startup;
+an unknown name is `VALIDATION.UNKNOWN_SIGNAL`. The body is
+`{"value": <number|string>}` with an optional `ts_event` (RFC 3339) naming when
+the underlying event occurred — absent, the value is known as of arrival. A
+numeric string is accepted for a `float` source. A wrong-typed, non-finite, or
+future-dated value is `DATA.BAD_SIGNAL`.
+
+**This route is authenticated** — unlike the dashboard's `/runs` and `/bars`
+reads, a signal steers trading, so pushing one is a mutation and needs the
+bearer token. The value is staged through the one-bar visibility lag exactly as
+a polled or streamed value is, so a webhook cannot smuggle in lookahead.
 
 ## CLI
 

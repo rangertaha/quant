@@ -19,11 +19,15 @@ use serde_json::json;
 
 use std::path::PathBuf;
 
+use std::collections::{BTreeMap, HashMap};
+
+use crate::core::signal::SignalName;
 use crate::core::{Error, Price, Result};
 use crate::server::commands::{Action, Command, CommandResult, ItemResult};
 use crate::server::jobs::{build_job, Jobs};
 use crate::server::secrets::SecretStore;
 use crate::server::supervisor::Supervisor;
+use crate::signals::WebhookSink;
 
 pub struct AppState {
     /// Shared with the feed runner: HTTP commands and market data drive the
@@ -41,6 +45,14 @@ pub struct AppState {
     pub jobs: Jobs,
     /// Catalogue root, so a data job knows where to read and write.
     pub data_dir: PathBuf,
+    /// Platform config directory, holding the `conf.d/` plugin drop-ins that
+    /// `GET/PUT /plugins` read and write.
+    pub config_dir: PathBuf,
+    /// Webhook signal sinks by name. `POST /signals/:name` parses a body into a
+    /// value and feeds it onto the channel the runner drains. Empty unless
+    /// `serve` was given `--webhook-signal` configs — a server with no webhooks
+    /// simply has no such names to accept.
+    pub webhooks: HashMap<SignalName, WebhookSink>,
 }
 
 type Shared = Arc<AppState>;
@@ -101,9 +113,16 @@ pub fn router(state: Shared) -> Router {
         .route("/commands", post(run_command))
         .route("/jobs", get(list_jobs).post(submit_job))
         .route("/jobs/{id}", get(get_job))
+        .route("/signals/{name}", post(receive_signal))
         .route("/secrets", get(list_secrets).post(set_secret))
         .route("/secrets/{name}", delete(remove_secret))
         .route("/secrets/{name}/test", post(test_secret))
+        .route("/plugins", get(list_plugins))
+        .route("/plugins/{name}", get(get_plugin))
+        .route(
+            "/plugins/{name}/config",
+            axum::routing::put(put_plugin_config),
+        )
         // Dashboard surface — read-only and unauthenticated by design (M8,
         // docs/ui.md): the page renders runs and bars, which are not secrets.
         // Mutations still go through the authenticated routes above.
@@ -344,6 +363,50 @@ async fn list_jobs(
     Ok(Json(json!({ "jobs": jobs })))
 }
 
+/// `POST /signals/:name { "value": .., "ts_event"? }` — push to a webhook source.
+///
+/// **Authenticated**: a signal steers trading, so pushing one is a mutation, not
+/// a public read like the dashboard's `/runs`. The named sink must have been
+/// registered from a `--webhook-signal` config at startup — an unknown name is
+/// `VALIDATION.UNKNOWN_SIGNAL`, a wrong-typed body is `DATA.BAD_SIGNAL`, both
+/// client errors. `try_send` never blocks the handler: a full or closed channel
+/// means the runner is not draining, reported as `503` rather than hanging.
+async fn receive_signal(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+
+    let name = SignalName::new(&name).map_err(bad_request)?;
+    let sink = state.webhooks.get(&name).ok_or_else(|| ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: "VALIDATION.UNKNOWN_SIGNAL",
+        message: format!("no webhook signal source named '{name}'"),
+    })?;
+
+    let value = sink
+        .source
+        .parse_body(&body, chrono::Utc::now())
+        .map_err(bad_request)?;
+
+    use tokio::sync::mpsc::error::TrySendError;
+    match sink.tx.try_send(value) {
+        Ok(()) => Ok(Json(json!({ "signal": name.as_str(), "accepted": true }))),
+        Err(TrySendError::Full(_)) => Err(ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "DATA.SINK_UNAVAILABLE",
+            message: "signal queue full — the runner is not draining fast enough".into(),
+        }),
+        Err(TrySendError::Closed(_)) => Err(ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "DATA.SINK_UNAVAILABLE",
+            message: "signal channel closed — the runner is not consuming signals".into(),
+        }),
+    }
+}
+
 async fn run_command(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -533,6 +596,101 @@ async fn test_secret(
     }
 }
 
+/// `GET /plugins` — every configurable plugin, its effective config, and which
+/// secret names are bound. Never returns secret values.
+async fn list_plugins(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let store = crate::server::plugins::PluginStore::new(&state.config_dir);
+    let secrets = state.secrets.lock().expect("secrets lock");
+    let present = |name: &str| secrets.get(name).is_some();
+
+    let mut plugins = Vec::new();
+    for desc in crate::server::plugins::registry() {
+        let cfg = store.load(desc.name).map_err(internal)?;
+        plugins.push(crate::server::plugins::descriptor_json(
+            &desc, &cfg, present,
+        ));
+    }
+    Ok(Json(json!({ "plugins": plugins })))
+}
+
+/// `GET /plugins/:name` — one plugin's effective config.
+async fn get_plugin(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
+    let store = crate::server::plugins::PluginStore::new(&state.config_dir);
+    let cfg = store.load(desc.name).map_err(internal)?;
+    let secrets = state.secrets.lock().expect("secrets lock");
+    let present = |n: &str| secrets.get(n).is_some();
+    Ok(Json(crate::server::plugins::descriptor_json(
+        &desc, &cfg, present,
+    )))
+}
+
+/// Body of `PUT /plugins/:name/config` — a partial override. Absent keys keep
+/// their stored value; `config` sets non-secret fields, `secrets` binds secret
+/// fields to names in the `SecretStore` (never values).
+#[derive(Deserialize)]
+struct PluginConfigUpdate {
+    enabled: Option<bool>,
+    #[serde(default)]
+    config: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    secrets: BTreeMap<String, String>,
+}
+
+/// `PUT /plugins/:name/config` — validate and persist an override to `conf.d`.
+async fn put_plugin_config(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<PluginConfigUpdate>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
+
+    // A bad field/type is a malformed request (400), consistent with a bad date.
+    crate::server::plugins::validate(&desc, &body.config, &body.secrets).map_err(|e| ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: e.code,
+        message: e.message,
+    })?;
+
+    let store = crate::server::plugins::PluginStore::new(&state.config_dir);
+    let mut cfg = store.load(desc.name).map_err(internal)?;
+    if let Some(enabled) = body.enabled {
+        cfg.plugin.enabled = enabled;
+    }
+    for (k, v) in body.config {
+        cfg.config.insert(k, v);
+    }
+    for (k, v) in body.secrets {
+        cfg.secrets.insert(k, v);
+    }
+    store.save(desc.name, &cfg).map_err(internal)?;
+
+    let secrets = state.secrets.lock().expect("secrets lock");
+    let present = |n: &str| secrets.get(n).is_some();
+    Ok(Json(crate::server::plugins::descriptor_json(
+        &desc, &cfg, present,
+    )))
+}
+
+fn plugin_not_found(name: &str) -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: "PLUGIN.NOT_FOUND",
+        message: format!("no such plugin: {name}"),
+    }
+}
+
 /// Bind and serve.
 ///
 /// Refuses a non-loopback bind without TLS: secrets over plain HTTP are
@@ -579,6 +737,8 @@ mod tests {
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             jobs: Jobs::new(),
             data_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            webhooks: HashMap::new(),
         })
     }
 
@@ -678,6 +838,8 @@ mod tests {
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             jobs: Jobs::new(),
             data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            webhooks: HashMap::new(),
         });
 
         let submitted = submit_job(
@@ -730,6 +892,106 @@ mod tests {
         );
     }
 
+    // -- webhook signal ingress -------------------------------------------
+
+    /// A state with one webhook sink registered, plus the source that drains it
+    /// so a test can confirm a POSTed value actually lands on the channel.
+    fn state_with_webhook() -> (Shared, crate::signals::ChannelSignalSource) {
+        use crate::core::signal::SignalSpec;
+        use crate::signals::{ChannelSignalSource, WebhookSignalSource, WebhookSink};
+
+        let spec = SignalSpec::float("tv_alert", chrono::Duration::minutes(15)).unwrap();
+        let (drain, tx) = ChannelSignalSource::new("tv_alert", vec![spec.clone()], 8);
+        let sink = WebhookSink {
+            source: WebhookSignalSource { spec },
+            tx,
+        };
+        let mut webhooks = HashMap::new();
+        webhooks.insert(SignalName::new("tv_alert").unwrap(), sink);
+
+        let s = Arc::new(AppState {
+            supervisor: Arc::new(Mutex::new(Supervisor::new(Decimal::from(100_000)))),
+            secrets: Mutex::new(SecretStore::new()),
+            token: "test-token".into(),
+            applied: Mutex::new(Default::default()),
+            last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
+            jobs: Jobs::new(),
+            data_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            webhooks,
+        });
+        (s, drain)
+    }
+
+    #[tokio::test]
+    async fn a_posted_value_is_accepted_and_reaches_the_channel() {
+        use crate::core::signal::SignalDatum;
+        use crate::signals::SignalSource;
+
+        let (s, mut drain) = state_with_webhook();
+        let resp = receive_signal(
+            State(s),
+            bearer("test-token"),
+            Path("tv_alert".into()),
+            Json(json!({ "value": 0.75 })),
+        )
+        .await
+        .expect("accepted")
+        .0;
+        assert_eq!(resp["accepted"], true);
+
+        // The value is now drainable by the source the runner polls.
+        let drained = drain.poll(chrono::Utc::now()).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].value, SignalDatum::Float(0.75));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_signal_name_is_404() {
+        let (s, _drain) = state_with_webhook();
+        let err = receive_signal(
+            State(s),
+            bearer("test-token"),
+            Path("nonexistent".into()),
+            Json(json!({ "value": 1.0 })),
+        )
+        .await
+        .expect_err("unknown signal");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert_eq!(err.code, "VALIDATION.UNKNOWN_SIGNAL");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_typed_body_is_a_client_error() {
+        let (s, _drain) = state_with_webhook();
+        let err = receive_signal(
+            State(s),
+            bearer("test-token"),
+            Path("tv_alert".into()),
+            Json(json!({ "value": "not_a_number" })),
+        )
+        .await
+        .expect_err("bad value");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "DATA.BAD_SIGNAL");
+    }
+
+    /// A signal steers trading — pushing one must be authenticated, unlike the
+    /// public dashboard reads.
+    #[tokio::test]
+    async fn pushing_a_signal_requires_authentication() {
+        let (s, _drain) = state_with_webhook();
+        let err = receive_signal(
+            State(s),
+            bearer("wrong"),
+            Path("tv_alert".into()),
+            Json(json!({ "value": 1.0 })),
+        )
+        .await
+        .expect_err("must require auth");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
     // -- dashboard surface -------------------------------------------------
 
     fn state_in(dir: &std::path::Path) -> Shared {
@@ -741,6 +1003,8 @@ mod tests {
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             jobs: Jobs::new(),
             data_dir: dir.to_path_buf(),
+            config_dir: dir.to_path_buf(),
+            webhooks: HashMap::new(),
         })
     }
 
@@ -877,5 +1141,98 @@ mod tests {
         .await
         .expect_err("bad symbol");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    // --- plugins ---------------------------------------------------------
+
+    fn state_cfg(config_dir: &std::path::Path) -> Shared {
+        Arc::new(AppState {
+            supervisor: Arc::new(Mutex::new(Supervisor::new(Decimal::from(100_000)))),
+            secrets: Mutex::new(SecretStore::new()),
+            token: "test-token".into(),
+            applied: Mutex::new(Default::default()),
+            last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
+            jobs: Jobs::new(),
+            data_dir: std::env::temp_dir(),
+            config_dir: config_dir.to_path_buf(),
+            webhooks: HashMap::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn listing_plugins_requires_authentication() {
+        let err = list_plugins(State(state()), bearer("wrong"))
+            .await
+            .expect_err("auth");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_plugin_is_404() {
+        let err = get_plugin(State(state()), bearer("test-token"), Path("nope".into()))
+            .await
+            .expect_err("not found");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert_eq!(err.code, "PLUGIN.NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_field_is_a_client_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = put_plugin_config(
+            State(state_cfg(dir.path())),
+            bearer("test-token"),
+            Path("coinbase".into()),
+            Json(PluginConfigUpdate {
+                enabled: None,
+                config: [("nope".to_string(), json!(1))].into_iter().collect(),
+                secrets: Default::default(),
+            }),
+        )
+        .await
+        .expect_err("unknown field");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "PLUGIN.UNKNOWN_FIELD");
+    }
+
+    #[tokio::test]
+    async fn an_override_persists_and_never_leaks_secret_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state_cfg(dir.path());
+        s.secrets
+            .lock()
+            .unwrap()
+            .set("coinbase.live.key", "supersecretvalue");
+
+        let _ = put_plugin_config(
+            State(s.clone()),
+            bearer("test-token"),
+            Path("coinbase".into()),
+            Json(PluginConfigUpdate {
+                enabled: Some(false),
+                config: [("base_url".to_string(), json!("https://example.test"))]
+                    .into_iter()
+                    .collect(),
+                secrets: [("api_key".to_string(), "coinbase.live.key".to_string())]
+                    .into_iter()
+                    .collect(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let got = get_plugin(State(s), bearer("test-token"), Path("coinbase".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(got["enabled"], false);
+        let fields = got["fields"].as_array().unwrap();
+        let base = fields.iter().find(|f| f["key"] == "base_url").unwrap();
+        assert_eq!(base["value"], "https://example.test");
+        let api_key = fields.iter().find(|f| f["key"] == "api_key").unwrap();
+        assert_eq!(api_key["secretRef"], "coinbase.live.key");
+        assert_eq!(api_key["secretSet"], true);
+        // The secret's value must appear nowhere in the response.
+        assert!(!got.to_string().contains("supersecretvalue"));
     }
 }

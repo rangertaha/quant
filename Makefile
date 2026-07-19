@@ -120,7 +120,7 @@ docs-links: ## Internal doc links resolve
 .PHONY: docs-stale
 docs-stale: ## No references to renamed or removed surfaces
 	@fail=0; \
-	for pat in '\-\-mode ' 'quant data ' 'PUT /plugins' 'date_trunc' 'bot submit'; do \
+	for pat in '\-\-mode ' 'quant data ' 'date_trunc' 'bot submit'; do \
 	  if grep -rn "$$pat" $(DOCS) >/dev/null 2>&1; then \
 	    echo "  stale reference '$$pat':"; grep -rn "$$pat" $(DOCS) | sed 's/^/    /'; fail=1; \
 	  fi; \
@@ -176,6 +176,28 @@ config-path: ## Print every resolved config and data location
 
 # `live` is deliberately absent. Trading real money is not a make target —
 # it confirms interactively and must be typed on purpose. See docs/cli.md.
+
+# ---------------------------------------------------------------------------
+# Desktop app (Tauri + React) — src-tauri/ + ui/. A thin HTTP client to the
+# control-plane server; see docs/desktop-app-plan.md.
+# ---------------------------------------------------------------------------
+
+.PHONY: app-install
+app-install: ## Install the desktop app's frontend dependencies
+	npm --prefix ui install
+
+.PHONY: app-dev
+app-dev: ## Run the desktop app in dev mode (Vite + Tauri window)
+	cargo tauri dev
+
+.PHONY: app-build
+app-build: ## Build the desktop app bundle (release)
+	cargo tauri build
+
+.PHONY: app-check
+app-check: ## Typecheck + build the frontend and check the Tauri backend
+	npm --prefix ui run build
+	cd src-tauri && $(CARGO) check
 
 # ---------------------------------------------------------------------------
 # Housekeeping

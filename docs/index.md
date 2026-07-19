@@ -78,10 +78,10 @@ visibility lag, plus an `on_signal` immediate path), external HTTP signal
 sources loaded from conf.d TOML, a second venue (Kraken) behind the `DataSource`
 port, severity-routed notifiers, jobs (`backfill`/`verify`/`backtest`/`sweep` via
 `POST /jobs`, the `backtest` job recording a dashboard-renderable run artifact),
-and a websocket signal source wired into `serve` (`--ws-signal-source`). What
-does not: general config files (`config.toml`), the event log wired into any
-runnable command, live order submission, and — the remainder of M7 — a webhook
-receiver as an HTTP-push signal alternative.
+and all three signal transports — an HTTP poller (`--signal-source`), a websocket
+(`--ws-signal-source`), and a webhook received at `POST /signals/:name`
+(`--webhook-signal`). What does not: general config files (`config.toml`), the
+event log wired into any runnable command, and live order submission.
 
 The full plan, including the v1 post-mortem that motivates these choices, is
 in [../PLAN.md](../PLAN.md).

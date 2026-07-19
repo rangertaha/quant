@@ -1,0 +1,242 @@
+// Typed client for the `quant serve` REST API.
+//
+// Requests go through the Tauri HTTP plugin (@tauri-apps/plugin-http) so they
+// originate from the Rust side and are not subject to webview CORS — the server
+// needs no CORS headers. When running in a plain browser (vite dev without
+// Tauri) we fall back to the global fetch, which requires a CORS-enabled server.
+
+import { fetch as tauriFetch } from '@tauri-apps/plugin-http'
+import type {
+  Account,
+  BarsResponse,
+  Bot,
+  Command,
+  Run,
+  Timeframe,
+  Venue,
+} from '../types'
+import type { Connection } from './settings'
+
+const runningInTauri = (): boolean =>
+  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+const doFetch: typeof fetch = ((input, init) =>
+  runningInTauri() ? tauriFetch(input, init) : window.fetch(input, init)) as typeof fetch
+
+export class ApiError extends Error {
+  status: number
+  code: string
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
+export interface SecretInfo {
+  name: string
+  fingerprint: string
+}
+
+export interface SecretTestResult {
+  name: string
+  ok: boolean
+  fingerprint?: string
+  code?: string | null
+}
+
+// --- Plugin configuration contract (PROPOSED / server-side not yet built) ---
+//
+// The `quant serve` API does not expose plugin config yet (see docs/config.md:
+// config.toml / conf.d plugin drop-ins are documented but unimplemented). This
+// is the contract the app targets; PluginsPanel degrades gracefully until the
+// server ships it: `GET /plugins`, `PUT /plugins/{name}/config`.
+
+export type PluginFieldType = 'string' | 'number' | 'boolean' | 'secret' | 'enum'
+
+export interface PluginField {
+  key: string
+  type: PluginFieldType
+  value?: unknown
+  default?: unknown
+  required?: boolean
+  /** For type 'secret': the secret name this field binds to in the SecretStore. */
+  secretRef?: string | null
+  /** For type 'secret': whether that secret name resolves in the store. */
+  secretSet?: boolean
+  /** True when a required field has no effective value. */
+  requiredUnset?: boolean
+  /** For type 'enum'. */
+  options?: string[]
+  help?: string
+}
+
+export interface PluginInfo {
+  name: string
+  kind: string
+  enabled: boolean
+  fields: PluginField[]
+}
+
+export interface PluginConfigUpdate {
+  enabled?: boolean
+  config?: Record<string, unknown>
+  secrets?: Record<string, string>
+}
+
+export class QuantClient {
+  private conn: Connection
+  constructor(conn: Connection) {
+    this.conn = conn
+  }
+
+  private url(path: string, query?: Record<string, string | undefined>): string {
+    const u = new URL(this.conn.baseUrl + path)
+    if (query) {
+      for (const [k, v] of Object.entries(query)) {
+        if (v !== undefined && v !== '') u.searchParams.set(k, v)
+      }
+    }
+    return u.toString()
+  }
+
+  private async request<T>(
+    path: string,
+    opts: {
+      method?: string
+      query?: Record<string, string | undefined>
+      body?: unknown
+      auth?: boolean
+    } = {},
+  ): Promise<T> {
+    const headers: Record<string, string> = { Accept: 'application/json' }
+    if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
+    if (opts.auth) {
+      if (!this.conn.token) {
+        throw new ApiError(0, 'NO_TOKEN', 'No API token configured (see Settings)')
+      }
+      headers['Authorization'] = `Bearer ${this.conn.token}`
+    }
+
+    let res: Response
+    try {
+      res = await doFetch(this.url(path, opts.query), {
+        method: opts.method ?? 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      })
+    } catch (e) {
+      throw new ApiError(0, 'NETWORK', `Cannot reach ${this.conn.baseUrl}: ${String(e)}`)
+    }
+
+    const text = await res.text()
+    const data = text ? safeJson(text) : undefined
+
+    if (!res.ok) {
+      const code = (data as { code?: string })?.code ?? `HTTP_${res.status}`
+      const message = (data as { message?: string })?.message ?? text ?? res.statusText
+      throw new ApiError(res.status, code, message)
+    }
+    return data as T
+  }
+
+  // --- public (no auth) ---
+
+  async health(): Promise<string> {
+    return this.request<string>('/health')
+  }
+
+  async bars(
+    symbol: string,
+    tf: Timeframe,
+    venue: Venue,
+    from?: string,
+    to?: string,
+  ): Promise<BarsResponse> {
+    return this.request<BarsResponse>('/bars', {
+      query: { symbol, tf, venue, from, to },
+    })
+  }
+
+  async runs(): Promise<Run[]> {
+    const r = await this.request<{ runs: Run[] }>('/runs')
+    return r.runs ?? []
+  }
+
+  async run(id: string): Promise<Run> {
+    return this.request<Run>(`/runs/${encodeURIComponent(id)}`)
+  }
+
+  // --- authenticated ---
+
+  async account(): Promise<Account> {
+    return this.request<Account>('/account', { auth: true })
+  }
+
+  async bots(): Promise<Bot[]> {
+    const r = await this.request<{ bots: Bot[] }>('/bots', { auth: true })
+    return r.bots ?? []
+  }
+
+  async command(cmd: Command): Promise<unknown> {
+    return this.request<unknown>('/commands', { method: 'POST', body: cmd, auth: true })
+  }
+
+  async jobs(): Promise<unknown[]> {
+    const r = await this.request<{ jobs: unknown[] }>('/jobs', { auth: true })
+    return r.jobs ?? []
+  }
+
+  async submitJob(body: Record<string, unknown>): Promise<{ id: string; state: string }> {
+    return this.request('/jobs', { method: 'POST', body, auth: true })
+  }
+
+  // --- secrets ---
+
+  async secrets(): Promise<SecretInfo[]> {
+    const r = await this.request<{ secrets: SecretInfo[] }>('/secrets', { auth: true })
+    return r.secrets ?? []
+  }
+
+  async setSecret(name: string, value: string): Promise<{ name: string; fingerprint: string }> {
+    return this.request('/secrets', { method: 'POST', body: { name, value }, auth: true })
+  }
+
+  async removeSecret(name: string): Promise<{ name: string; removed: boolean }> {
+    return this.request(`/secrets/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+      auth: true,
+    })
+  }
+
+  async testSecret(name: string): Promise<SecretTestResult> {
+    return this.request(`/secrets/${encodeURIComponent(name)}/test`, {
+      method: 'POST',
+      auth: true,
+    })
+  }
+
+  // --- plugins (contract pending server support) ---
+
+  async plugins(): Promise<PluginInfo[]> {
+    const r = await this.request<{ plugins: PluginInfo[] }>('/plugins', { auth: true })
+    return r.plugins ?? []
+  }
+
+  async setPluginConfig(name: string, update: PluginConfigUpdate): Promise<unknown> {
+    return this.request(`/plugins/${encodeURIComponent(name)}/config`, {
+      method: 'PUT',
+      body: update,
+      auth: true,
+    })
+  }
+}
+
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
+}

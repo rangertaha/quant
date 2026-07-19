@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod http;
 pub mod jobs;
+pub mod plugins;
 pub mod runner;
 pub mod runs;
 pub mod secrets;

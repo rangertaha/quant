@@ -1,0 +1,549 @@
+//! Plugin configuration — schema, validation, and the `conf.d` store.
+//!
+//! Realizes the model in [docs/config.md](../../docs/config.md): every plugin
+//! declares its config as a [`FieldSpec`] list; values default from the plugin's
+//! `conf.d/<name>.toml` drop-in and are overridable via the API. Credentials are
+//! **never** stored here — a `Secret` field holds the *name* of an entry in the
+//! [`SecretStore`](super::secrets), resolved by name at construction, so
+//! `config.toml`/`conf.d` stay safe to paste into an issue.
+//!
+//! This is the first slice: the schema, validation (unknown/typed/enum), and a
+//! read/write conf.d store behind `GET/PUT /plugins`. Startup fail-fast wiring,
+//! the full precedence chain, and connectivity health are deferred — see
+//! docs/desktop-app-plan.md.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::core::{Error, Result};
+
+/// The extension point a plugin implements. Purely descriptive here — it labels
+/// the plugin in the UI and groups the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginKind {
+    DataSource,
+    Broker,
+    SignalSource,
+    Notifier,
+    Strategy,
+    RiskCheck,
+    Job,
+    Indicator,
+}
+
+impl PluginKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PluginKind::DataSource => "data_source",
+            PluginKind::Broker => "broker",
+            PluginKind::SignalSource => "signal_source",
+            PluginKind::Notifier => "notifier",
+            PluginKind::Strategy => "strategy",
+            PluginKind::RiskCheck => "risk_check",
+            PluginKind::Job => "job",
+            PluginKind::Indicator => "indicator",
+        }
+    }
+}
+
+/// The type of one config field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldKind {
+    String,
+    Integer,
+    Float,
+    Boolean,
+    Enum(Vec<&'static str>),
+    /// A credential reference. The stored value is the *name* of a secret in the
+    /// `SecretStore`, never the material.
+    Secret,
+}
+
+impl FieldKind {
+    /// The wire type string the API/UI uses. Integer and Float collapse to
+    /// `number` — the distinction only matters for validation.
+    fn wire(&self) -> &'static str {
+        match self {
+            FieldKind::String => "string",
+            FieldKind::Integer | FieldKind::Float => "number",
+            FieldKind::Boolean => "boolean",
+            FieldKind::Enum(_) => "enum",
+            FieldKind::Secret => "secret",
+        }
+    }
+
+    fn accepts(&self, v: &Value) -> bool {
+        match self {
+            FieldKind::String => v.is_string(),
+            FieldKind::Integer => v.is_i64() || v.is_u64(),
+            FieldKind::Float => v.is_number(),
+            FieldKind::Boolean => v.is_boolean(),
+            FieldKind::Enum(opts) => v.as_str().map(|s| opts.contains(&s)).unwrap_or(false),
+            // Secrets never travel through the `config` map.
+            FieldKind::Secret => false,
+        }
+    }
+}
+
+/// One declared config field.
+#[derive(Debug, Clone)]
+pub struct FieldSpec {
+    pub key: &'static str,
+    pub kind: FieldKind,
+    pub required: bool,
+    pub default: Option<Value>,
+    pub help: &'static str,
+}
+
+impl FieldSpec {
+    fn is_secret(&self) -> bool {
+        matches!(self.kind, FieldKind::Secret)
+    }
+}
+
+/// A plugin and its declared config schema.
+#[derive(Debug, Clone)]
+pub struct PluginDescriptor {
+    pub name: &'static str,
+    pub kind: PluginKind,
+    pub fields: Vec<FieldSpec>,
+}
+
+impl PluginDescriptor {
+    fn field(&self, key: &str) -> Option<&FieldSpec> {
+        self.fields.iter().find(|f| f.key == key)
+    }
+}
+
+// --- validation ----------------------------------------------------------
+
+/// A configuration rejection, carrying the status code the API surfaces.
+#[derive(Debug, PartialEq)]
+pub struct ConfigError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ConfigError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        ConfigError {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Validate a proposed override against a descriptor.
+///
+/// Checks, in order: no unknown fields, no secret field in the `config` map
+/// (secrets are set by name in `secrets`), correct type, and enum membership.
+/// Required-field presence is a startup concern (fail-fast) and is reported by
+/// [`descriptor_json`] as `requiredUnset`, not rejected here — a partial edit is
+/// allowed to leave a required field for a later call.
+pub fn validate(
+    desc: &PluginDescriptor,
+    config: &BTreeMap<String, Value>,
+    secrets: &BTreeMap<String, String>,
+) -> std::result::Result<(), ConfigError> {
+    for (key, value) in config {
+        let Some(field) = desc.field(key) else {
+            return Err(ConfigError::new(
+                "PLUGIN.UNKNOWN_FIELD",
+                format!("{}: unknown field '{key}'", desc.name),
+            ));
+        };
+        if field.is_secret() {
+            return Err(ConfigError::new(
+                "PLUGIN.BAD_CONFIG",
+                format!(
+                    "{}: '{key}' is a secret — set it by name in [secrets]",
+                    desc.name
+                ),
+            ));
+        }
+        if !field.kind.accepts(value) {
+            return Err(ConfigError::new(
+                "PLUGIN.BAD_CONFIG",
+                format!("{}: '{key}' expects {}", desc.name, field.kind.wire()),
+            ));
+        }
+    }
+
+    for key in secrets.keys() {
+        match desc.field(key) {
+            None => {
+                return Err(ConfigError::new(
+                    "PLUGIN.UNKNOWN_FIELD",
+                    format!("{}: unknown secret field '{key}'", desc.name),
+                ))
+            }
+            Some(field) if !field.is_secret() => {
+                return Err(ConfigError::new(
+                    "PLUGIN.BAD_CONFIG",
+                    format!("{}: '{key}' is not a secret field", desc.name),
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// --- persisted config (conf.d/<name>.toml) -------------------------------
+
+/// The on-disk shape of `conf.d/<name>.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginConfig {
+    #[serde(default)]
+    pub plugin: PluginSection,
+    #[serde(default)]
+    pub config: BTreeMap<String, Value>,
+    /// field key → secret name (values live in the `SecretStore`).
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PluginSection {
+    fn default() -> Self {
+        PluginSection { enabled: true }
+    }
+}
+
+/// Reads and writes the `conf.d/` drop-in directory.
+pub struct PluginStore {
+    dir: PathBuf,
+}
+
+impl PluginStore {
+    /// `config_dir` is the platform config directory; drop-ins live in its
+    /// `conf.d/` subdirectory (docs/config.md).
+    pub fn new(config_dir: impl AsRef<Path>) -> Self {
+        PluginStore {
+            dir: config_dir.as_ref().join("conf.d"),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}.toml"))
+    }
+
+    /// Load a plugin's saved config, or defaults if it has no drop-in yet. A
+    /// malformed file is an error, not a silent default — a typo that reverted a
+    /// setting is exactly what must not pass unnoticed.
+    pub fn load(&self, name: &str) -> Result<PluginConfig> {
+        let path = self.path(name);
+        if !path.exists() {
+            return Ok(PluginConfig::default());
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| Error::Other(anyhow::anyhow!("read {}: {e}", path.display())))?;
+        toml::from_str(&text)
+            .map_err(|e| Error::Other(anyhow::anyhow!("parse {}: {e}", path.display())))
+    }
+
+    /// Persist a plugin's config to its drop-in, creating `conf.d/` if needed.
+    pub fn save(&self, name: &str, cfg: &PluginConfig) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| Error::Other(anyhow::anyhow!("mkdir {}: {e}", self.dir.display())))?;
+        let text = toml::to_string_pretty(cfg)
+            .map_err(|e| Error::Other(anyhow::anyhow!("serialize {name}: {e}")))?;
+        std::fs::write(self.path(name), text)
+            .map_err(|e| Error::Other(anyhow::anyhow!("write {name}: {e}")))
+    }
+}
+
+// --- JSON for the API ----------------------------------------------------
+
+/// Render a plugin's effective state for `GET /plugins`.
+///
+/// `secret_present` reports whether a referenced secret name resolves in the
+/// `SecretStore` — so the UI can show a credential is bound without ever seeing
+/// it. Secret *values* never appear.
+pub fn descriptor_json(
+    desc: &PluginDescriptor,
+    cfg: &PluginConfig,
+    secret_present: impl Fn(&str) -> bool,
+) -> Value {
+    let fields: Vec<Value> = desc
+        .fields
+        .iter()
+        .map(|f| {
+            let mut field = json!({
+                "key": f.key,
+                "type": f.kind.wire(),
+                "required": f.required,
+                "help": f.help,
+            });
+            let obj = field.as_object_mut().expect("object");
+            if let FieldKind::Enum(opts) = &f.kind {
+                obj.insert("options".into(), json!(opts));
+            }
+            if f.is_secret() {
+                let name = cfg.secrets.get(f.key).cloned();
+                let present = name.as_deref().map(&secret_present).unwrap_or(false);
+                obj.insert("secretRef".into(), json!(name));
+                obj.insert("secretSet".into(), json!(present));
+                if f.required && !present {
+                    obj.insert("requiredUnset".into(), json!(true));
+                }
+            } else {
+                let value = cfg.config.get(f.key).cloned().or_else(|| f.default.clone());
+                obj.insert("value".into(), value.clone().unwrap_or(Value::Null));
+                obj.insert("default".into(), f.default.clone().unwrap_or(Value::Null));
+                if f.required && value.is_none() {
+                    obj.insert("requiredUnset".into(), json!(true));
+                }
+            }
+            field
+        })
+        .collect();
+
+    json!({
+        "name": desc.name,
+        "kind": desc.kind.as_str(),
+        "enabled": cfg.plugin.enabled,
+        "fields": fields,
+    })
+}
+
+// --- the registry --------------------------------------------------------
+
+/// Every configurable plugin and its schema.
+///
+/// Hand-written, like [`crate::data::udwf::registry`] — adding a plugin is
+/// adding an entry here. (The `inventory`-based discovery in docs/extending.md
+/// remains aspirational; a table is the real mechanism today.)
+pub fn registry() -> Vec<PluginDescriptor> {
+    vec![
+        PluginDescriptor {
+            name: "coinbase",
+            kind: PluginKind::DataSource,
+            fields: vec![
+                FieldSpec {
+                    key: "base_url",
+                    kind: FieldKind::String,
+                    required: false,
+                    default: Some(json!("https://api.exchange.coinbase.com")),
+                    help: "REST base URL for candles and instruments.",
+                },
+                FieldSpec {
+                    key: "rate_limit_rps",
+                    kind: FieldKind::Integer,
+                    required: false,
+                    default: Some(json!(10)),
+                    help: "Client-side request cap, requests per second.",
+                },
+                FieldSpec {
+                    key: "api_key",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the API key (live/broker only).",
+                },
+                FieldSpec {
+                    key: "api_secret",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the API secret.",
+                },
+                FieldSpec {
+                    key: "passphrase",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the API passphrase.",
+                },
+            ],
+        },
+        PluginDescriptor {
+            name: "kraken",
+            kind: PluginKind::DataSource,
+            fields: vec![
+                FieldSpec {
+                    key: "base_url",
+                    kind: FieldKind::String,
+                    required: false,
+                    default: Some(json!("https://api.kraken.com")),
+                    help: "REST base URL.",
+                },
+                FieldSpec {
+                    key: "api_key",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the API key.",
+                },
+                FieldSpec {
+                    key: "api_secret",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the API secret.",
+                },
+            ],
+        },
+        PluginDescriptor {
+            name: "webhook",
+            kind: PluginKind::Notifier,
+            fields: vec![
+                FieldSpec {
+                    key: "url",
+                    kind: FieldKind::String,
+                    required: true,
+                    default: None,
+                    help: "Endpoint to POST notifications to.",
+                },
+                FieldSpec {
+                    key: "threshold",
+                    kind: FieldKind::Enum(vec!["info", "warning", "critical"]),
+                    required: false,
+                    default: Some(json!("warning")),
+                    help: "Minimum severity to deliver.",
+                },
+            ],
+        },
+    ]
+}
+
+/// Look up one descriptor by name.
+pub fn descriptor(name: &str) -> Option<PluginDescriptor> {
+    registry().into_iter().find(|d| d.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn coinbase() -> PluginDescriptor {
+        descriptor("coinbase").unwrap()
+    }
+
+    #[test]
+    fn registry_names_are_unique() {
+        let mut names: Vec<_> = registry().iter().map(|d| d.name).collect();
+        names.sort_unstable();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(before, names.len(), "duplicate plugin name in registry");
+    }
+
+    #[test]
+    fn unknown_field_is_rejected() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert("nope".to_string(), json!(1));
+        let err = validate(&coinbase(), &cfg, &BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "PLUGIN.UNKNOWN_FIELD");
+    }
+
+    #[test]
+    fn wrong_type_is_bad_config() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert("rate_limit_rps".to_string(), json!("ten"));
+        let err = validate(&coinbase(), &cfg, &BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "PLUGIN.BAD_CONFIG");
+    }
+
+    #[test]
+    fn a_secret_field_cannot_be_set_through_config() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert("api_key".to_string(), json!("plaintext-would-leak"));
+        let err = validate(&coinbase(), &cfg, &BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "PLUGIN.BAD_CONFIG");
+    }
+
+    #[test]
+    fn a_non_secret_field_cannot_be_set_through_secrets() {
+        let mut secrets = BTreeMap::new();
+        secrets.insert("base_url".to_string(), "some.name".to_string());
+        let err = validate(&coinbase(), &BTreeMap::new(), &secrets).unwrap_err();
+        assert_eq!(err.code, "PLUGIN.BAD_CONFIG");
+    }
+
+    #[test]
+    fn enum_membership_is_enforced() {
+        let webhook = descriptor("webhook").unwrap();
+        let mut cfg = BTreeMap::new();
+        cfg.insert("threshold".to_string(), json!("loud"));
+        assert_eq!(
+            validate(&webhook, &cfg, &BTreeMap::new()).unwrap_err().code,
+            "PLUGIN.BAD_CONFIG"
+        );
+        cfg.insert("threshold".to_string(), json!("critical"));
+        assert!(validate(&webhook, &cfg, &BTreeMap::new()).is_ok());
+    }
+
+    #[test]
+    fn valid_override_passes() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert("base_url".to_string(), json!("https://example.test"));
+        cfg.insert("rate_limit_rps".to_string(), json!(5));
+        let mut secrets = BTreeMap::new();
+        secrets.insert("api_key".to_string(), "coinbase.live.key".to_string());
+        assert!(validate(&coinbase(), &cfg, &secrets).is_ok());
+    }
+
+    #[test]
+    fn save_then_load_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(dir.path());
+        let mut cfg = PluginConfig::default();
+        cfg.plugin.enabled = false;
+        cfg.config
+            .insert("base_url".to_string(), json!("https://example.test"));
+        cfg.secrets
+            .insert("api_key".to_string(), "coinbase.live.key".to_string());
+        store.save("coinbase", &cfg).unwrap();
+
+        let back = store.load("coinbase").unwrap();
+        assert!(!back.plugin.enabled);
+        assert_eq!(
+            back.config.get("base_url").unwrap(),
+            &json!("https://example.test")
+        );
+        assert_eq!(back.secrets.get("api_key").unwrap(), "coinbase.live.key");
+    }
+
+    #[test]
+    fn loading_an_absent_plugin_yields_enabled_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(dir.path());
+        let cfg = store.load("coinbase").unwrap();
+        assert!(cfg.plugin.enabled);
+        assert!(cfg.config.is_empty());
+    }
+
+    #[test]
+    fn json_hides_secret_values_and_shows_binding() {
+        let mut cfg = PluginConfig::default();
+        cfg.secrets
+            .insert("api_key".to_string(), "coinbase.live.key".to_string());
+        let present = |name: &str| name == "coinbase.live.key";
+        let v = descriptor_json(&coinbase(), &cfg, present);
+
+        let fields = v["fields"].as_array().unwrap();
+        let api_key = fields.iter().find(|f| f["key"] == "api_key").unwrap();
+        assert_eq!(api_key["type"], "secret");
+        assert_eq!(api_key["secretRef"], "coinbase.live.key");
+        assert_eq!(api_key["secretSet"], true);
+        // No value/default keys carry secret material.
+        assert!(api_key.get("value").is_none());
+
+        let base = fields.iter().find(|f| f["key"] == "base_url").unwrap();
+        assert_eq!(base["value"], "https://api.exchange.coinbase.com");
+    }
+}

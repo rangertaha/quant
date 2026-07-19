@@ -27,9 +27,10 @@ quant completions <bash|zsh|fish|...>            # shell completion script
 ```
 
 `serve` exposes jobs at `POST /jobs` / `GET /jobs/{id}` (backfill, verify,
-backtest, sweep) — API-only, there is no `quant jobs` verb. `--signal-source`
-registers an external HTTP-polling signal feed from a conf.d-style TOML file, and
-`--ws-signal-source` a websocket one (M7).
+backtest, sweep) — API-only, there is no `quant jobs` verb. Signal sources are
+declared as conf.d-style TOML files: `--signal-source` for an HTTP poller,
+`--ws-signal-source` for a websocket, and `--webhook-signal` for one pushed to
+`POST /signals/:name` (M7).
 
 Every command carries copy-pasteable examples in its `--help`, `--tf`/`--venue`
 list their valid values, and a bare `quant` (or bare `quant backfill`) prints

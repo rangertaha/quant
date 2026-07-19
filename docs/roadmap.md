@@ -166,7 +166,7 @@ registry that `compare` needs.
 
 ---
 
-### M7 — Signals & plugins ◐
+### M7 — Signals & plugins ●
 `SignalSource`, signal history recording, a second venue, notifiers.
 
 Delivered, and now **wired into the live loop**: the supervisor stages each
@@ -233,10 +233,18 @@ Delivered:
   (`src/server/runs.rs`) under `<data_dir>/runs/<id>/` and returns its id, so a
   run submitted over `POST /jobs` is then renderable at the dashboard's
   `GET /runs/:id` — the same artifact shape a paper or live run produces.
+- **Webhook signal source** (`src/signals/webhook.rs`). The third transport:
+  values arrive by authenticated `POST /signals/:name` rather than being pulled.
+  The handler parses a `{value, ts_event?}` body into a signal value — a wrong
+  type or a future `ts_event` is a reported `DATA.BAD_SIGNAL`, not a silent drop,
+  since a POST is an explicit push of one figure — and `try_send`s it onto the
+  same `ChannelSignalSource` bridge the runner drains, so a full or closed queue
+  is a `503` rather than a hung request. `quant serve --webhook-signal
+  <file.toml>` registers it. Example: `strategies/signals/tv_alert.toml`.
 
-Remaining: a webhook *receiver* signal source, for feeds that push over HTTP
-rather than hold a socket open (it would reuse the same `ChannelSignalSource`
-bridge, receiving on an axum route instead of a `stream_loop` task).
+All three signal transports now exist — the HTTP poller and websocket the engine
+pulls, the webhook it receives — and every one lands on the same point-in-time
+store, staged through the one-bar lag, so none can smuggle in lookahead.
 
 The second venue defined the real `DataSource` shape — written from two
 concrete cases rather than guessed from one.

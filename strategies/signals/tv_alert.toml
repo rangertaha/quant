@@ -1,0 +1,20 @@
+# A webhook signal source, in the conf.d drop-in format (docs/config.md).
+#
+# The receive counterpart to funding_rate.toml (HTTP poll) and mark_price.toml
+# (websocket): instead of the engine reaching out, an external system POSTs the
+# value to us. `quant serve --webhook-signal strategies/signals/tv_alert.toml`
+# then accepts authenticated pushes at POST /signals/tv_alert, and any bot
+# declaring `subscribe: ["tv_alert"]` reads them.
+#
+# Push a value (bearer token required — a signal steers trading):
+#   curl -H "Authorization: Bearer $QUANT_TOKEN" \
+#        -d '{"value": 1.0}' http://127.0.0.1:8088/signals/tv_alert
+#
+# The body is {"value": <number|string>} with an optional "ts_event" (RFC 3339)
+# for when the underlying event occurred; absent, the value is treated as known
+# at the instant it arrives.
+
+name      = "tv_alert"   # the signal name bots subscribe to, and the URL segment
+kind      = "float"      # "float" or "text"
+staleness = "15m"        # a value older than this is not staged for a decision
+enabled   = true         # a disabled source is still validated, never silently ignored

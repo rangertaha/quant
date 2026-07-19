@@ -1,0 +1,47 @@
+:root {
+  --bg: #0e1117;
+  --bg-2: #12161d;
+  --bg-3: #161b23;
+  --panel: #12161d;
+  --border: #232a35;
+  --border-2: #2a3340;
+  --text: #c9d1d9;
+  --text-dim: #8b949e;
+  --text-muted: #6b7481;
+  --accent: #4c9aff;
+  --up: #26a69a;
+  --down: #ef5350;
+  --danger: #e5534b;
+  --warn: #d9a441;
+
+  color-scheme: dark;
+  font-family: Inter, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  background: var(--bg);
+}
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.mono {
+  font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
+}
