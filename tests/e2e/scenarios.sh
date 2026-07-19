@@ -65,6 +65,10 @@ echo "== CLI =="
 
 expect_exit "help exits cleanly" 0 "$QUANT" --help
 expect_exit "version exits cleanly" 0 "$QUANT" --version
+expect_exit "bash completions generate" 0 "$QUANT" completions bash
+# A bare command shows help rather than a bare error (clap exits 2).
+expect_exit "a bare invocation shows help" 2 "$QUANT"
+expect_exit "the fetch alias resolves" 0 "$QUANT" backfill fetch --help
 expect_exit "backfill status on an empty catalogue" 0 \
     env QUANT_DATA_DIR="$DATA" "$QUANT" backfill status
 

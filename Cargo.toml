@@ -15,7 +15,7 @@ thiserror = "2"
 
 # --- async runtime & HTTP ---
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-tls"] }
 # A network-backed port is genuinely async; `async fn` in traits is not yet
 # dyn-compatible, and the engine selects a data source by venue at runtime.
 async-trait = "0.1"
@@ -24,7 +24,7 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Deploy config for signal sources — the conf.d drop-in format from docs/config.md.
-toml = "0.8"
+toml = "1"
 
 # --- domain ---
 # Base-10 fixed point. NEVER f64 for money — see docs/rust.md.
@@ -32,12 +32,13 @@ rust_decimal = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 # --- storage: Parquet catalogue + query engine ---
-arrow = "56"
-parquet = "56"
-datafusion = "50"
+arrow = "58"
+parquet = "58"
+datafusion = "54"
 
 # --- cli & observability ---
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6"
@@ -46,11 +47,11 @@ directories = "6"
 rhai = { version = "1", features = ["sync", "no_custom_syntax"] }
 
 # --- durable event log: transactional, fsync per commit, one file ---
-rusqlite = { version = "0.37", features = ["bundled"] }
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 axum = "0.8"
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.7", features = ["trace"] }
 sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"

@@ -11,15 +11,45 @@ use clap::{Parser, Subcommand};
 use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
 
+/// Reused across commands so the timeframe help lists the valid values in one
+/// place. `Timeframe`'s own `FromStr` still does the parsing and error.
+const TF_HELP: &str = "Bar interval: 1m, 5m, 15m, 1h, 6h, 1d";
+const SYMBOL_HELP: &str = "Instrument, e.g. BTC-USD (base-quote, always hyphenated)";
+const DATE_HELP: &str = "Date as YYYY-MM-DD";
+
 #[derive(Parser)]
 #[command(
     name = "quant",
     version,
-    about = "An event-driven algorithmic trading system"
+    about = "An event-driven algorithmic trading system",
+    long_about = "quant — an event-driven algorithmic trading system.\n\n\
+        One binary takes a strategy from historical backtest, to paper trading \
+        on the live feed, to a supervised control plane — the same script \
+        unchanged in every mode. Market data lives in a local Parquet \
+        catalogue; no server is required for backtesting or paper trading.",
+    propagate_version = true,
+    arg_required_else_help = true,
+    // Group the flat commands in --help by what they are for.
+    after_help = "EXAMPLES:\n\
+        \x20 # Fetch a year of hourly BTC candles, then check the catalogue\n\
+        \x20 quant backfill run BTC-USD --from 2023-01-01 --to 2024-01-01\n\
+        \x20 quant backfill verify\n\n\
+        \x20 # Backtest a strategy over the stored data\n\
+        \x20 quant backtest BTC-USD --bot strategies/btc_sma.rhai --from 2023-01-01\n\n\
+        \x20 # Paper-trade the same script against the live feed\n\
+        \x20 quant paper BTC-USD --bot strategies/btc_sma.rhai\n\n\
+        \x20 # Run the control plane with a bot and an external signal source\n\
+        \x20 quant serve --bot btc=strategies/btc_sma.rhai:0.5 \\\n\
+        \x20              --signal-source strategies/signals/funding_rate.toml\n\n\
+        ENVIRONMENT:\n\
+        \x20 QUANT_DATA_DIR   catalogue + state location (see --data-dir)\n\
+        \x20 QUANT_LOG        tracing filter, e.g. quant=debug (default quant=info)\n\
+        \x20 QUANT_TOKEN      bootstrap bearer token for `serve`\n\n\
+        Run `quant <command> --help` for the details of any command."
 )]
 struct Cli {
-    /// Data directory (default: platform data dir, see docs/config.md)
-    #[arg(long, global = true, env = "QUANT_DATA_DIR")]
+    /// Catalogue + state directory [default: platform data dir]
+    #[arg(long, global = true, env = "QUANT_DATA_DIR", value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -28,122 +58,178 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Fetch candles into the catalogue, or inspect what is stored.
+    /// Fetch market data into the local catalogue, or inspect what is stored.
     ///
-    /// `status`, `verify` and `gaps` are reserved words; anything else in that
-    /// position is an instrument. Instruments always contain a `-`, so the two
-    /// cannot collide — see docs/cli.md.
+    /// `run` fetches; `status`, `verify`, and `bars` inspect. These verbs are
+    /// reserved words — anything else in that position is read as an instrument,
+    /// and since instruments always contain a `-`, the two cannot collide.
+    #[command(subcommand_required = true, arg_required_else_help = true)]
     Backfill {
         #[command(subcommand)]
         what: Backfill,
     },
-    /// Paper-trade on the live feed. Real prices, simulated fills.
-    Paper {
-        /// e.g. BTC-USD
+
+    /// Backtest a strategy over stored bars (no network, no server).
+    ///
+    /// The development loop: runs a script at full capital with default sizing.
+    /// To run what production would — the bot's configured sleeve and params —
+    /// use the (future) `quant bot backtest`. Both reach the same engine.
+    #[command(after_help = "EXAMPLE:\n\
+        \x20 quant backtest BTC-USD --bot strategies/btc_sma.rhai \\\n\
+        \x20               --from 2023-01-01 --to 2024-01-01 --cash 10000")]
+    Backtest {
+        #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
         symbol: String,
-        #[arg(long, default_value = "1h")]
+        #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
         tf: String,
-        /// Rhai bot to run
-        #[arg(long)]
+        /// Inclusive start [default: earliest stored]
+        #[arg(long, value_name = "DATE", help = DATE_HELP)]
+        from: Option<String>,
+        /// Exclusive end [default: latest stored]
+        #[arg(long, value_name = "DATE", help = DATE_HELP)]
+        to: Option<String>,
+        /// Rhai script to run [default: the built-in sma_cross]
+        #[arg(long, value_name = "FILE")]
+        bot: Option<PathBuf>,
+        /// Fast MA period (built-in strategy only)
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        fast: usize,
+        /// Slow MA period (built-in strategy only)
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        slow: usize,
+        /// Starting cash, in quote currency
+        #[arg(long, default_value_t = 10_000.0, value_name = "AMOUNT")]
+        cash: f64,
+        /// Taker fee, in basis points
+        #[arg(long, default_value_t = 60, value_name = "BPS")]
+        fee_bps: u32,
+        /// Slippage assumption, in basis points
+        #[arg(long, default_value_t = 5, value_name = "BPS")]
+        slippage_bps: u32,
+    },
+
+    /// Paper-trade against the live feed. Real prices, simulated fills.
+    ///
+    /// The last rung before real money: the exact code path `live` uses, only
+    /// the broker differs. Runs in the foreground until interrupted (or until
+    /// `--bars` closed bars).
+    #[command(after_help = "EXAMPLE:\n\
+        \x20 quant paper BTC-USD --bot strategies/btc_sma.rhai --record ticks.jsonl")]
+    Paper {
+        #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
+        symbol: String,
+        #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
+        tf: String,
+        /// Rhai script to paper-trade
+        #[arg(long, value_name = "FILE")]
         bot: PathBuf,
-        /// Stop after this many closed bars (default: run until interrupted)
-        #[arg(long)]
+        /// Stop after this many closed bars [default: run until interrupted]
+        #[arg(long, value_name = "N")]
         bars: Option<usize>,
-        /// Record ticks here, so `verify-parity` can replay the session
-        #[arg(long)]
+        /// Record ticks here so `verify-parity` can replay the session
+        #[arg(long, value_name = "FILE")]
         record: Option<PathBuf>,
     },
-    /// Start the control plane.
+
+    /// Start the control plane: an HTTP API supervising bots on one live feed.
+    ///
+    /// The 24/7 deployment mode. Reads and every mutation go over HTTP; jobs
+    /// (backfill, verify) are submitted to `POST /jobs`. Set QUANT_TOKEN to pin
+    /// the bearer token, or one is generated and printed at startup.
+    #[command(after_help = "EXAMPLE:\n\
+        \x20 QUANT_TOKEN=secret quant serve \\\n\
+        \x20   --bot btc=strategies/btc_sma.rhai:0.5 \\\n\
+        \x20   --signal-source strategies/signals/funding_rate.toml")]
     Serve {
-        #[arg(long, default_value = "127.0.0.1:8088")]
+        /// Address to listen on. A non-loopback bind is refused without TLS.
+        #[arg(long, default_value = "127.0.0.1:8088", value_name = "ADDR")]
         bind: String,
-        /// Bots to supervise: name=script.rhai:sleeve
-        #[arg(long = "bot")]
+        /// A bot to supervise, as name=script.rhai:sleeve. Repeatable.
+        #[arg(long = "bot", value_name = "SPEC")]
         bots: Vec<String>,
-        /// External signal source config files (TOML). Repeatable — one file
-        /// per source, the conf.d drop-in pattern from docs/config.md.
-        #[arg(long = "signal-source")]
+        /// An external signal source TOML file (conf.d drop-in). Repeatable.
+        #[arg(long = "signal-source", value_name = "FILE")]
         signal_sources: Vec<PathBuf>,
-        #[arg(long, default_value_t = 100_000.0)]
+        /// Total account equity the sizer allocates against
+        #[arg(long, default_value_t = 100_000.0, value_name = "AMOUNT")]
         equity: f64,
     },
-    /// Replay recorded ticks and diff the decision trace.
+
+    /// Replay recorded ticks and diff the decision trace against a fresh run.
     ///
-    /// `compare` measures outcomes; this measures DECISIONS. It is the test
-    /// that makes "same code, three modes" a checked property.
+    /// `compare` measures outcomes (slippage, P&L); this measures DECISIONS —
+    /// the byte-for-byte target sequence. It is the test that makes "same code,
+    /// three modes" a checked property rather than an aspiration.
+    #[command(
+        visible_alias = "parity",
+        after_help = "EXAMPLE:\n\
+        \x20 quant verify-parity --ticks ticks.jsonl --bot strategies/btc_sma.rhai"
+    )]
     VerifyParity {
         /// Ticks recorded by `quant paper --record`
-        #[arg(long)]
+        #[arg(long, value_name = "FILE")]
         ticks: PathBuf,
-        #[arg(long)]
+        /// The script that produced them
+        #[arg(long, value_name = "FILE")]
         bot: PathBuf,
-        #[arg(long, default_value = "BTC-USD")]
+        #[arg(long, default_value = "BTC-USD", value_name = "SYMBOL", help = SYMBOL_HELP)]
         symbol: String,
-        #[arg(long, default_value = "1m")]
+        #[arg(long, default_value = "1m", value_name = "TF", help = TF_HELP)]
         tf: String,
     },
-    /// Backtest a strategy over stored bars.
-    Backtest {
-        /// e.g. BTC-USD
-        symbol: String,
-        #[arg(long, default_value = "1h")]
-        tf: String,
-        #[arg(long)]
-        from: Option<String>,
-        #[arg(long)]
-        to: Option<String>,
-        /// Run a Rhai bot instead of the built-in sma_cross
-        #[arg(long)]
-        bot: Option<PathBuf>,
-        #[arg(long, default_value_t = 20)]
-        fast: usize,
-        #[arg(long, default_value_t = 50)]
-        slow: usize,
-        #[arg(long, default_value_t = 10_000.0)]
-        cash: f64,
-        /// Taker fee in basis points
-        #[arg(long, default_value_t = 60)]
-        fee_bps: u32,
-        /// Slippage in basis points
-        #[arg(long, default_value_t = 5)]
-        slippage_bps: u32,
+
+    /// Print a shell completion script.
+    ///
+    /// Enable, e.g. for bash: `quant completions bash > ~/.local/share/bash-completion/completions/quant`
+    Completions {
+        /// Shell to generate completions for
+        #[arg(value_enum, value_name = "SHELL")]
+        shell: clap_complete::Shell,
     },
 }
 
 #[derive(Subcommand)]
 enum Backfill {
-    /// Fetch candles for an instrument.
-    #[command(name = "run", alias = "fetch")]
+    /// Fetch candles for an instrument, filling only what is missing.
+    #[command(
+        name = "run",
+        visible_alias = "fetch",
+        after_help = "EXAMPLE:\n\
+        \x20 quant backfill run BTC-USD --from 2023-01-01 --to 2024-01-01\n\
+        \x20 quant backfill run BTC-USD --venue kraken --from 2024-01-01"
+    )]
     Run {
-        /// e.g. BTC-USD
+        #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
         symbol: String,
-        #[arg(long, default_value = "1h")]
+        #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
         tf: String,
-        /// Which venue to fetch from
-        #[arg(long, default_value = "coinbase")]
+        /// Data source to fetch from: coinbase | kraken
+        #[arg(long, default_value = "coinbase", value_name = "VENUE")]
         venue: String,
-        /// Inclusive start, YYYY-MM-DD
-        #[arg(long)]
+        /// Inclusive start
+        #[arg(long, value_name = "DATE", help = DATE_HELP)]
         from: String,
-        /// Exclusive end, YYYY-MM-DD (default: now)
-        #[arg(long)]
+        /// Exclusive end [default: now]
+        #[arg(long, value_name = "DATE", help = DATE_HELP)]
         to: Option<String>,
     },
-    /// What is stored, and where.
+    /// Show what is stored, and where.
     Status,
-    /// Check for gaps, duplicates and malformed bars.
+    /// Check stored bars for gaps, duplicates, and malformed OHLC.
     Verify,
     /// Query stored bars with SQL (DataFusion).
+    #[command(after_help = "EXAMPLE:\n\
+        \x20 quant backfill bars BTC-USD --sql \"SELECT * FROM bars ORDER BY ts_open DESC LIMIT 5\"")]
     Bars {
-        /// e.g. BTC-USD
+        #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
         symbol: String,
-        #[arg(long, default_value = "1h")]
+        #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
         tf: String,
         /// Rows to show
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 10, value_name = "N")]
         limit: usize,
         /// Custom SQL over the `bars` table
-        #[arg(long)]
+        #[arg(long, value_name = "SQL")]
         sql: Option<String>,
     },
 }
@@ -242,7 +328,22 @@ async fn run() -> Result<()> {
             fee_bps,
             slippage_bps,
         ),
+        Command::Completions { shell } => {
+            completions(shell);
+            Ok(())
+        }
     }
+}
+
+/// Print a shell completion script to stdout.
+///
+/// Generated from the same `Cli` definition the parser uses, so completions can
+/// never drift from the real flags — adding an argument updates them for free.
+fn completions(shell: clap_complete::Shell) {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    let name = cmd.get_name().to_string();
+    clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
 }
 
 /// Paper trading: the live feed, the same runner, simulated fills.

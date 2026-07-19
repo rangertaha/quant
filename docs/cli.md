@@ -22,11 +22,18 @@ quant verify-parity --ticks <file> --bot <script> [--symbol --tf]
 
 quant serve [--bind --bot name=script.rhai:sleeve --equity
              --signal-source <file.toml>]   # repeatable, one file per source
+
+quant completions <bash|zsh|fish|...>            # shell completion script
 ```
 
 `serve` exposes jobs at `POST /jobs` / `GET /jobs/{id}` (backfill, verify) —
 API-only, there is no `quant jobs` verb. `--signal-source` registers an external
 HTTP signal feed from a conf.d-style TOML file (M7).
+
+Every command carries copy-pasteable examples in its `--help`, `--tf`/`--venue`
+list their valid values, and a bare `quant` (or bare `quant backfill`) prints
+help rather than an error. `quant completions <shell>` emits a completion script
+generated from the parser itself, so it cannot drift from the real flags.
 
 The only global flag is `--data-dir` (env `QUANT_DATA_DIR`). Also read:
 `QUANT_LOG`, `QUANT_TOKEN`. `--from`/`--to` accept absolute dates and relative
