@@ -38,9 +38,6 @@ src/venues/kraken/
    inventory::submit! { VenuePlugin { name: "kraken", build: Kraken::new } }
    ```
 5. **Add a `conf.d/kraken.toml`** example to the docs.
-
-**Tests that must pass:**
-
 6. **Pass the `Broker` conformance suite** — 21 cases every adapter must
    satisfy, including the simulator. See
    [testing.md](testing.md#the-broker-conformance-suite). A venue that has not
@@ -51,7 +48,7 @@ src/venues/kraken/
    venue genuinely cannot exercise are skipped via its declared
    `VenueCapabilities`, never by editing the suite.
 
-Plus the adapter-specific checks:
+**Plus the adapter-specific checks:**
 
 | Test | Why |
 |---|---|
