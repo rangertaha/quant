@@ -41,6 +41,10 @@ release: ## Compile the workspace optimized
 test: ## Run all tests
 	$(CARGO) test --workspace
 
+.PHONY: e2e
+e2e: ## Build the e2e image and run the end-to-end scenarios in a container
+	./tests/e2e/run.sh
+
 .PHONY: fmt
 fmt: ## Format all code in place
 	$(CARGO) fmt --all

@@ -1,0 +1,16 @@
+# Convenience wrapper for the e2e suite:
+#
+#   docker compose -f tests/e2e/docker-compose.yml up --build --abort-on-container-exit
+#
+# The service builds from the repo root (context: ../..) and its default command
+# runs every scenario, exiting non-zero if any fails. There is no port mapping:
+# the whole suite — server and client — runs inside the one container on
+# loopback, which is what serve requires without TLS.
+services:
+  e2e:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/Dockerfile
+    image: quant-e2e
+    # Inherit the image CMD (scenarios.sh). Named here for clarity.
+    command: ["/usr/local/bin/scenarios.sh"]

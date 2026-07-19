@@ -1,0 +1,8 @@
+# The build happens inside the image; the host's build tree must not be copied
+# in — it is huge, and a host-compiled artifact would not match the container.
+target/
+.git/
+# Local data, editor droppings, and the scratch outputs a run leaves behind.
+data/
+*.parquet
+.DS_Store
