@@ -136,22 +136,7 @@ impl RunArtifact {
     ) -> Self {
         use rust_decimal::prelude::ToPrimitive;
 
-        let m = &result.metrics;
-        let metrics = serde_json::json!({
-            "bars": m.bars,
-            "trades": m.trades,
-            "round_trips": m.round_trips,
-            "starting_equity": m.starting_equity,
-            "ending_equity": m.ending_equity,
-            "total_return": m.total_return,
-            "max_drawdown": m.max_drawdown,
-            "sharpe": m.sharpe,
-            "fees": m.fees,
-            "gross_pnl": m.gross_pnl,
-            "cost_ratio": m.cost_ratio,
-            "win_rate": m.win_rate,
-            "time_in_market": m.time_in_market,
-        });
+        let metrics = metrics_json(&result.metrics);
 
         // Equity is one value per bar; timestamp each by the bar it closed on.
         let equity = bars
@@ -196,6 +181,7 @@ impl RunArtifact {
             })
             .collect();
 
+        let m = &result.metrics;
         RunArtifact {
             summary: RunSummary {
                 id: id.into(),
@@ -213,6 +199,69 @@ impl RunArtifact {
             rejections,
         }
     }
+
+    /// Build an artifact from a live *session* — paper or live — that has
+    /// already accumulated its equity curve, fills, and decisions.
+    ///
+    /// This is the counterpart to `from_backtest` the module docs promised: a
+    /// paper session and a live session produce the SAME shape as a backtest,
+    /// which is exactly why one dashboard renders all three. Metrics are the
+    /// same `Metrics::compute` the backtest uses, so a paper run's Sharpe and
+    /// drawdown are computed identically to a backtest's — not a parallel,
+    /// drifting implementation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_session(
+        id: impl Into<String>,
+        kind: RunKind,
+        symbol: impl Into<String>,
+        timeframe: impl Into<String>,
+        created: DateTime<Utc>,
+        equity: Vec<EquityPoint>,
+        fills: Vec<RunFill>,
+        decisions: Vec<DecisionPoint>,
+        metrics: &crate::backtest::Metrics,
+    ) -> Self {
+        RunArtifact {
+            summary: RunSummary {
+                id: id.into(),
+                kind,
+                symbol: symbol.into(),
+                timeframe: timeframe.into(),
+                created,
+                ending_equity: metrics.ending_equity,
+                total_return: metrics.total_return,
+            },
+            metrics: metrics_json(metrics),
+            equity,
+            fills,
+            decisions,
+            rejections: Vec::new(),
+        }
+    }
+}
+
+/// Spread an engine `Metrics` into the dashboard's labelled-number object.
+///
+/// One mapping, shared by every run kind, so a backtest and a paper session
+/// present metrics under the same keys. The engine type is not `Serialize` on
+/// purpose — pinning the artifact schema to it would break stored runs whenever
+/// it gains a field — so the mapping is explicit here.
+fn metrics_json(m: &crate::backtest::Metrics) -> serde_json::Value {
+    serde_json::json!({
+        "bars": m.bars,
+        "trades": m.trades,
+        "round_trips": m.round_trips,
+        "starting_equity": m.starting_equity,
+        "ending_equity": m.ending_equity,
+        "total_return": m.total_return,
+        "max_drawdown": m.max_drawdown,
+        "sharpe": m.sharpe,
+        "fees": m.fees,
+        "gross_pnl": m.gross_pnl,
+        "cost_ratio": m.cost_ratio,
+        "win_rate": m.win_rate,
+        "time_in_market": m.time_in_market,
+    })
 }
 
 /// Persists and reads run artifacts under `<data_dir>/runs/`.
@@ -494,6 +543,32 @@ mod tests {
         assert_eq!(art.decisions.len(), result.decisions.len());
         assert_eq!(art.metrics["bars"], bars.len());
         assert!(art.metrics.get("sharpe").is_some());
+
+        // The backtest builder and the session builder produce the SAME shape —
+        // the property the whole dashboard rests on.
+        let session = RunArtifact::from_session(
+            "paper_x",
+            RunKind::Paper,
+            "BTC-USD",
+            "1h",
+            t(9_999),
+            art.equity.clone(),
+            art.fills.clone(),
+            art.decisions.clone(),
+            &result.metrics,
+        );
+        assert_eq!(session.summary.kind, RunKind::Paper);
+        // Same metric keys as the backtest artifact.
+        assert_eq!(
+            session
+                .metrics
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            art.metrics.as_object().unwrap().keys().collect::<Vec<_>>(),
+        );
+        assert_eq!(session.summary.ending_equity, art.summary.ending_equity);
 
         // And it survives the store: same shape and key fields. (Exact f64
         // equality is not asserted — a JSON round-trip can shift a computed
