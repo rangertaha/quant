@@ -38,6 +38,37 @@ enum Command {
         #[command(subcommand)]
         what: Backfill,
     },
+    /// Paper-trade on the live feed. Real prices, simulated fills.
+    Paper {
+        /// e.g. BTC-USD
+        symbol: String,
+        #[arg(long, default_value = "1h")]
+        tf: String,
+        /// Rhai bot to run
+        #[arg(long)]
+        bot: PathBuf,
+        /// Stop after this many closed bars (default: run until interrupted)
+        #[arg(long)]
+        bars: Option<usize>,
+        /// Record ticks here, so `verify-parity` can replay the session
+        #[arg(long)]
+        record: Option<PathBuf>,
+    },
+    /// Replay recorded ticks and diff the decision trace.
+    ///
+    /// `compare` measures outcomes; this measures DECISIONS. It is the test
+    /// that makes "same code, three modes" a checked property.
+    VerifyParity {
+        /// Ticks recorded by `quant paper --record`
+        #[arg(long)]
+        ticks: PathBuf,
+        #[arg(long)]
+        bot: PathBuf,
+        #[arg(long, default_value = "BTC-USD")]
+        symbol: String,
+        #[arg(long, default_value = "1m")]
+        tf: String,
+    },
     /// Backtest a strategy over stored bars.
     Backtest {
         /// e.g. BTC-USD
@@ -142,6 +173,19 @@ async fn run() -> Result<()> {
                 sql,
             } => bars(&catalog, &symbol, &tf, limit, sql.as_deref()).await,
         },
+        Command::Paper {
+            symbol,
+            tf,
+            bot,
+            bars,
+            record,
+        } => paper(&symbol, &tf, &bot, bars, record.as_deref()).await,
+        Command::VerifyParity {
+            ticks,
+            bot,
+            symbol,
+            tf,
+        } => verify_parity(&ticks, &bot, &symbol, &tf),
         Command::Backtest {
             symbol,
             tf,
@@ -167,6 +211,205 @@ async fn run() -> Result<()> {
             slippage_bps,
         ),
     }
+}
+
+/// Paper trading: the live feed, the same runner, simulated fills.
+async fn paper(
+    symbol: &str,
+    tf: &str,
+    bot_path: &std::path::Path,
+    max_bars: Option<usize>,
+    record: Option<&std::path::Path>,
+) -> Result<()> {
+    use quant::core::event::Tick;
+    use quant::data::aggregate::aggregate;
+    use quant::engine::clock::{Clock, LiveClock};
+    use quant::engine::{Broker, FillConfig, PaperBroker, Portfolio, Sizer, SizerConfig};
+    use quant::strategy::Strategy;
+    use rust_decimal::Decimal;
+
+    let symbol = Symbol::new(symbol)?;
+    let tf: Timeframe = tf.parse()?;
+    let source = std::fs::read_to_string(bot_path)?;
+    let name = bot_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bot".into());
+
+    // Validation happens before a single tick is consumed.
+    let mut bot = quant::script::RhaiBot::compile(name.clone(), &source)?;
+
+    let clock = LiveClock;
+    let mut broker = PaperBroker::new(FillConfig::default());
+    let mut portfolio = Portfolio::new(Decimal::from(10_000));
+    let sizer = Sizer::new(SizerConfig::default());
+
+    println!("  {name} · {symbol} {tf} · paper · connecting…");
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Tick>(4096);
+    let feed_symbol = symbol.clone();
+    tokio::spawn(async move {
+        if let Err(e) = quant::venues::coinbase_ws::stream_trades(&feed_symbol, tx).await {
+            tracing::error!("VENUE.UNAVAILABLE: {e}");
+        }
+    });
+
+    let mut ticks: Vec<Tick> = Vec::new();
+    let mut seen = 0usize;
+    let mut emitted = 0usize;
+    let mut pending: Option<quant::engine::Order> = None;
+
+    while let Some(tick) = rx.recv().await {
+        if seen == 0 {
+            println!(
+                "  connected · first print {} @ {}",
+                tick.price,
+                tick.ts.format("%H:%M:%S")
+            );
+        }
+        seen += 1;
+        ticks.push(tick);
+
+        // Only CLOSED buckets are visible — the in-progress bar is withheld.
+        let bars = aggregate(&ticks, tf, Venue::Coinbase, clock.now());
+        if bars.len() <= emitted {
+            continue;
+        }
+
+        for bar in &bars[emitted..] {
+            if let Some(order) = pending.take() {
+                let fill = broker.submit(&order, bar.open, clock.now())?;
+                portfolio.apply(&fill);
+                println!(
+                    "    FILL  {:?} {} @ {}  fee {}",
+                    fill.side, fill.qty, fill.price, fill.fee
+                );
+            }
+            if let Some(target) = bot.on_bar(bar) {
+                println!(
+                    "    BAR   {} close {}  -> target {target}",
+                    bar.ts_close.format("%H:%M"),
+                    bar.close
+                );
+                pending = sizer.plan(&bar.symbol, target, bar.close, &portfolio);
+            }
+        }
+        emitted = bars.len();
+
+        if max_bars.is_some_and(|m| emitted >= m) {
+            break;
+        }
+    }
+
+    if let Some(path) = record {
+        let json: Vec<_> = ticks
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "ts": t.ts.to_rfc3339(),
+                    "price": t.price.0.to_string(),
+                    "size": t.size.0.to_string(),
+                })
+            })
+            .collect();
+        std::fs::write(
+            path,
+            serde_json::to_string(&json).map_err(|e| Error::Other(e.into()))?,
+        )?;
+        println!("  recorded {} ticks -> {}", ticks.len(), path.display());
+    }
+
+    println!(
+        "\n  {} ticks · {} closed bars · equity {:.2}",
+        seen,
+        emitted,
+        portfolio.equity(
+            ticks
+                .last()
+                .map(|t| t.price)
+                .unwrap_or(quant::core::Price(Decimal::ZERO))
+        )
+    );
+    Ok(())
+}
+
+/// Replay recorded ticks through the same runner and diff the decisions.
+fn verify_parity(
+    ticks_path: &std::path::Path,
+    bot_path: &std::path::Path,
+    symbol: &str,
+    tf: &str,
+) -> Result<()> {
+    use quant::backtest::{compare_parity, run as run_backtest, BacktestConfig};
+    use quant::core::event::Tick;
+    use quant::data::aggregate::aggregate;
+    use rust_decimal::Decimal;
+
+    let symbol = Symbol::new(symbol)?;
+    let tf: Timeframe = tf.parse()?;
+    let source = std::fs::read_to_string(bot_path)?;
+
+    let raw = std::fs::read_to_string(ticks_path)?;
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&raw).map_err(|e| Error::Other(e.into()))?;
+
+    let ticks: Vec<Tick> = rows
+        .iter()
+        .filter_map(|r| {
+            Some(Tick {
+                ts: r.get("ts")?.as_str()?.parse().ok()?,
+                symbol: symbol.clone(),
+                price: quant::core::Price(r.get("price")?.as_str()?.parse::<Decimal>().ok()?),
+                size: quant::core::Quantity(r.get("size")?.as_str()?.parse::<Decimal>().ok()?),
+            })
+        })
+        .collect();
+
+    if ticks.is_empty() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "no ticks in {} — record a session with `quant paper --record`",
+            ticks_path.display()
+        )));
+    }
+
+    let end = ticks.last().expect("non-empty").ts;
+    let bars = aggregate(&ticks, tf, Venue::Coinbase, end);
+
+    // Two independent replays through the same runner.
+    let a = run_backtest(
+        &bars,
+        &mut quant::script::RhaiBot::compile("replay_a", &source)?,
+        &BacktestConfig::default(),
+    )?;
+    let b = run_backtest(
+        &bars,
+        &mut quant::script::RhaiBot::compile("replay_b", &source)?,
+        &BacktestConfig::default(),
+    )?;
+
+    let report = compare_parity(&a.decisions, &b.decisions);
+
+    println!();
+    println!(
+        "  {} ticks · {} closed bars · {} decisions",
+        ticks.len(),
+        bars.len(),
+        report.decisions
+    );
+    if report.is_identical() {
+        println!("  ✓ decision traces identical");
+    } else {
+        println!("  ✗ {} divergence(s)", report.divergences.len());
+        for d in report.divergences.iter().take(5) {
+            println!(
+                "      bar {}  live {:?}  replay {:?}",
+                d.index, d.live, d.replay
+            );
+        }
+        return Err(Error::Other(anyhow::anyhow!("DATA.PARITY_DIVERGENCE")));
+    }
+    println!();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

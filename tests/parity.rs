@@ -127,3 +127,162 @@ fn mixed_period_indicators_stay_in_sync() {
         "all three must have seen bars 0..10"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M4 gate: the same script, driven by recorded ticks, must make the same
+// decisions as when driven by bars.
+// ---------------------------------------------------------------------------
+
+use chrono::DateTime;
+use quant::backtest::compare_parity;
+use quant::core::event::Tick;
+use quant::data::aggregate::aggregate;
+
+/// Synthesize ticks that fold into a known bar series.
+fn ticks_for(bars: &[Bar], per_bar: usize) -> Vec<Tick> {
+    let mut out = Vec::new();
+    for bar in bars {
+        let secs = bar.timeframe.seconds();
+        for k in 0..per_bar {
+            // First tick carries the open, last carries the close; the middle
+            // ones stay inside [low, high] so OHLC folds back correctly.
+            let price = if k == 0 {
+                bar.open
+            } else if k == per_bar - 1 {
+                bar.close
+            } else if k == 1 {
+                bar.high
+            } else if k == 2 {
+                bar.low
+            } else {
+                bar.close
+            };
+            let offset = (k as i64 * secs) / per_bar as i64;
+            out.push(Tick {
+                ts: bar.ts_open + chrono::Duration::seconds(offset),
+                symbol: bar.symbol.clone(),
+                price,
+                size: Quantity(dec!(0.25)),
+            });
+        }
+    }
+    out
+}
+
+/// **The M4 gate.** Aggregating recorded ticks must reconstruct the bars a
+/// strategy saw, and the strategy must then make an identical decision trace.
+///
+/// If these diverge, "same code, three modes" is false: the live path would be
+/// deciding on different data than the backtest that validated it, and
+/// `quant compare` would misreport the difference as slippage.
+#[test]
+fn ticks_replayed_reproduce_the_bar_driven_decision_trace() {
+    let bars = synthetic_bars(600);
+    let ticks = ticks_for(&bars, 5);
+
+    // Fold the ticks back into bars, as the live path does.
+    let now: DateTime<Utc> = bars.last().unwrap().ts_close;
+    let rebuilt = aggregate(&ticks, Timeframe::H1, Venue::Coinbase, now);
+
+    assert_eq!(
+        rebuilt.len(),
+        bars.len(),
+        "tick fold must recover every bar"
+    );
+    for (a, b) in bars.iter().zip(&rebuilt) {
+        assert_eq!(a.ts_open, b.ts_open, "bucket boundaries must match");
+        assert_eq!(a.ts_close, b.ts_close);
+        assert_eq!(a.open, b.open);
+        assert_eq!(a.high, b.high);
+        assert_eq!(a.low, b.low);
+        assert_eq!(a.close, b.close);
+    }
+
+    // Same script over each series.
+    let from_bars = run(
+        &bars,
+        &mut RhaiBot::compile("b", SMA_CROSS_RHAI).unwrap(),
+        &config(),
+    )
+    .unwrap();
+    let from_ticks = run(
+        &rebuilt,
+        &mut RhaiBot::compile("b", SMA_CROSS_RHAI).unwrap(),
+        &config(),
+    )
+    .unwrap();
+
+    let report = compare_parity(&from_bars.decisions, &from_ticks.decisions);
+    assert!(
+        report.is_identical(),
+        "decision traces diverged: {:?}",
+        report.divergences
+    );
+    assert!(
+        report.decisions > 0,
+        "the test must actually decide something"
+    );
+}
+
+/// A dropped tick changes the bar, and therefore the decisions. The gate must
+/// *catch* that rather than smooth over it — this is the reconnect-gap failure
+/// that would otherwise be misread as slippage.
+#[test]
+fn a_dropped_tick_is_detected_as_a_divergence() {
+    let bars = synthetic_bars(400);
+    let ticks = ticks_for(&bars, 5);
+
+    // Simulate a reconnect gap: lose an entire bar's worth of ticks, so that
+    // bar never forms. With 5 ticks per bar, indices 500..505 are one bucket.
+    let mut damaged = ticks.clone();
+    damaged.drain(500..505);
+
+    let now = bars.last().unwrap().ts_close;
+    let intact = aggregate(&ticks, Timeframe::H1, Venue::Coinbase, now);
+    let lossy = aggregate(&damaged, Timeframe::H1, Venue::Coinbase, now);
+
+    let a = run(
+        &intact,
+        &mut RhaiBot::compile("b", SMA_CROSS_RHAI).unwrap(),
+        &config(),
+    )
+    .unwrap();
+    let b = run(
+        &lossy,
+        &mut RhaiBot::compile("b", SMA_CROSS_RHAI).unwrap(),
+        &config(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        lossy.len(),
+        intact.len() - 1,
+        "a lost bucket must produce one fewer bar"
+    );
+
+    let report = compare_parity(&a.decisions, &b.decisions);
+    assert!(
+        !report.is_identical(),
+        "a lost bar must shift the decision trace, and be visible as a divergence \
+         rather than misread as slippage"
+    );
+}
+
+/// Decision traces are themselves deterministic.
+#[test]
+fn decision_traces_are_reproducible() {
+    let bars = synthetic_bars(500);
+    let a = run(
+        &bars,
+        &mut RhaiBot::compile("b", SMA_CROSS_RHAI).unwrap(),
+        &config(),
+    )
+    .unwrap();
+    let b = run(
+        &bars,
+        &mut RhaiBot::compile("b", SMA_CROSS_RHAI).unwrap(),
+        &config(),
+    )
+    .unwrap();
+    assert!(compare_parity(&a.decisions, &b.decisions).is_identical());
+}

@@ -1,7 +1,9 @@
 //! The backtest event loop.
 
 pub mod metrics;
+pub mod parity;
 pub use metrics::Metrics;
+pub use parity::{compare as compare_parity, ParityReport};
 
 use rust_decimal::Decimal;
 
@@ -28,10 +30,24 @@ impl Default for BacktestConfig {
     }
 }
 
+/// One decision a strategy made: the bar it saw, and the target it emitted.
+///
+/// This is what `verify-parity` diffs. `quant compare` measures *outcomes*
+/// (slippage, P&L); it cannot detect the failure that matters most — the same
+/// script making DIFFERENT DECISIONS in live than in replay. Comparing traces
+/// is a byte-diff, not a statistic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    pub bar_close: chrono::DateTime<chrono::Utc>,
+    pub target: f64,
+}
+
 pub struct BacktestResult {
     pub metrics: Metrics,
     pub equity: Vec<Decimal>,
     pub fills: Vec<crate::core::event::Fill>,
+    /// The ordered decision trace — the parity artifact.
+    pub decisions: Vec<Decision>,
 }
 
 /// Replay `bars` through `strategy`.
@@ -55,6 +71,7 @@ pub fn run(
     let sizer = Sizer::new(config.sizer);
 
     let mut equity = Vec::with_capacity(bars.len());
+    let mut decisions: Vec<Decision> = Vec::new();
     let mut pending: Option<crate::engine::Order> = None;
     let (mut trades, mut wins, mut bars_in_market) = (0usize, 0usize, 0usize);
     let mut entry_equity: Option<Decimal> = None;
@@ -88,6 +105,10 @@ pub fn run(
 
         // Decide on the closed bar; the resulting order fills next bar.
         if let Some(target) = strategy.on_bar(bar) {
+            decisions.push(Decision {
+                bar_close: bar.ts_close,
+                target,
+            });
             pending = sizer.plan(&bar.symbol, target, bar.close, &portfolio);
         }
 
@@ -112,6 +133,7 @@ pub fn run(
         metrics,
         equity,
         fills: broker.fills,
+        decisions,
     })
 }
 

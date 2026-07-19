@@ -59,3 +59,12 @@ impl Event {
 pub fn sort_events(events: &mut [Event]) {
     events.sort_by_key(|e| (e.ts(), e.rank()));
 }
+
+/// A single trade print from a venue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tick {
+    pub ts: DateTime<Utc>,
+    pub symbol: Symbol,
+    pub price: Price,
+    pub size: Quantity,
+}

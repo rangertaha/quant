@@ -131,6 +131,50 @@ mod tests {
     }
 
     #[test]
+    fn paper_and_simulated_fill_identically() {
+        use crate::core::Symbol;
+        use chrono::TimeZone;
+        let c = FillConfig {
+            fee_bps: 60,
+            slippage_bps: 5,
+        };
+        let order = Order {
+            symbol: Symbol::new("BTC-USD").unwrap(),
+            side: Side::Buy,
+            qty: Quantity(dec!(0.5)),
+        };
+        let ts = Utc.timestamp_opt(1_704_117_600, 0).unwrap();
+
+        let a = SimulatedBroker::new(c)
+            .submit(&order, Price(dec!(42000)), ts)
+            .unwrap();
+        let b = PaperBroker::new(c)
+            .submit(&order, Price(dec!(42000)), ts)
+            .unwrap();
+        assert_eq!(a, b, "paper must not differ from backtest fills");
+    }
+
+    #[test]
+    fn a_scaled_broker_reduces_size_without_touching_price() {
+        use crate::core::Symbol;
+        use chrono::TimeZone;
+        let c = FillConfig {
+            fee_bps: 0,
+            slippage_bps: 0,
+        };
+        let order = Order {
+            symbol: Symbol::new("BTC-USD").unwrap(),
+            side: Side::Buy,
+            qty: Quantity(dec!(1)),
+        };
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        let mut b = ScaledBroker::new(SimulatedBroker::new(c), dec!(0.1));
+        let fill = b.submit(&order, Price(dec!(100)), ts).unwrap();
+        assert_eq!(fill.qty, Quantity(dec!(0.1)));
+        assert_eq!(fill.price, Price(dec!(100)), "scaling must not move price");
+    }
+
+    #[test]
     fn zero_config_fills_at_the_reference() {
         let c = FillConfig {
             fee_bps: 0,
@@ -138,5 +182,61 @@ mod tests {
         };
         assert_eq!(c.fill_price(Price(dec!(100)), Side::Buy), Price(dec!(100)));
         assert_eq!(c.fee(dec!(10000)), Price(dec!(0)));
+    }
+}
+
+/// Paper trading: real prices, simulated fills, no venue contact.
+///
+/// The same `Broker` the backtest uses, driven by a live feed instead of
+/// Parquet. That is the whole of "same code, three modes" — only the clock and
+/// this trait object differ.
+#[derive(Debug, Default)]
+pub struct PaperBroker {
+    inner: SimulatedBroker,
+}
+
+impl PaperBroker {
+    pub fn new(config: FillConfig) -> Self {
+        PaperBroker {
+            inner: SimulatedBroker::new(config),
+        }
+    }
+
+    pub fn fills(&self) -> &[Fill] {
+        &self.inner.fills
+    }
+}
+
+impl Broker for PaperBroker {
+    fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill> {
+        self.inner.submit(order, reference, ts)
+    }
+}
+
+/// Wraps a broker, scaling every order down.
+///
+/// A live-only `size_multiplier` FLAG would be a third axis of difference
+/// between modes — and one that changes which risk branches fire, so live
+/// would exercise paths the backtest never validated. As a broker it stays
+/// inside the "clock + broker" seam.
+pub struct ScaledBroker<B: Broker> {
+    inner: B,
+    multiplier: Decimal,
+}
+
+impl<B: Broker> ScaledBroker<B> {
+    pub fn new(inner: B, multiplier: Decimal) -> Self {
+        ScaledBroker { inner, multiplier }
+    }
+}
+
+impl<B: Broker> Broker for ScaledBroker<B> {
+    fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill> {
+        let scaled = Order {
+            symbol: order.symbol.clone(),
+            side: order.side,
+            qty: Quantity(order.qty.0 * self.multiplier),
+        };
+        self.inner.submit(&scaled, reference, ts)
     }
 }
