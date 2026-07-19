@@ -133,6 +133,29 @@ installed.
 Tauri v2 mobile is a follow-up: monitoring and the kill switch, not bot
 authoring.
 
+---
+
+### M10 — Trading Terminal in the desktop app *(later)*
+TradingView Trading Terminal hosted inside the Tauri app, implementing
+`IBrokerTerminal` against quant's HTTP API — chart-driven discretionary order
+entry, which is the one capability Lightweight Charts does not cover.
+
+Cheaper than it looks: the [`Broker` conformance suite](testing.md#the-broker-conformance-suite)
+is already derived from that spec, so the port satisfies the contract before the
+adapter is written.
+
+`placeOrder` routes through the `manual` operator bot — allocator, sizer, risk
+gate — so the chart is a client of the risk gate, not a direct line to the
+exchange. Accepting that the gate can reject a hand-placed order is the design
+decision to make consciously.
+
+Gates: Trading Terminal is **licensed** (application required), a datafeed
+implementation is needed separately, and it depends on M5 + M8. Sequence it
+read-only first — datafeed, then positions/orders/executions — which gives a
+live chart with **no new order paths**. `placeOrder` last.
+
+See [ui.md](ui.md#later-trading-terminal-inside-the-tauri-app-m10).
+
 ## Promotion path
 
 Per strategy, not per milestone:

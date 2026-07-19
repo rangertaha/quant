@@ -200,7 +200,68 @@ leave running, or cancel.
 - **Same auth.** The app holds an API token like any other client. No bypass,
   no privileged local channel.
 
-## Why not TradingView Trading Terminal
+## Later: Trading Terminal inside the Tauri app (M10)
+
+Deferred, but worth capturing while the reasoning is fresh. The desktop app is
+the one place Trading Terminal earns its complexity, because chart-driven
+discretionary order entry is a desktop activity — you are sitting in front of it
+with a mouse.
+
+**What we already have that makes this cheap:** the
+[`Broker` conformance suite](testing.md#the-broker-conformance-suite) is derived
+from TradingView's `IBrokerTerminal` spec. So by the time this is built, our
+`Broker` port already satisfies the contract their interface expects —
+discovery of pre-existing orders, executions distinct from orders, every
+`OrderStatus` reachable, partial fills as multiple executions. The adapter
+becomes a translation layer rather than a redesign.
+
+### The mapping
+
+| TradingView | quant |
+|---|---|
+| `Position` (net) | Aggregate position per instrument |
+| `individualPositions()` | Per-bot shadow books — set `supportPositionNetting` |
+| `PlacedOrder` | `Order` (our FIX-derived state machine) |
+| `Execution` | `Fill` |
+| `placeOrder()` | `set_target` on the **operator bot** — never a direct broker call |
+| `cancelOrder()` | `POST /commands {action:"cancel_order"}` |
+| `closePosition()` | `POST /commands {action:"flatten", select:{…}}` |
+| `symbolInfo()` | `GET /instruments` |
+| `ordersHistory()` | `GET /orders?status=terminal` |
+| host callbacks | The `/events` SSE stream |
+
+Order status maps directly: `New`/`PendingNew` → `Placing`, `Accepted` and
+`PartiallyFilled` → `Working`, then `Filled` / `Cancelled` / `Rejected`.
+
+### The one thing to decide deliberately
+
+TradingView's Broker API is **order-centric** (`placeOrder({symbol, side, qty,
+type})`); this engine is **target-centric**. A naive implementation would be a
+second route to the broker — the exact defect v1 had.
+
+The resolution is the operator-as-bot pattern already in
+[api.md](api.md#manual-trading-the-operator-is-a-bot): `placeOrder` becomes a
+target on the `manual` bot and flows through allocator → sizer → risk gate.
+
+**The consequence you must accept: the risk gate can reject an order you placed
+by hand on the chart.** That is correct, and TradingView models it natively —
+`rejected` is a valid `OrderStatus`, and our rejection carries a domain code and
+context so the UI can show *why*. But it means the chart is a client of your
+risk gate, not a direct line to the exchange.
+
+### Gates before starting
+
+- **Trading Terminal is licensed**, not open source — application to TradingView
+  required. Lightweight Charts (M8) stays the default; this is additive.
+- **A datafeed implementation is also needed** — the Broker API covers trading
+  only. Charts come from the Parquet catalog via `GET /bars`.
+- **Depends on M5 + M8** — server, auth, and the shared frontend.
+
+Sequence it read-only first: datafeed, then `positions`/`orders`/`executions`
+with host callbacks. That is a live chart of the running system with **no new
+order paths**. Add `placeOrder` last, once the rejection UX is right.
+
+## Why not TradingView Trading Terminal *by default*
 
 Considered and rejected. It is licensed rather than open source (application
 required), covers trading only — charts still need a separate datafeed
