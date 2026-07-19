@@ -155,8 +155,8 @@ validate: ## Validate a bot without running it (BOT=)
 	$(CARGO) run -q -- validate $(BOT)
 
 .PHONY: backtest
-backtest: ## Backtest in-sample (BOT= FROM= TO=)
-	$(CARGO) run -q -- backtest $(BOT) --from $(FROM) --to $(TO)
+backtest: ## Test a strategy in-sample (BOT= FROM= TO=); `make test` is cargo's, so this stays `backtest`
+	$(CARGO) run -q -- test $(BOT) --from $(FROM) --to $(TO)
 
 .PHONY: foretest
 foretest: ## Backtest on held-out data (BOT= FROM= TO=)

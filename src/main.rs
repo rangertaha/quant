@@ -59,8 +59,8 @@ const DATE_HELP: &str = "Date as YYYY-MM-DD";
         \x20 # Fetch a year of hourly BTC candles, then check the catalogue\n\
         \x20 quant backfill run BTC-USD --from 2023-01-01 --to 2024-01-01\n\
         \x20 quant backfill verify\n\n\
-        \x20 # Backtest a strategy over the stored data\n\
-        \x20 quant backtest BTC-USD --bot strategies/btc_sma.rhai --from 2023-01-01\n\n\
+        \x20 # Test a strategy over the stored data\n\
+        \x20 quant test BTC-USD --bot strategies/btc_sma.rhai --from 2023-01-01\n\n\
         \x20 # Paper-trade the same script against the live feed\n\
         \x20 quant paper BTC-USD --bot strategies/btc_sma.rhai\n\n\
         \x20 # Run the control plane with a bot and an external signal source\n\
@@ -94,14 +94,20 @@ enum Command {
         what: Backfill,
     },
 
-    /// Backtest a strategy over stored bars (no network, no server).
+    /// Test a strategy over stored bars (no network, no server).
     ///
     /// The development loop: runs a script at full capital with default sizing.
     /// To run what production would — the bot's configured sleeve and params —
-    /// use the (future) `quant bot backtest`. Both reach the same engine.
-    #[command(after_help = "EXAMPLE:\n\
-        \x20 quant backtest BTC-USD --bot strategies/btc_sma.rhai \\\n\
-        \x20               --from 2023-01-01 --to 2024-01-01 --cash 10000")]
+    /// use the (future) `quant bot test`. Both reach the same engine.
+    ///
+    /// Named `test`; `backtest` remains a visible alias.
+    #[command(
+        name = "test",
+        visible_alias = "backtest",
+        after_help = "EXAMPLE:\n\
+        \x20 quant test BTC-USD --bot strategies/btc_sma.rhai \\\n\
+        \x20            --from 2023-01-01 --to 2024-01-01 --cash 10000"
+    )]
     Backtest {
         #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
         symbol: String,
