@@ -38,6 +38,29 @@ enum Command {
         #[command(subcommand)]
         what: Backfill,
     },
+    /// Backtest a strategy over stored bars.
+    Backtest {
+        /// e.g. BTC-USD
+        symbol: String,
+        #[arg(long, default_value = "1h")]
+        tf: String,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        fast: usize,
+        #[arg(long, default_value_t = 50)]
+        slow: usize,
+        #[arg(long, default_value_t = 10_000.0)]
+        cash: f64,
+        /// Taker fee in basis points
+        #[arg(long, default_value_t = 60)]
+        fee_bps: u32,
+        /// Slippage in basis points
+        #[arg(long, default_value_t = 5)]
+        slippage_bps: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -116,7 +139,135 @@ async fn run() -> Result<()> {
                 sql,
             } => bars(&catalog, &symbol, &tf, limit, sql.as_deref()).await,
         },
+        Command::Backtest {
+            symbol,
+            tf,
+            from,
+            to,
+            fast,
+            slow,
+            cash,
+            fee_bps,
+            slippage_bps,
+        } => backtest(
+            &catalog,
+            &symbol,
+            &tf,
+            from.as_deref(),
+            to.as_deref(),
+            fast,
+            slow,
+            cash,
+            fee_bps,
+            slippage_bps,
+        ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backtest(
+    catalog: &Catalog,
+    symbol: &str,
+    tf: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    fast: usize,
+    slow: usize,
+    cash: f64,
+    fee_bps: u32,
+    slippage_bps: u32,
+) -> Result<()> {
+    use quant::backtest::{run as run_backtest, BacktestConfig};
+    use quant::engine::{FillConfig, SizerConfig};
+    use quant::strategy::SmaCross;
+    use rust_decimal::Decimal;
+
+    let symbol = Symbol::new(symbol)?;
+    let tf: Timeframe = tf.parse()?;
+
+    let mut bars = catalog.read(Venue::Coinbase, &symbol, tf)?;
+    if let (Some(f), t) = (from, to) {
+        let range = TimeRange::new(
+            parse_date(f)?,
+            match t {
+                Some(t) => parse_date(t)?,
+                None => Utc::now(),
+            },
+        )?;
+        bars.retain(|b| range.contains(b.ts_open));
+    }
+
+    if bars.is_empty() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "no bars stored for {symbol} {tf} — run `quant backfill run {symbol} --from <DATE>` first"
+        )));
+    }
+
+    let config = BacktestConfig {
+        starting_cash: Decimal::try_from(cash).unwrap_or(Decimal::from(10_000)),
+        fill: FillConfig {
+            fee_bps,
+            slippage_bps,
+        },
+        sizer: SizerConfig::default(),
+    };
+
+    let mut strategy = SmaCross::new(fast, slow);
+    let started = std::time::Instant::now();
+    let result = run_backtest(&bars, &mut strategy, &config)?;
+    let elapsed = started.elapsed();
+
+    let m = &result.metrics;
+    let first = bars.first().expect("non-empty");
+    let last = bars.last().expect("non-empty");
+
+    println!();
+    println!(
+        "  {} {} · sma_cross({fast},{slow}) · {} bars · {} .. {} · {:.2?}",
+        symbol,
+        tf,
+        m.bars,
+        first.ts_open.format("%Y-%m-%d"),
+        last.ts_close.format("%Y-%m-%d"),
+        elapsed
+    );
+    println!();
+    println!(
+        "     return   {:>9.2}%        Sharpe     {:>8.2}",
+        m.total_return * 100.0,
+        m.sharpe
+    );
+    println!(
+        "     max DD   {:>9.2}%        trades     {:>8}",
+        m.max_drawdown * 100.0,
+        m.trades
+    );
+    println!(
+        "     equity   {:>9.0}         win rate   {:>7.0}%",
+        m.ending_equity,
+        m.win_rate * 100.0
+    );
+    println!(
+        "     fees     {:>9.2}         in market  {:>7.0}%",
+        m.fees,
+        m.time_in_market * 100.0
+    );
+    if m.gross_pnl.abs() > f64::EPSILON {
+        println!(
+            "                                costs      {:>7.0}% of gross",
+            m.cost_ratio * 100.0
+        );
+    }
+
+    let warnings = m.warnings();
+    if !warnings.is_empty() {
+        println!();
+        for w in warnings {
+            println!("  ⚠  {w}");
+        }
+    }
+    println!();
+    Ok(())
 }
 
 /// Platform data directory, per docs/config.md.

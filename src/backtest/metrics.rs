@@ -1,0 +1,169 @@
+//! Run metrics.
+//!
+//! `costs` deserves the same prominence as returns: a strategy whose edge is
+//! smaller than its transaction costs looks profitable in a naive backtest and
+//! loses money live. Reporting cost as a fraction of gross P&L makes that
+//! visible immediately rather than after three months of paper trading.
+
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+
+#[derive(Debug, Clone, Default)]
+pub struct Metrics {
+    pub bars: usize,
+    pub trades: usize,
+    pub starting_equity: f64,
+    pub ending_equity: f64,
+    pub total_return: f64,
+    pub max_drawdown: f64,
+    pub sharpe: f64,
+    pub fees: f64,
+    pub gross_pnl: f64,
+    /// Fees as a fraction of gross P&L. The number that reveals a thin edge.
+    pub cost_ratio: f64,
+    pub win_rate: f64,
+    pub time_in_market: f64,
+}
+
+impl Metrics {
+    /// `equity` is the mark-to-market curve, one point per bar.
+    pub fn compute(
+        equity: &[Decimal],
+        trades: usize,
+        wins: usize,
+        fees: Decimal,
+        bars_in_market: usize,
+        periods_per_year: f64,
+    ) -> Metrics {
+        let f = |d: Decimal| d.to_f64().unwrap_or(0.0);
+        let bars = equity.len();
+        if bars < 2 {
+            return Metrics {
+                bars,
+                trades,
+                ..Default::default()
+            };
+        }
+
+        let start = f(equity[0]);
+        let end = f(equity[bars - 1]);
+        let total_return = if start > 0.0 { end / start - 1.0 } else { 0.0 };
+
+        // Bar-to-bar returns, for Sharpe and drawdown.
+        let mut returns = Vec::with_capacity(bars - 1);
+        for w in equity.windows(2) {
+            let (a, b) = (f(w[0]), f(w[1]));
+            returns.push(if a > 0.0 { b / a - 1.0 } else { 0.0 });
+        }
+
+        let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+        let variance =
+            returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / returns.len() as f64;
+        let stddev = variance.sqrt();
+        let sharpe = if stddev > 0.0 {
+            mean / stddev * periods_per_year.sqrt()
+        } else {
+            0.0
+        };
+
+        // Peak-to-trough, the worst it ever felt.
+        let (mut peak, mut max_dd) = (f(equity[0]), 0.0f64);
+        for e in equity.iter().map(|d| f(*d)) {
+            peak = peak.max(e);
+            if peak > 0.0 {
+                max_dd = max_dd.max((peak - e) / peak);
+            }
+        }
+
+        let fees = f(fees);
+        let gross_pnl = end - start + fees;
+        Metrics {
+            bars,
+            trades,
+            starting_equity: start,
+            ending_equity: end,
+            total_return,
+            max_drawdown: max_dd,
+            sharpe,
+            fees,
+            gross_pnl,
+            cost_ratio: if gross_pnl.abs() > f64::EPSILON {
+                fees / gross_pnl.abs()
+            } else {
+                0.0
+            },
+            win_rate: if trades > 0 {
+                wins as f64 / trades as f64
+            } else {
+                0.0
+            },
+            time_in_market: bars_in_market as f64 / bars as f64,
+        }
+    }
+
+    /// Warnings the tool volunteers. Knowing a result is untrustworthy and not
+    /// saying so is how a backtest produces confidence instead of caution.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.cost_ratio > 0.15 {
+            w.push(format!(
+                "costs are {:.0}% of gross P&L — the edge is thin relative to fees",
+                self.cost_ratio * 100.0
+            ));
+        }
+        if self.trades < 30 {
+            w.push(format!(
+                "only {} trades — not statistically meaningful",
+                self.trades
+            ));
+        }
+        if self.trades == 0 {
+            w.push("no trades: the strategy never fired over this range".into());
+        }
+        w
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_flat_curve_has_no_return_and_no_drawdown() {
+        let m = Metrics::compute(&[dec!(100); 10], 0, 0, dec!(0), 0, 8760.0);
+        assert_eq!(m.total_return, 0.0);
+        assert_eq!(m.max_drawdown, 0.0);
+        assert_eq!(m.sharpe, 0.0);
+    }
+
+    #[test]
+    fn drawdown_is_peak_to_trough() {
+        let eq = vec![dec!(100), dec!(120), dec!(90), dec!(110)];
+        let m = Metrics::compute(&eq, 0, 0, dec!(0), 0, 8760.0);
+        assert!((m.max_drawdown - 0.25).abs() < 1e-9, "120 -> 90 is 25%");
+    }
+
+    #[test]
+    fn total_return_is_end_over_start() {
+        let eq = vec![dec!(100), dec!(150)];
+        let m = Metrics::compute(&eq, 0, 0, dec!(0), 0, 8760.0);
+        assert!((m.total_return - 0.5).abs() < 1e-9);
+    }
+
+    /// The metric that reveals a strategy eaten by its own costs.
+    #[test]
+    fn cost_ratio_exposes_a_thin_edge() {
+        // Net +10 after paying 90 in fees: gross was 100, so costs are 90%.
+        let eq = vec![dec!(1000), dec!(1010)];
+        let m = Metrics::compute(&eq, 50, 25, dec!(90), 0, 8760.0);
+        assert!((m.cost_ratio - 0.9).abs() < 1e-9);
+        assert!(m.warnings().iter().any(|w| w.contains("costs are")));
+    }
+
+    #[test]
+    fn a_zero_trade_run_warns_loudly() {
+        let m = Metrics::compute(&[dec!(100); 10], 0, 0, dec!(0), 0, 8760.0);
+        assert!(m.warnings().iter().any(|w| w.contains("no trades")));
+    }
+}

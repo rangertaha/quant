@@ -3,6 +3,9 @@
 //! See `docs/` for the design. Module layout and the dependency rule are in
 //! docs/architecture.md#layout.
 
+pub mod backtest;
 pub mod core;
 pub mod data;
+pub mod engine;
+pub mod strategy;
 pub mod venues;

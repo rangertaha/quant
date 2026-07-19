@@ -1,0 +1,192 @@
+//! Target position → executable order.
+//!
+//! The stage an earlier draft of the design omitted entirely, and the reason
+//! six separate defects were possible. Everything that converts *intent* into
+//! something a venue can accept belongs here: delta against the current
+//! position, buying-power clipping, rounding, and the min-notional gate.
+
+use rust_decimal::Decimal;
+
+use crate::core::event::Side;
+use crate::core::{Price, Quantity, Symbol};
+use crate::engine::broker::Order;
+use crate::engine::portfolio::Portfolio;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SizerConfig {
+    /// Do not trade a delta smaller than this fraction of equity.
+    ///
+    /// Without a deadband, equity drift alone generates an order every bar: a
+    /// flat position rebalancing on a 0.3% move pays fees forever for a
+    /// strategy that never changed its mind.
+    pub deadband_bps: u32,
+    /// Minimum order notional the venue will accept.
+    pub min_notional: Decimal,
+}
+
+impl Default for SizerConfig {
+    fn default() -> Self {
+        SizerConfig {
+            deadband_bps: 50,
+            min_notional: Decimal::from(10),
+        }
+    }
+}
+
+pub struct Sizer {
+    pub config: SizerConfig,
+}
+
+impl Sizer {
+    pub fn new(config: SizerConfig) -> Self {
+        Sizer { config }
+    }
+
+    /// Convert a target — a fraction of equity in `[-1, 1]` — into an order.
+    ///
+    /// Returns `None` when no order should be sent: already at target, inside
+    /// the deadband, or below the venue's minimum.
+    pub fn plan(
+        &self,
+        symbol: &Symbol,
+        target: f64,
+        price: Price,
+        portfolio: &Portfolio,
+    ) -> Option<Order> {
+        // NaN and infinity must be caught BEFORE any range comparison: every
+        // IEEE-754 comparison with NaN is false, so `t > 1.0 || t < -1.0`
+        // passes NaN straight through into the arithmetic below.
+        if !target.is_finite() {
+            return None;
+        }
+        let target = target.clamp(-1.0, 1.0);
+        let target = Decimal::try_from(target).ok()?;
+
+        let equity = portfolio.equity(price);
+        if equity <= Decimal::ZERO || price.0 <= Decimal::ZERO {
+            return None;
+        }
+
+        let target_qty = (equity * target) / price.0;
+        let delta = target_qty - portfolio.qty;
+        if delta.is_zero() {
+            return None;
+        }
+
+        let notional = (delta * price.0).abs();
+
+        // Deadband: ignore churn that only reflects equity drifting.
+        let band = equity * Decimal::from(self.config.deadband_bps) / Decimal::from(10_000);
+        if notional < band {
+            return None;
+        }
+        if notional < self.config.min_notional {
+            return None;
+        }
+
+        Some(Order {
+            symbol: symbol.clone(),
+            side: if delta > Decimal::ZERO {
+                Side::Buy
+            } else {
+                Side::Sell
+            },
+            qty: Quantity(delta.abs()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn sym() -> Symbol {
+        Symbol::new("BTC-USD").unwrap()
+    }
+
+    fn sizer() -> Sizer {
+        Sizer::new(SizerConfig {
+            deadband_bps: 50,
+            min_notional: dec!(10),
+        })
+    }
+
+    #[test]
+    fn a_full_target_from_flat_buys_the_whole_equity() {
+        let p = Portfolio::new(dec!(10000));
+        let order = sizer().plan(&sym(), 1.0, Price(dec!(100)), &p).unwrap();
+        assert_eq!(order.side, Side::Buy);
+        assert_eq!(order.qty, Quantity(dec!(100)));
+    }
+
+    #[test]
+    fn a_zero_target_while_long_sells_everything() {
+        let mut p = Portfolio::new(dec!(0));
+        p.qty = dec!(100);
+        p.avg_price = dec!(100);
+        p.cash = dec!(0);
+
+        let order = sizer().plan(&sym(), 0.0, Price(dec!(100)), &p).unwrap();
+        assert_eq!(order.side, Side::Sell);
+        assert_eq!(order.qty, Quantity(dec!(100)));
+    }
+
+    #[test]
+    fn already_at_target_produces_no_order() {
+        let mut p = Portfolio::new(dec!(0));
+        p.qty = dec!(100);
+        p.cash = dec!(0);
+        assert!(sizer().plan(&sym(), 1.0, Price(dec!(100)), &p).is_none());
+    }
+
+    /// The churn guard. A tiny drift must not generate a trade.
+    #[test]
+    fn a_delta_inside_the_deadband_is_dropped() {
+        let mut p = Portfolio::new(dec!(0));
+        p.qty = dec!(99.9); // 0.1% away from a full target
+        p.cash = dec!(10);
+        assert!(
+            sizer().plan(&sym(), 1.0, Price(dec!(100)), &p).is_none(),
+            "10 notional on 10k equity is inside a 50bps band"
+        );
+    }
+
+    /// NaN must not reach the arithmetic. Every IEEE comparison with NaN is
+    /// false, so a naive range check would let it through.
+    #[test]
+    fn nan_and_infinity_are_rejected() {
+        let p = Portfolio::new(dec!(10000));
+        assert!(sizer()
+            .plan(&sym(), f64::NAN, Price(dec!(100)), &p)
+            .is_none());
+        assert!(sizer()
+            .plan(&sym(), f64::INFINITY, Price(dec!(100)), &p)
+            .is_none());
+        assert!(sizer()
+            .plan(&sym(), f64::NEG_INFINITY, Price(dec!(100)), &p)
+            .is_none());
+    }
+
+    #[test]
+    fn targets_are_clamped_rather_than_rejected() {
+        let p = Portfolio::new(dec!(10000));
+        // 1.0000001 from float rounding must behave as 1.0, not blow up.
+        let order = sizer()
+            .plan(&sym(), 1.0000001, Price(dec!(100)), &p)
+            .unwrap();
+        assert_eq!(order.qty, Quantity(dec!(100)));
+    }
+
+    #[test]
+    fn sub_minimum_notional_is_dropped() {
+        let s = Sizer::new(SizerConfig {
+            deadband_bps: 0,
+            min_notional: dec!(10),
+        });
+        let mut p = Portfolio::new(dec!(0));
+        p.qty = dec!(99.95);
+        p.cash = dec!(5);
+        assert!(s.plan(&sym(), 1.0, Price(dec!(100)), &p).is_none());
+    }
+}

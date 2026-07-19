@@ -4,6 +4,7 @@
 //! see docs/architecture.md#the-dependency-rule.
 
 pub mod error;
+pub mod event;
 pub mod types;
 
 pub use error::{Error, Result};
