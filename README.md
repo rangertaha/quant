@@ -5,10 +5,11 @@
 > An event-driven algorithmic trading system in Rust. Bots are sandboxed Rhai
 > scripts. One process, zero required services.
 
-> **Status: M0–M5 implemented, M6 in dry-run.** Backtesting, Rhai bots, paper
-> trading on a live feed, the risk gate, and the control plane all run today.
-> Live order submission does **not** — the Coinbase broker signs, arms, and
-> refuses at the last step by design ([roadmap](docs/roadmap.md)).
+> **Status: M0–M6 built (dry-run), M7 mostly landed.** Backtesting, Rhai bots,
+> point-in-time signals, a second venue (Kraken), background jobs, the risk gate,
+> and the control plane all run today. Live order submission does **not** — the
+> Coinbase broker signs, arms, and refuses at the last step by design
+> ([roadmap](docs/roadmap.md)).
 >
 > `docs/` began as a specification and parts of it still describe the intended
 > surface rather than the built one. Each document says which it is; ["What
@@ -30,12 +31,31 @@ limits, and only then routed to a venue.
 Swapping the clock and the broker turns the same program into a backtester, a
 paper trader, or a live trader, with no change to bot code.
 
+```mermaid
+flowchart LR
+    subgraph edges["pluggable edges"]
+        direction TB
+        DS["DataSource<br/>coinbase · kraken"]
+        SS["SignalSource"]
+        BOT["Bot (*.rhai)"]
+    end
+    subgraph core["fixed core — single thread"]
+        direction LR
+        L["event loop"] --> AL["allocator"] --> SZ["sizer"] --> RG{{"RISK GATE"}} --> EX["execution"]
+    end
+    DS --> L
+    SS --> L
+    BOT --> L
+    EX --> BR["Broker<br/>simulated · paper · coinbase"]
 ```
-  DataSource ──┐                                    ┌── Broker
-  SignalSource ┤   event loop → bots → allocator    │   simulated
-  Indicator ───┤   → sizer → RISK GATE → execution ─┤   paper
-  Bot (*.rhai) ┘        (single thread)             └   coinbase
-```
+
+Same core, three modes — you swap exactly two components:
+
+| Mode | Clock | Broker |
+|---|---|---|
+| **backtest** | `TestClock` (historical) | `SimulatedBroker` |
+| **paper** | `LiveClock` | `PaperBroker` (real prices, sim fills) |
+| **live** | `LiveClock` | `CoinbaseBroker` (dry-run today) |
 
 ## Design principles
 
@@ -49,11 +69,12 @@ paper trader, or a live trader, with no change to bot code.
 
 Principles 1, 2, 3 and 7 are enforced by tests today — including a parity check
 that the SQL and live forms of an indicator agree bit-for-bit, and one that
-replayed ticks produce an identical decision sequence. Principles 4 and 5 are
-**not yet wired in**: the event log exists and is tested, but no runnable
-command appends to it, so the diagram above describes the target loop rather
-than the one that runs. [architecture](docs/architecture.md#where-the-code-differs)
-tracks the gap.
+replayed ticks produce an identical decision sequence. Signals became first-class
+events in the running loop with M7, so principle 4 is now live for signals
+(commands still route through the API). Principle 5 is the standing gap: the
+append-only log exists and is tested, but no runnable command appends to it yet,
+so restart-from-log replay is not reachable.
+[architecture](docs/architecture.md#where-the-code-differs) tracks it.
 
 ## Quickstart
 
@@ -84,8 +105,8 @@ trading — is in **[docs/quickstart.md](docs/quickstart.md)**.
 ## What runs today
 
 ```bash
-# data — fetch, inspect, and query the catalogue with SQL
-quant backfill run BTC-USD --tf 1h --from 2y
+# data — fetch from either venue, inspect, query the catalogue with SQL
+quant backfill run BTC-USD --tf 1h --from 2y --venue coinbase   # or --venue kraken
 quant backfill verify
 quant backfill bars --sql "select * from bars where close > 60000 limit 10"
 
@@ -99,11 +120,15 @@ quant paper BTC-USD --bot strategies/btc_sma.rhai --record ticks.jsonl
 # prove backtest and live make the SAME decisions from the same ticks
 quant verify-parity --ticks ticks.jsonl --bot strategies/btc_sma.rhai
 
-# control plane: supervises many bots, exposes commands and secrets
-quant serve --bind 127.0.0.1:8088 --bot btc=strategies/btc_sma.rhai:0.4
+# control plane: supervises many bots, feeds them external signals,
+# exposes commands, secrets, and background jobs (POST /jobs)
+quant serve --bind 127.0.0.1:8088 \
+            --bot btc=strategies/btc_sma.rhai:0.4 \
+            --signal-source strategies/signals/funding_rate.toml
 ```
 
-`--from` accepts absolute dates and relative offsets (`2y`, `30d`).
+`--from` accepts absolute dates and relative offsets (`2y`, `30d`). `--venue`
+selects the data source (`coinbase` or `kraken`).
 
 Live trading is **not** reachable from the CLI. The Coinbase broker exists and
 is fully disarmed; see [security](docs/security.md#arming-gates).
@@ -133,36 +158,40 @@ fn on_bar(ctx) {
 
 A script cannot place an order, size a position, name a broker, or reach the
 network, disk, or credentials — so a bad script is a bad trade, never a blown
-account. Two runnable examples are in [`strategies/`](strategies/); the full
-API is in [bots](docs/bots.md).
+account. Bots can also `subscribe` to external signals and `publish` their own
+(`ctx.signal(name)` / `ctx.publish(name, value)`), with a one-bar visibility lag
+that makes lookahead unbuildable. Two runnable examples are in
+[`strategies/`](strategies/); the full API is in [bots](docs/bots.md).
 
 ## Documentation
 
-Start with [docs/index.md](docs/index.md), which marks each document as built,
-mixed, or design — several below still specify more than exists.
+[docs/index.md](docs/index.md) is the full map, grouped by task and marking each
+document **● built · ◐ mixed · ○ design**. Shortest path in:
+[quickstart](docs/quickstart.md) → [architecture](docs/architecture.md) →
+[bots](docs/bots.md).
 
-| Document | Covers |
-|---|---|
-| [quickstart](docs/quickstart.md) | Clone → backfill → backtest, with real captured output |
-| [architecture](docs/architecture.md) | Event loop, plugin ports, what is *not* pluggable |
-| [bots](docs/bots.md) | Rhai API, sleeves, netting, signals, commands |
-| [storage](docs/storage.md) | Parquet + SQLite + DataFusion, event sourcing |
-| [backtest](docs/backtest.md) | Fill model, portfolio backtest, validation |
-| [cli](docs/cli.md) | Command surface, UX conventions, exit codes |
-| [api](docs/api.md) | HTTP control plane |
-| [config](docs/config.md) | Locations, first run, plugin config loading |
-| [status-codes](docs/status-codes.md) | Lifecycles and the code catalogue |
-| [security](docs/security.md) | Credentials, risk tiers, the kill switch |
-| [ui](docs/ui.md) | Dashboard and Tauri app (Lightweight Charts) |
-| [testing](docs/testing.md) | Coverage policy, invariant catalogue, mutation testing |
-| [extending](docs/extending.md) | Recipes: adding a venue, indicator, risk check, job |
-| [rust](docs/rust.md) | Guided tour of the Rust patterns used |
-| [roadmap](docs/roadmap.md) | M0–M9, with explicit done-criteria |
-| [contributing](CONTRIBUTING.md) | Build, the CI gate, the doc-status convention |
+| Document | Covers | |
+|---|---|---|
+| [quickstart](docs/quickstart.md) | Clone → backfill → backtest, with real captured output | ● |
+| [architecture](docs/architecture.md) | Event loop, the risk gate, plugin ports, parity | ◐ |
+| [bots](docs/bots.md) | Rhai API, sleeves, netting, signals | ◐ |
+| [storage](docs/storage.md) | Parquet + SQLite + DataFusion, event sourcing | ● |
+| [backtest](docs/backtest.md) | Fill model, portfolio backtest, validation | ● |
+| [cli](docs/cli.md) | Command surface, the ladder, exit codes | ◐ |
+| [api](docs/api.md) | HTTP control plane, jobs, secrets | ◐ |
+| [config](docs/config.md) | Locations, first run, conf.d signal sources | ○ |
+| [status-codes](docs/status-codes.md) | Lifecycles, severity, the code catalogue | ◐ |
+| [security](docs/security.md) | Credentials, arming gates, the kill switch | ◐ |
+| [ui](docs/ui.md) | Dashboard and Tauri app (Lightweight Charts) | ○ |
+| [testing](docs/testing.md) | Coverage policy, invariant catalogue, mutation testing | ◐ |
+| [extending](docs/extending.md) | Recipes: adding a venue, indicator, risk check, job | ◐ |
+| [rust](docs/rust.md) | Guided tour of the Rust patterns used | ● |
+| [roadmap](docs/roadmap.md) | M0–M9, done-criteria, and where each stands | ● |
+| [contributing](CONTRIBUTING.md) | Build, the CI gate, the doc-status convention | ● |
 
 ## Development
 
-A single crate, `quant`. 204 tests pass.
+A single crate, `quant`. 338 tests pass.
 
 ```bash
 make help          # list every target
