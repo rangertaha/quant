@@ -182,12 +182,24 @@ config-path: ## Print every resolved config and data location
 # ---------------------------------------------------------------------------
 
 .PHONY: clean
-clean: ## Remove build artifacts
+clean: ## Remove build artifacts (target/)
 	$(CARGO) clean
+
+.PHONY: docker-clean
+docker-clean: ## Prune dangling docker images and the build cache
+	docker image prune -af
+	docker builder prune -af
 
 .PHONY: clean-runs
 clean-runs: ## Delete local run artifacts (runs/)
 	rm -rf runs/
+
+.PHONY: reclaim
+reclaim: ## Free disk space: drop target/ and the Cargo download cache
+	$(CARGO) clean
+	rm -rf $${CARGO_HOME:-$$HOME/.cargo}/registry/cache/*
+	rm -rf $${CARGO_HOME:-$$HOME/.cargo}/registry/src/*
+	@df -h . | tail -1
 
 .PHONY: help
 help: ## Show this help
