@@ -15,6 +15,19 @@ pub trait Strategy: Send {
     /// Called once per closed bar. `None` means "no change".
     fn on_bar(&mut self, bar: &Bar) -> Option<f64>;
 
+    /// Called the instant a subscribed signal arrives, between bars, with the
+    /// triggering value handed in directly.
+    ///
+    /// This is the *immediate-reaction* path, and it deliberately sidesteps the
+    /// one-bar visibility lag that governs `ctx.signal` reads in `on_bar`: a bot
+    /// asked to react to a funding-rate spike wants this value now, not next
+    /// bar. Determinism is preserved because a signal event has a definite
+    /// `ts_available` in the total order — replay fires `on_signal` at the same
+    /// point live did. `None` means "no change"; the default is no reaction.
+    fn on_signal(&mut self, _name: &SignalName, _value: &SignalDatum) -> Option<f64> {
+        None
+    }
+
     // -- signals ----------------------------------------------------------
     //
     // Default no-ops so a strategy that reads no signals — the hardcoded Rust

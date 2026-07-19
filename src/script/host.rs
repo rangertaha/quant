@@ -71,6 +71,10 @@ pub struct RhaiBot {
     config: BotConfig,
     indicators: BTreeMap<String, Box<dyn Indicator>>,
     last_target: Option<f64>,
+    /// Whether the script defines `on_signal(ctx, sig)`. Cached at compile so a
+    /// signal arrival does not pay a function lookup on every value when most
+    /// bots do not react immediately.
+    has_on_signal: bool,
     /// The value of each subscribed signal, as the host staged it for the
     /// current bar. Read by `ctx.signal(name)`. A signal not present here reads
     /// as `()` — see `signal_or` for the safe-default idiom.
@@ -174,6 +178,13 @@ impl RhaiBot {
             )));
         }
 
+        // `on_signal(ctx, sig)` is optional. A bot that subscribes to a signal
+        // but defines no `on_signal` still reads it via `ctx.signal` in on_bar;
+        // `on_signal` only adds the immediate-reaction path.
+        let has_on_signal = ast
+            .iter_functions()
+            .any(|f| f.name == "on_signal" && f.params.len() == 2);
+
         Ok(RhaiBot {
             name: name.into(),
             engine,
@@ -181,6 +192,7 @@ impl RhaiBot {
             config,
             indicators,
             last_target: None,
+            has_on_signal,
             current_signals,
             published,
         })
@@ -324,6 +336,27 @@ impl RhaiBot {
     pub fn config(&self) -> &BotConfig {
         &self.config
     }
+
+    /// Turn a handler's return value into a validated target, or `None`.
+    ///
+    /// Shared by `on_bar` and `on_signal` so both apply the identical guards: a
+    /// non-`float` return is "no change"; a non-finite target is refused (NaN
+    /// fails every range comparison, so a clamp alone would pass it through);
+    /// the result is clamped to `[-1, 1]`; and an unchanged target emits nothing,
+    /// so an idle handler does not churn orders.
+    fn finalize_target(&mut self, result: Dynamic) -> Option<f64> {
+        let target = result.as_float().ok()?;
+        if !target.is_finite() {
+            tracing::warn!(bot = %self.name, "SCRIPT.BAD_TARGET: non-finite target");
+            return None;
+        }
+        let target = target.clamp(-1.0, 1.0);
+        if self.last_target == Some(target) {
+            return None;
+        }
+        self.last_target = Some(target);
+        Some(target)
+    }
 }
 
 /// Parse a compact duration like `30s`, `5m`, `2h`, `1d`.
@@ -455,22 +488,37 @@ impl Strategy for RhaiBot {
             })
             .ok()?;
 
-        // A script returning nothing means "no change".
-        let target = result.as_float().ok()?;
+        self.finalize_target(result)
+    }
 
-        // NaN before any range check: every IEEE-754 comparison with NaN is
-        // false, so a range test alone would pass it straight through.
-        if !target.is_finite() {
-            tracing::warn!(bot = %self.name, "SCRIPT.BAD_TARGET: non-finite target");
+    fn on_signal(&mut self, name: &SignalName, value: &SignalDatum) -> Option<f64> {
+        if !self.has_on_signal {
             return None;
         }
-        let target = target.clamp(-1.0, 1.0);
 
-        if self.last_target == Some(target) {
-            return None;
-        }
-        self.last_target = Some(target);
-        Some(target)
+        // The triggering value, handed to the script as `sig`. Unlike `on_bar`,
+        // no indicators are recomputed — a signal arrival is not a bar, and a
+        // bot reacting to it acts on the value plus whatever `ctx.signal` reads.
+        let mut sig = Map::new();
+        sig.insert("name".into(), name.as_str().into());
+        sig.insert(
+            "value".into(),
+            match value {
+                SignalDatum::Float(v) => Dynamic::from_float(*v),
+                SignalDatum::Text(s) => s.clone().into(),
+            },
+        );
+
+        let mut scope = Scope::new();
+        let result: Dynamic = self
+            .engine
+            .call_fn(&mut scope, &self.ast, "on_signal", (Map::new(), sig))
+            .map_err(|e| {
+                tracing::warn!(bot = %self.name, "SCRIPT.RUNTIME_ERROR: {e}");
+            })
+            .ok()?;
+
+        self.finalize_target(result)
     }
 }
 
@@ -782,6 +830,89 @@ mod tests {
         let mut bot = RhaiBot::compile("t", src).unwrap();
         bot.on_bar(&bar(100.0, 0));
         assert_eq!(bot.drain_published()[0].1, SignalDatum::Float(42.0));
+    }
+
+    // -- on_signal ---------------------------------------------------------
+
+    fn name(s: &str) -> SignalName {
+        SignalName::new(s).unwrap()
+    }
+
+    /// The documented immediate-reaction shape: react to the value in `sig`.
+    #[test]
+    fn on_signal_reacts_to_the_triggering_value() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, subscribe: ["funding_rate"] } }
+            fn on_bar(ctx) { 1.0 }
+            fn on_signal(ctx, sig) {
+                if sig.name == "funding_rate" && sig.value > 0.01 { 0.0 }
+            }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+
+        // Below the threshold: the handler returns () — no change.
+        assert_eq!(
+            bot.on_signal(&name("funding_rate"), &SignalDatum::Float(0.005)),
+            None
+        );
+        // Above it: flatten.
+        assert_eq!(
+            bot.on_signal(&name("funding_rate"), &SignalDatum::Float(0.02)),
+            Some(0.0)
+        );
+    }
+
+    /// A bot with no `on_signal` handler never reacts, even if it subscribes.
+    #[test]
+    fn a_bot_without_on_signal_does_not_react() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, subscribe: ["funding_rate"] } }
+            fn on_bar(ctx) { 1.0 }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        assert_eq!(
+            bot.on_signal(&name("funding_rate"), &SignalDatum::Float(0.02)),
+            None
+        );
+    }
+
+    /// on_signal can read a text value and other signals via `ctx.signal`.
+    #[test]
+    fn on_signal_reads_a_text_value() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, subscribe: ["regime"] } }
+            fn on_bar(ctx) { 1.0 }
+            fn on_signal(ctx, sig) {
+                if sig.value == "risk_off" { 0.0 } else { 1.0 }
+            }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        assert_eq!(
+            bot.on_signal(&name("regime"), &SignalDatum::Text("risk_off".into())),
+            Some(0.0)
+        );
+    }
+
+    /// on_signal shares on_bar's target guards: a change from the last target,
+    /// and a clamp.
+    #[test]
+    fn on_signal_targets_are_clamped_and_deduped() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) }, subscribe: ["x"] } }
+            fn on_bar(ctx) { 1.0 }
+            fn on_signal(ctx, sig) { 42.0 }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        assert_eq!(
+            bot.on_signal(&name("x"), &SignalDatum::Float(1.0)),
+            Some(1.0),
+            "clamped"
+        );
+        assert_eq!(
+            bot.on_signal(&name("x"), &SignalDatum::Float(1.0)),
+            None,
+            "unchanged target emits nothing"
+        );
     }
 
     #[test]

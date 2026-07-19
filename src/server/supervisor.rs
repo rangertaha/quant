@@ -6,8 +6,6 @@
 //! concentrate the whole account in one instrument — per-bot limits do not
 //! compose.
 
-use std::collections::BTreeMap;
-
 use rust_decimal::Decimal;
 
 use crate::core::signal::{SignalDatum, SignalName, SignalValue};
@@ -126,17 +124,17 @@ impl Supervisor {
         self.registry.register_specs(source, specs)
     }
 
-    /// Ingest one externally-produced signal value into the book.
+    /// Check a value against the registry: the name is known and its type
+    /// matches the declared spec.
     ///
-    /// Refused if no source registered the name or the value's type disagrees
-    /// with the spec — the same gate `collect` applies, here so an out-of-band
-    /// feed cannot smuggle in an unknown or mistyped signal.
-    pub fn observe_signal(&mut self, value: SignalValue) -> Result<()> {
+    /// Exposed so a caller can decide whether to record a value *without*
+    /// observing it twice — the same gate `observe_signal` applies internally.
+    pub fn validate_signal(&self, value: &SignalValue) -> Result<()> {
         let spec = self
             .registry
             .spec(&value.name)
             .ok_or_else(|| crate::core::Error::UnknownSignal(value.name.to_string()))?;
-        if !spec.accepts(&value) {
+        if !spec.accepts(value) {
             return Err(crate::core::Error::BadSignalValue {
                 name: value.name.to_string(),
                 reason: format!(
@@ -146,6 +144,16 @@ impl Supervisor {
                 ),
             });
         }
+        Ok(())
+    }
+
+    /// Ingest one externally-produced signal value into the book.
+    ///
+    /// Refused if no source registered the name or the value's type disagrees
+    /// with the spec, so an out-of-band feed cannot smuggle in an unknown or
+    /// mistyped signal.
+    pub fn observe_signal(&mut self, value: SignalValue) -> Result<()> {
+        self.validate_signal(&value)?;
         self.book.observe(value);
         Ok(())
     }
@@ -229,7 +237,6 @@ impl Supervisor {
 
         // Targets first, scaled by sleeve.
         let mut proposed: Vec<(String, Order)> = Vec::new();
-        let mut order_index: BTreeMap<String, usize> = BTreeMap::new();
 
         let mut names: Vec<usize> = (0..self.bots.len()).collect();
         names.sort_by_key(|&i| self.bots[i].name.clone());
@@ -251,30 +258,9 @@ impl Supervisor {
             let Some(target) = self.bots[i].strategy.on_bar(bar) else {
                 continue;
             };
-            let bot = &mut self.bots[i];
-            bot.last_target = Some(target);
-
-            // A bot's target is a fraction of ITS OWN sleeve.
-            let sleeve = self.allocator.sleeve(&bot.name);
-            let scaled = Decimal::try_from(target).unwrap_or_default() * sleeve;
-            let sleeve_equity = self.equity * sleeve;
-
-            let mut book =
-                crate::engine::Portfolio::new(sleeve_equity - bot.position * bar.close.0);
-            book.qty = bot.position;
-
-            let within_sleeve = if sleeve.is_zero() {
-                0.0
-            } else {
-                (scaled / sleeve).try_into().unwrap_or(0.0)
-            };
-
-            if let Some(order) =
-                self.sizer
-                    .plan(bar.venue, &bar.symbol, within_sleeve, bar.close, &book)
-            {
-                order_index.insert(bot.name.clone(), proposed.len());
-                proposed.push((bot.name.clone(), order));
+            self.bots[i].last_target = Some(target);
+            if let Some(order) = self.size_target(i, target, bar.venue, &bar.symbol, bar.close) {
+                proposed.push((self.bots[i].name.clone(), order));
             }
         }
 
@@ -285,8 +271,94 @@ impl Supervisor {
             self.drain_bot_publications(i, bar, &mut out);
         }
 
-        // One risk pass over the batch, with provisional state mutating between
-        // orders so two bots cannot stack past a shared cap.
+        self.realize(proposed, bar.close.0, &mut out);
+        out
+    }
+
+    /// React to a signal the instant it arrives, at `price`.
+    ///
+    /// The immediate path. Each running bot subscribed to the signal has its
+    /// `on_signal(ctx, sig)` handler fired with the value directly — a bot that
+    /// defines no such handler does nothing (the trait default). Any target it
+    /// returns is sized and risk-gated exactly as a bar's would be, so an
+    /// immediate reaction can never bypass the sleeve bounds or the gate.
+    ///
+    /// The value is also observed into the book, so a later `on_bar` sees it
+    /// through the usual visibility lag. Bots iterate in the same fixed name
+    /// order as `on_bar`, so the outcome is independent of registration order.
+    pub fn on_signal(&mut self, value: &SignalValue, price: Price) -> Tick {
+        let mut out = Tick::default();
+
+        // Validate and record into the book. An invalid value (unknown name,
+        // wrong type) reaches no bot and produces no orders.
+        if self.observe_signal(value.clone()).is_err() {
+            return out;
+        }
+
+        let mut names: Vec<usize> = (0..self.bots.len()).collect();
+        names.sort_by_key(|&i| self.bots[i].name.clone());
+
+        let mut proposed: Vec<(String, Order)> = Vec::new();
+        for i in names {
+            if self.bots[i].state != BotState::Running
+                || !self.bots[i].strategy.subscriptions().contains(&value.name)
+            {
+                continue;
+            }
+            // Stage the triggering value so `ctx.signal(name)` inside the
+            // handler returns it immediately — the whole point of on_signal is
+            // to act on this value now, not next bar.
+            self.bots[i].strategy.set_signal(&value.name, &value.value);
+            let Some(target) = self.bots[i].strategy.on_signal(&value.name, &value.value) else {
+                continue;
+            };
+            self.bots[i].last_target = Some(target);
+            let venue = self.bots[i].venue;
+            let symbol = self.bots[i].instrument.clone();
+            if let Some(order) = self.size_target(i, target, venue, &symbol, price) {
+                proposed.push((self.bots[i].name.clone(), order));
+            }
+        }
+
+        self.realize(proposed, price.0, &mut out);
+        out
+    }
+
+    /// Size bot `i`'s target into an order at `price`, or `None` if no trade is
+    /// needed. A target is a fraction of the bot's OWN sleeve — the conversion
+    /// to sleeve-relative terms is what keeps one bot's sizing independent of
+    /// the others'.
+    fn size_target(
+        &self,
+        i: usize,
+        target: f64,
+        venue: Venue,
+        symbol: &Symbol,
+        price: Price,
+    ) -> Option<Order> {
+        let bot = &self.bots[i];
+        let sleeve = self.allocator.sleeve(&bot.name);
+        let scaled = Decimal::try_from(target).unwrap_or_default() * sleeve;
+        let sleeve_equity = self.equity * sleeve;
+
+        let mut book = crate::engine::Portfolio::new(sleeve_equity - bot.position * price.0);
+        book.qty = bot.position;
+
+        let within_sleeve = if sleeve.is_zero() {
+            0.0
+        } else {
+            (scaled / sleeve).try_into().unwrap_or(0.0)
+        };
+        self.sizer.plan(venue, symbol, within_sleeve, price, &book)
+    }
+
+    /// Run a batch of proposed orders through the risk gate at `price`, sorting
+    /// the verdicts into allowed orders and rejections on `out`.
+    ///
+    /// One pass over the whole batch, with provisional state mutating between
+    /// orders so two bots cannot stack past a shared cap — the reason risk is
+    /// portfolio-level and not per-bot.
+    fn realize(&mut self, proposed: Vec<(String, Order)>, price: Decimal, out: &mut Tick) {
         let mut state = ProvisionalState {
             equity: self.equity,
             day_start_equity: self.equity,
@@ -297,23 +369,19 @@ impl Supervisor {
             *state
                 .exposure
                 .entry(bot.instrument.as_str().to_string())
-                .or_default() += bot.position * bar.close.0;
+                .or_default() += bot.position * price;
         }
 
-        let batch: Vec<(Order, Decimal)> = proposed
-            .iter()
-            .map(|(_, o)| (o.clone(), bar.close.0))
-            .collect();
+        let batch: Vec<(Order, Decimal)> =
+            proposed.iter().map(|(_, o)| (o.clone(), price)).collect();
         let verdicts = self.gate.evaluate(&batch, &mut state);
 
         for ((name, order), verdict) in proposed.into_iter().zip(verdicts) {
             match verdict {
-                Verdict::Allow => out.orders.push((name, order)),
+                Verdict::Allow | Verdict::Reduce(_) => out.orders.push((name, order)),
                 Verdict::Reject(code) => out.rejections.push((name, code)),
-                Verdict::Reduce(_) => out.orders.push((name, order)),
             }
         }
-        out
     }
 
     /// Apply a fill to the originating bot's book.

@@ -528,3 +528,105 @@ fn an_unregistered_external_signal_is_refused() {
     let err = s.observe_signal(stray).expect_err("must refuse");
     assert_eq!(err.code(), "VALIDATION.UNKNOWN_SIGNAL");
 }
+
+// ---------------------------------------------------------------------------
+// on_signal — immediate reaction
+// ---------------------------------------------------------------------------
+
+/// A bot that flattens the instant funding goes above a threshold, without
+/// waiting for a bar.
+fn funding_reactive() -> &'static str {
+    r#"
+    fn config() { #{ instrument: "BTC-USD", timeframe: "1h",
+                     indicators: #{ a: sma(1) },
+                     subscribe: ["funding_rate"] } }
+    fn on_bar(ctx) { 1.0 }
+    fn on_signal(ctx, sig) {
+        if sig.name == "funding_rate" && sig.value > 0.01 { 0.0 }
+    }
+    "#
+}
+
+/// **on_signal produces orders through the same sizing and risk path as a
+/// bar.** A subscribed bot reacts to a signal arrival immediately, between bars.
+#[test]
+fn on_signal_reacts_immediately_and_is_risk_gated() {
+    let mut s = Supervisor::new(dec!(100000));
+    s.register_source_signals(
+        "feed",
+        &[SignalSpec::float("funding_rate", Duration::hours(8)).unwrap()],
+    )
+    .unwrap();
+    s.add(
+        BotHandle::new(
+            "react",
+            sym(),
+            Box::new(RhaiBot::compile("react", funding_reactive()).unwrap()),
+        ),
+        dec!(0.2),
+    )
+    .unwrap();
+
+    // Warm the bot long with a bar, and apply the fill so it holds a position
+    // to flatten (the supervisor decides; the runner fills, so we fill by hand).
+    s.on_bar(&bar(100.0, 0));
+    assert_eq!(s.get("react").unwrap().last_target, Some(1.0));
+    s.apply_fill("react", dec!(200));
+
+    // A low funding rate does not trip the handler — no change.
+    let low = SignalValue::immediate(
+        name("funding_rate"),
+        bar(100.0, 1).ts_close,
+        SignalDatum::Float(0.005),
+    )
+    .unwrap();
+    let tick = s.on_signal(&low, Price(dec!(100)));
+    assert!(tick.orders.is_empty(), "below threshold, no reaction");
+    assert_eq!(s.get("react").unwrap().last_target, Some(1.0));
+
+    // A spike trips it: the bot flattens immediately, and the order is real.
+    let spike = SignalValue::immediate(
+        name("funding_rate"),
+        bar(100.0, 2).ts_close,
+        SignalDatum::Float(0.02),
+    )
+    .unwrap();
+    let tick = s.on_signal(&spike, Price(dec!(100)));
+    assert_eq!(
+        s.get("react").unwrap().last_target,
+        Some(0.0),
+        "the funding spike flattened the bot between bars"
+    );
+    assert_eq!(tick.orders.len(), 1, "the reaction produced an order");
+}
+
+/// A bot not subscribed to the arriving signal is never fired.
+#[test]
+fn on_signal_only_fires_subscribed_bots() {
+    let mut s = Supervisor::new(dec!(100000));
+    s.register_source_signals(
+        "feed",
+        &[SignalSpec::float("funding_rate", Duration::hours(8)).unwrap()],
+    )
+    .unwrap();
+    // always_long subscribes to nothing.
+    s.add(
+        BotHandle::new(
+            "plain",
+            sym(),
+            Box::new(RhaiBot::compile("plain", always_long()).unwrap()),
+        ),
+        dec!(0.2),
+    )
+    .unwrap();
+
+    let spike = SignalValue::immediate(
+        name("funding_rate"),
+        bar(100.0, 0).ts_close,
+        SignalDatum::Float(0.02),
+    )
+    .unwrap();
+    let tick = s.on_signal(&spike, Price(dec!(100)));
+    assert!(tick.orders.is_empty(), "an unsubscribed bot never reacts");
+    assert_eq!(s.get("plain").unwrap().last_target, None);
+}

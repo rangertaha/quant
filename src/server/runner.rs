@@ -61,11 +61,33 @@ pub fn drive_bar(
         ..Default::default()
     };
 
-    for (bot, order) in tick.orders {
-        // Routed by the order's venue. An unconfigured venue errors rather
-        // than silently dropping — a dropped order is indistinguishable from a
-        // strategy that chose not to trade.
-        let fill = router.submit(&order, bar.close, now)?;
+    dispatch_orders(
+        supervisor,
+        router,
+        tick.orders,
+        bar.close,
+        now,
+        &mut outcome,
+    )?;
+    Ok(outcome)
+}
+
+/// Submit each allowed order to its venue and apply the fill to the bot.
+///
+/// Routed by the order's venue: an unconfigured venue ERRORS rather than
+/// silently dropping, because a dropped order is indistinguishable from a
+/// strategy that chose not to trade. Shared by the bar and signal paths so both
+/// execute identically.
+fn dispatch_orders(
+    supervisor: &mut Supervisor,
+    router: &mut BrokerRouter,
+    orders: Vec<(String, crate::engine::Order)>,
+    price: crate::core::Price,
+    now: chrono::DateTime<chrono::Utc>,
+    outcome: &mut BarOutcome,
+) -> Result<()> {
+    for (bot, order) in orders {
+        let fill = router.submit(&order, price, now)?;
         let signed = match fill.side {
             crate::core::event::Side::Buy => fill.qty.0,
             crate::core::event::Side::Sell => -fill.qty.0,
@@ -73,23 +95,29 @@ pub fn drive_bar(
         supervisor.apply_fill(&bot, signed);
         outcome.filled.push((bot, signed));
     }
-    Ok(outcome)
+    Ok(())
 }
 
-/// Poll external signal sources, record what they produced, and observe it into
-/// the supervisor.
+/// Poll external signal sources, react to each value, and record it.
 ///
-/// Called once per drained feed batch, before the bars are driven, so a fresh
-/// funding rate is in the book by the time a bot decides on the next bar. A
-/// value the supervisor refuses — unregistered name, wrong type — is logged and
-/// dropped, and only accepted values are persisted, so the history store never
-/// records something no bot could legitimately read.
-pub fn ingest_signals(
+/// The signal analogue of [`drive_bar`]: for every value a source produced, the
+/// supervisor's `on_signal` fires each subscribed bot's immediate-reaction
+/// handler, and any resulting orders are dispatched at `price` (the last known
+/// price — a signal arrives between bars, so there is no bar close to use).
+/// Accepted values are recorded forward; a value the supervisor refuses —
+/// unregistered name, wrong type — is logged and dropped, so the history store
+/// never holds a signal no bot could read.
+///
+/// Called before the bars are driven, so a value that arrived since the last
+/// tick is both acted on immediately and in the book for the next `on_bar`.
+pub fn drive_signals(
     supervisor: &mut Supervisor,
+    router: &mut BrokerRouter,
     sources: &mut [Box<dyn SignalSource>],
+    price: crate::core::Price,
     signals: Option<&SignalStore>,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
+) -> Result<BarOutcome> {
     let mut produced: Vec<SignalValue> = Vec::new();
     for source in sources.iter_mut() {
         match source.poll(now) {
@@ -98,13 +126,18 @@ pub fn ingest_signals(
         }
     }
 
+    let mut outcome = BarOutcome::default();
     let mut accepted = Vec::with_capacity(produced.len());
     for value in produced {
-        let name = value.name.clone();
-        match supervisor.observe_signal(value.clone()) {
-            Ok(()) => accepted.push(value),
-            Err(e) => tracing::warn!(signal = %name, "{}: dropping source signal", e.code()),
+        if let Err(e) = supervisor.validate_signal(&value) {
+            tracing::warn!(signal = %value.name, "{}: dropping source signal", e.code());
+            continue;
         }
+        // on_signal observes the value and fires the immediate handlers.
+        let tick = supervisor.on_signal(&value, price);
+        outcome.rejected.extend(tick.rejections);
+        dispatch_orders(supervisor, router, tick.orders, price, now, &mut outcome)?;
+        accepted.push(value);
     }
 
     if let Some(store) = signals {
@@ -112,14 +145,14 @@ pub fn ingest_signals(
             store.write(&accepted)?;
         }
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// Subscribe once and drive the supervisor until the feed closes.
 ///
 /// `signals`, when given, records bot publications forward so their history
 /// accrues live — the same store a later backtest reads point-in-time.
-/// `sources` are external signal feeds (see [`ingest_signals`]); their
+/// `sources` are external signal feeds (see [`drive_signals`]); their
 /// producers run on their own tasks and hand values over channels drained here.
 pub async fn run(
     state: Arc<Mutex<Supervisor>>,
@@ -151,13 +184,27 @@ pub async fn run(
         *last_price.lock().expect("price lock") = tick.price.0;
         ticks.push(tick);
 
-        // Drain external signal feeds before deciding, so a value that arrived
-        // since the last tick is in the book by the time a bot reads it. Done
-        // under one lock, separate from the per-bar loop below.
+        // React to external signals before deciding on bars, so a value that
+        // arrived since the last tick is acted on immediately and is in the book
+        // for the next `on_bar`. Priced at the last trade — a signal arrives
+        // between bars, so there is no bar close to size against.
         if !sources.is_empty() {
+            let price = crate::core::Price(*last_price.lock().expect("price lock"));
             let mut sup = state.lock().expect("supervisor lock");
-            if let Err(e) = ingest_signals(&mut sup, &mut sources, signals.as_ref(), clock.now()) {
-                tracing::error!("signal ingest failed: {e}");
+            match drive_signals(
+                &mut sup,
+                &mut router,
+                &mut sources,
+                price,
+                signals.as_ref(),
+                clock.now(),
+            ) {
+                Ok(outcome) => {
+                    for (bot, qty) in &outcome.filled {
+                        tracing::info!(bot = %bot, qty = %qty, "signal fill");
+                    }
+                }
+                Err(e) => tracing::error!("signal drive failed: {e}"),
             }
         }
 
@@ -435,8 +482,17 @@ mod tests {
             specs: vec![SignalSpec::float("funding_rate", Duration::hours(8)).unwrap()],
             value: Some(value),
         })];
+        let mut broker = router_with_sim();
 
-        ingest_signals(&mut sup, &mut sources, Some(&store), Utc::now()).unwrap();
+        drive_signals(
+            &mut sup,
+            &mut broker,
+            &mut sources,
+            Price(dec!(100)),
+            Some(&store),
+            Utc::now(),
+        )
+        .unwrap();
 
         // Observed into the book...
         assert!(sup.peek_signal(&name).is_some(), "value is in the book");
@@ -463,8 +519,17 @@ mod tests {
             specs: vec![SignalSpec::float("funding_rate", Duration::hours(8)).unwrap()],
             value: Some(value),
         })];
+        let mut broker = router_with_sim();
 
-        ingest_signals(&mut sup, &mut sources, Some(&store), Utc::now()).unwrap();
+        drive_signals(
+            &mut sup,
+            &mut broker,
+            &mut sources,
+            Price(dec!(100)),
+            Some(&store),
+            Utc::now(),
+        )
+        .unwrap();
         assert!(
             sup.peek_signal(&name).is_none(),
             "unregistered value refused"
@@ -473,7 +538,7 @@ mod tests {
     }
 
     /// **End to end through the channel adapter.** A producer sends a value over
-    /// a channel; `ingest_signals` drains the `ChannelSignalSource`, observes it,
+    /// a channel; `drive_signals` drains the `ChannelSignalSource`, observes it,
     /// and a subscribed bot reads it on the next bar — the exact path a deploy's
     /// HTTP source config produces.
     #[tokio::test]
@@ -521,7 +586,15 @@ mod tests {
         .unwrap();
 
         // Bar 0: value ingested but not yet visible (the one-bar lag).
-        ingest_signals(&mut sup, &mut sources, None, Utc::now()).unwrap();
+        drive_signals(
+            &mut sup,
+            &mut broker,
+            &mut sources,
+            Price(dec!(100)),
+            None,
+            Utc::now(),
+        )
+        .unwrap();
         drive_bar(&mut sup, &mut broker, &b0, Utc::now(), None).unwrap();
         assert_eq!(sup.get("con").unwrap().last_target, Some(1.0));
 
