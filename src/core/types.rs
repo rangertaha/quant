@@ -1,0 +1,383 @@
+//! Domain vocabulary. Every other module speaks these types.
+//!
+//! TEACHES (Rust): the *newtype* pattern — wrapping a primitive in a struct so
+//! the compiler can tell two things apart that would otherwise both be
+//! `String` or `f64`. It costs nothing at runtime (the wrapper is erased) and
+//! turns a whole class of mix-up into a compile error.
+
+use std::fmt;
+
+use chrono::{DateTime, TimeZone, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use crate::core::error::{Error, Result};
+
+// ---------------------------------------------------------------------------
+// Money
+// ---------------------------------------------------------------------------
+
+/// A price, in quote currency.
+///
+/// TEACHES (Rust): `Decimal` is base-10 fixed point, not binary floating point.
+/// `0.1 + 0.2 != 0.3` in `f64`, and accumulated error produces order quantities
+/// that violate a venue's tick size — silently rounded to something you did not
+/// intend, or rejected outright. Money arithmetic is exact here by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Price(pub Decimal);
+
+/// A quantity, in base units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Quantity(pub Decimal);
+
+impl fmt::Display for Price {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl fmt::Display for Quantity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identifiers
+// ---------------------------------------------------------------------------
+
+/// A venue-qualified instrument, e.g. `BTC-USD`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Symbol(String);
+
+impl Symbol {
+    pub fn new(s: impl Into<String>) -> Result<Self> {
+        let s = s.into().to_uppercase();
+        // Instruments always contain a '-'. The CLI relies on this to tell an
+        // instrument from a reserved subcommand word (`quant backfill status`
+        // vs `quant backfill BTC-USD`) — see docs/cli.md.
+        if !s.contains('-') || s.len() < 3 {
+            return Err(Error::InvalidSymbol(s));
+        }
+        Ok(Symbol(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Symbol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Which venue a piece of data or an order belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Venue {
+    Coinbase,
+}
+
+impl Venue {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Venue::Coinbase => "coinbase",
+        }
+    }
+}
+
+impl fmt::Display for Venue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Venue {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_lowercase().as_str() {
+            "coinbase" => Ok(Venue::Coinbase),
+            other => Err(Error::UnknownVenue(other.to_string())),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+/// A bar interval.
+///
+/// TEACHES (Rust): an `enum` makes the set of valid timeframes closed. A
+/// `&str` would let `"1hour"`, `"1H"` and `"60m"` all exist as distinct,
+/// silently-wrong values; here they either parse into one variant or fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Timeframe {
+    M1,
+    M5,
+    M15,
+    H1,
+    H6,
+    D1,
+}
+
+impl Timeframe {
+    /// Duration in seconds.
+    pub const fn seconds(self) -> i64 {
+        match self {
+            Timeframe::M1 => 60,
+            Timeframe::M5 => 300,
+            Timeframe::M15 => 900,
+            Timeframe::H1 => 3_600,
+            Timeframe::H6 => 21_600,
+            Timeframe::D1 => 86_400,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Timeframe::M1 => "1m",
+            Timeframe::M5 => "5m",
+            Timeframe::M15 => "15m",
+            Timeframe::H1 => "1h",
+            Timeframe::H6 => "6h",
+            Timeframe::D1 => "1d",
+        }
+    }
+
+    /// The bucket start containing `ts`, aligned to the Unix epoch.
+    ///
+    /// Alignment is to the epoch rather than to the local day, so that a bar
+    /// built from ticks and a bar fetched from the venue land on the same
+    /// boundary. Disagreement here is the silent divergence described in
+    /// docs/architecture.md.
+    pub fn bucket_start(self, ts: DateTime<Utc>) -> DateTime<Utc> {
+        let secs = ts.timestamp();
+        let aligned = secs - secs.rem_euclid(self.seconds());
+        Utc.timestamp_opt(aligned, 0).single().expect("valid epoch")
+    }
+}
+
+impl fmt::Display for Timeframe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Timeframe {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_lowercase().as_str() {
+            "1m" | "m1" => Ok(Timeframe::M1),
+            "5m" | "m5" => Ok(Timeframe::M5),
+            "15m" | "m15" => Ok(Timeframe::M15),
+            "1h" | "h1" => Ok(Timeframe::H1),
+            "6h" | "h6" => Ok(Timeframe::H6),
+            "1d" | "d1" => Ok(Timeframe::D1),
+            other => Err(Error::UnknownTimeframe(other.to_string())),
+        }
+    }
+}
+
+/// A half-open time range `[start, end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeRange {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+}
+
+impl TimeRange {
+    pub fn new(start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Self> {
+        if end <= start {
+            return Err(Error::EmptyRange { start, end });
+        }
+        Ok(TimeRange { start, end })
+    }
+
+    pub fn contains(&self, ts: DateTime<Utc>) -> bool {
+        ts >= self.start && ts < self.end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bar
+// ---------------------------------------------------------------------------
+
+/// One OHLCV bar.
+///
+/// **Two timestamps, deliberately.** Venues (Coinbase included) key candles by
+/// the bucket's *start*. If that were used as the event time, a guard of
+/// `bar.ts <= now` would admit a bar at 14:00:00 that already contains the
+/// close, high and low for the whole 14:00–15:00 hour — a full hour of
+/// lookahead, invisible to every downstream check, producing an excellent
+/// backtest and no live performance.
+///
+/// So `ts_close` is the event time. `ts_open` is retained because it is what
+/// the venue returns and what the catalogue is partitioned by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bar {
+    pub venue: Venue,
+    pub symbol: Symbol,
+    pub timeframe: Timeframe,
+    /// Bucket start — what the venue reports.
+    pub ts_open: DateTime<Utc>,
+    /// Bucket end — **the event timestamp**. Never use `ts_open` for ordering.
+    pub ts_close: DateTime<Utc>,
+    pub open: Price,
+    pub high: Price,
+    pub low: Price,
+    pub close: Price,
+    pub volume: Quantity,
+}
+
+impl Bar {
+    /// Build a bar from a bucket start, deriving `ts_close` from the timeframe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        venue: Venue,
+        symbol: Symbol,
+        timeframe: Timeframe,
+        ts_open: DateTime<Utc>,
+        open: Price,
+        high: Price,
+        low: Price,
+        close: Price,
+        volume: Quantity,
+    ) -> Self {
+        let ts_close = ts_open + chrono::Duration::seconds(timeframe.seconds());
+        Bar {
+            venue,
+            symbol,
+            timeframe,
+            ts_open,
+            ts_close,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        }
+    }
+
+    /// Structural sanity, per `DATA.BAD_OHLC`.
+    ///
+    /// Venues do return malformed bars. Finding that during a backtest is
+    /// confusing; finding it in `quant backfill verify` takes seconds.
+    pub fn is_well_formed(&self) -> bool {
+        self.high >= self.low
+            && self.high >= self.open
+            && self.high >= self.close
+            && self.low <= self.open
+            && self.low <= self.close
+            && self.volume.0 >= Decimal::ZERO
+            && self.ts_close > self.ts_open
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn px(v: Decimal) -> Price {
+        Price(v)
+    }
+
+    #[test]
+    fn symbol_requires_a_pair_separator() {
+        assert!(Symbol::new("BTC-USD").is_ok());
+        assert!(Symbol::new("btc-usd").is_ok(), "case is normalized");
+        assert_eq!(Symbol::new("btc-usd").unwrap().as_str(), "BTC-USD");
+        assert!(Symbol::new("BTC").is_err(), "no separator");
+        assert!(Symbol::new("status").is_err(), "reserved CLI word");
+    }
+
+    #[test]
+    fn timeframe_round_trips() {
+        for tf in [
+            Timeframe::M1,
+            Timeframe::M5,
+            Timeframe::M15,
+            Timeframe::H1,
+            Timeframe::H6,
+            Timeframe::D1,
+        ] {
+            assert_eq!(tf.as_str().parse::<Timeframe>().unwrap(), tf);
+        }
+    }
+
+    #[test]
+    fn bucket_start_aligns_to_the_epoch() {
+        // 2024-01-01T14:37:12Z -> 14:00:00Z for H1
+        let ts = Utc.timestamp_opt(1_704_119_832, 0).unwrap();
+        let start = Timeframe::H1.bucket_start(ts);
+        assert_eq!(start.timestamp() % 3_600, 0);
+        assert!(start <= ts);
+        assert!(ts < start + chrono::Duration::hours(1));
+    }
+
+    #[test]
+    fn bucket_start_is_idempotent() {
+        let ts = Utc.timestamp_opt(1_704_119_832, 0).unwrap();
+        let once = Timeframe::H1.bucket_start(ts);
+        assert_eq!(Timeframe::H1.bucket_start(once), once);
+    }
+
+    /// The invariant the whole lookahead argument rests on.
+    #[test]
+    fn ts_close_is_one_interval_after_ts_open() {
+        let open = Utc.timestamp_opt(1_704_117_600, 0).unwrap();
+        let bar = Bar::new(
+            Venue::Coinbase,
+            Symbol::new("BTC-USD").unwrap(),
+            Timeframe::H1,
+            open,
+            px(dec!(100)),
+            px(dec!(110)),
+            px(dec!(90)),
+            px(dec!(105)),
+            Quantity(dec!(1)),
+        );
+        assert_eq!(bar.ts_close, open + chrono::Duration::hours(1));
+        assert!(bar.ts_close > bar.ts_open);
+    }
+
+    #[test]
+    fn malformed_bars_are_rejected() {
+        let open = Utc.timestamp_opt(1_704_117_600, 0).unwrap();
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let mk = |o, h, l, c| {
+            Bar::new(
+                Venue::Coinbase,
+                sym.clone(),
+                Timeframe::H1,
+                open,
+                px(o),
+                px(h),
+                px(l),
+                px(c),
+                Quantity(dec!(1)),
+            )
+        };
+
+        assert!(mk(dec!(100), dec!(110), dec!(90), dec!(105)).is_well_formed());
+        assert!(
+            !mk(dec!(100), dec!(90), dec!(95), dec!(105)).is_well_formed(),
+            "high below low"
+        );
+        assert!(
+            !mk(dec!(100), dec!(101), dec!(90), dec!(105)).is_well_formed(),
+            "close above high"
+        );
+    }
+
+    #[test]
+    fn empty_ranges_are_rejected() {
+        let a = Utc.timestamp_opt(1_704_117_600, 0).unwrap();
+        assert!(TimeRange::new(a, a).is_err());
+        assert!(TimeRange::new(a + chrono::Duration::hours(1), a).is_err());
+        assert!(TimeRange::new(a, a + chrono::Duration::hours(1)).is_ok());
+    }
+}
