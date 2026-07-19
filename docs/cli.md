@@ -146,6 +146,10 @@ Three things are always visible because they are what you actually need:
 **risk headroom**, **reconciliation age**, and **anything wrong**. A dashboard
 that hides a failed bot behind a subcommand is a dashboard you will not check.
 
+`quant` prints once and exits — pipeable, scriptable, `-o json`-able.
+**`quant top` is the same view, live**, the way `top(1)` is to `ps(1)`. That is
+the one to leave open on a second monitor while bots are running.
+
 ## Errors say what broke *and* what to do
 
 Every failure carries its domain code, the numbers behind it, and the next
@@ -278,13 +282,18 @@ quant run compare last last~1               # last vs previous
 quant bot logs btc_sma --since 1h
 ```
 
-**`--watch` on any read command:**
+**`quant top` is the live dashboard**, and `--watch` re-renders any other read
+command:
 
 ```bash
-quant --watch                # live dashboard
+quant top                    # live dashboard, like top(1)
 quant bot list --watch
 quant run show last --watch  # a running backtest's progress
 ```
+
+`quant` and `quant top` pair the way `ps` and `top` do — a snapshot you can
+pipe, and a live view you sit in front of. `quant top` is the one to leave open
+on a second monitor while bots are running.
 
 **`--why` explains a decision:**
 
@@ -308,7 +317,7 @@ nearly free — the event log already contains every input.
 | Flag | Purpose |
 |---|---|
 | `-o, --output` | `table` (default), `json`, `yaml`, `csv` |
-| `--watch` | Re-render on change |
+| `--watch` | Re-render a read command on change (see `quant top`) |
 | `--dry-run` | Preview any mutation |
 | `--yes` | Skip confirmation (never for `quant live`) |
 | `--profile` | Target a server: `local`, `vps`; or `QUANT_PROFILE` |
@@ -379,6 +388,9 @@ quant bot backtest <bot> --from 2023-01-01 --to 2024-01-01
 quant bot foretest <bot> --from 2024-01-01 --to 2025-01-01
 quant bot paper    <bot> --from 2024-01-01 --to 2025-01-01
 quant bot live     <bot> --from 2024-01-01 --to 2025-01-01
+
+# live dashboard
+quant top                             # like top(1); `quant` alone is the snapshot
 
 # control  (all mutations -> POST /commands)
 quant ctl pause | resume | flatten | set | kill --engage|--release
