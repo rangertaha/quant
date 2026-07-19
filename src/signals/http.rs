@@ -177,7 +177,11 @@ pub async fn poll_loop(source: HttpSignalSource, tx: mpsc::Sender<SignalValue>) 
 /// `None` — not a default — when the path is absent or the leaf is the wrong
 /// type, so a missing figure is refused upstream rather than fed to a bot as a
 /// silently-invented zero.
-fn extract(root: &Value, path: &str, kind: SignalKind) -> Option<SignalDatum> {
+///
+/// Shared with the websocket source ([`super::ws`]), which walks the same dot
+/// path into each streamed message — one extractor, so the two transports read
+/// a payload identically.
+pub(super) fn extract(root: &Value, path: &str, kind: SignalKind) -> Option<SignalDatum> {
     let mut cur = root;
     for segment in path.split('.') {
         cur = match cur {

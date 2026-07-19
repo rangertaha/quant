@@ -12,10 +12,12 @@
 pub mod channel;
 pub mod http;
 pub mod published;
+pub mod ws;
 
 pub use channel::ChannelSignalSource;
 pub use http::{HttpSignalSource, SignalSourceConfig};
 pub use published::PublishedSignals;
+pub use ws::{MessageFilter, WsSignalSource, WsSignalSourceConfig};
 
 use std::collections::BTreeMap;
 

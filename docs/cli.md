@@ -26,9 +26,10 @@ quant serve [--bind --bot name=script.rhai:sleeve --equity
 quant completions <bash|zsh|fish|...>            # shell completion script
 ```
 
-`serve` exposes jobs at `POST /jobs` / `GET /jobs/{id}` (backfill, verify) —
-API-only, there is no `quant jobs` verb. `--signal-source` registers an external
-HTTP signal feed from a conf.d-style TOML file (M7).
+`serve` exposes jobs at `POST /jobs` / `GET /jobs/{id}` (backfill, verify,
+backtest, sweep) — API-only, there is no `quant jobs` verb. `--signal-source`
+registers an external HTTP-polling signal feed from a conf.d-style TOML file, and
+`--ws-signal-source` a websocket one (M7).
 
 Every command carries copy-pasteable examples in its `--help`, `--tf`/`--venue`
 list their valid values, and a bare `quant` (or bare `quant backfill`) prints

@@ -316,12 +316,14 @@ async fn run() -> Result<()> {
             bind,
             bots,
             signal_sources,
+            ws_signal_sources,
             equity,
         } => {
             serve(
                 &bind,
                 &bots,
                 &signal_sources,
+                &ws_signal_sources,
                 equity,
                 catalog.root().to_path_buf(),
             )
@@ -500,14 +502,20 @@ async fn serve(
     bind: &str,
     bots: &[String],
     signal_sources: &[PathBuf],
+    ws_signal_sources: &[PathBuf],
     equity: f64,
     data_dir: PathBuf,
 ) -> Result<()> {
+    print_banner();
+
     use quant::data::SignalStore;
     use quant::server::http::{serve as http_serve, AppState};
     use quant::server::supervisor::{BotHandle, Supervisor};
     use quant::server::SecretStore;
-    use quant::signals::{ChannelSignalSource, HttpSignalSource, SignalSource, SignalSourceConfig};
+    use quant::signals::{
+        ChannelSignalSource, HttpSignalSource, SignalSource, SignalSourceConfig, WsSignalSource,
+        WsSignalSourceConfig,
+    };
     use rust_decimal::Decimal;
     use std::sync::{Arc, Mutex};
 
@@ -563,6 +571,30 @@ async fn serve(
         sources.push(Box::new(chan));
         println!("  signal {} · {} · every {}", cfg.name, cfg.url, cfg.poll);
         tokio::spawn(quant::signals::http::poll_loop(http, tx));
+    }
+
+    // Websocket signal sources, same conf.d shape but push instead of poll: each
+    // holds a socket open and feeds the channel the runner drains. Identical
+    // registration to the HTTP block above — only the producer task differs.
+    for path in ws_signal_sources {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| Error::Other(anyhow::anyhow!("reading {}: {e}", path.display())))?;
+        let cfg: WsSignalSourceConfig = toml::from_str(&text).map_err(|e| {
+            Error::Other(anyhow::anyhow!(
+                "PLUGIN.BAD_CONFIG: {}: {e}",
+                path.display()
+            ))
+        })?;
+        let ws = WsSignalSource::from_config(&cfg)?; // validates even if disabled
+        if !cfg.enabled {
+            println!("  signal {} · SKIP (disabled)", cfg.name);
+            continue;
+        }
+        sup.register_source_signals(&cfg.name, std::slice::from_ref(&ws.spec))?;
+        let (chan, tx) = ChannelSignalSource::new(cfg.name.clone(), vec![ws.spec.clone()], 256);
+        sources.push(Box::new(chan));
+        println!("  signal {} · {} · streaming", cfg.name, cfg.url);
+        tokio::spawn(quant::signals::ws::stream_loop(ws, tx));
     }
 
     let addr: std::net::SocketAddr = bind
@@ -834,6 +866,27 @@ fn backtest(
         for w in warnings {
             println!("  ⚠  {w}");
         }
+    }
+
+    // Persist a run artifact so the dashboard (M8) can render this backtest.
+    // Identically shaped to a paper or live run — one page renders all three.
+    let run_id = format!(
+        "bt_{}_{}",
+        symbol.as_str().to_lowercase().replace('-', ""),
+        Utc::now().format("%Y%m%dT%H%M%S")
+    );
+    let artifact = quant::server::runs::RunArtifact::from_backtest(
+        &run_id,
+        symbol.as_str(),
+        tf.as_str(),
+        Utc::now(),
+        &bars,
+        &result,
+    );
+    let store = quant::server::runs::RunStore::new(catalog.root());
+    match store.write(&artifact) {
+        Ok(()) => println!("  run saved · {run_id}  (view in `quant serve` dashboard)"),
+        Err(e) => eprintln!("  ⚠  could not save run artifact: {e}"),
     }
     println!();
     Ok(())

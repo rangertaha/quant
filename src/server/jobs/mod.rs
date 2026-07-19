@@ -17,8 +17,10 @@
 //!    over HTTP and, by the CLI-parity invariant, on the command line — with no
 //!    route to add per job.
 
+mod backtest;
 mod data;
 
+pub use backtest::{BacktestJob, SweepJob};
 pub use data::{build_job, BackfillJob, VerifyJob};
 
 use std::collections::BTreeMap;

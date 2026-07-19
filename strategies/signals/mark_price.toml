@@ -1,0 +1,24 @@
+# A websocket signal source, in the conf.d drop-in format (docs/config.md).
+#
+# The push counterpart to funding_rate.toml: instead of polling a URL on a timer,
+# the engine holds a socket open and turns each message into a signal value.
+# `quant serve --ws-signal-source strategies/signals/mark_price.toml`. Any bot
+# declaring `subscribe: ["mark_price"]` then reads it.
+
+name       = "mark_price"     # the signal name bots subscribe to
+kind       = "float"          # "float" or "text"
+staleness  = "1m"             # a value older than this is not staged for a decision
+url        = "wss://stream.example.com/ws/btcusdt@markPrice"
+value_path = "data.p"         # dot path into each message; numeric segments index arrays
+enabled    = true             # a disabled source is still validated, never silently ignored
+
+# Optional: a JSON frame sent once on connect to subscribe. Passed through
+# verbatim, so it matches whatever the feed expects.
+subscribe  = '{"method":"SUBSCRIBE","params":["btcusdt@markPrice"],"id":1}'
+
+# Optional: only process messages whose discriminator matches. Most feeds
+# multiplex acks, heartbeats, and updates on one socket — this drops everything
+# that is not the event you want, rather than parsing a heartbeat into a value.
+[filter]
+path   = "e"                  # dot path to the discriminator field
+equals = "markPriceUpdate"    # the value it must hold for the message to count

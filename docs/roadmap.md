@@ -212,12 +212,31 @@ Delivered:
   which deliberately bypasses the one-bar lag that governs `ctx.signal` in
   `on_bar`.
 - **Jobs** (`src/server/jobs/`). A `Job` trait with progress reporting and a
-  registry that runs each on its own task; `verify` and `backfill` implemented,
-  reachable at `POST /jobs` / `GET /jobs/:id`. `PARTIAL` is distinct from
-  `SUCCEEDED`, so a backfill that could not fill a gap says so.
+  registry that runs each on its own task; `verify`, `backfill`, `backtest`, and
+  `sweep` implemented, reachable at `POST /jobs` / `GET /jobs/:id`. `PARTIAL` is
+  distinct from `SUCCEEDED`, so a backfill that could not fill a gap says so. The
+  compute jobs (`src/server/jobs/backtest.rs`) drive the same `backtest::run` the
+  CLI does — `sweep` grid-searches the built-in strategy's periods and ranks the
+  results by Sharpe, one catalogue read and one cost model so only the parameter
+  pair varies between rows.
+- **Websocket signal source** (`src/signals/ws.rs`). The push counterpart to
+  `HttpSignalSource`: a config-declared `WsSignalSource` holds a socket open,
+  optionally sends a subscribe frame, filters by a message discriminator, and
+  pulls each value out at a dot path — reusing the one `extract` the HTTP source
+  walks. `stream_loop` reconnects with capped backoff and produces onto the same
+  channel a `ChannelSignalSource` drains, so the async stream never touches the
+  sync decision path. The message parser is pure and fully tested offline, and
+  `quant serve --ws-signal-source <file.toml>` registers it exactly as
+  `--signal-source` does the HTTP variant. Example:
+  `strategies/signals/mark_price.toml`.
+- **Backtest runs are recorded.** The `backtest` job writes a `RunArtifact`
+  (`src/server/runs.rs`) under `<data_dir>/runs/<id>/` and returns its id, so a
+  run submitted over `POST /jobs` is then renderable at the dashboard's
+  `GET /runs/:id` — the same artifact shape a paper or live run produces.
 
-Remaining: a websocket-backed or webhook-receiver signal source (both reuse the
-`ChannelSignalSource` bridge), and the `backtest`/`sweep` job types.
+Remaining: a webhook *receiver* signal source, for feeds that push over HTTP
+rather than hold a socket open (it would reuse the same `ChannelSignalSource`
+bridge, receiving on an axum route instead of a `stream_loop` task).
 
 The second venue defined the real `DataSource` shape — written from two
 concrete cases rather than guessed from one.

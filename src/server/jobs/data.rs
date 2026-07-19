@@ -21,16 +21,19 @@ use crate::server::jobs::{Job, JobCtx, JobOutcome};
 /// reachable over HTTP and the CLI with no route to add. An unknown kind is
 /// `None`, which the HTTP layer turns into `JOB.UNKNOWN_TYPE`.
 pub fn build_job(kind: &str, data_dir: PathBuf) -> Option<Arc<dyn Job>> {
+    use crate::server::jobs::{BacktestJob, SweepJob};
     match kind {
         "verify" => Some(Arc::new(VerifyJob { data_dir })),
         "backfill" => Some(Arc::new(BackfillJob { data_dir })),
+        "backtest" => Some(Arc::new(BacktestJob { data_dir })),
+        "sweep" => Some(Arc::new(SweepJob { data_dir })),
         _ => None,
     }
 }
 
 // -- shared param parsing ---------------------------------------------------
 
-fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
+pub(super) fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
     params.get(key).and_then(|v| v.as_str()).ok_or_else(|| {
         Error::Other(anyhow::anyhow!(
             "JOB.BAD_PARAMS: missing string field '{key}'"
@@ -38,11 +41,11 @@ fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
     })
 }
 
-fn parse_symbol(params: &Value) -> Result<Symbol> {
+pub(super) fn parse_symbol(params: &Value) -> Result<Symbol> {
     Symbol::new(required_str(params, "symbol")?)
 }
 
-fn parse_timeframe(params: &Value) -> Result<Timeframe> {
+pub(super) fn parse_timeframe(params: &Value) -> Result<Timeframe> {
     // Default to 1h, matching the CLI.
     params
         .get("timeframe")
@@ -51,7 +54,7 @@ fn parse_timeframe(params: &Value) -> Result<Timeframe> {
         .parse()
 }
 
-fn parse_venue(params: &Value) -> Result<Venue> {
+pub(super) fn parse_venue(params: &Value) -> Result<Venue> {
     params
         .get("venue")
         .and_then(|v| v.as_str())
@@ -59,7 +62,7 @@ fn parse_venue(params: &Value) -> Result<Venue> {
         .parse()
 }
 
-fn parse_date(s: &str) -> Result<chrono::DateTime<Utc>> {
+pub(super) fn parse_date(s: &str) -> Result<chrono::DateTime<Utc>> {
     use chrono::TimeZone;
     let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .map_err(|e| Error::Other(anyhow::anyhow!("JOB.BAD_PARAMS: bad date '{s}': {e}")))?;

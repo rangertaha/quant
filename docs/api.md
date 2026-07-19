@@ -4,10 +4,10 @@
 > `POST /commands`, `GET|POST /jobs`, `GET /jobs/{id}`, `GET|POST /secrets`,
 > `DELETE /secrets/{name}`, `POST /secrets/{name}/test`, `GET /health` — with
 > token auth and a refusal to bind `0.0.0.0` without TLS. Jobs (M7) run
-> `backfill` and `verify` on their own tasks with progress, and report `PARTIAL`
-> distinctly from `SUCCEEDED`; the `backtest` and `sweep` job types are not yet
-> built. **Not implemented:** `POST /bots` (bots load only from `--bot` at
-> startup), `/runs`, and `/bars`. See [index.md](index.md).
+> `backfill`, `verify`, `backtest`, and `sweep` on their own tasks with progress,
+> and report `PARTIAL` distinctly from `SUCCEEDED`. **Not implemented:**
+> `POST /bots` (bots load only from `--bot` at startup), `/runs`, and `/bars`.
+> See [index.md](index.md).
 
 HTTP via [axum](https://github.com/tokio-rs/axum). Reads are REST; mutations are
 commands.
@@ -302,17 +302,23 @@ halts new orders, alerts.
 POST /jobs { "type": "backfill", "venue": "coinbase", "symbol": "BTC-USD",
              "timeframe": "1h", "from": "2020-01-01" }
 POST /jobs { "type": "verify",   "symbol": "BTC-USD" }
-POST /jobs { "type": "backtest", "script": "...", "from": "...", "to": "..." }
-POST /jobs { "type": "sweep",    "script": "...", "params": {...} }
+POST /jobs { "type": "backtest", "symbol": "BTC-USD", "bot": "<rhai source>",
+             "from": "2023-01-01", "to": "2024-01-01" }
+POST /jobs { "type": "sweep",    "symbol": "BTC-USD",
+             "fast": [10, 20], "slow": [50, 100] }
 ```
 
 Jobs are built-in operations with typed parameters, not scripts. Backfill's
 hard parts — HMAC signing, pagination cursors, rate limits, retry with
 backoff — are exactly what scripts are bad at.
 
-**Backtest is a job, not a separate program.** The same script text is
-submitted to `/jobs {type:backtest}` and to `/bots`; only the clock and broker
-differ. If those two paths diverge, the whole design leaks.
+**Backtest is a job, not a separate program.** The same bot source submitted as
+the `bot` field of `/jobs {type:backtest}` is what `/bots` would run; only the
+clock and broker differ. Both reach the one `backtest::run` the CLI drives, so
+the paths cannot diverge — with no `bot`, the built-in `sma_cross` runs over the
+`fast`/`slow` periods, which is also what `sweep` grid-searches and ranks by
+Sharpe. If those paths diverged, the whole design would leak.
+
 ## CLI
 
 Every route here has a CLI equivalent — a tested invariant, so nothing is

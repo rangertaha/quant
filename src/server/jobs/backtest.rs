@@ -1,0 +1,509 @@
+//! The compute jobs: `backtest` and `sweep`.
+//!
+//! Both replay stored bars through the very `backtest::run` the CLI drives, so
+//! `POST /jobs {"type":"backtest"}` and `quant backtest` cannot diverge — the
+//! CLI-parity invariant, one engine behind both surfaces. `sweep` runs that
+//! engine across a grid of moving-average periods and ranks what comes back, so
+//! searching for a parameter set is a tracked background job with progress and
+//! a fetchable result, not a shell loop that reports nothing until it is done.
+//!
+//! Neither returns `PARTIAL`: a replay over stored bars is complete or it
+//! errors. `JOB.NO_DATA` when nothing is stored for the window, `JOB.BAD_PARAMS`
+//! for an unrunnable request (a bad date, or `fast >= slow`, which the built-in
+//! strategy forbids) — caught here, before a task is spawned to panic on it.
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+
+use crate::backtest::{run as run_backtest, BacktestConfig, Metrics};
+use crate::core::{Bar, Error, Result, Symbol, TimeRange, Timeframe, Venue};
+use crate::data::Catalog;
+use crate::engine::{FillConfig, GateLimits, SizerConfig};
+use crate::server::jobs::data::{parse_date, parse_symbol, parse_timeframe, parse_venue};
+use crate::server::jobs::{Job, JobCtx, JobOutcome};
+use crate::server::runs::{RunArtifact, RunStore};
+use crate::strategy::{SmaCross, Strategy};
+
+// -- shared: bars, config, and the built-in strategy ------------------------
+
+/// Read stored bars for the requested market, filtered to the window.
+///
+/// Mirrors the CLI's `backtest` exactly: a `from` bounds the replay (with `to`
+/// defaulting to now), and a `to` alone is ignored — parity means the same
+/// input yields the same run whichever surface asked for it. An empty result is
+/// `JOB.NO_DATA`, not an empty backtest, so a caller does not read a flat equity
+/// curve as a strategy that never traded.
+fn load_bars(
+    catalog: &Catalog,
+    venue: Venue,
+    symbol: &Symbol,
+    tf: Timeframe,
+    params: &Value,
+) -> Result<Vec<Bar>> {
+    let mut bars = catalog.read(venue, symbol, tf)?;
+    if let Some(from) = params.get("from").and_then(|v| v.as_str()) {
+        let to = match params.get("to").and_then(|v| v.as_str()) {
+            Some(t) => parse_date(t)?,
+            None => chrono::Utc::now(),
+        };
+        let range = TimeRange::new(parse_date(from)?, to)?;
+        bars.retain(|b| range.contains(b.ts_open));
+    }
+    if bars.is_empty() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "JOB.NO_DATA: no bars stored for {} {} — run a backfill first",
+            symbol.as_str(),
+            tf.as_str()
+        )));
+    }
+    Ok(bars)
+}
+
+/// Build the run config from the request, falling back to the CLI's defaults.
+fn build_config(params: &Value) -> BacktestConfig {
+    let cash = params
+        .get("cash")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(10_000.0);
+    let fee_bps = params.get("fee_bps").and_then(|v| v.as_u64()).unwrap_or(60) as u32;
+    let slippage_bps = params
+        .get("slippage_bps")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5) as u32;
+    BacktestConfig {
+        starting_cash: Decimal::try_from(cash).unwrap_or_else(|_| Decimal::from(10_000)),
+        fill: FillConfig {
+            fee_bps,
+            slippage_bps,
+        },
+        sizer: SizerConfig::default(),
+        // The same gate live uses; single-strategy limits, matching the CLI.
+        enforce_risk: true,
+        limits: GateLimits::single_strategy(),
+    }
+}
+
+/// Construct the built-in strategy, refusing the periods it would panic on.
+///
+/// `SmaCross::new` asserts `fast < slow`. A job runs on a spawned task, so an
+/// assertion there is an un-catchable panic that would strand the record in
+/// `RUNNING` forever — the parameters are validated to a clean `JOB.BAD_PARAMS`
+/// here instead.
+fn make_sma(fast: usize, slow: usize) -> Result<SmaCross> {
+    if fast == 0 || fast >= slow {
+        return Err(Error::Other(anyhow::anyhow!(
+            "JOB.BAD_PARAMS: moving-average periods must satisfy 0 < fast < slow \
+             (got fast={fast}, slow={slow})"
+        )));
+    }
+    Ok(SmaCross::new(fast, slow))
+}
+
+fn u64_field(params: &Value, key: &str, default: u64) -> usize {
+    params.get(key).and_then(|v| v.as_u64()).unwrap_or(default) as usize
+}
+
+/// The metrics a caller reads back — the same figures the CLI prints.
+fn metrics_json(m: &Metrics) -> Value {
+    json!({
+        "bars": m.bars,
+        "trades": m.trades,
+        "total_return": m.total_return,
+        "sharpe": m.sharpe,
+        "max_drawdown": m.max_drawdown,
+        "ending_equity": m.ending_equity,
+        "win_rate": m.win_rate,
+        "fees": m.fees,
+        "time_in_market": m.time_in_market,
+    })
+}
+
+// -- backtest ---------------------------------------------------------------
+
+/// Replay one strategy over one market's stored bars.
+///
+/// A `bot` field carries inline Rhai source; without it the built-in
+/// `sma_cross` runs with `fast`/`slow` periods, exactly as `quant backtest`
+/// does with and without `--bot`.
+pub struct BacktestJob {
+    pub data_dir: PathBuf,
+}
+
+#[async_trait]
+impl Job for BacktestJob {
+    fn kind(&self) -> &str {
+        "backtest"
+    }
+
+    async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
+        let symbol = parse_symbol(&params)?;
+        let tf = parse_timeframe(&params)?;
+        let venue = parse_venue(&params)?;
+
+        ctx.progress(0.1, "reading catalogue");
+        let catalog = Catalog::new(&self.data_dir);
+        let bars = load_bars(&catalog, venue, &symbol, tf, &params)?;
+        let config = build_config(&params);
+
+        // Build the strategy before reporting progress so a bad script or bad
+        // periods fail as JOB.BAD_PARAMS rather than mid-replay.
+        let mut sma;
+        let mut scripted;
+        let (strategy, label): (&mut dyn Strategy, String) =
+            match params.get("bot").and_then(|v| v.as_str()) {
+                Some(source) => {
+                    scripted = crate::script::RhaiBot::compile("bot", source)?;
+                    (&mut scripted, "bot".to_string())
+                }
+                None => {
+                    let fast = u64_field(&params, "fast", 20);
+                    let slow = u64_field(&params, "slow", 50);
+                    sma = make_sma(fast, slow)?;
+                    (&mut sma, format!("sma_cross({fast},{slow})"))
+                }
+            };
+
+        ctx.progress(0.4, format!("replaying {} bars", bars.len()));
+        let result = run_backtest(&bars, strategy, &config)?;
+
+        // Persist the run as an artifact so the dashboard renders it exactly as
+        // it renders a paper or live run (docs/ui.md) — same shape, keyed by id.
+        // The store holds no clock: this caller stamps `created` and mints the
+        // id, the intended usage (see server::runs).
+        ctx.progress(0.9, "recording run");
+        let run_id = format!("bt_{}", uuid::Uuid::new_v4());
+        let artifact = RunArtifact::from_backtest(
+            run_id.clone(),
+            symbol.as_str(),
+            tf.as_str(),
+            chrono::Utc::now(),
+            &bars,
+            &result,
+        );
+        RunStore::new(&self.data_dir).write(&artifact)?;
+        ctx.progress(1.0, "done");
+
+        let first = bars.first().expect("load_bars rejects an empty catalogue");
+        let last = bars.last().expect("load_bars rejects an empty catalogue");
+        Ok(JobOutcome::done(json!({
+            // The run id a caller fetches from GET /runs/:id to see the equity
+            // curve, fills, and decision trace this backtest produced.
+            "run": run_id,
+            "venue": venue.as_str(),
+            "symbol": symbol.as_str(),
+            "timeframe": tf.as_str(),
+            "strategy": label,
+            "from": first.ts_open.to_rfc3339(),
+            "to": last.ts_close.to_rfc3339(),
+            "metrics": metrics_json(&result.metrics),
+            // The gate refused these orders — a run that hid them would overstate
+            // what the strategy can actually do (see BacktestResult::rejections).
+            "rejections": result.rejections.len(),
+        })))
+    }
+}
+
+// -- sweep ------------------------------------------------------------------
+
+/// A grid search over the built-in strategy's `fast`/`slow` periods.
+///
+/// Every `(fast, slow)` with `fast < slow` is replayed over the same bars and
+/// the same costs, then ranked by Sharpe. The point is a *fair* comparison:
+/// one catalogue read, one config, so the only thing that varies between rows
+/// is the parameter pair.
+pub struct SweepJob {
+    pub data_dir: PathBuf,
+}
+
+/// A grid axis is a list of periods (`[5, 10, 20]`) or a single period (`10`).
+fn parse_grid(params: &Value, key: &str) -> Result<Vec<usize>> {
+    let bad = || {
+        Error::Other(anyhow::anyhow!(
+            "JOB.BAD_PARAMS: '{key}' must be a positive integer or an array of them, e.g. [5, 10, 20]"
+        ))
+    };
+    let out = match params.get(key) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| v.as_u64().map(|n| n as usize).ok_or_else(bad))
+            .collect::<Result<Vec<_>>>()?,
+        Some(Value::Number(n)) => vec![n.as_u64().ok_or_else(bad)? as usize],
+        _ => return Err(bad()),
+    };
+    if out.is_empty() {
+        return Err(bad());
+    }
+    Ok(out)
+}
+
+#[async_trait]
+impl Job for SweepJob {
+    fn kind(&self) -> &str {
+        "sweep"
+    }
+
+    async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
+        let symbol = parse_symbol(&params)?;
+        let tf = parse_timeframe(&params)?;
+        let venue = parse_venue(&params)?;
+
+        ctx.progress(0.05, "reading catalogue");
+        let catalog = Catalog::new(&self.data_dir);
+        let bars = load_bars(&catalog, venue, &symbol, tf, &params)?;
+        let config = build_config(&params);
+
+        let fasts = parse_grid(&params, "fast")?;
+        let slows = parse_grid(&params, "slow")?;
+        // Only valid pairs — `fast >= slow` is not a strategy, and pre-filtering
+        // keeps the grid honest rather than counting combinations it will skip.
+        let combos: Vec<(usize, usize)> = fasts
+            .iter()
+            .flat_map(|&f| slows.iter().filter(move |&&s| f < s).map(move |&s| (f, s)))
+            .collect();
+        if combos.is_empty() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "JOB.BAD_PARAMS: the grid has no valid (fast < slow) pair"
+            )));
+        }
+
+        let total = combos.len();
+        let mut rows = Vec::with_capacity(total);
+        for (i, (fast, slow)) in combos.iter().enumerate() {
+            ctx.progress(
+                i as f64 / total as f64,
+                format!("evaluating {} of {total}: sma_cross({fast},{slow})", i + 1),
+            );
+            let mut strat = make_sma(*fast, *slow)?;
+            let result = run_backtest(&bars, &mut strat, &config)?;
+            let m = &result.metrics;
+            rows.push(json!({
+                "fast": fast,
+                "slow": slow,
+                "sharpe": m.sharpe,
+                "total_return": m.total_return,
+                "max_drawdown": m.max_drawdown,
+                "trades": m.trades,
+                "ending_equity": m.ending_equity,
+            }));
+        }
+
+        // Rank by Sharpe, best first. A NaN Sharpe (a run that never traded)
+        // sorts last rather than poisoning the comparison.
+        rows.sort_by(|a, b| {
+            let sa = a["sharpe"].as_f64().unwrap_or(f64::NEG_INFINITY);
+            let sb = b["sharpe"].as_f64().unwrap_or(f64::NEG_INFINITY);
+            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        ctx.progress(1.0, "done");
+
+        Ok(JobOutcome::done(json!({
+            "venue": venue.as_str(),
+            "symbol": symbol.as_str(),
+            "timeframe": tf.as_str(),
+            "evaluated": total,
+            "best": rows.first().cloned(),
+            "results": rows,
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Price, Quantity};
+    use crate::server::jobs::{build_job, JobState, Jobs};
+    use chrono::{TimeZone, Utc};
+    use rust_decimal_macros::dec;
+    use std::time::Duration;
+
+    fn sym() -> Symbol {
+        Symbol::new("BTC-USD").unwrap()
+    }
+
+    /// A bar at `secs` with a distinct open and close, so a real trade moves
+    /// equity rather than round-tripping at one price.
+    fn bar_at(secs: i64, close: f64) -> Bar {
+        let c = Decimal::try_from(close).unwrap();
+        Bar::new(
+            Venue::Coinbase,
+            sym(),
+            Timeframe::H1,
+            Utc.timestamp_opt(secs, 0).unwrap(),
+            Price(c - dec!(1)),
+            Price(c + dec!(1)),
+            Price(c - dec!(2)),
+            Price(c),
+            Quantity(dec!(1)),
+        )
+    }
+
+    /// A catalogue with a sine-wave price so the SMA cross actually trades.
+    fn seeded_catalog() -> (tempfile::TempDir, Catalog) {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(dir.path());
+        let start = Utc
+            .with_ymd_and_hms(2024, 1, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let bars: Vec<Bar> = (0..300)
+            .map(|i| bar_at(start + i * 3600, 100.0 + (i as f64 / 8.0).sin() * 20.0))
+            .collect();
+        catalog.write(&bars).unwrap();
+        (dir, catalog)
+    }
+
+    async fn wait(jobs: &Jobs, id: &str) -> crate::server::jobs::JobRecord {
+        for _ in 0..400 {
+            let rec = jobs.get(id).unwrap();
+            if rec.state.is_terminal() {
+                return rec;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("job never finished");
+    }
+
+    #[test]
+    fn build_job_maps_the_compute_kinds() {
+        assert!(build_job("backtest", PathBuf::from("/tmp")).is_some());
+        assert!(build_job("sweep", PathBuf::from("/tmp")).is_some());
+    }
+
+    /// **The backtest job over a real catalogue** — fully offline: the built-in
+    /// strategy replays stored bars and reports its metrics.
+    #[tokio::test]
+    async fn backtest_job_runs_the_builtin_strategy() {
+        let (dir, _) = seeded_catalog();
+        let jobs = Jobs::new();
+        let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            json!({ "symbol": "BTC-USD", "timeframe": "1h", "fast": 5, "slow": 20 }),
+            "bt1",
+        );
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Succeeded);
+        let result = rec.result.unwrap();
+        assert_eq!(result["strategy"], "sma_cross(5,20)");
+        assert_eq!(result["metrics"]["bars"], 300);
+        assert!(result["metrics"]["trades"].as_u64().unwrap() > 0);
+
+        // The run is persisted as an artifact the dashboard can read back.
+        let run_id = result["run"].as_str().expect("a run id");
+        let store = RunStore::new(dir.path());
+        let artifact = store.get(run_id).unwrap().expect("run was written");
+        assert_eq!(artifact.summary.symbol, "BTC-USD");
+        assert_eq!(artifact.equity.len(), 300, "one equity point per bar");
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    /// A Rhai bot runs through the same path as the built-in — inline source,
+    /// no file needed.
+    #[tokio::test]
+    async fn backtest_job_runs_an_inline_bot() {
+        let (dir, _) = seeded_catalog();
+        let jobs = Jobs::new();
+        let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
+        // Minimal always-flat bot: valid source, deterministic.
+        let bot =
+            r#"fn config() { #{ instrument: "BTC-USD", timeframe: "1h" } } fn on_bar(ctx) { 0.0 }"#;
+        let id = jobs.submit(job, json!({ "symbol": "BTC-USD", "bot": bot }), "bt2");
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Succeeded, "{:?}", rec.error);
+        assert_eq!(rec.result.unwrap()["strategy"], "bot");
+    }
+
+    /// `fast >= slow` would panic `SmaCross::new` on a spawned task; the job
+    /// must reject it cleanly as a failure, not strand itself in RUNNING.
+    #[tokio::test]
+    async fn backtest_job_rejects_fast_not_less_than_slow() {
+        let (dir, _) = seeded_catalog();
+        let jobs = Jobs::new();
+        let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            json!({ "symbol": "BTC-USD", "fast": 50, "slow": 20 }),
+            "bt3",
+        );
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Failed);
+        assert!(rec.error.unwrap().contains("JOB.BAD_PARAMS"));
+    }
+
+    /// An empty catalogue is `JOB.NO_DATA`, never a flat backtest.
+    #[tokio::test]
+    async fn backtest_job_reports_no_data_for_an_empty_catalogue() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new();
+        let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(job, json!({ "symbol": "BTC-USD" }), "bt4");
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Failed);
+        assert!(rec.error.unwrap().contains("JOB.NO_DATA"));
+    }
+
+    /// **The sweep job** ranks a grid by Sharpe, best first, evaluating only the
+    /// valid `fast < slow` pairs.
+    #[tokio::test]
+    async fn sweep_job_ranks_the_grid_best_first() {
+        let (dir, _) = seeded_catalog();
+        let jobs = Jobs::new();
+        let job = build_job("sweep", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            json!({ "symbol": "BTC-USD", "fast": [5, 10], "slow": [20, 30] }),
+            "sw1",
+        );
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Succeeded);
+        let result = rec.result.unwrap();
+        // Four combinations, all with fast < slow.
+        assert_eq!(result["evaluated"], 4);
+        let rows = result["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        // Ranked by Sharpe descending.
+        let sharpes: Vec<f64> = rows.iter().map(|r| r["sharpe"].as_f64().unwrap()).collect();
+        assert!(
+            sharpes.windows(2).all(|w| w[0] >= w[1]),
+            "results must be sorted by Sharpe descending: {sharpes:?}"
+        );
+        assert_eq!(result["best"], rows[0]);
+    }
+
+    /// A grid whose every pair has `fast >= slow` has nothing to evaluate.
+    #[tokio::test]
+    async fn sweep_job_rejects_a_grid_with_no_valid_pair() {
+        let (dir, _) = seeded_catalog();
+        let jobs = Jobs::new();
+        let job = build_job("sweep", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            json!({ "symbol": "BTC-USD", "fast": [50], "slow": [20] }),
+            "sw2",
+        );
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Failed);
+        assert!(rec.error.unwrap().contains("JOB.BAD_PARAMS"));
+    }
+
+    #[test]
+    fn parse_grid_takes_a_scalar_or_a_list() {
+        assert_eq!(parse_grid(&json!({ "fast": 7 }), "fast").unwrap(), vec![7]);
+        assert_eq!(
+            parse_grid(&json!({ "fast": [1, 2, 3] }), "fast").unwrap(),
+            vec![1, 2, 3]
+        );
+        assert!(parse_grid(&json!({}), "fast").is_err());
+        assert!(parse_grid(&json!({ "fast": [] }), "fast").is_err());
+        assert!(parse_grid(&json!({ "fast": "nope" }), "fast").is_err());
+    }
+}

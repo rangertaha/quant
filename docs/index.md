@@ -76,10 +76,12 @@ and a Coinbase live broker that is fully disarmed. M7 added point-in-time
 signals wired into the live loop (subscribe/publish from bots, the one-bar
 visibility lag, plus an `on_signal` immediate path), external HTTP signal
 sources loaded from conf.d TOML, a second venue (Kraken) behind the `DataSource`
-port, severity-routed notifiers, and jobs (`backfill`/`verify` via `POST /jobs`).
-What does not: general config files (`config.toml`), the event log wired into
-any runnable command, the UI, live order submission, and — the remainder of M7 —
-websocket/webhook signal sources and the `backtest`/`sweep` job types.
+port, severity-routed notifiers, jobs (`backfill`/`verify`/`backtest`/`sweep` via
+`POST /jobs`, the `backtest` job recording a dashboard-renderable run artifact),
+and a websocket signal source wired into `serve` (`--ws-signal-source`). What
+does not: general config files (`config.toml`), the event log wired into any
+runnable command, live order submission, and — the remainder of M7 — a webhook
+receiver as an HTTP-push signal alternative.
 
 The full plan, including the v1 post-mortem that motivates these choices, is
 in [../PLAN.md](../PLAN.md).

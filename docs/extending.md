@@ -171,9 +171,9 @@ central claim.
 
 > **Real (M7).** The `Job` trait, a registry that runs each job on its own task
 > with progress, and the `PARTIAL`-vs-`SUCCEEDED` distinction all exist in
-> `src/server/jobs/`; `backfill` and `verify` ship. Two gaps from the recipe
-> below: jobs are reachable at `POST /jobs` **only** (no CLI verb yet), and the
-> `backtest`/`sweep` job types are not built.
+> `src/server/jobs/`; `backfill`, `verify`, `backtest`, and `sweep` ship. One gap
+> from the recipe below: jobs are reachable at `POST /jobs` **only** (no CLI verb
+> yet).
 
 ```rust
 #[async_trait]
