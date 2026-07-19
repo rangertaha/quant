@@ -8,7 +8,7 @@
 use rust_decimal::Decimal;
 
 use crate::core::event::Side;
-use crate::core::{Price, Quantity, Symbol};
+use crate::core::{Price, Quantity, Symbol, Venue};
 use crate::engine::broker::Order;
 use crate::engine::portfolio::Portfolio;
 
@@ -48,6 +48,7 @@ impl Sizer {
     /// the deadband, or below the venue's minimum.
     pub fn plan(
         &self,
+        venue: Venue,
         symbol: &Symbol,
         target: f64,
         price: Price,
@@ -102,6 +103,7 @@ impl Sizer {
         }
 
         Some(Order {
+            venue,
             symbol: symbol.clone(),
             side: if delta > Decimal::ZERO {
                 Side::Buy
@@ -132,7 +134,9 @@ mod tests {
     #[test]
     fn a_full_target_from_flat_buys_the_whole_equity() {
         let p = Portfolio::new(dec!(10000));
-        let order = sizer().plan(&sym(), 1.0, Price(dec!(100)), &p).unwrap();
+        let order = sizer()
+            .plan(Venue::Coinbase, &sym(), 1.0, Price(dec!(100)), &p)
+            .unwrap();
         assert_eq!(order.side, Side::Buy);
         assert_eq!(order.qty, Quantity(dec!(100)));
     }
@@ -144,7 +148,9 @@ mod tests {
         p.avg_price = dec!(100);
         p.cash = dec!(0);
 
-        let order = sizer().plan(&sym(), 0.0, Price(dec!(100)), &p).unwrap();
+        let order = sizer()
+            .plan(Venue::Coinbase, &sym(), 0.0, Price(dec!(100)), &p)
+            .unwrap();
         assert_eq!(order.side, Side::Sell);
         assert_eq!(order.qty, Quantity(dec!(100)));
     }
@@ -154,7 +160,9 @@ mod tests {
         let mut p = Portfolio::new(dec!(0));
         p.qty = dec!(100);
         p.cash = dec!(0);
-        assert!(sizer().plan(&sym(), 1.0, Price(dec!(100)), &p).is_none());
+        assert!(sizer()
+            .plan(Venue::Coinbase, &sym(), 1.0, Price(dec!(100)), &p)
+            .is_none());
     }
 
     /// The churn guard. A tiny drift must not generate a trade.
@@ -164,7 +172,9 @@ mod tests {
         p.qty = dec!(99.9); // 0.1% away from a full target
         p.cash = dec!(10);
         assert!(
-            sizer().plan(&sym(), 1.0, Price(dec!(100)), &p).is_none(),
+            sizer()
+                .plan(Venue::Coinbase, &sym(), 1.0, Price(dec!(100)), &p)
+                .is_none(),
             "10 notional on 10k equity is inside a 50bps band"
         );
     }
@@ -175,13 +185,19 @@ mod tests {
     fn nan_and_infinity_are_rejected() {
         let p = Portfolio::new(dec!(10000));
         assert!(sizer()
-            .plan(&sym(), f64::NAN, Price(dec!(100)), &p)
+            .plan(Venue::Coinbase, &sym(), f64::NAN, Price(dec!(100)), &p)
             .is_none());
         assert!(sizer()
-            .plan(&sym(), f64::INFINITY, Price(dec!(100)), &p)
+            .plan(Venue::Coinbase, &sym(), f64::INFINITY, Price(dec!(100)), &p)
             .is_none());
         assert!(sizer()
-            .plan(&sym(), f64::NEG_INFINITY, Price(dec!(100)), &p)
+            .plan(
+                Venue::Coinbase,
+                &sym(),
+                f64::NEG_INFINITY,
+                Price(dec!(100)),
+                &p
+            )
             .is_none());
     }
 
@@ -190,7 +206,7 @@ mod tests {
         let p = Portfolio::new(dec!(10000));
         // 1.0000001 from float rounding must behave as 1.0, not blow up.
         let order = sizer()
-            .plan(&sym(), 1.0000001, Price(dec!(100)), &p)
+            .plan(Venue::Coinbase, &sym(), 1.0000001, Price(dec!(100)), &p)
             .unwrap();
         assert_eq!(order.qty, Quantity(dec!(100)));
     }
@@ -207,7 +223,7 @@ mod tests {
         assert!(p.equity(Price(dec!(250))) < Decimal::ZERO);
 
         let order = sizer()
-            .plan(&sym(), 0.0, Price(dec!(250)), &p)
+            .plan(Venue::Coinbase, &sym(), 0.0, Price(dec!(250)), &p)
             .expect("must be able to cover");
         assert_eq!(order.side, Side::Buy);
         assert_eq!(order.qty, Quantity(dec!(100)));
@@ -222,7 +238,7 @@ mod tests {
         p.avg_price = dec!(100);
 
         let order = sizer()
-            .plan(&sym(), 0.0, Price(dec!(100)), &p)
+            .plan(Venue::Coinbase, &sym(), 0.0, Price(dec!(100)), &p)
             .expect("an explicit exit must always be sizable");
         assert_eq!(order.side, Side::Sell);
         assert_eq!(order.qty, Quantity(dec!(0.4)));
@@ -231,7 +247,9 @@ mod tests {
     #[test]
     fn a_short_target_from_flat_sells() {
         let p = Portfolio::new(dec!(10000));
-        let order = sizer().plan(&sym(), -1.0, Price(dec!(100)), &p).unwrap();
+        let order = sizer()
+            .plan(Venue::Coinbase, &sym(), -1.0, Price(dec!(100)), &p)
+            .unwrap();
         assert_eq!(order.side, Side::Sell);
         assert_eq!(order.qty, Quantity(dec!(100)));
     }
@@ -245,6 +263,8 @@ mod tests {
         let mut p = Portfolio::new(dec!(0));
         p.qty = dec!(99.95);
         p.cash = dec!(5);
-        assert!(s.plan(&sym(), 1.0, Price(dec!(100)), &p).is_none());
+        assert!(s
+            .plan(Venue::Coinbase, &sym(), 1.0, Price(dec!(100)), &p)
+            .is_none());
     }
 }

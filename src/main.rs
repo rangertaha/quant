@@ -302,7 +302,7 @@ async fn paper(
                     bar.ts_close.format("%H:%M"),
                     bar.close
                 );
-                pending = sizer.plan(&bar.symbol, target, bar.close, &portfolio);
+                pending = sizer.plan(bar.venue, &bar.symbol, target, bar.close, &portfolio);
             }
         }
         emitted = bars.len();

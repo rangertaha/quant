@@ -74,7 +74,7 @@ impl fmt::Display for Symbol {
 }
 
 /// Which venue a piece of data or an order belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Venue {
     Coinbase,

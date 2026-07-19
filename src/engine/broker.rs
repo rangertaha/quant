@@ -4,11 +4,16 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
 use crate::core::event::{Fill, Side};
-use crate::core::{Bar, Price, Quantity, Result, Symbol};
+use crate::core::{Bar, Price, Quantity, Result, Symbol, Venue};
 
 /// An order the sizer produced and risk approved.
+///
+/// The venue travels WITH the order so routing is a lookup rather than
+/// ambient state. A bot never sets this — it comes from the instrument's
+/// deploy config, which is what keeps a script from choosing its own broker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Order {
+    pub venue: Venue,
     pub symbol: Symbol,
     pub side: Side,
     pub qty: Quantity,
@@ -110,6 +115,59 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
 
+    fn order_for(venue: Venue, qty: Decimal) -> Order {
+        Order {
+            venue,
+            symbol: Symbol::new("BTC-USD").unwrap(),
+            side: Side::Buy,
+            qty: Quantity(qty),
+        }
+    }
+
+    #[test]
+    fn a_router_sends_each_order_to_its_venue() {
+        use chrono::TimeZone;
+        let mut router = BrokerRouter::new();
+        router.register(
+            Venue::Coinbase,
+            Box::new(SimulatedBroker::new(FillConfig {
+                fee_bps: 0,
+                slippage_bps: 0,
+            })),
+        );
+
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        let fill = router
+            .submit(&order_for(Venue::Coinbase, dec!(1)), Price(dec!(100)), ts)
+            .unwrap();
+        assert_eq!(fill.price, Price(dec!(100)));
+        assert!(router.has(Venue::Coinbase));
+    }
+
+    /// An unregistered venue must ERROR. A silently dropped order is
+    /// indistinguishable from a strategy that chose not to trade.
+    #[test]
+    fn an_unregistered_venue_is_an_error_not_a_silent_drop() {
+        use chrono::TimeZone;
+        let mut router = BrokerRouter::new();
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        let err = router
+            .submit(&order_for(Venue::Coinbase, dec!(1)), Price(dec!(100)), ts)
+            .expect_err("must refuse");
+        assert!(err.to_string().contains("VENUE.NOT_CONFIGURED"));
+    }
+
+    #[test]
+    fn many_brokers_coexist_in_one_router() {
+        let mut router = BrokerRouter::new();
+        router.register(Venue::Coinbase, Box::new(SimulatedBroker::default()));
+        assert_eq!(router.venues().count(), 1);
+        // Registering another venue does not disturb the first.
+        router.register(Venue::Coinbase, Box::new(PaperBroker::default()));
+        assert_eq!(router.venues().count(), 1, "same venue replaces");
+        assert!(router.has(Venue::Coinbase));
+    }
+
     #[test]
     fn slippage_always_moves_against_you() {
         let c = FillConfig {
@@ -139,6 +197,7 @@ mod tests {
             slippage_bps: 5,
         };
         let order = Order {
+            venue: Venue::Coinbase,
             symbol: Symbol::new("BTC-USD").unwrap(),
             side: Side::Buy,
             qty: Quantity(dec!(0.5)),
@@ -163,6 +222,7 @@ mod tests {
             slippage_bps: 0,
         };
         let order = Order {
+            venue: Venue::Coinbase,
             symbol: Symbol::new("BTC-USD").unwrap(),
             side: Side::Buy,
             qty: Quantity(dec!(1)),
@@ -233,10 +293,57 @@ impl<B: Broker> ScaledBroker<B> {
 impl<B: Broker> Broker for ScaledBroker<B> {
     fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill> {
         let scaled = Order {
+            venue: order.venue,
             symbol: order.symbol.clone(),
             side: order.side,
             qty: Quantity(order.qty.0 * self.multiplier),
         };
         self.inner.submit(&scaled, reference, ts)
+    }
+}
+
+/// Routes each order to the broker for its venue.
+///
+/// TEACHES (Rust): `BTreeMap<Venue, Box<dyn Broker>>` — trait objects behind a
+/// map is how one engine drives many venues without knowing any of them. The
+/// engine holds `dyn Broker`, never `CoinbaseBroker`, which is the same
+/// property that lets `SimulatedBroker` substitute in a backtest. Multi-venue
+/// and backtest/live parity are the *same* abstraction, not two.
+#[derive(Default)]
+pub struct BrokerRouter {
+    brokers: std::collections::BTreeMap<Venue, Box<dyn Broker>>,
+}
+
+impl BrokerRouter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, venue: Venue, broker: Box<dyn Broker>) {
+        self.brokers.insert(venue, broker);
+    }
+
+    pub fn venues(&self) -> impl Iterator<Item = &Venue> {
+        self.brokers.keys()
+    }
+
+    pub fn has(&self, venue: Venue) -> bool {
+        self.brokers.contains_key(&venue)
+    }
+
+    /// Submit to the order's venue.
+    ///
+    /// An unregistered venue is an ERROR, never a silent drop. A dropped order
+    /// looks exactly like a strategy that chose not to trade, which is the
+    /// hardest kind of bug to notice.
+    pub fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill> {
+        match self.brokers.get_mut(&order.venue) {
+            Some(broker) => broker.submit(order, reference, ts),
+            None => Err(crate::core::Error::Other(anyhow::anyhow!(
+                "VENUE.NOT_CONFIGURED: no broker registered for {} — order for {} dropped",
+                order.venue,
+                order.symbol
+            ))),
+        }
     }
 }

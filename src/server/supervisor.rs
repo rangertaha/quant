@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 
-use crate::core::{Bar, Price, Result, Symbol};
+use crate::core::{Bar, Price, Result, Symbol, Venue};
 use crate::engine::risk::{Gate, ProvisionalState, Verdict};
 use crate::engine::{Allocator, Order, Sizer, SizerConfig};
 use crate::strategy::Strategy;
@@ -26,6 +26,9 @@ pub enum BotState {
 
 pub struct BotHandle {
     pub name: String,
+    /// Which venue this bot's instrument trades on. Set from deploy config —
+    /// a script never chooses its own broker.
+    pub venue: Venue,
     pub instrument: Symbol,
     pub state: BotState,
     /// This bot's notional position — its shadow book, tracked separately from
@@ -37,8 +40,18 @@ pub struct BotHandle {
 
 impl BotHandle {
     pub fn new(name: impl Into<String>, instrument: Symbol, strategy: Box<dyn Strategy>) -> Self {
+        Self::on_venue(name, Venue::Coinbase, instrument, strategy)
+    }
+
+    pub fn on_venue(
+        name: impl Into<String>,
+        venue: Venue,
+        instrument: Symbol,
+        strategy: Box<dyn Strategy>,
+    ) -> Self {
         BotHandle {
             name: name.into(),
+            venue,
             instrument,
             state: BotState::Running,
             position: Decimal::ZERO,
@@ -126,9 +139,9 @@ impl Supervisor {
                 (scaled / sleeve).try_into().unwrap_or(0.0)
             };
 
-            if let Some(order) = self
-                .sizer
-                .plan(&bar.symbol, within_sleeve, bar.close, &book)
+            if let Some(order) =
+                self.sizer
+                    .plan(bar.venue, &bar.symbol, within_sleeve, bar.close, &book)
             {
                 order_index.insert(bot.name.clone(), proposed.len());
                 proposed.push((bot.name.clone(), order));
@@ -198,6 +211,7 @@ impl Supervisor {
             orders.push((
                 bot.name.clone(),
                 Order {
+                    venue: bot.venue,
                     symbol: bot.instrument.clone(),
                     side,
                     qty: crate::core::Quantity(bot.position.abs()),

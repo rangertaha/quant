@@ -147,7 +147,7 @@ pub fn run(
                 bar_close: bar.ts_close,
                 target,
             });
-            pending = sizer.plan(&bar.symbol, target, bar.close, &portfolio);
+            pending = sizer.plan(bar.venue, &bar.symbol, target, bar.close, &portfolio);
 
             // THE SAME GATE LIVE USES. Without this the backtest reaches the
             // broker by a second path, and "exactly one path, and it passes

@@ -11,7 +11,9 @@ pub mod risk;
 pub mod sizer;
 
 pub use allocator::Allocator;
-pub use broker::{Broker, FillConfig, Order, PaperBroker, ScaledBroker, SimulatedBroker};
+pub use broker::{
+    Broker, BrokerRouter, FillConfig, Order, PaperBroker, ScaledBroker, SimulatedBroker,
+};
 pub use clock::{Clock, LiveClock, TestClock};
 pub use portfolio::Portfolio;
 pub use risk::{Gate, GateLimits, ProvisionalState, RiskCheck, Verdict};

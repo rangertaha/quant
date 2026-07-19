@@ -233,6 +233,7 @@ mod tests {
 
     fn order(side: Side, qty: Decimal) -> Order {
         Order {
+            venue: crate::core::Venue::Coinbase,
             symbol: Symbol::new("BTC-USD").unwrap(),
             side,
             qty: Quantity(qty),

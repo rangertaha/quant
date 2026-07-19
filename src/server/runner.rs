@@ -14,7 +14,7 @@ use crate::core::event::Tick;
 use crate::core::{Price, Result, Symbol, Timeframe, Venue};
 use crate::data::aggregate::aggregate;
 use crate::engine::clock::{Clock, LiveClock};
-use crate::engine::{Broker, FillConfig, PaperBroker};
+use crate::engine::{BrokerRouter, FillConfig, PaperBroker};
 use crate::server::supervisor::Supervisor;
 
 /// What one closed bar produced.
@@ -30,7 +30,7 @@ pub struct BarOutcome {
 /// interesting logic is here, and the loop below is only plumbing.
 pub fn drive_bar(
     supervisor: &mut Supervisor,
-    broker: &mut dyn Broker,
+    router: &mut BrokerRouter,
     bar: &crate::core::Bar,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<BarOutcome> {
@@ -41,7 +41,10 @@ pub fn drive_bar(
     };
 
     for (bot, order) in tick.orders {
-        let fill = broker.submit(&order, bar.close, now)?;
+        // Routed by the order's venue. An unconfigured venue errors rather
+        // than silently dropping — a dropped order is indistinguishable from a
+        // strategy that chose not to trade.
+        let fill = router.submit(&order, bar.close, now)?;
         let signed = match fill.side {
             crate::core::event::Side::Buy => fill.qty.0,
             crate::core::event::Side::Sell => -fill.qty.0,
@@ -60,7 +63,11 @@ pub async fn run(
     tf: Timeframe,
 ) -> Result<()> {
     let clock = LiveClock;
-    let mut broker = PaperBroker::new(FillConfig::default());
+    let mut router = BrokerRouter::new();
+    router.register(
+        Venue::Coinbase,
+        Box::new(PaperBroker::new(FillConfig::default())),
+    );
 
     let (tx, mut rx) = mpsc::channel::<Tick>(4096);
     let feed_symbol = symbol.clone();
@@ -85,7 +92,7 @@ pub async fn run(
 
         for bar in &bars[emitted..] {
             let mut sup = state.lock().expect("supervisor lock");
-            match drive_bar(&mut sup, &mut broker, bar, clock.now()) {
+            match drive_bar(&mut sup, &mut router, bar, clock.now()) {
                 Ok(outcome) => {
                     for (bot, qty) in &outcome.filled {
                         tracing::info!(bot = %bot, qty = %qty, price = %bar.close, "fill");
@@ -138,6 +145,18 @@ mod tests {
         )
     }
 
+    fn router_with_sim() -> BrokerRouter {
+        let mut r = BrokerRouter::new();
+        r.register(
+            Venue::Coinbase,
+            Box::new(SimulatedBroker::new(FillConfig {
+                fee_bps: 0,
+                slippage_bps: 0,
+            })),
+        );
+        r
+    }
+
     fn supervisor_with(n: usize, sleeve: Decimal) -> Supervisor {
         let mut s = Supervisor::new(dec!(100000));
         for i in 0..n {
@@ -160,10 +179,7 @@ mod tests {
     #[test]
     fn one_bar_drives_every_bot() {
         let mut sup = supervisor_with(3, dec!(0.05));
-        let mut broker = SimulatedBroker::new(FillConfig {
-            fee_bps: 0,
-            slippage_bps: 0,
-        });
+        let mut broker = router_with_sim();
 
         let mut filled = Vec::new();
         for i in 0..4 {
@@ -184,10 +200,7 @@ mod tests {
     #[test]
     fn fills_are_attributed_to_the_bot_that_asked() {
         let mut sup = supervisor_with(2, dec!(0.05));
-        let mut broker = SimulatedBroker::new(FillConfig {
-            fee_bps: 0,
-            slippage_bps: 0,
-        });
+        let mut broker = router_with_sim();
         for i in 0..4 {
             drive_bar(&mut sup, &mut broker, &bar(100.0, i), Utc::now()).unwrap();
         }
@@ -201,10 +214,7 @@ mod tests {
     fn refused_orders_are_reported() {
         // Two bots at 40% each: together far past the 30% concentration cap.
         let mut sup = supervisor_with(2, dec!(0.4));
-        let mut broker = SimulatedBroker::new(FillConfig {
-            fee_bps: 0,
-            slippage_bps: 0,
-        });
+        let mut broker = router_with_sim();
 
         let mut rejected = Vec::new();
         for i in 0..4 {
@@ -214,10 +224,41 @@ mod tests {
         assert!(!rejected.is_empty(), "the cap must refuse something");
     }
 
+    /// **Many brokers, one engine.** A venue with no broker registered ERRORS
+    /// rather than silently dropping the order — a dropped order is
+    /// indistinguishable from a strategy that chose not to trade.
+    #[test]
+    fn an_order_for_an_unconfigured_venue_is_refused() {
+        let mut sup = supervisor_with(1, dec!(0.05));
+        let mut empty = BrokerRouter::new();
+
+        let mut failed = false;
+        for i in 0..4 {
+            if drive_bar(&mut sup, &mut empty, &bar(100.0, i), Utc::now()).is_err() {
+                failed = true;
+            }
+        }
+        assert!(failed, "an unrouted order must surface as an error");
+    }
+
+    #[test]
+    fn a_registered_venue_routes_successfully() {
+        let mut sup = supervisor_with(1, dec!(0.05));
+        let mut router = router_with_sim();
+        let mut filled = 0;
+        for i in 0..4 {
+            filled += drive_bar(&mut sup, &mut router, &bar(100.0, i), Utc::now())
+                .unwrap()
+                .filled
+                .len();
+        }
+        assert!(filled > 0);
+    }
+
     #[test]
     fn a_bar_for_another_instrument_is_ignored() {
         let mut sup = supervisor_with(2, dec!(0.05));
-        let mut broker = SimulatedBroker::new(FillConfig::default());
+        let mut broker = router_with_sim();
         let mut other = bar(100.0, 0);
         other.symbol = Symbol::new("ETH-USD").unwrap();
 
