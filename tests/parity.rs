@@ -51,6 +51,8 @@ fn config() -> BacktestConfig {
             slippage_bps: 5,
         },
         sizer: SizerConfig::default(),
+        enforce_risk: true,
+        limits: quant::engine::GateLimits::single_strategy(),
     }
 }
 

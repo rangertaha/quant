@@ -43,6 +43,17 @@ pub struct ProvisionalState {
 }
 
 impl ProvisionalState {
+    /// Clear the per-second order counter.
+    ///
+    /// Nothing reset this previously, so after N approved orders the rate
+    /// limit rejected permanently. The caller owns the window boundary because
+    /// only it knows the clock.
+    pub fn begin_second(&mut self) {
+        self.orders_this_second = 0;
+    }
+}
+
+impl ProvisionalState {
     pub fn exposure_of(&self, symbol: &str) -> Decimal {
         self.exposure.get(symbol).copied().unwrap_or_default()
     }
@@ -61,8 +72,14 @@ impl ProvisionalState {
     pub fn is_reducing(&self, order: &Order, price: Decimal) -> bool {
         let before = self.exposure_of(order.symbol.as_str());
         let after = before + self.delta(order) * price;
+        // Zero is sign-compatible with BOTH directions. Requiring
+        // `(after >= 0) == (before >= 0)` classified covering a short to
+        // EXACTLY flat as non-reducing — so the kill switch rejected the one
+        // order an incident calls for, while the equivalent long close passed.
         after.abs() < before.abs()
-            && (before.is_zero() || (after >= Decimal::ZERO) == (before >= Decimal::ZERO))
+            && (before.is_zero()
+                || after.is_zero()
+                || (after > Decimal::ZERO) == (before > Decimal::ZERO))
     }
 
     /// Apply an approved order, so the next order in the tick sees it.
@@ -82,13 +99,61 @@ pub trait RiskCheck: Send + Sync {
     fn check(&self, order: &Order, price: Decimal, state: &ProvisionalState) -> Verdict;
 }
 
-/// Compiled in. Not addressable by configuration.
-fn mandatory() -> Vec<Box<dyn RiskCheck>> {
+/// Tunable thresholds for the mandatory checks.
+///
+/// The CHECKS are compiled in and cannot be removed; only their limits are
+/// configurable. That distinction matters: an operator may tighten a cap, but
+/// no configuration can produce a gate that always allows.
+#[derive(Debug, Clone, Copy)]
+pub struct GateLimits {
+    /// Max fraction of equity in one instrument, across every bot.
+    pub max_concentration: Decimal,
+    pub max_daily_loss: Decimal,
+    pub max_orders_per_second: u32,
+}
+
+impl Default for GateLimits {
+    fn default() -> Self {
+        GateLimits {
+            max_concentration: Decimal::try_from(0.30).unwrap_or_default(),
+            max_daily_loss: Decimal::try_from(0.05).unwrap_or_default(),
+            max_orders_per_second: 10,
+        }
+    }
+}
+
+impl GateLimits {
+    /// Limits for a SINGLE-strategy backtest.
+    ///
+    /// Concentration is a *portfolio* limit — it exists because per-bot caps do
+    /// not compose, so several bots can stack into one instrument. A lone
+    /// strategy deploying its whole allocation is not that failure, and capping
+    /// it at 30% would make every single-strategy backtest meaningless.
+    ///
+    /// The kill switch, daily-loss halt and rate limit still apply, so this
+    /// relaxes a threshold rather than removing a check. A multi-bot portfolio
+    /// backtest uses `default()`.
+    pub fn single_strategy() -> Self {
+        GateLimits {
+            max_concentration: Decimal::ONE,
+            ..Default::default()
+        }
+    }
+}
+
+/// Compiled in. Only the thresholds are configurable, never the membership.
+fn mandatory(limits: GateLimits) -> Vec<Box<dyn RiskCheck>> {
     vec![
         Box::new(KillSwitch),
-        Box::new(DailyLoss::default()),
-        Box::new(GlobalConcentration::default()),
-        Box::new(OrderRate::default()),
+        Box::new(DailyLoss {
+            max_pct: limits.max_daily_loss,
+        }),
+        Box::new(GlobalConcentration {
+            max_pct: limits.max_concentration,
+        }),
+        Box::new(OrderRate {
+            max_per_second: limits.max_orders_per_second,
+        }),
     ]
 }
 
@@ -105,8 +170,12 @@ impl Default for Gate {
 
 impl Gate {
     pub fn new() -> Self {
+        Self::with_limits(GateLimits::default())
+    }
+
+    pub fn with_limits(limits: GateLimits) -> Self {
         Gate {
-            mandatory: mandatory(),
+            mandatory: mandatory(limits),
             plugins: Vec::new(),
         }
     }
@@ -216,6 +285,31 @@ mod tests {
     /// A "flatten" that would flip the position past zero is NOT reducing, and
     /// must not inherit the carve-out. This is the case a name-based exemption
     /// gets wrong.
+    /// Covering a short to EXACTLY flat is reducing. It previously was not,
+    /// so the kill switch blocked the very order an incident calls for — while
+    /// the equivalent long close passed.
+    #[test]
+    fn covering_a_short_to_flat_is_reducing() {
+        let mut s = state(dec!(10000));
+        s.exposure.insert("BTC-USD".into(), dec!(-1000));
+        assert!(
+            s.is_reducing(&order(Side::Buy, dec!(10)), dec!(100)),
+            "-1000 -> 0 must be reducing"
+        );
+
+        s.kill_switch = true;
+        let gate = Gate::new();
+        let v = gate.evaluate(&[(order(Side::Buy, dec!(10)), dec!(100))], &mut s);
+        assert_eq!(v[0], Verdict::Allow, "must be able to flatten a short");
+    }
+
+    #[test]
+    fn closing_a_long_to_flat_is_also_reducing() {
+        let mut s = state(dec!(10000));
+        s.exposure.insert("BTC-USD".into(), dec!(1000));
+        assert!(s.is_reducing(&order(Side::Sell, dec!(10)), dec!(100)));
+    }
+
     #[test]
     fn an_order_that_flips_the_sign_is_not_treated_as_reducing() {
         let s = state(dec!(10000));
@@ -289,6 +383,25 @@ mod tests {
         s.exposure.insert("BTC-USD".into(), dec!(10000));
         let v = gate.evaluate(&[(order(Side::Sell, dec!(1)), dec!(100))], &mut s);
         assert_eq!(v[0], Verdict::Reject("RISK.RATE_LIMIT"));
+    }
+
+    /// Limits are configurable; membership is not. No configuration can
+    /// produce a gate that always allows.
+    #[test]
+    fn relaxing_a_limit_does_not_remove_the_check() {
+        let gate = Gate::with_limits(GateLimits::single_strategy());
+        assert_eq!(gate.mandatory_len(), 4, "every check is still present");
+
+        // Concentration is relaxed to 100%...
+        let mut s = state(dec!(10000));
+        let v = gate.evaluate(&[(order(Side::Buy, dec!(100)), dec!(100))], &mut s);
+        assert_eq!(v[0], Verdict::Allow);
+
+        // ...but the kill switch still bites.
+        let mut s = state(dec!(10000));
+        s.kill_switch = true;
+        let v = gate.evaluate(&[(order(Side::Buy, dec!(1)), dec!(100))], &mut s);
+        assert_eq!(v[0], Verdict::Reject("RISK.KILL_SWITCH"));
     }
 
     #[test]

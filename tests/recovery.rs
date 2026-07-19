@@ -62,6 +62,11 @@ fn state_survives_an_abrupt_death() {
     assert_eq!(before, after, "replayed state must match exactly");
     assert_eq!(after.orders_filled, 40);
     assert_eq!(after.position("BTC-USD"), dec!(0));
+    // Assert CASH too. An alternating buy/sell fixture leaves position at zero
+    // even if the sign convention were inverted wholesale — cash would not
+    // survive that.
+    assert_eq!(after.fees_paid, dec!(100.8), "40 fills x 2.52");
+    assert_eq!(after.cash, dec!(-100.8), "flat, so only fees moved cash");
 }
 
 /// A crash *between* logging an order and it filling must leave a recoverable
@@ -158,6 +163,25 @@ fn reconciliation_survives_replay() {
 
 /// Replaying twice must produce identical state — determinism at the store
 /// layer, not just in the backtest loop.
+/// An asymmetric fixture: 3 buys, 1 sell. A symmetric one leaves position at
+/// zero even under an inverted sign convention, so it proves less than it
+/// appears to.
+#[test]
+fn replay_gets_the_direction_right_not_just_the_magnitude() {
+    let log = EventLog::in_memory().unwrap();
+    for _ in 0..3 {
+        log.append(Utc::now(), Some("b"), &filled(0, "Buy"))
+            .unwrap();
+    }
+    log.append(Utc::now(), Some("b"), &filled(0, "Sell"))
+        .unwrap();
+
+    let p = Projection::replay(&log).unwrap();
+    assert_eq!(p.position("BTC-USD"), dec!(0.2), "3 buys - 1 sell of 0.1");
+    // 3 buys at 42000 cost 12600; 1 sell returns 4200; fees 4 x 2.52.
+    assert_eq!(p.cash, dec!(-8410.08));
+}
+
 #[test]
 fn replay_is_deterministic() {
     let log = EventLog::in_memory().unwrap();

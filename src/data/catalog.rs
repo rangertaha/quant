@@ -98,11 +98,13 @@ impl Catalog {
         let mut written = 0;
         for (year, incoming) in by_year {
             let path = self.file(venue, &symbol, tf, year);
-            let mut merged = self.read_file(&path)?;
-            merged.extend(incoming);
-
-            // Last write wins on a duplicate timestamp — a re-fetch should
-            // replace a bar, not append beside it.
+            // INCOMING FIRST. `sort_by_key` is stable and `dedup_by_key` keeps
+            // the FIRST of each run, so ordering the fresh bars ahead of the
+            // stored ones is what makes a re-fetch replace rather than be
+            // ignored. Reversed, a bar captured mid-formation would be frozen
+            // into the catalogue permanently and no re-run would repair it.
+            let mut merged = incoming;
+            merged.extend(self.read_file(&path)?);
             merged.sort_by_key(|b| b.ts_open);
             merged.dedup_by_key(|b| b.ts_open);
 
@@ -445,6 +447,30 @@ mod tests {
 
         let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).unwrap();
         assert_eq!(read.len(), 5, "re-writing the same bars must not duplicate");
+    }
+
+    /// A re-fetch must REPLACE a stored bar, not be silently ignored. A bar
+    /// captured mid-formation is otherwise frozen forever.
+    #[test]
+    fn a_refetch_corrects_a_stored_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::new(dir.path());
+
+        let mut early = bar_at(T0);
+        early.close = Price(dec!(100));
+        cat.write(&[early]).unwrap();
+
+        let mut corrected = bar_at(T0);
+        corrected.close = Price(dec!(105));
+        cat.write(&[corrected]).unwrap();
+
+        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).unwrap();
+        assert_eq!(read.len(), 1, "still one bar");
+        assert_eq!(
+            read[0].close,
+            Price(dec!(105)),
+            "the correction must win over the stored value"
+        );
     }
 
     #[test]

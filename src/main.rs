@@ -54,6 +54,16 @@ enum Command {
         #[arg(long)]
         record: Option<PathBuf>,
     },
+    /// Start the control plane.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8088")]
+        bind: String,
+        /// Bots to supervise: name=script.rhai:sleeve
+        #[arg(long = "bot")]
+        bots: Vec<String>,
+        #[arg(long, default_value_t = 100_000.0)]
+        equity: f64,
+    },
     /// Replay recorded ticks and diff the decision trace.
     ///
     /// `compare` measures outcomes; this measures DECISIONS. It is the test
@@ -180,6 +190,7 @@ async fn run() -> Result<()> {
             bars,
             record,
         } => paper(&symbol, &tf, &bot, bars, record.as_deref()).await,
+        Command::Serve { bind, bots, equity } => serve(&bind, &bots, equity).await,
         Command::VerifyParity {
             ticks,
             bot,
@@ -333,6 +344,54 @@ async fn paper(
     Ok(())
 }
 
+/// Start the control plane.
+async fn serve(bind: &str, bots: &[String], equity: f64) -> Result<()> {
+    use quant::server::http::{serve as http_serve, AppState};
+    use quant::server::supervisor::{BotHandle, Supervisor};
+    use quant::server::SecretStore;
+    use rust_decimal::Decimal;
+    use std::sync::{Arc, Mutex};
+
+    // The bootstrap token comes from the environment or a file — never from
+    // the API itself, which would be a circular dependency that locks you out.
+    let token = std::env::var("QUANT_TOKEN").unwrap_or_else(|_| {
+        let generated = uuid::Uuid::new_v4().to_string();
+        println!("  no QUANT_TOKEN set — generated for this session:\n    {generated}\n");
+        generated
+    });
+
+    let mut sup = Supervisor::new(Decimal::try_from(equity).unwrap_or(Decimal::from(100_000)));
+    for spec in bots {
+        // name=path:sleeve
+        let (name, rest) = spec.split_once('=').ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "expected name=script.rhai:sleeve, got {spec}"
+            ))
+        })?;
+        let (path, sleeve) = rest.rsplit_once(':').unwrap_or((rest, "0.1"));
+        let source = std::fs::read_to_string(path)?;
+        let bot = quant::script::RhaiBot::compile(name, &source)?;
+        let instrument = Symbol::new(bot.config().instrument.clone())?;
+        let sleeve: Decimal = sleeve.parse().unwrap_or(Decimal::try_from(0.1).unwrap());
+        sup.add(BotHandle::new(name, instrument, Box::new(bot)), sleeve)?;
+        println!("  bot {name} · sleeve {sleeve} · {path}");
+    }
+
+    let addr: std::net::SocketAddr = bind
+        .parse()
+        .map_err(|e| Error::Other(anyhow::anyhow!("bad --bind {bind}: {e}")))?;
+
+    let state = Arc::new(AppState {
+        supervisor: Mutex::new(sup),
+        secrets: Mutex::new(SecretStore::new()),
+        token,
+        applied: Mutex::new(Default::default()),
+        last_price: Mutex::new(Decimal::from(42_000)),
+    });
+
+    http_serve(state, addr, false).await
+}
+
 /// Replay recorded ticks through the same runner and diff the decisions.
 fn verify_parity(
     ticks_path: &std::path::Path,
@@ -459,6 +518,12 @@ fn backtest(
             slippage_bps,
         },
         sizer: SizerConfig::default(),
+        // The same gate live uses. Single-strategy limits relax the portfolio
+        // concentration cap — a lone strategy deploying its allocation is not
+        // the "several bots stack into one instrument" failure that cap
+        // exists for — while every check remains in place.
+        enforce_risk: true,
+        limits: quant::engine::GateLimits::single_strategy(),
     };
 
     // Same runner either way — the strategy is the only thing that varies.

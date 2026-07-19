@@ -9,6 +9,7 @@ use rust_decimal::Decimal;
 
 use crate::core::{Bar, Result};
 use crate::engine::clock::Clock;
+use crate::engine::risk::{Gate, GateLimits, ProvisionalState, Verdict};
 use crate::engine::{
     Broker, FillConfig, Portfolio, SimulatedBroker, Sizer, SizerConfig, TestClock,
 };
@@ -18,6 +19,16 @@ pub struct BacktestConfig {
     pub starting_cash: Decimal,
     pub fill: FillConfig,
     pub sizer: SizerConfig,
+    /// Run orders through the risk gate, exactly as live does.
+    ///
+    /// On by default. With it off, a backtest can produce results the live
+    /// engine would refuse to generate — which is precisely the
+    /// backtest/live divergence this design exists to prevent. It is a flag
+    /// only so a test can isolate the sizer.
+    pub enforce_risk: bool,
+    /// Risk thresholds. Defaults to `single_strategy()` — see its docs for why
+    /// concentration is relaxed for a lone strategy while every check remains.
+    pub limits: GateLimits,
 }
 
 impl Default for BacktestConfig {
@@ -26,6 +37,8 @@ impl Default for BacktestConfig {
             starting_cash: Decimal::from(10_000),
             fill: FillConfig::default(),
             sizer: SizerConfig::default(),
+            enforce_risk: true,
+            limits: GateLimits::single_strategy(),
         }
     }
 }
@@ -44,6 +57,9 @@ pub struct Decision {
 
 pub struct BacktestResult {
     pub metrics: Metrics,
+    /// Orders the risk gate refused, by status code. A backtest that silently
+    /// discarded them would overstate what the strategy can actually do.
+    pub rejections: Vec<(chrono::DateTime<chrono::Utc>, &'static str)>,
     pub equity: Vec<Decimal>,
     pub fills: Vec<crate::core::event::Fill>,
     /// The ordered decision trace — the parity artifact.
@@ -70,32 +86,54 @@ pub fn run(
     let mut portfolio = Portfolio::new(config.starting_cash);
     let sizer = Sizer::new(config.sizer);
 
+    let gate = Gate::with_limits(config.limits);
     let mut equity = Vec::with_capacity(bars.len());
     let mut decisions: Vec<Decision> = Vec::new();
+    let mut rejections: Vec<(chrono::DateTime<chrono::Utc>, &'static str)> = Vec::new();
     let mut pending: Option<crate::engine::Order> = None;
-    let (mut trades, mut wins, mut bars_in_market) = (0usize, 0usize, 0usize);
+    // `fills` counts executions; `round_trips` counts completed entry->exit
+    // cycles. Dividing wins (only ever incremented on a close) by fills caps
+    // win_rate near 0.5 by construction — a perfect strategy would read as a
+    // coin flip.
+    let (mut fills, mut round_trips, mut wins, mut bars_in_market) =
+        (0usize, 0usize, 0usize, 0usize);
     let mut entry_equity: Option<Decimal> = None;
+    // The daily-loss limit is measured against the equity at the START OF THE
+    // UTC DAY. Anchoring it to the run's opening balance instead silently
+    // turns a "daily" limit into a LIFETIME one: once equity is 5% below where
+    // the backtest began, every subsequent order is refused forever.
+    let mut day_start_equity = config.starting_cash;
+    let mut current_day = bars.first().map(|b| b.ts_close.date_naive());
 
     for bar in bars.iter() {
         // The clock advances to the bar's CLOSE — the moment the bar is
         // genuinely knowable.
         clock.set(bar.ts_close);
 
+        // Roll the daily-loss anchor at the UTC boundary.
+        let day = bar.ts_close.date_naive();
+        if current_day != Some(day) {
+            day_start_equity = portfolio.equity(bar.open);
+            current_day = Some(day);
+        }
+
         // An order decided on the previous bar fills at this bar's open.
         if let Some(order) = pending.take() {
             let fill = broker.submit(&order, bar.open, clock.now())?;
             let was_flat = portfolio.qty.is_zero();
             portfolio.apply(&fill);
-            trades += 1;
+            fills += 1;
 
-            if was_flat {
-                entry_equity = Some(portfolio.equity(bar.open));
-            } else if portfolio.qty.is_zero() {
+            if portfolio.qty.is_zero() && !was_flat {
+                round_trips += 1;
                 if let Some(entry) = entry_equity.take() {
                     if portfolio.equity(bar.open) > entry {
                         wins += 1;
                     }
                 }
+            } else if was_flat || entry_equity.is_none() {
+                // Opening, or re-opening after a flip: this is the new entry.
+                entry_equity = Some(portfolio.equity(bar.open));
             }
         }
 
@@ -110,6 +148,26 @@ pub fn run(
                 target,
             });
             pending = sizer.plan(&bar.symbol, target, bar.close, &portfolio);
+
+            // THE SAME GATE LIVE USES. Without this the backtest reaches the
+            // broker by a second path, and "exactly one path, and it passes
+            // risk" is false for the results you actually make decisions on.
+            if config.enforce_risk {
+                if let Some(order) = pending.take() {
+                    let mut state = ProvisionalState {
+                        equity: portfolio.equity(bar.close),
+                        day_start_equity,
+                        exposure: [(bar.symbol.as_str().to_string(), portfolio.qty * bar.close.0)]
+                            .into_iter()
+                            .collect(),
+                        ..Default::default()
+                    };
+                    match gate.evaluate(&[(order.clone(), bar.close.0)], &mut state)[0] {
+                        Verdict::Allow | Verdict::Reduce(_) => pending = Some(order),
+                        Verdict::Reject(code) => rejections.push((bar.ts_close, code)),
+                    }
+                }
+            }
         }
 
         equity.push(portfolio.equity(bar.close));
@@ -122,7 +180,8 @@ pub fn run(
 
     let metrics = Metrics::compute(
         &equity,
-        trades,
+        fills,
+        round_trips,
         wins,
         portfolio.fees_paid,
         bars_in_market,
@@ -131,6 +190,7 @@ pub fn run(
 
     Ok(BacktestResult {
         metrics,
+        rejections,
         equity,
         fills: broker.fills,
         decisions,
@@ -145,6 +205,9 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
 
+    /// Bars where open != close, so a test CAN distinguish filling at the next
+    /// open from filling at the deciding close. With `open == close` the
+    /// lookahead assertion is trivially true and cannot fail.
     fn bars_from(closes: &[f64]) -> Vec<Bar> {
         closes
             .iter()
@@ -178,6 +241,8 @@ mod tests {
                 deadband_bps: 0,
                 min_notional: dec!(1),
             },
+            enforce_risk: true,
+            limits: GateLimits::single_strategy(),
         }
     }
 
@@ -208,23 +273,53 @@ mod tests {
     /// Fills must use the NEXT bar's open. If the loop filled at the deciding
     /// bar's close, a strategy buying into a gap-up would capture the gap for
     /// free — the classic lookahead that makes a bad strategy look excellent.
+    /// **Fills must use the NEXT bar's open, never the deciding bar's close.**
+    ///
+    /// The fixture gives every bar a distinct open and close, so the two are
+    /// distinguishable. With `open == close` (the previous fixture) this
+    /// assertion was trivially true and could not have caught a regression.
     #[test]
     fn orders_fill_at_the_next_bar_open_not_the_deciding_close() {
-        // Flat, then a step up. The strategy goes long on the step.
-        let mut closes = vec![100.0; 30];
-        closes.extend(vec![200.0; 30]);
-        let bars = bars_from(&closes);
+        // Rising series so opens and closes never coincide.
+        let closes: Vec<f64> = (0..60).map(|i| 100.0 + i as f64 * 5.0).collect();
+        let bars: Vec<Bar> = closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let open = Price(Decimal::try_from(c - 2.0).unwrap());
+                let close = Price(Decimal::try_from(c).unwrap());
+                let high = Price(Decimal::try_from(c + 1.0).unwrap());
+                let low = Price(Decimal::try_from(c - 3.0).unwrap());
+                Bar::new(
+                    Venue::Coinbase,
+                    Symbol::new("BTC-USD").unwrap(),
+                    Timeframe::H1,
+                    Utc.timestamp_opt(1_704_117_600 + i as i64 * 3600, 0)
+                        .unwrap(),
+                    open,
+                    high,
+                    low,
+                    close,
+                    Quantity(Decimal::ONE),
+                )
+            })
+            .collect();
 
-        let mut s = SmaCross::new(2, 5);
-        let r = run(&bars, &mut s, &zero_cost()).unwrap();
+        let opens: Vec<Decimal> = bars.iter().map(|b| b.open.0).collect();
+        let closes_d: Vec<Decimal> = bars.iter().map(|b| b.close.0).collect();
 
-        // Any fill must be at a price that appears at or after the decision —
-        // never below the pre-step price while claiming the post-step move.
-        assert!(!r.fills.is_empty());
+        let r = run(&bars, &mut SmaCross::new(2, 5), &zero_cost()).unwrap();
+        assert!(!r.fills.is_empty(), "the test must actually fill");
+
         for fill in &r.fills {
             assert!(
-                fill.price.0 == dec!(100) || fill.price.0 == dec!(200),
-                "fill at {} is not a real bar open",
+                opens.contains(&fill.price.0),
+                "fill at {} is not any bar's OPEN",
+                fill.price
+            );
+            assert!(
+                !closes_d.contains(&fill.price.0),
+                "fill at {} matches a CLOSE — that is lookahead",
                 fill.price
             );
         }
@@ -257,6 +352,72 @@ mod tests {
             "costs must reduce the result"
         );
         assert!(costly.metrics.fees > 0.0);
+    }
+
+    /// The daily-loss limit must reset each UTC day. Anchored to the run's
+    /// opening balance it becomes a LIFETIME limit — once equity is 5% down,
+    /// the strategy is halted permanently and the remaining years of the
+    /// backtest are fiction.
+    #[test]
+    fn the_daily_loss_limit_resets_each_day_not_once_per_run() {
+        // A long, steady decline: equity ends far more than 5% below its start,
+        // but no SINGLE day loses 5%.
+        let closes: Vec<f64> = (0..24 * 40).map(|i| 100.0 - i as f64 * 0.02).collect();
+        let bars = bars_from(&closes);
+
+        let r = run(&bars, &mut SmaCross::new(2, 5), &zero_cost()).unwrap();
+        let halts = r
+            .rejections
+            .iter()
+            .filter(|(_, c)| *c == "RISK.DAILY_LOSS_HALT")
+            .count();
+        assert_eq!(
+            halts, 0,
+            "a slow decline must not trip a DAILY limit; got {halts} halts"
+        );
+    }
+
+    /// **The backtest must reach the broker through the SAME gate as live.**
+    ///
+    /// Without this, a backtest can produce results the live engine would
+    /// refuse to generate — the exact divergence the parity work exists to
+    /// prevent. A full-capital target is 100% of equity in one instrument,
+    /// well past the 30% global concentration cap.
+    #[test]
+    fn the_risk_gate_runs_in_the_backtest_path() {
+        let mut closes = vec![100.0; 30];
+        closes.extend(vec![200.0; 30]);
+        let bars = bars_from(&closes);
+
+        // Portfolio limits (30% cap) rather than single-strategy limits.
+        let portfolio_limits = BacktestConfig {
+            limits: GateLimits::default(),
+            ..zero_cost()
+        };
+        let gated = run(&bars, &mut SmaCross::new(2, 5), &portfolio_limits).unwrap();
+        assert!(
+            !gated.rejections.is_empty(),
+            "a 100% target must be refused by the concentration cap"
+        );
+        assert!(gated
+            .rejections
+            .iter()
+            .any(|(_, code)| *code == "RISK.GLOBAL_CONCENTRATION"));
+
+        // And with the gate disabled the same orders go through, proving the
+        // gate is what stopped them rather than the sizer.
+        let ungated = run(
+            &bars,
+            &mut SmaCross::new(2, 5),
+            &BacktestConfig {
+                enforce_risk: false,
+                limits: GateLimits::default(),
+                ..zero_cost()
+            },
+        )
+        .unwrap();
+        assert!(ungated.rejections.is_empty());
+        assert!(ungated.metrics.trades > gated.metrics.trades);
     }
 
     #[test]

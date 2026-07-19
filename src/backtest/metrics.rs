@@ -11,7 +11,11 @@ use rust_decimal::Decimal;
 #[derive(Debug, Clone, Default)]
 pub struct Metrics {
     pub bars: usize,
+    /// Individual executions.
     pub trades: usize,
+    /// Completed entry->exit cycles. `win_rate` is measured against THIS, not
+    /// against fills — otherwise it caps near 0.5 by construction.
+    pub round_trips: usize,
     pub starting_equity: f64,
     pub ending_equity: f64,
     pub total_return: f64,
@@ -30,6 +34,7 @@ impl Metrics {
     pub fn compute(
         equity: &[Decimal],
         trades: usize,
+        round_trips: usize,
         wins: usize,
         fees: Decimal,
         bars_in_market: usize,
@@ -41,6 +46,7 @@ impl Metrics {
             return Metrics {
                 bars,
                 trades,
+                round_trips,
                 ..Default::default()
             };
         }
@@ -87,13 +93,19 @@ impl Metrics {
             sharpe,
             fees,
             gross_pnl,
-            cost_ratio: if gross_pnl.abs() > f64::EPSILON {
+            // When gross P&L is ~0 and fees are not, costs consumed the ENTIRE
+            // edge. Reporting 0.0 there would show the worst possible outcome
+            // as the cleanest — the exact case this metric exists to reveal.
+            cost_ratio: if gross_pnl.abs() > 1e-9 {
                 fees / gross_pnl.abs()
+            } else if fees > 0.0 {
+                f64::INFINITY
             } else {
                 0.0
             },
-            win_rate: if trades > 0 {
-                wins as f64 / trades as f64
+            round_trips,
+            win_rate: if round_trips > 0 {
+                wins as f64 / round_trips as f64
             } else {
                 0.0
             },
@@ -105,7 +117,12 @@ impl Metrics {
     /// saying so is how a backtest produces confidence instead of caution.
     pub fn warnings(&self) -> Vec<String> {
         let mut w = Vec::new();
-        if self.cost_ratio > 0.15 {
+        if self.cost_ratio.is_infinite() {
+            w.push(format!(
+                "costs ({:.2}) consumed the entire gross edge — no tradeable margin",
+                self.fees
+            ));
+        } else if self.cost_ratio > 0.15 {
             w.push(format!(
                 "costs are {:.0}% of gross P&L — the edge is thin relative to fees",
                 self.cost_ratio * 100.0
@@ -131,7 +148,7 @@ mod tests {
 
     #[test]
     fn a_flat_curve_has_no_return_and_no_drawdown() {
-        let m = Metrics::compute(&[dec!(100); 10], 0, 0, dec!(0), 0, 8760.0);
+        let m = Metrics::compute(&[dec!(100); 10], 0, 0, 0, dec!(0), 0, 8760.0);
         assert_eq!(m.total_return, 0.0);
         assert_eq!(m.max_drawdown, 0.0);
         assert_eq!(m.sharpe, 0.0);
@@ -140,14 +157,14 @@ mod tests {
     #[test]
     fn drawdown_is_peak_to_trough() {
         let eq = vec![dec!(100), dec!(120), dec!(90), dec!(110)];
-        let m = Metrics::compute(&eq, 0, 0, dec!(0), 0, 8760.0);
+        let m = Metrics::compute(&eq, 0, 0, 0, dec!(0), 0, 8760.0);
         assert!((m.max_drawdown - 0.25).abs() < 1e-9, "120 -> 90 is 25%");
     }
 
     #[test]
     fn total_return_is_end_over_start() {
         let eq = vec![dec!(100), dec!(150)];
-        let m = Metrics::compute(&eq, 0, 0, dec!(0), 0, 8760.0);
+        let m = Metrics::compute(&eq, 0, 0, 0, dec!(0), 0, 8760.0);
         assert!((m.total_return - 0.5).abs() < 1e-9);
     }
 
@@ -156,14 +173,35 @@ mod tests {
     fn cost_ratio_exposes_a_thin_edge() {
         // Net +10 after paying 90 in fees: gross was 100, so costs are 90%.
         let eq = vec![dec!(1000), dec!(1010)];
-        let m = Metrics::compute(&eq, 50, 25, dec!(90), 0, 8760.0);
+        let m = Metrics::compute(&eq, 50, 25, 12, dec!(90), 0, 8760.0);
         assert!((m.cost_ratio - 0.9).abs() < 1e-9);
         assert!(m.warnings().iter().any(|w| w.contains("costs are")));
     }
 
+    /// The worst case must not read as the cleanest. Equity 1000 -> 910 with
+    /// 90 in fees means gross P&L was exactly zero: costs ate 100% of the edge.
+    #[test]
+    fn costs_consuming_the_whole_edge_are_not_reported_as_zero() {
+        let eq = vec![dec!(1000), dec!(910)];
+        let m = Metrics::compute(&eq, 10, 5, 2, dec!(90), 0, 8760.0);
+        assert!(m.cost_ratio.is_infinite(), "got {}", m.cost_ratio);
+        assert!(m.warnings().iter().any(|w| w.contains("entire gross edge")));
+    }
+
+    /// win_rate must be measured against completed round trips. Against fills
+    /// it caps near 0.5, so a perfect strategy reads as a coin flip.
+    #[test]
+    fn win_rate_is_measured_against_round_trips_not_fills() {
+        // 2 fills = 1 round trip, and it won.
+        let m = Metrics::compute(&[dec!(1000), dec!(1476)], 2, 1, 1, dec!(0), 1, 8760.0);
+        assert_eq!(m.trades, 2);
+        assert_eq!(m.round_trips, 1);
+        assert_eq!(m.win_rate, 1.0, "one winning round trip is 100%");
+    }
+
     #[test]
     fn a_zero_trade_run_warns_loudly() {
-        let m = Metrics::compute(&[dec!(100); 10], 0, 0, dec!(0), 0, 8760.0);
+        let m = Metrics::compute(&[dec!(100); 10], 0, 0, 0, dec!(0), 0, 8760.0);
         assert!(m.warnings().iter().any(|w| w.contains("no trades")));
     }
 }

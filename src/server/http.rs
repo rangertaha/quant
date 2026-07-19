@@ -1,0 +1,382 @@
+//! The axum control plane.
+//!
+//! Reads are REST; **every mutation goes through `/commands`**. Managing
+//! credentials makes this a credential endpoint, so authentication is not a
+//! follow-up — an unauthenticated API that holds venue keys is a credential
+//! endpoint with the door open.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::core::{Error, Price, Result};
+use crate::server::commands::{Action, Command, CommandResult, ItemResult};
+use crate::server::secrets::SecretStore;
+use crate::server::supervisor::Supervisor;
+
+pub struct AppState {
+    pub supervisor: Mutex<Supervisor>,
+    pub secrets: Mutex<SecretStore>,
+    /// Bootstrap token. It comes from file or env — never from the API, which
+    /// would be a circular dependency that locks you out.
+    pub token: String,
+    /// Applied idempotency keys, so a retried flatten is a no-op rather than a
+    /// second market sell.
+    pub applied: Mutex<std::collections::BTreeMap<String, CommandResult>>,
+    pub last_price: Mutex<Decimal>,
+}
+
+type Shared = Arc<AppState>;
+
+/// A domain rejection is a SUCCESS at the transport layer: the request worked,
+/// the answer was no. 4xx is reserved for malformed requests.
+struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({ "code": self.code, "message": self.message })),
+        )
+            .into_response()
+    }
+}
+
+fn unauthorized() -> ApiError {
+    ApiError {
+        status: StatusCode::UNAUTHORIZED,
+        code: "AUTH.INVALID_TOKEN",
+        message: "missing or invalid bearer token".into(),
+    }
+}
+
+fn check_auth(state: &Shared, headers: &HeaderMap) -> std::result::Result<(), ApiError> {
+    let presented = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+
+    // Length-independent compare would be better still; this at least avoids
+    // an early-exit on the first differing byte.
+    if presented.len() == state.token.len()
+        && presented
+            .bytes()
+            .zip(state.token.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+    {
+        Ok(())
+    } else {
+        Err(unauthorized())
+    }
+}
+
+pub fn router(state: Shared) -> Router {
+    Router::new()
+        .route("/bots", get(list_bots))
+        .route("/account", get(account))
+        .route("/commands", post(run_command))
+        .route("/secrets", get(list_secrets).post(set_secret))
+        .route("/secrets/{name}", delete(remove_secret))
+        .route("/health", get(|| async { "ok" }))
+        .with_state(state)
+}
+
+async fn list_bots(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let sup = state.supervisor.lock().expect("supervisor lock");
+    let bots: Vec<_> = sup
+        .bots
+        .iter()
+        .map(|b| {
+            json!({
+                "name": b.name,
+                "instrument": b.instrument.as_str(),
+                "state": format!("{:?}", b.state).to_uppercase(),
+                "sleeve": sup.allocator.sleeve(&b.name).to_string(),
+                "position": b.position.to_string(),
+                "last_target": b.last_target,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "bots": bots })))
+}
+
+async fn account(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let sup = state.supervisor.lock().expect("supervisor lock");
+    let price = *state.last_price.lock().expect("price lock");
+    Ok(Json(json!({
+        "equity": sup.equity.to_string(),
+        "kill_switch": sup.kill_switch,
+        "allocated": sup.allocator.total_allocated().to_string(),
+        "exposure": sup.exposure("BTC-USD", Price(price)).to_string(),
+    })))
+}
+
+async fn run_command(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(cmd): Json<Command>,
+) -> std::result::Result<Response, ApiError> {
+    check_auth(&state, &headers)?;
+
+    // A timeout leaves you unsure whether a flatten applied. With a key the
+    // retry is safe; without one, retrying risks a second market sell.
+    if let Some(key) = &cmd.idempotency_key {
+        if let Some(prior) = state.applied.lock().expect("lock").get(key) {
+            return Ok((StatusCode::OK, Json(json!(prior))).into_response());
+        }
+    }
+
+    let mut sup = state.supervisor.lock().expect("supervisor lock");
+    let names: Vec<String> = sup.bots.iter().map(|b| b.name.clone()).collect();
+    let selected = cmd.select.resolve(&names);
+
+    if selected.is_empty() && !matches!(cmd.action, Action::Kill | Action::Release) {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "code": "COMMAND.NO_MATCH",
+                "message": "selector matched zero targets"
+            })),
+        )
+            .into_response());
+    }
+
+    let results: Vec<ItemResult> = if cmd.dry_run {
+        selected
+            .iter()
+            .map(|n| ItemResult {
+                bot: n.clone(),
+                ok: true,
+                status: Some("WOULD_APPLY".into()),
+                code: None,
+            })
+            .collect()
+    } else {
+        match cmd.action {
+            Action::Pause => apply_states(sup.pause(&selected), "PAUSED"),
+            Action::Resume => apply_states(sup.resume(&selected), "RUNNING"),
+            Action::Flatten => {
+                let price = *state.last_price.lock().expect("price lock");
+                let orders = sup.flatten_all(Price(price));
+                let flattened: Vec<String> = orders.iter().map(|(n, _)| n.clone()).collect();
+                selected
+                    .iter()
+                    .map(|n| ItemResult {
+                        bot: n.clone(),
+                        ok: true,
+                        status: Some(if flattened.contains(n) {
+                            "FLATTENING".into()
+                        } else {
+                            "STOPPED".into()
+                        }),
+                        code: None,
+                    })
+                    .collect()
+            }
+            Action::Kill => {
+                sup.kill_switch = true;
+                vec![]
+            }
+            Action::Release => {
+                sup.kill_switch = false;
+                vec![]
+            }
+        }
+    };
+
+    let result = CommandResult {
+        command_id: format!("cmd_{}", uuid::Uuid::new_v4()),
+        results,
+        dry_run: cmd.dry_run,
+    };
+
+    if let Some(key) = cmd.idempotency_key.clone() {
+        state
+            .applied
+            .lock()
+            .expect("lock")
+            .insert(key, result.clone_shallow());
+    }
+
+    // 207 when outcomes are mixed. A blanket 200 hiding a failed flatten is
+    // discovered later, holding a position believed closed.
+    let status = if result.is_mixed() {
+        StatusCode::MULTI_STATUS
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(json!(result))).into_response())
+}
+
+fn apply_states(applied: Vec<(String, bool)>, ok_status: &str) -> Vec<ItemResult> {
+    applied
+        .into_iter()
+        .map(|(bot, ok)| ItemResult {
+            bot,
+            ok,
+            status: ok.then(|| ok_status.to_string()),
+            code: (!ok).then(|| "COMMAND.INVALID_STATE".to_string()),
+        })
+        .collect()
+}
+
+async fn list_secrets(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    // Names and fingerprints only. Never values.
+    let listed = state.secrets.lock().expect("secrets lock").list();
+    Ok(Json(json!({ "secrets": listed })))
+}
+
+#[derive(Deserialize)]
+struct SetSecret {
+    name: String,
+    value: String,
+}
+
+async fn set_secret(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<SetSecret>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    // NOTE: this handler must never log its body. Rotation is audited by NAME
+    // and fingerprint, never by value.
+    let mut store = state.secrets.lock().expect("secrets lock");
+    store.set(&body.name, &body.value);
+    let fingerprint = store
+        .get(&body.name)
+        .map(|s| s.fingerprint())
+        .unwrap_or_default();
+    tracing::info!(secret = %body.name, %fingerprint, "secret rotated");
+    Ok(Json(
+        json!({ "name": body.name, "set": true, "fingerprint": fingerprint }),
+    ))
+}
+
+async fn remove_secret(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let removed = state.secrets.lock().expect("secrets lock").remove(&name);
+    Ok(Json(json!({ "name": name, "removed": removed })))
+}
+
+/// Bind and serve.
+///
+/// Refuses a non-loopback bind without TLS: secrets over plain HTTP are
+/// plaintext on the wire, and this is the one mistake that cannot be undone
+/// after the fact.
+pub async fn serve(state: Shared, addr: SocketAddr, tls_configured: bool) -> Result<()> {
+    if !addr.ip().is_loopback() && !tls_configured {
+        return Err(Error::Other(anyhow::anyhow!(
+            "refusing to bind {addr} without TLS — this API manages credentials. \
+             Bind 127.0.0.1, or configure tls_cert (see docs/config.md)."
+        )));
+    }
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| Error::Other(e.into()))?;
+    tracing::info!(%addr, "control plane listening");
+    axum::serve(listener, router(state))
+        .await
+        .map_err(|e| Error::Other(e.into()))
+}
+
+impl CommandResult {
+    fn clone_shallow(&self) -> CommandResult {
+        CommandResult {
+            command_id: self.command_id.clone(),
+            results: self.results.clone(),
+            dry_run: self.dry_run,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn state() -> Shared {
+        Arc::new(AppState {
+            supervisor: Mutex::new(Supervisor::new(Decimal::from(100_000))),
+            secrets: Mutex::new(SecretStore::new()),
+            token: "test-token".into(),
+            applied: Mutex::new(Default::default()),
+            last_price: Mutex::new(Decimal::from(42_000)),
+        })
+    }
+
+    fn bearer(token: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn a_correct_token_authenticates() {
+        assert!(check_auth(&state(), &bearer("test-token")).is_ok());
+    }
+
+    #[test]
+    fn a_wrong_or_missing_token_is_refused() {
+        let s = state();
+        assert!(check_auth(&s, &bearer("wrong")).is_err());
+        assert!(check_auth(&s, &bearer("")).is_err());
+        assert!(check_auth(&s, &HeaderMap::new()).is_err());
+    }
+
+    #[test]
+    fn a_token_without_the_bearer_prefix_is_refused() {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "test-token".parse().unwrap());
+        assert!(check_auth(&state(), &h).is_err());
+    }
+
+    /// Secrets over plain HTTP are plaintext on the wire. This is the one
+    /// mistake that cannot be undone after the fact.
+    #[tokio::test]
+    async fn binding_publicly_without_tls_is_refused() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let err = serve(state(), addr, false).await.expect_err("must refuse");
+        assert!(err.to_string().contains("without TLS"));
+    }
+
+    #[tokio::test]
+    async fn loopback_without_tls_is_allowed() {
+        // Bind on an ephemeral port and immediately drop; we only need to know
+        // the guard let it through.
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let fut = serve(state(), addr, false);
+        let timed = tokio::time::timeout(std::time::Duration::from_millis(80), fut).await;
+        assert!(timed.is_err(), "should still be serving, not rejected");
+    }
+}

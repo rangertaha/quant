@@ -51,13 +51,25 @@ impl Projection {
                 self.orders_filled += 1;
                 let (qty, price, fee) = (dec(qty), dec(price), dec(fee));
                 let notional = qty * price;
+                // An `if side == "Buy" { .. } else { SELL }` treats every
+                // unrecognized value as a sell — so a venue casing change or a
+                // schema drift silently INVERTS the book on replay, with no
+                // error anywhere. Parse explicitly and refuse the unknown.
                 let entry = self.positions.entry(symbol.clone()).or_default();
-                if side == "Buy" {
-                    *entry += qty;
-                    self.cash -= notional;
-                } else {
-                    *entry -= qty;
-                    self.cash += notional;
+                match side.as_str() {
+                    "Buy" => {
+                        *entry += qty;
+                        self.cash -= notional;
+                    }
+                    "Sell" => {
+                        *entry -= qty;
+                        self.cash += notional;
+                    }
+                    other => {
+                        tracing::error!(side = other, "unknown fill side in log; skipping");
+                        self.orders_filled -= 1;
+                        return;
+                    }
                 }
                 self.cash -= fee;
                 self.fees_paid += fee;
@@ -90,6 +102,10 @@ impl Projection {
     ///
     /// Recovery time is then bounded by the snapshot interval rather than by
     /// the age of the account.
+    ///
+    /// A snapshot is a CACHE of a fold. `restore_verified` re-derives from
+    /// genesis and refuses a mismatch — see its docs for why trusting one
+    /// silently corrupts every subsequent restart.
     pub fn restore(log: &EventLog) -> Result<Self> {
         let mut p = match log.latest_snapshot()? {
             Some((_, state)) => serde_json::from_str(&state).map_err(|e| Error::Other(e.into()))?,
@@ -101,6 +117,25 @@ impl Projection {
             p.apply(event.seq, &record);
         }
         Ok(p)
+    }
+
+    /// Restore, then prove the snapshot agrees with replaying from genesis.
+    ///
+    /// A wrong snapshot is silently authoritative forever: every later restart
+    /// inherits it, and nothing ever recomputes the truth. Verification is the
+    /// difference between a cache and a second, unchecked source of state.
+    pub fn restore_verified(log: &EventLog) -> Result<Self> {
+        let restored = Self::restore(log)?;
+        let genesis = Self::replay(log)?;
+        if restored != genesis {
+            return Err(Error::Other(anyhow::anyhow!(
+                "DATA.SNAPSHOT_MISMATCH: snapshot disagrees with replay from genesis \
+                 (snapshot seq {}, genesis seq {})",
+                restored.seq,
+                genesis.seq
+            )));
+        }
+        Ok(restored)
     }
 
     pub fn save_snapshot(&self, log: &EventLog) -> Result<()> {
@@ -148,6 +183,29 @@ mod tests {
         assert_eq!(p.orders_filled, 1);
     }
 
+    /// A casing change or schema drift must not silently invert the book.
+    #[test]
+    fn an_unknown_side_is_refused_rather_than_treated_as_a_sell() {
+        for bad in ["BUY", "buy", "B", "garbage"] {
+            let log = log_with(&[Record::OrderFilled {
+                client_order_id: "o1".into(),
+                symbol: "BTC-USD".into(),
+                side: bad.into(),
+                qty: "1".into(),
+                price: "100".into(),
+                fee: "0".into(),
+            }]);
+            let p = Projection::replay(&log).unwrap();
+            assert_eq!(
+                p.position("BTC-USD"),
+                dec!(0),
+                "{bad} must not move the book"
+            );
+            assert_eq!(p.cash, dec!(0));
+            assert_eq!(p.orders_filled, 0);
+        }
+    }
+
     #[test]
     fn a_round_trip_returns_to_flat() {
         let log = log_with(&[fill("Buy", "1", "100", "0"), fill("Sell", "1", "110", "0")]);
@@ -181,6 +239,27 @@ mod tests {
         assert_eq!(a, b, "replay must be deterministic");
         assert_eq!(a.orders_filled, 50);
         assert_eq!(a.position("BTC-USD"), dec!(0));
+    }
+
+    /// A forged or corrupted snapshot must be REFUSED, not silently trusted.
+    #[test]
+    fn a_corrupt_snapshot_is_detected() {
+        let log = log_with(&[fill("Buy", "1", "100", "0")]);
+        let good = Projection::replay(&log).unwrap();
+
+        // A snapshot claiming a position the log does not support.
+        let mut forged = good.clone();
+        forged.positions.insert("BTC-USD".into(), dec!(999));
+        let state = serde_json::to_string(&forged).unwrap();
+        log.save_snapshot(forged.seq, Utc::now(), &state).unwrap();
+
+        assert_eq!(
+            Projection::restore(&log).unwrap().position("BTC-USD"),
+            dec!(999),
+            "restore alone trusts the snapshot"
+        );
+        let err = Projection::restore_verified(&log).expect_err("must refuse");
+        assert!(err.to_string().contains("SNAPSHOT_MISMATCH"));
     }
 
     /// A snapshot is a cache of a fold. If it disagrees with replaying from

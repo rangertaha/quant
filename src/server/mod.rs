@@ -1,6 +1,7 @@
 //! The control plane.
 
 pub mod commands;
+pub mod http;
 pub mod secrets;
 pub mod supervisor;
 

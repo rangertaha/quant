@@ -62,12 +62,25 @@ impl Sizer {
         let target = target.clamp(-1.0, 1.0);
         let target = Decimal::try_from(target).ok()?;
 
+        if price.0 <= Decimal::ZERO {
+            return None;
+        }
         let equity = portfolio.equity(price);
-        if equity <= Decimal::ZERO || price.0 <= Decimal::ZERO {
+
+        // An EXIT must always be possible, even when equity has gone negative.
+        // A short that rallies drives equity below zero; refusing to size then
+        // means the covering order can never be issued and the loss runs
+        // unbounded. Size the exit from the position itself.
+        let exiting = target.is_zero() && !portfolio.qty.is_zero();
+        if equity <= Decimal::ZERO && !exiting {
             return None;
         }
 
-        let target_qty = (equity * target) / price.0;
+        let target_qty = if exiting {
+            Decimal::ZERO
+        } else {
+            (equity * target) / price.0
+        };
         let delta = target_qty - portfolio.qty;
         if delta.is_zero() {
             return None;
@@ -75,13 +88,17 @@ impl Sizer {
 
         let notional = (delta * price.0).abs();
 
-        // Deadband: ignore churn that only reflects equity drifting.
-        let band = equity * Decimal::from(self.config.deadband_bps) / Decimal::from(10_000);
-        if notional < band {
-            return None;
-        }
-        if notional < self.config.min_notional {
-            return None;
+        // The deadband exists to stop equity drift generating churn. It must
+        // not swallow an explicit exit, or a small position becomes
+        // un-closable dust.
+        if !exiting {
+            let band = equity * Decimal::from(self.config.deadband_bps) / Decimal::from(10_000);
+            if notional < band {
+                return None;
+            }
+            if notional < self.config.min_notional {
+                return None;
+            }
         }
 
         Some(Order {
@@ -175,6 +192,47 @@ mod tests {
         let order = sizer()
             .plan(&sym(), 1.0000001, Price(dec!(100)), &p)
             .unwrap();
+        assert_eq!(order.qty, Quantity(dec!(100)));
+    }
+
+    /// A short that rallies drives equity negative. Refusing to size then
+    /// means the position can never be covered and the loss runs unbounded.
+    #[test]
+    fn an_exit_is_possible_even_with_negative_equity() {
+        let mut p = Portfolio::new(dec!(0));
+        p.qty = dec!(-100);
+        p.avg_price = dec!(100);
+        p.cash = dec!(20000);
+        // At 250 the short is worth -25,000 against 20,000 cash: equity -5,000.
+        assert!(p.equity(Price(dec!(250))) < Decimal::ZERO);
+
+        let order = sizer()
+            .plan(&sym(), 0.0, Price(dec!(250)), &p)
+            .expect("must be able to cover");
+        assert_eq!(order.side, Side::Buy);
+        assert_eq!(order.qty, Quantity(dec!(100)));
+    }
+
+    /// The deadband must not swallow an explicit exit — otherwise a small
+    /// position becomes un-closable dust.
+    #[test]
+    fn the_deadband_does_not_block_an_explicit_exit() {
+        let mut p = Portfolio::new(dec!(9960));
+        p.qty = dec!(0.4); // 40 notional at 100, under the 50bps band of ~50
+        p.avg_price = dec!(100);
+
+        let order = sizer()
+            .plan(&sym(), 0.0, Price(dec!(100)), &p)
+            .expect("an explicit exit must always be sizable");
+        assert_eq!(order.side, Side::Sell);
+        assert_eq!(order.qty, Quantity(dec!(0.4)));
+    }
+
+    #[test]
+    fn a_short_target_from_flat_sells() {
+        let p = Portfolio::new(dec!(10000));
+        let order = sizer().plan(&sym(), -1.0, Price(dec!(100)), &p).unwrap();
+        assert_eq!(order.side, Side::Sell);
         assert_eq!(order.qty, Quantity(dec!(100)));
     }
 
