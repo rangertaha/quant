@@ -29,6 +29,7 @@ services.
 | [security.md](security.md) | API keys, credentials, risk tiers, the kill switch |
 | [ui.md](ui.md) | Dashboard + Tauri desktop app, Lightweight Charts (post-M5) |
 | [roadmap.md](roadmap.md) | Build order and what "done" means per milestone |
+| [extending.md](extending.md) | Recipes: adding a venue, indicator, risk check, job… |
 | [rust.md](rust.md) | Guided tour of the Rust patterns this design uses |
 
 The full plan, including the v1 post-mortem that motivates these choices, is

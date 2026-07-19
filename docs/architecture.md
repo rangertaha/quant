@@ -584,19 +584,96 @@ Backtest and foretest runs use run-scoped databases and are unaffected.
 ## Layout
 
 Start as **one crate with modules**. v1's 24 crates were the disease, not the
-cure — split a module out when compile time or genuine reuse demands it.
+cure — split a module out when compile time or genuine reuse demands it, not
+before.
 
 ```
 src/
-  core/     types, Event, ports, Secret
-  data/     Parquet catalog, DataFusion, indicators
-  venues/   coinbase: REST, websocket, HMAC, broker
-  engine/   event loop, clock, allocator, risk, portfolio, execution
-  script/   Rhai host API, bot runtime
-  store/    SQLite event log + projections
-  server/   axum control plane, supervisor, job runner
-  cli/      quant binary
+  core/         no dependencies — the vocabulary everything else speaks
+    types.rs      Price, Quantity, Bar, Order, Position, typed IDs
+    event.rs      Event enum, total ordering
+    ports.rs      DataSource, Broker, Indicator, RiskCheck, Job, …
+    secret.rs     Secret newtype (redacts on Debug/Display/Serialize)
+    status.rs     the status-code catalogue + StatusSpec
+
+  store/        SQLite: append-only log, projections, snapshots
+  data/         Parquet catalog, DataFusion, indicators (incremental + UDWF)
+  venues/       adapters: coinbase (REST, websocket, HMAC, broker)
+
+  engine/       the fixed core — see below
+    clock.rs      TestClock | LiveClock
+    loop.rs       the single-threaded event loop
+    allocator.rs  targets → sleeve-scaled targets
+    sizer.rs      targets → orders (net, delta, buying power, round, deadband)
+    risk/         the gate: mandatory prelude + plugin checks
+    portfolio.rs  positions, shadow books, P&L attribution
+    execution/    OWNS the Broker. Nothing else may.
+    recovery.rs   replay, reconciliation, instance lock
+
+  script/       Rhai host API, bot runtime, sandbox limits
+  server/       axum control plane, supervisor, job runner
+  cli/          the quant binary
 ```
+
+`engine/` was previously one box holding seven responsibilities — the shape
+that let v1's `quant-api` end up depending on seven crates. Each file above has
+one job, and `execution/` is the only one that may construct a `Broker`
+(enforced by module privacy, see [above](#verifying-the-risk-gate--principle-1)).
+
+### The dependency rule
+
+**Dependencies point inward. `core` depends on nothing.**
+
+```mermaid
+flowchart RL
+    CLI["cli · server"] --> ENG["engine · script"]
+    ENG --> IO["store · data · venues"]
+    IO --> CORE["core"]
+```
+
+| Layer | May import | May **not** import |
+|---|---|---|
+| `core` | nothing (std + serde only) | everything else |
+| `store` `data` `venues` | `core` | each other, `engine`, `script` |
+| `engine` `script` | `core`, `store`, `data` | `venues`, `server`, `cli` |
+| `server` `cli` | anything | — |
+
+Two consequences worth stating, because they are the ones that decay first:
+
+- **`venues` never imports `engine`.** An adapter implements a port and knows
+  nothing about the loop, risk, or sleeves. If a venue module ever needs an
+  engine type, the port is wrong.
+- **`engine` never imports `venues`.** It holds `Box<dyn Broker>`, not
+  `CoinbaseBroker`. This is what lets `SimulatedBroker` substitute cleanly, and
+  it is the whole basis of backtest/live parity.
+
+v1 stated no rule and produced a CLI that reached fifteen crates. This one is
+**checkable, not aspirational** — a test asserts the layering, and CI fails on a
+violation:
+
+```rust
+#[test]
+fn dependencies_point_inward() {
+    assert_no_import("src/core",   &["crate::engine", "crate::store", "crate::venues"]);
+    assert_no_import("src/venues", &["crate::engine", "crate::script"]);
+    assert_no_import("src/engine", &["crate::venues", "crate::server", "crate::cli"]);
+}
+```
+
+### When to split into crates
+
+Not yet. Split a module into its own crate when **one** of these is true, and
+say which in the commit:
+
+- Compile time is measurably hurting the edit-test loop
+- Something outside this repo genuinely needs to depend on it
+- It needs a different release cadence or license
+
+"It feels cleaner" is not on the list. That is the reasoning that produced
+twenty-four crates and ~3k lines of working code.
+
+See **[extending.md](extending.md)** for what to touch when adding a venue,
+indicator, risk check, job, notifier, or signal source.
 
 ## A note on traits and timing
 

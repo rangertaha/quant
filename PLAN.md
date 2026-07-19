@@ -66,351 +66,55 @@ These are the invariants. Everything else is negotiable.
    plugins. Things that enforce invariants are not.
 7. **Write indicators once.** The incremental struct is the source of truth;
    the DataFusion UDWF wraps it. Research and live are provably the same math.
+## Key decisions
 
-## Architecture
+This section records **what was decided and why**. The descriptions live in
+`docs/` — each fact has one home, so a rename does not have to be made twice.
 
-```
-              +-- DataSource --+     +--- Broker ---+     +- SignalSource -+
-              | coinbase       |     | simulated    |     | funding_rate   |
-              | (kraken later) |     | coinbase     |     | fear_greed     |
-              +-------+--------+     +------+-------+     +-------+--------+
-                      |                     |                     |
-        +-------------v---------------------v---------------------v---------+
-        |                          FIXED CORE                               |
-        |  event loop · clock · order state machine · risk gate             |
-        |  allocator · portfolio accounting · event log                     |
-        +--+-----------+-----------+-----------+-----------+----------------+
-           |           |           |           |           |
-      Indicator    Bot (rhai)   Job type   Notifier   SecretStore
-      ema/rsi/..   *.rhai      backfill/   telegram/  env/file/
-                               backtest    discord    keyring
-```
-
-**Plugin ports (traits):** `DataSource`, `Broker`, `SignalSource`, `Indicator`,
-`Job`, `Notifier`, `RiskCheck`, `SecretStore`, `ControlTransport`.
-
-**Never pluggable:** the event loop, the clock, the order state machine, the
-risk *gate* (individual checks are a plugin list; the gate is not), portfolio
-accounting, the event log.
-
-Registration is compile-time via `inventory` — a plugin self-registers where
-it's defined, no central match statement, full type safety, no ABI problem.
-
-### The event loop
-
-```rust
-enum Event {
-    Bar(Bar),
-    Tick(Tick),
-    Signal(SignalValue),
-    Fill(Fill),
-    Timer(TimerId),
-    Command(BotCommand),
-}
-
-// deterministic: one thread, defined order, replayable
-for event in source {            // history OR live feed OR merged with signals
-    log.append(&event);                              // 1. DURABLE FIRST
-    data.handle(&event);
-    for bot in bots_in_id_order(&mut bots) {         // 2. fixed iteration order
-        bot.on_event(&event);                        //    -> targets
-    }
-    allocator.scale(&mut targets);                   // 3. sleeve bounds
-    let mut orders = sizer.plan(&targets, &state);   // 4. TARGET -> ORDER
-    risk.evaluate(&mut orders, &mut provisional);    // 5. the gate
-    log.append_orders(&orders).fsync();              // 6. DURABLE BEFORE DISPATCH
-    exec.dispatch(&orders);                          // 7. only now touch the venue
-}
-```
-
-### Storage
-
-| Data | Store | Why |
+| Decision | Rationale | Detail |
 |---|---|---|
-| Historical bars | Parquet | Immutable, bulk-scanned, compresses well |
-| Signal history | Parquet | Same shape; required or bots are unbacktestable |
-| Event log | SQLite (append-only) | Durability under crash; fsync per txn |
-| Open orders, positions, bot state | SQLite | Mutable, transactional, point lookups |
-| Archived terminal orders/fills | Parquet | Immutable once terminal |
-| **Query layer over all of it** | **DataFusion** | One SQL surface, joins across sources |
+| Bots emit **target positions**, never orders | Makes the risk gate unbypassable by construction rather than convention. v1's gate only ever saw LLM proposals while every strategy order went straight to a broker. | [bots.md](docs/bots.md) |
+| **Single-threaded deterministic core**, async only at I/O edges | Replayability. Independently scheduled engines on a work-stealing runtime make interleaving nondeterministic and live bugs unfalsifiable. | [architecture.md](docs/architecture.md#threading) |
+| Backtest / paper / live differ **only by clock + broker** | Any mode-specific path is where live silently diverges from what was validated. Live-only knobs (`size_multiplier`, `dry_run`) are brokers, not flags. | [architecture.md](docs/architecture.md#backtest--paper--live-parity) |
+| **Commands and signals are events** | Replay reproduces manual intervention. A side channel mutating state breaks reproducibility invisibly. | [architecture.md](docs/architecture.md#the-event-loop) |
+| **Append-only log; state is a projection** | Crash-only recovery with no trusted in-memory bookkeeping. Reconciliation results are themselves events, or replay is not exact. | [storage.md](docs/storage.md) |
+| **Parquet for bars, SQLite for state, DataFusion over both** | Orders are OLTP (mutable, transactional, point lookups); bars are OLAP. One store cannot serve both well. DataFusion is the query layer, not a store. | [storage.md](docs/storage.md#why-not-one-store) |
+| Indicators **written once**, wrapped as a DataFusion UDWF via blanket impl | A second implementation is inexpressible, so research and live are the same arithmetic by construction rather than by test. | [bots.md](docs/bots.md#indicators) |
+| **Rhai**, not Lua or Python | Pure Rust (no C toolchain), sandboxed by default, operation limits and timeouts built in — a runaway loop must not stall the event loop while positions are open. | [bots.md](docs/bots.md) |
+| **The server is optional** | Discovery reuses the instance lock that already prevents two engines racing one account. No command requires a daemon. | [cli.md](docs/cli.md#the-server-is-optional) |
+| Flat verbs for the ladder, nouns for management | `quant live` must be unmistakable; emergency commands must be short. | [cli.md](docs/cli.md#structure) |
+| **HTTP/axum** for the control plane, not nng/NATS | A monitoring UI eventually needs it; `curl` matters most when things are wrong; pure Rust; the hot path never touches a socket. | [api.md](docs/api.md) |
+| **One crate with modules**, dependencies pointing inward | v1's 24 crates were the disease. Splitting is justified by compile time or external reuse, not by feeling cleaner. | [architecture.md](docs/architecture.md#layout) |
+| **Lightweight Charts**, not TradingView Trading Terminal | Apache-2.0 vs licensed; TT still needs a separate datafeed; its Broker API is order-centric, which fits awkwardly onto a target-centric engine. | [ui.md](docs/ui.md) |
 
-The join that justifies DataFusion — execution quality, i.e. why a live bot
-underperformed its backtest:
+## Corrections from the design audit
 
-```sql
-SELECT f.bot_id, AVG((f.fill_px - b.close)/b.close) AS slippage
-FROM fills f JOIN bars b
-  ON b.symbol = f.symbol AND b.ts_close = ceil(f.ts, '1h')   -- ts_close, not bucket start
-GROUP BY f.bot_id
-```
+Three independent adversarial reviews of the first draft. The findings that
+changed the architecture, kept here because the *reasoning* is the valuable
+part:
 
-Point-in-time correctness: every signal carries `ts_event` (what it refers to)
-and `ts_available` (when it could have been known). Backtests filter on
-`ts_available`. Getting this wrong produces excellent backtests and no live
-performance.
+- **Bar timestamps.** Venues key candles by bucket *start*, so a `ts <= now`
+  guard admitted a full future bar — a Sharpe-4 backtest that every downstream
+  gate would have passed, and that `quant compare` would have blamed on
+  slippage. Bars now carry `ts_open` and `ts_close`; the event time is
+  `ts_close`.
+- **Durability ordering.** The loop dispatched orders and *then* logged. A crash
+  between the two leaves a live order with no record. Log and fsync first.
+- **The missing sizer.** The loop went allocator → risk with nothing between.
+  Netting, delta-vs-position, buying power, rounding, deadband and min-notional
+  had no home; six separate findings were consequences.
+- **Named exemptions.** `flatten` was exempt from the gate *by name* — but under
+  netting, flattening a short-notional bot buys, so the carve-out could increase
+  exposure during a kill-switch event. Exemptions are now computed from the
+  post-netting delta.
+- **An empty gate is not a gate.** `RiskCheck` was a plugin, and plugins are
+  disableable, so `disable_plugin` on the concentration check silently emptied
+  it. A compiled-in mandatory prelude now cannot be removed.
+- **Books advance on fills, not intent.** The spot clamp otherwise manufactured
+  P&L on shorts that were never filled — and a promotion gate reading per-bot
+  Sharpe would have sized up a track record made of clamp artifacts.
 
-### The bot model
-
-```rhai
-fn config() {
-    #{
-        instrument: "BTC-USD",          // resolves to a venue via deploy config
-        timeframe:  "1h",
-        indicators: #{ fast: ema(12), slow: ema(26), rsi: rsi(14) },
-        subscribe:  ["funding_rate", "regime"],
-    }
-}
-
-fn on_bar(ctx) {
-    if ctx.signal("regime") == "risk_off" { ctx.target(0.0); return; }
-    if ctx.fast > ctx.slow && ctx.rsi < 70 { ctx.target(1.0) }
-    else if ctx.fast < ctx.slow           { ctx.target(0.0) }
-}
-
-fn on_command(ctx, cmd) {           // optional
-    if cmd.name == "half" { ctx.target(ctx.current_target() * 0.5) }
-}
-```
-
-- `target(x)` = fraction of **this bot's sleeve**, not total equity.
-- A script cannot place an order, size a position, name a broker, see other
-  bots, or touch network/disk/secrets. A bad script is a bad trade, never a
-  blown account — which is what makes accepting submissions defensible.
-- Bot-to-bot signals: publish at end of bar, consume next bar (one-bar lag).
-  Cycles rejected at submission.
-
-**Capital sleeves** — the problem multiple bots forces:
-
-```toml
-[bots.btc_sma]    script = "btc_sma.rhai"  instrument = "BTC-USD@coinbase"  allocation = 0.4
-[bots.eth_mr]     script = "eth_mr.rhai"   instrument = "ETH-USD@coinbase"  allocation = 0.3
-[bots.experiment] script = "exp.rhai"      instrument = "BTC-USD@coinbase"  allocation = 0.1
-```
-
-**Two risk tiers**, because per-bot limits don't compose:
-
-```
-bot:    max 1 order/sec · max 50% of sleeve in one instrument
-GLOBAL: max 30% of TOTAL equity in one instrument
-        max 5% daily loss -> flatten all, halt
-        kill switch (flatten always permitted, even when engaged)
-```
-
-### Control plane — HTTP (axum)
-
-Reads are REST; mutations are commands.
-
-```
-GET  /bots                        list + status
-GET  /bots/:name                  detail, P&L, positions
-GET  /bots/:name/logs
-GET  /jobs/:id                    status, progress, result
-GET  /events                      SSE stream (from the in-process bus)
-
-POST /bots      {name, script, config}     submit — validate, compile, start
-POST /jobs      {type, params}             backfill | verify | backtest | sweep
-POST /commands  {action, select, ...}      ALL mutations
-```
-
-```json
-POST /commands
-{
-  "action": "flatten",
-  "select": { "all": true },
-  "reason": "manual — volatility spike",
-  "idempotency_key": "01J8X...",
-  "atomic": true,
-  "dry_run": false
-}
-```
-
-- **Selectors**, not bare lists: `{bots:[..]} | {all:true} | {tags:[..]} | {venue:..} | {status:..}`
-- **Per-item results**, `207 Multi-Status` on mixed outcomes. A blanket 200
-  hiding a failed flatten is the worst outcome.
-- **Idempotency keys** — a timeout on `flatten` must be safely retryable.
-- **`dry_run`** — show which bots match and what notional would close.
-- `flatten` is exposure-reducing and works even with the kill switch engaged.
-
-Transport is a plugin (`ControlTransport`) over a transport-agnostic envelope,
-so nng/gRPC/Unix-socket can be added later without touching handlers.
-
-Read surface: `/account`, `/positions`, `/orders`, `/fills`, `/trades`, `/pnl`,
-`/performance`, `/instruments`, `/venues`, `/reconcile`. Positions and balances
-always return **both** the internal (event-derived) and venue-reported values
-with a sync timestamp — a single number lies during the incident where truth
-matters.
-
-**Manual trading: the operator is a bot.** A `POST /orders` endpoint would be a
-second route to the broker, and second routes bypass risk — the v1 mistake. A
-`kind = "operator"` bot with no script takes targets from the API and flows
-through the identical allocator → risk → router pipeline, inheriting sleeve
-bounds, every risk check, P&L attribution, audit, and the kill switch.
-
-**Plugin config is settings + secret-marked fields**, driven by a schema each
-plugin declares (`FieldSpec { kind, required, default, apply }`). `Secret`
-fields route to the `SecretStore`, never round-trip through `GET`, and surface
-as fingerprints. `apply: Live | Reconnect | Restart` tells the server whether
-to hot-apply or cycle the adapter. Disabling a plugin bots depend on is refused
-(`PLUGIN.IN_USE`) unless forced, which flattens them first.
-
-**CLI**: nouns mirror API routes (`/bots` ↔ `quant bot`, `/commands` ↔
-`quant ctl`). Three shapes, each deliberate — management nests by noun
-(`quant backfill`, `quant bot logs`, `quant ctl pause`); the promotion
-ladder stays flat (`quant validate|backtest|foretest|paper|live <script>`) so
-`quant live` is unmistakable; emergency commands are flat and never prompt
-(`quant flatten --all`, `quant kill`, `quant panic`) because hesitation is the
-larger risk. Exit codes map to status namespaces (10 validation, 20 risk,
-30 venue, 40 live gate) so scripts branch on *why*. `quant live` always
-confirms and `--yes` does not suppress it.
-
-**Status codes** are namespaced stable strings (`RISK.GLOBAL_CONCENTRATION`)
-carrying severity, retryability, and halt policy as metadata — so alerting is a
-lookup rather than a regex, and the audit log is queryable. Bots, jobs, and
-orders each have an explicit state machine. See `docs/status-codes.md`.
-
-### Validation at submit
-
-Compile the script, check config against schema, verify requested data exists,
-check venue capabilities (timeframe supported? instrument tradeable? tick size?),
-verify subscribed signals exist with enough history to backtest, reject
-publish/subscribe cycles. All answerable *before* the bot ever sees a bar.
-
-### Secrets
-
-`SecretStore` plugin; default `File` (0600) or `Env`. Unattended restart rules
-out interactive unlock, which caps what encryption-at-rest buys on one box.
-
-Controls that actually matter, in order:
-1. **Venue-side scoping** — trade-only keys, no withdrawal, IP allowlist. Worth
-   more than every other measure combined.
-2. **Scripts never see secrets** — no binding is registered, so no path exists.
-3. **`Secret` newtype** redacting on `Debug`/`Display`/`Serialize` — most leaks
-   are a stray log line.
-4. Separate keys for paper and live.
-
-Managed over the API for **rotation without restart** — `POST /secrets` (set),
-`GET /secrets` (names + metadata only), `DELETE`, `POST /secrets/:name/test`
-(verify against the venue before arming live).
-
-**Write-only: values can never be read back.** A read endpoint turns any auth
-weakness into total compromise.
-
-Consequence: **API authentication becomes an M5 blocker.** An unauthenticated
-control plane that manages credentials is a credential endpoint. Bootstrap
-token comes from file/env (never the API); refuse to bind `0.0.0.0` without
-TLS; never log `/secrets` request bodies; audit rotations without values.
-
-## The server is optional
-
-**No command requires a running server.** The server is a deployment mode for
-24/7 trading, not a dependency.
-
-Discovery reuses the instance lock that already exists to stop two engines
-racing one account — no separate daemon detection to get wrong:
-
-| Command class | No engine running | Engine running |
-|---|---|---|
-| `backtest` `foretest` `validate` `research` `backfill` `data` | embedded, always | still embedded (run-scoped DB) |
-| reads (`bot list`, `account`, `run`, `events`) | `state.db` read-only | queries the engine |
-| `ctl *` `flatten` `kill` | `✗ no engine running` | sends the command |
-| `paper` `live` | embedded, foreground (warns) | `LIVE.INSTANCE_LOCKED` |
-
-Research never contends with a live engine: run-scoped databases, no lock.
-
-## Configuration
-
-Platform conventions via the `directories` crate, differing by user vs system:
-
-| | Linux user | Linux system | Windows user |
-|---|---|---|---|
-| Config | `~/.config/quant` | `/etc/quant` | `%APPDATA%\quant` |
-| Data | `~/.local/share/quant` | `/var/lib/quant` | `%LOCALAPPDATA%\quant` |
-| State | `~/.local/state/quant` | `/var/lib/quant` | `%LOCALAPPDATA%\quant` |
-
-Selection: `--config` > `$QUANT_CONFIG_DIR` > `euid == 0` → system > user.
-`euid` rather than "does `/etc/quant` exist", because a systemd unit running as
-a non-root `quant` user still needs system paths — set explicitly in the unit
-rather than inferred from a directory's existence.
-
-**First run creates everything and continues** — missing config is an expected
-state, not an error. Generated with every option commented, `0700` on config
-and state, `0600` on secrets, and live trading off (`kill_switch = true`,
-`dry_run = true`). No secrets in `config.toml`; it holds secret *names*, values
-come from the `SecretStore`.
-
-**Plugin configs load at startup** from `conf.d/<name>.toml` drop-ins: enumerate
-via `inventory` → load → validate against the declared `FieldSpec` → resolve
-`Secret` fields by name from the store → apply defaults → construct. Validation
-is **total before construction**, so startup reports every config error at once
-rather than one per restart. Unknown fields are an error, not ignored. Disabled
-plugins are still validated. Connectivity tests set `health` but never block
-startup — a venue being down must not stop the engine managing open positions.
-
-**Precedence:** flag > env > user config > system config > default, merged
-per-key. **Safety settings ratchet one way only** — a user config may tighten a
-risk limit or set `kill_switch = true`, never loosen. Otherwise system-wide
-policy is advisory.
-
-See `docs/config.md`.
-
-## Layout
-
-Start as **one crate with modules.** v1's 24 crates were the disease, not the
-cure. Split a module into a crate when compile time or genuine reuse demands
-it — not before.
-
-```
-src/
-  core/        types, Event, ports (traits), Secret
-  data/        Parquet catalog, DataFusion, indicators (incremental + UDWF)
-  venues/      coinbase: REST, websocket, HMAC, broker
-  engine/      event loop, clock, allocator, risk, portfolio, execution
-  script/      Rhai host API, bot runtime
-  store/       SQLite event log + projections
-  server/      axum control plane, supervisor, job runner
-  cli/         quant binary
-```
-
-Likely first split: `venues/` once there's a second one.
-
-## Core Types
-
-```rust
-pub trait Clock: Send + Sync { fn now_ns(&self) -> u64; }   // TestClock | LiveClock
-
-pub trait Indicator: Send { fn update(&mut self, v: f64) -> Option<f64>;
-                            fn reset(&mut self); fn is_converged(&self) -> bool; }
-
-#[async_trait] pub trait DataSource: Send + Sync {
-    fn venue(&self) -> Venue;
-    fn capabilities(&self) -> VenueCapabilities;
-    async fn candles(&self, s: &Symbol, tf: Timeframe, r: TimeRange) -> Result<Vec<Bar>>;
-    async fn subscribe(&self, s: &Symbol) -> Result<BoxStream<'static, MarketEvent>>;
-}
-
-#[async_trait] pub trait Broker: Send + Sync {
-    fn venue(&self) -> Venue;
-    async fn submit(&self, o: &Order) -> Result<VenueOrderId>;
-    async fn cancel(&self, id: &VenueOrderId) -> Result<()>;
-    async fn positions(&self) -> Result<Vec<Position>>;
-    async fn balances(&self) -> Result<Vec<Balance>>;       // incl. amount on hold
-    async fn open_orders(&self) -> Result<Vec<VenueOrder>>; // reconcile orders FIRST
-    async fn cancel_all(&self, i: &InstrumentId) -> Result<()>;
-}
-
-pub trait RiskCheck: Send + Sync {
-    fn applies(&self, reducing: bool) -> bool;   // exemptions are COMPUTED, not named
-    fn check(&self, o: &Order, s: &ProvisionalState) -> Verdict;
-}
-```
-
-- Fixed-point `Price`/`Quantity` with per-instrument precision — never floats
-  for money.
-- Typed IDs: `BotId`, `InstrumentId`, `ClientOrderId`, `VenueOrderId`. The
-  client/venue split is what makes retries idempotent.
-- FIX-style order state machine: `New → PendingNew → Accepted → PartiallyFilled
-  → Filled | Canceled | Rejected | Expired`. Decades of edge cases, free.
-- Nanosecond `u64` timestamps, UTC.
+Full detail in the documents linked above.
 
 ## Approach — build order
 

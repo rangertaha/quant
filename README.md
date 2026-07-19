@@ -59,6 +59,7 @@ Start with [docs/index.md](docs/index.md).
 | [status-codes](docs/status-codes.md) | Lifecycles and the code catalogue |
 | [security](docs/security.md) | Credentials, risk tiers, the kill switch |
 | [ui](docs/ui.md) | Dashboard and Tauri app (Lightweight Charts) |
+| [extending](docs/extending.md) | Recipes: adding a venue, indicator, risk check, job |
 | [rust](docs/rust.md) | Guided tour of the Rust patterns used |
 | [roadmap](docs/roadmap.md) | M0–M9, with explicit done-criteria |
 
