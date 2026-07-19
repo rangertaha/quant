@@ -59,6 +59,21 @@ impl BotHandle {
             strategy,
         }
     }
+
+    /// The bot's editable source, if it is a scripted bot.
+    pub fn source(&self) -> Option<&str> {
+        self.strategy.source()
+    }
+
+    /// The custom actions this bot exposes to the UI.
+    pub fn actions(&self) -> Vec<String> {
+        self.strategy.actions()
+    }
+
+    /// Run one of the bot's custom actions, returning its JSON result.
+    pub fn run_action(&mut self, action: &str) -> Result<serde_json::Value> {
+        self.strategy.run_action(action)
+    }
 }
 
 /// What a tick of the supervisor produced.
@@ -166,6 +181,19 @@ impl Supervisor {
 
     pub fn get(&self, name: &str) -> Option<&BotHandle> {
         self.bots.iter().find(|b| b.name == name)
+    }
+
+    /// Run a named bot's custom action. A `flatten`-style command goes through
+    /// the command path; an action is a script-defined computation, so it lives
+    /// on the bot, not in the fixed `Action` set.
+    pub fn run_action(&mut self, bot: &str, action: &str) -> Result<serde_json::Value> {
+        self.bots
+            .iter_mut()
+            .find(|b| b.name == bot)
+            .ok_or_else(|| {
+                crate::core::Error::Other(anyhow::anyhow!("COMMAND.NO_MATCH: no such bot: {bot}"))
+            })?
+            .run_action(action)
     }
 
     /// Stage bot `i`'s subscribed signals as of `bar.ts_close`.

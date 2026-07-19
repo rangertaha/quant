@@ -59,4 +59,33 @@ pub trait Strategy: Send {
     fn drain_published(&mut self) -> Vec<(SignalName, SignalDatum)> {
         Vec::new()
     }
+
+    // -- introspection (desktop app: view/edit source, run custom actions) --
+    //
+    // Defaults suit a compiled-in Rust strategy: it has no editable source and
+    // exposes no custom actions. Scripted bots override these.
+
+    /// The strategy's source text, if it is editable (scripted bots). Compiled
+    /// Rust strategies return `None`.
+    fn source(&self) -> Option<&str> {
+        None
+    }
+
+    /// Names of custom actions this strategy exposes — script functions the UI
+    /// can present as buttons and invoke by name.
+    fn actions(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Invoke a named custom action and return its result.
+    ///
+    /// Actions run in the *same sandbox* as the rest of the script: they can
+    /// compute and return a value, but there is no channel through which one can
+    /// place an order or resize a position — sizing and risk stay unbypassable,
+    /// exactly as for `on_bar`. The default is that no such action exists.
+    fn run_action(&mut self, name: &str) -> crate::core::Result<serde_json::Value> {
+        Err(crate::core::Error::Other(anyhow::anyhow!(
+            "SCRIPT.NO_SUCH_ACTION: {name}"
+        )))
+    }
 }

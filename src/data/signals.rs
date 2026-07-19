@@ -13,7 +13,7 @@
 //! **History accrues only forward.** A signal that was not being recorded in
 //! 2023 has no 2023 history and never will — no amount of later effort
 //! reconstructs what a source published at the time. This is why
-//! docs/extending.md says to start recording a signal *before* you have a bot
+//! docs/guide/extending.md says to start recording a signal *before* you have a bot
 //! that needs it.
 
 use std::collections::BTreeMap;

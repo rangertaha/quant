@@ -6,7 +6,7 @@
 //! at, so they live here as first-class operations invoked over `POST /jobs`
 //! and tracked by id.
 //!
-//! Three rules from docs/extending.md shape the contract:
+//! Three rules from docs/guide/extending.md shape the contract:
 //!
 //! 1. **Report progress.** Anything that can run for more than a few seconds
 //!    drives `JobCtx::progress`, or the CLI looks hung.

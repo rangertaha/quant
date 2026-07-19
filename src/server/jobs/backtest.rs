@@ -170,7 +170,7 @@ impl Job for BacktestJob {
         let result = run_backtest(&bars, strategy, &config)?;
 
         // Persist the run as an artifact so the dashboard renders it exactly as
-        // it renders a paper or live run (docs/ui.md) — same shape, keyed by id.
+        // it renders a paper or live run (docs/planning/ui.md) — same shape, keyed by id.
         // The store holds no clock: this caller stamps `created` and mints the
         // id, the intended usage (see server::runs).
         ctx.progress(0.9, "recording run");

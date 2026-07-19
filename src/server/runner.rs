@@ -50,6 +50,9 @@ struct LiveRecorder {
     bars_in_market: usize,
     fees: Decimal,
     periods_per_year: f64,
+    /// Pinged after each write so `GET /events` subscribers refetch. `None`
+    /// when the session is not served over HTTP (nothing to notify).
+    events: Option<tokio::sync::broadcast::Sender<String>>,
 }
 
 impl LiveRecorder {
@@ -59,6 +62,7 @@ impl LiveRecorder {
         tf: Timeframe,
         starting: Decimal,
         created: chrono::DateTime<chrono::Utc>,
+        events: Option<tokio::sync::broadcast::Sender<String>>,
     ) -> Self {
         let id = format!(
             "live_{}_{}",
@@ -85,6 +89,7 @@ impl LiveRecorder {
             // Seconds in a Julian year over the bar length — the backtest's
             // annualiser, so the live Sharpe is computed identically.
             periods_per_year: 31_557_600.0 / tf.seconds() as f64,
+            events,
         }
     }
 
@@ -153,7 +158,15 @@ impl LiveRecorder {
             self.decisions.clone(),
             &metrics,
         );
-        self.store.write(&artifact)
+        self.store.write(&artifact)?;
+
+        // Ping any dashboards watching. A send error means no subscribers — the
+        // common case for a headless server — and is not a failure: the artifact
+        // is already on disk, so a dashboard that connects later still sees it.
+        if let Some(tx) = &self.events {
+            let _ = tx.send(format!(r#"{{"run":"{}","kind":"live"}}"#, self.id));
+        }
+        Ok(())
     }
 }
 
@@ -295,6 +308,7 @@ pub fn drive_signals(
 /// accrues live — the same store a later backtest reads point-in-time.
 /// `sources` are external signal feeds (see [`drive_signals`]); their
 /// producers run on their own tasks and hand values over channels drained here.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     state: Arc<Mutex<Supervisor>>,
     last_price: Arc<Mutex<Decimal>>,
@@ -303,6 +317,7 @@ pub async fn run(
     signals: Option<SignalStore>,
     mut sources: Vec<Box<dyn SignalSource>>,
     runs: Option<RunStore>,
+    events: Option<tokio::sync::broadcast::Sender<String>>,
 ) -> Result<()> {
     let clock = LiveClock;
     let mut router = BrokerRouter::new();
@@ -313,10 +328,11 @@ pub async fn run(
 
     // If a run store was given, record this session as a live run — the same
     // artifact shape a backtest and a paper run write, so it appears in the
-    // dashboard beside them and updates as bars close.
+    // dashboard beside them and updates as bars close. Each write pings the
+    // event bus so a watching dashboard refetches.
     let mut recorder = runs.map(|store| {
         let starting = state.lock().expect("supervisor lock").equity;
-        LiveRecorder::new(store, &symbol, tf, starting, clock.now())
+        LiveRecorder::new(store, &symbol, tf, starting, clock.now(), events)
     });
 
     let (tx, mut rx) = mpsc::channel::<Tick>(4096);
@@ -782,12 +798,16 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let store = RunStore::new(dir.path());
+        // A bus so the recorder's ping has somewhere to go; the receiver is
+        // kept alive so the send is observed rather than dropping on no-subs.
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(8);
         let mut rec = LiveRecorder::new(
             store,
             &sym(),
             Timeframe::H1,
             dec!(10000),
             Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
+            Some(tx),
         );
 
         // Bar 0: a buy fill; the session goes long.
@@ -822,5 +842,11 @@ mod tests {
             "a rising price marks the long position up"
         );
         assert!(art.metrics.get("sharpe").is_some());
+
+        // Each bar pinged the event bus with this run's id, so a watching
+        // dashboard would refetch.
+        let ping = rx.try_recv().expect("a ping was emitted");
+        assert!(ping.contains(&listed[0].id), "ping names the run: {ping}");
+        assert!(ping.contains("\"kind\":\"live\""));
     }
 }

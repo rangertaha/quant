@@ -1,4 +1,4 @@
-//! Typed errors, each mapping to a status code from docs/status-codes.md.
+//! Typed errors, each mapping to a status code from docs/reference/status-codes.md.
 //!
 //! TEACHES (Rust): `thiserror` derives `std::error::Error` and `Display` from
 //! attributes. Errors are *values* with a type, not strings — which is what
@@ -77,7 +77,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// The status code from docs/status-codes.md, for exit codes and alerting.
+    /// The status code from docs/reference/status-codes.md, for exit codes and alerting.
     pub fn code(&self) -> &'static str {
         match self {
             Error::InvalidSymbol(_) => "VALIDATION.UNKNOWN_INSTRUMENT",
@@ -103,7 +103,7 @@ impl Error {
         matches!(self, Error::VenueUnavailable(_) | Error::VenueRateLimited)
     }
 
-    /// Process exit code — see docs/cli.md.
+    /// Process exit code — see docs/cli/index.md.
     pub fn exit_code(&self) -> i32 {
         match self.code().split('.').next() {
             Some("VALIDATION") => 10,

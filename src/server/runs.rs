@@ -3,7 +3,7 @@
 //! A backtest, a paper session, and a live session each produce the same thing
 //! — metrics, an equity curve, fills, a decision trace — keyed by a run id.
 //! That sameness is the whole reason **one dashboard renders all three modes**
-//! (docs/ui.md): reviewing a backtest and watching live trading are the same
+//! (docs/planning/ui.md): reviewing a backtest and watching live trading are the same
 //! screen pointed at a different run.
 //!
 //! Artifacts are written under `<data_dir>/runs/<id>/`:

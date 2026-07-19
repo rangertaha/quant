@@ -53,6 +53,11 @@ pub struct AppState {
     /// `serve` was given `--webhook-signal` configs — a server with no webhooks
     /// simply has no such names to accept.
     pub webhooks: HashMap<SignalName, WebhookSink>,
+    /// The live-event bus. The feed runner pings it each time a live run is
+    /// updated; `GET /events` streams those pings as SSE so the dashboard
+    /// refetches without polling. A broadcast, so many dashboards can watch one
+    /// session, and one with no subscribers simply drops the ping.
+    pub events: tokio::sync::broadcast::Sender<String>,
 }
 
 type Shared = Arc<AppState>;
@@ -109,6 +114,9 @@ fn check_auth(state: &Shared, headers: &HeaderMap) -> std::result::Result<(), Ap
 pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/bots", get(list_bots))
+        .route("/bots/{name}/source", get(get_bot_source))
+        .route("/bots/{name}/actions", get(get_bot_actions))
+        .route("/bots/{name}/actions/{action}", post(run_bot_action))
         .route("/account", get(account))
         .route("/commands", post(run_command))
         .route("/jobs", get(list_jobs).post(submit_job))
@@ -124,14 +132,50 @@ pub fn router(state: Shared) -> Router {
             axum::routing::put(put_plugin_config),
         )
         // Dashboard surface — read-only and unauthenticated by design (M8,
-        // docs/ui.md): the page renders runs and bars, which are not secrets.
+        // docs/planning/ui.md): the page renders runs and bars, which are not secrets.
         // Mutations still go through the authenticated routes above.
         .route("/", get(dashboard))
         .route("/runs", get(list_runs))
         .route("/runs/{id}", get(get_run))
         .route("/bars", get(get_bars))
+        .route("/events", get(events_sse))
         .route("/health", get(|| async { "ok" }))
         .with_state(state)
+}
+
+/// `GET /events` — a Server-Sent Events stream of live-run pings.
+///
+/// Each event's data is `{"run": "<id>"}`, emitted when that run's artifact was
+/// just rewritten. The dashboard refetches the run on each ping, so the page
+/// tracks a live session without polling. Public, like the other dashboard
+/// reads — a ping carries only a run id, never a secret.
+async fn events_sse(
+    State(state): State<Shared>,
+) -> axum::response::Sse<
+    impl futures_util::Stream<
+        Item = std::result::Result<axum::response::sse::Event, std::convert::Infallible>,
+    >,
+> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use tokio::sync::broadcast::error::RecvError;
+
+    let rx = state.events.subscribe();
+    // Unfold the broadcast receiver into an SSE stream. A lagged receiver (a
+    // dashboard that fell behind a burst) skips the dropped pings rather than
+    // erroring — the next ping triggers a full refetch anyway, so nothing is
+    // lost. Closed ends the stream.
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => return Some((Ok(Event::default().data(msg)), rx)),
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+    // A keep-alive comment stops an idle connection (a quiet session) from being
+    // reaped by a proxy between pings.
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 /// The single-page dashboard. Self-contained HTML — one page renders a backtest,
@@ -691,6 +735,73 @@ fn plugin_not_found(name: &str) -> ApiError {
     }
 }
 
+fn bot_not_found(name: &str) -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: "COMMAND.NO_MATCH",
+        message: format!("no such bot: {name}"),
+    }
+}
+
+/// `GET /bots/:name/source` — a scripted bot's editable source.
+///
+/// A compiled-in Rust bot has no source; that is a `200` with `source: null`,
+/// not a 404 — the bot exists, it just is not editable.
+async fn get_bot_source(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let sup = state.supervisor.lock().expect("supervisor lock");
+    let bot = sup.get(&name).ok_or_else(|| bot_not_found(&name))?;
+    Ok(Json(json!({
+        "name": name,
+        "source": bot.source(),
+        "scripted": bot.source().is_some(),
+    })))
+}
+
+/// `GET /bots/:name/actions` — the custom actions a scripted bot exposes.
+async fn get_bot_actions(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let sup = state.supervisor.lock().expect("supervisor lock");
+    let bot = sup.get(&name).ok_or_else(|| bot_not_found(&name))?;
+    Ok(Json(json!({ "name": name, "actions": bot.actions() })))
+}
+
+/// `POST /bots/:name/actions/:action` — invoke a custom action.
+///
+/// The action runs in the script sandbox and returns a value; it cannot place
+/// an order (sizing and risk are unbypassable). A failing or unknown action is
+/// a domain `no` — `200` with a `{code, message}` body — not a transport error.
+async fn run_bot_action(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((name, action)): Path<(String, String)>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let mut sup = state.supervisor.lock().expect("supervisor lock");
+    if sup.get(&name).is_none() {
+        return Err(bot_not_found(&name));
+    }
+    match sup.run_action(&name, &action) {
+        Ok(result) => Ok(Json(
+            json!({ "name": name, "action": action, "result": result }),
+        )),
+        Err(e) => Ok(Json(json!({
+            "name": name,
+            "action": action,
+            "code": e.code(),
+            "message": e.to_string(),
+        }))),
+    }
+}
+
 /// Bind and serve.
 ///
 /// Refuses a non-loopback bind without TLS: secrets over plain HTTP are
@@ -700,7 +811,7 @@ pub async fn serve(state: Shared, addr: SocketAddr, tls_configured: bool) -> Res
     if !addr.ip().is_loopback() && !tls_configured {
         return Err(Error::Other(anyhow::anyhow!(
             "refusing to bind {addr} without TLS — this API manages credentials. \
-             Bind 127.0.0.1, or configure tls_cert (see docs/config.md)."
+             Bind 127.0.0.1, or configure tls_cert (see docs/reference/config.md)."
         )));
     }
 
@@ -739,6 +850,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             config_dir: std::env::temp_dir(),
             webhooks: HashMap::new(),
+            events: tokio::sync::broadcast::channel(16).0,
         })
     }
 
@@ -840,6 +952,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             config_dir: dir.path().to_path_buf(),
             webhooks: HashMap::new(),
+            events: tokio::sync::broadcast::channel(16).0,
         });
 
         let submitted = submit_job(
@@ -919,6 +1032,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             config_dir: std::env::temp_dir(),
             webhooks,
+            events: tokio::sync::broadcast::channel(16).0,
         });
         (s, drain)
     }
@@ -1005,6 +1119,7 @@ mod tests {
             data_dir: dir.to_path_buf(),
             config_dir: dir.to_path_buf(),
             webhooks: HashMap::new(),
+            events: tokio::sync::broadcast::channel(16).0,
         })
     }
 
@@ -1017,6 +1132,34 @@ mod tests {
             .get(axum::http::header::CONTENT_TYPE)
             .unwrap();
         assert!(ct.to_str().unwrap().starts_with("text/html"));
+    }
+
+    /// The event stream delivers a ping to a subscriber, and it is public.
+    #[tokio::test]
+    async fn events_stream_delivers_a_ping() {
+        use futures_util::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = state_in(dir.path());
+
+        // Subscribing does not require a token — the SSE handler returns a stream.
+        let sse = events_sse(State(s.clone())).await;
+        let mut body = sse.into_response().into_body().into_data_stream();
+
+        // A ping published on the bus reaches the stream as an SSE `data:` line.
+        s.events
+            .send(r#"{"run":"live_x","kind":"live"}"#.into())
+            .unwrap();
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
+            .await
+            .expect("a chunk arrived")
+            .expect("stream yielded")
+            .expect("chunk ok");
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(
+            text.contains("live_x"),
+            "SSE frame carries the run id: {text}"
+        );
     }
 
     /// Dashboard reads need no token — they are public by design.
@@ -1156,6 +1299,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             config_dir: config_dir.to_path_buf(),
             webhooks: HashMap::new(),
+            events: tokio::sync::broadcast::channel(16).0,
         })
     }
 
@@ -1234,5 +1378,27 @@ mod tests {
         assert_eq!(api_key["secretSet"], true);
         // The secret's value must appear nowhere in the response.
         assert!(!got.to_string().contains("supersecretvalue"));
+    }
+
+    // --- bot source / actions -------------------------------------------
+
+    #[tokio::test]
+    async fn bot_source_requires_authentication() {
+        let err = get_bot_source(State(state()), bearer("wrong"), Path("x".into()))
+            .await
+            .expect_err("auth");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn source_and_actions_of_an_unknown_bot_are_404() {
+        let a = get_bot_source(State(state()), bearer("test-token"), Path("nope".into()))
+            .await
+            .expect_err("no bot");
+        assert_eq!(a.status, StatusCode::NOT_FOUND);
+        let b = get_bot_actions(State(state()), bearer("test-token"), Path("nope".into()))
+            .await
+            .expect_err("no bot");
+        assert_eq!(b.status, StatusCode::NOT_FOUND);
     }
 }

@@ -28,7 +28,7 @@ use crate::script::parse_duration;
 ///
 /// No `url` or `poll`: the value is pushed to us, so there is nothing to reach
 /// out to and nothing to schedule. **Unknown fields are an error**
-/// (`deny_unknown_fields`), per docs/config.md.
+/// (`deny_unknown_fields`), per docs/reference/config.md.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookSignalSourceConfig {

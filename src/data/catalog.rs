@@ -1,6 +1,6 @@
 //! The Parquet bar catalogue.
 //!
-//! Layout mirrors docs/storage.md:
+//! Layout mirrors docs/data/storage.md:
 //!
 //! ```text
 //! data/coinbase/BTC-USD/1h/2023.parquet

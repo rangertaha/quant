@@ -95,7 +95,7 @@ impl SecretStore {
     }
 
     /// Load from a file of `name = value` lines. Real config lives outside the
-    /// repo — see docs/config.md.
+    /// repo — see docs/reference/config.md.
     pub fn load_file(path: &std::path::Path) -> Result<Self> {
         let mut store = Self::new();
         if !path.exists() {

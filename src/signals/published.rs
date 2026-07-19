@@ -7,7 +7,7 @@
 //! signal is logged, ordered, recorded and validated by exactly the same code
 //! as a funding rate, so it cannot become a second, weaker path.
 //!
-//! The two rules that keep it deterministic (docs/bots.md) are enforced
+//! The two rules that keep it deterministic (docs/bots/index.md) are enforced
 //! elsewhere, deliberately:
 //!
 //! - **The one-bar lag** lives in `SignalBook::visible_at`, as a `<` rather

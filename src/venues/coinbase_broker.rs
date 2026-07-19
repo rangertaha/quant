@@ -285,7 +285,7 @@ impl Broker for CoinbaseBroker {
         // Armed. Reaching here requires all four gates deliberately flipped.
         Err(Error::Other(anyhow::anyhow!(
             "LIVE.NOT_IMPLEMENTED: armed submission is deliberately unbuilt — \
-             see docs/roadmap.md M6. Body would be: {}",
+             see docs/planning/roadmap.md M6. Body would be: {}",
             Self::order_body(order)
         )))
     }

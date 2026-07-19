@@ -7,7 +7,7 @@
 <!--
   The M8 dashboard. One self-contained page — no build step, no external
   request — that renders a backtest, paper, or live run identically, differing
-  only by the run id it is pointed at (docs/ui.md). It reads the public routes
+  only by the run id it is pointed at (docs/planning/ui.md). It reads the public routes
   GET /runs, GET /runs/:id, and GET /bars, and draws the price candles, fill
   markers, and equity curve on a canvas. A richer chart library (Lightweight
   Charts) can replace the drawing code later; the data contract already fits it.
@@ -265,7 +265,10 @@ function emptyChart(ctx, w, h, msg) {
 
 // --- data flow ------------------------------------------------------------
 
+let currentId = null;
+
 async function selectRun(id) {
+  currentId = id;
   const artifact = await getJSON("/runs/" + encodeURIComponent(id));
   // Pre-compute epoch seconds for the canvas, from the RFC3339 timestamps.
   artifact.equity.forEach((p) => (p.ts_secs = Date.parse(p.ts) / 1000));
@@ -313,22 +316,67 @@ function redraw() { drawPrice(); drawEquity(); }
 window.addEventListener("resize", redraw);
 window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redraw);
 
+function runLabel(r) {
+  const when = r.created ? r.created.slice(0, 16).replace("T", " ") : "";
+  return `${r.kind} · ${r.symbol} ${r.timeframe} · ${when} · ${fmtPct(r.total_return)}`;
+}
+
+function fillPicker(runs) {
+  const picker = $("runPicker");
+  const keep = picker.value;
+  picker.innerHTML = "";
+  for (const r of runs) {
+    const opt = document.createElement("option");
+    opt.value = r.id;
+    opt.textContent = runLabel(r);
+    picker.appendChild(opt);
+  }
+  // Preserve the selection across a refresh if it still exists.
+  if (runs.some((r) => r.id === keep)) picker.value = keep;
+}
+
+// A live run rewrites its artifact every bar and pings /events. Rather than
+// diff the payload, the page just refetches the affected run — the artifact is
+// small and already the single source of truth, so there is no second, drifting
+// code path that merges deltas.
+function subscribeEvents() {
+  if (!window.EventSource) return; // graceful on ancient browsers
+  const es = new EventSource("/events");
+  es.onmessage = async (e) => {
+    let msg;
+    try { msg = JSON.parse(e.data); } catch { return; }
+    if (!msg.run) return;
+    if (msg.run === currentId) {
+      // The run on screen advanced — refetch and redraw it.
+      selectRun(currentId).catch(() => {});
+    } else if (![...$("runPicker").options].some((o) => o.value === msg.run)) {
+      // A newly-active run (a live session that just started) — surface it.
+      try { fillPicker((await getJSON("/runs")).runs); } catch { return; }
+      // If the page had nothing selected (loaded before any run existed), show
+      // this one straight away.
+      if (currentId === null) {
+        $("emptyState").hidden = true;
+        selectRun(msg.run).catch(() => {});
+      }
+    }
+  };
+  // The browser reconnects an SSE stream automatically; nothing to handle.
+}
+
 async function init() {
   let runs = [];
   try { runs = (await getJSON("/runs")).runs; } catch (e) { /* server down; leave empty */ }
 
-  if (!runs.length) { $("emptyState").hidden = false; return; }
-
-  const picker = $("runPicker");
-  for (const r of runs) {
-    const opt = document.createElement("option");
-    opt.value = r.id;
-    const when = r.created ? r.created.slice(0, 16).replace("T", " ") : "";
-    opt.textContent = `${r.kind} · ${r.symbol} ${r.timeframe} · ${when} · ${fmtPct(r.total_return)}`;
-    picker.appendChild(opt);
+  if (!runs.length) {
+    $("emptyState").hidden = false;
+    subscribeEvents(); // still watch — a live run may start after load
+    return;
   }
-  picker.addEventListener("change", () => selectRun(picker.value));
+
+  fillPicker(runs);
+  $("runPicker").addEventListener("change", () => selectRun($("runPicker").value));
   selectRun(runs[0].id);
+  subscribeEvents();
 }
 
 init();

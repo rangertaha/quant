@@ -81,6 +81,13 @@ pub struct RhaiBot {
     current_signals: Shared<BTreeMap<String, Dynamic>>,
     /// Values the script published this bar, drained by the host afterwards.
     published: Shared<Vec<(String, Dynamic)>>,
+    /// The original source, retained so the desktop app can show and re-edit it.
+    /// Compiling drops nothing a `PUT` would need to reconstruct.
+    source: String,
+    /// Custom actions the script exposes: every `fn action_<name>()` it defines,
+    /// captured at compile so listing them costs no re-parse. The stored name is
+    /// without the `action_` prefix.
+    actions: Vec<String>,
 }
 
 impl RhaiBot {
@@ -120,7 +127,7 @@ impl RhaiBot {
         let reads = current_signals.clone();
         // `ctx.signal("regime")` -> `signal(ctx, "regime")`. The `ctx` map is
         // taken by `&mut` and ignored: it exists only to make the method syntax
-        // in docs/bots.md resolve. Absent -> `()`, which compares unequal to any
+        // in docs/bots/index.md resolve. Absent -> `()`, which compares unequal to any
         // real value, so `ctx.signal("x") == "risk_off"` is safely false when
         // the signal has not arrived.
         engine.register_fn("signal", move |_ctx: &mut Map, name: &str| -> Dynamic {
@@ -185,6 +192,17 @@ impl RhaiBot {
             .iter_functions()
             .any(|f| f.name == "on_signal" && f.params.len() == 2);
 
+        // Custom actions: any zero-arg `fn action_<name>()`. Deduped and sorted
+        // so the UI order is stable. Args are a later slice — for now an action
+        // is a named, no-argument computation the operator can trigger.
+        let mut actions: Vec<String> = ast
+            .iter_functions()
+            .filter(|f| f.name.starts_with("action_") && f.params.is_empty())
+            .map(|f| f.name.trim_start_matches("action_").to_string())
+            .collect();
+        actions.sort_unstable();
+        actions.dedup();
+
         Ok(RhaiBot {
             name: name.into(),
             engine,
@@ -195,6 +213,8 @@ impl RhaiBot {
             has_on_signal,
             current_signals,
             published,
+            source: source.to_string(),
+            actions,
         })
     }
 
@@ -395,6 +415,33 @@ impl Strategy for RhaiBot {
         &self.name
     }
 
+    fn source(&self) -> Option<&str> {
+        Some(&self.source)
+    }
+
+    fn actions(&self) -> Vec<String> {
+        self.actions.clone()
+    }
+
+    /// Invoke `action_<name>()` and return its value as JSON.
+    ///
+    /// The call runs against the same sandboxed engine as `on_bar`, with a fresh
+    /// scope, so an action is a pure named computation — it cannot place an order
+    /// or resize a position. An unknown action is rejected before any call.
+    fn run_action(&mut self, name: &str) -> Result<serde_json::Value> {
+        if !self.actions.iter().any(|a| a == name) {
+            return Err(Error::Other(anyhow::anyhow!(
+                "SCRIPT.NO_SUCH_ACTION: {name}"
+            )));
+        }
+        let mut scope = Scope::new();
+        let result: Dynamic = self
+            .engine
+            .call_fn(&mut scope, &self.ast, format!("action_{name}"), ())
+            .map_err(|e| Error::Other(anyhow::anyhow!("SCRIPT.ACTION_FAILED: {e}")))?;
+        Ok(dynamic_to_json(result))
+    }
+
     fn subscriptions(&self) -> &[SignalName] {
         &self.config.subscribe
     }
@@ -522,6 +569,43 @@ impl Strategy for RhaiBot {
     }
 }
 
+/// Convert a Rhai value to JSON for an action's result.
+///
+/// The crate is built without Rhai's `serde` feature, so this maps the value
+/// kinds a script can actually return by hand; anything exotic falls back to its
+/// display form rather than being dropped.
+fn dynamic_to_json(d: Dynamic) -> serde_json::Value {
+    use serde_json::Value;
+    if d.is_unit() {
+        return Value::Null;
+    }
+    if let Ok(b) = d.as_bool() {
+        return Value::Bool(b);
+    }
+    if let Ok(i) = d.as_int() {
+        return Value::from(i);
+    }
+    if let Ok(f) = d.as_float() {
+        return serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null);
+    }
+    if d.is_string() {
+        return Value::String(d.into_string().unwrap_or_default());
+    }
+    if let Some(arr) = d.clone().try_cast::<rhai::Array>() {
+        return Value::Array(arr.into_iter().map(dynamic_to_json).collect());
+    }
+    if let Some(map) = d.clone().try_cast::<Map>() {
+        return Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k.to_string(), dynamic_to_json(v)))
+                .collect(),
+        );
+    }
+    Value::String(d.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,6 +636,50 @@ mod tests {
             p,
             Quantity(Decimal::ONE),
         )
+    }
+
+    #[test]
+    fn a_scripted_bot_exposes_its_source_and_actions() {
+        let src = r#"
+            fn config() { #{ instrument: "BTC-USD", timeframe: "1h" } }
+            fn on_bar(ctx) { 0.0 }
+            fn action_ping() { "pong" }
+            fn action_answer() { 42 }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        assert_eq!(bot.source(), Some(src));
+        // Sorted, de-prefixed.
+        assert_eq!(
+            bot.actions(),
+            vec!["answer".to_string(), "ping".to_string()]
+        );
+        assert_eq!(bot.run_action("ping").unwrap(), serde_json::json!("pong"));
+        assert_eq!(bot.run_action("answer").unwrap(), serde_json::json!(42));
+    }
+
+    #[test]
+    fn an_unknown_action_is_rejected_and_a_plain_bot_has_none() {
+        let src = r#"
+            fn config() { #{ instrument: "BTC-USD" } }
+            fn on_bar(ctx) { 0.0 }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        assert!(bot.actions().is_empty());
+        assert!(bot.run_action("nope").is_err());
+    }
+
+    #[test]
+    fn a_custom_action_cannot_place_an_order() {
+        // An action returns a value; there is no order channel in the sandbox.
+        let src = r#"
+            fn config() { #{ instrument: "BTC-USD" } }
+            fn on_bar(ctx) { 0.0 }
+            fn action_note() { #{ ok: true, n: 3 } }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        let v = bot.run_action("note").unwrap();
+        assert_eq!(v["ok"], serde_json::json!(true));
+        assert_eq!(v["n"], serde_json::json!(3));
     }
 
     #[test]

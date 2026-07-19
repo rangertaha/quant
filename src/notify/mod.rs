@@ -1,7 +1,7 @@
 //! Notifiers, and the bus that feeds them without ever blocking the loop.
 //!
 //! A notifier turns a status code into an alert on some channel — a log line, a
-//! webhook, a phone. Two rules from docs/extending.md shape everything here:
+//! webhook, a phone. Two rules from docs/guide/extending.md shape everything here:
 //!
 //! 1. **Route by severity, never by string.** A notifier declares a threshold;
 //!    the bus decides what reaches it from the code's `Severity`, computed once
@@ -152,7 +152,7 @@ pub async fn dispatch(notifiers: &[Box<dyn Notifier>], n: &Notification) -> usiz
 ///
 /// `notify` never awaits and never fails — it `try_send`s onto a bounded queue
 /// and, if the queue is full, **drops the notification with a warning**. That
-/// is the deliberate trade docs/extending.md names: a burst of alerts must not
+/// is the deliberate trade docs/guide/extending.md names: a burst of alerts must not
 /// apply backpressure to trading. A background task drains the queue and calls
 /// [`dispatch`].
 pub struct NotificationBus {

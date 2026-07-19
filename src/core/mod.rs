@@ -1,7 +1,7 @@
 //! The vocabulary every other module speaks.
 //!
 //! `core` depends on nothing inside this crate. Dependencies point inward —
-//! see docs/architecture.md#the-dependency-rule.
+//! see docs/architecture/layout.md#the-dependency-rule.
 
 pub mod error;
 pub mod event;

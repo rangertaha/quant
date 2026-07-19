@@ -55,7 +55,7 @@ impl Symbol {
         let s = s.into().to_uppercase();
         // Instruments always contain a '-'. The CLI relies on this to tell an
         // instrument from a reserved subcommand word (`quant backfill status`
-        // vs `quant backfill BTC-USD`) — see docs/cli.md.
+        // vs `quant backfill BTC-USD`) — see docs/cli/index.md.
         if !s.contains('-') || s.len() < 3 {
             return Err(Error::InvalidSymbol(s));
         }
@@ -155,7 +155,7 @@ impl Timeframe {
     /// Alignment is to the epoch rather than to the local day, so that a bar
     /// built from ticks and a bar fetched from the venue land on the same
     /// boundary. Disagreement here is the silent divergence described in
-    /// docs/architecture.md.
+    /// docs/architecture/index.md.
     pub fn bucket_start(self, ts: DateTime<Utc>) -> DateTime<Utc> {
         let secs = ts.timestamp();
         let aligned = secs - secs.rem_euclid(self.seconds());

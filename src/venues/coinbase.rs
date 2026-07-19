@@ -2,7 +2,7 @@
 //!
 //! TEACHES (Rust): this module knows about Coinbase and `core`, and nothing
 //! else. It cannot see the engine, the risk gate, or bots. That is the
-//! dependency rule from docs/architecture.md, and it is what allows a second
+//! dependency rule from docs/architecture/index.md, and it is what allows a second
 //! venue to be added without touching anything upstream.
 
 use std::time::Duration;

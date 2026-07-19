@@ -1,7 +1,7 @@
 //! The `quant` binary.
 //!
 //! M0 surface only: `backfill`, `backfill status`, `backfill verify`.
-//! See docs/cli.md for where the rest is going.
+//! See docs/cli/index.md for where the rest is going.
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -648,7 +648,7 @@ async fn serve(
         println!("  bot {name} · sleeve {sleeve} · {path}");
     }
 
-    // External signal sources, one TOML file each (docs/config.md conf.d). Each
+    // External signal sources, one TOML file each (docs/reference/config.md conf.d). Each
     // becomes a producer task feeding a channel the runner drains. A disabled
     // source is still parsed and validated, so `enabled = false` never becomes
     // the way a config error hides.
@@ -742,6 +742,11 @@ async fn serve(
     let supervisor = Arc::new(Mutex::new(sup));
     let last_price = Arc::new(Mutex::new(Decimal::from(42_000)));
 
+    // The live-event bus: the feed runner pings it each bar, `GET /events`
+    // streams the pings, and the dashboard refetches. A clone goes to the
+    // runner; the sender in `AppState` is what SSE subscribers attach to.
+    let (events_tx, _events_rx) = tokio::sync::broadcast::channel::<String>(256);
+
     let state = Arc::new(AppState {
         supervisor: supervisor.clone(),
         secrets: Mutex::new(SecretStore::new()),
@@ -752,6 +757,7 @@ async fn serve(
         data_dir: data_dir.clone(),
         config_dir: data_dir.clone(),
         webhooks,
+        events: events_tx.clone(),
     });
 
     // Drive the bots from a live feed, if any of them named an instrument.
@@ -770,6 +776,7 @@ async fn serve(
         // backtest reads, so a signal published live accrues history.
         let runs = quant::server::runs::RunStore::new(data_dir.clone());
         let signals = SignalStore::new(data_dir);
+        let feed_events = events_tx.clone();
         tokio::spawn(async move {
             if let Err(e) = quant::server::runner::run(
                 supervisor,
@@ -779,6 +786,7 @@ async fn serve(
                 Some(signals),
                 sources,
                 Some(runs),
+                Some(feed_events),
             )
             .await
             {
@@ -1031,7 +1039,7 @@ fn backtest(
     Ok(())
 }
 
-/// Platform data directory, per docs/config.md.
+/// Platform data directory, per docs/reference/config.md.
 fn resolve_data_dir(flag: Option<PathBuf>) -> PathBuf {
     flag.unwrap_or_else(|| {
         directories::ProjectDirs::from("", "", "quant")

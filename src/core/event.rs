@@ -64,7 +64,7 @@ impl Event {
     /// position before deciding on the bar that arrives at the same instant.
     /// `Signal` sorts after `Bar` so that within one timestamp a bot decides on
     /// the bar first and a signal published from that decision lands after it —
-    /// which is what makes the one-bar publish/consume lag in docs/bots.md hold
+    /// which is what makes the one-bar publish/consume lag in docs/bots/index.md hold
     /// regardless of bot iteration order.
     ///
     /// Without a defined total order, "deterministic" has no meaning.

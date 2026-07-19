@@ -70,7 +70,7 @@ impl SignalRegistry {
     /// **Two sources cannot claim the same signal name.** Which one wins would
     /// otherwise depend on registration order, and a bot would silently read a
     /// different funding rate depending on how the process happened to start
-    /// up. That is the class of nondeterminism docs/architecture.md rules out,
+    /// up. That is the class of nondeterminism docs/architecture/index.md rules out,
     /// so it is an error rather than a last-writer-wins.
     pub fn register(&mut self, source: &dyn SignalSource) -> Result<()> {
         self.register_specs(source.name(), &source.signals())
@@ -207,7 +207,7 @@ impl SignalBook {
     /// **Strictly before `now`, not up to and including it.** A value that
     /// became available at the very instant of the decision is not visible
     /// until the next one. That single `<` is what implements the one-bar
-    /// publish/consume lag from docs/bots.md: bot A publishing at a bar's close
+    /// publish/consume lag from docs/bots/index.md: bot A publishing at a bar's close
     /// cannot be read by bot B deciding on that same close, so the outcome no
     /// longer depends on which bot the supervisor happens to iterate first.
     ///
