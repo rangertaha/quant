@@ -101,7 +101,11 @@ similarity is not decision equality.
 **Partly met.** `quant paper` runs an M2 script on the live feed, `--record`
 captures ticks, and `src/data/aggregate.rs` does tick→bar. Gaps:
 
-- **`quant compare` does not exist** — no run registry, so nothing to compare.
+- **`quant compare <run-a> <run-b>` now exists** — the run registry (`RunStore`,
+  `src/server/runs.rs`) records every backtest, paper, and live session, and
+  `compare` measures B's execution slippage against A over paired fills, diffs
+  the metrics, and exits non-zero past a `--tolerance-bps` budget. The outcome
+  gate the promotion path needs; `verify-parity` remains the decision gate.
 - `verify-parity` is a **top-level** command taking a tick file, not
   `quant run verify-parity <run-id>`.
 - It currently replays the same script against *itself* rather than diffing
@@ -161,8 +165,10 @@ returns `LIVE.NOT_IMPLEMENTED` carrying the JSON body it *would* have sent.
 not reachable from the CLI at all.
 
 Remaining for M6: wire the broker into a `quant live` command behind config,
-implement armed submission, add startup reconciliation, and build the run
-registry that `compare` needs.
+implement armed submission, and add startup reconciliation. The run registry
+`compare` needs now exists (`RunStore`), and `quant compare` with it — so the
+done-criterion's `quant compare <live> <backtest>` is reachable the moment a
+live run is recorded.
 
 ---
 
@@ -195,6 +201,16 @@ Delivered:
   `DataSource` port (`src/venues/source.rs`). It stresses the port where
   Coinbase could not: `BTC`↔`XBT`, no 6-hour candle, and errors delivered as
   HTTP 200 with an `error` array. `quant backfill run --venue kraken` reaches it.
+- **Third venue.** Binance (`src/venues/binance.rs`, `src/venues/binance_ws.rs`),
+  the **first pure `DataSource`** — a data provider with no broker, wired for
+  backfill and a live trade feed only. It is keyless and geo-unrestricted: the
+  `api.binance.com` order host returns HTTP 451 from restricted regions, but the
+  market-data hosts `data-api.binance.vision` (batch klines) and
+  `data-stream.binance.vision` (live trades) do not. It offers a 6-hour candle
+  like Coinbase, translates `BTC-USD` → `BTCUSDT`, and is reached with
+  `quant backfill run --venue binance` and `quant paper --venue binance`. The
+  live feed is dispatched by `venues::stream_trades` (`src/venues/mod.rs`), the
+  one place a venue maps to its websocket (Coinbase, Binance; Kraken has none yet).
 - **Notifiers** (`src/notify/`). `Notifier` routes by `Severity`
   (`src/core/status.rs`), derived from the status code — never string matching.
   `NotificationBus` drops on a full bounded queue rather than blocking the loop.
@@ -247,7 +263,9 @@ pulls, the webhook it receives — and every one lands on the same point-in-time
 store, staged through the one-bar lag, so none can smuggle in lookahead.
 
 The second venue defined the real `DataSource` shape — written from two
-concrete cases rather than guessed from one.
+concrete cases rather than guessed from one — and the third (Binance) confirmed
+it, exercising the port's pure-provider path: a data source that is not an
+execution venue.
 
 ---
 

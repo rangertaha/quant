@@ -3,10 +3,11 @@
 > **Status: mixed.** M7 landed four of the ports these recipes name —
 > `DataSource` (`src/venues/source.rs`), `SignalSource` (`src/core/signal.rs`),
 > `Notifier` (`src/notify/`), and `Job` (`src/server/jobs/`, reachable at
-> `POST /jobs`) — with Kraken as the second venue. Registration is still not the
-> `inventory`-based mechanism shown below (it is a hand-written table), and jobs
-> are API-only — there is no CLI job verb yet. Each recipe flags what is real.
-> See [index.md](../index.md).
+> `POST /jobs`) — with Kraken as the second venue and Binance now the third (and
+> the first *pure* `DataSource`, a data provider with no broker). Registration is
+> still not the `inventory`-based mechanism shown below (it is a hand-written
+> table), and jobs are API-only — there is no CLI job verb yet. Each recipe flags
+> what is real. See [index.md](../index.md).
 
 Recipes for each extension point: the files to touch, in order, and the test
 that must pass. If a recipe here needs more than the steps listed, the port is
@@ -23,15 +24,33 @@ The largest recipe, and the one that defines whether the ports are right.
 
 > **How this actually works today.** M7 extracted a real `DataSource` port
 > (`src/venues/source.rs`) once a second venue — Kraken (`src/venues/kraken.rs`)
-> — forced its shape. `quant backfill run --venue kraken` reaches it. Kraken is
-> what a new adapter should resemble: it handles the divergences Coinbase never
+> — forced its shape. There are now **three** implementations behind that one
+> port, reached through the `for_venue` factory: Coinbase, Kraken, and Binance.
+> `quant backfill run --venue kraken` (or `binance`) reaches them. Kraken is what
+> a new adapter should resemble: it handles the divergences Coinbase never
 > exposed (`BTC`↔`XBT`, no 6-hour candle, errors returned as HTTP 200 with an
 > `error` array). Brokers are still registered separately via
 > `BrokerRouter::register(venue, broker)`, and `Broker` remains a
 > single-method trait (`submit`); `open_orders`/`balances` are inherent methods.
 >
+> **Binance is the case the port was built to allow: a pure data provider with
+> no broker at all.** It is wired for backfill only, never as a `Broker`. It is
+> also the keyless one — its `api.binance.com` returns HTTP 451 from restricted
+> regions, but the market-data hosts `data-api.binance.vision` (batch klines,
+> `src/venues/binance.rs`) and `data-stream.binance.vision` (live trades,
+> `src/venues/binance_ws.rs`) are geo-unrestricted and need no credentials. It
+> offers a 6-hour candle like Coinbase (unlike Kraken), and translates symbols
+> `BTC-USD` → `BTCUSDT` (USD settles in USDT).
+>
+> **The live feed is dispatched in one place.** `venues::stream_trades(venue,
+> symbol, tx)` (`src/venues/mod.rs`) is the single map from a `Venue` to its
+> websocket adapter — Coinbase → `coinbase_ws`, Binance → `binance_ws`, Kraken →
+> refused (no ws adapter yet). `quant paper --venue coinbase|binance` streams a
+> live feed through it.
+>
 > The file layout below is still aspirational — Kraken lives in a single
-> `kraken.rs`, not a directory — but the port it implements is now real.
+> `kraken.rs`, Binance in `binance.rs` + `binance_ws.rs`, not directories — but
+> the port they implement is now real.
 
 ```
 src/venues/kraken/
@@ -46,9 +65,12 @@ src/venues/kraken/
    Capabilities are not optional: they are what makes `quant validate` reject a
    5s timeframe on a venue that offers 1m, at submission rather than at the
    first bar.
-2. **Implement `Broker`** — including `open_orders` and `cancel_all`. These are
-   load-bearing: on spot, a resting stop **holds the base balance**, so without
-   them `flatten` fails with `INSUFFICIENT_FUNDS` exactly when it matters.
+2. **Implement `Broker`** — *only if the venue is also an execution venue.* A
+   pure data provider stops after step 1: Binance ships as `DataSource`-only,
+   wired for backfill and a live feed, with no broker. When you do implement it,
+   include `open_orders` and `cancel_all`. These are load-bearing: on spot, a
+   resting stop **holds the base balance**, so without them `flatten` fails with
+   `INSUFFICIENT_FUNDS` exactly when it matters.
 3. **Declare config** via `FieldSpec`, marking credentials `Secret` so they
    route to the `SecretStore` and never appear in `GET /plugins/:name`.
 4. **Register:**
@@ -82,7 +104,10 @@ src/venues/kraken/
 > Adding the *second* venue is when the `DataSource` trait shape is finally
 > earned. v1 defined it with two implementors and one was never called — write
 > Coinbase concretely, add Kraken, then let the trait fall out of what the two
-> genuinely share.
+> genuinely share. The *third* venue then proved the shape holds: Binance is a
+> pure data provider with no broker, so the "a data source need not be an
+> execution venue" claim the port was designed around is now real, not
+> hypothetical.
 
 ## Add an indicator
 

@@ -23,7 +23,7 @@ src/
 
   store/        SQLite: append-only log, projections
   data/         Parquet catalog, DataFusion query, indicators, udwf, signals
-  venues/       adapters: coinbase (REST/ws/broker), kraken, source (DataSource)
+  venues/       adapters: coinbase (REST/ws/broker), kraken (REST), binance (REST/ws, pure DataSource), source (DataSource, for_venue), stream_trades (live-feed dispatcher)
   notify/       Notifier, severity-routed; webhook sink (M7)
   signals/      SignalStore wiring, HTTP + channel sources, publish bookkeeping (M7)
   backtest/     the backtest run loop, metrics, parity

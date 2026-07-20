@@ -62,7 +62,16 @@ pub trait SecretStore: Send + Sync { fn get(&self, key: &str) -> Result<Option<S
 > - **`DataSource`** (`src/venues/source.rs`), **`SignalSource`**
 >   (`src/core/signal.rs`), and **`Notifier`** (`src/notify/`) now exist — added
 >   in M7. The `DataSource` shape was derived from a second venue (Kraken)
->   rather than guessed from one, exactly as intended.
+>   rather than guessed from one, exactly as intended, and there are now **three**
+>   implementations behind it, built through the `for_venue` factory: Coinbase
+>   (REST candles + live ws + a dry-run broker), Kraken (batch candles only), and
+>   Binance (batch klines + a live trade feed, keyless off the `.vision`
+>   market-data hosts). **Binance is the pure-provider case the port was designed
+>   to allow** — a `DataSource` with no `Broker`, wired for backfill and never as
+>   an execution venue. The live feed is dispatched in exactly one place:
+>   `venues::stream_trades(venue, symbol, tx)` in `src/venues/mod.rs` maps a
+>   `Venue` to its websocket adapter (Coinbase → `coinbase_ws`, Binance →
+>   `binance_ws`, Kraken → refused, no ws adapter yet).
 > - **`Job`** now exists too (`src/server/jobs/`), reachable at `POST /jobs`.
 > - **`ControlTransport` and `Indicator` as a port** still do not exist.
 >   Indicators are registered by a hand-written table (see

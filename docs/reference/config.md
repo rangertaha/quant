@@ -219,6 +219,7 @@ $ quant server start
 
   config    ~/.config/quant/config.toml
   plugins   coinbase      ok    DataSource+Broker   connected
+            binance       ok    DataSource          connected
             telegram      ok    Notifier            —
             funding_rate  ok    SignalSource        connected
             kraken        SKIP  disabled

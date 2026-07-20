@@ -21,7 +21,7 @@
 ```mermaid
 flowchart TB
     subgraph edges["PLUGINS — touch the outside world"]
-        DS["DataSource<br/>coinbase"]
+        DS["DataSource<br/>coinbase · kraken · binance"]
         BR["Broker<br/>simulated · coinbase"]
         SS["SignalSource<br/>funding_rate · fear_greed"]
         IND["Indicator<br/>ema · rsi"]

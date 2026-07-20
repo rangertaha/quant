@@ -75,12 +75,17 @@ is reference you reach for when you need it.
 What exists today, concretely: the catalogue and DataFusion query layer, the
 backtest engine and its metrics, Rhai bots, incremental indicators wrapped as
 SQL window functions, the sizer and both risk tiers, paper trading on a live
-Coinbase feed, backtest/live decision parity, the supervisor and control plane,
-and a Coinbase live broker that is fully disarmed. M7 added point-in-time
+Coinbase **or Binance** feed (`quant paper --venue` picks the source, and
+`venues::stream_trades` maps the venue to its websocket), backtest/live decision
+parity, the supervisor and control plane with two operator views over it — the
+inline `quant top` status board and the new full-screen `quant tui` terminal
+app — and a Coinbase live broker that is fully disarmed. M7 added point-in-time
 signals wired into the live loop (subscribe/publish from bots, the one-bar
 visibility lag, plus an `on_signal` immediate path), external HTTP signal
-sources loaded from conf.d TOML, a second venue (Kraken) behind the `DataSource`
-port, severity-routed notifiers, jobs (`backfill`/`verify`/`backtest`/`sweep` via
+sources loaded from conf.d TOML, two more venues behind the `DataSource` port —
+Kraken (batch candles only) and Binance (batch klines plus a live trade feed;
+the first *pure* data provider, wired for backfill and never as a broker),
+severity-routed notifiers, jobs (`backfill`/`verify`/`backtest`/`sweep` via
 `POST /jobs`, the `backtest` job recording a dashboard-renderable run artifact),
 and all three signal transports — an HTTP poller (`--signal-source`), a websocket
 (`--ws-signal-source`), and a webhook received at `POST /signals/:name`

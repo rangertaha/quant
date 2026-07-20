@@ -10,7 +10,10 @@ flatten, or engage the kill switch.
 
 This is the implemented subset of the broader live-view vision in
 [ux.md](ux.md) (a bare-`quant` snapshot and a universal `--watch` are still on
-the roadmap).
+the roadmap). Its full-screen sibling is [`tui`](tui.md): where `top` repaints a
+compact block **in place**, `tui` takes over the whole terminal on the alternate
+screen. `top` keeps the destructive actions (flatten, kill); `tui` only pauses
+and resumes.
 
 ```
  quant top  http://127.0.0.1:8088   2026-07-20 02:50:27 UTC
