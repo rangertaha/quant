@@ -5,7 +5,7 @@ match TradingView Advanced Charts, plus our own trading/automation features.
 
 Derived from a live analysis of `tradingview.com/chart` (DOM, network capture,
 UI walkthrough) — the raw findings live in
-[`desktop-app-plan.md`](./desktop-app-plan.md) (§TradingView reverse-engineering
+[`desktop-app-plan.md`](desktop-app-plan.md) (§TradingView reverse-engineering
 and §TradingView feature catalog). This file is the **forward plan**.
 
 ## Architecture principle (non-negotiable)
@@ -186,7 +186,7 @@ order placement/positions (backend order API); screener / calendar / news panels
 ---
 
 ## Newly discovered (deep-dive 2026-07-20)
-Full details in [`desktop-app-plan.md`](./desktop-app-plan.md) §Deep-dive discovery log.
+Full details in [`desktop-app-plan.md`](desktop-app-plan.md) §Deep-dive discovery log.
 Net-new UI to build, by phase:
 - **Phase 3:** chart **right-click context menu** (`contextMenuRegistry`); **Chart
   Settings dialog** (tabs: Symbol/Status line/Scales/Canvas/Trading/Alerts/Events)

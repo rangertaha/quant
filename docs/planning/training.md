@@ -3,12 +3,12 @@
 > **Status: design — none of this is implemented.** This document specifies how
 > model-driven ("AI") bots fit the existing architecture without breaking the
 > invariants the rest of the system enforces. It reuses three seams that already
-> exist: [jobs](../api/index.md), the [signal port](../bots/signals.md#signals), and the DataFusion
-> [catalogue](../data/storage.md). See [index.md](../index.md).
+> exist: [jobs](../interfaces/api/index.md), the [signal port](../build/bots/signals.md#signals), and the DataFusion
+> [catalogue](../concepts/data/storage.md). See [index.md](../index.md).
 
 ## The idea, in one paragraph
 
-An "AI bot" is not a new kind of bot. It is an ordinary [Rhai bot](../bots/index.md) that
+An "AI bot" is not a new kind of bot. It is an ordinary [Rhai bot](../build/bots/index.md) that
 reads a **model's prediction as a signal** and turns it into a target. The model
 is fit offline by a **training job** over features queried from the catalogue,
 saved as a **versioned artifact**, and served back into the live loop by a
@@ -41,10 +41,10 @@ Three seams, each of which already exists:
 
 | Stage | Reuses | New piece |
 |---|---|---|
-| Build features | DataFusion query + indicators as UDWFs ([storage](../data/storage.md)) | a feature/label query per model |
+| Build features | DataFusion query + indicators as UDWFs ([storage](../concepts/data/storage.md)) | a feature/label query per model |
 | Train | the `Job` trait (`backfill`/`verify`/`backtest`/`sweep`) | a `train` job type |
 | Persist | the Parquet catalogue | a `ModelStore` (params + metadata) |
-| Serve | the `SignalSource` port ([bots](../bots/signals.md#signals)) | a `ModelSignalSource` |
+| Serve | the `SignalSource` port ([bots](../build/bots/signals.md#signals)) | a `ModelSignalSource` |
 | Consume | `ctx.signal(name)` in a normal bot | — |
 
 ## 1. Training is a job

@@ -17,49 +17,57 @@ services.
 
 ## Documentation map
 
-The docs are nested by area — a directory per topic, broken into one file per
-component. Each is marked **● built** · **◐ mixed** · **○ design** — read that
-mark before trusting a signature. Split sections have an `index.md` overview
-plus the component files listed beside them.
+The docs are grouped into five scopes — **concepts** (how it's designed),
+**build** (writing and extending bots), **interfaces** (the CLI and HTTP
+surfaces), **operate** (running it safely), and **reference** (lookup) — plus
+**planning** for where it's going. Each is marked **● built** · **◐ mixed** ·
+**○ design** — read that mark before trusting a signature. Split areas have an
+`index.md` overview plus the component files listed beside them. Architecture
+diagrams live in [diagrams/](diagrams/).
 
-**Shortest path in:** [quickstart](guide/quickstart.md) →
-[architecture](architecture/index.md) → [bots](bots/index.md). Everything else
+**Shortest path in:** [quickstart](build/guide/quickstart.md) →
+[architecture](concepts/architecture/index.md) → [bots](build/bots/index.md). Everything else
 is reference you reach for when you need it.
 
-**Start here**
+**concepts/** — how the system is designed
 
 | Area | Covers | |
 |---|---|---|
-| [guide/quickstart.md](guide/quickstart.md) | Clone → backfill → backtest, with real output | ● |
+| [concepts/architecture/](concepts/architecture/index.md) | [event-loop](concepts/architecture/event-loop.md) · [pipeline](concepts/architecture/pipeline.md) · [parity](concepts/architecture/parity.md) · [ports](concepts/architecture/ports.md) · [recovery](concepts/architecture/recovery.md) · [layout](concepts/architecture/layout.md) · [divergences](concepts/architecture/divergences.md) | ◐ |
+| [concepts/data/backtest.md](concepts/data/backtest.md) | Fill model, portfolio backtest, validation, metrics | ● |
+| [concepts/data/storage.md](concepts/data/storage.md) | Parquet + SQLite + DataFusion, event sourcing | ● |
 
-**Understand the design** — [architecture/](architecture/index.md)
-
-| Area | Covers | |
-|---|---|---|
-| [architecture/](architecture/index.md) | [event-loop](architecture/event-loop.md) · [pipeline](architecture/pipeline.md) · [parity](architecture/parity.md) · [ports](architecture/ports.md) · [recovery](architecture/recovery.md) · [layout](architecture/layout.md) · [divergences](architecture/divergences.md) | ◐ |
-| [bots/](bots/index.md) | anatomy (index) · [sleeves](bots/sleeves.md) · [netting](bots/netting.md) · [signals](bots/signals.md) · [commands](bots/commands.md) · [lifecycle](bots/lifecycle.md) | ◐ |
-| [data/backtest.md](data/backtest.md) | Fill model, portfolio backtest, validation, metrics | ● |
-| [data/storage.md](data/storage.md) | Parquet + SQLite + DataFusion, event sourcing | ● |
-
-**Reference**
+**build/** — write and extend bots
 
 | Area | Covers | |
 |---|---|---|
-| [cli/](cli/index.md) | [ladder](cli/ladder.md) · [commands](cli/commands.md) · [ux](cli/ux.md) · [exit-codes](cli/exit-codes.md) | ◐ |
-| [api/](api/index.md) | [routes](api/routes.md) · [commands](api/commands.md) · [plugins](api/plugins.md) | ◐ |
-| [reference/config.md](reference/config.md) | Config/data locations, first run | ○ |
+| [build/guide/quickstart.md](build/guide/quickstart.md) | Clone → backfill → backtest, with real output | ● |
+| [build/bots/](build/bots/index.md) | anatomy (index) · [sleeves](build/bots/sleeves.md) · [netting](build/bots/netting.md) · [signals](build/bots/signals.md) · [commands](build/bots/commands.md) · [lifecycle](build/bots/lifecycle.md) | ◐ |
+| [build/guide/extending.md](build/guide/extending.md) | Recipes: adding a venue, indicator, risk check, job | ◐ |
+
+**interfaces/** — the CLI and HTTP surfaces
+
+| Area | Covers | |
+|---|---|---|
+| [interfaces/cli/](interfaces/cli/index.md) | [ladder](interfaces/cli/ladder.md) · [commands](interfaces/cli/commands.md) · [ux](interfaces/cli/ux.md) · [exit-codes](interfaces/cli/exit-codes.md) | ◐ |
+| [interfaces/api/](interfaces/api/index.md) | [routes](interfaces/api/routes.md) · [commands](interfaces/api/commands.md) · [plugins](interfaces/api/plugins.md) | ◐ |
+
+**operate/** — run it safely
+
+| Area | Covers | |
+|---|---|---|
+| [operate/security.md](operate/security.md) | Credentials, arming gates, risk tiers, the kill switch | ◐ |
+| [operate/testing.md](operate/testing.md) | Coverage policy, the invariant catalogue, mutation testing | ◐ |
+| [operate/config.md](operate/config.md) | Config/data locations, first run | ○ |
+
+**reference/** — lookup
+
+| Area | Covers | |
+|---|---|---|
 | [reference/status-codes.md](reference/status-codes.md) | Bot lifecycle FSM and the status-code catalogue | ◐ |
 | [reference/rust.md](reference/rust.md) | Guided tour of the Rust patterns this design uses | ● |
 
-**Operate & extend**
-
-| Area | Covers | |
-|---|---|---|
-| [ops/security.md](ops/security.md) | Credentials, arming gates, risk tiers, the kill switch | ◐ |
-| [ops/testing.md](ops/testing.md) | Coverage policy, the invariant catalogue, mutation testing | ◐ |
-| [guide/extending.md](guide/extending.md) | Recipes: adding a venue, indicator, risk check, job | ◐ |
-
-**Where it's going** — [planning/](planning/roadmap.md)
+**planning/** — where it's going — [planning/](planning/roadmap.md)
 
 | Area | Covers | |
 |---|---|---|

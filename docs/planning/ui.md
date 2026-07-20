@@ -22,7 +22,7 @@ flowchart LR
     SSE["/events SSE"] -.->|live only| UI
 ```
 
-That falls out of the storage decision in [storage.md](../data/storage.md) — it is not
+That falls out of the storage decision in [storage.md](../concepts/data/storage.md) — it is not
 extra work.
 
 ## Layout
@@ -69,7 +69,7 @@ one implementation twice was to avoid exactly that divergence.
 
 ## Data it needs
 
-Mostly endpoints already specified in [api.md](../api/index.md), plus two:
+Mostly endpoints already specified in [api.md](../interfaces/api/index.md), plus two:
 
 ```
 GET /bars       ?instrument=&tf=&from=&to=     OHLC from the Parquet catalog
@@ -107,7 +107,7 @@ Two rules for anything that trades:
   They are the controls you need while panicking.
 
 Discretionary order entry, if wanted, goes through the `manual` operator bot —
-same allocator, same risk gate. See [api.md](../api/commands.md#manual-trading-the-operator-is-a-bot).
+same allocator, same risk gate. See [api.md](../interfaces/api/commands.md#manual-trading-the-operator-is-a-bot).
 
 ## Reconciliation panel
 
@@ -208,7 +208,7 @@ discretionary order entry is a desktop activity — you are sitting in front of 
 with a mouse.
 
 **What we already have that makes this cheap:** the
-[`Broker` conformance suite](../ops/testing.md#the-broker-conformance-suite) is derived
+[`Broker` conformance suite](../operate/testing.md#the-broker-conformance-suite) is derived
 from TradingView's `IBrokerTerminal` spec. So by the time this is built, our
 `Broker` port already satisfies the contract their interface expects —
 discovery of pre-existing orders, executions distinct from orders, every
@@ -240,7 +240,7 @@ type})`); this engine is **target-centric**. A naive implementation would be a
 second route to the broker — the exact defect v1 had.
 
 The resolution is the operator-as-bot pattern already in
-[api.md](../api/commands.md#manual-trading-the-operator-is-a-bot): `placeOrder` becomes a
+[api.md](../interfaces/api/commands.md#manual-trading-the-operator-is-a-bot): `placeOrder` becomes a
 target on the `manual` bot and flows through allocator → sizer → risk gate.
 
 **The consequence you must accept: the risk gate can reject an order you placed

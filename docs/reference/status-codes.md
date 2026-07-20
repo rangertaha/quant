@@ -55,7 +55,7 @@ stateDiagram-v2
 orders intact; repeated timeouts, or any failure while the position is
 *unprotected*, go to `FAILED` + flatten. `SCRIPT.RUNTIME_ERROR` and
 `SCRIPT.OPERATION_LIMIT` flatten immediately — those are structural breakage,
-not slowness. See [bots.md](../bots/lifecycle.md#lifecycle-and-isolation).
+not slowness. See [bots.md](../build/bots/lifecycle.md#lifecycle-and-isolation).
 
 ## Job lifecycle
 
@@ -266,7 +266,7 @@ exit non-zero so a promotion script stops on them.
 | `LIVE.DRY_RUN` | `live.dry_run` is set — order simulated, nothing sent |
 | `LIVE.NOT_IMPLEMENTED` | Every gate passed, but armed submission is deliberately unbuilt |
 
-The first four `LIVE.*` codes above are the [arming gates](../ops/security.md#arming-gates),
+The first four `LIVE.*` codes above are the [arming gates](../operate/security.md#arming-gates),
 checked in a fixed order; only the first failing gate is reported.
 
 `LIVE.DRY_RUN` is the one refusal that still returns `Ok(Fill)`: the order is
