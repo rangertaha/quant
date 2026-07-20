@@ -4,6 +4,7 @@
 //! docs/architecture/layout.md#layout.
 
 pub mod backtest;
+pub mod cli;
 pub mod core;
 pub mod data;
 pub mod engine;
