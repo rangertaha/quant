@@ -89,3 +89,43 @@ pub trait Strategy: Send {
         )))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compiled-in strategy that overrides only the two required methods,
+    /// leaving every default in place — the shape a hardcoded Rust strategy
+    /// takes, and what pins the trait's default bodies down.
+    struct Bare;
+    impl Strategy for Bare {
+        fn name(&self) -> &str {
+            "bare"
+        }
+        fn on_bar(&mut self, _bar: &Bar) -> Option<f64> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_defaults_suit_a_compiled_in_rust_strategy() {
+        let mut s = Bare;
+        let n = SignalName::new("funding").unwrap();
+        let v = SignalDatum::Float(0.01);
+
+        // Introspection defaults: no editable source, no custom actions.
+        assert_eq!(s.source(), None);
+        assert!(s.actions().is_empty());
+
+        // Signal defaults: reads nothing, reacts to nothing, publishes nothing.
+        assert!(s.subscriptions().is_empty());
+        assert_eq!(s.on_signal(&n, &v), None);
+        s.set_signal(&n, &v); // no-op
+        s.clear_signals(); // no-op
+        assert!(s.drain_published().is_empty());
+
+        // The default action path is a named, machine-readable refusal.
+        let err = s.run_action("rebalance").unwrap_err();
+        assert!(err.to_string().contains("SCRIPT.NO_SUCH_ACTION"));
+    }
+}
