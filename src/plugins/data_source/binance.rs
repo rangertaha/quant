@@ -36,25 +36,25 @@ use crate::plugins::data_source::source::DataSource;
 const BASE: &str = "https://data-api.binance.vision";
 const MAX_LIMIT: usize = 1000;
 
-pub struct Binance {
+pub struct BinanceDataSource {
     http: reqwest::Client,
     base: String,
 }
 
-impl Default for Binance {
+impl Default for BinanceDataSource {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Binance {
+impl BinanceDataSource {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(20))
             .build()
             .expect("reqwest client builds with valid settings");
-        Binance {
+        BinanceDataSource {
             http,
             base: BASE.to_string(),
         }
@@ -112,7 +112,7 @@ impl Binance {
 }
 
 #[async_trait]
-impl DataSource for Binance {
+impl DataSource for BinanceDataSource {
     fn venue(&self) -> Venue {
         Venue::Binance
     }
@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn intervals_and_millis_cover_every_supported_timeframe() {
-        for &tf in Binance::new().supported_timeframes() {
+        for &tf in BinanceDataSource::new().supported_timeframes() {
             assert!(!binance_interval(tf).is_empty());
             assert!(tf_millis(tf) > 0);
         }

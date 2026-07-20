@@ -27,25 +27,25 @@ use crate::plugins::data_source::source::DataSource;
 
 const BASE: &str = "https://api.kraken.com";
 
-pub struct Kraken {
+pub struct KrakenDataSource {
     http: reqwest::Client,
     base: String,
 }
 
-impl Default for Kraken {
+impl Default for KrakenDataSource {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Kraken {
+impl KrakenDataSource {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(20))
             .build()
             .expect("reqwest client builds with valid settings");
-        Kraken {
+        KrakenDataSource {
             http,
             base: BASE.to_string(),
         }
@@ -105,7 +105,7 @@ impl Kraken {
 }
 
 #[async_trait]
-impl DataSource for Kraken {
+impl DataSource for KrakenDataSource {
     fn venue(&self) -> Venue {
         Venue::Kraken
     }

@@ -38,26 +38,26 @@ use crate::plugins::data_source::source::DataSource;
 const BASE: &str = "https://api.polygon.io";
 const MAX_LIMIT: usize = 50_000;
 
-pub struct Massive {
+pub struct MassiveDataSource {
     http: reqwest::Client,
     base: String,
     key: Option<String>,
 }
 
-impl Default for Massive {
+impl Default for MassiveDataSource {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Massive {
+impl MassiveDataSource {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .build()
             .expect("reqwest client builds with valid settings");
-        Massive {
+        MassiveDataSource {
             http,
             base: BASE.to_string(),
             key: std::env::var("MASSIVE_API_KEY").ok(),
@@ -133,7 +133,7 @@ impl Massive {
 }
 
 #[async_trait]
-impl DataSource for Massive {
+impl DataSource for MassiveDataSource {
     fn venue(&self) -> Venue {
         Venue::Massive
     }
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn every_timeframe_has_a_span_and_a_stride() {
-        for &tf in Massive::new().supported_timeframes() {
+        for &tf in MassiveDataSource::new().supported_timeframes() {
             let (m, s) = aggregate_span(tf);
             assert!(m >= 1 && !s.is_empty());
             assert!(tf_millis(tf) > 0);
@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn a_missing_key_fails_before_any_request() {
         // No MASSIVE_API_KEY set in the struct → key() is a named auth error.
-        let m = Massive {
+        let m = MassiveDataSource {
             http: reqwest::Client::new(),
             base: BASE.into(),
             key: None,

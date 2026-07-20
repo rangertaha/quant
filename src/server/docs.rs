@@ -1,6 +1,6 @@
 //! `quant docs` — the API reference, served locally.
 //!
-//! One canonical OpenAPI spec (`docs/api/openapi.yaml`) is embedded in the
+//! One canonical OpenAPI spec (`docs/interfaces/api/openapi.yaml`) is embedded in the
 //! binary and rendered by three surfaces that must never drift: this standalone
 //! `quant docs` server, the `/docs` + `/openapi.yaml` routes on `quant serve`,
 //! and the GitHub Pages site — all read the SAME bytes.
@@ -19,7 +19,7 @@ use crate::core::Result;
 
 /// The canonical OpenAPI 3.1 spec, embedded at compile time. The single source
 /// of truth for the REST contract — served here, on `quant serve`, and on Pages.
-pub const OPENAPI_YAML: &str = include_str!("../../docs/api/openapi.yaml");
+pub const OPENAPI_YAML: &str = include_str!("../../docs/interfaces/api/openapi.yaml");
 
 /// A self-contained Redoc page pointing at `/openapi.yaml` (an absolute path, so
 /// it renders whether mounted at `/` here or at `/docs` on the control plane).

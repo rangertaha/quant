@@ -76,10 +76,10 @@ pub trait DataSource: Send + Sync {
 /// learns which one it holds.
 pub fn for_venue(venue: Venue) -> Box<dyn DataSource> {
     match venue {
-        Venue::Coinbase => Box::new(super::Coinbase::new()),
-        Venue::Kraken => Box::new(super::Kraken::new()),
-        Venue::Binance => Box::new(super::Binance::new()),
-        Venue::Massive => Box::new(super::Massive::new()),
+        Venue::Coinbase => Box::new(super::CoinbaseDataSource::new()),
+        Venue::Kraken => Box::new(super::KrakenDataSource::new()),
+        Venue::Binance => Box::new(super::BinanceDataSource::new()),
+        Venue::Massive => Box::new(super::MassiveDataSource::new()),
     }
 }
 

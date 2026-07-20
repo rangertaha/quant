@@ -20,18 +20,18 @@ const BASE: &str = "https://api.exchange.coinbase.com";
 /// Coinbase returns at most 300 candles per request.
 const MAX_CANDLES_PER_REQUEST: i64 = 300;
 
-pub struct Coinbase {
+pub struct CoinbaseDataSource {
     http: reqwest::Client,
     base: String,
 }
 
-impl Default for Coinbase {
+impl Default for CoinbaseDataSource {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Coinbase {
+impl CoinbaseDataSource {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             // Exchanges reject requests without a descriptive User-Agent, and a
@@ -40,7 +40,7 @@ impl Coinbase {
             .timeout(Duration::from_secs(20))
             .build()
             .expect("reqwest client builds with valid settings");
-        Coinbase {
+        CoinbaseDataSource {
             http,
             base: BASE.to_string(),
         }
@@ -102,7 +102,7 @@ impl Coinbase {
 }
 
 #[async_trait]
-impl DataSource for Coinbase {
+impl DataSource for CoinbaseDataSource {
     fn venue(&self) -> Venue {
         Venue::Coinbase
     }

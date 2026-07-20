@@ -8,10 +8,10 @@ pub mod kraken;
 pub mod massive;
 pub mod massive_ws;
 pub mod source;
-pub use binance::Binance;
-pub use coinbase::Coinbase;
-pub use kraken::Kraken;
-pub use massive::Massive;
+pub use binance::BinanceDataSource;
+pub use coinbase::CoinbaseDataSource;
+pub use kraken::KrakenDataSource;
+pub use massive::MassiveDataSource;
 pub use source::{for_venue, DataSource};
 
 use crate::core::event::Tick;
