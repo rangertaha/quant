@@ -77,6 +77,7 @@ is reference you reach for when you need it.
 | [planning/desktop-app-plan.md](planning/desktop-app-plan.md) | The Tauri desktop client — phased plan | ○ |
 | [planning/data-platform.md](planning/data-platform.md) | Heterogeneous dimensional storage — InfluxDB model, per-shape stores, entity resolution | ○ |
 | [planning/multi-asset.md](planning/multi-asset.md) | Multi-asset domain model — Crypto/Forex/Futures/Options; phased | ○ |
+| [planning/market-data-levels.md](planning/market-data-levels.md) | L1/L2/L3 market data — model built, Coinbase L1 live; phased | ◐ |
 
 ● built — describes code that exists.
 ◐ mixed — partly built; the document flags which parts are not.

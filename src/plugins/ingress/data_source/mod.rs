@@ -15,7 +15,7 @@ pub use massive::Massive;
 pub use source::{for_venue, DataSource};
 
 use crate::core::event::Tick;
-use crate::core::{Error, Result, Symbol, Venue};
+use crate::core::{Error, Quote, Result, Symbol, Venue};
 use tokio::sync::mpsc;
 
 /// Stream a venue's live trades into `tx` — the one place a `Venue` maps to its
@@ -30,5 +30,18 @@ pub async fn stream_trades(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Tick>
         Venue::Kraken => Err(Error::VenueUnavailable(
             "kraken has no live trade feed — use --venue coinbase, binance, or massive".into(),
         )),
+    }
+}
+
+/// Stream a venue's live **L1 quotes** (best bid/ask) into `tx`. The quote
+/// analogue of [`stream_trades`]; a venue must advertise `L1` in
+/// `DataSource::supported_levels`. Only Coinbase is wired today — others refuse
+/// rather than silently produce nothing.
+pub async fn stream_quotes(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Quote>) -> Result<()> {
+    match venue {
+        Venue::Coinbase => coinbase_ws::stream_quotes(symbol, tx).await,
+        other => Err(Error::VenueUnavailable(format!(
+            "{other} has no live L1 quote feed yet — only coinbase"
+        ))),
     }
 }

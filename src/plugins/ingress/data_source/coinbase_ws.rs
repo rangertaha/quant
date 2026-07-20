@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::core::event::Tick;
-use crate::core::{Error, Price, Quantity, Result, Symbol};
+use crate::core::{Error, Price, Quantity, Quote, Result, Symbol};
 
 const WS_URL: &str = "wss://ws-feed.exchange.coinbase.com";
 
@@ -49,6 +49,70 @@ pub async fn stream_trades(symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Subscribe to the L1 quote feed (the `ticker` channel), forwarding best
+/// bid/ask into `tx`. Same `mpsc`/determinism rationale as [`stream_trades`].
+pub async fn stream_quotes(symbol: &Symbol, tx: mpsc::Sender<Quote>) -> Result<()> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(WS_URL)
+        .await
+        .map_err(|e| Error::VenueUnavailable(format!("websocket connect: {e}")))?;
+
+    let subscribe = serde_json::json!({
+        "type": "subscribe",
+        "product_ids": [symbol.as_str()],
+        "channels": ["ticker"],
+    });
+    ws.send(Message::Text(subscribe.to_string().into()))
+        .await
+        .map_err(|e| Error::VenueUnavailable(format!("subscribe: {e}")))?;
+
+    while let Some(msg) = ws.next().await {
+        let msg = msg.map_err(|e| Error::VenueUnavailable(format!("stream: {e}")))?;
+        let Message::Text(text) = msg else { continue };
+
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(quote) = parse_ticker(&v, symbol) {
+            if tx.send(quote).await.is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse a `ticker` message into an L1 [`Quote`]. A ticker without both sides
+/// priced (e.g. the initial snapshot before a book forms) is dropped.
+fn parse_ticker(v: &serde_json::Value, symbol: &Symbol) -> Option<Quote> {
+    if v.get("type")?.as_str()? != "ticker" {
+        return None;
+    }
+    let ts: DateTime<Utc> = v.get("time")?.as_str()?.parse().ok()?;
+    let bid: Decimal = v.get("best_bid")?.as_str()?.parse().ok()?;
+    let ask: Decimal = v.get("best_ask")?.as_str()?.parse().ok()?;
+    // Sizes are present on the exchange feed; default to zero if a variant omits
+    // them rather than dropping an otherwise-valid quote.
+    let bid_size: Decimal = v
+        .get("best_bid_size")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(Decimal::ZERO);
+    let ask_size: Decimal = v
+        .get("best_ask_size")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(Decimal::ZERO);
+
+    Some(Quote {
+        ts,
+        symbol: symbol.clone(),
+        bid: Price(bid),
+        bid_size: Quantity(bid_size),
+        ask: Price(ask),
+        ask_size: Quantity(ask_size),
+    })
 }
 
 /// Parse a `match`/`last_match` message into a tick.
@@ -122,5 +186,46 @@ mod tests {
         )
         .unwrap();
         assert!(parse_match(&v, &sym()).is_some());
+    }
+
+    #[test]
+    fn a_ticker_message_becomes_an_l1_quote() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"ticker","product_id":"BTC-USD","price":"42000.5",
+                "best_bid":"42000.10","best_bid_size":"1.25",
+                "best_ask":"42000.90","best_ask_size":"0.80",
+                "time":"2024-01-01T14:00:00.123456Z"}"#,
+        )
+        .unwrap();
+        let q = parse_ticker(&v, &sym()).unwrap();
+        assert_eq!(q.bid, Price(dec!(42000.10)));
+        assert_eq!(q.bid_size, Quantity(dec!(1.25)));
+        assert_eq!(q.ask, Price(dec!(42000.90)));
+        assert_eq!(q.ask_size, Quantity(dec!(0.80)));
+        assert_eq!(q.mid(), Price(dec!(42000.50)));
+        assert_eq!(q.ts.timestamp(), 1_704_117_600);
+    }
+
+    #[test]
+    fn a_match_is_not_a_quote_and_vice_versa() {
+        let ticker: serde_json::Value = serde_json::from_str(
+            r#"{"type":"ticker","best_bid":"1","best_ask":"2","time":"2024-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(parse_match(&ticker, &sym()).is_none());
+        let m: serde_json::Value = serde_json::from_str(
+            r#"{"type":"match","price":"1","size":"1","time":"2024-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(parse_ticker(&m, &sym()).is_none());
+    }
+
+    #[test]
+    fn a_ticker_missing_a_side_is_dropped() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"ticker","best_bid":"1","time":"2024-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(parse_ticker(&v, &sym()).is_none(), "no ask -> no quote");
     }
 }

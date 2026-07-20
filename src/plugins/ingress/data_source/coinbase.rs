@@ -12,7 +12,9 @@ use chrono::{DateTime, TimeZone, Utc};
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 
-use crate::core::{Bar, Error, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue};
+use crate::core::{
+    Bar, Error, MarketDataLevel, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue,
+};
 use crate::plugins::ingress::data_source::source::DataSource;
 
 const BASE: &str = "https://api.exchange.coinbase.com";
@@ -117,6 +119,13 @@ impl DataSource for Coinbase {
             Timeframe::H6,
             Timeframe::D1,
         ]
+    }
+
+    /// L1 quotes via the `ticker` channel are wired (`coinbase_ws::stream_quotes`).
+    /// L2 (`level2`) exists at the venue but is not streamed yet, so it is not
+    /// advertised until it is.
+    fn supported_levels(&self) -> &'static [MarketDataLevel] {
+        &[MarketDataLevel::L1]
     }
 
     /// Fetch every bar in `range`, paginating as needed.

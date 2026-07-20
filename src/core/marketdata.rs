@@ -1,0 +1,321 @@
+//! Market-data shapes beyond the trade tick: L1 quotes, L2 depth, L3 orders.
+//!
+//! Today the system is trade-tick + OHLC-bar only (`event::Tick`, `types::Bar`).
+//! These are the shapes for the three standard depth levels, modelled equally so
+//! a venue can serve whichever it exposes:
+//!
+//! - **L1 — [`Quote`]**: best bid/ask and their sizes (top of book).
+//! - **L2 — [`BookSnapshot`]** of aggregated [`Level`]s per side, plus
+//!   incremental [`BookDelta`]s.
+//! - **L3 — [`BookDelta`]** order-by-order (add/change/remove keyed by the
+//!   venue's order id); the highest-volume shape.
+//!
+//! These are a **real-time feed** — for display, alert evaluation, and (later)
+//! execution — deliberately *separate from* the ordered decision `Event` stream
+//! (`Bar`/`Order`/`Signal`), so the deterministic engine is unaffected. See
+//! docs/planning/market-data-levels.md.
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::event::Tick;
+use crate::core::{Price, Quantity, Symbol};
+use chrono::{DateTime, Utc};
+
+/// A depth level a venue can serve. A `DataSource` advertises the ones it
+/// streams (`supported_levels`), so a caller never asks for depth a venue
+/// cannot provide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarketDataLevel {
+    /// Top of book: best bid/ask.
+    L1,
+    /// Aggregated depth: size per price level.
+    L2,
+    /// Order-by-order: individual resting orders.
+    L3,
+}
+
+impl MarketDataLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MarketDataLevel::L1 => "l1",
+            MarketDataLevel::L2 => "l2",
+            MarketDataLevel::L3 => "l3",
+        }
+    }
+}
+
+impl std::fmt::Display for MarketDataLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which side of the book a level or order sits on. Distinct from an order's
+/// `Side` (Buy/Sell): a book has resting bids and asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BookSide {
+    Bid,
+    Ask,
+}
+
+/// **L1.** The best bid and ask, with the size resting at each.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Quote {
+    pub ts: DateTime<Utc>,
+    pub symbol: Symbol,
+    pub bid: Price,
+    pub bid_size: Quantity,
+    pub ask: Price,
+    pub ask_size: Quantity,
+}
+
+impl Quote {
+    /// Midpoint `(bid + ask) / 2` — the usual mark for a quoted instrument.
+    pub fn mid(&self) -> Price {
+        Price((self.bid.0 + self.ask.0) / rust_decimal::Decimal::TWO)
+    }
+
+    /// `ask - bid`. Negative only for a crossed book (see [`is_crossed`]).
+    ///
+    /// [`is_crossed`]: Self::is_crossed
+    pub fn spread(&self) -> Price {
+        Price(self.ask.0 - self.bid.0)
+    }
+
+    /// A crossed (or locked) book: `bid >= ask`. A data anomaly — worth
+    /// detecting rather than marking a mid that sits outside the spread.
+    pub fn is_crossed(&self) -> bool {
+        self.bid.0 >= self.ask.0
+    }
+}
+
+/// One aggregated price level in an L2 book: total size resting at `price`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Level {
+    pub price: Price,
+    pub size: Quantity,
+}
+
+/// **L2.** A depth snapshot: aggregated size per price level on each side.
+///
+/// `bids` are ordered best-first (descending price), `asks` best-first
+/// (ascending price) — the venue's own ordering, preserved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BookSnapshot {
+    pub ts: DateTime<Utc>,
+    pub symbol: Symbol,
+    pub bids: Vec<Level>,
+    pub asks: Vec<Level>,
+}
+
+impl BookSnapshot {
+    /// Best (highest) bid level, if any.
+    pub fn best_bid(&self) -> Option<&Level> {
+        self.bids.first()
+    }
+
+    /// Best (lowest) ask level, if any.
+    pub fn best_ask(&self) -> Option<&Level> {
+        self.asks.first()
+    }
+
+    /// Collapse the top of book into an L1 [`Quote`]. `None` if either side is
+    /// empty — a one-sided book has no quote.
+    pub fn to_quote(&self) -> Option<Quote> {
+        let (bid, ask) = (self.best_bid()?, self.best_ask()?);
+        Some(Quote {
+            ts: self.ts,
+            symbol: self.symbol.clone(),
+            bid: bid.price,
+            bid_size: bid.size,
+            ask: ask.price,
+            ask_size: ask.size,
+        })
+    }
+}
+
+/// An order-book change — **L3** order-by-order, and the incremental form of
+/// **L2**. Keyed by the venue's order id so a stream of these maintains a book.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BookDelta {
+    pub ts: DateTime<Utc>,
+    pub symbol: Symbol,
+    pub action: BookAction,
+}
+
+/// The change a [`BookDelta`] carries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum BookAction {
+    /// A new resting order enters the book.
+    Add {
+        order_id: String,
+        side: BookSide,
+        price: Price,
+        size: Quantity,
+    },
+    /// An existing order's remaining size changes (partial fill / amend).
+    Change { order_id: String, size: Quantity },
+    /// An order leaves the book (filled or cancelled).
+    Remove { order_id: String },
+}
+
+/// The unified live market-data item — every shape a feed can carry, so one
+/// stream / store can handle trades, quotes, and book updates together. The
+/// wired live paths still stream the concrete shape (a `Quote` feed like the
+/// `Tick` feed); this enum is the model storage and a consolidated stream fold
+/// over.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum MarketData {
+    Trade(Tick),
+    Quote(Quote),
+    Book(BookSnapshot),
+    Delta(BookDelta),
+}
+
+impl MarketData {
+    /// The event time of the underlying shape.
+    pub fn ts(&self) -> DateTime<Utc> {
+        match self {
+            MarketData::Trade(t) => t.ts,
+            MarketData::Quote(q) => q.ts,
+            MarketData::Book(b) => b.ts,
+            MarketData::Delta(d) => d.ts,
+        }
+    }
+
+    /// The instrument the item is for.
+    pub fn symbol(&self) -> &Symbol {
+        match self {
+            MarketData::Trade(t) => &t.symbol,
+            MarketData::Quote(q) => &q.symbol,
+            MarketData::Book(b) => &b.symbol,
+            MarketData::Delta(d) => &d.symbol,
+        }
+    }
+}
+
+impl From<Tick> for MarketData {
+    fn from(t: Tick) -> Self {
+        MarketData::Trade(t)
+    }
+}
+impl From<Quote> for MarketData {
+    fn from(q: Quote) -> Self {
+        MarketData::Quote(q)
+    }
+}
+impl From<BookSnapshot> for MarketData {
+    fn from(b: BookSnapshot) -> Self {
+        MarketData::Book(b)
+    }
+}
+impl From<BookDelta> for MarketData {
+    fn from(d: BookDelta) -> Self {
+        MarketData::Delta(d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use rust_decimal_macros::dec;
+
+    fn ts() -> DateTime<Utc> {
+        Utc.timestamp_opt(1_704_117_600, 0).unwrap()
+    }
+    fn sym() -> Symbol {
+        Symbol::new("BTC-USD").unwrap()
+    }
+
+    fn quote(bid: rust_decimal::Decimal, ask: rust_decimal::Decimal) -> Quote {
+        Quote {
+            ts: ts(),
+            symbol: sym(),
+            bid: Price(bid),
+            bid_size: Quantity(dec!(1)),
+            ask: Price(ask),
+            ask_size: Quantity(dec!(1)),
+        }
+    }
+
+    #[test]
+    fn quote_mid_and_spread() {
+        let q = quote(dec!(100), dec!(102));
+        assert_eq!(q.mid(), Price(dec!(101)));
+        assert_eq!(q.spread(), Price(dec!(2)));
+        assert!(!q.is_crossed());
+    }
+
+    #[test]
+    fn a_crossed_book_is_detected() {
+        assert!(quote(dec!(102), dec!(100)).is_crossed());
+        assert!(quote(dec!(100), dec!(100)).is_crossed(), "locked counts too");
+    }
+
+    #[test]
+    fn book_top_collapses_to_a_quote() {
+        let book = BookSnapshot {
+            ts: ts(),
+            symbol: sym(),
+            bids: vec![
+                Level { price: Price(dec!(100)), size: Quantity(dec!(2)) },
+                Level { price: Price(dec!(99)), size: Quantity(dec!(5)) },
+            ],
+            asks: vec![
+                Level { price: Price(dec!(101)), size: Quantity(dec!(3)) },
+                Level { price: Price(dec!(102)), size: Quantity(dec!(4)) },
+            ],
+        };
+        let q = book.to_quote().unwrap();
+        assert_eq!(q.bid, Price(dec!(100)));
+        assert_eq!(q.bid_size, Quantity(dec!(2)));
+        assert_eq!(q.ask, Price(dec!(101)));
+        assert_eq!(q.mid(), Price(dec!(100.5)));
+    }
+
+    #[test]
+    fn a_one_sided_book_has_no_quote() {
+        let book = BookSnapshot {
+            ts: ts(),
+            symbol: sym(),
+            bids: vec![Level { price: Price(dec!(100)), size: Quantity(dec!(1)) }],
+            asks: vec![],
+        };
+        assert!(book.to_quote().is_none());
+    }
+
+    #[test]
+    fn market_data_reports_ts_and_symbol_for_every_shape() {
+        let items = [
+            MarketData::from(Tick {
+                ts: ts(),
+                symbol: sym(),
+                price: Price(dec!(100)),
+                size: Quantity(dec!(1)),
+            }),
+            MarketData::from(quote(dec!(100), dec!(101))),
+            MarketData::from(BookDelta {
+                ts: ts(),
+                symbol: sym(),
+                action: BookAction::Remove { order_id: "x".into() },
+            }),
+        ];
+        for item in items {
+            assert_eq!(item.ts(), ts());
+            assert_eq!(item.symbol(), &sym());
+        }
+    }
+
+    #[test]
+    fn levels_serialize_and_round_trip() {
+        let md = MarketData::from(quote(dec!(100), dec!(101)));
+        let json = serde_json::to_string(&md).unwrap();
+        assert_eq!(serde_json::from_str::<MarketData>(&json).unwrap(), md);
+        assert_eq!(MarketDataLevel::L2.as_str(), "l2");
+    }
+}

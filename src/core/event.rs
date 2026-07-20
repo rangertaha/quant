@@ -1,6 +1,7 @@
 //! The event stream, and its total order.
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::core::signal::SignalValue;
 use crate::core::types::{Bar, Price, Quantity, Symbol};
@@ -83,7 +84,7 @@ pub fn sort_events(events: &mut [Event]) {
 }
 
 /// A single trade print from a venue.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tick {
     pub ts: DateTime<Utc>,
     pub symbol: Symbol,

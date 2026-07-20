@@ -17,7 +17,7 @@
 
 use async_trait::async_trait;
 
-use crate::core::{Bar, Error, Result, Symbol, TimeRange, Timeframe, Venue};
+use crate::core::{Bar, Error, MarketDataLevel, Result, Symbol, TimeRange, Timeframe, Venue};
 
 /// A venue that can serve historical candles for backfill.
 ///
@@ -50,6 +50,16 @@ pub trait DataSource: Send + Sync {
     /// - an unsupported timeframe is `Error::UnsupportedTimeframe`, checked
     ///   before any request goes out.
     async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>>;
+
+    /// Which live market-data depth levels this venue can stream — L1 quotes, L2
+    /// depth, L3 order-by-order (see [`MarketDataLevel`]).
+    ///
+    /// Default: none. A venue opts in by overriding, and only claims a level it
+    /// actually serves, so a caller never subscribes to depth that never arrives.
+    /// Historical `candles` are unaffected — this describes the *live* feed.
+    fn supported_levels(&self) -> &'static [MarketDataLevel] {
+        &[]
+    }
 
     /// Default guard every implementation shares: reject a timeframe this venue
     /// does not offer, naming the venue.
@@ -108,6 +118,15 @@ mod tests {
             !kraken.supported_timeframes().contains(&Timeframe::H6),
             "Kraken does not — the abstraction must absorb this"
         );
+    }
+
+    #[test]
+    fn a_venue_only_advertises_market_data_levels_it_serves() {
+        // Coinbase streams L1 quotes (ticker); Kraken has no live feed at all.
+        assert!(for_venue(Venue::Coinbase)
+            .supported_levels()
+            .contains(&MarketDataLevel::L1));
+        assert!(for_venue(Venue::Kraken).supported_levels().is_empty());
     }
 
     #[test]
