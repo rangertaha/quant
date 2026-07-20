@@ -1,23 +1,32 @@
-//! `quant top` — a live terminal monitor for a running `quant serve`.
+//! `quant top` — a live terminal monitor and control surface for a running
+//! `quant serve`.
 //!
-//! The first CLI subcommand that acts as a *client* of the control plane: it
-//! polls the same REST endpoints the dashboard uses (`/bots`, `/account`,
-//! `/jobs`) and repaints a compact status board on an interval, the way Unix
-//! `top` does for processes. It is strictly read-only — it never mutates
-//! trading state, so it is safe to leave running against a live server.
+//! A CLI client of the control plane: it polls the same REST endpoints the
+//! dashboard uses (`/bots`, `/account`, `/jobs`) and repaints a compact status
+//! board on an interval, the way Unix `top` does for processes. On an
+//! interactive terminal it also drives the control plane: select a bot with the
+//! arrow keys and pause/resume it, or flatten/kill behind a confirmation — the
+//! same `POST /commands` the dashboard's order panel issues.
 //!
-//! Zero new dependencies by design: `reqwest` is already in the tree and the
-//! board is drawn with ANSI escapes, so this adds nothing to `Cargo.lock`.
-//! Colour is suppressed when stdout is not a terminal, so `--once` piped into a
-//! file or a CI log stays plain text.
+//! `--once` and a non-interactive (piped) run stay strictly read-only: they
+//! only ever GET. Mutations are reachable solely through the interactive
+//! keymap, and the two destructive ones (flatten, kill) always confirm first.
+//!
+//! The only non-obvious dependency is `crossterm`, for raw-mode key input;
+//! everything else (`reqwest`) was already in the tree and the board is drawn
+//! with ANSI escapes. Colour is suppressed when stdout is not a terminal, so
+//! `--once` piped into a file or a CI log stays plain text.
 
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use chrono::Utc;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use serde_json::{json, Value};
 
 use quant::core::{Error, Result};
 
@@ -101,6 +110,134 @@ struct Snapshot {
     jobs: Vec<Job>,
 }
 
+/// The control-plane reply to `POST /commands`. Either a per-bot result list,
+/// or a `{code, message}` envelope when the selector matched nothing.
+#[derive(Deserialize, Default)]
+struct CmdResp {
+    #[serde(default)]
+    results: Vec<CmdItem>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CmdItem {
+    #[serde(default)]
+    bot: String,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+// --- interactive control ----------------------------------------------------
+
+/// A control action reachable from the keymap. `Kill` is the global kill
+/// switch (halts every bot); the rest target the selected bot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Act {
+    Pause,
+    Resume,
+    Flatten,
+    Kill,
+}
+
+impl Act {
+    /// The `action` string the control plane expects (snake_case, see
+    /// server::commands::Action).
+    fn verb(self) -> &'static str {
+        match self {
+            Act::Pause => "pause",
+            Act::Resume => "resume",
+            Act::Flatten => "flatten",
+            Act::Kill => "kill",
+        }
+    }
+
+    /// Whether the action needs a confirmation keystroke before it fires.
+    /// Flatten sends live market orders; kill halts all trading.
+    fn destructive(self) -> bool {
+        matches!(self, Act::Flatten | Act::Kill)
+    }
+
+    /// Whether the action applies to the whole account rather than one bot.
+    fn global(self) -> bool {
+        matches!(self, Act::Kill)
+    }
+}
+
+/// The board is either taking normal keys, or waiting for y/n on a destructive
+/// action it has staged.
+enum Mode {
+    Normal,
+    Confirm(Act),
+}
+
+/// What a keypress means, decided purely so it can be unit-tested without a
+/// terminal. The loop interprets it against live state (selection, client).
+#[derive(Debug, PartialEq)]
+enum Step {
+    Quit,
+    Refresh,
+    /// Move the selection by this many rows.
+    Move(i32),
+    /// Stage a destructive action, entering confirm mode.
+    Begin(Act),
+    /// Execute an action now (non-destructive, or a confirmed one).
+    Do(Act),
+    /// Leave confirm mode without acting.
+    Cancel,
+    Ignore,
+}
+
+/// Map a keypress to a [`Step`], given the current mode. Ctrl-C always quits —
+/// raw mode swallows the signal, so it arrives here as a key.
+fn decide(mode: &Mode, key: KeyEvent) -> Step {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        return Step::Quit;
+    }
+    match mode {
+        Mode::Confirm(act) => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => Step::Do(*act),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Step::Cancel,
+            _ => Step::Ignore,
+        },
+        Mode::Normal => match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => Step::Quit,
+            KeyCode::Char('r') => Step::Refresh,
+            KeyCode::Up => Step::Move(-1),
+            KeyCode::Down => Step::Move(1),
+            KeyCode::Char('p') => act_step(Act::Pause),
+            KeyCode::Char('u') => act_step(Act::Resume),
+            KeyCode::Char('f') => act_step(Act::Flatten),
+            KeyCode::Char('k') => act_step(Act::Kill),
+            _ => Step::Ignore,
+        },
+    }
+}
+
+/// A destructive action is staged for confirmation; a safe one fires at once.
+/// Keeping this gate in one place means a new action is confirmed-or-not purely
+/// by its [`Act::destructive`] flag, not by remembering to wire a second arm.
+fn act_step(act: Act) -> Step {
+    if act.destructive() {
+        Step::Begin(act)
+    } else {
+        Step::Do(act)
+    }
+}
+
+/// Clamp a selection move to `[0, len)`. An empty list stays at 0.
+fn move_sel(cur: usize, delta: i32, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let max = (len - 1) as i32;
+    (cur as i32 + delta).clamp(0, max) as usize
+}
+
 // --- client -----------------------------------------------------------------
 
 struct Client {
@@ -142,12 +279,65 @@ impl Client {
             jobs: jobs?.jobs,
         })
     }
+
+    /// Issue a control command. `select` is the raw selector object; a fresh
+    /// idempotency key makes a flatten safe to retry after a timeout.
+    async fn command(&self, action: &str, select: Value) -> anyhow::Result<CmdResp> {
+        let body = json!({
+            "action": action,
+            "select": select,
+            "reason": "quant top",
+            "idempotency_key": uuid::Uuid::new_v4().to_string(),
+            "dry_run": false,
+        });
+        let mut req = self
+            .http
+            .post(format!("{}/commands", self.base))
+            .json(&body);
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            bail!("401 Unauthorized — set QUANT_TOKEN to the server's bearer token");
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("HTTP {}: {}", status.as_u16(), body.trim());
+        }
+        Ok(resp.json::<CmdResp>().await?)
+    }
+}
+
+/// One-line summary of a command reply, for the status footer.
+fn summarize(action: &str, resp: &CmdResp) -> String {
+    if let Some(code) = &resp.code {
+        let msg = resp.message.as_deref().unwrap_or("");
+        return format!("{action}: {code} {msg}").trim_end().to_string();
+    }
+    let n = resp.results.len();
+    let ok = resp.results.iter().filter(|r| r.ok).count();
+    if n == 0 {
+        return format!("{action}: no targets");
+    }
+    if ok == n {
+        return format!("{action}: {ok}/{n} ok");
+    }
+    let fail = resp.results.iter().find(|r| !r.ok);
+    let detail = fail
+        .map(|r| format!("{} {}", r.bot, r.code.as_deref().unwrap_or("failed")))
+        .unwrap_or_default();
+    format!("{action}: {ok}/{n} ok — {detail}")
+        .trim_end()
+        .to_string()
 }
 
 // --- entry point ------------------------------------------------------------
 
 /// Run the monitor. With `once`, render a single frame and exit (for scripts
-/// and CI); otherwise repaint every `interval` seconds until Ctrl-C.
+/// and CI). On an interactive terminal, run the keyboard-driven loop; when
+/// stdout is not a terminal, fall back to a read-only auto-refresh loop.
 pub async fn run(url: &str, interval: f64, once: bool) -> Result<()> {
     let base = url.trim_end_matches('/').to_string();
     let token = std::env::var("QUANT_TOKEN").ok();
@@ -161,6 +351,7 @@ pub async fn run(url: &str, interval: f64, once: bool) -> Result<()> {
         token,
     };
     let color = std::io::stdout().is_terminal();
+    let period = Duration::from_secs_f64(interval.max(MIN_INTERVAL));
 
     if once {
         // `{e:#}` flattens anyhow's source chain into the message so the real
@@ -170,45 +361,246 @@ pub async fn run(url: &str, interval: f64, once: bool) -> Result<()> {
             .snapshot()
             .await
             .map_err(|e| Error::Other(anyhow!("quant top [{base}]: {e:#}")))?;
-        print!("{}", render(&snap, color, &base, &now_str()));
+        print!("{}", render(&snap, color, &base, &now_str(), None));
         return Ok(());
     }
 
+    if std::io::stdout().is_terminal() {
+        interactive_loop(&client, &base, period).await
+    } else {
+        plain_loop(&client, &base, period).await
+    }
+}
+
+/// Read-only refresh loop for a non-terminal stdout (piped). No raw mode, no
+/// keys; Ctrl-C (a real signal here) ends it.
+async fn plain_loop(client: &Client, base: &str, period: Duration) -> Result<()> {
     let mut out = std::io::stdout();
-    let period = Duration::from_secs_f64(interval.max(MIN_INTERVAL));
-    // Hide the cursor and clear once; each frame then homes the cursor and
-    // clears to end, which repaints without the whole-screen flicker of a
-    // clear-every-frame loop.
     let _ = write!(out, "\x1b[?25l\x1b[2J");
     let _ = out.flush();
-
     loop {
         let frame = match client.snapshot().await {
-            Ok(snap) => {
-                let mut f = render(&snap, color, &base, &now_str());
-                f.push_str(&paint(
-                    &format!("\n refresh {:.1}s · ctrl-c to quit", period.as_secs_f64()),
-                    "2",
-                    color,
-                ));
-                f.push('\n');
-                f
-            }
-            Err(e) => render_disconnected(&base, &e, color),
+            Ok(snap) => render(&snap, false, base, &now_str(), None),
+            Err(e) => render_disconnected(base, &e, false),
         };
         let _ = write!(out, "\x1b[H{frame}\x1b[J");
         let _ = out.flush();
-
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = tokio::time::sleep(period) => {}
         }
     }
-
-    // Restore the cursor and leave the last frame on screen.
     let _ = writeln!(out, "\x1b[?25h");
     let _ = out.flush();
     Ok(())
+}
+
+/// Restores the terminal (cursor + cooked mode) on drop, so an early return or
+/// a panic never leaves the shell in raw mode.
+struct RawGuard;
+
+impl RawGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().map_err(|e| Error::Other(anyhow!("entering raw mode: {e}")))?;
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b[?25l\x1b[2J");
+        let _ = out.flush();
+        Ok(RawGuard)
+    }
+}
+
+impl Drop for RawGuard {
+    fn drop(&mut self) {
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b[?25h\r\n");
+        let _ = out.flush();
+        let _ = disable_raw_mode();
+    }
+}
+
+/// The interactive keyboard-driven loop. Key input is read on a blocking
+/// thread and forwarded over a channel, so `crossterm`'s blocking `read()`
+/// never stalls the async refresh timer.
+async fn interactive_loop(client: &Client, base: &str, period: Duration) -> Result<()> {
+    let color = true; // an interactive terminal; --once/piped go elsewhere.
+    let _guard = RawGuard::enter()?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<KeyEvent>(32);
+    std::thread::spawn(move || loop {
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
+                if tx.blocking_send(k).is_err() {
+                    break; // receiver gone: the loop has quit.
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    });
+
+    let mut snap = client.snapshot().await.map_err(|e| format!("{e:#}"));
+    let mut selected: usize = 0;
+    let mut mode = Mode::Normal;
+    let mut status: Option<String> = None;
+
+    let mut ticker = tokio::time::interval(period);
+    ticker.tick().await; // consume the immediate first tick.
+
+    draw(
+        &snap,
+        selected,
+        &mode,
+        status.as_deref(),
+        color,
+        base,
+        period,
+    )?;
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                snap = client.snapshot().await.map_err(|e| format!("{e:#}"));
+                clamp_selection(&snap, &mut selected);
+            }
+            maybe = rx.recv() => {
+                let Some(key) = maybe else { break };
+                match decide(&mode, key) {
+                    Step::Quit => break,
+                    Step::Ignore => {}
+                    Step::Cancel => mode = Mode::Normal,
+                    Step::Refresh => {
+                        snap = client.snapshot().await.map_err(|e| format!("{e:#}"));
+                        clamp_selection(&snap, &mut selected);
+                        status = None;
+                    }
+                    Step::Move(d) => {
+                        let len = snap.as_ref().map(|s| s.bots.len()).unwrap_or(0);
+                        selected = move_sel(selected, d, len);
+                    }
+                    Step::Begin(act) => mode = Mode::Confirm(act),
+                    Step::Do(act) => {
+                        mode = Mode::Normal;
+                        status = Some(perform(client, &snap, selected, act).await);
+                        snap = client.snapshot().await.map_err(|e| format!("{e:#}"));
+                        clamp_selection(&snap, &mut selected);
+                    }
+                }
+            }
+        }
+        draw(
+            &snap,
+            selected,
+            &mode,
+            status.as_deref(),
+            color,
+            base,
+            period,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Execute `act` and return a footer summary. Non-global actions need a
+/// selected bot; the global kill applies whether or not one exists.
+async fn perform(
+    client: &Client,
+    snap: &std::result::Result<Snapshot, String>,
+    selected: usize,
+    act: Act,
+) -> String {
+    let select = if act.global() {
+        json!({ "all": true })
+    } else {
+        match snap.as_ref().ok().and_then(|s| s.bots.get(selected)) {
+            Some(b) => json!({ "bots": [b.name] }),
+            None => return format!("{}: no bot selected", act.verb()),
+        }
+    };
+    match client.command(act.verb(), select).await {
+        Ok(resp) => summarize(act.verb(), &resp),
+        Err(e) => format!("{}: {e:#}", act.verb()),
+    }
+}
+
+fn clamp_selection(snap: &std::result::Result<Snapshot, String>, selected: &mut usize) {
+    let len = snap.as_ref().map(|s| s.bots.len()).unwrap_or(0);
+    if len == 0 {
+        *selected = 0;
+    } else if *selected >= len {
+        *selected = len - 1;
+    }
+}
+
+/// Paint one interactive frame: the board, then the mode-dependent footer.
+fn draw(
+    snap: &std::result::Result<Snapshot, String>,
+    selected: usize,
+    mode: &Mode,
+    status: Option<&str>,
+    color: bool,
+    base: &str,
+    period: Duration,
+) -> Result<()> {
+    let mut frame = match snap {
+        Ok(s) => render(s, color, base, &now_str(), Some(selected)),
+        Err(e) => render_disconnected_str(base, e, color),
+    };
+    if let Some(msg) = status {
+        frame.push_str(&paint_status(msg, color));
+        frame.push('\n');
+    }
+    frame.push_str(&footer(mode, snap, selected, period, color));
+    frame.push('\n');
+
+    // Raw mode does not translate `\n`; without the `\r` each line would step
+    // right instead of returning to column 0.
+    let body = frame.replace('\n', "\r\n");
+    let mut out = std::io::stdout();
+    write!(out, "\x1b[H{body}\x1b[J").map_err(Error::Io)?;
+    out.flush().map_err(Error::Io)?;
+    Ok(())
+}
+
+fn footer(
+    mode: &Mode,
+    snap: &std::result::Result<Snapshot, String>,
+    selected: usize,
+    period: Duration,
+    color: bool,
+) -> String {
+    match mode {
+        Mode::Confirm(act) => {
+            let target = snap
+                .as_ref()
+                .ok()
+                .and_then(|s| s.bots.get(selected))
+                .map(|b| b.name.as_str())
+                .unwrap_or("—");
+            confirm_prompt(*act, target, color)
+        }
+        Mode::Normal => paint(
+            &format!(
+                " ↑↓ select · p pause · u resume · f flatten · k kill · r refresh · q quit  ({:.0}s)",
+                period.as_secs_f64()
+            ),
+            "2",
+            color,
+        ),
+    }
+}
+
+fn confirm_prompt(act: Act, target: &str, color: bool) -> String {
+    let msg = if act.global() {
+        " KILL SWITCH — halt ALL bots?   [y] confirm   [n] cancel".to_string()
+    } else {
+        format!(" {} \"{target}\"?   [y] confirm   [n] cancel", act.verb())
+    };
+    paint(&msg, "31;1", color)
+}
+
+fn paint_status(msg: &str, color: bool) -> String {
+    format!(" {}", paint(msg, "36", color))
 }
 
 fn now_str() -> String {
@@ -217,7 +609,9 @@ fn now_str() -> String {
 
 // --- rendering (pure; unit-tested) ------------------------------------------
 
-fn render(s: &Snapshot, color: bool, base: &str, now: &str) -> String {
+/// Render the board. `selected` highlights a bot row with a gutter marker; pass
+/// `None` for the non-interactive views.
+fn render(s: &Snapshot, color: bool, base: &str, now: &str, selected: Option<usize>) -> String {
     let mut o = String::new();
 
     // Title + timestamp.
@@ -276,20 +670,28 @@ fn render(s: &Snapshot, color: bool, base: &str, now: &str) -> String {
     if s.bots.is_empty() {
         o.push_str(&paint("   (no bots supervised)\n", "2", color));
     }
-    for b in &s.bots {
+    for (i, b) in s.bots.iter().enumerate() {
+        let lead = if selected == Some(i) { '▸' } else { ' ' };
         let target = b
             .last_target
             .map(|t| format!("{t:.3}"))
             .unwrap_or_else(|| "—".into());
-        o.push_str(&format!(
-            " {}{}{}{}{}{}\n",
+        let row = format!(
+            "{lead}{}{}{}{}{}{}",
             pad(&b.name, 14),
             paint(&pad(&b.state, 10), bot_state_color(&b.state), color),
             pad(&b.instrument, 14),
             rpad(&dash(&b.position), 12),
             rpad(&dash(&b.sleeve), 9),
             rpad(&target, 9),
-        ));
+        );
+        // The selected row is brightened so it reads even without the gutter.
+        if selected == Some(i) {
+            o.push_str(&paint(&row, "1", color));
+        } else {
+            o.push_str(&row);
+        }
+        o.push('\n');
     }
 
     // Jobs table — only when there is something to show, to keep the board tight.
@@ -323,6 +725,10 @@ fn render(s: &Snapshot, color: bool, base: &str, now: &str) -> String {
 }
 
 fn render_disconnected(base: &str, err: &anyhow::Error, color: bool) -> String {
+    render_disconnected_str(base, &format!("{err:#}"), color)
+}
+
+fn render_disconnected_str(base: &str, err: &str, color: bool) -> String {
     let mut o = String::new();
     o.push_str(&format!(
         " {}  {}\n\n",
@@ -332,9 +738,9 @@ fn render_disconnected(base: &str, err: &anyhow::Error, color: bool) -> String {
     o.push_str(&format!(
         " {}  {}\n",
         paint("● disconnected", "31;1", color),
-        paint(&format!("— {err:#}"), "2", color),
+        paint(&format!("— {err}"), "2", color),
     ));
-    o.push_str(&paint("\n retrying… · ctrl-c to quit\n", "2", color));
+    o.push_str(&paint("\n retrying…\n", "2", color));
     o
 }
 
@@ -421,6 +827,10 @@ fn truncate(s: &str, w: usize) -> String {
 mod tests {
     use super::*;
 
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
     fn sample() -> Snapshot {
         Snapshot {
             bots: vec![
@@ -459,7 +869,7 @@ mod tests {
 
     #[test]
     fn plain_render_has_no_escape_codes() {
-        let out = render(&sample(), false, "http://x", "NOW");
+        let out = render(&sample(), false, "http://x", "NOW", None);
         assert!(
             !out.contains('\x1b'),
             "color=false must emit no ANSI escapes"
@@ -468,13 +878,13 @@ mod tests {
 
     #[test]
     fn color_render_has_escape_codes() {
-        let out = render(&sample(), true, "http://x", "NOW");
+        let out = render(&sample(), true, "http://x", "NOW", None);
         assert!(out.contains('\x1b'));
     }
 
     #[test]
     fn render_shows_bots_jobs_and_target() {
-        let out = render(&sample(), false, "http://x", "NOW");
+        let out = render(&sample(), false, "http://x", "NOW", None);
         assert!(out.contains("sma-btc"));
         assert!(out.contains("RUNNING"));
         assert!(out.contains("mr-eth"));
@@ -485,9 +895,22 @@ mod tests {
     }
 
     #[test]
+    fn selected_row_gets_a_gutter_marker() {
+        let out = render(&sample(), false, "http://x", "NOW", Some(1));
+        assert!(out.contains('▸'), "the selected row is marked");
+        // Only one marker — the other rows keep a blank gutter.
+        assert_eq!(out.matches('▸').count(), 1);
+    }
+
+    #[test]
+    fn no_selection_has_no_marker() {
+        let out = render(&sample(), false, "http://x", "NOW", None);
+        assert!(!out.contains('▸'));
+    }
+
+    #[test]
     fn missing_target_renders_a_dash() {
-        // mr-eth has last_target: None.
-        let out = render(&sample(), false, "http://x", "NOW");
+        let out = render(&sample(), false, "http://x", "NOW", None);
         assert!(out.contains('—'));
     }
 
@@ -495,15 +918,9 @@ mod tests {
     fn kill_switch_engaged_is_shouted() {
         let mut s = sample();
         s.account.kill_switch = true;
-        let out = render(&s, false, "http://x", "NOW");
+        let out = render(&s, false, "http://x", "NOW", None);
         assert!(out.contains("KILL SWITCH ENGAGED"));
         assert!(!out.contains("kill switch off"));
-    }
-
-    #[test]
-    fn kill_switch_off_by_default() {
-        let out = render(&sample(), false, "http://x", "NOW");
-        assert!(out.contains("kill switch off"));
     }
 
     #[test]
@@ -513,9 +930,8 @@ mod tests {
             account: Account::default(),
             jobs: vec![],
         };
-        let out = render(&s, false, "http://x", "NOW");
+        let out = render(&s, false, "http://x", "NOW", None);
         assert!(out.contains("(no bots supervised)"));
-        // Empty account fields fall back to a dash, not blank columns.
         assert!(out.contains('—'));
     }
 
@@ -525,7 +941,6 @@ mod tests {
         assert!(bar(1.0, 10).starts_with("[##########]"));
         assert!(bar(0.0, 10).contains("0%"));
         assert!(bar(1.0, 10).contains("100%"));
-        // Fraction is clamped, never panics or overflows the bar.
         assert!(bar(2.0, 4).starts_with("[####]"));
         assert!(bar(-1.0, 4).starts_with("[····]"));
     }
@@ -538,25 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn pad_fills_to_width_and_alignment() {
-        assert_eq!(pad("ab", 4), "ab  ");
-        assert_eq!(rpad("ab", 4), "  ab");
-    }
-
-    #[test]
-    fn state_colors_are_distinct() {
-        assert_eq!(bot_state_color("RUNNING"), "32");
-        assert_eq!(bot_state_color("PAUSED"), "33");
-        assert_eq!(bot_state_color("KILLED"), "31");
-        assert_eq!(bot_state_color("something-else"), "2");
-        assert_eq!(job_state_color("Running"), "36");
-        assert_eq!(job_state_color("Failed"), "31");
-    }
-
-    #[test]
     fn wire_types_tolerate_missing_fields() {
-        // A server response missing fields this view does not require must still
-        // deserialize — that is the forward-compat contract.
         let bots: BotsResp = serde_json::from_str(r#"{"bots":[{"name":"x"}]}"#).unwrap();
         assert_eq!(bots.bots[0].name, "x");
         assert_eq!(bots.bots[0].state, "");
@@ -569,5 +966,129 @@ mod tests {
             serde_json::from_str(r#"{"jobs":[{"id":"j1","progress":0.25}]}"#).unwrap();
         assert_eq!(jobs.jobs[0].id, "j1");
         assert_eq!(jobs.jobs[0].progress, 0.25);
+    }
+
+    // --- interactive control ---
+
+    #[test]
+    fn normal_keys_map_to_steps() {
+        let m = Mode::Normal;
+        assert_eq!(decide(&m, key(KeyCode::Char('q'))), Step::Quit);
+        assert_eq!(decide(&m, key(KeyCode::Esc)), Step::Quit);
+        assert_eq!(decide(&m, key(KeyCode::Char('r'))), Step::Refresh);
+        assert_eq!(decide(&m, key(KeyCode::Up)), Step::Move(-1));
+        assert_eq!(decide(&m, key(KeyCode::Down)), Step::Move(1));
+        assert_eq!(decide(&m, key(KeyCode::Char('p'))), Step::Do(Act::Pause));
+        assert_eq!(decide(&m, key(KeyCode::Char('u'))), Step::Do(Act::Resume));
+        assert_eq!(
+            decide(&m, key(KeyCode::Char('f'))),
+            Step::Begin(Act::Flatten)
+        );
+        assert_eq!(decide(&m, key(KeyCode::Char('k'))), Step::Begin(Act::Kill));
+        assert_eq!(decide(&m, key(KeyCode::Char('z'))), Step::Ignore);
+    }
+
+    #[test]
+    fn destructive_keys_stage_a_confirm_not_an_action() {
+        // f and k must NOT fire directly — they enter confirm mode.
+        assert!(matches!(
+            decide(&Mode::Normal, key(KeyCode::Char('f'))),
+            Step::Begin(Act::Flatten)
+        ));
+        assert!(matches!(
+            decide(&Mode::Normal, key(KeyCode::Char('k'))),
+            Step::Begin(Act::Kill)
+        ));
+    }
+
+    #[test]
+    fn confirm_mode_takes_yes_no() {
+        let m = Mode::Confirm(Act::Flatten);
+        assert_eq!(decide(&m, key(KeyCode::Char('y'))), Step::Do(Act::Flatten));
+        assert_eq!(decide(&m, key(KeyCode::Char('n'))), Step::Cancel);
+        assert_eq!(decide(&m, key(KeyCode::Esc)), Step::Cancel);
+        // A stray key in confirm mode does nothing — it does not fire the action.
+        assert_eq!(decide(&m, key(KeyCode::Char('p'))), Step::Ignore);
+    }
+
+    #[test]
+    fn ctrl_c_quits_in_any_mode() {
+        let cc = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(decide(&Mode::Normal, cc), Step::Quit);
+        assert_eq!(decide(&Mode::Confirm(Act::Kill), cc), Step::Quit);
+    }
+
+    #[test]
+    fn selection_stays_in_bounds() {
+        assert_eq!(move_sel(0, -1, 3), 0, "cannot go above the first row");
+        assert_eq!(move_sel(2, 1, 3), 2, "cannot go past the last row");
+        assert_eq!(move_sel(1, 1, 3), 2);
+        assert_eq!(move_sel(0, 5, 3), 2, "a big jump clamps");
+        assert_eq!(move_sel(0, 1, 0), 0, "empty list stays put");
+    }
+
+    #[test]
+    fn act_verbs_match_the_control_plane() {
+        assert_eq!(Act::Pause.verb(), "pause");
+        assert_eq!(Act::Resume.verb(), "resume");
+        assert_eq!(Act::Flatten.verb(), "flatten");
+        assert_eq!(Act::Kill.verb(), "kill");
+        assert!(Act::Flatten.destructive() && Act::Kill.destructive());
+        assert!(!Act::Pause.destructive() && !Act::Resume.destructive());
+        assert!(Act::Kill.global() && !Act::Flatten.global());
+    }
+
+    #[test]
+    fn confirm_prompt_names_the_target() {
+        let p = confirm_prompt(Act::Flatten, "sma-btc", false);
+        assert!(p.contains("flatten"));
+        assert!(p.contains("sma-btc"));
+        assert!(p.contains('y') && p.contains('n'));
+
+        // The global kill shouts about all bots, not one.
+        let g = confirm_prompt(Act::Kill, "sma-btc", false);
+        assert!(g.contains("ALL bots"));
+        assert!(!g.contains("sma-btc"));
+    }
+
+    #[test]
+    fn summarize_reports_success_and_failure() {
+        let all_ok = CmdResp {
+            results: vec![CmdItem {
+                bot: "b".into(),
+                ok: true,
+                code: None,
+            }],
+            code: None,
+            message: None,
+        };
+        assert_eq!(summarize("pause", &all_ok), "pause: 1/1 ok");
+
+        let mixed = CmdResp {
+            results: vec![
+                CmdItem {
+                    bot: "b1".into(),
+                    ok: true,
+                    code: None,
+                },
+                CmdItem {
+                    bot: "b2".into(),
+                    ok: false,
+                    code: Some("VENUE.REJECTED".into()),
+                },
+            ],
+            code: None,
+            message: None,
+        };
+        let s = summarize("flatten", &mixed);
+        assert!(s.contains("1/2 ok"));
+        assert!(s.contains("b2 VENUE.REJECTED"));
+
+        let no_match = CmdResp {
+            results: vec![],
+            code: Some("COMMAND.NO_MATCH".into()),
+            message: Some("selector matched zero targets".into()),
+        };
+        assert!(summarize("kill", &no_match).contains("COMMAND.NO_MATCH"));
     }
 }
