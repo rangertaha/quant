@@ -5,6 +5,7 @@ import { loadConnection, saveConnection, type Connection } from './lib/settings'
 import { usePolling } from './lib/usePolling'
 import { useQuotes } from './lib/useQuotes'
 import { useEventStream } from './lib/useEventStream'
+import { useAlerts } from './lib/alerts'
 import { useTheme } from './lib/useTheme'
 import {
   DEFAULT_INDICATORS,
@@ -80,6 +81,7 @@ export default function App() {
     from,
   ])
   const quotes = useQuotes(client, watch, venue)
+  const alerts = useAlerts()
   const account = usePolling(() => client.account(), 10_000, [connection.baseUrl, connection.token])
   const bots = usePolling(() => client.bots(), 10_000, [connection.baseUrl, connection.token])
   const runs = usePolling(() => client.runs(), 30_000, [connection.baseUrl])
@@ -93,6 +95,19 @@ export default function App() {
     runs.refresh()
     jobs.refresh()
   })
+
+  // Evaluate price alerts against every price we currently know: the active
+  // symbol's latest bar close plus each watchlist quote. Crossings fire once.
+  const alertPrices = useMemo(() => {
+    const prices: Record<string, number> = {}
+    for (const [sym, q] of Object.entries(quotes)) if (q.last != null) prices[sym] = q.last
+    const last = bars.data?.bars.at(-1)
+    if (last) prices[symbol] = last.close
+    return prices
+  }, [quotes, bars.data, symbol])
+  useEffect(() => {
+    alerts.evaluate(alertPrices)
+  }, [alertPrices, alerts])
 
   const addSymbol = (s: string) => {
     setWatch((w) => (w.includes(s) ? w : [...w, s]))
@@ -126,6 +141,7 @@ export default function App() {
     bots,
     runs,
     jobs,
+    alerts,
     onSelectSymbol: setSymbol,
     onAddSymbol: addSymbol,
     onRemoveSymbol: removeSymbol,

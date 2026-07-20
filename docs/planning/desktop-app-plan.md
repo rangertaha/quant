@@ -55,7 +55,11 @@ Original plan:
   - Drawing tools (trendlines, fib, rectangles, text).
   - Full indicator library + indicator settings dialogs; multi-pane (RSI/MACD sub-charts).
   - Multiple chart layouts / grid; saved templates & workspaces.
-  - Bar replay mode; alerts (price/indicator crossing) + notifications.
+  - ✅ **Price alerts** (crossing + desktop notification) — `alerts.ts` (`useAlerts`
+    + localStorage), `AlertsPanel` (registered right-slot panel, far-right rail icon
+    now live). Alerts fire on a genuine *crossing* (tracks previous price) against
+    the active symbol's bar close and every watchlist quote; triggered state
+    persists. Indicator-crossing alerts + bar replay remain backlog.
   - Real-time streaming updates: 🟡 **live-run SSE wired** — `useEventStream`
     subscribes to `/events` (native EventSource; server now sends CORS on that
     public route since the Tauri HTTP plugin can't stream) and refetches runs/jobs

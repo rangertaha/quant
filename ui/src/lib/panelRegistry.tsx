@@ -9,6 +9,7 @@ import type { ReactNode } from 'react'
 import type { QuantClient } from './api'
 import type { Poll } from './usePolling'
 import type { Quote } from './useQuotes'
+import type { AlertsApi } from './alerts'
 import type { Crosshair } from './chartConfig'
 import type { Account, BarsResponse, Bot, Run, Timeframe, Venue } from '../types'
 
@@ -19,6 +20,7 @@ import { OrderPanel } from '../components/OrderPanel'
 import { RunsPanel } from '../components/RunsPanel'
 import { JobsPanel } from '../components/JobsPanel'
 import { RhaiPanel } from '../components/RhaiPanel'
+import { AlertsPanel } from '../components/AlertsPanel'
 
 export type PanelSlot = 'right' | 'bottom'
 
@@ -38,6 +40,7 @@ export interface PanelContext {
   bots: Poll<Bot[]>
   runs: Poll<Run[]>
   jobs: Poll<unknown[]>
+  alerts: AlertsApi
   onSelectSymbol: (s: string) => void
   onAddSymbol: (s: string) => void
   onRemoveSymbol: (s: string) => void
@@ -80,10 +83,23 @@ export const PANELS: PanelDef[] = [
     ),
   },
   {
+    id: 'alerts',
+    slot: 'right',
+    label: 'Alerts',
+    order: 30,
+    render: (c) => (
+      <AlertsPanel
+        symbol={c.symbol}
+        lastPrice={c.bars.data?.bars?.at(-1)?.close}
+        alerts={c.alerts}
+      />
+    ),
+  },
+  {
     id: 'bots',
     slot: 'right',
     label: 'Bots',
-    order: 30,
+    order: 40,
     render: (c) => (
       <div className="stacked">
         <AccountPanel account={c.account.data} bots={c.bots.data} error={c.account.error} />

@@ -1105,6 +1105,56 @@
   font-size: 12px;
 }
 
+/* Alerts panel */
+.alerts-add {
+  display: grid;
+  grid-template-columns: auto 1fr 1fr auto;
+  gap: 4px;
+  align-items: center;
+  padding: 8px;
+}
+.alerts-sym {
+  font-weight: 700;
+  font-size: 12px;
+}
+.alerts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+}
+.alert-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto auto;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 12px;
+  font-size: 12px;
+  border-top: 1px solid var(--border);
+}
+.alert-row.triggered {
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
+.alert-sym {
+  font-weight: 600;
+}
+.alert-cond.above {
+  color: var(--up);
+}
+.alert-cond.below {
+  color: var(--down);
+}
+.alert-state {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.alert-row.triggered .alert-state {
+  color: var(--warn);
+}
+.alerts-clear {
+  margin: 8px;
+}
+
 /* Plugin panel controls */
 .plugin-enable {
   display: flex;
