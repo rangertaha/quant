@@ -134,7 +134,6 @@ pub fn router(state: Shared) -> Router {
         // Dashboard surface — read-only and unauthenticated by design (M8,
         // docs/planning/ui.md): the page renders runs and bars, which are not secrets.
         // Mutations still go through the authenticated routes above.
-        .route("/", get(dashboard))
         .route("/runs", get(list_runs))
         .route("/runs/{id}", get(get_run))
         .route("/bars", get(get_bars))
@@ -176,16 +175,6 @@ async fn events_sse(
     // A keep-alive comment stops an idle connection (a quiet session) from being
     // reaped by a proxy between pings.
     Sse::new(stream).keep_alive(KeepAlive::default())
-}
-
-/// The single-page dashboard. Self-contained HTML — one page renders a backtest,
-/// paper, or live run, differing only by the run id it is pointed at.
-async fn dashboard() -> Response {
-    (
-        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        include_str!("dashboard.html"),
-    )
-        .into_response()
 }
 
 /// `GET /runs` — every run's summary, newest first.
@@ -1121,17 +1110,6 @@ mod tests {
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
         })
-    }
-
-    #[tokio::test]
-    async fn the_dashboard_is_served_as_html() {
-        let resp = dashboard().await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let ct = resp
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .unwrap();
-        assert!(ct.to_str().unwrap().starts_with("text/html"));
     }
 
     /// The event stream delivers a ping to a subscriber, and it is public.
