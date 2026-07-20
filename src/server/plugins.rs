@@ -59,6 +59,9 @@ pub enum FieldKind {
     Integer,
     Float,
     Boolean,
+    /// A list of strings — e.g. a command's selected bot names or tags. The UI
+    /// renders a multi-select / tag input.
+    StringList,
     Enum(Vec<&'static str>),
     /// A credential reference. The stored value is the *name* of a secret in the
     /// `SecretStore`, never the material.
@@ -74,6 +77,7 @@ impl FieldKind {
             FieldKind::Text => "text",
             FieldKind::Integer | FieldKind::Float => "number",
             FieldKind::Boolean => "boolean",
+            FieldKind::StringList => "list",
             FieldKind::Enum(_) => "enum",
             FieldKind::Secret => "secret",
         }
@@ -82,6 +86,7 @@ impl FieldKind {
     fn accepts(&self, v: &Value) -> bool {
         match self {
             FieldKind::String | FieldKind::Text => v.is_string(),
+            FieldKind::StringList => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
             FieldKind::Integer => v.is_i64() || v.is_u64(),
             FieldKind::Float => v.is_number(),
             FieldKind::Boolean => v.is_boolean(),

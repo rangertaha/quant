@@ -1905,3 +1905,120 @@
   letter-spacing: 0.04em;
   color: var(--text-dim);
 }
+
+/* Chart right-click context menu. */
+.ctx-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+}
+.ctx-menu {
+  position: absolute;
+  min-width: 200px;
+  background: var(--bg-3, var(--bg-2));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.ctx-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 7px 10px;
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.ctx-item:hover {
+  background: var(--border);
+}
+.ctx-item.danger {
+  color: var(--down);
+}
+.ctx-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.ctx-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 6px;
+}
+
+/* Bar-replay control strip (floats over the chart bottom while replaying). */
+.replay-bar {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg-3, var(--bg-2));
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+}
+.replay-btn {
+  min-width: 28px;
+  height: 28px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.replay-btn:hover:not(:disabled) {
+  background: var(--border);
+}
+.replay-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.replay-btn.primary {
+  color: var(--accent);
+  font-size: 15px;
+}
+.replay-btn.exit {
+  color: var(--text-dim);
+}
+.replay-speed {
+  display: flex;
+  gap: 2px;
+  margin: 0 4px;
+  padding: 0 6px;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+.replay-speed-btn {
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  color: var(--text-dim);
+  font-size: 11px;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+.replay-speed-btn:hover {
+  background: var(--border);
+}
+.replay-speed-btn.active {
+  color: var(--accent);
+  font-weight: 700;
+}
+.replay-pos {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  padding: 0 4px;
+}

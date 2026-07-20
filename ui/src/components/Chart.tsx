@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   ColorType,
   CrosshairMode,
@@ -25,6 +25,8 @@ import type { LinePoint } from '../lib/indicators'
 import { indicatorById, instanceLabel } from '../lib/indicatorRegistry'
 import { anchorsFor, crosshairModeFor, kindFor } from '../lib/drawToolRegistry'
 import { chartTypeById } from '../lib/chartTypeRegistry'
+import { buildContextMenu, type CtxMenuContext } from '../lib/contextMenuRegistry'
+import { ChartContextMenu } from './tv/ChartContextMenu'
 import {
   ANCHORS_FOR,
   anchorHandleAt,
@@ -99,6 +101,11 @@ export function Chart({
   onToolChangeRef.current = onToolChange
   const onSelectRef = useRef(onSelect)
   onSelectRef.current = onSelect
+
+  // Right-click context menu (position + the price under the cursor).
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; price: number | null } | null>(
+    null,
+  )
 
   // Drawing interaction state (imperative — never triggers a React render).
   const selectedRef = useRef<string | null>(null)
@@ -537,6 +544,61 @@ export function Chart({
     if (!togglesRef.current.keepDrawing) onToolChangeRef.current('cursor')
   }
 
+  // Right-click → open the context menu with the price under the cursor.
+  function onContextMenu(e: ReactMouseEvent) {
+    const el = containerRef.current
+    const vp = buildViewport()
+    if (!el || !vp) return
+    e.preventDefault()
+    const r = el.getBoundingClientRect()
+    const x = e.clientX - r.left
+    const y = e.clientY - r.top
+    const price = y >= 0 && y <= vp.height ? vp.yToPrice(y) : null
+    setCtxMenu({ x, y, price })
+  }
+
+  // Build the menu's action context from the current cursor position.
+  function menuContext(): CtxMenuContext | null {
+    if (!ctxMenu) return null
+    const vp = buildViewport()
+    return {
+      price: ctxMenu.price,
+      resetView: () => chartRef.current?.timeScale().fitContent(),
+      copyPrice: () => {
+        if (ctxMenu.price != null) void navigator.clipboard?.writeText(String(ctxMenu.price))
+      },
+      addHLine: () => {
+        if (ctxMenu.price == null || !vp) return
+        const time = vp.xToTime(ctxMenu.x)
+        finalize(makeDrawing('hline', [{ time, price: ctxMenu.price }]))
+      },
+      clearDrawings: () => onDrawingsRef.current([]),
+      hasDrawings: drawingsRef.current.length > 0,
+      saveImage: saveChartImage,
+    }
+  }
+
+  // Export the chart (with drawings composited on top) as a PNG download.
+  function saveChartImage() {
+    const chart = chartRef.current
+    if (!chart) return
+    const shot = chart.takeScreenshot()
+    const overlay = overlayRef.current
+    const octx = shot.getContext('2d')
+    if (overlay && octx && !togglesRef.current.hidden) {
+      octx.drawImage(overlay, 0, 0, shot.width, shot.height)
+    }
+    shot.toBlob((blob) => {
+      if (!blob) return
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'chart.png'
+      a.click()
+      URL.revokeObjectURL(url)
+    })
+  }
+
   // (Re)create the main price series when the chart type OR palette changes, so
   // a theme switch recolors the candles/line and redraws.
   useEffect(() => {
@@ -670,9 +732,18 @@ export function Chart({
     redraw()
   }
 
+  const menuCtx = ctxMenu ? menuContext() : null
   return (
-    <div ref={containerRef} className="chart-canvas">
+    <div ref={containerRef} className="chart-canvas" onContextMenu={onContextMenu}>
       <canvas ref={overlayRef} className="draw-overlay" />
+      {ctxMenu && menuCtx && (
+        <ChartContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          items={buildContextMenu(menuCtx)}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
     </div>
   )
 }

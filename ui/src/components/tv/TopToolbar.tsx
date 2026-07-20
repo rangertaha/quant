@@ -15,6 +15,8 @@ interface Props {
   onOpenSettings: () => void
   onRefresh: () => void
   connected: boolean | undefined
+  replayActive: boolean
+  onToggleReplay: () => void
 }
 
 export function TopToolbar(props: Props) {
@@ -31,6 +33,8 @@ export function TopToolbar(props: Props) {
     onOpenSettings,
     onRefresh,
     connected,
+    replayActive,
+    onToggleReplay,
   } = props
 
   return (
@@ -76,6 +80,14 @@ export function TopToolbar(props: Props) {
         ƒ Indicators
       </button>
 
+      <button
+        className={`tb-text ${replayActive ? 'active' : ''}`}
+        onClick={onToggleReplay}
+        title="Bar replay — step through history"
+      >
+        ⏮ Replay
+      </button>
+
       {/* Market-DATA source (the exchange bars/quotes are loaded from), not a
           broker/trading account — broker selection is a separate Trading Panel
           feature (roadmap Phase 8). Labeled so the two aren't confused. */}
@@ -105,6 +117,16 @@ export function TopToolbar(props: Props) {
         className={`status-dot ${connected === undefined ? 'unknown' : connected ? 'ok' : 'down'}`}
         title={connected ? 'Connected' : connected === false ? 'Disconnected' : 'Unknown'}
       />
+      <button
+        className="tb-icon"
+        onClick={() => {
+          if (document.fullscreenElement) void document.exitFullscreen()
+          else void document.documentElement.requestFullscreen()
+        }}
+        title="Fullscreen"
+      >
+        ⛶
+      </button>
       <button className="tb-icon" onClick={onOpenSettings} title="Settings">
         ⚙
       </button>

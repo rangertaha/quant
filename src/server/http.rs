@@ -127,6 +127,7 @@ pub fn router(state: Shared) -> Router {
         .route("/bots/{name}/actions/{action}", post(run_bot_action))
         .route("/account", get(account))
         .route("/commands", post(run_command))
+        .route("/commands/schema", get(command_schema))
         .route("/jobs", get(list_jobs).post(submit_job))
         .route("/jobs/schema", get(list_job_schemas))
         .route("/jobs/{id}", get(get_job))
@@ -146,6 +147,8 @@ pub fn router(state: Shared) -> Router {
         .route("/runs", get(list_runs))
         .route("/runs/{id}", get(get_run))
         .route("/bars", get(get_bars))
+        .route("/symbols", get(list_symbols))
+        .route("/search", get(search_symbols))
         .route("/indicators", get(list_indicators))
         .route("/indicators/{kind}", get(compute_indicator))
         .route("/events", get(events_sse))
@@ -338,6 +341,59 @@ fn load_bars_windowed(
         bars.retain(|b| b.ts_open < to);
     }
     Ok(bars)
+}
+
+/// Query for `GET /symbols`.
+#[derive(Deserialize)]
+struct SymbolsQuery {
+    venue: Option<String>,
+}
+
+/// `GET /symbols[?venue=]` — the catalogued instruments.
+///
+/// Enumerated from the on-disk `Catalog` (`Catalog::series()`), collapsed to one
+/// row per `(symbol, venue)` with the timeframes each has been backfilled at.
+/// Public, like `/bars` — nothing here is a secret. A bad `venue` is a `400`.
+async fn list_symbols(
+    State(state): State<Shared>,
+    Query(q): Query<SymbolsQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let venue = match q.venue.as_deref() {
+        Some(v) => Some(v.parse::<crate::core::Venue>().map_err(bad_request)?),
+        None => None,
+    };
+    let catalog = crate::data::Catalog::new(&state.data_dir);
+    let symbols = crate::server::symbols::catalogue(&catalog, venue).map_err(internal)?;
+    Ok(Json(json!({ "symbols": symbols })))
+}
+
+/// Query for `GET /search`.
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    query: String,
+    venue: Option<String>,
+    limit: Option<usize>,
+}
+
+/// `GET /search?query=<q>[&venue=&limit=]` — type-ahead over catalogued symbols.
+///
+/// Case-insensitive substring match, best match first, capped at 50 (a client
+/// may ask for fewer). An empty query returns the head of the catalogue so the
+/// picker has something to show before the user types. Public, like `/symbols`.
+async fn search_symbols(
+    State(state): State<Shared>,
+    Query(q): Query<SearchQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let venue = match q.venue.as_deref() {
+        Some(v) => Some(v.parse::<crate::core::Venue>().map_err(bad_request)?),
+        None => None,
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 50);
+    let catalog = crate::data::Catalog::new(&state.data_dir);
+    let results =
+        crate::server::symbols::search(&catalog, &q.query, venue, limit).map_err(internal)?;
+    Ok(Json(json!({ "results": results })))
 }
 
 /// Query for `GET /indicators/{kind}`.
@@ -612,6 +668,13 @@ async fn receive_signal(
             message: "signal channel closed — the runner is not consuming signals".into(),
         }),
     }
+}
+
+/// `GET /commands/schema` — the actions, target selector, and options a client
+/// needs to build an operator-command form; `POST /commands` applies one. The
+/// fields share the shape of the plugin and job schemas.
+async fn command_schema() -> Json<serde_json::Value> {
+    Json(crate::server::commands::schema())
 }
 
 async fn run_command(

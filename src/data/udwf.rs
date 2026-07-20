@@ -153,10 +153,38 @@ impl PartitionEvaluator for IncrementalEvaluator {
 /// This is the single registration point: adding an entry here gives you the
 /// incremental struct AND the SQL function, and there is no way to register
 /// one without the other.
+///
+/// Everything here consumes ONE series (the value column; `close` over the HTTP
+/// path) and emits ONE series — that is the shape of both [`IncrementalUdwf`]
+/// and the `/indicators/{kind}` handler.
+///
+/// - `rsi` — Wilder's RSI, a single line in `[0, 100]`.
+/// - `macd` — the MACD line (fast EMA − slow EMA, 12/26). MACD is a composite;
+///   the 9-period signal line and the histogram it implies need multi-series
+///   output the contract does not have yet, so they are deferred. The `period`
+///   argument is ignored — MACD's parameters are fixed.
+/// - `bbands` — the Bollinger *basis* (the middle band, i.e. the `period` SMA).
+///   The outer `±2σ` bands are a second and third series (deferred);
+///   [`crate::data::indicators::Bbands::upper`] / `::lower` compute them for
+///   callers that can carry them.
+///
+/// NOT registered here: `atr`, `stochastic`, and `vwap`. They need per-bar
+/// high/low/close (ATR, stochastic) or price *and* volume (VWAP) — inputs
+/// neither the single-`f64` [`Indicator`] contract nor the close-only HTTP
+/// handler can supply. Feeding them `close` alone would emit authoritatively
+/// *wrong* numbers, so they live in `crate::data::indicators` as the correct,
+/// tested reference implementations (`Atr`, `Stochastic`, `Vwap`) that the
+/// engine drives with full bars, and they wire in here once the endpoint plumbs
+/// OHLCV.
 pub fn registry() -> Vec<(&'static str, IndicatorBuilder)> {
     vec![
         ("sma", |p| Box::new(crate::data::indicators::Sma::new(p))),
         ("ema", |p| Box::new(crate::data::indicators::Ema::new(p))),
+        ("rsi", |p| Box::new(crate::data::indicators::Rsi::new(p))),
+        ("macd", |_p| Box::new(crate::data::indicators::Macd::new())),
+        ("bbands", |p| {
+            Box::new(crate::data::indicators::Bbands::new(p))
+        }),
     ]
 }
 

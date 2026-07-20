@@ -39,6 +39,14 @@ export interface SecretInfo {
   fingerprint: string
 }
 
+/** A catalogued instrument, as returned by GET /symbols and GET /search. */
+export interface SymbolEntry {
+  symbol: string
+  venue: string
+  /** Timeframes this instrument has been backfilled at, e.g. ['1m','1h']. */
+  timeframes: string[]
+}
+
 export interface SecretTestResult {
   name: string
   ok: boolean
@@ -157,6 +165,30 @@ export class QuantClient {
     return this.request<BarsResponse>('/bars', {
       query: { symbol, tf, venue, from, to },
     })
+  }
+
+  /**
+   * The catalogued instruments — one row per (symbol, venue) with the
+   * timeframes each has been backfilled at. Optionally scoped to one venue.
+   * Enumerated server-side from the on-disk catalogue (GET /symbols).
+   */
+  async symbols(venue?: Venue): Promise<SymbolEntry[]> {
+    const r = await this.request<{ symbols: SymbolEntry[] }>('/symbols', {
+      query: { venue },
+    })
+    return r.symbols ?? []
+  }
+
+  /**
+   * Type-ahead over the catalogued symbols: case-insensitive substring match,
+   * best match first, capped server-side at 50 (GET /search). An empty query
+   * returns the head of the catalogue.
+   */
+  async search(query: string, venue?: Venue): Promise<SymbolEntry[]> {
+    const r = await this.request<{ results: SymbolEntry[] }>('/search', {
+      query: { query, venue },
+    })
+    return r.results ?? []
   }
 
   async runs(): Promise<Run[]> {

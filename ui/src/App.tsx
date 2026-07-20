@@ -28,6 +28,7 @@ import { IndicatorMenu } from './components/tv/IndicatorMenu'
 import { ChartLegend } from './components/tv/ChartLegend'
 import { RangeBar, rangeToFrom, type Range } from './components/tv/RangeBar'
 import { RightRail } from './components/tv/RightRail'
+import { ReplayBar } from './components/tv/ReplayBar'
 import { CommandPalette } from './components/tv/CommandPalette'
 import { SettingsModal } from './components/SettingsModal'
 import { panelsForSlot, type PanelContext } from './lib/panelRegistry'
@@ -84,6 +85,9 @@ export default function App() {
   // Recompute the lower bound only when the range changes (stamps "now" then).
   const from = useMemo(() => rangeToFrom(range), [range])
   const [bottomOpen, setBottomOpen] = useState(true)
+  // Bar replay: a cursor into the loaded bars. null = off. When on, the chart
+  // and legend see only bars up to `i`, and `playing` advances it on a timer.
+  const [replay, setReplay] = useState<{ i: number; playing: boolean; speed: number } | null>(null)
 
   const theme = useTheme()
   const client = useMemo(() => new QuantClient(connection), [connection])
@@ -233,6 +237,34 @@ export default function App() {
     openSettings: () => setModal('settings'),
   }
 
+  // Replay: the chart and legend see only bars up to the cursor while active.
+  const allBars = bars.data?.bars ?? []
+  const shownBars = replay ? allBars.slice(0, replay.i + 1) : allBars
+  const shownData = replay && bars.data ? { ...bars.data, bars: shownBars } : bars.data
+
+  const toggleReplay = () => {
+    if (replay) setReplay(null)
+    else if (allBars.length >= 5)
+      setReplay({ i: Math.max(0, Math.floor(allBars.length * 0.7)), playing: false, speed: 1 })
+  }
+  const stepReplay = (d: number) =>
+    setReplay((r) =>
+      r ? { ...r, i: Math.min(allBars.length - 1, Math.max(0, r.i + d)), playing: false } : r,
+    )
+
+  // Advance the replay cursor on a timer while playing; stop at the last bar.
+  useEffect(() => {
+    if (!replay?.playing) return
+    const id = setInterval(() => {
+      setReplay((r) => {
+        if (!r) return r
+        if (r.i >= allBars.length - 1) return { ...r, playing: false }
+        return { ...r, i: r.i + 1 }
+      })
+    }, 700 / replay.speed)
+    return () => clearInterval(id)
+  }, [replay?.playing, replay?.speed, allBars.length])
+
   return (
     <div className="tv-app">
       <TopToolbar
@@ -248,6 +280,8 @@ export default function App() {
         onOpenSettings={() => setModal('settings')}
         onRefresh={refreshAll}
         connected={connected}
+        replayActive={!!replay}
+        onToggleReplay={toggleReplay}
       />
 
       <div className="tv-body">
@@ -259,12 +293,12 @@ export default function App() {
               symbol={symbol}
               timeframe={timeframe}
               venue={venue}
-              data={bars.data}
+              data={shownData}
               hover={hover}
             />
             {bars.error && <div className="chart-err-banner">{bars.error.message}</div>}
             <Chart
-              bars={bars.data?.bars ?? []}
+              bars={shownBars}
               chartType={chartType}
               indicators={indicators}
               tool={tool}
@@ -282,6 +316,18 @@ export default function App() {
                 onChange={patchDrawing}
                 onDelete={deleteSelected}
                 onClose={() => setSelectedDrawing(null)}
+              />
+            )}
+            {replay && (
+              <ReplayBar
+                index={replay.i}
+                total={allBars.length}
+                playing={replay.playing}
+                speed={replay.speed}
+                onPlayPause={() => setReplay((r) => (r ? { ...r, playing: !r.playing } : r))}
+                onStep={stepReplay}
+                onSpeed={(s) => setReplay((r) => (r ? { ...r, speed: s } : r))}
+                onExit={() => setReplay(null)}
               />
             )}
           </div>

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { groupFor } from '../../lib/watchGroups'
+import { QuantClient, type SymbolEntry } from '../../lib/api'
+import { loadConnection } from '../../lib/settings'
 
 interface Props {
   recent: string[]
@@ -7,33 +9,15 @@ interface Props {
   onClose: () => void
 }
 
-// A small built-in instrument pool spanning asset classes so the category tabs
-// have content. A real venue `/instruments` endpoint (backlog) would replace
-// this — the component is already shaped for richer rows.
-interface Instrument {
+// A display row: a catalogued instrument, plus the venue it lives on and its
+// available timeframes. `name` is a synthesized subtitle since the catalogue
+// stores no friendly name — a real instrument-metadata endpoint would fill it.
+interface Row {
   symbol: string
+  venue: string
   name: string
-  exchange: string
+  timeframes: string[]
 }
-
-const POOL: Instrument[] = [
-  { symbol: 'BTC-USD', name: 'Bitcoin / U.S. Dollar', exchange: 'Coinbase' },
-  { symbol: 'ETH-USD', name: 'Ethereum / U.S. Dollar', exchange: 'Coinbase' },
-  { symbol: 'SOL-USD', name: 'Solana / U.S. Dollar', exchange: 'Coinbase' },
-  { symbol: 'XRP-USD', name: 'XRP / U.S. Dollar', exchange: 'Coinbase' },
-  { symbol: 'ADA-USD', name: 'Cardano / U.S. Dollar', exchange: 'Coinbase' },
-  { symbol: 'DOGE-USD', name: 'Dogecoin / U.S. Dollar', exchange: 'Coinbase' },
-  { symbol: 'AVAX-USD', name: 'Avalanche / U.S. Dollar', exchange: 'Coinbase' },
-  { symbol: 'LINK-USD', name: 'Chainlink / U.S. Dollar', exchange: 'Coinbase' },
-  { symbol: 'DOT-USD', name: 'Polkadot / U.S. Dollar', exchange: 'Coinbase' },
-  { symbol: 'BTC-USD', name: 'Bitcoin / U.S. Dollar', exchange: 'Kraken' },
-  { symbol: 'AAPL', name: 'Apple Inc.', exchange: 'NASDAQ' },
-  { symbol: 'TSLA', name: 'Tesla, Inc.', exchange: 'NASDAQ' },
-  { symbol: 'NFLX', name: 'Netflix, Inc.', exchange: 'NASDAQ' },
-  { symbol: 'SPX', name: 'S&P 500 Index', exchange: 'SP' },
-  { symbol: 'NDX', name: 'Nasdaq 100 Index', exchange: 'NASDAQ' },
-  { symbol: 'EUR/USD', name: 'Euro / U.S. Dollar', exchange: 'FX' },
-]
 
 // The category tabs from TradingView's symbol search, mapped to our watchGroups
 // ids so a symbol's class decides its tab. 'all' shows everything.
@@ -45,31 +29,103 @@ const TABS: { id: string; label: string }[] = [
   { id: 'indices', label: 'Indices' },
 ]
 
+const rowFrom = (e: SymbolEntry): Row => ({
+  symbol: e.symbol,
+  venue: e.venue,
+  name: e.venue ? e.venue.charAt(0).toUpperCase() + e.venue.slice(1) : '',
+  timeframes: e.timeframes ?? [],
+})
+
 export function SymbolSearch({ recent, onPick, onClose }: Props) {
   const [q, setQ] = useState('')
   const [tab, setTab] = useState('all')
+  // The catalogue head, fetched once, shown when the query is empty.
+  const [catalogue, setCatalogue] = useState<Row[]>([])
+  // Debounced server search results for a non-empty query.
+  const [hits, setHits] = useState<Row[]>([])
+  const [loading, setLoading] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
+
+  // One client for the modal's lifetime, built from the saved connection — the
+  // same server the rest of the terminal talks to.
+  const client = useMemo(() => new QuantClient(loadConnection()), [])
 
   useEffect(() => {
     inputRef.current?.focus()
   }, [])
 
-  const typed = q.trim().toUpperCase()
+  const typed = q.trim()
 
+  // The catalogue head backs the empty-query view (alongside recents). Failure
+  // is non-fatal: the recent list still shows, so the picker degrades to what
+  // the user has already looked at rather than going blank.
+  useEffect(() => {
+    let live = true
+    client
+      .symbols()
+      .then((s) => {
+        if (live) setCatalogue(s.map(rowFrom))
+      })
+      .catch(() => {
+        if (live) setCatalogue([])
+      })
+    return () => {
+      live = false
+    }
+  }, [client])
+
+  // Debounced type-ahead. A per-request token drops stale responses so a slow
+  // earlier query can't overwrite a newer one.
+  useEffect(() => {
+    if (!typed) {
+      setHits([])
+      setLoading(false)
+      return
+    }
+    let live = true
+    setLoading(true)
+    const handle = setTimeout(() => {
+      client
+        .search(typed)
+        .then((r) => {
+          if (live) {
+            setHits(r.map(rowFrom))
+            setLoading(false)
+          }
+        })
+        .catch(() => {
+          if (live) {
+            setHits([])
+            setLoading(false)
+          }
+        })
+    }, 180)
+    return () => {
+      live = false
+      clearTimeout(handle)
+    }
+  }, [client, typed])
+
+  // Empty query -> recents first (de-duped), then the rest of the catalogue.
+  // Non-empty -> the server's ranked matches. Either way the asset-class tab
+  // filters client-side via groupFor.
   const results = useMemo(() => {
-    // Recent symbols first, de-duped against the pool, as lightweight rows.
-    const recentRows: Instrument[] = recent.map((s) => ({ symbol: s, name: 'Recent', exchange: '' }))
-    const seen = new Set(recent)
-    const pool = POOL.filter((i) => !seen.has(i.symbol) || i.exchange)
-    return [...recentRows, ...pool]
-      .filter((i) => tab === 'all' || groupFor(i.symbol).id === tab)
-      .filter(
-        (i) =>
-          !typed ||
-          i.symbol.toUpperCase().includes(typed) ||
-          i.name.toUpperCase().includes(typed),
-      )
-  }, [recent, tab, typed])
+    let rows: Row[]
+    if (!typed) {
+      const seen = new Set<string>()
+      const recentRows: Row[] = recent.map((s) => ({
+        symbol: s,
+        venue: '',
+        name: 'Recent',
+        timeframes: [],
+      }))
+      recent.forEach((s) => seen.add(s))
+      rows = [...recentRows, ...catalogue.filter((r) => !seen.has(r.symbol))]
+    } else {
+      rows = hits
+    }
+    return rows.filter((r) => tab === 'all' || groupFor(r.symbol).id === tab)
+  }, [typed, recent, catalogue, hits, tab])
 
   const commit = (s: string) => {
     if (s) onPick(s)
@@ -88,7 +144,7 @@ export function SymbolSearch({ recent, onPick, onClose }: Props) {
             spellCheck={false}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') commit(results[0]?.symbol ?? typed)
+              if (e.key === 'Enter') commit(results[0]?.symbol ?? typed.toUpperCase())
               if (e.key === 'Escape') onClose()
             }}
           />
@@ -115,30 +171,31 @@ export function SymbolSearch({ recent, onPick, onClose }: Props) {
         </div>
 
         <ul className="symbol-results">
-          {results.map((i, idx) => (
+          {results.map((r, idx) => (
             <li
-              key={`${i.symbol}-${i.exchange}-${idx}`}
+              key={`${r.symbol}-${r.venue}-${idx}`}
               className="symbol-result"
-              onClick={() => commit(i.symbol)}
+              onClick={() => commit(r.symbol)}
             >
-              <span className="sr-symbol">{i.symbol}</span>
-              <span className="sr-name">{i.name}</span>
+              <span className="sr-symbol">{r.symbol}</span>
+              <span className="sr-name">{r.name}</span>
               <span className="sr-meta">
-                <span className="sr-type">{groupFor(i.symbol).label.toLowerCase()}</span>
-                {i.exchange && <span className="sr-exchange">{i.exchange}</span>}
+                <span className="sr-type">{groupFor(r.symbol).label.toLowerCase()}</span>
+                {r.venue && <span className="sr-exchange">{r.venue}</span>}
               </span>
             </li>
           ))}
-          {typed && !results.some((i) => i.symbol === typed) && (
-            <li className="symbol-result" onClick={() => commit(typed)}>
-              <span className="sr-symbol">{typed}</span>
+          {typed && !loading && !results.some((r) => r.symbol === typed.toUpperCase()) && (
+            <li className="symbol-result" onClick={() => commit(typed.toUpperCase())}>
+              <span className="sr-symbol">{typed.toUpperCase()}</span>
               <span className="sr-name">Use as typed</span>
               <span className="sr-meta">
                 <span className="sr-type">symbol</span>
               </span>
             </li>
           )}
-          {results.length === 0 && !typed && <li className="empty">Type to search</li>}
+          {loading && results.length === 0 && <li className="empty">Searching…</li>}
+          {!typed && results.length === 0 && <li className="empty">Type to search</li>}
         </ul>
       </div>
     </div>

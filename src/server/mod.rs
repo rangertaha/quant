@@ -8,6 +8,7 @@ pub mod plugins;
 pub mod runner;
 pub mod runs;
 pub mod secrets;
+pub mod symbols;
 pub mod supervisor;
 
 pub use commands::{Command, CommandResult, Selector};

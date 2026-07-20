@@ -6,6 +6,7 @@
 //! three chances for the market to move and one of them to fail.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 /// Which targets a command applies to.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -77,6 +78,86 @@ pub struct Command {
     pub dry_run: bool,
 }
 
+/// The command surface, for a UI to build an action form from — the actions
+/// (with the scope and destructiveness a form needs for selectors and
+/// confirmations), the target selector, and the common options. The selector
+/// and options use the same `FieldSpec` field shape as the plugin and job
+/// schemas, so a client learns one field format across all three.
+pub fn schema() -> Value {
+    use crate::server::jobs::param;
+    use crate::server::plugins::{field_schema_json, FieldKind};
+
+    let actions = json!([
+        { "action": "pause",   "scope": "bots",   "destructive": false,
+          "help": "Stop new entries; keep managing open positions" },
+        { "action": "resume",  "scope": "bots",   "destructive": false,
+          "help": "Resume a paused bot" },
+        { "action": "flatten", "scope": "bots",   "destructive": true,
+          "help": "Close positions for the selected bots" },
+        { "action": "kill",    "scope": "global", "destructive": true,
+          "help": "Engage the kill switch — halts every bot at once" },
+        { "action": "release", "scope": "global", "destructive": false,
+          "help": "Release the kill switch" },
+    ]);
+
+    let selector = [
+        param("all", FieldKind::Boolean, false, Some(json!(false)), "Apply to every bot"),
+        param(
+            "bots",
+            FieldKind::StringList,
+            false,
+            None,
+            "Named bots (multi-select from GET /bots)",
+        ),
+        param(
+            "tags",
+            FieldKind::StringList,
+            false,
+            None,
+            "Bots carrying any of these tags",
+        ),
+        param(
+            "status",
+            FieldKind::String,
+            false,
+            None,
+            "Bots in this lifecycle state",
+        ),
+    ];
+    let options = [
+        param(
+            "reason",
+            FieldKind::String,
+            false,
+            None,
+            "Audit note, recorded with the command",
+        ),
+        param(
+            "idempotency_key",
+            FieldKind::String,
+            false,
+            None,
+            "Dedupe key so a retried flatten is a no-op, not a second market sell",
+        ),
+        param(
+            "dry_run",
+            FieldKind::Boolean,
+            false,
+            Some(json!(false)),
+            "Report what would happen without applying it",
+        ),
+    ];
+
+    json!({
+        "actions": actions,
+        "selector": {
+            "help": "Which bots a scope=bots action applies to; global actions ignore it",
+            "fields": selector.iter().map(field_schema_json).collect::<Vec<_>>(),
+        },
+        "options": options.iter().map(field_schema_json).collect::<Vec<_>>(),
+    })
+}
+
 /// Per-item, because partial success is real: one bot may be mid-flatten while
 /// another is already stopped. A blanket 200 hiding a failed flatten is the
 /// kind of thing discovered later, holding a position believed closed.
@@ -110,6 +191,32 @@ impl CommandResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The command schema is form-ready: five actions with scope/destructive
+    /// metadata, a selector with a bot list, and the common options.
+    #[test]
+    fn schema_is_form_ready() {
+        let s = schema();
+
+        let actions = s["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 5);
+        let kill = actions.iter().find(|a| a["action"] == "kill").unwrap();
+        assert_eq!(kill["scope"], "global");
+        assert_eq!(kill["destructive"], true);
+
+        let sel = s["selector"]["fields"].as_array().unwrap();
+        let bots = sel.iter().find(|f| f["key"] == "bots").unwrap();
+        assert_eq!(bots["type"], "list", "a bot list is a multi-select");
+        assert!(sel.iter().any(|f| f["key"] == "all"));
+
+        let opts: Vec<_> = s["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert!(opts.contains(&"dry_run") && opts.contains(&"idempotency_key"));
+    }
 
     fn available() -> Vec<String> {
         vec!["btc_sma".into(), "eth_mr".into(), "experiment".into()]

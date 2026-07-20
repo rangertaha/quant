@@ -334,6 +334,45 @@ paths:
                   exposure: { type: string }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /commands/schema:
+    get:
+      tags: [Commands]
+      operationId: commandSchema
+      summary: The action/selector/options shape, for building an operator-command form
+      description: |
+        The actions (each with the `scope` and `destructive` flags a form needs
+        for selectors and confirmations), the target selector, and the common
+        options. Selector and option fields share the plugin/job `FieldSchema`
+        shape. `POST /commands` applies a command built from this.
+      responses:
+        "200":
+          description: The command surface.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  actions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        action: { type: string }
+                        scope: { type: string, enum: [bots, global] }
+                        destructive: { type: boolean }
+                        help: { type: string }
+                  selector:
+                    type: object
+                    properties:
+                      help: { type: string }
+                      fields:
+                        type: array
+                        items: { $ref: "#/components/schemas/FieldSchema" }
+                  options:
+                    type: array
+                    items: { $ref: "#/components/schemas/FieldSchema" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /commands:
     post:
       tags: [Commands]
@@ -796,7 +835,7 @@ components:
       description: One form field — the shape shared by plugin descriptors and job schemas.
       properties:
         key: { type: string }
-        type: { type: string, enum: [string, text, number, boolean, enum, secret] }
+        type: { type: string, enum: [string, text, number, boolean, list, enum, secret] }
         required: { type: boolean }
         help: { type: string }
         default: { description: The default value, or null. }
