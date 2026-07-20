@@ -22,7 +22,7 @@ use crate::backtest::{run as run_backtest, BacktestConfig, Metrics};
 use crate::core::{Bar, Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use crate::data::Catalog;
 use crate::engine::{FillConfig, GateLimits, SizerConfig};
-use crate::server::jobs::data::{parse_date, parse_symbol, parse_timeframe, parse_venue};
+use crate::server::jobs::data::{parse_date, parse_symbol, parse_timeframe, parse_venue, required_str};
 use crate::server::jobs::{Job, JobCtx, JobOutcome};
 use crate::server::runs::{RunArtifact, RunStore};
 use crate::strategy::{SmaCross, Strategy};
@@ -310,6 +310,97 @@ impl Job for SweepJob {
     }
 }
 
+// -- compare ----------------------------------------------------------------
+
+/// Compare two stored runs' outcomes over the API — the job face of
+/// `quant compare`.
+///
+/// Loads two run artifacts and diffs them: metric deltas plus fill-level
+/// execution slippage of B against A. Always `SUCCEEDED` — slippage past the
+/// tolerance is a finding (`within_tolerance: false`), not a failed job, the
+/// same stance `verify` and `reconcile` take. A missing run id is
+/// `JOB.BAD_PARAMS`.
+pub struct CompareJob {
+    pub data_dir: PathBuf,
+}
+
+#[async_trait]
+impl Job for CompareJob {
+    fn kind(&self) -> &str {
+        "compare"
+    }
+
+    async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
+        let a_id = required_str(&params, "a")?;
+        let b_id = required_str(&params, "b")?;
+        let tolerance_bps = params
+            .get("tolerance_bps")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(10.0);
+
+        ctx.progress(0.3, "loading runs");
+        let store = RunStore::new(&self.data_dir);
+        let a = load_run(&store, a_id)?;
+        let b = load_run(&store, b_id)?;
+
+        ctx.progress(0.8, "comparing");
+        let cmp = a.compare(&b);
+        ctx.progress(1.0, "compared");
+
+        Ok(JobOutcome::done(comparison_json(&cmp, tolerance_bps)))
+    }
+}
+
+/// Load a run by id, or fail with `JOB.BAD_PARAMS` naming it.
+fn load_run(store: &RunStore, id: &str) -> Result<RunArtifact> {
+    store
+        .get(id)?
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("JOB.BAD_PARAMS: no run '{id}'")))
+}
+
+/// A `RunComparison` as a job result: the metric deltas and the fill-level
+/// slippage, plus whether the mean slippage cleared the tolerance.
+fn comparison_json(cmp: &crate::server::runs::RunComparison, tolerance_bps: f64) -> Value {
+    use crate::server::runs::FillComparison;
+
+    let metrics: Vec<_> = cmp
+        .metrics
+        .iter()
+        .map(|m| json!({ "key": m.key, "a": m.a, "b": m.b, "delta": m.delta() }))
+        .collect();
+
+    let (fills, within_tolerance) = match &cmp.fills {
+        FillComparison::Aligned(s) => (
+            json!({
+                "aligned": true,
+                "pairs": s.pairs,
+                "mean_bps": s.mean_bps,
+                "worst_bps": s.worst_bps,
+                "notional": s.notional,
+                "fee_diff": s.fee_diff,
+            }),
+            s.mean_bps.abs() <= tolerance_bps,
+        ),
+        FillComparison::Diverged {
+            a_fills,
+            b_fills,
+            at,
+        } => (
+            json!({ "aligned": false, "a_fills": a_fills, "b_fills": b_fills, "at": at }),
+            false,
+        ),
+    };
+
+    json!({
+        "a": cmp.a_id,
+        "b": cmp.b_id,
+        "tolerance_bps": tolerance_bps,
+        "metrics": metrics,
+        "fills": fills,
+        "within_tolerance": within_tolerance,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +461,76 @@ mod tests {
     fn build_job_maps_the_compute_kinds() {
         assert!(build_job("backtest", PathBuf::from("/tmp")).is_some());
         assert!(build_job("sweep", PathBuf::from("/tmp")).is_some());
+        assert!(build_job("compare", PathBuf::from("/tmp")).is_some());
+    }
+
+    /// A minimal stored run with a single buy fill at `price` — enough to drive
+    /// the compare job.
+    fn run_with(id: &str, price: f64) -> RunArtifact {
+        use crate::server::runs::{RunFill, RunKind, RunSummary};
+        RunArtifact {
+            summary: RunSummary {
+                id: id.into(),
+                kind: RunKind::Backtest,
+                symbol: "BTC-USD".into(),
+                timeframe: "1h".into(),
+                created: Utc.timestamp_opt(1_000, 0).unwrap(),
+                ending_equity: 10_500.0,
+                total_return: 0.05,
+            },
+            metrics: json!({ "total_return": 0.05, "sharpe": 1.2 }),
+            equity: vec![],
+            fills: vec![RunFill {
+                ts: Utc.timestamp_opt(1_500, 0).unwrap(),
+                side: "buy".into(),
+                qty: 0.1,
+                price,
+                fee: 2.5,
+            }],
+            decisions: vec![],
+            rejections: vec![],
+        }
+    }
+
+    /// **The compare job over two stored runs** — fully offline: compare reads
+    /// artifacts, it does not fetch. B bought 50 bps worse, over a 10 bps
+    /// tolerance, so it is a finding, not a failure.
+    #[tokio::test]
+    async fn compare_job_diffs_two_stored_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        store.write(&run_with("a", 42_000.0)).unwrap();
+        store.write(&run_with("b", 42_210.0)).unwrap(); // +50 bps on the buy
+
+        let jobs = Jobs::new();
+        let job = build_job("compare", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            json!({ "a": "a", "b": "b", "tolerance_bps": 10.0 }),
+            "c1",
+        );
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Succeeded, "{:?}", rec.error);
+        let r = rec.result.unwrap();
+        assert_eq!(r["a"], "a");
+        assert_eq!(r["fills"]["aligned"], true);
+        assert_eq!(r["fills"]["pairs"], 1);
+        assert_eq!(r["within_tolerance"], false, "50 bps > 10 bps tolerance");
+        let mean = r["fills"]["mean_bps"].as_f64().unwrap();
+        assert!((mean - 50.0).abs() < 0.5, "≈50 bps, got {mean}");
+    }
+
+    #[tokio::test]
+    async fn compare_job_rejects_a_missing_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new();
+        let job = build_job("compare", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(job, json!({ "a": "nope", "b": "nope" }), "c2");
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Failed);
+        assert!(rec.error.unwrap().contains("JOB.BAD_PARAMS"));
     }
 
     /// **The backtest job over a real catalogue** — fully offline: the built-in

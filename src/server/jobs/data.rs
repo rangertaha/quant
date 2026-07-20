@@ -21,13 +21,14 @@ use crate::server::jobs::{Job, JobCtx, JobOutcome};
 /// reachable over HTTP and the CLI with no route to add. An unknown kind is
 /// `None`, which the HTTP layer turns into `JOB.UNKNOWN_TYPE`.
 pub fn build_job(kind: &str, data_dir: PathBuf) -> Option<Arc<dyn Job>> {
-    use crate::server::jobs::{BacktestJob, SweepJob};
+    use crate::server::jobs::{BacktestJob, CompareJob, SweepJob};
     match kind {
         "verify" => Some(Arc::new(VerifyJob { data_dir })),
         "reconcile" => Some(Arc::new(ReconcileJob { data_dir })),
         "backfill" => Some(Arc::new(BackfillJob { data_dir })),
         "backtest" => Some(Arc::new(BacktestJob { data_dir })),
         "sweep" => Some(Arc::new(SweepJob { data_dir })),
+        "compare" => Some(Arc::new(CompareJob { data_dir })),
         _ => None,
     }
 }

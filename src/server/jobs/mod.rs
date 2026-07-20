@@ -20,7 +20,7 @@
 mod backtest;
 mod data;
 
-pub use backtest::{BacktestJob, SweepJob};
+pub use backtest::{BacktestJob, CompareJob, SweepJob};
 pub use data::{build_job, BackfillJob, VerifyJob};
 
 use std::collections::BTreeMap;
