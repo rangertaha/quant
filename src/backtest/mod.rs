@@ -113,31 +113,31 @@ pub fn run(
         // Roll the daily-loss anchor at the UTC boundary.
         let day = bar.ts_close.date_naive();
         if current_day != Some(day) {
-            day_start_equity = portfolio.equity(bar.open);
+            day_start_equity = portfolio.equity(|_| bar.open);
             current_day = Some(day);
         }
 
         // An order decided on the previous bar fills at this bar's open.
         if let Some(order) = pending.take() {
             let fill = broker.submit(&order, bar.open, clock.now())?;
-            let was_flat = portfolio.qty.is_zero();
+            let was_flat = portfolio.position(&bar.symbol).qty.is_zero();
             portfolio.apply(&fill);
             fills += 1;
 
-            if portfolio.qty.is_zero() && !was_flat {
+            if portfolio.position(&bar.symbol).qty.is_zero() && !was_flat {
                 round_trips += 1;
                 if let Some(entry) = entry_equity.take() {
-                    if portfolio.equity(bar.open) > entry {
+                    if portfolio.equity(|_| bar.open) > entry {
                         wins += 1;
                     }
                 }
             } else if was_flat || entry_equity.is_none() {
                 // Opening, or re-opening after a flip: this is the new entry.
-                entry_equity = Some(portfolio.equity(bar.open));
+                entry_equity = Some(portfolio.equity(|_| bar.open));
             }
         }
 
-        if !portfolio.qty.is_zero() {
+        if !portfolio.position(&bar.symbol).qty.is_zero() {
             bars_in_market += 1;
         }
 
@@ -155,11 +155,14 @@ pub fn run(
             if config.enforce_risk {
                 if let Some(order) = pending.take() {
                     let mut state = ProvisionalState {
-                        equity: portfolio.equity(bar.close),
+                        equity: portfolio.equity(|_| bar.close),
                         day_start_equity,
-                        exposure: [(bar.symbol.as_str().to_string(), portfolio.qty * bar.close.0)]
-                            .into_iter()
-                            .collect(),
+                        exposure: [(
+                            bar.symbol.as_str().to_string(),
+                            portfolio.position(&bar.symbol).qty * bar.close.0,
+                        )]
+                        .into_iter()
+                        .collect(),
                         ..Default::default()
                     };
                     match gate.evaluate(&[(order.clone(), bar.close.0)], &mut state)[0] {
@@ -170,7 +173,7 @@ pub fn run(
             }
         }
 
-        equity.push(portfolio.equity(bar.close));
+        equity.push(portfolio.equity(|_| bar.close));
     }
 
     let periods_per_year = bars
@@ -183,7 +186,7 @@ pub fn run(
         fills,
         round_trips,
         wins,
-        portfolio.fees_paid,
+        portfolio.fees_paid(),
         bars_in_market,
         periods_per_year,
     );

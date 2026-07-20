@@ -66,13 +66,14 @@ impl Sizer {
         if price.0 <= Decimal::ZERO {
             return None;
         }
-        let equity = portfolio.equity(price);
+        let equity = portfolio.equity(|_| price);
+        let held = portfolio.position(symbol).qty;
 
         // An EXIT must always be possible, even when equity has gone negative.
         // A short that rallies drives equity below zero; refusing to size then
         // means the covering order can never be issued and the loss runs
         // unbounded. Size the exit from the position itself.
-        let exiting = target.is_zero() && !portfolio.qty.is_zero();
+        let exiting = target.is_zero() && !held.is_zero();
         if equity <= Decimal::ZERO && !exiting {
             return None;
         }
@@ -82,7 +83,7 @@ impl Sizer {
         } else {
             (equity * target) / price.0
         };
-        let delta = target_qty - portfolio.qty;
+        let delta = target_qty - held;
         if delta.is_zero() {
             return None;
         }
@@ -144,8 +145,7 @@ mod tests {
     #[test]
     fn a_zero_target_while_long_sells_everything() {
         let mut p = Portfolio::new(dec!(0));
-        p.qty = dec!(100);
-        p.avg_price = dec!(100);
+        p.seed_position(sym(), dec!(100), dec!(100));
         p.cash = dec!(0);
 
         let order = sizer()
@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn already_at_target_produces_no_order() {
         let mut p = Portfolio::new(dec!(0));
-        p.qty = dec!(100);
+        p.seed_position(sym(), dec!(100), dec!(0));
         p.cash = dec!(0);
         assert!(sizer()
             .plan(Venue::Coinbase, &sym(), 1.0, Price(dec!(100)), &p)
@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn a_delta_inside_the_deadband_is_dropped() {
         let mut p = Portfolio::new(dec!(0));
-        p.qty = dec!(99.9); // 0.1% away from a full target
+        p.seed_position(sym(), dec!(99.9), dec!(0)); // 0.1% away from a full target
         p.cash = dec!(10);
         assert!(
             sizer()
@@ -216,11 +216,10 @@ mod tests {
     #[test]
     fn an_exit_is_possible_even_with_negative_equity() {
         let mut p = Portfolio::new(dec!(0));
-        p.qty = dec!(-100);
-        p.avg_price = dec!(100);
+        p.seed_position(sym(), dec!(-100), dec!(100));
         p.cash = dec!(20000);
         // At 250 the short is worth -25,000 against 20,000 cash: equity -5,000.
-        assert!(p.equity(Price(dec!(250))) < Decimal::ZERO);
+        assert!(p.equity(|_| Price(dec!(250))) < Decimal::ZERO);
 
         let order = sizer()
             .plan(Venue::Coinbase, &sym(), 0.0, Price(dec!(250)), &p)
@@ -234,8 +233,8 @@ mod tests {
     #[test]
     fn the_deadband_does_not_block_an_explicit_exit() {
         let mut p = Portfolio::new(dec!(9960));
-        p.qty = dec!(0.4); // 40 notional at 100, under the 50bps band of ~50
-        p.avg_price = dec!(100);
+        // 40 notional at 100, under the 50bps band of ~50
+        p.seed_position(sym(), dec!(0.4), dec!(100));
 
         let order = sizer()
             .plan(Venue::Coinbase, &sym(), 0.0, Price(dec!(100)), &p)
@@ -261,7 +260,7 @@ mod tests {
             min_notional: dec!(10),
         });
         let mut p = Portfolio::new(dec!(0));
-        p.qty = dec!(99.95);
+        p.seed_position(sym(), dec!(99.95), dec!(0));
         p.cash = dec!(5);
         assert!(s
             .plan(Venue::Coinbase, &sym(), 1.0, Price(dec!(100)), &p)

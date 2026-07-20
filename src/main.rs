@@ -554,7 +554,7 @@ async fn paper(
         }
 
         for bar in &bars[emitted..] {
-            let position_before = portfolio.qty;
+            let position_before = portfolio.position(&bar.symbol).qty;
             if let Some(order) = pending.take() {
                 let fill = broker.submit(&order, bar.open, clock.now())?;
                 portfolio.apply(&fill);
@@ -563,9 +563,9 @@ async fn paper(
                 // A round trip completes when a position returns to flat; count
                 // it a win if equity rose over the trip — the same shape the
                 // backtest metrics use.
-                if !position_before.is_zero() && portfolio.qty.is_zero() {
+                if !position_before.is_zero() && portfolio.position(&bar.symbol).qty.is_zero() {
                     round_trips += 1;
-                    if portfolio.equity(bar.open) > starting_cash {
+                    if portfolio.equity(|_| bar.open) > starting_cash {
                         wins += 1;
                     }
                 }
@@ -599,13 +599,13 @@ async fn paper(
 
             // Mark-to-market at the close, one point per bar — the curve the
             // metrics and the dashboard both read.
-            let eq = portfolio.equity(bar.close);
+            let eq = portfolio.equity(|_| bar.close);
             equity_curve.push(eq);
             equity.push(EquityPoint {
                 ts: bar.ts_close,
                 equity: eq.to_f64().unwrap_or(0.0),
             });
-            if !portfolio.qty.is_zero() {
+            if !portfolio.position(&bar.symbol).qty.is_zero() {
                 bars_in_market += 1;
             }
         }
@@ -642,7 +642,7 @@ async fn paper(
         "\n  {} ticks · {} closed bars · equity {:.2}",
         seen,
         emitted,
-        portfolio.equity(last_price)
+        portfolio.equity(|_| last_price)
     );
 
     // Reconcile the session's locally-aggregated bars against the venue's

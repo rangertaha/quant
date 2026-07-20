@@ -15,6 +15,6 @@ pub use broker::{
     Broker, BrokerRouter, FillConfig, Order, PaperBroker, ScaledBroker, SimulatedBroker,
 };
 pub use clock::{Clock, LiveClock, TestClock};
-pub use portfolio::Portfolio;
+pub use portfolio::{Portfolio, Position};
 pub use risk::{Gate, GateLimits, ProvisionalState, RiskCheck, Verdict};
 pub use sizer::{Sizer, SizerConfig};

@@ -100,7 +100,7 @@ impl LiveRecorder {
     fn on_bar(&mut self, bar: &Bar, outcome: &BarOutcome, net_target: f64) -> Result<()> {
         use rust_decimal::prelude::ToPrimitive;
 
-        let before = self.folio.qty;
+        let before = self.folio.position(&bar.symbol).qty;
         for fill in &outcome.fills {
             self.folio.apply(fill);
             self.trades += 1;
@@ -117,20 +117,20 @@ impl LiveRecorder {
             });
         }
         // A round trip completes when the position returns to flat.
-        if !before.is_zero() && self.folio.qty.is_zero() {
+        if !before.is_zero() && self.folio.position(&bar.symbol).qty.is_zero() {
             self.round_trips += 1;
-            if self.folio.equity(bar.close) > self.starting {
+            if self.folio.equity(|_| bar.close) > self.starting {
                 self.wins += 1;
             }
         }
 
-        let eq = self.folio.equity(bar.close);
+        let eq = self.folio.equity(|_| bar.close);
         self.equity_curve.push(eq);
         self.equity.push(EquityPoint {
             ts: bar.ts_close,
             equity: eq.to_f64().unwrap_or(0.0),
         });
-        if !self.folio.qty.is_zero() {
+        if !self.folio.position(&bar.symbol).qty.is_zero() {
             self.bars_in_market += 1;
         }
         self.decisions.push(DecisionPoint {

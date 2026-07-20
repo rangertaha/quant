@@ -401,7 +401,7 @@ impl Supervisor {
         let sleeve_equity = self.equity * sleeve;
 
         let mut book = crate::engine::Portfolio::new(sleeve_equity - bot.position * price.0);
-        book.qty = bot.position;
+        book.seed_position(symbol.clone(), bot.position, price.0);
 
         let within_sleeve = if sleeve.is_zero() {
             0.0
