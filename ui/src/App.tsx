@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { QuantClient } from './lib/api'
 import { loadConnection, saveConnection, type Connection } from './lib/settings'
@@ -8,8 +8,10 @@ import { useEventStream } from './lib/useEventStream'
 import { useAlerts } from './lib/alerts'
 import { useTheme } from './lib/useTheme'
 import {
+  DEFAULT_CHART_SETTINGS,
   DEFAULT_INDICATORS,
   DEFAULT_TOGGLES,
+  type ChartSettings,
   type ChartType,
   type Crosshair,
   type Drawing,
@@ -29,6 +31,7 @@ import { ChartLegend } from './components/tv/ChartLegend'
 import { RangeBar, rangeToFrom, type Range } from './components/tv/RangeBar'
 import { RightRail } from './components/tv/RightRail'
 import { ReplayBar } from './components/tv/ReplayBar'
+import { ChartSettingsModal } from './components/tv/ChartSettingsModal'
 import { CommandPalette } from './components/tv/CommandPalette'
 import { SettingsModal } from './components/SettingsModal'
 import { panelsForSlot, type PanelContext } from './lib/panelRegistry'
@@ -67,7 +70,9 @@ function loadDrawings(): Record<string, Drawing[]> {
 
 export default function App() {
   const [connection, setConnection] = useState<Connection>(loadConnection)
-  const [modal, setModal] = useState<'settings' | 'search' | 'indicators' | 'command' | null>(null)
+  const [modal, setModal] = useState<
+    'settings' | 'search' | 'indicators' | 'command' | 'chartSettings' | null
+  >(null)
 
   const [watch, setWatch] = useState<string[]>(loadWatch)
   const [symbol, setSymbol] = useState(watch[0] ?? 'BTC-USD')
@@ -79,6 +84,13 @@ export default function App() {
   const [selectedDrawing, setSelectedDrawing] = useState<string | null>(null)
   const [drawings, setDrawings] = useState<Record<string, Drawing[]>>(loadDrawings)
   const [toggles, setToggles] = useState<DrawToggles>(DEFAULT_TOGGLES)
+  const [chartSettings, setChartSettings] = useState<ChartSettings>(() => {
+    try {
+      return { ...DEFAULT_CHART_SETTINGS, ...JSON.parse(localStorage.getItem('quant.chartSettings') ?? '{}') }
+    } catch {
+      return DEFAULT_CHART_SETTINGS
+    }
+  })
   const [hover, setHover] = useState<Crosshair>()
   const [range, setRange] = useState<Range>('All')
   const [rightTab, setRightTab] = useState('watch')
@@ -100,9 +112,61 @@ export default function App() {
     localStorage.setItem(DRAW_KEY, JSON.stringify(drawings))
   }, [drawings])
 
-  // The drawing set for the active symbol, and a setter that updates just it.
+  useEffect(() => {
+    localStorage.setItem('quant.chartSettings', JSON.stringify(chartSettings))
+  }, [chartSettings])
+
+  // Undo/redo history for drawings — snapshots of the whole per-symbol map.
+  // Kept in refs so undo/redo are stable and don't re-subscribe the hotkey.
+  const drawingsRef = useRef(drawings)
+  drawingsRef.current = drawings
+  const pastRef = useRef<Record<string, Drawing[]>[]>([])
+  const futureRef = useRef<Record<string, Drawing[]>[]>([])
+
+  const commitDrawings = (next: Record<string, Drawing[]>) => {
+    pastRef.current.push(drawingsRef.current)
+    if (pastRef.current.length > 100) pastRef.current.shift()
+    futureRef.current = []
+    setDrawings(next)
+  }
+  const undoDrawing = () => {
+    const prev = pastRef.current.pop()
+    if (prev === undefined) return
+    futureRef.current.push(drawingsRef.current)
+    setDrawings(prev)
+  }
+  const redoDrawing = () => {
+    const next = futureRef.current.pop()
+    if (next === undefined) return
+    pastRef.current.push(drawingsRef.current)
+    setDrawings(next)
+  }
+
+  // Latest undo/redo behind refs so the hotkey subscribes once but calls current.
+  const undoDirtyRef = useRef(undoDrawing)
+  undoDirtyRef.current = undoDrawing
+  const redoDirtyRef = useRef(redoDrawing)
+  redoDirtyRef.current = redoDrawing
+
+  // Cmd/Ctrl+Z undo, +Shift redo (ignored while typing in a field).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'z') return
+      const t = e.target as HTMLElement | null
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+      e.preventDefault()
+      if (e.shiftKey) redoDirtyRef.current()
+      else undoDirtyRef.current()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // The drawing set for the active symbol, and a setter that updates just it
+  // (routed through the history so every change is undoable).
   const symDrawings = drawings[symbol] ?? []
-  const setSymDrawings = (d: Drawing[]) => setDrawings((m) => ({ ...m, [symbol]: d }))
+  const setSymDrawings = (d: Drawing[]) => commitDrawings({ ...drawingsRef.current, [symbol]: d })
 
   // The selected drawing (if any) and helpers for the floating style bar.
   const selDrawing = symDrawings.find((d) => d.id === selectedDrawing) ?? null
@@ -306,9 +370,11 @@ export default function App() {
               drawings={symDrawings}
               onDrawings={setSymDrawings}
               toggles={toggles}
+              settings={chartSettings}
               palette={theme.palette}
               onCrosshair={setHover}
               onSelect={setSelectedDrawing}
+              onOpenChartSettings={() => setModal('chartSettings')}
             />
             {selDrawing && (
               <DrawStyleBar
@@ -377,6 +443,13 @@ export default function App() {
         />
       )}
       {modal === 'command' && <CommandPalette ctx={cmdCtx} onClose={() => setModal(null)} />}
+      {modal === 'chartSettings' && (
+        <ChartSettingsModal
+          settings={chartSettings}
+          onChange={setChartSettings}
+          onClose={() => setModal(null)}
+        />
+      )}
     </div>
   )
 }

@@ -58,3 +58,19 @@ export const DEFAULT_TOGGLES: DrawToggles = {
   locked: false,
   hidden: false,
 }
+
+/** Per-chart display settings (the "Chart settings" dialog). */
+export interface ChartSettings {
+  /** Price axis mode. */
+  scaleMode: 'normal' | 'log' | 'percent'
+  /** Price precision (decimals); 0 = auto. */
+  precision: number
+  /** Show the background grid. */
+  grid: boolean
+}
+
+export const DEFAULT_CHART_SETTINGS: ChartSettings = {
+  scaleMode: 'normal',
+  precision: 0,
+  grid: true,
+}

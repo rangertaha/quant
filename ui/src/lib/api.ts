@@ -54,6 +54,26 @@ export interface SecretTestResult {
   code?: string | null
 }
 
+/** A stored price-alert definition, as returned by GET/POST /alerts. */
+export interface AlertDef {
+  id: string
+  symbol: string
+  op: 'above' | 'below'
+  price: number
+  message?: string
+  active: boolean
+  /** RFC 3339 timestamp minted server-side. */
+  created_at: string
+}
+
+/** The fields POST /alerts accepts; id/active/created_at are minted server-side. */
+export interface NewAlert {
+  symbol: string
+  op: 'above' | 'below'
+  price: number
+  message?: string
+}
+
 // --- Plugin configuration contract (PROPOSED / server-side not yet built) ---
 //
 // The `quant serve` API does not expose plugin config yet (see docs/config.md:
@@ -228,6 +248,16 @@ export class QuantClient {
     return this.request<Run>(`/runs/${encodeURIComponent(id)}`)
   }
 
+  /**
+   * Every stored price-alert definition, newest first (GET /alerts). Public,
+   * like /runs — a definition is not a secret. Creating and deleting alerts is
+   * authenticated (see createAlert/deleteAlert).
+   */
+  async alerts(): Promise<AlertDef[]> {
+    const r = await this.request<{ alerts: AlertDef[] }>('/alerts')
+    return r.alerts ?? []
+  }
+
   // --- authenticated ---
 
   async account(): Promise<Account> {
@@ -316,6 +346,18 @@ export class QuantClient {
       method: 'POST',
       auth: true,
     })
+  }
+
+  // --- alerts ---
+
+  /** Create a price alert (POST /alerts). Returns the stored definition. */
+  async createAlert(alert: NewAlert): Promise<AlertDef> {
+    return this.request<AlertDef>('/alerts', { method: 'POST', body: alert, auth: true })
+  }
+
+  /** Delete a price alert by id (DELETE /alerts/{id}). Idempotent server-side. */
+  async deleteAlert(id: string): Promise<{ id: string; removed: boolean }> {
+    return this.request(`/alerts/${encodeURIComponent(id)}`, { method: 'DELETE', auth: true })
   }
 
   // --- plugins (contract pending server support) ---

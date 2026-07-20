@@ -24,6 +24,7 @@ export interface CtxMenuContext {
   clearDrawings: () => void
   hasDrawings: boolean
   saveImage: () => void
+  openSettings: () => void
 }
 
 const fmt = (p: number) => p.toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -36,6 +37,7 @@ export function buildContextMenu(ctx: CtxMenuContext): CtxMenuItem[] {
   }
   items.push({ id: 'reset', label: 'Reset chart view', hint: 'fit', separatorBefore: items.length > 0, run: ctx.resetView })
   items.push({ id: 'save', label: 'Save chart image…', run: ctx.saveImage })
+  items.push({ id: 'settings', label: 'Chart settings…', run: ctx.openSettings })
   if (ctx.hasDrawings) {
     items.push({ id: 'clear', label: 'Remove all drawings', separatorBefore: true, danger: true, run: ctx.clearDrawings })
   }

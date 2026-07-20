@@ -138,6 +138,8 @@ pub fn router(state: Shared) -> Router {
         .route("/plugins", get(list_plugins))
         .route("/plugins/{name}", get(get_plugin))
         .route("/plugins/{name}/config", put(put_plugin_config))
+        .route("/alerts", post(create_alert))
+        .route("/alerts/{id}", delete(remove_alert))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     // Public reads: run artifacts, market data, the event stream, the API
@@ -146,6 +148,7 @@ pub fn router(state: Shared) -> Router {
     let public = Router::new()
         .route("/runs", get(list_runs))
         .route("/runs/{id}", get(get_run))
+        .route("/alerts", get(list_alerts))
         .route("/bars", get(get_bars))
         .route("/symbols", get(list_symbols))
         .route("/search", get(search_symbols))
@@ -236,6 +239,53 @@ async fn get_run(
         }
         None => Err(not_found("RUN.NOT_FOUND", format!("no such run: {id}"))),
     }
+}
+
+/// `GET /alerts` — every stored price-alert definition, newest first.
+///
+/// Public, like `/runs`: an alert definition (a symbol, a level, a side) is not
+/// a secret, and the dashboard reads it to render the Alerts panel. Creating and
+/// deleting alerts is authenticated (see `POST`/`DELETE /alerts`).
+///
+/// NOTE: this endpoint owns the durable definitions only. Server-side firing —
+/// evaluating live quotes against these and emitting a notification when one
+/// crosses — wires in when the quote stream exists; until then the app evaluates
+/// crossings client-side. See `crate::server::alerts`.
+async fn list_alerts(
+    State(state): State<Shared>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let store = crate::server::alerts::AlertStore::new(&state.data_dir);
+    let alerts = store.list().map_err(internal)?;
+    Ok(Json(json!({ "alerts": alerts })))
+}
+
+/// `POST /alerts { symbol, op, price, message? }` — create a price alert.
+///
+/// Authenticated: creating an alert mutates the persisted store. The id,
+/// `active`, and `created_at` are minted server-side, never taken from the body.
+/// A malformed `op` (not `above`/`below`) fails body deserialization as a `422`.
+async fn create_alert(
+    State(state): State<Shared>,
+    Json(body): Json<crate::server::alerts::NewAlert>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let store = crate::server::alerts::AlertStore::new(&state.data_dir);
+    let alert = store.create(body).map_err(internal)?;
+    let value = serde_json::to_value(alert).map_err(|e| internal(Error::Other(e.into())))?;
+    Ok(Json(value))
+}
+
+/// `DELETE /alerts/:id` — remove a price alert.
+///
+/// Authenticated, and idempotent: deleting an unknown id is a `200` with
+/// `removed: false`, not a 404 — the caller's intent (the alert is gone) holds
+/// either way.
+async fn remove_alert(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let store = crate::server::alerts::AlertStore::new(&state.data_dir);
+    let removed = store.delete(&id).map_err(internal)?;
+    Ok(Json(json!({ "id": id, "removed": removed })))
 }
 
 /// Query for `GET /bars`.

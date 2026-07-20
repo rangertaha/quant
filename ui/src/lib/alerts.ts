@@ -1,10 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-// Price alerts — a TradingView-style feature, entirely client-side. An alert
-// fires when its symbol's price *crosses* the target (not merely sits past it),
-// so an alert set on the wrong side of the current price doesn't instantly
-// trigger. Triggering fires a desktop notification (when permitted) and marks
-// the alert; state persists in localStorage.
+import { QuantClient, type AlertDef } from './api'
+import { loadConnection } from './settings'
+
+// Price alerts — a TradingView-style feature. Alert *definitions* are persisted
+// on the server (GET/POST/DELETE /alerts) so they survive a reload and are the
+// same list every client sees; localStorage remains a fallback for when the
+// server is unreachable and the durable record of which alerts have *fired*
+// (firing is evaluated client-side against the prices the app already streams —
+// the server owns definitions only, see src/server/alerts.rs).
+//
+// An alert fires when its symbol's price *crosses* the target (not merely sits
+// past it), so an alert set on the wrong side of the current price doesn't
+// instantly trigger. Triggering fires a desktop notification (when permitted)
+// and marks the alert.
 
 export type AlertCondition = 'above' | 'below'
 
@@ -13,6 +22,8 @@ export interface Alert {
   symbol: string
   price: number
   condition: AlertCondition
+  /** An optional note shown when the alert fires. */
+  message?: string
   createdAt: number
   triggered: boolean
   triggeredAt?: number
@@ -31,6 +42,24 @@ function load(): Alert[] {
   }
 }
 
+// Map a server-side alert definition to the client shape. The server owns the
+// definition (id, symbol, level, side); `triggered` is a client-only concept, so
+// it is carried over from whatever we already knew about this id, defaulting to
+// un-fired for an alert we're seeing for the first time.
+function fromServer(def: AlertDef, prior?: Alert): Alert {
+  const createdAt = Date.parse(def.created_at)
+  return {
+    id: def.id,
+    symbol: def.symbol,
+    price: def.price,
+    condition: def.op,
+    message: def.message,
+    createdAt: Number.isNaN(createdAt) ? Date.now() : createdAt,
+    triggered: prior?.triggered ?? false,
+    triggeredAt: prior?.triggeredAt,
+  }
+}
+
 function notify(a: Alert, price: number) {
   const arrow = a.condition === 'above' ? '↗' : '↘'
   const body = `${a.symbol} ${arrow} ${a.price} — now ${price}`
@@ -45,49 +74,110 @@ function notify(a: Alert, price: number) {
 
 export interface AlertsApi {
   alerts: Alert[]
-  add: (symbol: string, price: number, condition: AlertCondition) => void
+  add: (symbol: string, price: number, condition: AlertCondition, message?: string) => void
   remove: (id: string) => void
   clearTriggered: () => void
   /** Feed current prices (symbol → price); crossings fire and mark alerts. */
   evaluate: (prices: Record<string, number>) => void
 }
 
-export function useAlerts(): AlertsApi {
+/**
+ * Alert definitions, synced with the server and evaluated client-side.
+ *
+ * A `QuantClient` may be passed; when omitted one is built from the saved
+ * connection (localStorage), so the hook syncs without the caller threading a
+ * client through. Server reads are public; create/delete need the configured
+ * token — if either the token is missing or the server is unreachable, writes
+ * fall back to a local-only definition and the localStorage copy carries it.
+ */
+export function useAlerts(client?: QuantClient): AlertsApi {
   const [alerts, setAlerts] = useState<Alert[]>(load)
   // Previous price per symbol, so we can detect a *crossing* rather than a level.
   const prev = useRef<Record<string, number>>({})
   // Monotonic counter for ids — avoids Date.now()/random collisions on a burst.
   const seq = useRef(0)
 
+  // A client bound to the saved connection when the caller didn't supply one.
+  // Built once: the connection is read at mount, matching how the rest of the
+  // app resolves it, and a mid-session server switch is a reload anyway.
+  const api = useMemo(() => client ?? new QuantClient(loadConnection()), [client])
+
+  // localStorage is the offline fallback and the durable record of `triggered`.
   useEffect(() => {
     localStorage.setItem(KEY, JSON.stringify(alerts))
   }, [alerts])
 
-  const add: AlertsApi['add'] = useCallback((symbol, price, condition) => {
-    // Ask for notification permission the first time the user commits to alerts.
-    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-      Notification.requestPermission().catch(() => {})
+  // On mount, hydrate definitions from the server (public read). The server is
+  // the source of truth for the *definition* set; local `triggered` flags are
+  // preserved by id. If the server is unreachable, the localStorage copy stands.
+  useEffect(() => {
+    let cancelled = false
+    api
+      .alerts()
+      .then((defs) => {
+        if (cancelled) return
+        setAlerts((local) => {
+          const byId = new Map(local.map((a) => [a.id, a]))
+          return defs.map((d) => fromServer(d, byId.get(d.id)))
+        })
+      })
+      .catch(() => {
+        // Server unreachable — keep the localStorage-loaded alerts as-is.
+      })
+    return () => {
+      cancelled = true
     }
-    setAlerts((list) => [
-      ...list,
-      {
-        id: `a${Date.now()}-${seq.current++}`,
-        symbol,
-        price,
-        condition,
-        createdAt: Date.now(),
-        triggered: false,
-      },
-    ])
-  }, [])
+  }, [api])
 
-  const remove: AlertsApi['remove'] = useCallback((id) => {
-    setAlerts((list) => list.filter((a) => a.id !== id))
-  }, [])
+  const add: AlertsApi['add'] = useCallback(
+    (symbol, price, condition, message) => {
+      // Ask for notification permission the first time the user commits to alerts.
+      if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        Notification.requestPermission().catch(() => {})
+      }
+      const note = message?.trim() ? message.trim() : undefined
+      // Optimistically add a local row with a temporary id so the panel updates
+      // instantly; swap in the server id once the create round-trips.
+      const tempId = `a${Date.now()}-${seq.current++}`
+      setAlerts((list) => [
+        ...list,
+        { id: tempId, symbol, price, condition, message: note, createdAt: Date.now(), triggered: false },
+      ])
+      api
+        .createAlert({ symbol, op: condition, price, message: note })
+        .then((created) => {
+          setAlerts((list) =>
+            list.map((a) =>
+              a.id === tempId
+                ? { ...a, id: created.id, createdAt: Date.parse(created.created_at) || a.createdAt }
+                : a,
+            ),
+          )
+        })
+        .catch(() => {
+          // No token or server unreachable — the alert lives on locally, and the
+          // localStorage write-through keeps it across reloads.
+        })
+    },
+    [api],
+  )
+
+  const remove: AlertsApi['remove'] = useCallback(
+    (id) => {
+      setAlerts((list) => list.filter((a) => a.id !== id))
+      // Idempotent server-side; a local-only id simply removes nothing there.
+      api.deleteAlert(id).catch(() => {})
+    },
+    [api],
+  )
 
   const clearTriggered: AlertsApi['clearTriggered'] = useCallback(() => {
-    setAlerts((list) => list.filter((a) => !a.triggered))
-  }, [])
+    setAlerts((list) => {
+      // Dismissing a fired alert deletes its definition on the server too.
+      list.filter((a) => a.triggered).forEach((a) => api.deleteAlert(a.id).catch(() => {}))
+      return list.filter((a) => !a.triggered)
+    })
+  }, [api])
 
   const evaluate: AlertsApi['evaluate'] = useCallback((prices) => {
     setAlerts((list) => {

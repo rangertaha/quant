@@ -4,6 +4,7 @@ import {
   CrosshairMode,
   HistogramSeries,
   LineSeries,
+  PriceScaleMode,
   createChart,
   type Coordinate,
   type IChartApi,
@@ -14,6 +15,7 @@ import {
 } from 'lightweight-charts'
 import type { Bar } from '../types'
 import type {
+  ChartSettings,
   ChartType,
   Crosshair,
   DrawTool,
@@ -51,10 +53,13 @@ interface Props {
   drawings: Drawing[]
   onDrawings: (d: Drawing[]) => void
   toggles: DrawToggles
+  settings: ChartSettings
   palette: Palette
   onCrosshair?: (c: Crosshair | undefined) => void
   /** Fires with the selected drawing's id (or null) so a style bar can attach. */
   onSelect?: (id: string | null) => void
+  /** Open the chart-settings dialog (from the right-click menu). */
+  onOpenChartSettings: () => void
 }
 
 // A hex color with an alpha suffix, for translucent fills/volume bars.
@@ -69,9 +74,11 @@ export function Chart({
   drawings,
   onDrawings,
   toggles,
+  settings,
   palette,
   onCrosshair,
   onSelect,
+  onOpenChartSettings,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const overlayRef = useRef<HTMLCanvasElement | null>(null)
@@ -101,6 +108,8 @@ export function Chart({
   onToolChangeRef.current = onToolChange
   const onSelectRef = useRef(onSelect)
   onSelectRef.current = onSelect
+  const onOpenChartSettingsRef = useRef(onOpenChartSettings)
+  onOpenChartSettingsRef.current = onOpenChartSettings
 
   // Right-click context menu (position + the price under the cursor).
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; price: number | null } | null>(
@@ -575,6 +584,7 @@ export function Chart({
       clearDrawings: () => onDrawingsRef.current([]),
       hasDrawings: drawingsRef.current.length > 0,
       saveImage: saveChartImage,
+      openSettings: () => onOpenChartSettingsRef.current(),
     }
   }
 
@@ -632,6 +642,33 @@ export function Chart({
       timeScale: { borderColor: palette['--border'] },
     })
   }, [palette])
+
+  // Apply chart settings (scale mode, precision, grid) via chart/series options
+  // — no series rebuild. Re-runs on settings change and after a series recreate.
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
+    const mode =
+      settings.scaleMode === 'log'
+        ? PriceScaleMode.Logarithmic
+        : settings.scaleMode === 'percent'
+          ? PriceScaleMode.Percentage
+          : PriceScaleMode.Normal
+    chart.priceScale('right').applyOptions({ mode })
+    chart.applyOptions({
+      grid: {
+        vertLines: { visible: settings.grid },
+        horzLines: { visible: settings.grid },
+      },
+    })
+    if (mainRef.current) {
+      mainRef.current.applyOptions(
+        settings.precision > 0
+          ? { priceFormat: { type: 'price', precision: settings.precision, minMove: 1 / 10 ** settings.precision } }
+          : { priceFormat: { type: 'price' } },
+      )
+    }
+  }, [settings, chartType])
 
   // Push data whenever bars or indicator config change.
   useEffect(() => {
