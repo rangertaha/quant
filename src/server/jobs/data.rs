@@ -154,7 +154,7 @@ impl Job for BackfillJob {
             })));
         }
 
-        let source = crate::venues::for_venue(venue);
+        let source = crate::plugins::data_source::for_venue(venue);
         let total = missing.len();
         let mut fetched = 0usize;
         for (i, r) in missing.iter().enumerate() {
@@ -232,7 +232,7 @@ impl Job for ReconcileJob {
         stored.retain(|b| range.contains(b.ts_open));
 
         ctx.progress(0.4, "re-fetching from venue");
-        let fresh = crate::venues::for_venue(venue)
+        let fresh = crate::plugins::data_source::for_venue(venue)
             .candles(&symbol, tf, range)
             .await?;
 

@@ -33,7 +33,7 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 
 use crate::core::{Bar, Error, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue};
-use crate::venues::source::DataSource;
+use crate::plugins::data_source::source::DataSource;
 
 const BASE: &str = "https://api.polygon.io";
 const MAX_LIMIT: usize = 50_000;

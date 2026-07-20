@@ -34,7 +34,7 @@ use crate::data::SignalStore;
 /// **Sync and pull-based**, matching every other port in this crate. A source
 /// backed by a websocket does not implement this directly: it feeds an
 /// `mpsc::Sender<SignalValue>` from a spawned task exactly as
-/// `venues::coinbase_ws` does for ticks, and a thin adapter drains that channel
+/// `data_source::coinbase_ws` does for ticks, and a thin adapter drains that channel
 /// through `poll`. Keeping the trait sync is what lets the whole signal path be
 /// tested without a network or a runtime.
 pub trait SignalSource: Send + Sync {

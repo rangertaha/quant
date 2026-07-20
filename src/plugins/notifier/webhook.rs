@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 
 use crate::core::{Error, Result, Severity};
-use crate::notify::{Notification, Notifier};
+use crate::plugins::notifier::{Notification, Notifier};
 
 /// POSTs each qualifying notification to a configured URL.
 pub struct WebhookNotifier {

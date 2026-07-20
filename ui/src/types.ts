@@ -63,9 +63,14 @@ export interface CommandItemResult {
   code?: string | null
 }
 
-/** Supported chart timeframes — must be values the server's `tf` parser accepts. */
-export const TIMEFRAMES = ['1m', '5m', '15m', '1h', '4h', '1d'] as const
+/**
+ * Supported chart timeframes — must be values the server's `tf` parser accepts
+ * (src/core/types.rs). The server rejects anything else with a 400, so this list
+ * mirrors it exactly: `6h` is real, `4h` is not.
+ */
+export const TIMEFRAMES = ['1m', '5m', '15m', '1h', '6h', '1d'] as const
 export type Timeframe = (typeof TIMEFRAMES)[number]
 
-export const VENUES = ['coinbase', 'kraken'] as const
+/** Venues the server's `Venue` enum accepts (src/core/types.rs). */
+export const VENUES = ['coinbase', 'kraken', 'binance'] as const
 export type Venue = (typeof VENUES)[number]

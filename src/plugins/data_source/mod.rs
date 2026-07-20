@@ -3,7 +3,6 @@
 pub mod binance;
 pub mod binance_ws;
 pub mod coinbase;
-pub mod coinbase_broker;
 pub mod coinbase_ws;
 pub mod kraken;
 pub mod massive;

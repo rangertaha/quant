@@ -36,3 +36,25 @@ export interface Crosshair {
 
 /** A drawing tool id — the tool set is defined by the drawToolRegistry. */
 export type DrawTool = DrawToolId
+
+/** The chart's drawing model lives in drawings.ts; re-exported for one import site. */
+export type { Drawing } from './drawings'
+
+/** Sticky, chart-wide drawing toggles (the left rail's control strip). */
+export interface DrawToggles {
+  /** Snap new/edited anchors to the nearest OHLC. */
+  magnet: boolean
+  /** Stay on the active tool after placing (don't revert to cursor). */
+  keepDrawing: boolean
+  /** Ignore clicks on drawings (no select/edit). */
+  locked: boolean
+  /** Hide all drawings without deleting them. */
+  hidden: boolean
+}
+
+export const DEFAULT_TOGGLES: DrawToggles = {
+  magnet: false,
+  keepDrawing: false,
+  locked: false,
+  hidden: false,
+}

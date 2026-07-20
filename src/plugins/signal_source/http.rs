@@ -145,7 +145,7 @@ impl HttpSignalSource {
 
 /// Poll the source forever, sending each value onto `tx`.
 ///
-/// Mirrors `venues::coinbase_ws::stream_trades`: an async producer that owns its
+/// Mirrors `data_source::coinbase_ws::stream_trades`: an async producer that owns its
 /// I/O and communicates only over a channel. A fetch failure is logged and
 /// retried on the next tick — a transient venue blip must not kill the feed —
 /// and the loop ends when the receiver is dropped (the engine is shutting down).

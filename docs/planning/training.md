@@ -22,8 +22,6 @@ This is the path `PLAN.md` already reserved: *"the LLM agent plugs in as a
 gradient-boosted tree as for an LLM — the model lives at the edge, and the core
 stays rigid.
 
-## The shape
-
 ```mermaid
 flowchart LR
     subgraph offline["training — a Job, run offline"]

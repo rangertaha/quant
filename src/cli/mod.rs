@@ -6,10 +6,16 @@
 //! spawning a process. `main.rs` keeps only the I/O: read the file, print the
 //! string, drive the loop. Everything here is deterministic and unit-tested.
 
+use std::fmt::Write as _;
+
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use rust_decimal::Decimal;
 
-use crate::core::{Error, Result};
+use crate::backtest::{compare_parity, run as run_backtest, BacktestConfig, Metrics, ParityReport};
+use crate::core::event::Tick;
+use crate::core::{Error, Price, Quantity, Result, Symbol, Timeframe, Venue};
+use crate::data::aggregate::aggregate;
+use crate::script::RhaiBot;
 
 // -- dates -------------------------------------------------------------------
 
@@ -106,6 +112,118 @@ pub fn fmt_delta(key: &str, d: f64) -> String {
 pub fn fmt_signed_money(v: f64) -> String {
     let sign = if v < 0.0 { "-" } else { "+" };
     format!("{sign}${:.2}", v.abs())
+}
+
+// -- backtest presentation ---------------------------------------------------
+
+/// Render the metrics block of a backtest summary — the return/Sharpe/drawdown
+/// grid and any cost/trade warnings. The caller prints its own one-line header
+/// (symbol, timeframe, elapsed) around this, which is the part that depends on
+/// I/O values a test has no business supplying.
+pub fn render_metrics_block(m: &Metrics) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "     return   {:>9.2}%        Sharpe     {:>8.2}",
+        m.total_return * 100.0,
+        m.sharpe
+    );
+    let _ = writeln!(
+        s,
+        "     max DD   {:>9.2}%        trades     {:>8}",
+        m.max_drawdown * 100.0,
+        m.trades
+    );
+    let _ = writeln!(
+        s,
+        "     equity   {:>9.0}         win rate   {:>7.0}%",
+        m.ending_equity,
+        m.win_rate * 100.0
+    );
+    let _ = writeln!(
+        s,
+        "     fees     {:>9.2}         in market  {:>7.0}%",
+        m.fees,
+        m.time_in_market * 100.0
+    );
+    if m.gross_pnl.abs() > f64::EPSILON {
+        let _ = writeln!(
+            s,
+            "                                costs      {:>7.0}% of gross",
+            m.cost_ratio * 100.0
+        );
+    }
+    for w in m.warnings() {
+        let _ = writeln!(s, "  ⚠  {w}");
+    }
+    s
+}
+
+/// The id for a stored backtest artifact: `bt_<symbol>_<YYYYMMDDTHHMMSS>`, symbol
+/// lowercased and de-hyphenated. `now` is a parameter so the id is deterministic
+/// under test.
+pub fn backtest_run_id(symbol: &str, now: DateTime<Utc>) -> String {
+    format!(
+        "bt_{}_{}",
+        symbol.to_lowercase().replace('-', ""),
+        now.format("%Y%m%dT%H%M%S")
+    )
+}
+
+// -- verify-parity -----------------------------------------------------------
+
+/// The result of a parity check: the decision-trace comparison plus the counts a
+/// caller reports around it.
+#[derive(Debug)]
+pub struct ParityCheck {
+    pub report: ParityReport,
+    pub ticks: usize,
+    pub bars: usize,
+}
+
+/// Parse recorded tick rows — as `quant paper --record` writes them — into
+/// `Tick`s for the given symbol. A row missing a field, or with an unparseable
+/// one, is skipped rather than aborting the replay.
+pub fn parse_ticks(rows: &[serde_json::Value], symbol: &Symbol) -> Vec<Tick> {
+    rows.iter()
+        .filter_map(|r| {
+            Some(Tick {
+                ts: r.get("ts")?.as_str()?.parse().ok()?,
+                symbol: symbol.clone(),
+                price: Price(r.get("price")?.as_str()?.parse::<Decimal>().ok()?),
+                size: Quantity(r.get("size")?.as_str()?.parse::<Decimal>().ok()?),
+            })
+        })
+        .collect()
+}
+
+/// Replay a recorded tick session twice through the same runner and compare the
+/// two decision traces — the core of `quant verify-parity`, with no file or
+/// console I/O. Identical inputs must produce identical decisions, or the engine
+/// is nondeterministic; that is exactly what the returned report asserts.
+pub fn run_parity_check(ticks: &[Tick], source: &str, tf: Timeframe) -> Result<ParityCheck> {
+    let end = ticks
+        .last()
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("no ticks to replay")))?
+        .ts;
+    let bars = aggregate(ticks, tf, Venue::Coinbase, end);
+
+    let a = run_backtest(
+        &bars,
+        &mut RhaiBot::compile("replay_a", source)?,
+        &BacktestConfig::default(),
+    )?;
+    let b = run_backtest(
+        &bars,
+        &mut RhaiBot::compile("replay_b", source)?,
+        &BacktestConfig::default(),
+    )?;
+
+    Ok(ParityCheck {
+        report: compare_parity(&a.decisions, &b.decisions),
+        ticks: ticks.len(),
+        bars: bars.len(),
+    })
 }
 
 #[cfg(test)]
@@ -211,5 +329,105 @@ mod tests {
     fn signed_money_puts_the_sign_before_the_symbol() {
         assert_eq!(fmt_signed_money(42.0), "+$42.00");
         assert_eq!(fmt_signed_money(-3.1), "-$3.10");
+    }
+
+    // -- backtest presentation -----------------------------------------------
+
+    #[test]
+    fn the_metrics_block_renders_the_grid_and_the_cost_line() {
+        let m = Metrics {
+            total_return: -0.0814,
+            sharpe: -4.87,
+            max_drawdown: 0.0814,
+            trades: 6,
+            ending_equity: 9186.0,
+            win_rate: 0.0,
+            fees: 345.38,
+            time_in_market: 0.06,
+            gross_pnl: 100.0,
+            cost_ratio: 0.74,
+            ..Metrics::default()
+        };
+        let out = render_metrics_block(&m);
+        assert!(out.contains("-8.14%") && out.contains("return"), "{out}");
+        assert!(out.contains("Sharpe") && out.contains("-4.87"), "{out}");
+        assert!(out.contains("74% of gross"), "{out}");
+    }
+
+    #[test]
+    fn a_zero_gross_pnl_omits_the_cost_line() {
+        let m = Metrics {
+            gross_pnl: 0.0,
+            ..Metrics::default()
+        };
+        assert!(!render_metrics_block(&m).contains("costs"));
+    }
+
+    #[test]
+    fn a_thin_edge_surfaces_a_cost_warning_in_the_block() {
+        // gross P&L smaller than fees -> cost_ratio > 1 -> Metrics::warnings() flags it.
+        let m = Metrics {
+            bars: 500,
+            trades: 40,
+            gross_pnl: 100.0,
+            fees: 200.0,
+            cost_ratio: 2.0,
+            ..Metrics::default()
+        };
+        assert!(render_metrics_block(&m).contains("⚠"));
+    }
+
+    #[test]
+    fn a_run_id_is_deterministic_and_de_hyphenated() {
+        let now = at(2026, 7, 20);
+        assert_eq!(backtest_run_id("BTC-USD", now), "bt_btcusd_20260720T000000");
+    }
+
+    // -- verify-parity -------------------------------------------------------
+
+    #[test]
+    fn parse_ticks_skips_malformed_rows() {
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let rows = vec![
+            serde_json::json!({"ts": "2026-06-19T00:00:00Z", "price": "60000", "size": "0.1"}),
+            serde_json::json!({"ts": "not-a-time", "price": "60000", "size": "0.1"}),
+            serde_json::json!({"price": "60000"}), // missing ts and size
+        ];
+        let ticks = parse_ticks(&rows, &sym);
+        assert_eq!(ticks.len(), 1, "only the well-formed row parses");
+        assert_eq!(ticks[0].price.0, dec!(60000));
+    }
+
+    #[test]
+    fn a_deterministic_replay_agrees_with_itself() {
+        use chrono::Duration as ChronoDuration;
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let t0 = at(2026, 6, 19);
+        // A handful of ticks spanning three minutes -> a few 1m bars.
+        let ticks: Vec<Tick> = (0..180)
+            .step_by(20)
+            .map(|s| Tick {
+                ts: t0 + ChronoDuration::seconds(s),
+                symbol: sym.clone(),
+                price: Price(Decimal::from(60_000 + s)),
+                size: Quantity(dec!(0.1)),
+            })
+            .collect();
+
+        let source = r#"
+            fn config() { #{ instrument: "BTC-USD", timeframe: "1m" } }
+            fn on_bar(ctx) { if ctx.close > 60050.0 { 1.0 } else { 0.0 } }
+        "#;
+
+        let check = run_parity_check(&ticks, source, "1m".parse().unwrap()).unwrap();
+        assert!(check.report.is_identical(), "same input, same decisions");
+        assert!(check.bars >= 1);
+        assert_eq!(check.ticks, ticks.len());
+    }
+
+    #[test]
+    fn a_parity_check_with_no_ticks_is_an_error() {
+        let err = run_parity_check(&[], "fn on_bar(ctx){0.0}", "1m".parse().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("no ticks"));
     }
 }

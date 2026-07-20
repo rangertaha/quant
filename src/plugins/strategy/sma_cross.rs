@@ -4,7 +4,7 @@ use rust_decimal::prelude::ToPrimitive;
 
 use crate::core::Bar;
 use crate::data::indicators::{Indicator, Sma};
-use crate::strategy::Strategy;
+use crate::plugins::strategy::Strategy;
 
 pub struct SmaCross {
     fast: Sma,

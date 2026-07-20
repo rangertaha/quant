@@ -12,8 +12,8 @@ use crate::core::signal::{SignalDatum, SignalName, SignalValue};
 use crate::core::{Bar, Price, Result, SignalSpec, Symbol, Venue};
 use crate::engine::risk::{Gate, ProvisionalState, Verdict};
 use crate::engine::{Allocator, Order, Sizer, SizerConfig};
-use crate::signals::{SignalBook, SignalRegistry};
-use crate::strategy::Strategy;
+use crate::plugins::signal_source::{SignalBook, SignalRegistry};
+use crate::plugins::strategy::Strategy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BotState {

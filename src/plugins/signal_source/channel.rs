@@ -3,7 +3,7 @@
 //! `SignalSource::poll` is synchronous, matching every port in this crate, but
 //! a real external feed — an HTTP poller, a websocket, a webhook receiver — is
 //! async and lives on its own task. `ChannelSignalSource` bridges the two
-//! exactly as `venues::coinbase_ws` does for ticks: the producer sends
+//! exactly as `data_source::coinbase_ws` does for ticks: the producer sends
 //! `SignalValue`s over an `mpsc`, and this drains them, non-blocking, when the
 //! event loop polls.
 //!
@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::core::signal::{SignalSpec, SignalValue};
 use crate::core::Result;
-use crate::signals::SignalSource;
+use crate::plugins::signal_source::SignalSource;
 
 /// A signal source fed over a channel by a spawned producer task.
 pub struct ChannelSignalSource {

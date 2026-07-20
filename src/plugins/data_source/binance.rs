@@ -27,7 +27,7 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 
 use crate::core::{Bar, Error, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue};
-use crate::venues::source::DataSource;
+use crate::plugins::data_source::source::DataSource;
 
 // Binance's public **market-data** host, not the trading API. It serves klines
 // keyless and — unlike `api.binance.com`, which answers 451 from restricted

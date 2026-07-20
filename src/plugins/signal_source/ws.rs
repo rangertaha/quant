@@ -8,7 +8,7 @@
 //! differences are what a config file states, so a new feed is a new file.
 //!
 //! It produces onto a channel drained by [`ChannelSignalSource`](super::channel),
-//! exactly as `venues::coinbase_ws` does for ticks — the async stream lives on
+//! exactly as `data_source::coinbase_ws` does for ticks — the async stream lives on
 //! its own task and never touches the sync decision path. The message parser
 //! ([`WsSignalSource::extract_value`]) is pure, so the whole translation is
 //! tested without a network or a runtime; only [`stream_loop`] needs a socket.
@@ -155,7 +155,7 @@ impl WsSignalSource {
 
 /// Hold the connection open forever, sending each parsed value onto `tx`.
 ///
-/// Mirrors `venues::coinbase_ws::stream_trades` for the happy path and
+/// Mirrors `data_source::coinbase_ws::stream_trades` for the happy path and
 /// `http::poll_loop` for resilience: a dropped connection is logged and
 /// reconnected with capped exponential backoff — a transient blip must not kill
 /// the feed — and the loop ends cleanly when the receiver is dropped (the engine

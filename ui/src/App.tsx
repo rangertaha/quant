@@ -9,12 +9,17 @@ import { useAlerts } from './lib/alerts'
 import { useTheme } from './lib/useTheme'
 import {
   DEFAULT_INDICATORS,
+  DEFAULT_TOGGLES,
   type ChartType,
   type Crosshair,
+  type Drawing,
+  type DrawToggles,
   type DrawTool,
   type IndicatorConfig,
 } from './lib/chartConfig'
+import type { ToolControlId } from './lib/drawToolRegistry'
 import { Chart } from './components/Chart'
+import { DrawStyleBar } from './components/tv/DrawStyleBar'
 import { TopToolbar } from './components/tv/TopToolbar'
 import { ToolRail } from './components/tv/ToolRail'
 import { Tabs } from './components/tv/Tabs'
@@ -23,8 +28,11 @@ import { IndicatorMenu } from './components/tv/IndicatorMenu'
 import { ChartLegend } from './components/tv/ChartLegend'
 import { RangeBar, rangeToFrom, type Range } from './components/tv/RangeBar'
 import { RightRail } from './components/tv/RightRail'
+import { CommandPalette } from './components/tv/CommandPalette'
 import { SettingsModal } from './components/SettingsModal'
 import { panelsForSlot, type PanelContext } from './lib/panelRegistry'
+import { defaultParams, indicatorById } from './lib/indicatorRegistry'
+import type { CommandContext } from './lib/commandRegistry'
 import type { Timeframe, Venue } from './types'
 
 const WATCH_KEY = 'quant.watchlist'
@@ -43,9 +51,22 @@ function loadWatch(): string[] {
   }
 }
 
+// Drawings persist per symbol so switching symbols swaps the on-chart set (the
+// local stand-in for TradingView's `charts-storage` service — see Phase 4).
+const DRAW_KEY = 'quant.drawings'
+
+function loadDrawings(): Record<string, Drawing[]> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(DRAW_KEY) ?? '{}')
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, Drawing[]>) : {}
+  } catch {
+    return {}
+  }
+}
+
 export default function App() {
   const [connection, setConnection] = useState<Connection>(loadConnection)
-  const [modal, setModal] = useState<'settings' | 'search' | 'indicators' | null>(null)
+  const [modal, setModal] = useState<'settings' | 'search' | 'indicators' | 'command' | null>(null)
 
   const [watch, setWatch] = useState<string[]>(loadWatch)
   const [symbol, setSymbol] = useState(watch[0] ?? 'BTC-USD')
@@ -54,6 +75,9 @@ export default function App() {
   const [chartType, setChartType] = useState<ChartType>('candles')
   const [indicators, setIndicators] = useState<IndicatorConfig>(DEFAULT_INDICATORS)
   const [tool, setTool] = useState<DrawTool>('cursor')
+  const [selectedDrawing, setSelectedDrawing] = useState<string | null>(null)
+  const [drawings, setDrawings] = useState<Record<string, Drawing[]>>(loadDrawings)
+  const [toggles, setToggles] = useState<DrawToggles>(DEFAULT_TOGGLES)
   const [hover, setHover] = useState<Crosshair>()
   const [range, setRange] = useState<Range>('All')
   const [rightTab, setRightTab] = useState('watch')
@@ -67,6 +91,52 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(WATCH_KEY, JSON.stringify(watch))
   }, [watch])
+
+  useEffect(() => {
+    localStorage.setItem(DRAW_KEY, JSON.stringify(drawings))
+  }, [drawings])
+
+  // The drawing set for the active symbol, and a setter that updates just it.
+  const symDrawings = drawings[symbol] ?? []
+  const setSymDrawings = (d: Drawing[]) => setDrawings((m) => ({ ...m, [symbol]: d }))
+
+  // The selected drawing (if any) and helpers for the floating style bar.
+  const selDrawing = symDrawings.find((d) => d.id === selectedDrawing) ?? null
+  const patchDrawing = (patch: Partial<Drawing>) =>
+    setSymDrawings(symDrawings.map((d) => (d.id === selectedDrawing ? { ...d, ...patch } : d)))
+  const deleteSelected = () => {
+    setSymDrawings(symDrawings.filter((d) => d.id !== selectedDrawing))
+    setSelectedDrawing(null)
+  }
+
+  // Left-rail control strip: `remove` clears the current symbol's drawings;
+  // everything else flips a sticky toggle.
+  const onToggle = (id: ToolControlId) => {
+    if (id === 'remove') setSymDrawings([])
+    else setToggles((t) => ({ ...t, [id]: !t[id as keyof DrawToggles] }))
+  }
+
+  // Add a fresh indicator instance (shared by the menu and the command palette).
+  const addIndicator = (defId: string) => {
+    const def = indicatorById(defId)
+    if (!def) return
+    setIndicators((cfg) => ({
+      ...cfg,
+      items: [...cfg.items, { instanceId: crypto.randomUUID(), defId, params: defaultParams(def) }],
+    }))
+  }
+
+  // Cmd/Ctrl+K opens the command palette from anywhere.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setModal('command')
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   const saveConn = (c: Connection) => {
     saveConnection(c)
@@ -136,6 +206,7 @@ export default function App() {
     watch,
     quotes,
     hover,
+    indicators,
     bars,
     account,
     bots,
@@ -146,6 +217,20 @@ export default function App() {
     onAddSymbol: addSymbol,
     onRemoveSymbol: removeSymbol,
     refreshAll,
+  }
+
+  // Command-palette actions (Cmd/Ctrl+K). Built from the same setters the
+  // toolbar uses; the command list itself comes from commandRegistry.
+  const cmdCtx: CommandContext = {
+    symbols: watch,
+    onSymbol: setSymbol,
+    onTimeframe: (t) => setTimeframe(t as Timeframe),
+    onChartType: (id) => setChartType(id as ChartType),
+    onAddIndicator: addIndicator,
+    onTool: (id) => setTool(id as DrawTool),
+    openSearch: () => setModal('search'),
+    openIndicators: () => setModal('indicators'),
+    openSettings: () => setModal('settings'),
   }
 
   return (
@@ -166,7 +251,7 @@ export default function App() {
       />
 
       <div className="tv-body">
-        <ToolRail tool={tool} onTool={setTool} />
+        <ToolRail tool={tool} onTool={setTool} toggles={toggles} onToggle={onToggle} />
 
         <div className="tv-center">
           <div className="tv-chart-area">
@@ -183,9 +268,22 @@ export default function App() {
               chartType={chartType}
               indicators={indicators}
               tool={tool}
+              onToolChange={setTool}
+              drawings={symDrawings}
+              onDrawings={setSymDrawings}
+              toggles={toggles}
               palette={theme.palette}
               onCrosshair={setHover}
+              onSelect={setSelectedDrawing}
             />
+            {selDrawing && (
+              <DrawStyleBar
+                drawing={selDrawing}
+                onChange={patchDrawing}
+                onDelete={deleteSelected}
+                onClose={() => setSelectedDrawing(null)}
+              />
+            )}
           </div>
 
           <RangeBar range={range} onRange={setRange} />
@@ -232,6 +330,7 @@ export default function App() {
           onClose={() => setModal(null)}
         />
       )}
+      {modal === 'command' && <CommandPalette ctx={cmdCtx} onClose={() => setModal(null)} />}
     </div>
   )
 }

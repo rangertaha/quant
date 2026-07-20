@@ -9,7 +9,35 @@
 // the parity caveat vs the engine's authoritative implementations.
 
 import type { Bar } from '../types'
-import { ema, rsi, sma, type LinePoint } from './indicators'
+import {
+  adx,
+  atr,
+  awesome,
+  bollinger,
+  cci,
+  cmf,
+  donchian,
+  ema,
+  hma,
+  keltner,
+  macd,
+  mfi,
+  momentum,
+  obv,
+  psar,
+  roc,
+  rsi,
+  sma,
+  stdev,
+  stochastic,
+  supertrend,
+  ultimate,
+  vwap,
+  williamsR,
+  wma,
+  type LinePoint,
+  type NamedSeries,
+} from './indicators'
 
 export interface IndicatorParamSpec {
   key: string
@@ -22,41 +50,325 @@ export interface IndicatorParamSpec {
 export interface IndicatorDef {
   id: string
   label: string
+  /** Grouping shown in the indicator dialog's category sidebar. */
+  category: string
+  /** One-line blurb shown under the name in the dialog list. */
+  description?: string
   pane: 'overlay' | 'lower'
   color: string
   params: IndicatorParamSpec[]
-  compute: (bars: Bar[], params: Record<string, number>) => LinePoint[]
+  /**
+   * Compute the indicator's rendered series. Single-line indicators return one
+   * series; composite ones (MACD, Bollinger, Stochastic) return several. The
+   * chart draws each series into this indicator's pane.
+   */
+  compute: (bars: Bar[], params: Record<string, number>) => NamedSeries[]
 }
+
+/** Wrap a single-line result as the one-series shape `compute` returns. */
+const oneLine = (color: string, points: LinePoint[]): NamedSeries[] => [{ key: 'line', color, points }]
 
 export const INDICATORS: IndicatorDef[] = [
   {
     id: 'sma',
     label: 'SMA',
+    category: 'Moving Averages',
+    description: 'Simple moving average',
     pane: 'overlay',
     color: '#4c9aff',
     params: [{ key: 'period', label: 'Period', default: 20, min: 1, max: 500 }],
-    compute: (bars, p) => sma(bars, p.period),
+    compute: (bars, p) => oneLine('#4c9aff', sma(bars, p.period)),
   },
   {
     id: 'ema',
     label: 'EMA',
+    category: 'Moving Averages',
+    description: 'Exponential moving average',
     pane: 'overlay',
     color: '#2ecc71',
     params: [{ key: 'period', label: 'Period', default: 12, min: 1, max: 500 }],
-    compute: (bars, p) => ema(bars, p.period),
+    compute: (bars, p) => oneLine('#2ecc71', ema(bars, p.period)),
+  },
+  {
+    id: 'vwap',
+    label: 'VWAP',
+    category: 'Volume',
+    description: 'Volume-weighted average price',
+    pane: 'overlay',
+    color: '#e0b0ff',
+    params: [],
+    compute: (bars) => oneLine('#e0b0ff', vwap(bars)),
+  },
+  {
+    id: 'bbands',
+    label: 'Bollinger Bands',
+    category: 'Volatility',
+    description: 'Moving average ± standard deviation bands',
+    pane: 'overlay',
+    color: '#f0a020',
+    params: [
+      { key: 'period', label: 'Period', default: 20, min: 2, max: 200 },
+      { key: 'mult', label: 'StdDev', default: 2, min: 1, max: 5 },
+    ],
+    compute: (bars, p) => bollinger(bars, p.period, p.mult),
   },
   {
     id: 'rsi',
     label: 'RSI',
+    category: 'Oscillators',
+    description: 'Relative strength index',
     pane: 'lower',
     color: '#c678dd',
     params: [{ key: 'period', label: 'Period', default: 14, min: 2, max: 100 }],
-    compute: (bars, p) => rsi(bars, p.period),
+    compute: (bars, p) => oneLine('#c678dd', rsi(bars, p.period)),
+  },
+  {
+    id: 'macd',
+    label: 'MACD',
+    category: 'Oscillators',
+    description: 'Moving average convergence divergence',
+    pane: 'lower',
+    color: '#4c9aff',
+    params: [
+      { key: 'fast', label: 'Fast', default: 12, min: 1, max: 100 },
+      { key: 'slow', label: 'Slow', default: 26, min: 2, max: 200 },
+      { key: 'signal', label: 'Signal', default: 9, min: 1, max: 100 },
+    ],
+    compute: (bars, p) => macd(bars, p.fast, p.slow, p.signal),
+  },
+  {
+    id: 'stoch',
+    label: 'Stochastic',
+    category: 'Oscillators',
+    description: 'Stochastic oscillator (%K / %D)',
+    pane: 'lower',
+    color: '#4c9aff',
+    params: [
+      { key: 'k', label: '%K', default: 14, min: 1, max: 100 },
+      { key: 'd', label: '%D', default: 3, min: 1, max: 50 },
+    ],
+    compute: (bars, p) => stochastic(bars, p.k, p.d),
+  },
+  {
+    id: 'atr',
+    label: 'ATR',
+    category: 'Volatility',
+    description: 'Average true range',
+    pane: 'lower',
+    color: '#e06c75',
+    params: [{ key: 'period', label: 'Period', default: 14, min: 1, max: 100 }],
+    compute: (bars, p) => oneLine('#e06c75', atr(bars, p.period)),
+  },
+  {
+    id: 'wma',
+    label: 'WMA',
+    category: 'Moving Averages',
+    description: 'Weighted moving average',
+    pane: 'overlay',
+    color: '#e5c07b',
+    params: [{ key: 'period', label: 'Period', default: 20, min: 1, max: 500 }],
+    compute: (bars, p) => oneLine('#e5c07b', wma(bars, p.period)),
+  },
+  {
+    id: 'hma',
+    label: 'HMA',
+    category: 'Moving Averages',
+    description: 'Hull moving average',
+    pane: 'overlay',
+    color: '#56b6c2',
+    params: [{ key: 'period', label: 'Period', default: 16, min: 2, max: 500 }],
+    compute: (bars, p) => oneLine('#56b6c2', hma(bars, p.period)),
+  },
+  {
+    id: 'momentum',
+    label: 'Momentum',
+    category: 'Oscillators',
+    description: 'Close minus close N bars ago',
+    pane: 'lower',
+    color: '#4c9aff',
+    params: [{ key: 'period', label: 'Period', default: 10, min: 1, max: 200 }],
+    compute: (bars, p) => oneLine('#4c9aff', momentum(bars, p.period)),
+  },
+  {
+    id: 'roc',
+    label: 'ROC',
+    category: 'Oscillators',
+    description: 'Rate of change (%)',
+    pane: 'lower',
+    color: '#c678dd',
+    params: [{ key: 'period', label: 'Period', default: 9, min: 1, max: 200 }],
+    compute: (bars, p) => oneLine('#c678dd', roc(bars, p.period)),
+  },
+  {
+    id: 'cci',
+    label: 'CCI',
+    category: 'Oscillators',
+    description: 'Commodity channel index',
+    pane: 'lower',
+    color: '#f0a020',
+    params: [{ key: 'period', label: 'Period', default: 20, min: 2, max: 200 }],
+    compute: (bars, p) => oneLine('#f0a020', cci(bars, p.period)),
+  },
+  {
+    id: 'willr',
+    label: 'Williams %R',
+    category: 'Oscillators',
+    description: 'Williams percent range',
+    pane: 'lower',
+    color: '#e06c75',
+    params: [{ key: 'period', label: 'Period', default: 14, min: 2, max: 200 }],
+    compute: (bars, p) => oneLine('#e06c75', williamsR(bars, p.period)),
+  },
+  {
+    id: 'ao',
+    label: 'Awesome Oscillator',
+    category: 'Oscillators',
+    description: 'Median-price momentum histogram',
+    pane: 'lower',
+    color: '#8899a6',
+    params: [
+      { key: 'fast', label: 'Fast', default: 5, min: 1, max: 100 },
+      { key: 'slow', label: 'Slow', default: 34, min: 2, max: 200 },
+    ],
+    compute: (bars, p) => awesome(bars, p.fast, p.slow),
+  },
+  {
+    id: 'uo',
+    label: 'Ultimate Oscillator',
+    category: 'Oscillators',
+    description: 'Buying pressure across three timeframes',
+    pane: 'lower',
+    color: '#4c9aff',
+    params: [
+      { key: 'p1', label: 'Fast', default: 7, min: 1, max: 100 },
+      { key: 'p2', label: 'Mid', default: 14, min: 2, max: 200 },
+      { key: 'p3', label: 'Slow', default: 28, min: 3, max: 400 },
+    ],
+    compute: (bars, p) => oneLine('#4c9aff', ultimate(bars, p.p1, p.p2, p.p3)),
+  },
+  {
+    id: 'obv',
+    label: 'OBV',
+    category: 'Volume',
+    description: 'On-balance volume',
+    pane: 'lower',
+    color: '#2ecc71',
+    params: [],
+    compute: (bars) => oneLine('#2ecc71', obv(bars)),
+  },
+  {
+    id: 'mfi',
+    label: 'MFI',
+    category: 'Volume',
+    description: 'Money flow index',
+    pane: 'lower',
+    color: '#e0b0ff',
+    params: [{ key: 'period', label: 'Period', default: 14, min: 2, max: 200 }],
+    compute: (bars, p) => oneLine('#e0b0ff', mfi(bars, p.period)),
+  },
+  {
+    id: 'cmf',
+    label: 'CMF',
+    category: 'Volume',
+    description: 'Chaikin money flow',
+    pane: 'lower',
+    color: '#56b6c2',
+    params: [{ key: 'period', label: 'Period', default: 20, min: 2, max: 200 }],
+    compute: (bars, p) => oneLine('#56b6c2', cmf(bars, p.period)),
+  },
+  {
+    id: 'adx',
+    label: 'ADX / DMI',
+    category: 'Trend',
+    description: 'Directional movement (+DI, −DI, ADX)',
+    pane: 'lower',
+    color: '#f0a020',
+    params: [{ key: 'period', label: 'Period', default: 14, min: 2, max: 100 }],
+    compute: (bars, p) => adx(bars, p.period),
+  },
+  {
+    id: 'supertrend',
+    label: 'Supertrend',
+    category: 'Trend',
+    description: 'ATR trailing-stop trend line',
+    pane: 'overlay',
+    color: '#26a69a',
+    params: [
+      { key: 'period', label: 'ATR Period', default: 10, min: 1, max: 100 },
+      { key: 'mult', label: 'Multiplier', default: 3, min: 1, max: 10 },
+    ],
+    compute: (bars, p) => oneLine('#26a69a', supertrend(bars, p.period, p.mult)),
+  },
+  {
+    id: 'psar',
+    label: 'Parabolic SAR',
+    category: 'Trend',
+    description: 'Stop-and-reverse trend follower',
+    pane: 'overlay',
+    color: '#e06c75',
+    params: [
+      { key: 'step', label: 'Step', default: 0.02, min: 0.001, max: 1 },
+      { key: 'max', label: 'Max Step', default: 0.2, min: 0.01, max: 1 },
+    ],
+    compute: (bars, p) => oneLine('#e06c75', psar(bars, p.step, p.max)),
+  },
+  {
+    id: 'keltner',
+    label: 'Keltner Channels',
+    category: 'Volatility',
+    description: 'EMA middle band ± ATR',
+    pane: 'overlay',
+    color: '#26a69a',
+    params: [
+      { key: 'period', label: 'Period', default: 20, min: 2, max: 200 },
+      { key: 'mult', label: 'ATR Mult', default: 2, min: 1, max: 5 },
+    ],
+    compute: (bars, p) => keltner(bars, p.period, p.mult),
+  },
+  {
+    id: 'donchian',
+    label: 'Donchian Channels',
+    category: 'Volatility',
+    description: 'Highest high / lowest low bands',
+    pane: 'overlay',
+    color: '#f0a020',
+    params: [{ key: 'period', label: 'Period', default: 20, min: 2, max: 200 }],
+    compute: (bars, p) => donchian(bars, p.period),
+  },
+  {
+    id: 'stddev',
+    label: 'Standard Deviation',
+    category: 'Volatility',
+    description: 'Rolling standard deviation of close',
+    pane: 'lower',
+    color: '#c678dd',
+    params: [{ key: 'period', label: 'Period', default: 20, min: 2, max: 200 }],
+    compute: (bars, p) => oneLine('#c678dd', stdev(bars, p.period)),
   },
 ]
 
 export const indicatorById = (id: string): IndicatorDef | undefined =>
   INDICATORS.find((d) => d.id === id)
+
+/** Distinct categories in first-seen order (for the dialog's sidebar). */
+export const indicatorCategories = (): string[] => [...new Set(INDICATORS.map((d) => d.category))]
+
+/**
+ * Search + category filter for the indicator dialog. Empty query matches all;
+ * `category === null` matches all categories. Matches label, id, and blurb.
+ */
+export function searchIndicators(query: string, category: string | null): IndicatorDef[] {
+  const q = query.trim().toLowerCase()
+  return INDICATORS.filter((d) => {
+    if (category && d.category !== category) return false
+    if (!q) return true
+    return (
+      d.label.toLowerCase().includes(q) ||
+      d.id.toLowerCase().includes(q) ||
+      (d.description?.toLowerCase().includes(q) ?? false)
+    )
+  })
+}
 
 /** Default params for a def, e.g. when adding a fresh instance from the menu. */
 export const defaultParams = (def: IndicatorDef): Record<string, number> =>

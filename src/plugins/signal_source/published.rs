@@ -21,7 +21,7 @@ use chrono::{DateTime, Utc};
 
 use crate::core::signal::{SignalName, SignalSpec, SignalValue};
 use crate::core::{Error, Result};
-use crate::signals::SignalSource;
+use crate::plugins::signal_source::SignalSource;
 
 /// A source fed by bots inside this process.
 pub struct PublishedSignals {

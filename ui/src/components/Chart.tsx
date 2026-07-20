@@ -4,20 +4,38 @@ import {
   CrosshairMode,
   HistogramSeries,
   LineSeries,
-  LineStyle,
   createChart,
+  type Coordinate,
   type IChartApi,
-  type IPriceLine,
   type ISeriesApi,
+  type Logical,
   type MouseEventParams,
   type UTCTimestamp,
 } from 'lightweight-charts'
 import type { Bar } from '../types'
-import type { ChartType, Crosshair, DrawTool, IndicatorConfig } from '../lib/chartConfig'
+import type {
+  ChartType,
+  Crosshair,
+  DrawTool,
+  DrawToggles,
+  Drawing,
+  IndicatorConfig,
+} from '../lib/chartConfig'
 import type { LinePoint } from '../lib/indicators'
 import { indicatorById, instanceLabel } from '../lib/indicatorRegistry'
-import { crosshairModeFor, drawToolById } from '../lib/drawToolRegistry'
+import { anchorsFor, crosshairModeFor, kindFor } from '../lib/drawToolRegistry'
 import { chartTypeById } from '../lib/chartTypeRegistry'
+import {
+  ANCHORS_FOR,
+  anchorHandleAt,
+  hitTest,
+  renderDrawing,
+  snapToOHLC,
+  type Anchor,
+  type Drawing as DrawingModel,
+  type DrawingKind,
+  type Viewport,
+} from '../lib/drawings'
 import type { Palette } from '../lib/themes'
 
 const toLine = (pts: LinePoint[]) => pts.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
@@ -27,30 +45,189 @@ interface Props {
   chartType: ChartType
   indicators: IndicatorConfig
   tool: DrawTool
+  onToolChange: (t: DrawTool) => void
+  drawings: Drawing[]
+  onDrawings: (d: Drawing[]) => void
+  toggles: DrawToggles
   palette: Palette
   onCrosshair?: (c: Crosshair | undefined) => void
+  /** Fires with the selected drawing's id (or null) so a style bar can attach. */
+  onSelect?: (id: string | null) => void
 }
 
 // A hex color with an alpha suffix, for translucent fills/volume bars.
 const alpha = (hex: string, a: string) => `${hex}${a}`
 
-export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair }: Props) {
+export function Chart({
+  bars,
+  chartType,
+  indicators,
+  tool,
+  onToolChange,
+  drawings,
+  onDrawings,
+  toggles,
+  palette,
+  onCrosshair,
+  onSelect,
+}: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const overlayRef = useRef<HTMLCanvasElement | null>(null)
   const chartRef = useRef<IChartApi | null>(null)
-  const mainRef = useRef<ISeriesApi<'Candlestick' | 'Line' | 'Area' | 'Bar'> | null>(null)
+  const mainRef = useRef<ISeriesApi<'Candlestick' | 'Line' | 'Area' | 'Bar' | 'Baseline'> | null>(
+    null,
+  )
   const volumeRef = useRef<ISeriesApi<'Histogram'> | null>(null)
   // Every indicator series (overlay or lower-pane), rebuilt from the registry.
-  const indicatorSeriesRef = useRef<ISeriesApi<'Line'>[]>([])
-  const priceLinesRef = useRef<IPriceLine[]>([])
+  // Composite indicators contribute several series (lines + histograms).
+  const indicatorSeriesRef = useRef<ISeriesApi<'Line' | 'Histogram'>[]>([])
 
-  // Latest props for imperative subscriptions, without re-subscribing.
+  // Latest props for imperative subscriptions/handlers, without re-subscribing.
   const toolRef = useRef(tool)
   toolRef.current = tool
   const barsRef = useRef(bars)
   barsRef.current = bars
-  // Latest palette for imperative (re)builds, without threading it through deps.
   const paletteRef = useRef(palette)
   paletteRef.current = palette
+  const drawingsRef = useRef(drawings)
+  drawingsRef.current = drawings
+  const togglesRef = useRef(toggles)
+  togglesRef.current = toggles
+  const onDrawingsRef = useRef(onDrawings)
+  onDrawingsRef.current = onDrawings
+  const onToolChangeRef = useRef(onToolChange)
+  onToolChangeRef.current = onToolChange
+  const onSelectRef = useRef(onSelect)
+  onSelectRef.current = onSelect
+
+  // Drawing interaction state (imperative — never triggers a React render).
+  const selectedRef = useRef<string | null>(null)
+  const draftRef = useRef<Drawing | null>(null)
+  // For 3-anchor tools (channels): after the opening drag sets anchors 0&1, the
+  // draft stays alive in this phase while a move+click places the 3rd anchor.
+  const collectingThirdRef = useRef(false)
+  // An in-progress move/reshape of an existing drawing. `handle` is the anchor
+  // index being dragged (−1 = translate the whole drawing); `preview` holds the
+  // live-edited copy drawn instead of the committed one until the drag lands.
+  const editRef = useRef<{
+    id: string
+    handle: number
+    startTime: number
+    startPrice: number
+    orig: Anchor[]
+    preview: DrawingModel | null
+  } | null>(null)
+
+  // Set the selection and notify React (for the floating style bar).
+  function select(id: string | null) {
+    selectedRef.current = id
+    onSelectRef.current?.(id)
+  }
+
+  // ── Coordinate viewport: data (time/price) ⇄ pixels, rebuilt each frame ─────
+  // Drawings are anchored in time+price so they stay pinned to candles. Time ⇄
+  // pixel goes through logical (fractional bar) indices, interpolated against
+  // the loaded bars so anchors survive pan, zoom, and range changes.
+  function buildViewport(): Viewport | null {
+    const chart = chartRef.current
+    const series = mainRef.current
+    const overlay = overlayRef.current
+    const el = containerRef.current
+    if (!chart || !series || !overlay || !el) return null
+    const ts = chart.timeScale()
+    const bs = barsRef.current
+    const width = el.clientWidth
+    const height = el.clientHeight
+
+    const timeToLogical = (time: number): number => {
+      const n = bs.length
+      if (n === 0) return 0
+      if (n === 1) return 0
+      if (time <= bs[0].time) {
+        const span = bs[1].time - bs[0].time || 1
+        return (time - bs[0].time) / span
+      }
+      if (time >= bs[n - 1].time) {
+        const span = bs[n - 1].time - bs[n - 2].time || 1
+        return n - 1 + (time - bs[n - 1].time) / span
+      }
+      // Binary search for the bracketing bars.
+      let lo = 0
+      let hi = n - 1
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1
+        if (bs[mid].time <= time) lo = mid
+        else hi = mid
+      }
+      const span = bs[hi].time - bs[lo].time || 1
+      return lo + (time - bs[lo].time) / span
+    }
+
+    const logicalToTime = (logical: number): number => {
+      const n = bs.length
+      if (n === 0) return logical
+      if (n === 1) return bs[0].time
+      const i = Math.floor(logical)
+      const f = logical - i
+      if (i < 0) {
+        const span = bs[1].time - bs[0].time || 1
+        return bs[0].time + logical * span
+      }
+      if (i >= n - 1) {
+        const span = bs[n - 1].time - bs[n - 2].time || 1
+        return bs[n - 1].time + (logical - (n - 1)) * span
+      }
+      return bs[i].time + f * (bs[i + 1].time - bs[i].time)
+    }
+
+    return {
+      width,
+      height,
+      timeToX: (t) => ts.logicalToCoordinate(timeToLogical(t) as Logical),
+      priceToY: (p) => series.priceToCoordinate(p),
+      xToTime: (x) => logicalToTime((ts.coordinateToLogical(x as Coordinate) ?? 0) as number),
+      yToPrice: (y) => (series.coordinateToPrice(y as Coordinate) ?? 0) as number,
+    }
+  }
+
+  // Resize the overlay backing store to the container (DPR-aware) and redraw.
+  function resizeOverlay() {
+    const overlay = overlayRef.current
+    const el = containerRef.current
+    if (!overlay || !el) return
+    const dpr = window.devicePixelRatio || 1
+    overlay.width = el.clientWidth * dpr
+    overlay.height = el.clientHeight * dpr
+    overlay.style.width = `${el.clientWidth}px`
+    overlay.style.height = `${el.clientHeight}px`
+    const ctx = overlay.getContext('2d')
+    if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    redraw()
+  }
+
+  // Repaint every drawing (plus any in-progress draft) onto the overlay.
+  function redraw() {
+    const overlay = overlayRef.current
+    const ctx = overlay?.getContext('2d')
+    const vp = buildViewport()
+    if (!overlay || !ctx || !vp) return
+    ctx.clearRect(0, 0, vp.width, vp.height)
+    if (togglesRef.current.hidden) return
+    const edit = editRef.current
+    for (const d of drawingsRef.current) {
+      // While dragging, draw the live preview in place of the committed drawing.
+      const shown = edit && edit.preview && edit.id === d.id ? edit.preview : d
+      renderDrawing(ctx, shown, vp, shown.id === selectedRef.current)
+    }
+    if (draftRef.current) renderDrawing(ctx, draftRef.current, vp, false)
+  }
+
+  // Build an anchor from a pixel point, snapping to OHLC when magnet is on.
+  function anchorAt(x: number, y: number): Anchor {
+    const vp = buildViewport()!
+    const raw: Anchor = { time: vp.xToTime(x), price: vp.yToPrice(y) }
+    return togglesRef.current.magnet ? snapToOHLC(raw, barsRef.current) : raw
+  }
 
   // Create the chart once.
   useEffect(() => {
@@ -89,45 +266,276 @@ export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair 
       )
     })
 
-    // Click-to-draw: registry-driven. A tool whose def declares `place: 'hline'`
-    // drops a horizontal price line at the clicked price.
+    // Cursor-mode selection: with a pure cursor the overlay is click-through, so
+    // the chart's own click gives us the point to hit-test drawings against.
     chart.subscribeClick((param: MouseEventParams) => {
-      if (drawToolById(toolRef.current)?.place !== 'hline' || !param.point || !mainRef.current)
-        return
-      const price = mainRef.current.coordinateToPrice(param.point.y)
-      if (price == null) return
-      const line = mainRef.current.createPriceLine({
-        price,
-        color: paletteRef.current['--warn'],
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: true,
-        title: '',
-      })
-      priceLinesRef.current.push(line)
+      if (anchorsFor(toolRef.current) > 0 || togglesRef.current.locked || !param.point) return
+      const vp = buildViewport()
+      if (!vp) return
+      select(hitTest(drawingsRef.current, vp, param.point.x, param.point.y))
+      redraw()
     })
 
+    // Redraw drawings whenever the visible range changes (pan/zoom).
+    chart.timeScale().subscribeVisibleLogicalRangeChange(() => redraw())
+
+    const ro = new ResizeObserver(() => resizeOverlay())
+    ro.observe(el)
+    resizeOverlay()
+
     return () => {
+      ro.disconnect()
       chart.remove()
       chartRef.current = null
       mainRef.current = null
       volumeRef.current = null
       indicatorSeriesRef.current = []
-      priceLinesRef.current = []
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Clear drawings when a tool that declares `clears` is selected, and reflect
-  // the tool's crosshair mode (cursor = magnet, crosshair = normal).
+  // Reflect the active tool's crosshair mode and the overlay's click-through
+  // state: a drawing tool captures pointer events; a cursor lets them fall to
+  // the chart (so pan/zoom/crosshair keep working).
   useEffect(() => {
     const chart = chartRef.current
-    if (drawToolById(tool)?.clears && mainRef.current) {
-      for (const l of priceLinesRef.current) mainRef.current.removePriceLine(l)
-      priceLinesRef.current = []
-    }
+    const overlay = overlayRef.current
     if (chart) chart.applyOptions({ crosshair: { mode: crosshairModeFor(tool) } })
+    if (overlay) {
+      const drawing = anchorsFor(tool) > 0
+      overlay.style.pointerEvents = drawing ? 'auto' : 'none'
+      overlay.style.cursor = drawing ? 'crosshair' : 'default'
+    }
   }, [tool])
+
+  // Overlay pointer interaction: create drawings (click for 1-anchor tools,
+  // drag for 2-anchor). Attached once; reads latest props via refs.
+  useEffect(() => {
+    const overlay = overlayRef.current
+    if (!overlay) return
+
+    const relative = (e: MouseEvent) => {
+      const r = overlay.getBoundingClientRect()
+      return { x: e.clientX - r.left, y: e.clientY - r.top }
+    }
+
+    const onDown = (e: MouseEvent) => {
+      const t = toolRef.current
+      const kind = kindFor(t)
+      if (!kind) return
+      const { x, y } = relative(e)
+      const a = anchorAt(x, y)
+      // A channel awaiting its final anchor: this click drops the 3rd point.
+      if (collectingThirdRef.current && draftRef.current) {
+        draftRef.current.anchors[2] = a
+        const done = draftRef.current
+        draftRef.current = null
+        collectingThirdRef.current = false
+        finalize(done)
+        return
+      }
+      if (ANCHORS_FOR[kind] === 1) {
+        finalize(makeDrawing(kind, [a]))
+      } else {
+        // Begin a multi-anchor draft; the drag extends the second anchor. A
+        // 3-anchor tool seeds a third so the later move+click has a slot to fill.
+        draftRef.current = makeDrawing(kind, ANCHORS_FOR[kind] === 3 ? [a, a, a] : [a, a])
+        redraw()
+      }
+    }
+
+    const onMove = (e: MouseEvent) => {
+      const draft = draftRef.current
+      if (!draft) return
+      const { x, y } = relative(e)
+      // While collecting a channel's 3rd anchor the (button-up) move steers the
+      // parallel offset; otherwise the drag extends the 2nd anchor.
+      if (collectingThirdRef.current) draft.anchors[2] = anchorAt(x, y)
+      else draft.anchors[1] = anchorAt(x, y)
+      redraw()
+    }
+
+    const onUp = () => {
+      const draft = draftRef.current
+      if (!draft) return
+      const [p0, p1] = draft.anchors
+      const moved = p0.time !== p1.time || p0.price !== p1.price
+      // A 3-anchor tool ends its first phase here: keep the draft and switch to
+      // collecting the 3rd anchor via move+click. A zero-length drag cancels it.
+      if (ANCHORS_FOR[draft.kind] === 3 && !collectingThirdRef.current) {
+        if (moved) {
+          collectingThirdRef.current = true
+          draft.anchors[2] = { ...p1 } // start the parallel flush with the baseline
+          redraw()
+        } else {
+          draftRef.current = null
+          redraw()
+          afterPlace()
+        }
+        return
+      }
+      draftRef.current = null
+      // Measure is ephemeral (shown only while dragging); everything else lands.
+      // A zero-length drag is treated as a cancel.
+      if (draft.kind !== 'measure' && moved) finalize(draft)
+      else {
+        redraw()
+        afterPlace()
+      }
+    }
+
+    overlay.addEventListener('mousedown', onDown)
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      overlay.removeEventListener('mousedown', onDown)
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Cursor-mode editing: drag a selected drawing to move it, or drag one of its
+  // endpoint handles to reshape it. The mousedown runs in the capture phase on
+  // the container so we can intercept a grab *before* the chart starts a pan; a
+  // mousedown on empty space is left untouched, so panning still works.
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+
+    const relative = (e: MouseEvent) => {
+      const r = el.getBoundingClientRect()
+      return { x: e.clientX - r.left, y: e.clientY - r.top }
+    }
+
+    const onDown = (e: MouseEvent) => {
+      // Only when a cursor tool is active (not while placing a new drawing), and
+      // never when drawings are locked or hidden.
+      if (anchorsFor(toolRef.current) > 0 || togglesRef.current.locked || togglesRef.current.hidden)
+        return
+      if (e.button !== 0) return
+      const vp = buildViewport()
+      if (!vp) return
+      const { x, y } = relative(e)
+
+      // Prefer grabbing an endpoint handle of the already-selected drawing.
+      const sel = drawingsRef.current.find((d) => d.id === selectedRef.current)
+      let target: Drawing | undefined
+      let handle = -1
+      if (sel) {
+        handle = anchorHandleAt(sel, vp, x, y)
+        if (handle >= 0) target = sel
+      }
+      // Otherwise grab the body of whichever drawing sits under the cursor.
+      if (!target) {
+        const id = hitTest(drawingsRef.current, vp, x, y)
+        if (id) target = drawingsRef.current.find((d) => d.id === id)
+      }
+      if (!target) return // Empty space — let the chart pan.
+
+      // Take over: stop the chart from panning and begin the edit drag.
+      e.preventDefault()
+      e.stopPropagation()
+      select(target.id)
+      editRef.current = {
+        id: target.id,
+        handle,
+        startTime: vp.xToTime(x),
+        startPrice: vp.yToPrice(y),
+        orig: target.anchors.map((a) => ({ ...a })),
+        preview: null,
+      }
+      redraw()
+    }
+
+    const onMove = (e: MouseEvent) => {
+      const ed = editRef.current
+      if (!ed) return
+      const vp = buildViewport()
+      if (!vp) return
+      const { x, y } = relative(e)
+      const base = drawingsRef.current.find((d) => d.id === ed.id)
+      if (!base) return
+      let anchors: Anchor[]
+      if (ed.handle >= 0) {
+        // Reshape: move just the grabbed anchor (magnet snaps it to OHLC).
+        const raw: Anchor = { time: vp.xToTime(x), price: vp.yToPrice(y) }
+        const moved = togglesRef.current.magnet ? snapToOHLC(raw, barsRef.current) : raw
+        anchors = ed.orig.map((a, i) => (i === ed.handle ? moved : { ...a }))
+      } else {
+        // Move: translate every anchor by the drag delta, in data space.
+        const dt = vp.xToTime(x) - ed.startTime
+        const dp = vp.yToPrice(y) - ed.startPrice
+        anchors = ed.orig.map((a) => ({ time: a.time + dt, price: a.price + dp }))
+      }
+      ed.preview = { ...base, anchors }
+      redraw()
+    }
+
+    const onUp = () => {
+      const ed = editRef.current
+      if (!ed) return
+      editRef.current = null
+      // Commit the reshape/move to React state (only if it actually changed).
+      if (ed.preview) {
+        onDrawingsRef.current(drawingsRef.current.map((d) => (d.id === ed.id ? ed.preview! : d)))
+      } else {
+        redraw()
+      }
+    }
+
+    el.addEventListener('mousedown', onDown, true)
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      el.removeEventListener('mousedown', onDown, true)
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Keyboard: Delete removes the selection, Escape cancels a draft/selection.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        draftRef.current = null
+        collectingThirdRef.current = false
+        editRef.current = null
+        select(null)
+        onToolChangeRef.current('cursor')
+        redraw()
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedRef.current) {
+        const id = selectedRef.current
+        select(null)
+        onDrawingsRef.current(drawingsRef.current.filter((d) => d.id !== id))
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  function makeDrawing(kind: DrawingKind, anchors: Anchor[]): Drawing {
+    const p = paletteRef.current
+    const color = kind === 'measure' ? p['--accent'] : p['--accent']
+    let text: string | undefined
+    if (kind === 'text' || kind === 'callout') {
+      const dflt = kind === 'callout' ? 'Callout' : 'Text'
+      text = typeof window.prompt === 'function' ? window.prompt('Text', dflt) || dflt : dflt
+    }
+    return { id: crypto.randomUUID(), kind, anchors, color, width: 2, text }
+  }
+
+  // Commit a finished drawing and, unless keep-drawing is on, revert to cursor.
+  function finalize(d: Drawing) {
+    onDrawingsRef.current([...drawingsRef.current, d])
+    afterPlace()
+  }
+
+  function afterPlace() {
+    if (!togglesRef.current.keepDrawing) onToolChangeRef.current('cursor')
+  }
 
   // (Re)create the main price series when the chart type OR palette changes, so
   // a theme switch recolors the candles/line and redraws.
@@ -137,7 +545,6 @@ export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair 
     if (mainRef.current) {
       chart.removeSeries(mainRef.current)
       mainRef.current = null
-      priceLinesRef.current = []
     }
     // The registry owns how each chart type's series is built and colored.
     mainRef.current = chartTypeById(chartType).addTo(chart, palette)
@@ -170,25 +577,23 @@ export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bars, indicators])
 
+  // Repaint drawings when the drawing set or toggles change.
+  useEffect(() => {
+    redraw()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawings, toggles])
+
   function syncData() {
     const chart = chartRef.current
     const main = mainRef.current
     if (!chart || !main) return
 
-    // Main series — the registry declares whether it consumes OHLC or values.
-    if (chartTypeById(chartType).shape === 'ohlc') {
-      main.setData(
-        bars.map((b) => ({
-          time: b.time as UTCTimestamp,
-          open: b.open,
-          high: b.high,
-          low: b.low,
-          close: b.close,
-        })),
-      )
-    } else {
-      main.setData(bars.map((b) => ({ time: b.time as UTCTimestamp, value: b.close })))
-    }
+    // Main series — the registry owns each type's data mapping (OHLC passthrough,
+    // close-only value, or the Heikin Ashi transform) and any post-set tuning.
+    const def = chartTypeById(chartType)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    main.setData(def.toData(bars) as any)
+    def.onData?.(main, bars)
 
     // Volume.
     if (volumeRef.current) {
@@ -212,32 +617,62 @@ export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair 
     }
 
     // Indicators, from the registry. Overlays draw on the price pane (0);
-    // each lower-pane indicator gets its own pane (1, 2, …). Adding an
-    // indicator to the app is adding a registry entry — nothing changes here.
+    // each lower-pane indicator gets its own pane (1, 2, …). A composite
+    // indicator (MACD, Bollinger…) returns several series that all share its
+    // pane. Adding an indicator to the app is adding a registry entry — the
+    // multi-series shape means nothing changes here.
     for (const s of indicatorSeriesRef.current) chart.removeSeries(s)
     indicatorSeriesRef.current = []
     let lowerPane = 0
     for (const item of indicators.items) {
-      const def = indicatorById(item.defId)
-      if (!def) continue
-      const paneIndex = def.pane === 'lower' ? ++lowerPane : 0
-      const line = chart.addSeries(
-        LineSeries,
-        {
-          color: def.color,
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: false,
-          title: instanceLabel(def, item.params),
-        },
-        paneIndex,
-      )
-      line.setData(toLine(def.compute(bars, item.params)))
-      indicatorSeriesRef.current.push(line)
+      const iDef = indicatorById(item.defId)
+      if (!iDef) continue
+      const paneIndex = iDef.pane === 'lower' ? ++lowerPane : 0
+      const seriesList = iDef.compute(bars, item.params)
+      seriesList.forEach((s, i) => {
+        const title = i === 0 ? instanceLabel(iDef, item.params) : ''
+        if (s.style === 'histogram') {
+          const hist = chart.addSeries(
+            HistogramSeries,
+            { color: s.color, priceLineVisible: false, lastValueVisible: false, title },
+            paneIndex,
+          )
+          hist.setData(
+            s.points.map((pt) => ({
+              time: pt.time as UTCTimestamp,
+              value: pt.value,
+              color: alpha(
+                pt.value >= 0 ? paletteRef.current['--up'] : paletteRef.current['--down'],
+                '99',
+              ),
+            })),
+          )
+          indicatorSeriesRef.current.push(hist)
+        } else {
+          const line = chart.addSeries(
+            LineSeries,
+            {
+              color: s.color,
+              lineWidth: (s.lineWidth ?? 1) as 1 | 2 | 3 | 4,
+              priceLineVisible: false,
+              lastValueVisible: false,
+              title,
+            },
+            paneIndex,
+          )
+          line.setData(toLine(s.points))
+          indicatorSeriesRef.current.push(line)
+        }
+      })
     }
 
     if (bars.length) chart.timeScale().fitContent()
+    redraw()
   }
 
-  return <div ref={containerRef} className="chart-canvas" />
+  return (
+    <div ref={containerRef} className="chart-canvas">
+      <canvas ref={overlayRef} className="draw-overlay" />
+    </div>
+  )
 }

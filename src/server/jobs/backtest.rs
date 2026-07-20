@@ -27,7 +27,7 @@ use crate::server::jobs::data::{
 };
 use crate::server::jobs::{Job, JobCtx, JobOutcome};
 use crate::server::runs::{RunArtifact, RunStore};
-use crate::strategy::{SmaCross, Strategy};
+use crate::plugins::strategy::{SmaCross, Strategy};
 
 // -- shared: bars, config, and the built-in strategy ------------------------
 

@@ -20,7 +20,7 @@ use crate::engine::clock::{Clock, LiveClock};
 use crate::engine::{BrokerRouter, FillConfig, PaperBroker, Portfolio};
 use crate::server::runs::{DecisionPoint, EquityPoint, RunArtifact, RunFill, RunKind, RunStore};
 use crate::server::supervisor::Supervisor;
-use crate::signals::SignalSource;
+use crate::plugins::signal_source::SignalSource;
 
 /// Accumulates a live session into the same run-artifact shape a backtest and a
 /// paper session produce, and rewrites it each bar so the dashboard shows the
@@ -338,7 +338,7 @@ pub async fn run(
     let (tx, mut rx) = mpsc::channel::<Tick>(4096);
     let feed_symbol = symbol.clone();
     tokio::spawn(async move {
-        if let Err(e) = crate::venues::coinbase_ws::stream_trades(&feed_symbol, tx).await {
+        if let Err(e) = crate::plugins::data_source::coinbase_ws::stream_trades(&feed_symbol, tx).await {
             tracing::error!("VENUE.UNAVAILABLE: {e}");
         }
     });
@@ -573,7 +573,7 @@ mod tests {
 
     use crate::core::signal::{SignalDatum, SignalName};
     use crate::core::SignalSpec;
-    use crate::signals::SignalSource;
+    use crate::plugins::signal_source::SignalSource;
     use chrono::Duration;
 
     const PUBLISHER: &str = r#"
@@ -722,7 +722,7 @@ mod tests {
     /// HTTP source config produces.
     #[tokio::test]
     async fn a_channel_fed_source_reaches_a_bot_through_the_loop() {
-        use crate::signals::ChannelSignalSource;
+        use crate::plugins::signal_source::ChannelSignalSource;
 
         const CONSUMER: &str = r#"
             fn config() { #{ instrument: "BTC-USD", timeframe: "1h",

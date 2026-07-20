@@ -76,11 +76,18 @@ export function TopToolbar(props: Props) {
         ƒ Indicators
       </button>
 
+      {/* Market-DATA source (the exchange bars/quotes are loaded from), not a
+          broker/trading account — broker selection is a separate Trading Panel
+          feature (roadmap Phase 8). Labeled so the two aren't confused. */}
+      <span className="tb-hint" title="Market data source — the exchange price data is loaded from (not a broker)">
+        Data
+      </span>
       <select
         className="tb-select"
         value={venue}
         onChange={(e) => onVenue(e.target.value as Venue)}
-        aria-label="Venue"
+        aria-label="Market data source"
+        title="Market data source — the exchange price data is loaded from (not a broker)"
       >
         {VENUES.map((v) => (
           <option key={v} value={v}>

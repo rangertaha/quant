@@ -10,11 +10,12 @@ import type { QuantClient } from './api'
 import type { Poll } from './usePolling'
 import type { Quote } from './useQuotes'
 import type { AlertsApi } from './alerts'
-import type { Crosshair } from './chartConfig'
+import type { Crosshair, IndicatorConfig } from './chartConfig'
 import type { Account, BarsResponse, Bot, Run, Timeframe, Venue } from '../types'
 
 import { Watchlist } from '../components/Watchlist'
 import { DetailsPanel } from '../components/tv/DetailsPanel'
+import { DataWindowPanel } from '../components/tv/DataWindowPanel'
 import { AccountPanel } from '../components/AccountPanel'
 import { OrderPanel } from '../components/OrderPanel'
 import { RunsPanel } from '../components/RunsPanel'
@@ -35,6 +36,7 @@ export interface PanelContext {
   watch: string[]
   quotes: Record<string, Quote>
   hover: Crosshair | undefined
+  indicators: IndicatorConfig
   bars: Poll<BarsResponse>
   account: Poll<Account>
   bots: Poll<Bot[]>
@@ -80,6 +82,21 @@ export const PANELS: PanelDef[] = [
     order: 20,
     render: (c) => (
       <DetailsPanel symbol={c.symbol} venue={c.venue} data={c.bars.data} hover={c.hover} />
+    ),
+  },
+  {
+    id: 'data-window',
+    slot: 'right',
+    label: 'Data Window',
+    order: 25,
+    render: (c) => (
+      <DataWindowPanel
+        symbol={c.symbol}
+        timeframe={c.timeframe}
+        data={c.bars.data}
+        hover={c.hover}
+        indicators={c.indicators}
+      />
     ),
   },
   {

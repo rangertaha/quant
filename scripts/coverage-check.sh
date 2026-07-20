@@ -16,12 +16,13 @@ tier() {
     store)    echo "100 95"  ;;  # durability and replay
     data)     echo "95 90"   ;;  # catalogue, indicators, query
     script)   echo "95 90"   ;;  # the Rhai host API
-    strategy) echo "95 90"   ;;  # hand-written strategies (script tier)
+    strategy) echo "95 90"   ;;  # plugins/strategy — hand-written strategies (script tier)
     backtest) echo "95 90"   ;;  # the backtest engine (data tier)
-    venues)   echo "85 80"   ;;  # network error paths need fault injection
-    signals)  echo "85 80"   ;;  # http/ws sources are network-bound like venues
+    data_source)   echo "85 80" ;;  # plugins/data_source — network error paths need fault injection
+    signal_source) echo "85 80" ;;  # plugins/signal_source — http/ws sources, network-bound like a venue
+    broker)        echo "85 80" ;;  # plugins/broker — live HMAC broker, network-bound
     server)   echo "90 85"   ;;  # handlers, supervisor, jobs
-    notify)   echo "90 85"   ;;  # a control-plane plugin (server tier)
+    notifier) echo "90 85"   ;;  # plugins/notifier — a control-plane plugin (server tier)
     main)     echo "90 85"   ;;  # the CLI binary
     *)        echo "90 85"   ;;  # default for any new module
   esac
@@ -38,6 +39,11 @@ while read -r file rtot rmiss _rcov _ftot _fmiss _fcov ltot lmiss _rest; do
   [[ "$rtot" =~ ^[0-9]+$ && "$ltot" =~ ^[0-9]+$ ]] || continue
   dir="${file%%/*}"
   [ "$dir" = "$file" ] && dir="main"  # main.rs has no directory
+  # Plugins are graded per KIND, not lumped under one `plugins/` tier — a network
+  # data_source and a hand-written strategy have different coverage expectations.
+  if [ "$dir" = "plugins" ]; then
+    rest="${file#plugins/}"; dir="${rest%%/*}"
+  fi
   LT[$dir]=$(( ${LT[$dir]:-0} + ltot ));  LM[$dir]=$(( ${LM[$dir]:-0} + lmiss ))
   RT[$dir]=$(( ${RT[$dir]:-0} + rtot ));  RM[$dir]=$(( ${RM[$dir]:-0} + rmiss ))
 done <<< "$report"
