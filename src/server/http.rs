@@ -143,6 +143,10 @@ pub fn router(state: Shared) -> Router {
         .route("/indicators", get(list_indicators))
         .route("/indicators/{kind}", get(compute_indicator))
         .route("/events", get(events_sse))
+        // The API reference, from the same embedded spec `quant docs` serves.
+        // Public — a schema is not a secret.
+        .route("/docs", get(crate::server::docs::redoc_page))
+        .route("/openapi.yaml", get(crate::server::docs::openapi_yaml))
         .route("/health", get(|| async { "ok" }))
         .with_state(state)
 }
@@ -1349,6 +1353,16 @@ mod tests {
             bars.is_ok(),
             "bars on an empty catalogue is an empty list, not an error"
         );
+    }
+
+    /// The API reference is public — the spec and viewer need no token, since a
+    /// schema is not a secret.
+    #[tokio::test]
+    async fn docs_and_openapi_are_public() {
+        let page = crate::server::docs::redoc_page().await.into_response();
+        assert_eq!(page.status(), StatusCode::OK);
+        let spec = crate::server::docs::openapi_yaml().await.into_response();
+        assert_eq!(spec.status(), StatusCode::OK);
     }
 
     #[tokio::test]
