@@ -12,6 +12,10 @@ digraph components {
     label="cli"; style=rounded;
     "cli";
   }
+  subgraph cluster_config {
+    label="config"; style=rounded;
+    "config";
+  }
   subgraph cluster_core {
     label="core"; style=rounded;
     "core";
@@ -30,6 +34,7 @@ digraph components {
     "data/query";
     "data/reconcile";
     "data/signals";
+    "data/store";
     "data/udwf";
   }
   subgraph cluster_engine {
@@ -99,12 +104,12 @@ digraph components {
   }
   "server" -> "core" [label="78"];
   "plugins" -> "core" [label="41"];
-  "server" -> "data" [label="20"];
+  "server" -> "data" [label="26"];
   "server" -> "backtest" [label="16"];
   "server" -> "plugins" [label="14"];
   "engine" -> "core" [label="14"];
+  "data" -> "core" [label="11"];
   "server" -> "engine" [label="10"];
-  "data" -> "core" [label="10"];
   "plugins" -> "engine" [label="6"];
   "server" -> "script" [label="4"];
   "backtest" -> "engine" [label="4"];
@@ -115,10 +120,12 @@ digraph components {
   "backtest" -> "core" [label="3"];
   "store" -> "core" [label="2"];
   "script" -> "plugins" [label="2"];
+  "data" -> "config" [label="2"];
   "cli" -> "core" [label="2"];
   "backtest" -> "plugins" [label="2"];
   "tui" -> "top" [label="1"];
   "script" -> "data" [label="1"];
+  "config" -> "core" [label="1"];
   "cli" -> "script" [label="1"];
   "cli" -> "data" [label="1"];
   "cli" -> "backtest" [label="1"];

@@ -33,7 +33,7 @@ pub enum Side {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Bar(Bar),
-    Fill(Fill),
+    Order(Fill),
     Signal(SignalValue),
 }
 
@@ -53,7 +53,7 @@ impl Event {
     pub fn ts(&self) -> DateTime<Utc> {
         match self {
             Event::Bar(b) => b.ts_close,
-            Event::Fill(f) => f.ts,
+            Event::Order(f) => f.ts,
             Event::Signal(s) => s.ts_available,
         }
     }
@@ -70,7 +70,7 @@ impl Event {
     /// Without a defined total order, "deterministic" has no meaning.
     pub fn rank(&self) -> u8 {
         match self {
-            Event::Fill(_) => 0,
+            Event::Order(_) => 0,
             Event::Bar(_) => 1,
             Event::Signal(_) => 2,
         }
@@ -123,7 +123,7 @@ mod tests {
     }
 
     fn fill_at(secs: i64) -> Event {
-        Event::Fill(Fill {
+        Event::Order(Fill {
             ts: t(secs),
             symbol: sym(),
             side: Side::Buy,
@@ -185,7 +185,7 @@ mod tests {
         let mut events = vec![signal(3_600, 3_600), bar_closing_at(3_600), fill_at(3_600)];
         sort_events(&mut events);
 
-        assert!(matches!(events[0], Event::Fill(_)), "position first");
+        assert!(matches!(events[0], Event::Order(_)), "position first");
         assert!(matches!(events[1], Event::Bar(_)), "then the decision");
         assert!(
             matches!(events[2], Event::Signal(_)),

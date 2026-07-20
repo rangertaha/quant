@@ -8,9 +8,10 @@
 > the Infrastructure **`DataSource` adapters** are renamed to `<Vendor>DataSource`
 > (`CoinbaseDataSource`, …), and the event-log **Repository** is now
 > **`EventStore`** (`src/store/log.rs`, was `EventLog`) — matching the cheat-sheet.
-> The remaining moves (past-tense domain events, Repository/port trait extraction,
-> and regrouping modules into layer folders) are staged (see
-> [Migration](#migration)); until each lands, read its mapping as aspirational.
+> The `Event` variants keep short message names (`Bar`, `Order`, `Signal`). The
+> remaining moves (Repository/port **trait** extraction and regrouping modules
+> into **layer folders**) are staged (see [Migration](#migration)); until each
+> lands, read its mapping as aspirational.
 
 ## Why DDD, and why "lite"
 
@@ -65,7 +66,7 @@ flowchart RL
 | **Value Object** | immutable, identity-less, compared by value | `Price`, `Quantity`, `Symbol`, `Bar`, `Venue`, `Timeframe` (the newtypes in `core/types.rs`) |
 | **Entity** | has identity + a lifecycle | `Order` (identity = `ClientOrderId`), `Bot` (identity = `BotId`) |
 | **Aggregate** (+ root) | consistency boundary; outsiders touch only the root | `Portfolio` is the root over its `Position`s — mutate positions *through* the portfolio |
-| **Domain Event** | a fact that happened in the domain | the `Event` stream (`Bar`, `Tick`, `Signal`, `Fill`, `Timer`, `Command`) in `core/event.rs` |
+| **Domain Event** | a fact that happened in the domain | the `Event` stream (`Bar`, `Order`, `Signal`) in `core/event.rs` |
 | **Domain Service** | stateless domain operation that isn't a natural method on one entity | `Allocator` (sleeves), `Sizer` (target → order), `RiskGate` |
 | **Application Service** | orchestrates a use case; no business rules of its own | `Supervisor`, `Runner`, `Commands`, the `Job`s |
 | **Repository** | collection-like access to persisted aggregates; hides storage | `store/log.rs` (event store), `SecretStore` |
@@ -97,7 +98,7 @@ Ports come in two directions; name them for the direction and the role.
 | Port (interface) | undecorated **role noun**, Rust `trait` | `Broker`, not `IBroker` or `BrokerImpl` |
 | Adapter (impl) | `<Vendor><Role>` struct | `CoinbaseBroker` |
 | Value Object | domain noun, newtype | `Price`, `Quantity` |
-| Domain Event | domain fact; prefer **past tense** for *new* events | `OrderFilled` (the `Event` enum keeps its stream-message names) |
+| Domain Event | domain fact; short message name | `Bar`, `Order`, `Signal` |
 | Domain Service | the trading verb/role, kept verbatim | `Sizer`, `Allocator`, `RiskGate` |
 | Application Service | orchestration role | `Supervisor`, `Runner` |
 | Repository | `<Aggregate>Repository` / `...Store` | `EventStore`, `SecretStore` |
