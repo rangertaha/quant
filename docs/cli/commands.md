@@ -149,6 +149,13 @@ Selector flags map 1:1 onto API selectors — `--bots a,b`, `--all`, `--tag`,
 `--venue`, `--status`, `--plugins`, `--jobs`, `--order-ids` — so anything doable
 over HTTP is doable from a shell without a translation table.
 
+### `quant top` ships today
+
+Most of the surface above is the target. **`quant top` is implemented** — a
+live monitor and control surface for a running server: see [top.md](top.md) for
+its flags, interactive keys (select a bot; pause, resume, flatten, kill), and
+read-only `--once`/piped modes.
+
 ### Two worth calling out
 
 **`quant reconcile accept`** is the documented way out of
