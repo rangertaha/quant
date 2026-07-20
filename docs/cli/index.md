@@ -58,7 +58,7 @@ this document. `backfill run --venue` selects the data source: `coinbase`
 klines plus a live feed — the first pure `DataSource`, keyless off the
 `data-api.binance.vision` host). `paper --venue` instead picks the *live* feed
 and accepts `coinbase` or `binance`; Kraken has no websocket adapter yet, so it
-is backfill-only. `venues::stream_trades` is the one place a venue maps to its
+is backfill-only. `data_source::stream_trades` is the one place a venue maps to its
 websocket.
 
 Two divergences from what follows: fetching requires the `run` subcommand

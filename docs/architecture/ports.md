@@ -59,8 +59,8 @@ pub trait SecretStore: Send + Sync { fn get(&self, key: &str) -> Result<Option<S
 > - **`Clock`** is real but returns `DateTime<Utc>`, not `u64` nanos.
 > - **`RiskCheck`** is real, in `src/engine/risk/`.
 > - **`SecretStore`** is a concrete struct (`src/server/secrets.rs`), not a trait.
-> - **`DataSource`** (`src/venues/source.rs`), **`SignalSource`**
->   (`src/core/signal.rs`), and **`Notifier`** (`src/notify/`) now exist — added
+> - **`DataSource`** (`src/plugins/data_source/source.rs`), **`SignalSource`**
+>   (`src/core/signal.rs`), and **`Notifier`** (`src/plugins/notifier/`) now exist — added
 >   in M7. The `DataSource` shape was derived from a second venue (Kraken)
 >   rather than guessed from one, exactly as intended, and there are now **three**
 >   implementations behind it, built through the `for_venue` factory: Coinbase
@@ -69,7 +69,7 @@ pub trait SecretStore: Send + Sync { fn get(&self, key: &str) -> Result<Option<S
 >   market-data hosts). **Binance is the pure-provider case the port was designed
 >   to allow** — a `DataSource` with no `Broker`, wired for backfill and never as
 >   an execution venue. The live feed is dispatched in exactly one place:
->   `venues::stream_trades(venue, symbol, tx)` in `src/venues/mod.rs` maps a
+>   `data_source::stream_trades(venue, symbol, tx)` in `src/plugins/data_source/mod.rs` maps a
 >   `Venue` to its websocket adapter (Coinbase → `coinbase_ws`, Binance →
 >   `binance_ws`, Kraken → refused, no ws adapter yet).
 > - **`Job`** now exists too (`src/server/jobs/`), reachable at `POST /jobs`.

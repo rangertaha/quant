@@ -23,11 +23,13 @@ src/
 
   store/        SQLite: append-only log, projections
   data/         Parquet catalog, DataFusion query, indicators, udwf, signals
-  venues/       adapters: coinbase (REST/ws/broker), kraken (REST), binance (REST/ws, pure DataSource), source (DataSource, for_venue), stream_trades (live-feed dispatcher)
-  notify/       Notifier, severity-routed; webhook sink (M7)
-  signals/      SignalStore wiring, HTTP + channel sources, publish bookkeeping (M7)
+  plugins/      the pluggable adapters, each behind a port:
+    data_source/   coinbase, kraken, binance, massive (REST/ws); source (DataSource, for_venue); stream_trades (live-feed dispatcher)
+    broker/        coinbase (HMAC live broker) — implements the engine::broker port
+    strategy/      the Strategy trait and the built-in sma_cross
+    notifier/      Notifier, severity-routed; webhook sink (M7)
+    signal_source/ HTTP + ws + channel + webhook sources, publish bookkeeping (M7)
   backtest/     the backtest run loop, metrics, parity
-  strategy/     the Strategy trait and the built-in sma_cross
 
   engine/       the fixed core
     clock.rs      TestClock | LiveClock
@@ -41,8 +43,10 @@ src/
     recovery.rs ‡ no replay-on-startup, no instance lock
 
   script/       Rhai host API, bot runtime, sandbox limits
-  server/       axum control plane, supervisor, runner, commands, secrets, jobs/ (M7)
-  main.rs       the quant binary (a single file, not a cli/ module)
+  server/       axum control plane, supervisor, runner, commands, secrets, jobs/, docs
+  cli/          pure CLI logic lifted out of main.rs (arg parsing, formatting, parity replay)
+  main.rs       the quant binary
+  tui.rs        the full-screen terminal monitor
 ```
 
 `engine/` was previously one box holding seven responsibilities — the shape
@@ -64,37 +68,40 @@ one job.
 ```mermaid
 flowchart RL
     CLI["cli · server"] --> ENG["engine · script"]
-    ENG --> IO["store · data · venues"]
+    ENG --> IO["store · data · plugins"]
     IO --> CORE["core"]
 ```
 
 | Layer | May import | May **not** import |
 |---|---|---|
 | `core` | nothing (std + serde only) | everything else |
-| `store` `data` `venues` | `core` | each other, `engine`, `script` |
-| `engine` `script` | `core`, `store`, `data` | `venues`, `server`, `cli` |
+| `store` `data` `plugins` | `core` (plus the `Broker` port, for a broker adapter) | `engine` internals, `server`, `cli` |
+| `engine` `script` | `core`, `store`, `data` | `plugins`, `server`, `cli` |
 | `server` `cli` | anything | — |
 
 Two consequences worth stating, because they are the ones that decay first:
 
-- **`venues` never imports `engine`.** An adapter implements a port and knows
-  nothing about the loop, risk, or sleeves. If a venue module ever needs an
+- **The adapters import only ports, never the engine's internals.** A
+  `data_source` or `strategy` knows nothing of the loop, risk, or sleeves. The
+  one inward reference is a `broker` adapter implementing the `Broker` *port* —
+  which lives in `engine::broker` — so `plugins::broker` imports that trait and
+  nothing else of the engine. If a data-source or strategy module ever needs an
   engine type, the port is wrong.
-- **`engine` never imports `venues`.** It holds `Box<dyn Broker>`, not
+- **`engine` never imports `plugins`.** It holds `Box<dyn Broker>`, not
   `CoinbaseBroker`. This is what lets `SimulatedBroker` substitute cleanly, and
   it is the whole basis of backtest/live parity.
 
 v1 stated no rule and produced a CLI that reached fifteen crates. The rule here
-holds today — `engine` does not import `venues`, `venues` does not import
-`engine` — but **by inspection, not by a check**. The intended guard is a test
-that greps the module tree and fails CI on a violation:
+holds today — `engine` does not import `plugins` — but **by inspection, not by a
+check**. The intended guard is a test that greps the module tree and fails CI on
+a violation:
 
 ```rust
 #[test]  // designed, not yet written
 fn dependencies_point_inward() {
-    assert_no_import("src/core",   &["crate::engine", "crate::store", "crate::venues"]);
-    assert_no_import("src/venues", &["crate::engine", "crate::script"]);
-    assert_no_import("src/engine", &["crate::venues", "crate::server", "crate::cli"]);
+    assert_no_import("src/core",   &["crate::engine", "crate::store", "crate::plugins"]);
+    assert_no_import("src/plugins/data_source", &["crate::engine", "crate::script"]);
+    assert_no_import("src/engine", &["crate::plugins", "crate::server", "crate::cli"]);
 }
 ```
 

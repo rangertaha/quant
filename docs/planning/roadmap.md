@@ -110,10 +110,15 @@ captures ticks, and `src/data/aggregate.rs` does tick→bar. Gaps:
   gate the promotion path needs; `verify-parity` remains the decision gate.
 - `verify-parity` is a **top-level** command taking a tick file, not
   `quant run verify-parity <run-id>`.
-- It currently replays the same script against *itself* rather than diffing
-  against a recorded live decision trace. That catches nondeterminism in the
-  replay path but is weaker than the stated gate.
-- Official-candle reconciliation (`DATA.BAR_MISMATCH`) is unimplemented.
+- The top-level `verify-parity` still replays the recorded ticks against a
+  fresh run of the *same* script (a nondeterminism check). The stronger form the
+  gate calls for — diffing a replay against a **recorded run's** decision trace —
+  now exists as `RunArtifact::verify_replay`, exposed over the API as the
+  `parity` job.
+- Official-candle reconciliation (`DATA.BAR_MISMATCH`) is now built: the
+  `reconcile` engine (`src/data/reconcile.rs`) and the `reconcile` job compare
+  stored bars against the venue's official candles, and a paper session
+  reconciles its aggregated bars against them at the end of the run.
 
 ---
 
@@ -140,7 +145,9 @@ bind-`0.0.0.0`-without-TLS refusal both ship. Gaps:
 
 - **No watched directory and no `POST /bots`.** Bots load only from
   `--bot name=script.rhai:sleeve` at startup; `/bots` is GET-only.
-- **No jobs** — no runner, no `/jobs` route.
+- **Jobs shipped in M7**, not here — a runner plus `POST /jobs` / `GET
+  /jobs/:id`, with `backfill`, `verify`, `reconcile`, `backtest`, `sweep`,
+  `compare`, and `parity` types.
 - **No `quant cmd` client.** Flatten is reachable only by `POST /commands`, so
   the done-criterion's exact invocation does not exist.
 
@@ -156,7 +163,7 @@ Coinbase broker (HMAC), reconciliation on startup, all gates in place.
 **Done when:** one real order executes at minimum size, reconciliation matches
 the venue, and `quant compare <live> <backtest>` runs.
 
-**Not met, deliberately.** `src/venues/coinbase_broker.rs` implements HMAC
+**Not met, deliberately.** `src/plugins/broker/coinbase.rs` implements HMAC
 signing, the four [arming gates](../ops/security.md#arming-gates), balance and
 open-order reads, and `test_credentials()`. Everything up to the last step is
 testable now.
@@ -188,7 +195,7 @@ polls external sources; `serve` persists live publications. See
 
 Delivered:
 
-- **Signals** (`src/core/signal.rs`, `src/signals/`). `SignalValue` carries
+- **Signals** (`src/core/signal.rs`, `src/plugins/signal_source/`). `SignalValue` carries
   `ts_event` and `ts_available`; the constructor refuses a value knowable
   before it happened, so lookahead cannot be built. `SignalStore`
   (`src/data/signals.rs`) records history to Parquet and serves point-in-time
@@ -199,11 +206,11 @@ Delivered:
   `ctx.signal(name)` reads, `ctx.publish(name, value)` writes. The one-bar lag
   lives in `SignalBook::visible_at` (a `<`), and cycles are rejected at
   submission by `SignalGraph`.
-- **Second venue.** Kraken (`src/venues/kraken.rs`), against the extracted
-  `DataSource` port (`src/venues/source.rs`). It stresses the port where
+- **Second venue.** Kraken (`src/plugins/data_source/kraken.rs`), against the extracted
+  `DataSource` port (`src/plugins/data_source/source.rs`). It stresses the port where
   Coinbase could not: `BTC`↔`XBT`, no 6-hour candle, and errors delivered as
   HTTP 200 with an `error` array. `quant backfill run --venue kraken` reaches it.
-- **Third venue.** Binance (`src/venues/binance.rs`, `src/venues/binance_ws.rs`),
+- **Third venue.** Binance (`src/plugins/data_source/binance.rs`, `src/plugins/data_source/binance_ws.rs`),
   the **first pure `DataSource`** — a data provider with no broker, wired for
   backfill and a live trade feed only. It is keyless and geo-unrestricted: the
   `api.binance.com` order host returns HTTP 451 from restricted regions, but the
@@ -211,15 +218,15 @@ Delivered:
   `data-stream.binance.vision` (live trades) do not. It offers a 6-hour candle
   like Coinbase, translates `BTC-USD` → `BTCUSDT`, and is reached with
   `quant backfill run --venue binance` and `quant paper --venue binance`. The
-  live feed is dispatched by `venues::stream_trades` (`src/venues/mod.rs`), the
+  live feed is dispatched by `data_source::stream_trades` (`src/plugins/data_source/mod.rs`), the
   one place a venue maps to its websocket (Coinbase, Binance; Kraken has none yet).
-- **Notifiers** (`src/notify/`). `Notifier` routes by `Severity`
+- **Notifiers** (`src/plugins/notifier/`). `Notifier` routes by `Severity`
   (`src/core/status.rs`), derived from the status code — never string matching.
   `NotificationBus` drops on a full bounded queue rather than blocking the loop.
 - **External sources from deploy config.** A TOML file per source
   (`SignalSourceConfig`, `deny_unknown_fields`) declares a generic HTTP feed;
   `HttpSignalSource` polls it on its own task and hands values to a
-  `ChannelSignalSource` (`src/signals/channel.rs`) — the sync/async bridge the
+  `ChannelSignalSource` (`src/plugins/signal_source/channel.rs`) — the sync/async bridge the
   design calls for, mirroring `coinbase_ws`. `quant serve --signal-source
   <file.toml>` registers the spec, spawns the producer, and the runner ingests
   it each loop. Example: `strategies/signals/funding_rate.toml`.
@@ -237,7 +244,7 @@ Delivered:
   CLI does — `sweep` grid-searches the built-in strategy's periods and ranks the
   results by Sharpe, one catalogue read and one cost model so only the parameter
   pair varies between rows.
-- **Websocket signal source** (`src/signals/ws.rs`). The push counterpart to
+- **Websocket signal source** (`src/plugins/signal_source/ws.rs`). The push counterpart to
   `HttpSignalSource`: a config-declared `WsSignalSource` holds a socket open,
   optionally sends a subscribe frame, filters by a message discriminator, and
   pulls each value out at a dot path — reusing the one `extract` the HTTP source
@@ -251,7 +258,7 @@ Delivered:
   (`src/server/runs.rs`) under `<data_dir>/runs/<id>/` and returns its id, so a
   run submitted over `POST /jobs` is then renderable at the dashboard's
   `GET /runs/:id` — the same artifact shape a paper or live run produces.
-- **Webhook signal source** (`src/signals/webhook.rs`). The third transport:
+- **Webhook signal source** (`src/plugins/signal_source/webhook.rs`). The third transport:
   values arrive by authenticated `POST /signals/:name` rather than being pulled.
   The handler parses a `{value, ts_event?}` body into a signal value — a wrong
   type or a future `ts_event` is a reported `DATA.BAD_SIGNAL`, not a silent drop,
