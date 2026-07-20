@@ -22,7 +22,9 @@ use crate::backtest::{run as run_backtest, BacktestConfig, Metrics};
 use crate::core::{Bar, Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use crate::data::Catalog;
 use crate::engine::{FillConfig, GateLimits, SizerConfig};
-use crate::server::jobs::data::{parse_date, parse_symbol, parse_timeframe, parse_venue, required_str};
+use crate::server::jobs::data::{
+    parse_date, parse_symbol, parse_timeframe, parse_venue, required_str,
+};
 use crate::server::jobs::{Job, JobCtx, JobOutcome};
 use crate::server::runs::{RunArtifact, RunStore};
 use crate::strategy::{SmaCross, Strategy};

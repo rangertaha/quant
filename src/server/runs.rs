@@ -792,8 +792,14 @@ mod tests {
     fn a_run_matching_its_replay_is_identical() {
         let mut run = artifact("paper", RunKind::Paper, 1_000);
         run.decisions = vec![
-            DecisionPoint { ts: t(1_000), target: 1.0 },
-            DecisionPoint { ts: t(2_000), target: 0.0 },
+            DecisionPoint {
+                ts: t(1_000),
+                target: 1.0,
+            },
+            DecisionPoint {
+                ts: t(2_000),
+                target: 0.0,
+            },
         ];
         let replay = run.decision_trace(); // same trace
         let report = run.verify_replay(&replay);
@@ -807,20 +813,36 @@ mod tests {
     fn a_replay_that_decided_differently_diverges() {
         let mut run = artifact("live", RunKind::Live, 1_000);
         run.decisions = vec![
-            DecisionPoint { ts: t(1_000), target: 1.0 },
-            DecisionPoint { ts: t(2_000), target: 1.0 },
+            DecisionPoint {
+                ts: t(1_000),
+                target: 1.0,
+            },
+            DecisionPoint {
+                ts: t(2_000),
+                target: 1.0,
+            },
         ];
         // The replay flattened at the second bar where the run stayed long.
         let replay = vec![
-            crate::backtest::Decision { bar_close: t(1_000), target: 1.0 },
-            crate::backtest::Decision { bar_close: t(2_000), target: 0.0 },
+            crate::backtest::Decision {
+                bar_close: t(1_000),
+                target: 1.0,
+            },
+            crate::backtest::Decision {
+                bar_close: t(2_000),
+                target: 0.0,
+            },
         ];
         let report = run.verify_replay(&replay);
         assert!(!report.is_identical());
         assert_eq!(report.divergences.len(), 1);
         assert_eq!(report.divergences[0].index, 1);
         assert_eq!(report.divergences[0].live, Some(1.0), "the run held");
-        assert_eq!(report.divergences[0].replay, Some(0.0), "the replay flattened");
+        assert_eq!(
+            report.divergences[0].replay,
+            Some(0.0),
+            "the replay flattened"
+        );
     }
 
     /// **A real backtest maps into an artifact** — equity timestamped by the
