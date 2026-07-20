@@ -9,7 +9,6 @@ import { useAlerts } from './lib/alerts'
 import { useTheme } from './lib/useTheme'
 import {
   DEFAULT_CHART_SETTINGS,
-  DEFAULT_INDICATORS,
   DEFAULT_TOGGLES,
   type ChartSettings,
   type ChartType,
@@ -34,9 +33,17 @@ import { ReplayBar } from './components/tv/ReplayBar'
 import { ChartSettingsModal } from './components/tv/ChartSettingsModal'
 import { CommandPalette } from './components/tv/CommandPalette'
 import { SettingsModal } from './components/SettingsModal'
+import { ChartPane } from './components/ChartPane'
 import { panelsForSlot, type PanelContext } from './lib/panelRegistry'
 import { defaultParams, indicatorById } from './lib/indicatorRegistry'
 import type { CommandContext } from './lib/commandRegistry'
+import {
+  fitPanes,
+  layoutById,
+  makePane,
+  type LayoutId,
+  type PaneState,
+} from './lib/layouts'
 import type { Timeframe, Venue } from './types'
 
 const WATCH_KEY = 'quant.watchlist'
@@ -68,18 +75,44 @@ function loadDrawings(): Record<string, Drawing[]> {
   }
 }
 
+const LAYOUT_KEY = 'quant.layout'
+
+// Restore the saved multi-chart arrangement (grid + panes + active slot). The
+// active pane's editable state also seeds the App-level chart vars below, so a
+// reload comes back to the same charts.
+function bootLayout(): { layout: LayoutId; activeIndex: number; panes: PaneState[]; active: PaneState } {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? 'null')
+    if (raw && Array.isArray(raw.panes) && raw.panes.length) {
+      const ai = raw.activeIndex >= 0 && raw.activeIndex < raw.panes.length ? raw.activeIndex : 0
+      return { layout: raw.layout, activeIndex: ai, panes: raw.panes, active: raw.panes[ai] }
+    }
+  } catch {
+    /* fall through to defaults */
+  }
+  const p = makePane(loadWatch()[0] ?? 'BTC-USD', 'coinbase')
+  return { layout: '1', activeIndex: 0, panes: [p], active: p }
+}
+
 export default function App() {
+  const boot = bootLayout()
   const [connection, setConnection] = useState<Connection>(loadConnection)
   const [modal, setModal] = useState<
     'settings' | 'search' | 'indicators' | 'command' | 'chartSettings' | null
   >(null)
 
   const [watch, setWatch] = useState<string[]>(loadWatch)
-  const [symbol, setSymbol] = useState(watch[0] ?? 'BTC-USD')
-  const [timeframe, setTimeframe] = useState<Timeframe>('1h')
-  const [venue, setVenue] = useState<Venue>('coinbase')
-  const [chartType, setChartType] = useState<ChartType>('candles')
-  const [indicators, setIndicators] = useState<IndicatorConfig>(DEFAULT_INDICATORS)
+  // The App-level chart vars ARE the active pane's editable state; secondary
+  // panes live in `panes` and are rendered by ChartPane. On activating another
+  // pane, these swap (see activatePane).
+  const [layout, setLayout] = useState<LayoutId>(boot.layout)
+  const [panes, setPanes] = useState<PaneState[]>(boot.panes)
+  const [activeIndex, setActiveIndex] = useState(boot.activeIndex)
+  const [symbol, setSymbol] = useState(boot.active.symbol)
+  const [timeframe, setTimeframe] = useState<Timeframe>(boot.active.timeframe)
+  const [venue, setVenue] = useState<Venue>(boot.active.venue)
+  const [chartType, setChartType] = useState<ChartType>(boot.active.chartType)
+  const [indicators, setIndicators] = useState<IndicatorConfig>(boot.active.indicators)
   const [tool, setTool] = useState<DrawTool>('cursor')
   const [selectedDrawing, setSelectedDrawing] = useState<string | null>(null)
   const [drawings, setDrawings] = useState<Record<string, Drawing[]>>(loadDrawings)
@@ -92,7 +125,7 @@ export default function App() {
     }
   })
   const [hover, setHover] = useState<Crosshair>()
-  const [range, setRange] = useState<Range>('All')
+  const [range, setRange] = useState<Range>(boot.active.range)
   const [rightTab, setRightTab] = useState('watch')
   // Recompute the lower bound only when the range changes (stamps "now" then).
   const from = useMemo(() => rangeToFrom(range), [range])
@@ -103,6 +136,48 @@ export default function App() {
   // Go-to-date target (unix seconds); the chart scrolls to it when it changes.
   const [goToTime, setGoToTime] = useState<number | null>(null)
   const goToDate = (d: string) => setGoToTime(Math.floor(new Date(`${d}T00:00:00Z`).getTime() / 1000))
+
+  // The active pane's editable state, packed from the App-level chart vars.
+  const activePane = (): PaneState => ({
+    ...panes[activeIndex],
+    symbol,
+    timeframe,
+    venue,
+    chartType,
+    indicators,
+    range,
+  })
+  // Load a pane's state into the App-level chart vars (making it active).
+  const loadPane = (p: PaneState) => {
+    setSymbol(p.symbol)
+    setTimeframe(p.timeframe)
+    setVenue(p.venue)
+    setChartType(p.chartType)
+    setIndicators(p.indicators)
+    setRange(p.range)
+  }
+  // Click a grid pane → snapshot the current active pane, make the clicked one
+  // active, and load its state into the toolbar-driven vars.
+  const activatePane = (k: number) => {
+    if (k === activeIndex) return
+    const snap = activePane()
+    setPanes((ps) => ps.map((p, i) => (i === activeIndex ? snap : p)))
+    setActiveIndex(k)
+    loadPane(panes[k])
+    setReplay(null)
+  }
+  // Switch the grid layout, growing/shrinking the pane list to fit.
+  const changeLayout = (id: LayoutId) => {
+    const cells = layoutById(id).cells
+    const base = panes.map((p, i) => (i === activeIndex ? activePane() : p))
+    const fitted = fitPanes(base, cells)
+    setPanes(fitted)
+    setLayout(id)
+    if (activeIndex >= cells) {
+      setActiveIndex(0)
+      loadPane(fitted[0])
+    }
+  }
 
   const theme = useTheme()
   const client = useMemo(() => new QuantClient(connection), [connection])
@@ -118,6 +193,17 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('quant.chartSettings', JSON.stringify(chartSettings))
   }, [chartSettings])
+
+  // Persist the whole workspace (grid + panes, with the active pane's live vars
+  // folded in) so a reload restores the same charts.
+  useEffect(() => {
+    const snap = panes.map((p, i) =>
+      i === activeIndex
+        ? { ...p, symbol, timeframe, venue, chartType, indicators, range }
+        : p,
+    )
+    localStorage.setItem(LAYOUT_KEY, JSON.stringify({ layout, activeIndex, panes: snap }))
+  }, [layout, activeIndex, panes, symbol, timeframe, venue, chartType, indicators, range])
 
   // Undo/redo history for drawings — snapshots of the whole per-symbol map.
   // Kept in refs so undo/redo are stable and don't re-subscribe the hotkey.
@@ -349,61 +435,95 @@ export default function App() {
         connected={connected}
         replayActive={!!replay}
         onToggleReplay={toggleReplay}
+        layout={layout}
+        onLayout={changeLayout}
       />
 
       <div className="tv-body">
         <ToolRail tool={tool} onTool={setTool} toggles={toggles} onToggle={onToggle} />
 
         <div className="tv-center">
-          <div className="tv-chart-area">
-            <ChartLegend
-              symbol={symbol}
-              timeframe={timeframe}
-              venue={venue}
-              data={shownData}
-              hover={hover}
-            />
-            {bars.error && <div className="chart-err-banner">{bars.error.message}</div>}
-            <Chart
-              bars={shownBars}
-              chartType={chartType}
-              indicators={indicators}
-              tool={tool}
-              onToolChange={setTool}
-              drawings={symDrawings}
-              onDrawings={setSymDrawings}
-              toggles={toggles}
-              settings={chartSettings}
-              palette={theme.palette}
-              onCrosshair={setHover}
-              onSelect={setSelectedDrawing}
-              onOpenChartSettings={() => setModal('chartSettings')}
-              onCreateAlert={(price) => {
-                const last = shownBars.at(-1)?.close
-                alerts.add(symbol, price, last != null && price < last ? 'below' : 'above')
-                setRightTab('alerts')
-              }}
-              goToTime={goToTime}
-            />
-            {selDrawing && (
-              <DrawStyleBar
-                drawing={selDrawing}
-                onChange={patchDrawing}
-                onDelete={deleteSelected}
-                onClose={() => setSelectedDrawing(null)}
-              />
-            )}
-            {replay && (
-              <ReplayBar
-                index={replay.i}
-                total={allBars.length}
-                playing={replay.playing}
-                speed={replay.speed}
-                onPlayPause={() => setReplay((r) => (r ? { ...r, playing: !r.playing } : r))}
-                onStep={stepReplay}
-                onSpeed={(s) => setReplay((r) => (r ? { ...r, speed: s } : r))}
-                onExit={() => setReplay(null)}
-              />
+          <div
+            className="chart-grid"
+            style={{
+              gridTemplateColumns: layoutById(layout).cols,
+              gridTemplateRows: layoutById(layout).rows,
+            }}
+          >
+            {panes.map((p, k) =>
+              k === activeIndex ? (
+                <div key={p.id} className="pane active tv-chart-area">
+                  <ChartLegend
+                    symbol={symbol}
+                    timeframe={timeframe}
+                    venue={venue}
+                    data={shownData}
+                    hover={hover}
+                  />
+                  {bars.error && <div className="chart-err-banner">{bars.error.message}</div>}
+                  <Chart
+                    bars={shownBars}
+                    chartType={chartType}
+                    indicators={indicators}
+                    tool={tool}
+                    onToolChange={setTool}
+                    drawings={symDrawings}
+                    onDrawings={setSymDrawings}
+                    toggles={toggles}
+                    settings={chartSettings}
+                    palette={theme.palette}
+                    onCrosshair={setHover}
+                    onSelect={setSelectedDrawing}
+                    onOpenChartSettings={() => setModal('chartSettings')}
+                    onCreateAlert={(price) => {
+                      const last = shownBars.at(-1)?.close
+                      alerts.add(symbol, price, last != null && price < last ? 'below' : 'above')
+                      setRightTab('alerts')
+                    }}
+                    goToTime={goToTime}
+                  />
+                  {selDrawing && (
+                    <DrawStyleBar
+                      drawing={selDrawing}
+                      onChange={patchDrawing}
+                      onDelete={deleteSelected}
+                      onClose={() => setSelectedDrawing(null)}
+                    />
+                  )}
+                  {replay && (
+                    <ReplayBar
+                      index={replay.i}
+                      total={allBars.length}
+                      playing={replay.playing}
+                      speed={replay.speed}
+                      onPlayPause={() => setReplay((r) => (r ? { ...r, playing: !r.playing } : r))}
+                      onStep={stepReplay}
+                      onSpeed={(s) => setReplay((r) => (r ? { ...r, speed: s } : r))}
+                      onExit={() => setReplay(null)}
+                    />
+                  )}
+                </div>
+              ) : (
+                <ChartPane
+                  key={p.id}
+                  pane={p}
+                  active={false}
+                  client={client}
+                  palette={theme.palette}
+                  tool={tool}
+                  onToolChange={setTool}
+                  toggles={toggles}
+                  settings={chartSettings}
+                  drawings={drawings[p.symbol] ?? []}
+                  onDrawings={(d) => setDrawings((m) => ({ ...m, [p.symbol]: d }))}
+                  onActivate={() => activatePane(k)}
+                  onOpenChartSettings={() => setModal('chartSettings')}
+                  onCreateAlert={(price) => {
+                    alerts.add(p.symbol, price, 'above')
+                    setRightTab('alerts')
+                  }}
+                />
+              ),
             )}
           </div>
 

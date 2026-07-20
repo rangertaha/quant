@@ -1,6 +1,8 @@
 import { TIMEFRAMES, VENUES, type Timeframe, type Venue } from '../../types'
 import type { ChartType } from '../../lib/chartConfig'
 import { toolbarChartTypes } from '../../lib/chartTypeRegistry'
+import { LayoutMenu } from './LayoutMenu'
+import type { LayoutId } from '../../lib/layouts'
 
 interface Props {
   symbol: string
@@ -17,6 +19,8 @@ interface Props {
   connected: boolean | undefined
   replayActive: boolean
   onToggleReplay: () => void
+  layout: LayoutId
+  onLayout: (id: LayoutId) => void
 }
 
 export function TopToolbar(props: Props) {
@@ -35,6 +39,8 @@ export function TopToolbar(props: Props) {
     connected,
     replayActive,
     onToggleReplay,
+    layout,
+    onLayout,
   } = props
 
   return (
@@ -109,6 +115,8 @@ export function TopToolbar(props: Props) {
       </select>
 
       <div className="tb-spacer" />
+
+      <LayoutMenu layout={layout} onLayout={onLayout} />
 
       <button className="tb-icon" onClick={onRefresh} title="Refresh">
         ⟳
