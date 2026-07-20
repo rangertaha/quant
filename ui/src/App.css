@@ -215,32 +215,107 @@
   flex: 1;
   min-width: 0;
 }
-.watch-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
+/* Grouped watchlist: Symbol / Last / Chg / Chg% columns. A shared grid
+   template keeps the header row and every data row aligned. */
+.watch-cols,
+.watch-row {
+  display: grid;
+  grid-template-columns: 1fr 72px 60px 62px;
+  align-items: center;
+  column-gap: 6px;
+}
+.watch-cols {
+  padding: 4px 12px;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+}
+.watch-groups {
   overflow-y: auto;
 }
-.watch-item {
+.watch-group-header {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  padding: 7px 12px;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 12px;
+  background: var(--bg-2);
+  border: none;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
   cursor: pointer;
+  text-align: left;
+}
+.watch-group-header:hover {
+  color: var(--text);
+}
+.wg-caret {
+  width: 10px;
+}
+.wg-label {
+  flex: 1;
+}
+.wg-count {
+  opacity: 0.7;
+}
+.watch-row {
+  position: relative;
+  padding: 6px 12px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.watch-row:hover {
+  background: var(--bg-3);
+}
+.watch-row.active {
+  background: var(--bg-3);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.wl-sym {
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.watch-item:hover {
-  background: var(--bg-3);
+.wl-last {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
-.watch-item.active {
-  background: var(--bg-3);
-  border-left: 2px solid var(--accent);
+.wl-chg,
+.wl-pct {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+.wl-chg.up,
+.wl-pct.up {
+  color: var(--up);
+}
+.wl-chg.down,
+.wl-pct.down {
+  color: var(--down);
 }
 .watch-remove {
-  background: none;
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: var(--bg-3);
   border: none;
   color: var(--text-muted);
-  font-size: 15px;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 4px;
+  opacity: 0;
+  cursor: pointer;
+}
+.watch-row:hover .watch-remove {
+  opacity: 1;
 }
 .watch-remove:hover {
   color: var(--down);
@@ -1058,4 +1133,74 @@
 .swatch-hex {
   color: var(--text-muted);
   font-size: 11px;
+}
+
+/* On-chart OHLC legend (TradingView-style overlay) */
+.chart-legend {
+  position: absolute;
+  top: 8px;
+  left: 12px;
+  z-index: 4;
+  pointer-events: none;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.legend-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.legend-symbol {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--text);
+}
+.legend-meta {
+  color: var(--text-muted);
+}
+.legend-ohlc {
+  display: flex;
+  gap: 10px;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.legend-ohlc.up {
+  color: var(--up);
+}
+.legend-ohlc.down {
+  color: var(--down);
+}
+.legend-ohlc .chg-up {
+  color: var(--up);
+}
+.legend-ohlc .chg-down {
+  color: var(--down);
+}
+
+/* Bottom timeframe-range bar (TradingView-style) */
+.range-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  background: var(--bg-2);
+  border-top: 1px solid var(--border);
+}
+.range-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  padding: 3px 9px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.range-btn:hover {
+  background: var(--bg-3);
+  color: var(--text);
+}
+.range-btn.active {
+  background: var(--accent);
+  color: #fff;
 }

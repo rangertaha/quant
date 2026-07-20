@@ -3,6 +3,7 @@ import './App.css'
 import { QuantClient } from './lib/api'
 import { loadConnection, saveConnection, type Connection } from './lib/settings'
 import { usePolling } from './lib/usePolling'
+import { useQuotes } from './lib/useQuotes'
 import { useTheme } from './lib/useTheme'
 import {
   DEFAULT_INDICATORS,
@@ -18,6 +19,8 @@ import { Tabs } from './components/tv/Tabs'
 import { SymbolSearch } from './components/tv/SymbolSearch'
 import { IndicatorMenu } from './components/tv/IndicatorMenu'
 import { DetailsPanel } from './components/tv/DetailsPanel'
+import { ChartLegend } from './components/tv/ChartLegend'
+import { RangeBar, rangeToFrom, type Range } from './components/tv/RangeBar'
 import { Watchlist } from './components/Watchlist'
 import { AccountPanel } from './components/AccountPanel'
 import { OrderPanel } from './components/OrderPanel'
@@ -55,6 +58,9 @@ export default function App() {
   const [indicators, setIndicators] = useState<IndicatorConfig>(DEFAULT_INDICATORS)
   const [tool, setTool] = useState<DrawTool>('cursor')
   const [hover, setHover] = useState<Crosshair>()
+  const [range, setRange] = useState<Range>('All')
+  // Recompute the lower bound only when the range changes (stamps "now" then).
+  const from = useMemo(() => rangeToFrom(range), [range])
   const [bottomOpen, setBottomOpen] = useState(true)
 
   const theme = useTheme()
@@ -69,12 +75,14 @@ export default function App() {
     setConnection(loadConnection())
   }
 
-  const bars = usePolling(() => client.bars(symbol, timeframe, venue), 15_000, [
+  const bars = usePolling(() => client.bars(symbol, timeframe, venue, from), 15_000, [
     connection.baseUrl,
     symbol,
     timeframe,
     venue,
+    from,
   ])
+  const quotes = useQuotes(client, watch, venue)
   const account = usePolling(() => client.account(), 10_000, [connection.baseUrl, connection.token])
   const bots = usePolling(() => client.bots(), 10_000, [connection.baseUrl, connection.token])
   const runs = usePolling(() => client.runs(), 30_000, [connection.baseUrl])
@@ -120,6 +128,13 @@ export default function App() {
 
         <div className="tv-center">
           <div className="tv-chart-area">
+            <ChartLegend
+              symbol={symbol}
+              timeframe={timeframe}
+              venue={venue}
+              data={bars.data}
+              hover={hover}
+            />
             {bars.error && <div className="chart-err-banner">{bars.error.message}</div>}
             <Chart
               bars={bars.data?.bars ?? []}
@@ -130,6 +145,8 @@ export default function App() {
               onCrosshair={setHover}
             />
           </div>
+
+          <RangeBar range={range} onRange={setRange} />
 
           <div className={`tv-bottom ${bottomOpen ? '' : 'collapsed'}`}>
             <div className="bottom-bar">
@@ -160,6 +177,7 @@ export default function App() {
                   <Watchlist
                     symbols={watch}
                     active={symbol}
+                    quotes={quotes}
                     onSelect={setSymbol}
                     onAdd={addSymbol}
                     onRemove={removeSymbol}

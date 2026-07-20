@@ -34,6 +34,13 @@ tradingview.com/chart and have all the same features**, plus our custom features
 > roadmap, not a single build. Tracked incrementally below.
 
 ### 1a. Match the TradingView chart *layout/look* (near-term)
+Done: left tool rail, top toolbar (symbol search/tf/chart-type/indicators), right
+tabbed panel, bottom tabs, dark theme, **on-chart OHLC legend** (follows crosshair),
+**bottom timeframe-range bar** (1D…All, wired to /bars `from`), **grouped watchlist**
+(CRYPTO/STOCKS/INDICES/FX sections via `watchGroups.ts` registry, collapsible, with
+Last/Chg/Chg% columns fed by `useQuotes` daily-bar quotes). Remaining: far-right
+icon strip, details card polish.
+Original plan:
 - Left vertical drawing-tool rail; top toolbar (symbol search modal, timeframe
   dropdown, chart-type toggle cand/line/area/bars, indicators button, settings,
   fullscreen); right panel with tabbed Watchlist / Details / (custom) Bots;

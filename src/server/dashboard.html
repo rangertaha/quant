@@ -50,6 +50,15 @@
     font-size: 11px; text-transform: uppercase; letter-spacing: .05em;
     padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted);
   }
+  /* A live run streams: tint the badge and pulse a dot so it reads as active. */
+  .kind.live { color: var(--up); border-color: var(--up); }
+  .kind.live::before {
+    content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--up); margin-right: 6px; vertical-align: middle;
+    animation: pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
+  @media (prefers-reduced-motion: reduce) { .kind.live::before { animation: none; } }
   main { padding: 16px; display: grid; gap: 16px; grid-template-columns: 1fr; max-width: 1200px; margin: 0 auto; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
   .card h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; }
@@ -79,7 +88,7 @@
 
   <main>
     <div id="emptyState" class="empty" hidden>
-      No runs yet. Produce one — e.g. <code>quant backtest BTC-USD --bot strategies/btc_sma.rhai</code> — then reload.
+      No runs yet. Produce one — e.g. <code>quant test BTC-USD --bot strategies/btc_sma.rhai</code> — then reload.
     </div>
 
     <div class="card" id="priceCard" hidden>
@@ -249,11 +258,16 @@ function timeAxis(ctx, t0, t1, x, baseY, w) {
   ctx.fillStyle = css("--muted"); ctx.font = "11px ui-sans-serif, system-ui";
   ctx.textBaseline = "top";
   const ticks = 4;
+  const span = t1 - t0;
+  // Sub-day spans (intraday / live 1m runs) label the clock; wider spans the
+  // date — otherwise every tick on a live run reads the same YYYY-MM-DD.
+  const fmt = span < 2 * 86400
+    ? (t) => new Date(t * 1000).toISOString().slice(11, 16)  // HH:MM (UTC)
+    : (t) => new Date(t * 1000).toISOString().slice(0, 10);  // YYYY-MM-DD
   for (let i = 0; i <= ticks; i++) {
-    const t = t0 + (i / ticks) * (t1 - t0);
-    const label = new Date(t * 1000).toISOString().slice(0, 10);
+    const t = t0 + (i / ticks) * span;
     ctx.textAlign = i === 0 ? "left" : i === ticks ? "right" : "center";
-    ctx.fillText(label, Math.min(Math.max(x(t), 2), w - 2), baseY + 5);
+    ctx.fillText(fmt(t), Math.min(Math.max(x(t), 2), w - 2), baseY + 5);
   }
 }
 
@@ -291,6 +305,7 @@ async function selectRun(id) {
 
   $("priceCard").hidden = $("equityCard").hidden = $("metricsCard").hidden = false;
   $("kind").hidden = false; $("kind").textContent = artifact.kind;
+  $("kind").className = "kind" + (artifact.kind === "live" ? " live" : "");
   $("priceTitle").textContent = artifact.symbol + " · " + artifact.timeframe;
   $("equity").textContent = fmtMoney(artifact.ending_equity);
   const ret = $("return");
