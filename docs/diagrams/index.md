@@ -48,6 +48,15 @@ A planned `knowledge_store` kind (SurrealDB) is drawn dashed/amber.
 
 ![Plugins by kind](05-plugins.svg)
 
+## 7 · Data platform — one envelope, the right store per shape
+
+Heterogeneous sources (prices, news, pages, images) land in one dimensional
+envelope (the InfluxDB measurement/tags/fields model), then route to the store
+that fits: Parquet+DataFusion for time-series, SurrealDB for entities/news/RAG,
+an object store for blobs. See [planning/data-platform.md](../planning/data-platform.md).
+
+![Data platform](07-data-platform.svg)
+
 ## 6 · Source tree — nested folders
 
 Where the code lives: one Rust crate of modules (`src/…`, `plugins/<kind>/…`)

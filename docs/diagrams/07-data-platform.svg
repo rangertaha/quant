@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" role="img" aria-label="Data platform: heterogeneous sources land in one dimensional envelope, routed to the right store per shape.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#ffffff}
+      .box{fill:#f2f5f9;stroke:#d5dbe4;stroke-width:1.5}
+      .built{fill:#eaf1f8;stroke:#9dbfe0;stroke-width:1.5}
+      .env{fill:#eef2f7;stroke:#8aa9c8;stroke-width:1.5}
+      .planned{fill:#f6efe2;stroke:#b7791f;stroke-width:1.5;stroke-dasharray:5 4}
+      .tag{fill:#b7791f;font-size:8.5px;font-weight:700;letter-spacing:.6px}
+      .name{fill:#1b2330;font-size:13px;font-weight:600}
+      .sub{fill:#5b6675;font-size:10px}
+      .mono{fill:#3b6ea5;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .eyebrow{fill:#3b6ea5;font-size:11px;font-weight:700;letter-spacing:1.2px}
+      .title{fill:#1b2330;font-size:21px;font-weight:700}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .flow{fill:#3b6ea5;font-size:10px;font-weight:600}
+      .layerlbl{fill:#8792a2;font-size:10px;font-weight:700;letter-spacing:1px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0f141b}.box{fill:#161d27;stroke:#26303d}.built{fill:#14202e;stroke:#3a5878}
+        .env{fill:#141c26;stroke:#3a5878}.planned{fill:#241f16;stroke:#e0b25a}.tag{fill:#e0b25a}
+        .name{fill:#e6eaf0}.sub{fill:#93a0b2}.mono{fill:#6ea3d8}.eyebrow{fill:#6ea3d8}.title{fill:#e6eaf0}
+        .lead{fill:#93a0b2}.flow{fill:#6ea3d8}.layerlbl{fill:#6b7787}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="470"/>
+  <text class="eyebrow" x="32" y="38">SYSTEM ▸ DATA PLATFORM · DESIGN</text>
+  <text class="title" x="32" y="66">One envelope, the right store per shape</text>
+  <text class="lead" x="32" y="88">Heterogeneous sources land in one dimensional envelope (the InfluxDB model), then route to the store that fits.</text>
+
+  <!-- Sources (left) -->
+  <text class="layerlbl" x="48" y="136">SOURCES</text>
+  <rect class="box" x="32" y="150" width="196" height="52" rx="8"/>
+  <text class="name" x="130" y="172" text-anchor="middle">Data sources · brokers</text>
+  <text class="sub"  x="130" y="188" text-anchor="middle">prices · quotes (many venues)</text>
+  <rect class="box" x="32" y="218" width="196" height="52" rx="8"/>
+  <text class="name" x="130" y="248" text-anchor="middle">News headlines</text>
+  <rect class="box" x="32" y="286" width="196" height="52" rx="8"/>
+  <text class="name" x="130" y="316" text-anchor="middle">Web pages</text>
+  <rect class="box" x="32" y="354" width="196" height="52" rx="8"/>
+  <text class="name" x="130" y="384" text-anchor="middle">Images</text>
+
+  <!-- Dimensional envelope (center) -->
+  <rect class="env" x="286" y="150" width="196" height="256" rx="10"/>
+  <text class="name" x="384" y="176" text-anchor="middle">Dimensional envelope</text>
+  <text class="mono" x="384" y="200" text-anchor="middle">measurement</text>
+  <text class="mono" x="384" y="216" text-anchor="middle">tags (dimensions)</text>
+  <text class="mono" x="384" y="232" text-anchor="middle">fields · timestamp</text>
+  <text class="sub"  x="384" y="262" text-anchor="middle">InfluxDB line-protocol model</text>
+  <text class="sub"  x="384" y="292" text-anchor="middle">source · broker · asset</text>
+  <text class="sub"  x="384" y="308" text-anchor="middle">asset_type · kind · ts</text>
+  <text class="sub"  x="384" y="338" text-anchor="middle">payload inline —</text>
+  <text class="mono" x="384" y="356" text-anchor="middle">or blob_ref = s3://…</text>
+
+  <!-- Stores (right) -->
+  <text class="layerlbl" x="560" y="136">STORES — RIGHT ONE PER SHAPE</text>
+  <rect class="built" x="560" y="150" width="368" height="70" rx="9"/>
+  <text class="name" x="744" y="178" text-anchor="middle">Parquet + DataFusion</text>
+  <text class="sub"  x="744" y="196" text-anchor="middle">dimensional time-series · SQL</text>
+  <text class="sub"  x="744" y="211" text-anchor="middle">same foundation as InfluxDB 3</text>
+
+  <rect class="planned" x="560" y="236" width="368" height="70" rx="9"/>
+  <text class="tag"  x="918" y="252" text-anchor="end">PLANNED</text>
+  <text class="name" x="744" y="266" text-anchor="middle">SurrealDB</text>
+  <text class="sub"  x="744" y="284" text-anchor="middle">entities · relations · documents</text>
+  <text class="sub"  x="744" y="299" text-anchor="middle">news · vectors (RAG)</text>
+
+  <rect class="planned" x="560" y="322" width="368" height="70" rx="9"/>
+  <text class="tag"  x="918" y="338" text-anchor="end">PLANNED</text>
+  <text class="name" x="744" y="352" text-anchor="middle">Object store — local · S3 · GCS</text>
+  <text class="sub"  x="744" y="370" text-anchor="middle">shared port: DataFusion (Parquet) + any plugin</text>
+  <text class="sub"  x="744" y="385" text-anchor="middle">one backend · key prefixes · pages · images · exports</text>
+
+  <!-- Sources → envelope (straight horizontal) -->
+  <line class="arrow" x1="228" y1="176" x2="284" y2="176"/>
+  <line class="arrow" x1="228" y1="244" x2="284" y2="244"/>
+  <line class="arrow" x1="228" y1="312" x2="284" y2="312"/>
+  <line class="arrow" x1="228" y1="380" x2="284" y2="380"/>
+
+  <!-- Envelope → stores (straight horizontal), routed by kind -->
+  <line class="arrow" x1="482" y1="185" x2="558" y2="185"/>
+  <text class="flow"  x="520" y="177" text-anchor="middle">prices</text>
+  <line class="arrow" x1="482" y1="271" x2="558" y2="271"/>
+  <text class="flow"  x="520" y="263" text-anchor="middle">entities · news</text>
+  <line class="arrow" x1="482" y1="357" x2="558" y2="357"/>
+  <text class="flow"  x="520" y="349" text-anchor="middle">blob ref</text>
+
+  <text class="sub" x="32" y="440" text-anchor="start">Entity resolution ties it together: one canonical Asset with per-source aliases (coinbase BTC-USD ≡ kraken XBTUSD), related to its sources, news, pages, and images.</text>
+</svg>
