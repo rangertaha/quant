@@ -6,13 +6,15 @@
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 
+use quant::cli::{fmt_delta, fmt_metric, fmt_signed_money, parse_bot_spec, parse_date};
 use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
 
 mod top;
+mod tui;
 
 /// The `quant` wordmark in ASCII (figlet, "slant"). Shown at the top of `--help`
 /// and printed when the control plane starts. Raw string so the backslashes and
@@ -147,12 +149,16 @@ enum Command {
     /// the broker differs. Runs in the foreground until interrupted (or until
     /// `--bars` closed bars).
     #[command(after_help = "EXAMPLE:\n\
-        \x20 quant paper BTC-USD --bot strategies/btc_sma.rhai --record ticks.jsonl")]
+        \x20 quant paper BTC-USD --bot strategies/btc_sma.rhai --record ticks.jsonl\n\
+        \x20 quant paper BTC-USD --venue binance --bot strategies/btc_sma.rhai")]
     Paper {
         #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
         symbol: String,
         #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
         tf: String,
+        /// Live feed to trade against: `coinbase` or `binance`.
+        #[arg(long, default_value = "coinbase", value_name = "VENUE")]
+        venue: String,
         /// Rhai script to paper-trade
         #[arg(long, value_name = "FILE")]
         bot: PathBuf,
@@ -196,15 +202,17 @@ enum Command {
         equity: f64,
     },
 
-    /// Live terminal monitor for a running `quant serve` (like Unix `top`).
+    /// Live terminal monitor and control surface for a running `quant serve`.
     ///
     /// Polls the control plane — `/bots`, `/account`, `/jobs` — and repaints a
-    /// compact status board on an interval. Strictly read-only: it never
-    /// mutates trading state. Needs `QUANT_TOKEN` set to the server's bearer
-    /// token, since the bot and account views are authenticated.
+    /// compact status board on an interval, like Unix `top`. On a terminal it
+    /// also drives the plane: select a bot with ↑/↓ and pause/resume it, or
+    /// flatten/kill behind a y/n confirm. `--once` and piped runs stay
+    /// read-only. Needs `QUANT_TOKEN` set to the server's bearer token.
     #[command(after_help = "EXAMPLE:\n\
         \x20 QUANT_TOKEN=secret quant top --url http://127.0.0.1:8088\n\
-        \x20 quant top --once            # one frame, for scripts/CI")]
+        \x20 quant top --once            # one frame, for scripts/CI\n\n\
+        KEYS: ↑/↓ select · p pause · u resume · f flatten · k kill · r refresh · q quit")]
     Top {
         /// Base URL of the running server.
         #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
@@ -215,6 +223,25 @@ enum Command {
         /// Render a single frame and exit — no clear-screen loop, for scripts.
         #[arg(long)]
         once: bool,
+    },
+
+    /// Full-screen terminal UI for a running `quant serve`.
+    ///
+    /// The alternate-screen *application* to `top`'s inline board: it takes over
+    /// the terminal, shows a persistent header / bot table / footer, and
+    /// restores the screen exactly on exit. Reads are `/bots` and `/account`;
+    /// the only actions are the reversible ones — pause and resume the selected
+    /// bot. Flatten and kill stay behind `quant top`'s y/n confirm.
+    #[command(after_help = "EXAMPLE:\n\
+        \x20 QUANT_TOKEN=secret quant tui --url http://127.0.0.1:8088\n\n\
+        KEYS: ↑/↓ select · p pause · u resume · r refresh · q quit")]
+    Tui {
+        /// Base URL of the running server.
+        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
+        url: String,
+        /// Seconds between refreshes.
+        #[arg(long, default_value_t = 2.0, value_name = "SECS")]
+        interval: f64,
     },
 
     /// Replay recorded ticks and diff the decision trace against a fresh run.
@@ -238,6 +265,28 @@ enum Command {
         symbol: String,
         #[arg(long, default_value = "1m", value_name = "TF", help = TF_HELP)]
         tf: String,
+    },
+
+    /// Compare two stored runs' outcomes — P&L deltas and execution slippage.
+    ///
+    /// A is the baseline (typically the backtest), B the candidate (a paper or
+    /// live run); slippage is B measured against A. Where `verify-parity` checks
+    /// the two made the same decisions, this checks the outcomes are close
+    /// enough to promote — it exits non-zero if mean slippage exceeds the
+    /// tolerance, so it gates a promotion in a script.
+    #[command(after_help = "EXAMPLE:\n\
+        \x20 quant compare bt_btcusd_20240101T000000 paper_btcusd_20240102T000000\n\
+        \x20 quant compare <backtest-id> <paper-id> --tolerance-bps 5")]
+    Compare {
+        /// Baseline run id (e.g. the backtest)
+        #[arg(value_name = "RUN_A")]
+        a: String,
+        /// Candidate run id (e.g. the paper session)
+        #[arg(value_name = "RUN_B")]
+        b: String,
+        /// Fail if mean execution slippage exceeds this many basis points
+        #[arg(long, default_value_t = 10.0, value_name = "BPS")]
+        tolerance_bps: f64,
     },
 
     /// Print a shell completion script.
@@ -341,10 +390,22 @@ async fn run() -> Result<()> {
         Command::Paper {
             symbol,
             tf,
+            venue,
             bot,
             bars,
             record,
-        } => paper(&catalog, &symbol, &tf, &bot, bars, record.as_deref()).await,
+        } => {
+            paper(
+                &catalog,
+                &symbol,
+                &tf,
+                &venue,
+                &bot,
+                bars,
+                record.as_deref(),
+            )
+            .await
+        }
         Command::Serve {
             bind,
             bots,
@@ -369,6 +430,7 @@ async fn run() -> Result<()> {
             interval,
             once,
         } => top::run(&url, interval, once).await,
+        Command::Tui { url, interval } => tui::run(&url, interval).await,
         Command::VerifyParity {
             ticks,
             bot,
@@ -399,6 +461,11 @@ async fn run() -> Result<()> {
             fee_bps,
             slippage_bps,
         ),
+        Command::Compare {
+            a,
+            b,
+            tolerance_bps,
+        } => compare_runs(&catalog, &a, &b, tolerance_bps),
         Command::Completions { shell } => {
             completions(shell);
             Ok(())
@@ -422,6 +489,7 @@ async fn paper(
     catalog: &Catalog,
     symbol: &str,
     tf: &str,
+    venue: &str,
     bot_path: &std::path::Path,
     max_bars: Option<usize>,
     record: Option<&std::path::Path>,
@@ -439,6 +507,7 @@ async fn paper(
 
     let symbol = Symbol::new(symbol)?;
     let tf: Timeframe = tf.parse()?;
+    let venue: Venue = venue.parse()?;
     let source = std::fs::read_to_string(bot_path)?;
     let name = bot_path
         .file_stem()
@@ -459,7 +528,7 @@ async fn paper(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Tick>(4096);
     let feed_symbol = symbol.clone();
     tokio::spawn(async move {
-        if let Err(e) = quant::venues::coinbase_ws::stream_trades(&feed_symbol, tx).await {
+        if let Err(e) = quant::venues::stream_trades(venue, &feed_symbol, tx).await {
             tracing::error!("VENUE.UNAVAILABLE: {e}");
         }
     });
@@ -491,7 +560,7 @@ async fn paper(
         ticks.push(tick);
 
         // Only CLOSED buckets are visible — the in-progress bar is withheld.
-        let bars = aggregate(&ticks, tf, Venue::Coinbase, clock.now());
+        let bars = aggregate(&ticks, tf, venue, clock.now());
         if bars.len() <= emitted {
             continue;
         }
@@ -588,6 +657,17 @@ async fn paper(
         portfolio.equity(last_price)
     );
 
+    // Reconcile the session's locally-aggregated bars against the venue's
+    // official candles (DATA.BAR_MISMATCH): a dropped tick makes a local bar
+    // silently disagree with the venue's, and every downstream decision inherits
+    // the error. Best-effort and networked — a fetch failure warns rather than
+    // failing the session, since reconciliation is a check, not the trade path.
+    if emitted > 0 {
+        if let Err(e) = reconcile_session(&symbol, tf, &ticks, clock.now(), venue).await {
+            eprintln!("  ⚠  reconciliation skipped: {e}");
+        }
+    }
+
     // Write the run artifact, identically shaped to a backtest's, so the paper
     // session shows up in the dashboard beside them. Skipped if no bar closed —
     // there is nothing to render.
@@ -627,6 +707,84 @@ async fn paper(
     Ok(())
 }
 
+/// Re-aggregate a paper session's ticks and compare the result against the
+/// venue's official candles, reporting any `DATA.BAR_MISMATCH`. Best-effort: it
+/// fetches over the network, so the caller treats a failure as a warning, not a
+/// session error.
+///
+/// The most-recently-closed bar is excluded from the comparison — the venue may
+/// not have published its official candle yet, which would otherwise read as a
+/// false `MissingOfficial` every session.
+async fn reconcile_session(
+    symbol: &Symbol,
+    tf: Timeframe,
+    ticks: &[quant::core::event::Tick],
+    now: chrono::DateTime<Utc>,
+    venue: Venue,
+) -> Result<()> {
+    use quant::data::aggregate::aggregate;
+    use quant::data::reconcile::{reconcile, MismatchKind};
+
+    let all = aggregate(ticks, tf, venue, now);
+    // Drop the freshest bar (see the doc comment). Fewer than two closed bars
+    // leaves nothing to reconcile.
+    let local = &all[..all.len().saturating_sub(1)];
+    if local.is_empty() {
+        return Ok(());
+    }
+
+    let start = local.first().expect("non-empty").ts_open;
+    let end = local.last().expect("non-empty").ts_close;
+    let official = quant::venues::for_venue(venue)
+        .candles(symbol, tf, TimeRange::new(start, end)?)
+        .await?;
+
+    // A few bps of tolerance absorbs venue rounding; a real dropped tick moves
+    // an OHLC field far more than that.
+    const TOLERANCE_BPS: f64 = 5.0;
+    let mismatches = reconcile(local, &official, TOLERANCE_BPS);
+
+    if mismatches.is_empty() {
+        println!(
+            "  ✓ reconciled · {} bars match the venue's candles",
+            local.len()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "  ⚠  DATA.BAR_MISMATCH · {} of {} bars disagree with the venue (> {TOLERANCE_BPS:.0} bps)",
+        mismatches.len(),
+        local.len()
+    );
+    for m in mismatches.iter().take(5) {
+        let when = m.ts_open.format("%Y-%m-%d %H:%M");
+        match &m.kind {
+            MismatchKind::MissingOfficial => {
+                println!("      {when}  local bar has no official candle");
+            }
+            MismatchKind::MissingLocal => {
+                println!("      {when}  official candle we never built (feed gap?)");
+            }
+            MismatchKind::FieldDiverged {
+                field,
+                local,
+                official,
+                bps,
+            } => {
+                println!(
+                    "      {when}  {} {local} vs venue {official}  ({bps:.1} bps)",
+                    field.as_str(),
+                );
+            }
+        }
+    }
+    if mismatches.len() > 5 {
+        println!("      … and {} more", mismatches.len() - 5);
+    }
+    Ok(())
+}
+
 /// Start the control plane.
 async fn serve(
     bind: &str,
@@ -661,19 +819,18 @@ async fn serve(
 
     let mut sup = Supervisor::new(Decimal::try_from(equity).unwrap_or(Decimal::from(100_000)));
     for spec in bots {
-        // name=path:sleeve
-        let (name, rest) = spec.split_once('=').ok_or_else(|| {
-            Error::Other(anyhow::anyhow!(
-                "expected name=script.rhai:sleeve, got {spec}"
-            ))
-        })?;
-        let (path, sleeve) = rest.rsplit_once(':').unwrap_or((rest, "0.1"));
-        let source = std::fs::read_to_string(path)?;
-        let bot = quant::script::RhaiBot::compile(name, &source)?;
+        let parsed = parse_bot_spec(spec)?;
+        let source = std::fs::read_to_string(&parsed.path)?;
+        let bot = quant::script::RhaiBot::compile(&parsed.name, &source)?;
         let instrument = Symbol::new(bot.config().instrument.clone())?;
-        let sleeve: Decimal = sleeve.parse().unwrap_or(Decimal::try_from(0.1).unwrap());
-        sup.add(BotHandle::new(name, instrument, Box::new(bot)), sleeve)?;
-        println!("  bot {name} · sleeve {sleeve} · {path}");
+        sup.add(
+            BotHandle::new(&parsed.name, instrument, Box::new(bot)),
+            parsed.sleeve,
+        )?;
+        println!(
+            "  bot {} · sleeve {} · {}",
+            parsed.name, parsed.sleeve, parsed.path
+        );
     }
 
     // External signal sources, one TOML file each (docs/reference/config.md conf.d). Each
@@ -912,6 +1069,116 @@ fn verify_parity(
     }
     println!();
     Ok(())
+}
+
+/// `quant compare <a> <b>` — the outcome view over two stored runs.
+///
+/// Loads both artifacts from the run store, prints a metric-delta table and a
+/// fill-level slippage summary, and gates: mean slippage over the tolerance, or
+/// fills that do not line up, exits non-zero. The decision-level counterpart is
+/// `verify-parity`.
+fn compare_runs(catalog: &Catalog, a_id: &str, b_id: &str, tolerance_bps: f64) -> Result<()> {
+    use quant::server::runs::{FillComparison, RunStore};
+
+    let store = RunStore::new(catalog.root());
+    let a = load_run(&store, a_id)?;
+    let b = load_run(&store, b_id)?;
+    let cmp = a.compare(&b);
+
+    println!();
+    println!("  compare");
+    println!(
+        "    A  {:<8} {}   {} {}",
+        a.summary.kind.as_str(),
+        a.summary.id,
+        a.summary.symbol,
+        a.summary.timeframe
+    );
+    println!(
+        "    B  {:<8} {}   {} {}",
+        b.summary.kind.as_str(),
+        b.summary.id,
+        b.summary.symbol,
+        b.summary.timeframe
+    );
+    println!();
+
+    println!("    {:<16} {:>12} {:>12} {:>12}", "metric", "A", "B", "Δ");
+    for m in &cmp.metrics {
+        println!(
+            "    {:<16} {:>12} {:>12} {:>12}",
+            m.key,
+            fmt_metric(&m.key, m.a),
+            fmt_metric(&m.key, m.b),
+            fmt_delta(&m.key, m.delta()),
+        );
+    }
+    println!();
+
+    match cmp.fills {
+        FillComparison::Aligned(s) if s.pairs == 0 => {
+            println!("    fills  none to compare");
+            println!();
+            Ok(())
+        }
+        FillComparison::Aligned(s) => {
+            println!(
+                "    fills  {} paired · mean slippage {:.1} bps · worst {:.1} bps · Δfee {} · Δnotional {}",
+                s.pairs,
+                s.mean_bps,
+                s.worst_bps,
+                fmt_signed_money(s.fee_diff),
+                fmt_signed_money(s.notional),
+            );
+            if s.mean_bps.abs() <= tolerance_bps {
+                println!("    ✓ within tolerance ({tolerance_bps:.1} bps)");
+                println!();
+                Ok(())
+            } else {
+                println!(
+                    "    ✗ mean slippage {:.1} bps exceeds tolerance {tolerance_bps:.1} bps",
+                    s.mean_bps
+                );
+                println!();
+                Err(Error::Other(anyhow::anyhow!("COMPARE.SLIPPAGE_EXCEEDED")))
+            }
+        }
+        FillComparison::Diverged {
+            a_fills,
+            b_fills,
+            at,
+        } => {
+            match at {
+                Some(i) => {
+                    println!("    fills  ✗ diverged at #{i} — the runs took different sides there")
+                }
+                None => println!("    fills  ✗ diverged — A has {a_fills}, B has {b_fills}"),
+            }
+            println!(
+                "    → outcomes are not comparable at the fill level; run `quant verify-parity` to see where the decisions split"
+            );
+            println!();
+            Err(Error::Other(anyhow::anyhow!("COMPARE.FILLS_DIVERGED")))
+        }
+    }
+}
+
+/// Load a run by id, or fail with the ids that *are* present — there is no
+/// `quant runs` list command yet, so a typo should still point somewhere.
+fn load_run(
+    store: &quant::server::runs::RunStore,
+    id: &str,
+) -> Result<quant::server::runs::RunArtifact> {
+    if let Some(run) = store.get(id)? {
+        return Ok(run);
+    }
+    let have: Vec<String> = store.list()?.into_iter().map(|s| s.id).collect();
+    let hint = if have.is_empty() {
+        "no runs stored yet — produce one with `quant test` or `quant paper`".to_string()
+    } else {
+        format!("known runs: {}", have.join(", "))
+    };
+    Err(Error::Other(anyhow::anyhow!("no run `{id}` — {hint}")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1248,19 +1515,6 @@ async fn bars(
     q.show(&sql).await
 }
 
-fn parse_date(s: &str) -> Result<DateTime<Utc>> {
-    // Accept a bare date, or a relative shorthand like `2y` / `30d`.
-    if let Some(rest) = s.strip_suffix('y') {
-        if let Ok(n) = rest.parse::<i64>() {
-            return Ok(Utc::now() - Duration::days(n * 365));
-        }
-    }
-    if let Some(rest) = s.strip_suffix('d') {
-        if let Ok(n) = rest.parse::<i64>() {
-            return Ok(Utc::now() - Duration::days(n));
-        }
-    }
-    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|_| Error::Other(anyhow::anyhow!("expected YYYY-MM-DD, 30d or 2y — got {s}")))?;
-    Ok(Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).expect("midnight is valid")))
-}
+// Date and metric-formatting helpers moved to `quant::cli` (tested there);
+// `parse_date`, `fmt_metric`, `fmt_delta`, and `fmt_signed_money` are imported
+// at the top of this file.
