@@ -3,7 +3,7 @@
 use rust_decimal::Decimal;
 
 use crate::core::event::{Fill, Side};
-use crate::core::{Price, Quantity};
+use crate::core::{Currency, FxRates, Price, Quantity};
 
 /// Cash and one instrument's position.
 ///
@@ -30,9 +30,30 @@ impl Portfolio {
         }
     }
 
-    /// Mark-to-market equity at `price`.
+    /// Mark-to-market equity at `price`, in the instrument's quote currency.
     pub fn equity(&self, price: Price) -> Decimal {
         self.cash + self.qty * price.0
+    }
+
+    /// Mark-to-market equity converted into a reporting `base` currency.
+    ///
+    /// [`equity`](Self::equity) is denominated in the instrument's `quote`
+    /// currency; the account reports one base currency ([`account.base_currency`]
+    /// in config). When `quote == base` — every instrument today is `*-USD` with a
+    /// USD account — this is exactly `equity(price)` and no rate is consulted, so
+    /// the single-currency money path is unchanged. Otherwise it converts via
+    /// `fx`, returning `None` when the required rate is unknown rather than
+    /// misreporting equity at an assumed 1.
+    ///
+    /// [`account.base_currency`]: crate::config::AccountConfig
+    pub fn equity_in(
+        &self,
+        price: Price,
+        quote: &Currency,
+        base: &Currency,
+        fx: &FxRates,
+    ) -> Option<Decimal> {
+        fx.convert(self.equity(price), quote, base)
     }
 
     pub fn unrealized(&self, price: Price) -> Decimal {
@@ -245,5 +266,41 @@ mod tests {
         p.apply(&fill(Side::Buy, dec!(2), dec!(100), dec!(0)));
         assert_eq!(p.unrealized(Price(dec!(110))), dec!(20));
         assert_eq!(p.unrealized(Price(dec!(90))), dec!(-20));
+    }
+
+    #[test]
+    fn equity_in_matches_equity_when_quote_is_the_base() {
+        // The crypto-spot case today: BTC-USD, USD account. Identity, no rate.
+        let mut p = Portfolio::new(dec!(10000));
+        p.apply(&fill(Side::Buy, dec!(2), dec!(100), dec!(0)));
+        let usd = Currency::new("USD").unwrap();
+        let fx = FxRates::new();
+        assert_eq!(
+            p.equity_in(Price(dec!(110)), &usd, &usd, &fx),
+            Some(p.equity(Price(dec!(110)))),
+        );
+    }
+
+    #[test]
+    fn equity_in_converts_a_foreign_quote_to_the_base() {
+        // A EUR-quoted instrument reported into a USD account at 1 EUR = 1.10 USD.
+        let mut p = Portfolio::new(dec!(10000));
+        p.apply(&fill(Side::Buy, dec!(2), dec!(100), dec!(0)));
+        let (eur, usd) = (Currency::new("EUR").unwrap(), Currency::new("USD").unwrap());
+        let mut fx = FxRates::new();
+        fx.set(eur.clone(), usd.clone(), dec!(1.10));
+        let quote_equity = p.equity(Price(dec!(110))); // 10000 in EUR
+        assert_eq!(
+            p.equity_in(Price(dec!(110)), &eur, &usd, &fx),
+            Some(quote_equity * dec!(1.10)),
+        );
+    }
+
+    #[test]
+    fn equity_in_is_none_when_the_rate_is_missing() {
+        let p = Portfolio::new(dec!(10000));
+        let (eur, usd) = (Currency::new("EUR").unwrap(), Currency::new("USD").unwrap());
+        let fx = FxRates::new();
+        assert_eq!(p.equity_in(Price(dec!(110)), &eur, &usd, &fx), None);
     }
 }

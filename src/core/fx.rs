@@ -1,0 +1,104 @@
+//! FX conversion for reporting equity across currencies.
+//!
+//! Phase 2 of [multi-asset](../../docs/planning/multi-asset.md): a position is
+//! valued in its instrument's **quote** currency; the account reports in a single
+//! **base** currency (`[account].base_currency`). Converting between them needs a
+//! rate table. `FxRates` is that table — a pure value populated by an FX ingress
+//! source (a future plugin), with the conversion arithmetic in one place.
+//!
+//! Behaviour-preserving for the crypto-spot case: when quote == base (every
+//! instrument today is `*-USD` and the account reports USD), [`FxRates::convert`]
+//! returns the amount unchanged and no rate is ever consulted.
+
+use std::collections::HashMap;
+
+use rust_decimal::Decimal;
+
+use crate::core::instrument::Currency;
+
+/// A table of FX rates. A stored rate for `(from, to)` means **1 `from` = rate
+/// `to`**. Setting a rate also stores its inverse, so a single feed of `EUR→USD`
+/// answers `USD→EUR` too. Same-currency conversion is always identity and needs
+/// no stored rate.
+#[derive(Debug, Clone, Default)]
+pub struct FxRates {
+    rates: HashMap<(Currency, Currency), Decimal>,
+}
+
+impl FxRates {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `1 from = rate to` (and the inverse `1 to = 1/rate from`). A
+    /// zero or negative rate is meaningless as a price and is ignored — a bad
+    /// tick must not poison the table with a rate that would zero out equity.
+    pub fn set(&mut self, from: Currency, to: Currency, rate: Decimal) {
+        if rate <= Decimal::ZERO {
+            return;
+        }
+        self.rates.insert((to.clone(), from.clone()), Decimal::ONE / rate);
+        self.rates.insert((from, to), rate);
+    }
+
+    /// Convert `amount` from `from` into `to`. Same currency → unchanged.
+    /// Returns `None` when no rate is known — the caller decides how to treat a
+    /// missing rate rather than silently assuming 1 across currencies (which
+    /// would misreport equity).
+    pub fn convert(&self, amount: Decimal, from: &Currency, to: &Currency) -> Option<Decimal> {
+        if from == to {
+            return Some(amount);
+        }
+        self.rates
+            .get(&(from.clone(), to.clone()))
+            .map(|rate| amount * rate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ccy(s: &str) -> Currency {
+        Currency::new(s).unwrap()
+    }
+
+    #[test]
+    fn same_currency_is_identity_without_a_rate() {
+        let fx = FxRates::new();
+        assert_eq!(
+            fx.convert(Decimal::from(100), &ccy("USD"), &ccy("USD")),
+            Some(Decimal::from(100))
+        );
+    }
+
+    #[test]
+    fn missing_rate_is_none_not_one() {
+        let fx = FxRates::new();
+        assert_eq!(fx.convert(Decimal::from(100), &ccy("EUR"), &ccy("USD")), None);
+    }
+
+    #[test]
+    fn set_stores_the_rate_and_its_inverse() {
+        let mut fx = FxRates::new();
+        // 1 EUR = 1.10 USD
+        fx.set(ccy("EUR"), ccy("USD"), Decimal::new(110, 2));
+        assert_eq!(
+            fx.convert(Decimal::from(100), &ccy("EUR"), &ccy("USD")),
+            Some(Decimal::from(110))
+        );
+        // inverse: 110 USD back to EUR = 100
+        assert_eq!(
+            fx.convert(Decimal::from(110), &ccy("USD"), &ccy("EUR")),
+            Some(Decimal::from(100))
+        );
+    }
+
+    #[test]
+    fn nonpositive_rate_is_ignored() {
+        let mut fx = FxRates::new();
+        fx.set(ccy("EUR"), ccy("USD"), Decimal::ZERO);
+        fx.set(ccy("EUR"), ccy("USD"), Decimal::from(-1));
+        assert_eq!(fx.convert(Decimal::from(100), &ccy("EUR"), &ccy("USD")), None);
+    }
+}

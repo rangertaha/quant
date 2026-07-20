@@ -73,14 +73,20 @@ work is: today `Portfolio`/`Sizer` hardcode the spot rule.
 
 Each phase lands behind the compiler + full test gate, money-path first-class.
 
-1. **Vocabulary (starting now)** — add `AssetClass` (core), inferred from a
+1. **Vocabulary (done)** — added `AssetClass` (core), inferred from a
    `Symbol` (default `Crypto`, so behavior is unchanged), serde + `FromStr` +
    `as_str`, and tests. Purely additive; nothing consumes it destructively yet.
    Lets the catalogue/UI/config start carrying the class as a dimension.
-2. **`Instrument` + `Currency`** — the struct above; parse `base`/`quote`
-   currencies from the symbol; a base/reporting currency in config. Keep spot
-   valuation. Introduces multi-currency plumbing (balances per currency; FX
-   source as an ingress plugin) without options/futures math yet.
+2. **`Instrument` + `Currency` + FX (model done; multi-position pending)** —
+   landed: `Currency` (validated code), the `Instrument` struct above with
+   `from_symbol` (spot shape), `[account].base_currency` in config, an `FxRates`
+   conversion table (`core::fx`), and `Portfolio::equity_in` reporting equity in
+   the base currency — identity when `quote == base`, so the crypto-spot USD path
+   is unchanged. **Still pending here:** the money-path completion — a
+   multi-*position* `Portfolio` holding per-currency balances, and a live **FX
+   ingress source** (a plugin) populating `FxRates` — so an account can actually
+   hold mixed-currency positions and report one converted equity. Kept spot
+   valuation; no options/futures math yet.
 3. **Futures** — `multiplier`, `expiry`, margin + mark-to-market in a
    class-aware `Portfolio`. Notional and sizing respect contract size.
 4. **Options** — `strike`/`right`/`underlying`, option symbology, premium-based
