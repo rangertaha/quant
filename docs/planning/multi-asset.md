@@ -4,7 +4,8 @@
 > `Symbol` is a validated `BASE-QUOTE` string, there is no asset-class model, and
 > portfolio PnL is linear spot (`equity = cash + qty × price`). This document is
 > the plan to generalize the domain to **Crypto · Forex · Futures · Options ·
-> Equities** and beyond, built class by class. Part of [planning/](roadmap.md);
+> Equities · Prediction markets** and beyond, built class by class. Part of
+> [planning/](roadmap.md);
 > composes with [data-platform.md](data-platform.md) and the multi-currency work.
 
 ## The problem
@@ -30,6 +31,7 @@ So supporting more asset classes is a **domain generalization**, not a toggle.
 | **Futures** | **expiry**, **contract multiplier**, margin, tick value | margin + **daily mark-to-market**; notional `qty × mult × price` |
 | **Options** | **underlying · strike · expiry · call/put**, multiplier, greeks | **nonlinear** — premium, exercise/assignment; PnL ≠ `qty × price` |
 | **Equities** | exchange, ticker, **corporate actions** (splits/dividends), lot | linear + adjustments |
+| **Prediction markets** | **event/outcome**, resolution date, **bounded payout** (binary 0/1, or scalar range) | payout-based — value settles to the outcome, not `qty × price`; mark at last/mid until resolution |
 
 ## The model
 
@@ -94,8 +96,10 @@ Each phase lands behind the compiler + full test gate, money-path first-class.
    class-aware `Portfolio`. Notional and sizing respect contract size.
 4. **Options** — `strike`/`right`/`underlying`, option symbology, premium-based
    PnL, exercise/assignment; greeks as indicators. The largest, last.
-5. **Equities & others** — corporate-action adjustments; additional classes slot
-   into the same `AssetClass` + valuation-strategy seam.
+5. **Equities & others** — corporate-action adjustments; **prediction markets**
+   (`PredictionMarket` — bounded/payout settlement) and further classes slot into
+   the same `AssetClass` + valuation-strategy seam. The `PredictionMarket` variant
+   exists in `core` today (descriptive only); its payout valuation lands here.
 
 ## Non-goals (for now)
 

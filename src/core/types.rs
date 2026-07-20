@@ -125,9 +125,9 @@ impl std::str::FromStr for Venue {
 ///
 /// The seam the domain generalizes along — today every catalogued instrument is
 /// **crypto spot**, and this is *descriptive only*: nothing dispatches on it
-/// yet, so behaviour is unchanged. Forex/Futures/Options/Equities add their own
-/// attributes and class-aware valuation in later phases. See
-/// docs/planning/multi-asset.md.
+/// yet, so behaviour is unchanged. Forex/Futures/Options/Equities/Prediction
+/// markets add their own attributes and class-aware valuation in later phases.
+/// See docs/planning/multi-asset.md.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
 )]
@@ -140,6 +140,12 @@ pub enum AssetClass {
     Future,
     Option,
     Equity,
+    /// Prediction / event-contract markets (e.g. Polymarket, Kalshi): a contract
+    /// that settles to a **bounded** payout — a binary resolves to 0 or 1, a
+    /// scalar to a value within a fixed range. Valuation is the payout, not a
+    /// price × size, so it gets its own class-aware handling (see multi-asset.md).
+    #[serde(rename = "prediction_market")]
+    PredictionMarket,
 }
 
 impl AssetClass {
@@ -150,6 +156,7 @@ impl AssetClass {
             AssetClass::Future => "future",
             AssetClass::Option => "option",
             AssetClass::Equity => "equity",
+            AssetClass::PredictionMarket => "prediction_market",
         }
     }
 }
@@ -365,6 +372,7 @@ mod tests {
             (AssetClass::Future, "future"),
             (AssetClass::Option, "option"),
             (AssetClass::Equity, "equity"),
+            (AssetClass::PredictionMarket, "prediction_market"),
         ] {
             assert_eq!(c.as_str(), s);
             assert_eq!(serde_json::to_string(&c).unwrap(), format!("\"{s}\""));
