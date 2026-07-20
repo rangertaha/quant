@@ -79,6 +79,7 @@ impl fmt::Display for Symbol {
 pub enum Venue {
     Coinbase,
     Kraken,
+    Binance,
 }
 
 impl Venue {
@@ -86,6 +87,7 @@ impl Venue {
         match self {
             Venue::Coinbase => "coinbase",
             Venue::Kraken => "kraken",
+            Venue::Binance => "binance",
         }
     }
 }
@@ -102,6 +104,7 @@ impl std::str::FromStr for Venue {
         match s.to_lowercase().as_str() {
             "coinbase" => Ok(Venue::Coinbase),
             "kraken" => Ok(Venue::Kraken),
+            "binance" => Ok(Venue::Binance),
             other => Err(Error::UnknownVenue(other.to_string())),
         }
     }

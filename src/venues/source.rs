@@ -78,6 +78,7 @@ pub fn for_venue(venue: Venue) -> Box<dyn DataSource> {
     match venue {
         Venue::Coinbase => Box::new(super::Coinbase::new()),
         Venue::Kraken => Box::new(super::Kraken::new()),
+        Venue::Binance => Box::new(super::Binance::new()),
     }
 }
 
