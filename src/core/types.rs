@@ -65,6 +65,14 @@ impl Symbol {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The instrument's asset class. Today the catalogue is entirely crypto
+    /// spot, so this returns `Crypto`; per-class symbology parsing (option OCC
+    /// symbols, futures expiries, …) lands with each phase — see
+    /// docs/planning/multi-asset.md.
+    pub fn asset_class(&self) -> AssetClass {
+        AssetClass::Crypto
+    }
 }
 
 impl fmt::Display for Symbol {
@@ -110,6 +118,45 @@ impl std::str::FromStr for Venue {
             "massive" => Ok(Venue::Massive),
             other => Err(Error::UnknownVenue(other.to_string())),
         }
+    }
+}
+
+/// The asset class of an instrument.
+///
+/// The seam the domain generalizes along — today every catalogued instrument is
+/// **crypto spot**, and this is *descriptive only*: nothing dispatches on it
+/// yet, so behaviour is unchanged. Forex/Futures/Options/Equities add their own
+/// attributes and class-aware valuation in later phases. See
+/// docs/planning/multi-asset.md.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetClass {
+    /// Spot crypto (BASE-QUOTE) — the only class the catalogue holds today.
+    #[default]
+    Crypto,
+    Forex,
+    Future,
+    Option,
+    Equity,
+}
+
+impl AssetClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AssetClass::Crypto => "crypto",
+            AssetClass::Forex => "forex",
+            AssetClass::Future => "future",
+            AssetClass::Option => "option",
+            AssetClass::Equity => "equity",
+        }
+    }
+}
+
+impl fmt::Display for AssetClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -301,6 +348,28 @@ mod tests {
         assert_eq!(Symbol::new("btc-usd").unwrap().as_str(), "BTC-USD");
         assert!(Symbol::new("BTC").is_err(), "no separator");
         assert!(Symbol::new("status").is_err(), "reserved CLI word");
+    }
+
+    #[test]
+    fn asset_class_defaults_to_crypto() {
+        assert_eq!(AssetClass::default(), AssetClass::Crypto);
+        // Every catalogued instrument is crypto spot today.
+        assert_eq!(Symbol::new("BTC-USD").unwrap().asset_class(), AssetClass::Crypto);
+    }
+
+    #[test]
+    fn asset_class_serde_and_str_round_trip() {
+        for (c, s) in [
+            (AssetClass::Crypto, "crypto"),
+            (AssetClass::Forex, "forex"),
+            (AssetClass::Future, "future"),
+            (AssetClass::Option, "option"),
+            (AssetClass::Equity, "equity"),
+        ] {
+            assert_eq!(c.as_str(), s);
+            assert_eq!(serde_json::to_string(&c).unwrap(), format!("\"{s}\""));
+            assert_eq!(serde_json::from_str::<AssetClass>(&format!("\"{s}\"")).unwrap(), c);
+        }
     }
 
     #[test]

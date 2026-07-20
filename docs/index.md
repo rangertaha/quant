@@ -76,6 +76,7 @@ is reference you reach for when you need it.
 | [planning/ui.md](planning/ui.md) | Dashboard + Tauri desktop app (post-M5) | ○ |
 | [planning/desktop-app-plan.md](planning/desktop-app-plan.md) | The Tauri desktop client — phased plan | ○ |
 | [planning/data-platform.md](planning/data-platform.md) | Heterogeneous dimensional storage — InfluxDB model, per-shape stores, entity resolution | ○ |
+| [planning/multi-asset.md](planning/multi-asset.md) | Multi-asset domain model — Crypto/Forex/Futures/Options; phased | ○ |
 
 ● built — describes code that exists.
 ◐ mixed — partly built; the document flags which parts are not.
