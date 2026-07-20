@@ -5,11 +5,13 @@
 
 pub mod error;
 pub mod event;
+pub mod instrument;
 pub mod signal;
 pub mod status;
 pub mod types;
 
 pub use error::{Error, Result};
+pub use instrument::{Currency, Instrument};
 pub use signal::{SignalDatum, SignalKind, SignalName, SignalSpec, SignalValue};
 pub use status::{severity_of, Severity};
 pub use types::{AssetClass, Bar, Price, Quantity, Symbol, TimeRange, Timeframe, Venue};

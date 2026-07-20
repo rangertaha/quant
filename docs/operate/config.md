@@ -126,6 +126,12 @@ Two sections exist today:
 ```toml
 # config.toml — data location + the pluggable storage backend.
 
+[account]
+# Base / reporting currency for account equity across instruments. Multi-currency
+# valuation (per-currency balances + an FX source) arrives with the Forex phase —
+# see planning/multi-asset.md. Default: USD.
+base_currency = "USD"
+
 [data]
 # Overrides the resolved platform data dir. Omit to use the default (below).
 dir = "/var/lib/quant"

@@ -14,6 +14,9 @@ pub enum Error {
     #[error("not a valid instrument: {0} (expected e.g. BTC-USD)")]
     InvalidSymbol(String),
 
+    #[error("not a valid currency: {0} (expected an alphanumeric code, e.g. USD, BTC)")]
+    InvalidCurrency(String),
+
     #[error("unknown venue: {0}")]
     UnknownVenue(String),
 
@@ -81,6 +84,7 @@ impl Error {
     pub fn code(&self) -> &'static str {
         match self {
             Error::InvalidSymbol(_) => "VALIDATION.UNKNOWN_INSTRUMENT",
+            Error::InvalidCurrency(_) => "VALIDATION.UNKNOWN_INSTRUMENT",
             Error::UnknownVenue(_) => "VALIDATION.UNKNOWN_INSTRUMENT",
             Error::UnknownTimeframe(_) => "VALIDATION.UNSUPPORTED_TIMEFRAME",
             Error::UnsupportedTimeframe { .. } => "VALIDATION.UNSUPPORTED_TIMEFRAME",
