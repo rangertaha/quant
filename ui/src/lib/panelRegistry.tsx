@@ -18,6 +18,7 @@ import { DetailsPanel } from '../components/tv/DetailsPanel'
 import { DataWindowPanel } from '../components/tv/DataWindowPanel'
 import { AccountPanel } from '../components/AccountPanel'
 import { OrderPanel } from '../components/OrderPanel'
+import { TradingPanel } from '../components/TradingPanel'
 import { RunsPanel } from '../components/RunsPanel'
 import { JobsPanel } from '../components/JobsPanel'
 import { RhaiPanel } from '../components/RhaiPanel'
@@ -109,6 +110,20 @@ export const PANELS: PanelDef[] = [
         symbol={c.symbol}
         lastPrice={c.bars.data?.bars?.at(-1)?.close}
         alerts={c.alerts}
+      />
+    ),
+  },
+  {
+    id: 'trade',
+    slot: 'right',
+    label: 'Trade',
+    order: 35,
+    render: (c) => (
+      <TradingPanel
+        client={c.client}
+        symbol={c.symbol}
+        account={c.account.data}
+        error={c.account.error}
       />
     ),
   },

@@ -5,14 +5,16 @@ const RANGES: Range[] = ['1D', '5D', '1M', '3M', '6M', 'YTD', '1Y', '5Y', 'All']
 interface Props {
   range: Range
   onRange: (r: Range) => void
+  /** Jump the chart to a date (YYYY-MM-DD). */
+  onGoToDate: (date: string) => void
 }
 
 /**
- * TradingView's bottom range selector. Purely a control — App maps the choice
- * to a `from` date for the /bars query (see rangeToFrom), which is why 'All'
- * returns no lower bound.
+ * TradingView's bottom range selector + go-to-date. The ranges are a control —
+ * App maps the choice to a `from` date for the /bars query (see rangeToFrom),
+ * which is why 'All' returns no lower bound. Go-to-date scrolls the chart.
  */
-export function RangeBar({ range, onRange }: Props) {
+export function RangeBar({ range, onRange, onGoToDate }: Props) {
   return (
     <div className="range-bar">
       {RANGES.map((r) => (
@@ -24,6 +26,15 @@ export function RangeBar({ range, onRange }: Props) {
           {r}
         </button>
       ))}
+      <span className="range-spacer" />
+      <label className="range-goto" title="Go to date">
+        <span className="range-goto-icon">📅</span>
+        <input
+          type="date"
+          className="range-date"
+          onChange={(e) => e.target.value && onGoToDate(e.target.value)}
+        />
+      </label>
     </div>
   )
 }

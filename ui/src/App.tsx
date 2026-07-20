@@ -100,6 +100,9 @@ export default function App() {
   // Bar replay: a cursor into the loaded bars. null = off. When on, the chart
   // and legend see only bars up to `i`, and `playing` advances it on a timer.
   const [replay, setReplay] = useState<{ i: number; playing: boolean; speed: number } | null>(null)
+  // Go-to-date target (unix seconds); the chart scrolls to it when it changes.
+  const [goToTime, setGoToTime] = useState<number | null>(null)
+  const goToDate = (d: string) => setGoToTime(Math.floor(new Date(`${d}T00:00:00Z`).getTime() / 1000))
 
   const theme = useTheme()
   const client = useMemo(() => new QuantClient(connection), [connection])
@@ -375,6 +378,7 @@ export default function App() {
               onCrosshair={setHover}
               onSelect={setSelectedDrawing}
               onOpenChartSettings={() => setModal('chartSettings')}
+              goToTime={goToTime}
             />
             {selDrawing && (
               <DrawStyleBar
@@ -398,7 +402,7 @@ export default function App() {
             )}
           </div>
 
-          <RangeBar range={range} onRange={setRange} />
+          <RangeBar range={range} onRange={setRange} onGoToDate={goToDate} />
 
           <div className={`tv-bottom ${bottomOpen ? '' : 'collapsed'}`}>
             <div className="bottom-bar">

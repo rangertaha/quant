@@ -47,6 +47,26 @@ export interface SymbolEntry {
   timeframes: string[]
 }
 
+/**
+ * A connectable broker/account, as returned by GET /brokers. The paper broker
+ * is always present (kind: 'simulated') and is the safe default; live venue
+ * plugins appear with `connected`/`paper` reflecting config readiness.
+ */
+export interface BrokerInfo {
+  name: string
+  /** 'simulated' for the paper broker, 'broker' for a live venue plugin. */
+  kind: string
+  /** Usable now: paper always is; a live broker when configured or on the fleet. */
+  connected: boolean
+  /** Orders would fill against simulated prices rather than reach the venue. */
+  paper: boolean
+  enabled: boolean
+  /** Every credential secret the broker declares resolves in the store. */
+  credentialsResolved: boolean
+  /** A bot on the running fleet is trading this broker's venue. */
+  active: boolean
+}
+
 export interface SecretTestResult {
   name: string
   ok: boolean
@@ -267,6 +287,21 @@ export class QuantClient {
   async bots(): Promise<Bot[]> {
     const r = await this.request<{ bots: Bot[] }>('/bots', { auth: true })
     return r.bots ?? []
+  }
+
+  /**
+   * The connectable brokers/accounts the system knows about (GET /brokers).
+   * Authenticated, like /account and /plugins — it reports whether each broker's
+   * credential secrets resolve (never a value). The paper broker is always first.
+   *
+   * NOTE: there is deliberately no `placeOrder` here yet. Live order submission
+   * is unbuilt (see plugins::broker::coinbase — even a fully-armed broker refuses
+   * to place a real order) and the running engine loop is not reachable safely
+   * from an HTTP handler, so POST /orders is deferred rather than faked.
+   */
+  async brokers(): Promise<BrokerInfo[]> {
+    const r = await this.request<{ brokers: BrokerInfo[] }>('/brokers', { auth: true })
+    return r.brokers ?? []
   }
 
   async command(cmd: Command): Promise<unknown> {

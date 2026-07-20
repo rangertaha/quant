@@ -60,6 +60,8 @@ interface Props {
   onSelect?: (id: string | null) => void
   /** Open the chart-settings dialog (from the right-click menu). */
   onOpenChartSettings: () => void
+  /** When set, scroll the chart to center this time (unix seconds). */
+  goToTime?: number | null
 }
 
 // A hex color with an alpha suffix, for translucent fills/volume bars.
@@ -79,6 +81,7 @@ export function Chart({
   onCrosshair,
   onSelect,
   onOpenChartSettings,
+  goToTime,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const overlayRef = useRef<HTMLCanvasElement | null>(null)
@@ -669,6 +672,27 @@ export function Chart({
       )
     }
   }, [settings, chartType])
+
+  // Go-to-date: center the chart on the bar nearest the requested time.
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart || goToTime == null) return
+    const bs = barsRef.current
+    if (bs.length < 2) return
+    let idx = 0
+    let best = Infinity
+    for (let i = 0; i < bs.length; i++) {
+      const d = Math.abs(bs[i].time - goToTime)
+      if (d < best) {
+        best = d
+        idx = i
+      }
+    }
+    chart.timeScale().setVisibleLogicalRange({
+      from: (idx - 40) as Logical,
+      to: (idx + 40) as Logical,
+    })
+  }, [goToTime])
 
   // Push data whenever bars or indicator config change.
   useEffect(() => {

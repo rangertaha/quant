@@ -2078,3 +2078,69 @@
   background: var(--bg-3, var(--border));
   color: var(--accent);
 }
+
+/* Jobs launcher form. */
+.jobs-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 4px;
+}
+.jobs-note {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.job-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 4px 10px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+.job-form .input {
+  min-width: 92px;
+  flex: 0 1 auto;
+}
+.job-form .btn {
+  background: var(--accent);
+  color: #06121f;
+  border: none;
+  border-radius: 5px;
+  padding: 5px 12px;
+  font-weight: 600;
+  font-size: 12px;
+  cursor: pointer;
+}
+.job-form .btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Go-to-date control in the range bar. */
+.range-spacer {
+  flex: 1;
+}
+.range-goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+}
+.range-goto-icon {
+  font-size: 12px;
+  opacity: 0.7;
+}
+.range-date {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-dim);
+  font-size: 11px;
+  padding: 2px 4px;
+  color-scheme: dark;
+}
+.range-date:hover {
+  color: var(--text);
+}

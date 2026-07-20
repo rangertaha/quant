@@ -126,6 +126,7 @@ pub fn router(state: Shared) -> Router {
         .route("/bots/{name}/actions", get(get_bot_actions))
         .route("/bots/{name}/actions/{action}", post(run_bot_action))
         .route("/account", get(account))
+        .route("/brokers", get(list_brokers))
         .route("/commands", post(run_command))
         .route("/commands/schema", get(command_schema))
         .route("/jobs", get(list_jobs).post(submit_job))
@@ -607,6 +608,37 @@ async fn account(
         "allocated": sup.allocator.total_allocated().to_string(),
         "exposure": sup.exposure("BTC-USD", Price(price)).to_string(),
     })))
+}
+
+/// `GET /brokers` — the connectable brokers/accounts the system knows about.
+///
+/// Authenticated, like `/account` and `/plugins`: it reads plugin config and
+/// reports whether each broker's credential *secrets resolve* (never a value).
+/// The paper broker is always present and is the safe default; live venue
+/// plugins (e.g. `coinbase`) appear with `connected`/`paper` reflecting their
+/// config readiness and whether a bot on the running fleet already trades that
+/// venue. Read-only — nothing here mutates or contacts a venue.
+async fn list_brokers(
+    State(state): State<Shared>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let store = crate::server::plugins::PluginStore::new(&state.config_dir);
+
+    // The venues bots on the running fleet are actually trading — the "active
+    // broker(s)" half of the answer, read from the shared supervisor.
+    let active_venues: Vec<String> = {
+        let sup = state.supervisor.lock().expect("supervisor lock");
+        let mut v: Vec<String> = sup.bots.iter().map(|b| b.venue.as_str().to_string()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+
+    let secrets = state.secrets.lock().expect("secrets lock");
+    let present = |name: &str| secrets.get(name).is_some();
+    let views = crate::server::brokers::enumerate(&store, present, &active_venues).map_err(internal)?;
+    let brokers: Vec<serde_json::Value> =
+        views.iter().map(crate::server::brokers::view_json).collect();
+    Ok(Json(json!({ "brokers": brokers })))
 }
 
 /// `POST /jobs { "type": "backfill", ... }` — submit a typed operation.
