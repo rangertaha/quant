@@ -56,13 +56,6 @@ export interface Command {
   dry_run?: boolean
 }
 
-export interface CommandItemResult {
-  bot: string
-  ok: boolean
-  status?: string | null
-  code?: string | null
-}
-
 /**
  * Supported chart timeframes — must be values the server's `tf` parser accepts
  * (src/core/types.rs). The server rejects anything else with a 400, so this list
