@@ -2,6 +2,14 @@
 
 > Part of the [CLI](index.md) section. See the [docs index](../index.md).
 
+> **This page describes the *target* command surface — much of it is not yet
+> built.** For the commands `quant --help` actually offers today, see
+> **[index.md](index.md)** (the real surface). The namespaced verbs below —
+> `quant run`, `quant job`, `quant config`, `quant plugin`, `quant secret`,
+> `quant server`, `quant events`, `quant reconcile`, `quant research`, `quant
+> cmd` — are design, not current behaviour; today those live over the HTTP API
+> or not at all.
+
 ## The server is optional
 
 **No command requires a running server.** The server is a deployment mode for

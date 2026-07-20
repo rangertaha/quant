@@ -1,6 +1,7 @@
 # Roadmap
 
-> Status: current as of M6 (dry-run). See [index.md](../index.md).
+> Status: current through M7 (signals, jobs). M4 met; M8–M9 (desktop app) in
+> progress. See [index.md](../index.md).
 
 Deliberately front-loads the end-to-end path. **M1 is the milestone v1 never
 reached**, and it comes before any server, plugin registry, or scripting layer.
@@ -13,10 +14,11 @@ reached**, and it comes before any server, plugin registry, or scripting layer.
 | M1 | Honest backtest | ● done |
 | M2 | Rhai | ● done |
 | M3 | Risk, sleeves, sizer, log | ◐ risk and sizer done; the log is **not wired in** |
-| M4 | Live feed + paper | ◐ paper and parity done; `compare` and candle reconciliation missing |
-| M5 | Server | ◐ supervisor, commands, secrets done; no watched directory, no jobs |
+| M4 | Live feed + paper | ● paper, `compare`, `verify-parity`, and official-candle reconciliation all done |
+| M5 | Server | ◐ supervisor, commands, secrets, **jobs** done; no watched directory, no `POST /bots` |
 | M6 | Live | ◐ signing and arming done; **submission deliberately unbuilt** |
-| M7–M9 | Signals, UI, research | ○ not started |
+| M7 | Signals & plugins | ● done — sources, point-in-time history, notifiers, second venue, jobs |
+| M8–M9 | UI / desktop | ◐ desktop app (Tauri) in progress; the built-in HTML dashboard was retired in favour of it |
 
 Each milestone below carries the same marker, with the specific gaps named. A
 milestone is not "done" because the code exists — it is done when its stated

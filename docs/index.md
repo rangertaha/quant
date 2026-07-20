@@ -84,7 +84,7 @@ visibility lag, plus an `on_signal` immediate path), external HTTP signal
 sources loaded from conf.d TOML, two more venues behind the `DataSource` port —
 Kraken (batch candles only) and Binance (batch klines plus a live trade feed;
 the first *pure* data provider, wired for backfill and never as a broker),
-severity-routed notifiers, jobs (`backfill`/`verify`/`backtest`/`sweep` via
+severity-routed notifiers, jobs (`backfill`/`verify`/`reconcile`/`backtest`/`sweep`/`compare`/`parity` via
 `POST /jobs`, the `backtest` job recording a dashboard-renderable run artifact),
 and all three signal transports — an HTTP poller (`--signal-source`), a websocket
 (`--ws-signal-source`), and a webhook received at `POST /signals/:name`

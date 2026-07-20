@@ -2,6 +2,12 @@
 
 > Part of the [API](index.md) section. See the [docs index](../index.md).
 
+> **This page is the design target — the full intended route surface, much of it
+> not yet built.** For the routes that actually exist today and their exact
+> request/response shapes, the canonical reference is the **[OpenAPI
+> spec](openapi.yaml)** — served live at `/openapi.yaml`, browsable at `/docs`,
+> or via `quant docs`.
+
 ## Routes
 
 ```
@@ -41,7 +47,8 @@ GET  /reconcile                venue vs internal state, with diff
 
 POST /bots      {name, script, config}    submit — validate, compile, start
                                           (replace = delete_bot then re-submit)
-POST /jobs      {type, params}            backfill | verify | backtest | sweep
+POST /jobs      {type, params}            backfill | verify | reconcile |
+                                          backtest | sweep | compare | parity
 POST /signals/:name {value, ts_event?}    push to a webhook signal source
 POST /commands  {action, select, ...}     ALL mutations
 

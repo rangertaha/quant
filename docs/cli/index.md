@@ -27,11 +27,15 @@ quant serve [--bind --bot name=script.rhai:sleeve --equity
 
 quant tui [--url --interval]                      # full-screen terminal app
 
+quant docs [--bind]                               # serve the OpenAPI reference
+
 quant completions <bash|zsh|fish|...>            # shell completion script
 ```
 
 `serve` exposes jobs at `POST /jobs` / `GET /jobs/{id}` (backfill, verify,
-backtest, sweep) — API-only, there is no `quant jobs` verb. Signal sources are
+reconcile, backtest, sweep, compare, parity) — API-only, there is no `quant
+jobs` verb. It also serves its API reference at `/docs` and the OpenAPI spec at
+`/openapi.yaml` (or run `quant docs` standalone). Signal sources are
 declared as conf.d-style TOML files: `--signal-source` for an HTTP poller,
 `--ws-signal-source` for a websocket, and `--webhook-signal` for one pushed to
 `POST /signals/:name` (M7).
