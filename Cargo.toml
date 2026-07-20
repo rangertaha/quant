@@ -59,7 +59,6 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 flate2 = "1"
 axum = "0.8"
-tower-http = { version = "0.7", features = ["trace"] }
 sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
