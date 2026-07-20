@@ -77,9 +77,8 @@ backtest engine and its metrics, Rhai bots, incremental indicators wrapped as
 SQL window functions, the sizer and both risk tiers, paper trading on a live
 Coinbase **or Binance** feed (`quant paper --venue` picks the source, and
 `venues::stream_trades` maps the venue to its websocket), backtest/live decision
-parity, the supervisor and control plane with two operator views over it — the
-inline `quant top` status board and the new full-screen `quant tui` terminal
-app — and a Coinbase live broker that is fully disarmed. M7 added point-in-time
+parity, the supervisor and control plane with a full-screen `quant tui` terminal
+operator view over it — and a Coinbase live broker that is fully disarmed. M7 added point-in-time
 signals wired into the live loop (subscribe/publish from bots, the one-bar
 visibility lag, plus an `on_signal` immediate path), external HTTP signal
 sources loaded from conf.d TOML, two more venues behind the `DataSource` port —

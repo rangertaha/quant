@@ -9,8 +9,8 @@
 //!
 //! Reads are `GET /bots` and `GET /account`. The only mutations are the
 //! reversible ones — pause and resume the selected bot through `POST /commands`.
-//! Flatten and kill send live orders and stay behind `quant top`'s explicit
-//! y/n confirmation rather than a single keystroke here.
+//! Flatten and kill send live orders and are intentionally not bound here —
+//! issue them from the dashboard or the control-plane API.
 
 use std::io::{stdout, IsTerminal, Stdout, Write};
 use std::time::Duration;
@@ -35,7 +35,7 @@ use quant::core::{Error, Result};
 //
 // Loose on purpose: every field defaults and unknown fields are ignored, so a
 // server that grows or drops a field this view does not render still parses.
-// The shapes mirror src/server/http.rs (and src/top.rs's copies).
+// The shapes mirror src/server/http.rs.
 
 #[derive(Deserialize, Default)]
 struct BotsResp {
@@ -170,7 +170,7 @@ fn oops(e: impl std::fmt::Display) -> Error {
 pub async fn run(url: &str, interval: f64) -> Result<()> {
     if !stdout().is_terminal() {
         return Err(Error::Other(anyhow::anyhow!(
-            "quant tui needs an interactive terminal — use `quant top --once` for a scriptable snapshot"
+            "quant tui needs an interactive terminal (stdout is not a tty)"
         )));
     }
 

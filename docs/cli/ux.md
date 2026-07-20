@@ -51,7 +51,7 @@ Three things are always visible because they are what you actually need:
 that hides a failed bot behind a subcommand is a dashboard you will not check.
 
 `quant` prints once and exits — pipeable, scriptable, `-o json`-able.
-**`quant top` is the same view, live**, the way `top(1)` is to `ps(1)`. That is
+**`quant tui` is the same view, live**, the way `top(1)` is to `ps(1)`. That is
 the one to leave open on a second monitor while bots are running.
 
 ## Errors say what broke *and* what to do
@@ -186,17 +186,17 @@ quant run compare last last~1               # last vs previous
 quant bot logs btc_sma --since 1h
 ```
 
-**`quant top` is the live dashboard**, and `--watch` re-renders any other read
+**`quant tui` is the live dashboard**, and `--watch` re-renders any other read
 command:
 
 ```bash
-quant top                    # live dashboard, like top(1)
+quant tui                    # live dashboard, like top(1)
 quant bot list --watch
 quant run show last --watch  # a running backtest's progress
 ```
 
-`quant` and `quant top` pair the way `ps` and `top` do — a snapshot you can
-pipe, and a live view you sit in front of. `quant top` is the one to leave open
+`quant` and `quant tui` pair the way `ps` and `top` do — a snapshot you can
+pipe, and a live view you sit in front of. `quant tui` is the one to leave open
 on a second monitor while bots are running.
 
 **`--why` explains a decision:**
@@ -221,7 +221,7 @@ nearly free — the event log already contains every input.
 | Flag | Purpose |
 |---|---|
 | `-o, --output` | `table` (default), `json`, `yaml`, `csv` |
-| `--watch` | Re-render a read command on change (see `quant top`) |
+| `--watch` | Re-render a read command on change (see `quant tui`) |
 | `--dry-run` | Preview any mutation |
 | `--yes` | Skip confirmation (never for `quant live`) |
 | `--profile` | Target a server: `local`, `vps`; or `QUANT_PROFILE` |

@@ -13,7 +13,6 @@ use quant::cli::{fmt_delta, fmt_metric, fmt_signed_money, parse_bot_spec, parse_
 use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
 
-mod top;
 mod tui;
 
 /// The `quant` wordmark in ASCII (figlet, "slant"). Shown at the top of `--help`
@@ -202,36 +201,14 @@ enum Command {
         equity: f64,
     },
 
-    /// Live terminal monitor and control surface for a running `quant serve`.
-    ///
-    /// Polls the control plane — `/bots`, `/account`, `/jobs` — and repaints a
-    /// compact status board on an interval, like Unix `top`. On a terminal it
-    /// also drives the plane: select a bot with ↑/↓ and pause/resume it, or
-    /// flatten/kill behind a y/n confirm. `--once` and piped runs stay
-    /// read-only. Needs `QUANT_TOKEN` set to the server's bearer token.
-    #[command(after_help = "EXAMPLE:\n\
-        \x20 QUANT_TOKEN=secret quant top --url http://127.0.0.1:8088\n\
-        \x20 quant top --once            # one frame, for scripts/CI\n\n\
-        KEYS: ↑/↓ select · p pause · u resume · f flatten · k kill · r refresh · q quit")]
-    Top {
-        /// Base URL of the running server.
-        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
-        url: String,
-        /// Seconds between refreshes.
-        #[arg(long, default_value_t = 2.0, value_name = "SECS")]
-        interval: f64,
-        /// Render a single frame and exit — no clear-screen loop, for scripts.
-        #[arg(long)]
-        once: bool,
-    },
-
     /// Full-screen terminal UI for a running `quant serve`.
     ///
-    /// The alternate-screen *application* to `top`'s inline board: it takes over
-    /// the terminal, shows a persistent header / bot table / footer, and
-    /// restores the screen exactly on exit. Reads are `/bots` and `/account`;
-    /// the only actions are the reversible ones — pause and resume the selected
-    /// bot. Flatten and kill stay behind `quant top`'s y/n confirm.
+    /// A full-screen application over the control plane: it takes over the
+    /// terminal on the alternate screen, shows a persistent header / bot table /
+    /// footer, and restores the screen exactly on exit. Reads are `/bots` and
+    /// `/account`; the only actions are the reversible ones — pause and resume
+    /// the selected bot. Flatten and kill are intentionally not bound to a
+    /// keystroke here. Needs `QUANT_TOKEN` set to the server's bearer token.
     #[command(after_help = "EXAMPLE:\n\
         \x20 QUANT_TOKEN=secret quant tui --url http://127.0.0.1:8088\n\n\
         KEYS: ↑/↓ select · p pause · u resume · r refresh · q quit")]
@@ -425,11 +402,6 @@ async fn run() -> Result<()> {
             )
             .await
         }
-        Command::Top {
-            url,
-            interval,
-            once,
-        } => top::run(&url, interval, once).await,
         Command::Tui { url, interval } => tui::run(&url, interval).await,
         Command::VerifyParity {
             ticks,

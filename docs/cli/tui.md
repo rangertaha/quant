@@ -2,16 +2,14 @@
 
 > Part of the [CLI](index.md) section. See the [docs index](../index.md).
 
-A **full-screen** terminal application for a running `quant serve`, where
-[`top`](top.md) is the compact status board that repaints in place. `tui` takes
+A **full-screen** terminal application for a running `quant serve`. `tui` takes
 over the whole screen on the alternate buffer — a persistent header, a scrolling
 bot table, and a fixed footer — and reads the same control-plane REST API the
 dashboard uses (`GET /bots` and `GET /account`) on an interval.
 
-Where `top` repaints a single block on the current line and owns the destructive
-actions, `tui` is a longer-lived cockpit: it selects a bot and **pauses or
-resumes** it. Flatten and the kill switch deliberately stay behind [`top`](top.md)'s
-`y`/`n` confirmation — `tui` never fires a live order path.
+`tui` is a longer-lived cockpit: it selects a bot and **pauses or resumes** it.
+Flatten and the kill switch are deliberately not bound here — `tui` never fires a
+live order path; issue those from the dashboard or the control-plane API.
 
 ```
  quant tui — http://127.0.0.1:8088                          2026-07-20 02:50 UTC
@@ -30,8 +28,8 @@ row is marked `▸`.
 
 ## Connecting
 
-Like `top`, `tui` is a client of a running server, so it needs the address and
-the bearer token.
+`tui` is a client of a running server, so it needs the address and the bearer
+token.
 
 | Source | Default | Notes |
 |---|---|---|
@@ -60,9 +58,9 @@ QUANT_TOKEN=secret quant tui --url http://127.0.0.1:8088
 | `q` | quit |
 
 Pause and resume apply immediately, issuing the same `POST /commands` the
-dashboard and `top` use. There is no confirmation because neither action places
-an order — the two that do (flatten, kill) are reachable only from
-[`top`](top.md).
+dashboard uses. There is no confirmation because neither action places an order
+— the two that do (flatten, kill) are not bound here; issue them from the
+dashboard or the control-plane API.
 
 ## The terminal is always restored
 

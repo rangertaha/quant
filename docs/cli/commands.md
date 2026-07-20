@@ -85,8 +85,7 @@ quant bot foretest <bot> --from 2024-01-01 --to 2025-01-01
 quant bot paper    <bot> --from 2024-01-01 --to 2025-01-01
 quant bot live     <bot> --from 2024-01-01 --to 2025-01-01
 
-# live views
-quant top                             # like top(1); `quant` alone is the snapshot
+# live view
 quant tui                             # full-screen alternate-screen cockpit
 
 # control  (all mutations -> POST /commands)
@@ -150,15 +149,12 @@ Selector flags map 1:1 onto API selectors — `--bots a,b`, `--all`, `--tag`,
 `--venue`, `--status`, `--plugins`, `--jobs`, `--order-ids` — so anything doable
 over HTTP is doable from a shell without a translation table.
 
-### `quant top` and `quant tui` ship today
+### `quant tui` ships today
 
-Most of the surface above is the target. **`quant top` is implemented** — a
-live monitor and control surface for a running server: see [top.md](top.md) for
-its flags, interactive keys (select a bot; pause, resume, flatten, kill), and
-read-only `--once`/piped modes. **`quant tui`** is its full-screen sibling — an
-alternate-screen application that reads the same `/bots` and `/account` API and
-pauses/resumes the selected bot; see [tui.md](tui.md). The destructive actions
-stay behind `top`'s confirmation.
+Most of the surface above is the target. **`quant tui` is implemented** — a
+full-screen alternate-screen application that reads the same `/bots` and
+`/account` API the dashboard uses and pauses/resumes the selected bot; see
+[tui.md](tui.md).
 
 ### Two worth calling out
 

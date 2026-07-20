@@ -25,7 +25,6 @@ quant compare <RUN_A> <RUN_B> [--tolerance-bps]  # outcome diff: P&L + slippage
 quant serve [--bind --bot name=script.rhai:sleeve --equity
              --signal-source <file.toml>]   # repeatable, one file per source
 
-quant top [--url --interval --once]              # inline live status board
 quant tui [--url --interval]                      # full-screen terminal app
 
 quant completions <bash|zsh|fish|...>            # shell completion script
@@ -37,12 +36,10 @@ declared as conf.d-style TOML files: `--signal-source` for an HTTP poller,
 `--ws-signal-source` for a websocket, and `--webhook-signal` for one pushed to
 `POST /signals/:name` (M7).
 
-Two live views watch a running `serve`, both clients of the same REST API:
-[`top`](top.md) repaints a compact status board **in place** on the current
-line, while [`tui`](tui.md) is a **full-screen** alternate-screen application
-with a persistent header, bot table, and footer that restores the terminal on
-every exit. `top` owns the destructive actions (flatten, kill) behind a
-confirmation; `tui` pauses and resumes the selected bot.
+[`tui`](tui.md) watches a running `serve` as a client of the same REST API: a
+**full-screen** alternate-screen application with a persistent header, bot
+table, and footer that restores the terminal on every exit. It pauses and
+resumes the selected bot; flatten and kill are not bound there.
 
 Every command carries copy-pasteable examples in its `--help`, `--tf`/`--venue`
 list their valid values, and a bare `quant` (or bare `quant backfill`) prints
@@ -109,7 +106,6 @@ Same shape as `git stash` / `git stash list`.
 
 - [The Ladder](ladder.md) — the five-rung promotion ladder and the two ways to run it.
 - [Commands](commands.md) — the full command surface, and why the server is optional.
-- [top](top.md) — the inline, repaint-in-place live status board and control surface.
 - [tui](tui.md) — the full-screen alternate-screen terminal application.
 - [User Experience](ux.md) — first run, orientation, errors, confirmations, progress, results, ergonomics, and global flags.
 - [Exit Codes](exit-codes.md) — how exit codes map to status namespaces.
