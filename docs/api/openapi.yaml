@@ -1,0 +1,768 @@
+openapi: 3.1.0
+info:
+  title: quant control-plane API
+  version: 0.2.0
+  description: |
+    The REST control plane for `quant serve` — an event-driven algorithmic
+    trading engine.
+
+    **Transport convention.** A *domain rejection* is a success at the transport
+    layer: the request was well-formed and the engine's answer was simply "no".
+    Such responses return **200** (or **207** for a partially-applied command)
+    with a body carrying a machine-readable `code`. **4xx** is reserved for
+    malformed requests, **401** for a missing/invalid token, and **404** for a
+    named resource that does not exist. Every `code` is a stable
+    `NAMESPACE.REASON` string (see the status-code catalogue).
+
+    **Auth.** Reads under *Market data* and *Runs* plus `/events` and `/health`
+    are public. Every mutation, and everything touching bots, the account,
+    secrets, and plugins, requires a bearer token (`Authorization: Bearer
+    <token>`), set via `QUANT_TOKEN` or generated and printed at startup.
+  license:
+    name: See repository
+servers:
+  - url: http://127.0.0.1:8088
+    description: Default local bind
+
+tags:
+  - name: Health
+  - name: Market data
+  - name: Runs
+  - name: Bots
+  - name: Account
+  - name: Commands
+  - name: Jobs
+  - name: Signals
+  - name: Secrets
+  - name: Plugins
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      operationId: health
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: The server is up.
+          content:
+            text/plain:
+              schema: { type: string, example: ok }
+
+  /events:
+    get:
+      tags: [Health]
+      operationId: events
+      summary: Server-Sent Events stream of live-run pings
+      description: |
+        A `text/event-stream`. Each event's `data` is `{"run":"<id>"}`, emitted
+        when that run's artifact was just rewritten, so a client refetches
+        without polling. Public and secret-free; served with a permissive
+        `Access-Control-Allow-Origin: *` so a browser `EventSource` can consume
+        it.
+      security: []
+      responses:
+        "200":
+          description: An open SSE stream.
+          content:
+            text/event-stream:
+              schema: { type: string }
+
+  /bars:
+    get:
+      tags: [Market data]
+      operationId: getBars
+      summary: OHLCV candles for charting
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/symbol"
+        - $ref: "#/components/parameters/tf"
+        - $ref: "#/components/parameters/venue"
+        - $ref: "#/components/parameters/from"
+        - $ref: "#/components/parameters/to"
+      responses:
+        "200":
+          description: Candles in charting shape (`time` is Unix seconds of the bar open).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  symbol: { type: string }
+                  timeframe: { type: string }
+                  venue: { type: string }
+                  bars:
+                    type: array
+                    items: { $ref: "#/components/schemas/Candle" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /indicators:
+    get:
+      tags: [Market data]
+      operationId: listIndicators
+      summary: Indicator kinds the engine can compute
+      description: |
+        Sourced from the same registry the SQL window functions and the script
+        host build from — the chart is offered exactly what the backend can
+        reproduce.
+      security: []
+      responses:
+        "200":
+          description: Available indicator kinds.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  indicators:
+                    type: array
+                    items:
+                      type: object
+                      properties: { kind: { type: string } }
+
+  /indicators/{kind}:
+    get:
+      tags: [Market data]
+      operationId: computeIndicator
+      summary: An indicator series over the same bars /bars returns
+      description: |
+        Computed by the engine's own incremental implementation, over the same
+        bars the chart draws — the overlay cannot drift from the engine. Points
+        begin only once the indicator has warmed up.
+      security: []
+      parameters:
+        - name: kind
+          in: path
+          required: true
+          schema: { type: string, example: sma }
+        - $ref: "#/components/parameters/symbol"
+        - $ref: "#/components/parameters/tf"
+        - $ref: "#/components/parameters/venue"
+        - name: period
+          in: query
+          schema: { type: integer, default: 20, minimum: 1 }
+        - $ref: "#/components/parameters/from"
+        - $ref: "#/components/parameters/to"
+      responses:
+        "200":
+          description: The indicator series.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  kind: { type: string }
+                  period: { type: integer }
+                  symbol: { type: string }
+                  timeframe: { type: string }
+                  venue: { type: string }
+                  points:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        time: { type: integer }
+                        value: { type: number }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: No such indicator kind (`VALIDATION.UNKNOWN_INDICATOR`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /runs:
+    get:
+      tags: [Runs]
+      operationId: listRuns
+      summary: Every run's summary, newest first
+      security: []
+      responses:
+        "200":
+          description: Run summaries.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs:
+                    type: array
+                    items: { $ref: "#/components/schemas/RunSummary" }
+
+  /runs/{id}:
+    get:
+      tags: [Runs]
+      operationId: getRun
+      summary: The full artifact for one run
+      security: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The run artifact (metrics, equity curve, fills, decisions).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunArtifact" }
+        "404":
+          description: No such run (`RUN.NOT_FOUND`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /bots:
+    get:
+      tags: [Bots]
+      operationId: listBots
+      summary: Running bots, with state, sleeve, and position
+      responses:
+        "200":
+          description: Bots.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  bots:
+                    type: array
+                    items: { $ref: "#/components/schemas/Bot" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /bots/{name}/source:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Bots]
+      operationId: getBotSource
+      summary: A scripted bot's editable source
+      description: A compiled-in Rust bot has no source — that is a 200 with `source: null`, not a 404.
+      responses:
+        "200":
+          description: The bot's source (or null if not scripted).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  source: { type: [string, "null"] }
+                  scripted: { type: boolean }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/BotNotFound" }
+    put:
+      tags: [Bots]
+      operationId: putBotSource
+      summary: Hot-reload a scripted bot's source
+      description: |
+        Compiled and validated exactly as at deploy. A syntax error or a change
+        to the deploy-time contract (instrument / signal subscriptions) is a
+        domain "no" — 200 with `{reloaded:false, code, message}` — and the
+        running script is left untouched.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source]
+              properties: { source: { type: string } }
+      responses:
+        "200":
+          description: Reloaded, or refused (`reloaded:false`).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  reloaded: { type: boolean }
+                  actions: { type: array, items: { type: string } }
+                  code: { type: string }
+                  message: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/BotNotFound" }
+
+  /bots/{name}/actions:
+    get:
+      tags: [Bots]
+      operationId: getBotActions
+      summary: Custom actions a scripted bot registered
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The action list.
+          content: { application/json: { schema: { type: object } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/BotNotFound" }
+
+  /bots/{name}/actions/{action}:
+    post:
+      tags: [Bots]
+      operationId: runBotAction
+      summary: Run one custom action (sandboxed — no orders)
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+        - { name: action, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The action result, or a domain "no".
+          content: { application/json: { schema: { type: object } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/BotNotFound" }
+
+  /account:
+    get:
+      tags: [Account]
+      operationId: account
+      summary: Equity, kill-switch, allocation, and exposure
+      responses:
+        "200":
+          description: Account snapshot.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  equity: { type: string }
+                  kill_switch: { type: boolean }
+                  allocated: { type: string }
+                  exposure: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /commands:
+    post:
+      tags: [Commands]
+      operationId: runCommand
+      summary: Apply a mutation (pause, resume, flatten, kill, release)
+      description: |
+        The single mutation entry point. Pass an `idempotency_key` so a retried
+        flatten is a no-op rather than a second market sell; the original
+        response (including a 207 on mixed outcomes) is replayed. `dry_run`
+        reports what would happen without applying it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Command" }
+      responses:
+        "200":
+          description: Applied (all outcomes uniform), or a domain "no" (`COMMAND.NO_MATCH`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CommandResult" }
+        "207":
+          description: Multi-status — outcomes were mixed (e.g. a partly-applied flatten).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CommandResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /jobs:
+    get:
+      tags: [Jobs]
+      operationId: listJobs
+      summary: Every submitted job
+      responses:
+        "200":
+          description: Jobs.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs:
+                    type: array
+                    items: { $ref: "#/components/schemas/JobRecord" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Jobs]
+      operationId: submitJob
+      summary: Submit a typed background operation
+      description: |
+        The whole body is handed to the job as its params. `type` is one of
+        `backfill`, `verify`, `reconcile`, `backtest`, `sweep`, `compare`,
+        `parity`. An unknown type is a 400.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type]
+              properties:
+                type:
+                  type: string
+                  enum: [backfill, verify, reconcile, backtest, sweep, compare, parity]
+              additionalProperties: true
+            examples:
+              backfill:
+                value: { type: backfill, symbol: BTC-USD, timeframe: 1h, from: "2024-01-01" }
+              compare:
+                value: { type: compare, a: "bt_…", b: "paper_…", tolerance_bps: 10 }
+      responses:
+        "200":
+          description: Accepted; the job runs in the background.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  state: { type: string, example: QUEUED }
+        "400":
+          description: Missing `type` (`JOB.BAD_PARAMS`) or unknown type (`JOB.UNKNOWN_TYPE`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /jobs/{id}:
+    get:
+      tags: [Jobs]
+      operationId: getJob
+      summary: A job's status, progress, and result once terminal
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The job record.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JobRecord" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such job (`JOB.NOT_FOUND`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /signals/{name}:
+    post:
+      tags: [Signals]
+      operationId: receiveSignal
+      summary: Push a value to a webhook signal source
+      description: |
+        The named sink must have been registered from a `--webhook-signal`
+        config at startup. A wrong-typed body is `DATA.BAD_SIGNAL`; a full or
+        closed queue is a 503 (`DATA.SINK_UNAVAILABLE`) rather than a hung
+        request.
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value]
+              properties:
+                value: { type: number }
+                ts_event: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Accepted onto the runner's channel.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  signal: { type: string }
+                  accepted: { type: boolean }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such webhook signal source (`VALIDATION.UNKNOWN_SIGNAL`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+        "503":
+          description: The runner is not draining (`DATA.SINK_UNAVAILABLE`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /secrets:
+    get:
+      tags: [Secrets]
+      operationId: listSecrets
+      summary: Secret names and fingerprints — never values
+      responses:
+        "200":
+          description: Names and fingerprints only.
+          content: { application/json: { schema: { type: object, properties: { secrets: { type: array, items: { type: object } } } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Secrets]
+      operationId: setSecret
+      summary: Set or rotate a secret (write-only)
+      description: The response carries the name and fingerprint, never the value. The handler never logs the body.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, value]
+              properties:
+                name: { type: string }
+                value: { type: string }
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  set: { type: boolean }
+                  fingerprint: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /secrets/{name}:
+    delete:
+      tags: [Secrets]
+      operationId: removeSecret
+      summary: Remove a secret
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Whether a secret was removed (idempotent).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  removed: { type: boolean }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /secrets/{name}/test:
+    post:
+      tags: [Secrets]
+      operationId: testSecret
+      summary: Verify a credential works, without returning it
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: ok/error only — never material. A missing secret is `ok:false` with `SECRET.NOT_FOUND`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  ok: { type: boolean }
+                  fingerprint: { type: string }
+                  code: { type: [string, "null"] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /plugins:
+    get:
+      tags: [Plugins]
+      operationId: listPlugins
+      summary: Every configurable plugin, its effective config, and bound secret names
+      responses:
+        "200":
+          description: Plugin descriptors (never secret values).
+          content: { application/json: { schema: { type: object, properties: { plugins: { type: array, items: { type: object } } } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /plugins/{name}:
+    get:
+      tags: [Plugins]
+      operationId: getPlugin
+      summary: One plugin's effective config
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The plugin descriptor.
+          content: { application/json: { schema: { type: object } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such plugin (`PLUGIN.NOT_FOUND`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+  /plugins/{name}/config:
+    put:
+      tags: [Plugins]
+      operationId: putPluginConfig
+      summary: Validate and persist a plugin config override
+      description: |
+        A partial override. Absent keys keep their stored value; `config` sets
+        non-secret fields, `secrets` binds secret fields to names in the
+        `SecretStore` (never values).
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled: { type: boolean }
+                config: { type: object, additionalProperties: true }
+                secrets: { type: object, additionalProperties: { type: string } }
+      responses:
+        "200":
+          description: The updated descriptor.
+          content: { application/json: { schema: { type: object } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such plugin (`PLUGIN.NOT_FOUND`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: "`Authorization: Bearer <token>` — the token from `QUANT_TOKEN` or startup."
+
+  parameters:
+    symbol:
+      name: symbol
+      in: query
+      required: true
+      schema: { type: string, example: BTC-USD }
+    tf:
+      name: tf
+      in: query
+      schema: { type: string, default: "1h", example: "1h" }
+    venue:
+      name: venue
+      in: query
+      schema: { type: string, default: coinbase }
+    from:
+      name: from
+      in: query
+      description: Inclusive day, `YYYY-MM-DD`.
+      schema: { type: string, format: date }
+    to:
+      name: to
+      in: query
+      description: Exclusive day, `YYYY-MM-DD`.
+      schema: { type: string, format: date }
+
+  responses:
+    BadRequest:
+      description: Malformed request (a bad symbol, timeframe, venue, or date).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
+    Unauthorized:
+      description: Missing or invalid bearer token (`AUTH.INVALID_TOKEN`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
+    BotNotFound:
+      description: No such bot (`COMMAND.NO_MATCH`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiError" }
+
+  schemas:
+    ApiError:
+      type: object
+      description: The error/refusal envelope — a stable `code` plus a human `message`.
+      properties:
+        code: { type: string, example: RUN.NOT_FOUND }
+        message: { type: string }
+      required: [code, message]
+
+    Candle:
+      type: object
+      properties:
+        time: { type: integer, description: Unix seconds of the bar open }
+        open: { type: number }
+        high: { type: number }
+        low: { type: number }
+        close: { type: number }
+        volume: { type: number }
+
+    RunSummary:
+      type: object
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [backtest, paper, live] }
+        symbol: { type: string }
+        timeframe: { type: string }
+        created: { type: string, format: date-time }
+        ending_equity: { type: number }
+        total_return: { type: number }
+
+    RunArtifact:
+      allOf:
+        - $ref: "#/components/schemas/RunSummary"
+        - type: object
+          properties:
+            metrics: { type: object, additionalProperties: true }
+            equity:
+              type: array
+              items:
+                type: object
+                properties:
+                  ts: { type: string, format: date-time }
+                  equity: { type: number }
+            fills: { type: array, items: { type: object } }
+            decisions: { type: array, items: { type: object } }
+            rejections: { type: array, items: { type: object } }
+
+    Bot:
+      type: object
+      properties:
+        name: { type: string }
+        instrument: { type: string }
+        state: { type: string, example: RUNNING }
+        sleeve: { type: string }
+        position: { type: string }
+        last_target: { type: [number, "null"] }
+
+    Command:
+      type: object
+      required: [action, select]
+      properties:
+        action: { type: string, enum: [pause, resume, flatten, kill, release] }
+        select:
+          description: Selector — e.g. `{"all":true}` or `{"bots":["a","b"]}`.
+          type: object
+        dry_run: { type: boolean, default: false }
+        idempotency_key: { type: string }
+
+    CommandResult:
+      type: object
+      properties:
+        command_id: { type: string }
+        dry_run: { type: boolean }
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              bot: { type: string }
+              ok: { type: boolean }
+              status: { type: [string, "null"] }
+              code: { type: [string, "null"] }
+
+    JobRecord:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string }
+        state: { type: string, enum: [QUEUED, RUNNING, SUCCEEDED, PARTIAL, FAILED, CANCELLED] }
+        progress: { type: number }
+        message: { type: string }
+        result: { type: [object, "null"] }
+        error: { type: [string, "null"] }
