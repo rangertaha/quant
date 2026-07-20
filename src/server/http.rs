@@ -244,6 +244,21 @@ struct BarsQuery {
     venue: String,
     from: Option<String>,
     to: Option<String>,
+    /// Cap the response to the most recent N candles. Omitted returns the whole
+    /// window — but a multi-year 1m series is large, so a chart should ask for
+    /// what it draws.
+    limit: Option<usize>,
+}
+
+/// Keep at most the most recent `limit` items (the tail, since a chart wants the
+/// latest data); `None` returns everything.
+fn tail<T>(mut items: Vec<T>, limit: Option<usize>) -> Vec<T> {
+    if let Some(n) = limit {
+        if items.len() > n {
+            items.drain(0..items.len() - n);
+        }
+    }
+    items
 }
 
 fn default_tf() -> String {
@@ -289,6 +304,7 @@ async fn get_bars(
             })
         })
         .collect();
+    let candles = tail(candles, q.limit);
 
     Ok(Json(json!({
         "symbol": symbol.as_str(),
@@ -335,6 +351,10 @@ struct IndicatorQuery {
     period: usize,
     from: Option<String>,
     to: Option<String>,
+    /// Cap the response to the most recent N points. The indicator still warms
+    /// up over the whole series — only the returned tail is trimmed — so the
+    /// values are identical to an unlimited request.
+    limit: Option<usize>,
 }
 
 fn default_period() -> usize {
@@ -400,6 +420,8 @@ async fn compute_indicator(
             Some(json!({ "time": b.ts_open.timestamp(), "value": v }))
         })
         .collect();
+    // Trim AFTER computing, so warmup uses the full history.
+    let points = tail(points, q.limit);
 
     Ok(Json(json!({
         "kind": kind,
@@ -1302,6 +1324,7 @@ mod tests {
                 venue: "coinbase".into(),
                 from: None,
                 to: None,
+                limit: None,
             }),
         )
         .await;
@@ -1309,6 +1332,14 @@ mod tests {
             bars.is_ok(),
             "bars on an empty catalogue is an empty list, not an error"
         );
+    }
+
+    #[test]
+    fn tail_keeps_the_most_recent() {
+        assert_eq!(tail(vec![1, 2, 3, 4, 5], Some(2)), vec![4, 5]);
+        assert_eq!(tail(vec![1, 2, 3], None), vec![1, 2, 3]);
+        assert_eq!(tail(vec![1, 2], Some(5)), vec![1, 2], "fewer than the cap");
+        assert_eq!(tail(Vec::<i32>::new(), Some(3)), Vec::<i32>::new());
     }
 
     /// The API reference is public — the spec and viewer need no token, since a
@@ -1397,6 +1428,7 @@ mod tests {
                 venue: "coinbase".into(),
                 from: None,
                 to: None,
+                limit: None,
             }),
         )
         .await
@@ -1414,6 +1446,7 @@ mod tests {
                 venue: "coinbase".into(),
                 from: None,
                 to: None,
+                limit: None,
             }),
         )
         .await
@@ -1686,6 +1719,7 @@ mod tests {
                 period: 20,
                 from: None,
                 to: None,
+                limit: None,
             }),
         )
         .await
@@ -1733,6 +1767,7 @@ mod tests {
                 period: 3,
                 from: None,
                 to: None,
+                limit: None,
             }),
         )
         .await

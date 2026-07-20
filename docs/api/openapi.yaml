@@ -84,6 +84,7 @@ paths:
         - $ref: "#/components/parameters/venue"
         - $ref: "#/components/parameters/from"
         - $ref: "#/components/parameters/to"
+        - $ref: "#/components/parameters/limit"
       responses:
         "200":
           description: Candles in charting shape (`time` is Unix seconds of the bar open).
@@ -147,6 +148,7 @@ paths:
           schema: { type: integer, default: 20, minimum: 1 }
         - $ref: "#/components/parameters/from"
         - $ref: "#/components/parameters/to"
+        - $ref: "#/components/parameters/limit"
       responses:
         "200":
           description: The indicator series.
@@ -655,6 +657,11 @@ components:
       in: query
       description: Exclusive day, `YYYY-MM-DD`.
       schema: { type: string, format: date }
+    limit:
+      name: limit
+      in: query
+      description: Cap the response to the most recent N items (the tail). Omitted returns the whole window.
+      schema: { type: integer, minimum: 1 }
 
   responses:
     BadRequest:
