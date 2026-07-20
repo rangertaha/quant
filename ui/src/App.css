@@ -1099,6 +1099,11 @@
   padding: 10px;
   resize: none;
 }
+.rhai-args {
+  margin: 6px 0;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 12px;
+}
 
 /* Plugin panel controls */
 .plugin-enable {

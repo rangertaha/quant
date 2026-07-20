@@ -21,6 +21,7 @@ export function RhaiPanel({ client, bots }: Props) {
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [actions, setActions] = useState<string[]>([])
+  const [argsText, setArgsText] = useState('')
   const [result, setResult] = useState<string>()
   const [error, setError] = useState<Error>()
 
@@ -50,9 +51,21 @@ export function RhaiPanel({ client, bots }: Props) {
   }, [client, active])
 
   const run = async (action: string) => {
+    // Parse the optional args JSON once, up front — a malformed body should
+    // fail here with a clear message, not reach the server.
+    let args: unknown
+    const trimmed = argsText.trim()
+    if (trimmed) {
+      try {
+        args = JSON.parse(trimmed)
+      } catch {
+        setResult(`✗ args is not valid JSON: ${trimmed}`)
+        return
+      }
+    }
     setResult(`Running ${action}…`)
     try {
-      const r = await client.runBotAction(active!, action)
+      const r = await client.runBotAction(active!, action, args)
       setResult(JSON.stringify(r, null, 2))
     } catch (e) {
       setResult(String(e))
@@ -116,6 +129,16 @@ export function RhaiPanel({ client, bots }: Props) {
           {active && actions.length === 0 && <span className="muted">no custom actions</span>}
         </div>
       </div>
+
+      {actions.length > 0 && (
+        <input
+          className="input rhai-args"
+          value={argsText}
+          spellCheck={false}
+          placeholder='args JSON (optional) — e.g. {"factor": 2}'
+          onChange={(e) => setArgsText(e.target.value)}
+        />
+      )}
 
       {authNeeded ? (
         <div className="panel-note">Set an API token to view bot source and actions.</div>

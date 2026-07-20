@@ -195,10 +195,15 @@ export class QuantClient {
     return r.actions ?? []
   }
 
-  async runBotAction(name: string, action: string): Promise<unknown> {
+  /**
+   * Run a custom action. `args` (any JSON value) is handed to a one-arg
+   * `action_<name>(args)`; omit it for a bare trigger. Sent as `{ args }` so the
+   * server reads it from the documented body shape.
+   */
+  async runBotAction(name: string, action: string, args?: unknown): Promise<unknown> {
     return this.request(
       `/bots/${encodeURIComponent(name)}/actions/${encodeURIComponent(action)}`,
-      { method: 'POST', auth: true },
+      { method: 'POST', auth: true, body: args === undefined ? undefined : { args } },
     )
   }
 
