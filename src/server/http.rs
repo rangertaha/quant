@@ -46,6 +46,9 @@ pub struct AppState {
     pub jobs: Jobs,
     /// Catalogue root, so a data job knows where to read and write.
     pub data_dir: PathBuf,
+    /// The pluggable object store (local default; S3/GCS by config), shared by
+    /// the DataFusion query layer and any plugin that needs to put/get bytes.
+    pub storage: crate::data::Storage,
     /// Platform config directory, holding the `conf.d/` plugin drop-ins that
     /// `GET/PUT /plugins` read and write.
     pub config_dir: PathBuf,
@@ -1196,6 +1199,7 @@ mod tests {
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             jobs: Jobs::new(),
             data_dir: std::env::temp_dir(),
+            storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
@@ -1298,6 +1302,7 @@ mod tests {
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             jobs: Jobs::new(),
             data_dir: dir.path().to_path_buf(),
+            storage: crate::data::Storage::local(dir.path()).unwrap(),
             config_dir: dir.path().to_path_buf(),
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
@@ -1375,6 +1380,7 @@ mod tests {
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             jobs: Jobs::new(),
             data_dir: std::env::temp_dir(),
+            storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
             webhooks,
             events: tokio::sync::broadcast::channel(16).0,
@@ -1443,6 +1449,7 @@ mod tests {
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             jobs: Jobs::new(),
             data_dir: dir.to_path_buf(),
+            storage: crate::data::Storage::local(dir).unwrap(),
             config_dir: dir.to_path_buf(),
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
@@ -1654,6 +1661,7 @@ mod tests {
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             jobs: Jobs::new(),
             data_dir: std::env::temp_dir(),
+            storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: config_dir.to_path_buf(),
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,

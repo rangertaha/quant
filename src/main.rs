@@ -919,6 +919,12 @@ async fn serve(
     // runner; the sender in `AppState` is what SSE subscribers attach to.
     let (events_tx, _events_rx) = tokio::sync::broadcast::channel::<String>(256);
 
+    // Load config.toml (data dir + storage backend) and build the shared object
+    // store. A missing file falls back to the local default rooted at the data
+    // dir, so the zero-config run is unchanged.
+    let config = quant::config::Config::load(None, &data_dir)?;
+    let storage = quant::data::Storage::from_config(&config.storage, &data_dir)?;
+
     let state = Arc::new(AppState {
         supervisor: supervisor.clone(),
         secrets: Mutex::new(SecretStore::new()),
@@ -927,6 +933,7 @@ async fn serve(
         last_price: last_price.clone(),
         jobs: quant::server::jobs::Jobs::new(),
         data_dir: data_dir.clone(),
+        storage,
         config_dir: data_dir.clone(),
         webhooks,
         events: events_tx.clone(),
