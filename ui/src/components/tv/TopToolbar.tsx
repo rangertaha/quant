@@ -1,5 +1,6 @@
 import { TIMEFRAMES, VENUES, type Timeframe, type Venue } from '../../types'
 import type { ChartType } from '../../lib/chartConfig'
+import { toolbarChartTypes } from '../../lib/chartTypeRegistry'
 
 interface Props {
   symbol: string
@@ -15,13 +16,6 @@ interface Props {
   onRefresh: () => void
   connected: boolean | undefined
 }
-
-const CHART_TYPES: { type: ChartType; glyph: string; title: string }[] = [
-  { type: 'candles', glyph: '▮', title: 'Candles' },
-  { type: 'bars', glyph: '⊢', title: 'Bars' },
-  { type: 'line', glyph: '╱', title: 'Line' },
-  { type: 'area', glyph: '◹', title: 'Area' },
-]
 
 export function TopToolbar(props: Props) {
   const {
@@ -64,12 +58,12 @@ export function TopToolbar(props: Props) {
       <div className="tb-divider" />
 
       <div className="charttype-group">
-        {CHART_TYPES.map((c) => (
+        {toolbarChartTypes().map((c) => (
           <button
-            key={c.type}
-            className={`tb-icon ${chartType === c.type ? 'active' : ''}`}
+            key={c.id}
+            className={`tb-icon ${chartType === c.id ? 'active' : ''}`}
             title={c.title}
-            onClick={() => onChartType(c.type)}
+            onClick={() => onChartType(c.id)}
           >
             {c.glyph}
           </button>

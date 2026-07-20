@@ -130,8 +130,14 @@ mirroring the backend (`udwf::registry()`, `server::plugins::registry()`). Targe
   `DrawToolDef {id,glyph,title,order,ready,place,clears,crosshair}`; `ToolRail` renders
   from it and `Chart` reads behavior from it (`place:'hline'` → click-to-draw, `clears`
   → wipe drawings, `crosshair` → magnet/normal mode). Adding a tool = one entry.
-- **Chart-type registry**; **command/action registry** driven by server `/bots/{n}/actions`.
+- **Chart-type registry** ✅ `chartTypeRegistry.ts`: `ChartTypeDef {id,glyph,title,order,shape,
+  addTo(chart,palette)}`; `TopToolbar` renders the switch from it and `Chart` builds the main
+  series + picks the data shape from it. Adding a chart type = one entry. **command/action
+  registry** driven by server `/bots/{n}/actions` — the Rhai panel already renders action
+  buttons dynamically from that endpoint.
 - Backend already registry-based; keep new plugin kinds/venues/indicators additive.
+
+All frontend modularity registries are now in place: indicator, panel, drawing-tool, chart-type.
 
 ## 4. Bot management — 🟡 state ✅ · source view+edit ✅ · custom actions ✅ · hot-reload ✅ (slices 1–2)
 **Slice 1:** `Strategy::source()/actions()/run_action()` (defaults for Rust bots);

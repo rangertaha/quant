@@ -3,7 +3,9 @@
 
 import type { DrawToolId } from './drawToolRegistry'
 
-export type ChartType = 'candles' | 'line' | 'area' | 'bars'
+// The chart-type set is defined by the chartTypeRegistry; re-exported here so
+// toolbars/menus keep importing it from one place.
+export type { ChartType } from './chartTypeRegistry'
 
 /** One indicator instance placed on the chart (a registry def + its params). */
 export interface ActiveIndicator {

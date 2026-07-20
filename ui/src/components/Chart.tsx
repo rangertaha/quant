@@ -1,8 +1,5 @@
 import { useEffect, useRef } from 'react'
 import {
-  AreaSeries,
-  BarSeries,
-  CandlestickSeries,
   ColorType,
   CrosshairMode,
   HistogramSeries,
@@ -20,6 +17,7 @@ import type { ChartType, Crosshair, DrawTool, IndicatorConfig } from '../lib/cha
 import type { LinePoint } from '../lib/indicators'
 import { indicatorById, instanceLabel } from '../lib/indicatorRegistry'
 import { crosshairModeFor, drawToolById } from '../lib/drawToolRegistry'
+import { chartTypeById } from '../lib/chartTypeRegistry'
 import type { Palette } from '../lib/themes'
 
 const toLine = (pts: LinePoint[]) => pts.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
@@ -136,33 +134,13 @@ export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair 
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
-    const p = palette
     if (mainRef.current) {
       chart.removeSeries(mainRef.current)
       mainRef.current = null
       priceLinesRef.current = []
     }
-
-    if (chartType === 'candles') {
-      mainRef.current = chart.addSeries(CandlestickSeries, {
-        upColor: p['--up'],
-        downColor: p['--down'],
-        borderVisible: false,
-        wickUpColor: p['--up'],
-        wickDownColor: p['--down'],
-      })
-    } else if (chartType === 'bars') {
-      mainRef.current = chart.addSeries(BarSeries, { upColor: p['--up'], downColor: p['--down'] })
-    } else if (chartType === 'line') {
-      mainRef.current = chart.addSeries(LineSeries, { color: p['--accent'], lineWidth: 2 })
-    } else {
-      mainRef.current = chart.addSeries(AreaSeries, {
-        lineColor: p['--accent'],
-        topColor: alpha(p['--accent'], '66'),
-        bottomColor: alpha(p['--accent'], '05'),
-        lineWidth: 2,
-      })
-    }
+    // The registry owns how each chart type's series is built and colored.
+    mainRef.current = chartTypeById(chartType).addTo(chart, palette)
     syncData()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chartType, palette])
@@ -197,8 +175,8 @@ export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair 
     const main = mainRef.current
     if (!chart || !main) return
 
-    // Main series — shape depends on chart type.
-    if (chartType === 'candles' || chartType === 'bars') {
+    // Main series — the registry declares whether it consumes OHLC or values.
+    if (chartTypeById(chartType).shape === 'ohlc') {
       main.setData(
         bars.map((b) => ({
           time: b.time as UTCTimestamp,
