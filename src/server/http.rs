@@ -140,6 +140,8 @@ pub fn router(state: Shared) -> Router {
         .route("/runs", get(list_runs))
         .route("/runs/{id}", get(get_run))
         .route("/bars", get(get_bars))
+        .route("/indicators", get(list_indicators))
+        .route("/indicators/{kind}", get(compute_indicator))
         .route("/events", get(events_sse))
         .route("/health", get(|| async { "ok" }))
         .with_state(state)
@@ -250,18 +252,14 @@ async fn get_bars(
     let tf: crate::core::Timeframe = q.tf.parse().map_err(bad_request)?;
     let venue: crate::core::Venue = q.venue.parse().map_err(bad_request)?;
 
-    let catalog = crate::data::Catalog::new(&state.data_dir);
-    let mut bars = catalog.read(venue, &symbol, tf).map_err(internal)?;
-
-    // Optional window. A bad date is a client error.
-    if let Some(from) = q.from.as_deref() {
-        let from = parse_day(from).map_err(bad_request)?;
-        bars.retain(|b| b.ts_open >= from);
-    }
-    if let Some(to) = q.to.as_deref() {
-        let to = parse_day(to).map_err(bad_request)?;
-        bars.retain(|b| b.ts_open < to);
-    }
+    let bars = load_bars_windowed(
+        &state,
+        &symbol,
+        tf,
+        venue,
+        q.from.as_deref(),
+        q.to.as_deref(),
+    )?;
 
     use rust_decimal::prelude::ToPrimitive;
     let candles: Vec<_> = bars
@@ -283,6 +281,118 @@ async fn get_bars(
         "timeframe": tf.as_str(),
         "venue": venue.as_str(),
         "bars": candles,
+    })))
+}
+
+/// Read a symbol's bars for `venue`/`tf`, applying an optional `[from, to)` day
+/// window. Shared by `/bars` and `/indicators/{kind}` so both read the identical
+/// series — an indicator can never be computed over different bars than the chart
+/// draws. A bad date is a client error; a read failure is internal.
+fn load_bars_windowed(
+    state: &Shared,
+    symbol: &crate::core::Symbol,
+    tf: crate::core::Timeframe,
+    venue: crate::core::Venue,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> std::result::Result<Vec<crate::core::Bar>, ApiError> {
+    let catalog = crate::data::Catalog::new(&state.data_dir);
+    let mut bars = catalog.read(venue, symbol, tf).map_err(internal)?;
+    if let Some(from) = from {
+        let from = parse_day(from).map_err(bad_request)?;
+        bars.retain(|b| b.ts_open >= from);
+    }
+    if let Some(to) = to {
+        let to = parse_day(to).map_err(bad_request)?;
+        bars.retain(|b| b.ts_open < to);
+    }
+    Ok(bars)
+}
+
+/// Query for `GET /indicators/{kind}`.
+#[derive(Deserialize)]
+struct IndicatorQuery {
+    symbol: String,
+    #[serde(default = "default_tf")]
+    tf: String,
+    #[serde(default = "default_venue")]
+    venue: String,
+    #[serde(default = "default_period")]
+    period: usize,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+fn default_period() -> usize {
+    20
+}
+
+/// `GET /indicators` — the indicator kinds the engine can compute.
+///
+/// Sourced from the SAME `udwf::registry()` the SQL window functions and the
+/// script host build from, so the chart offers exactly what the backend supports
+/// — nothing the engine can't reproduce. Public, like the other dashboard reads.
+async fn list_indicators() -> Json<serde_json::Value> {
+    let kinds: Vec<_> = crate::data::udwf::registry()
+        .into_iter()
+        .map(|(name, _)| json!({ "kind": name }))
+        .collect();
+    Json(json!({ "indicators": kinds }))
+}
+
+/// `GET /indicators/{kind}?symbol=&tf=&venue=&period=&from=&to=` — the indicator
+/// series, computed by the SAME incremental implementation the engine and the SQL
+/// window function use (`udwf::registry()`), over the SAME bars `/bars` returns.
+/// The chart overlay therefore cannot drift from the engine — true parity, not a
+/// JS re-implementation. Points begin only once the indicator has warmed up
+/// (`update` returns `None` for the first `period - 1` bars).
+async fn compute_indicator(
+    State(state): State<Shared>,
+    Path(kind): Path<String>,
+    Query(q): Query<IndicatorQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let symbol = crate::core::Symbol::new(&q.symbol).map_err(bad_request)?;
+    let tf: crate::core::Timeframe = q.tf.parse().map_err(bad_request)?;
+    let venue: crate::core::Venue = q.venue.parse().map_err(bad_request)?;
+    let period = q.period.max(1);
+
+    // Resolve the builder from the shared registry; an unknown kind is a 404.
+    let builder = crate::data::udwf::registry()
+        .into_iter()
+        .find(|(name, _)| *name == kind)
+        .map(|(_, b)| b)
+        .ok_or_else(|| ApiError {
+            status: StatusCode::NOT_FOUND,
+            code: "VALIDATION.UNKNOWN_INDICATOR",
+            message: format!("no indicator '{kind}' (see GET /indicators)"),
+        })?;
+
+    let bars = load_bars_windowed(
+        &state,
+        &symbol,
+        tf,
+        venue,
+        q.from.as_deref(),
+        q.to.as_deref(),
+    )?;
+
+    use rust_decimal::prelude::ToPrimitive;
+    let mut ind = builder(period);
+    let points: Vec<_> = bars
+        .iter()
+        .filter_map(|b| {
+            let v = ind.update(b.close.0.to_f64().unwrap_or(0.0))?;
+            Some(json!({ "time": b.ts_open.timestamp(), "value": v }))
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "kind": kind,
+        "period": period,
+        "symbol": symbol.as_str(),
+        "timeframe": tf.as_str(),
+        "venue": venue.as_str(),
+        "points": points,
     })))
 }
 
@@ -1605,6 +1715,109 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("SCRIPT.RELOAD_CONTRACT_CHANGED"));
+    }
+
+    // --- indicators (engine parity) -------------------------------------
+
+    #[tokio::test]
+    async fn list_indicators_reports_the_engine_registry() {
+        let body = list_indicators().await.0;
+        let kinds: Vec<&str> = body["indicators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"sma") && kinds.contains(&"ema"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_indicator_kind_is_404() {
+        let err = compute_indicator(
+            State(state()),
+            Path("bollinger".into()),
+            Query(IndicatorQuery {
+                symbol: "BTC-USD".into(),
+                tf: "1h".into(),
+                venue: "coinbase".into(),
+                period: 20,
+                from: None,
+                to: None,
+            }),
+        )
+        .await
+        .expect_err("unknown kind");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert_eq!(err.code, "VALIDATION.UNKNOWN_INDICATOR");
+    }
+
+    #[tokio::test]
+    async fn a_computed_sma_matches_the_engine_indicator_over_the_same_bars() {
+        // Seed a catalogue with rising closes, then compute sma(3) two ways: via
+        // the endpoint, and directly via the same registry builder. They must
+        // agree bar-for-bar — that agreement is the parity guarantee.
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = crate::data::Catalog::new(dir.path());
+        let start = 1_704_067_200i64; // 2024-01-01T00:00Z
+        let closes = [100i64, 102, 104, 106, 108, 110];
+        let bars: Vec<_> = closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                crate::core::Bar::new(
+                    crate::core::Venue::Coinbase,
+                    crate::core::Symbol::new("BTC-USD").unwrap(),
+                    crate::core::Timeframe::H1,
+                    chrono::TimeZone::timestamp_opt(&chrono::Utc, start + i as i64 * 3600, 0)
+                        .unwrap(),
+                    Price(Decimal::from(c)),
+                    Price(Decimal::from(c + 5)),
+                    Price(Decimal::from(c - 5)),
+                    Price(Decimal::from(c)),
+                    crate::core::Quantity(Decimal::from(1)),
+                )
+            })
+            .collect();
+        catalog.write(&bars).unwrap();
+
+        let body = compute_indicator(
+            State(state_in(dir.path())),
+            Path("sma".into()),
+            Query(IndicatorQuery {
+                symbol: "BTC-USD".into(),
+                tf: "1h".into(),
+                venue: "coinbase".into(),
+                period: 3,
+                from: None,
+                to: None,
+            }),
+        )
+        .await
+        .expect("ok")
+        .0;
+
+        // Same registry builder the endpoint uses, run directly.
+        let build = crate::data::udwf::registry()
+            .into_iter()
+            .find(|(n, _)| *n == "sma")
+            .unwrap()
+            .1;
+        let mut ind = build(3);
+        let expected: Vec<f64> = closes
+            .iter()
+            .filter_map(|&c| ind.update(c as f64))
+            .collect();
+
+        let got: Vec<f64> = body["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["value"].as_f64().unwrap())
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(body["period"], serde_json::json!(3));
+        // sma(3) over 6 bars warms up after 2, so 4 points.
+        assert_eq!(got.len(), 4);
     }
 
     // --- live event stream ----------------------------------------------

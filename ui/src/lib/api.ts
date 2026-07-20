@@ -164,6 +164,34 @@ export class QuantClient {
     return r.runs ?? []
   }
 
+  /** The indicator kinds the engine can compute (parity source for the chart). */
+  async indicators(): Promise<string[]> {
+    const r = await this.request<{ indicators: { kind: string }[] }>('/indicators')
+    return (r.indicators ?? []).map((i) => i.kind)
+  }
+
+  /**
+   * An indicator series computed by the engine's own code (see GET
+   * /indicators/{kind}) — identical to what the strategy/SQL layer sees, so a
+   * chart overlay drawn from this can't drift from the engine. Points start once
+   * the indicator warms up.
+   */
+  async indicator(
+    kind: string,
+    symbol: string,
+    tf: Timeframe,
+    venue: Venue,
+    period: number,
+    from?: string,
+    to?: string,
+  ): Promise<{ time: number; value: number }[]> {
+    const r = await this.request<{ points: { time: number; value: number }[] }>(
+      `/indicators/${encodeURIComponent(kind)}`,
+      { query: { symbol, tf, venue, period: String(period), from, to } },
+    )
+    return r.points ?? []
+  }
+
   async run(id: string): Promise<Run> {
     return this.request<Run>(`/runs/${encodeURIComponent(id)}`)
   }

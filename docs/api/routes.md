@@ -18,7 +18,12 @@ GET  /bots/:name/actions       custom actions the script registered
 POST /bots/:name/actions/:name run one custom action (sandboxed — no orders)
 GET  /jobs/:id                 status, progress, result
 GET  /commands/:id             command outcome
-GET  /events                   SSE stream (from the in-process bus)
+GET  /events                   SSE stream (public; CORS-open so the desktop app
+                               subscribes with native EventSource)
+GET  /bars                     ?symbol=&tf=&venue=&from=&to= — OHLCV candles
+GET  /indicators               indicator kinds the engine can compute
+GET  /indicators/:kind         ?symbol=&tf=&venue=&period=&from=&to= — series
+                               computed by the engine's own code (chart parity)
 
 GET  /account                  balances per currency, equity, buying power
 GET  /account/history          equity curve over time

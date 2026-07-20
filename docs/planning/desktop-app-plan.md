@@ -1,4 +1,4 @@
-# Quant Terminal — Desktop App Plan
+# Quant Desktop App - Plan
 
 A living plan for the Tauri desktop app (`src-tauri/` + `ui/`). Every feature the
 user requests is captured here. Each item records **frontend status**, the
@@ -65,9 +65,13 @@ Original plan:
     public route since the Tauri HTTP plugin can't stream) and refetches runs/jobs
     on each ping. Bars/quotes/fills still poll; a `/bars` or trade WS is the next
     step for true tick streaming.
-  - **Indicator parity:** overlays are computed in JS and *approximate* the engine.
-    True parity needs `GET /indicators` backed by `src/data/udwf.rs` so chart and
-    engine never diverge.
+  - ✅ **Indicator parity endpoint:** `GET /indicators` (kinds) + `GET /indicators/{kind}`
+    (series) compute via the SAME `udwf::registry()` incremental code the engine and SQL
+    window functions use, over the SAME bars `/bars` returns — so a server-backed overlay
+    can't drift from the engine. Client methods `indicators()`/`indicator()` added; a
+    value-level test asserts the endpoint matches the engine bar-for-bar. Chart still
+    defaults to the JS overlays for zero-latency redraw; switching them to the endpoint is
+    a follow-up (fetch on symbol/tf change, cache).
 
 ## 2. Secrets management — ✅ (real API)
 **Requested:** manage secrets.

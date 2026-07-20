@@ -130,6 +130,7 @@ hand-coded at each call site. Adding a code means declaring its policy once.
 | `VALIDATION.BAD_CONFIG` | Config does not match schema |
 | `VALIDATION.UNKNOWN_INSTRUMENT` | Instrument not offered by the venue |
 | `VALIDATION.UNSUPPORTED_TIMEFRAME` | Venue capability mismatch |
+| `VALIDATION.UNKNOWN_INDICATOR` | `GET /indicators/{kind}` named an indicator the engine has no builder for |
 | `VALIDATION.UNKNOWN_SIGNAL` | Subscribed signal not registered |
 | `VALIDATION.INSUFFICIENT_HISTORY` | Not enough data to backtest |
 | `VALIDATION.CYCLE_DETECTED` | Publish/subscribe graph is cyclic |
