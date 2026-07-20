@@ -24,6 +24,7 @@ pub fn build_job(kind: &str, data_dir: PathBuf) -> Option<Arc<dyn Job>> {
     use crate::server::jobs::{BacktestJob, SweepJob};
     match kind {
         "verify" => Some(Arc::new(VerifyJob { data_dir })),
+        "reconcile" => Some(Arc::new(ReconcileJob { data_dir })),
         "backfill" => Some(Arc::new(BackfillJob { data_dir })),
         "backtest" => Some(Arc::new(BacktestJob { data_dir })),
         "sweep" => Some(Arc::new(SweepJob { data_dir })),
@@ -187,6 +188,97 @@ impl Job for BackfillJob {
     }
 }
 
+// -- reconcile --------------------------------------------------------------
+
+/// Re-fetch a stored series from the venue and reconcile it against the
+/// catalogue, surfacing `DATA.BAR_MISMATCH`.
+///
+/// `verify` checks the catalogue against *itself* — gaps, duplicates, malformed
+/// OHLC. This checks it against the *venue*: a stored bar that no longer matches
+/// the official candle (an upstream revision, a bad backfill, silent corruption)
+/// passes verify but is caught here. Always `SUCCEEDED` — a disagreement is a
+/// finding in the result, not a failed job, the same stance `verify` takes.
+pub struct ReconcileJob {
+    pub data_dir: PathBuf,
+}
+
+#[async_trait]
+impl Job for ReconcileJob {
+    fn kind(&self) -> &str {
+        "reconcile"
+    }
+
+    async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
+        let symbol = parse_symbol(&params)?;
+        let tf = parse_timeframe(&params)?;
+        let venue = parse_venue(&params)?;
+        let from = parse_date(required_str(&params, "from")?)?;
+        let to = match params.get("to").and_then(|v| v.as_str()) {
+            Some(s) => parse_date(s)?,
+            None => Utc::now(),
+        };
+        let range = TimeRange::new(from, to)?;
+        // A few bps absorbs venue rounding; overridable for a stricter check.
+        let tolerance_bps = params
+            .get("tolerance_bps")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(5.0);
+
+        ctx.progress(0.1, "reading catalogue");
+        let catalog = Catalog::new(&self.data_dir);
+        let mut stored = catalog.read(venue, &symbol, tf)?;
+        stored.retain(|b| range.contains(b.ts_open));
+
+        ctx.progress(0.4, "re-fetching from venue");
+        let fresh = crate::venues::for_venue(venue)
+            .candles(&symbol, tf, range)
+            .await?;
+
+        ctx.progress(0.9, "reconciling");
+        // Stored is the local side, the freshly-fetched candle the official one:
+        // a field mismatch means the stored bar disagrees with what the venue
+        // now reports.
+        let mismatches = crate::data::reconcile(&stored, &fresh, tolerance_bps);
+        ctx.progress(1.0, "reconciled");
+
+        let sample: Vec<_> = mismatches.iter().take(20).map(mismatch_json).collect();
+        Ok(JobOutcome::done(json!({
+            "venue": venue.as_str(),
+            "symbol": symbol.as_str(),
+            "timeframe": tf.as_str(),
+            "stored": stored.len(),
+            "fetched": fresh.len(),
+            "tolerance_bps": tolerance_bps,
+            "mismatches": mismatches.len(),
+            "reconciled": mismatches.is_empty(),
+            "sample": sample,
+        })))
+    }
+}
+
+/// One reconciliation discrepancy as a JSON row for a job result.
+fn mismatch_json(m: &crate::data::BarMismatch) -> Value {
+    use crate::data::MismatchKind;
+    let ts = m.ts_open.to_rfc3339();
+    match &m.kind {
+        MismatchKind::MissingOfficial => json!({ "ts": ts, "kind": "missing_official" }),
+        MismatchKind::MissingLocal => json!({ "ts": ts, "kind": "missing_local" }),
+        MismatchKind::FieldDiverged {
+            field,
+            local,
+            official,
+            bps,
+        } => json!({
+            "ts": ts,
+            "kind": "field_diverged",
+            "field": field.as_str(),
+            "stored": local.to_string(),
+            "venue": official.to_string(),
+            "bps": bps,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,8 +320,38 @@ mod tests {
     #[test]
     fn build_job_maps_known_kinds_and_rejects_the_rest() {
         assert!(build_job("verify", PathBuf::from("/tmp")).is_some());
+        assert!(build_job("reconcile", PathBuf::from("/tmp")).is_some());
         assert!(build_job("backfill", PathBuf::from("/tmp")).is_some());
         assert!(build_job("nonsense", PathBuf::from("/tmp")).is_none());
+    }
+
+    /// The reconcile job's result rows carry the mismatch kind and, for a
+    /// diverged field, the stored vs venue values. (The fetch itself is
+    /// network; the comparison is covered by `data::reconcile`'s own tests.)
+    #[test]
+    fn mismatch_rows_render_each_kind() {
+        use crate::data::{BarField, BarMismatch, MismatchKind};
+        let ts = Utc.timestamp_opt(1_704_117_600, 0).unwrap();
+
+        let diverged = mismatch_json(&BarMismatch {
+            ts_open: ts,
+            kind: MismatchKind::FieldDiverged {
+                field: BarField::Close,
+                local: dec!(105.5),
+                official: dec!(105),
+                bps: 47.6,
+            },
+        });
+        assert_eq!(diverged["kind"], "field_diverged");
+        assert_eq!(diverged["field"], "close");
+        assert_eq!(diverged["stored"], "105.5");
+        assert_eq!(diverged["venue"], "105");
+
+        let missing = mismatch_json(&BarMismatch {
+            ts_open: ts,
+            kind: MismatchKind::MissingLocal,
+        });
+        assert_eq!(missing["kind"], "missing_local");
     }
 
     /// **The verify job over a real catalogue** — fully offline.
