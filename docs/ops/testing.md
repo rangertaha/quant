@@ -34,18 +34,30 @@ impossible.
 Enforced in CI via `cargo-llvm-cov`. Tiered, because a uniform target
 incentivizes padding the cheap parts.
 
-| Path | Line | Branch | Why |
+| Path | Line | Region | Why |
 |---|---|---|---|
 | `core/` | **100%** | 100% | Domain types and the status catalogue. Cheap to cover, and everything depends on them. |
 | `engine/` | **100%** | 100% | The money paths — sizer, risk gate, portfolio accounting, recovery. Nothing here may be untested. |
 | `store/` | **100%** | 95% | Durability and replay. A gap here is a lost order. |
-| `data/` `script/` | 95% | 90% | Indicators, catalogue, Rhai host API. |
-| `venues/` | 85% | 80% | Network error paths need fault injection; the rest must be covered. |
-| `server/` `cli/` | 90% | 85% | Handlers and argument parsing. |
+| `data/` `script/` `strategy/` `backtest/` | 95% | 90% | Indicators, catalogue, Rhai host API, strategies, backtest engine. |
+| `venues/` `signals/` | 85% | 80% | Network error paths need fault injection; the rest must be covered. `signals/` is `http`/`ws` sources, network-bound like a venue. |
+| `server/` `notify/` `main.rs` | 90% | 85% | Handlers, supervisor, jobs, notifiers, and the CLI dispatch. |
+
+The gate is **per-module, not a flat workspace number** — `make coverage-check`
+runs `scripts/coverage-check.sh`, which aggregates line/region counts per
+top-level module and checks each against its tier, so it names exactly which
+module is under rather than hiding a money-path gap behind a padded average.
 
 **No exemptions without a comment.** An uncovered line carries
 `// COVERAGE: <reason>` or CI fails. In practice the only legitimate reasons are
 unreachable panics and third-party error variants that cannot be constructed.
+
+> **Current state (not yet met).** The tiers above are the target; several
+> modules are under, chiefly where the fault-injection tests this document calls
+> for are unwritten: `venues/` (~74%), `server/` (~86%), `main.rs` (~24% — it is
+> serve/paper I/O glue, and a candidate for extracting its logic into the lib so
+> the tier becomes reachable). `make coverage-check` prints the full per-module
+> table.
 
 ```bash
 make coverage        # HTML report, opens locally

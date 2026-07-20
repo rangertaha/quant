@@ -66,8 +66,8 @@ coverage: ## Coverage report (HTML, opens locally)
 	$(CARGO) llvm-cov --workspace --html --open
 
 .PHONY: coverage-check
-coverage-check: ## Enforce the tiered coverage thresholds (docs/testing.md)
-	$(CARGO) llvm-cov --workspace --fail-under-lines 95 --fail-under-regions 90
+coverage-check: ## Enforce the per-module tiered coverage policy (docs/ops/testing.md)
+	@CARGO="$(CARGO)" bash scripts/coverage-check.sh
 
 .PHONY: mutants
 mutants: ## Mutation-test the money paths — surviving mutants are untested lines
