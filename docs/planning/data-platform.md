@@ -128,10 +128,16 @@ which news, which pages/images" and resolves aliases to one canonical asset.
 
 This design is the umbrella over four backlog items, best built in this order:
 
-1. **Config file + precedence** — one `config.toml` driving data dir, backends,
-   sources, and (later) cluster topology. See [config](../operate/config.md).
-2. **Pluggable object-store backend** — local (default) · S3 · GCS.
-3. **Generalized dimensional data model** — the envelope above; line-protocol
+1. **Config file + precedence** — 🟡 *built (core):* `config.toml` with `[data]`
+   + `[storage]` and the precedence chain now load at startup
+   ([config](../operate/config.md)); cluster topology still to come.
+2. **Pluggable object-store backend** — 🟡 *built (foundation):* one
+   `object_store` backend (local default; S3/GCS behind the `aws`/`gcp`
+   features) is selected by config and shared at boot via `AppState.storage`, so
+   **plugins can already put/get blobs** and DataFusion can register it.
+   *Remaining:* route the Parquet catalogue's own write/read through it (the
+   sync→async catalogue conversion) so **bars** land on S3/GCS too.
+3. **Generalized dimensional data model** — ⛔ the envelope above; line-protocol
    ingest; wide vs. tall layout + partitioning.
-4. **SurrealDB knowledge store** — entities, relations, news, pages, image
+4. **SurrealDB knowledge store** — ⛔ entities, relations, news, pages, image
    metadata, and vectors for RAG.

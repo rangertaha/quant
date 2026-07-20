@@ -1,12 +1,15 @@
 # Configuration
 
-> **Status: mostly design.** Configuration today is CLI flags plus three
-> environment variables: `QUANT_DATA_DIR`, `QUANT_LOG`, `QUANT_TOKEN`. The one
-> piece of file config that exists is the **conf.d signal-source drop-in** (M7):
-> `quant serve --signal-source <file.toml>` parses a per-source `SignalSourceConfig`
-> (`deny_unknown_fields`), which is the pattern this document describes below.
-> The rest — `config.toml`, the data-location resolution, plugin config loading
-> — is not implemented. See [index.md](../index.md).
+> **Status: partly built.** A top-level **`config.toml`** now exists
+> (`src/config.rs`), loaded at `quant serve` startup with the precedence chain
+> below. It carries the `[data]` and `[storage]` sections — enough to select the
+> data directory and the **pluggable object-store backend** (local · S3 · GCS,
+> see [`config.toml`](#configtoml)). Also built: the **conf.d signal-source
+> drop-in** (M7) and the env vars `QUANT_DATA_DIR`, `QUANT_CONFIG`, `QUANT_LOG`,
+> `QUANT_TOKEN`. Still design: the full precedence chain for every subsystem,
+> plugin config via `config.toml` (plugins use `conf.d/` today), and multi-
+> instance **cluster** config. See [index.md](../index.md) and
+> [data-platform.md](../planning/data-platform.md).
 
 Config and data locations follow each platform's conventions, and differ by
 whether the process runs as a user or as a system service. Nothing is written
@@ -109,6 +112,50 @@ Rules for the generated file:
   into an issue.
 - **Live trading off.** `kill_switch = true`, `live.enabled = false`,
   `dry_run = true` — a freshly generated config cannot trade.
+
+## `config.toml`
+
+> **Built.** `Config::load` (`src/config.rs`) reads this at `quant serve`
+> startup. Every section is optional; a **missing file is not an error** — the
+> defaults below stand, so the zero-config local run is unchanged. Unknown keys
+> are rejected (`deny_unknown_fields`), so a typo fails fast instead of silently
+> doing nothing.
+
+Two sections exist today:
+
+```toml
+# config.toml — data location + the pluggable storage backend.
+
+[data]
+# Overrides the resolved platform data dir. Omit to use the default (below).
+dir = "/var/lib/quant"
+
+[storage]
+# Where the Parquet catalogue and plugin blobs live. One backend, shared by the
+# DataFusion query layer and any plugin. Default: local, rooted at the data dir.
+backend = "local"          # "local" | "s3" | "gcs"
+# path = "/var/lib/quant"  # local only; defaults to the data dir
+
+# backend = "s3"           # requires building with --features aws
+# bucket   = "my-bars"
+# region   = "us-east-1"
+# prefix   = "catalog"     # optional key prefix within the bucket
+# endpoint = "..."         # optional (S3-compatible stores). Credentials resolve
+                           # from the environment / instance role — never here.
+
+# backend = "gcs"          # requires building with --features gcp
+# bucket = "my-bars"
+# prefix = "catalog"
+```
+
+Resolution order for the file: `--config <path>` → `$QUANT_CONFIG` →
+`<config_dir>/config.toml`. Environment overrides apply last (`QUANT_DATA_DIR`
+overrides `[data].dir`). See [data-platform.md](../planning/data-platform.md)
+for why storage is pluggable and shared.
+
+> S3/GCS are behind the `aws`/`gcp` build features so the base binary stays
+> service-free. Selecting a backend the binary wasn't built with fails at
+> startup with a clear message, not a panic.
 
 ## Layout
 
