@@ -24,6 +24,46 @@ use crate::core::{Error, Result};
 pub struct Config {
     pub data: DataConfig,
     pub storage: StorageConfig,
+    pub state: StateConfig,
+    pub account: AccountConfig,
+}
+
+/// The backend for the durable event store (`state.db`). `sqlite` is the default
+/// and needs no services; `postgres` requires the `postgres` build feature and a
+/// reachable server, and is selected here at runtime — mirroring `[storage]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
+pub enum StateConfig {
+    /// Single-file SQLite. `path` defaults to `<data_dir>/state.db` when omitted.
+    Sqlite {
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
+    /// PostgreSQL (requires the `postgres` feature). Credentials live in the URL
+    /// or the server's own auth — never elsewhere in this file.
+    Postgres { url: String },
+}
+
+impl Default for StateConfig {
+    fn default() -> Self {
+        StateConfig::Sqlite { path: None }
+    }
+}
+
+/// Account-level settings. Today just the reporting currency; multi-currency
+/// valuation (per-currency balances + an FX source) lands with the Forex phase
+/// (docs/planning/multi-asset.md), at which point this drives equity conversion.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccountConfig {
+    /// Base / reporting currency for account equity across instruments.
+    pub base_currency: String,
+}
+
+impl Default for AccountConfig {
+    fn default() -> Self {
+        AccountConfig { base_currency: "USD".into() }
+    }
 }
 
 /// Where the catalogue and state live on the local machine.
@@ -137,6 +177,33 @@ mod tests {
                 assert_eq!(prefix.as_deref(), Some("catalog"));
             }
             other => panic!("expected S3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn state_defaults_to_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load(None, dir.path()).unwrap();
+        assert!(matches!(cfg.state, StateConfig::Sqlite { path: None }));
+    }
+
+    #[test]
+    fn parses_postgres_state_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("config.toml");
+        std::fs::write(
+            &f,
+            r#"
+            [state]
+            backend = "postgres"
+            url = "postgres://quant@db/quant"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&f), dir.path()).unwrap();
+        match cfg.state {
+            StateConfig::Postgres { url } => assert_eq!(url, "postgres://quant@db/quant"),
+            other => panic!("expected Postgres, got {other:?}"),
         }
     }
 

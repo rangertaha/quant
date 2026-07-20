@@ -51,8 +51,10 @@ directories = "6"
 # --- embedded scripting: sandboxed by default, operation limits built in ---
 rhai = { version = "1", features = ["sync", "no_custom_syntax"] }
 
-# --- durable event log: transactional, fsync per commit, one file ---
-rusqlite = { version = "0.40", features = ["bundled"] }
+# --- durable event log: async, backend-pluggable (SQLite default; PostgreSQL
+# behind the `postgres` feature). Runtime query API (no compile-time DATABASE_URL).
+# SQLite is bundled/vendored so the base build stays service-free. ---
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 flate2 = "1"
@@ -71,6 +73,9 @@ default = []
 # on AWS S3 or Google Cloud Storage (selected at runtime via config.toml).
 aws = ["object_store/aws"]
 gcp = ["object_store/gcp"]
+# PostgreSQL state backend — off by default so the base build stays service-free
+# (SQLite, vendored). Enable to point `[state] backend = "postgres"` at a server.
+postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }

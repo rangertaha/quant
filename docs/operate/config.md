@@ -2,9 +2,10 @@
 
 > **Status: partly built.** A top-level **`config.toml`** now exists
 > (`src/config.rs`), loaded at `quant serve` startup with the precedence chain
-> below. It carries the `[data]` and `[storage]` sections — enough to select the
-> data directory and the **pluggable object-store backend** (local · S3 · GCS,
-> see [`config.toml`](#configtoml)). Also built: the **conf.d signal-source
+> below. It carries the `[account]`, `[state]`, `[data]`, and `[storage]`
+> sections — the reporting currency, the **pluggable event-store backend**
+> (SQLite · PostgreSQL) and **object-store backend** (local · S3 · GCS), and the
+> data directory (see [`config.toml`](#configtoml)). Also built: the **conf.d signal-source
 > drop-in** (M7) and the env vars `QUANT_DATA_DIR`, `QUANT_CONFIG`, `QUANT_LOG`,
 > `QUANT_TOKEN`. Still design: the full precedence chain for every subsystem,
 > plugin config via `config.toml` (plugins use `conf.d/` today), and multi-
@@ -121,10 +122,10 @@ Rules for the generated file:
 > are rejected (`deny_unknown_fields`), so a typo fails fast instead of silently
 > doing nothing.
 
-Two sections exist today:
+These sections exist today:
 
 ```toml
-# config.toml — data location + the pluggable storage backend.
+# config.toml — account currency, state + storage backends, data location.
 
 [account]
 # Base / reporting currency for account equity across instruments. Multi-currency
@@ -135,6 +136,16 @@ base_currency = "USD"
 [data]
 # Overrides the resolved platform data dir. Omit to use the default (below).
 dir = "/var/lib/quant"
+
+[state]
+# The durable event store (the append-only log + snapshots). One backend,
+# selected at runtime. Default: single-file SQLite under the data dir.
+backend = "sqlite"         # "sqlite" | "postgres"
+# path = "/var/lib/quant/state.db"   # sqlite only; defaults to <data_dir>/state.db
+
+# backend = "postgres"     # requires building with --features postgres
+# url = "postgres://quant@db-host/quant"   # credentials in the URL / server auth,
+                           # never elsewhere in this file
 
 [storage]
 # Where the Parquet catalogue and plugin blobs live. One backend, shared by the

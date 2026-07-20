@@ -1,9 +1,10 @@
 # Storage & data
 
-> **Status: built.** The Parquet catalogue, DataFusion query layer, and SQLite
-> event log all exist. Caveat: the event log and projections are exercised by
-> `tests/recovery.rs` but are **not yet wired into any runnable command** —
-> nothing outside `src/store/` references them. See [index.md](../../index.md).
+> **Status: built.** The Parquet catalogue, DataFusion query layer, and the
+> event store (SQLite default, PostgreSQL optional) all exist. Caveat: the event
+> store and projections are exercised by `tests/recovery.rs` but are **not yet
+> wired into any runnable command** — nothing outside `src/store/` references
+> them. See [index.md](../../index.md).
 
 Two stores, split by access pattern, with one query layer over both. Zero
 services.
@@ -13,16 +14,23 @@ services.
 > (no services), or **S3 / GCS** when built with `--features aws`/`gcp`. The same
 > store instance is registered on DataFusion's `SessionContext` and shared with
 > plugins (`AppState.storage`), so catalogue bars, query, and plugin blobs all
-> ride one backend. The SQLite event log stays local. See
+> ride one backend. See
 > [operate/config.md](../../operate/config.md#configtoml) and
 > [planning/data-platform.md](../../planning/data-platform.md).
+
+> **Pluggable event store (built).** The append-only event store is a **port**
+> (`store::EventStore`) with the backend selected by `[state]` in `config.toml`:
+> **single-file SQLite by default** (no services), or **PostgreSQL** when built
+> with `--features postgres`. Both speak the same async interface, so projections
+> fold either. SQLite is the sensible local/single-node default; Postgres suits a
+> shared or multi-instance deployment.
 
 | Data | Store | Why |
 |---|---|---|
 | Historical bars | Parquet | Immutable, bulk-scanned, compresses well |
 | Signal history | Parquet | Same shape; required or bots are unbacktestable |
-| Event log | SQLite (append-only) | Durability under crash, fsync per txn |
-| Open orders, positions, bot state | SQLite | Mutable, transactional, point lookups |
+| Event log | Event store (SQLite ∣ PostgreSQL), append-only | Durability under crash, fsync per txn |
+| Open orders, positions, bot state | Event store projections | Mutable, transactional, point lookups |
 | Archived terminal orders/fills | Parquet | Immutable once terminal |
 | **Query layer over all of it** | **DataFusion** | One SQL surface, joins across sources |
 

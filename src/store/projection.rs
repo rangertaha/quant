@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Error, Result};
-use crate::store::log::{EventLog, Record};
+use crate::store::event_store::{EventStore, Record};
 
 /// Everything derivable from the log.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -88,9 +88,9 @@ impl Projection {
     }
 
     /// Fold the whole log from genesis.
-    pub fn replay(log: &EventLog) -> Result<Self> {
+    pub async fn replay(log: &(impl EventStore + ?Sized)) -> Result<Self> {
         let mut p = Projection::default();
-        for event in log.read_all()? {
+        for event in log.read_all().await? {
             let record: Record = serde_json::from_value(event.payload.clone())
                 .map_err(|e| Error::Other(e.into()))?;
             p.apply(event.seq, &record);
@@ -106,12 +106,12 @@ impl Projection {
     /// A snapshot is a CACHE of a fold. `restore_verified` re-derives from
     /// genesis and refuses a mismatch — see its docs for why trusting one
     /// silently corrupts every subsequent restart.
-    pub fn restore(log: &EventLog) -> Result<Self> {
-        let mut p = match log.latest_snapshot()? {
+    pub async fn restore(log: &(impl EventStore + ?Sized)) -> Result<Self> {
+        let mut p = match log.latest_snapshot().await? {
             Some((_, state)) => serde_json::from_str(&state).map_err(|e| Error::Other(e.into()))?,
             None => Projection::default(),
         };
-        for event in log.read_from(p.seq)? {
+        for event in log.read_from(p.seq).await? {
             let record: Record = serde_json::from_value(event.payload.clone())
                 .map_err(|e| Error::Other(e.into()))?;
             p.apply(event.seq, &record);
@@ -124,9 +124,9 @@ impl Projection {
     /// A wrong snapshot is silently authoritative forever: every later restart
     /// inherits it, and nothing ever recomputes the truth. Verification is the
     /// difference between a cache and a second, unchecked source of state.
-    pub fn restore_verified(log: &EventLog) -> Result<Self> {
-        let restored = Self::restore(log)?;
-        let genesis = Self::replay(log)?;
+    pub async fn restore_verified(log: &(impl EventStore + ?Sized)) -> Result<Self> {
+        let restored = Self::restore(log).await?;
+        let genesis = Self::replay(log).await?;
         if restored != genesis {
             return Err(Error::Other(anyhow::anyhow!(
                 "DATA.SNAPSHOT_MISMATCH: snapshot disagrees with replay from genesis \
@@ -138,9 +138,10 @@ impl Projection {
         Ok(restored)
     }
 
-    pub fn save_snapshot(&self, log: &EventLog) -> Result<()> {
+    pub async fn save_snapshot(&self, log: &(impl EventStore + ?Sized)) -> Result<()> {
         let state = serde_json::to_string(self).map_err(|e| Error::Other(e.into()))?;
         log.save_snapshot(self.seq, chrono::Utc::now(), &state)
+            .await
     }
 
     pub fn position(&self, symbol: &str) -> Decimal {
@@ -151,6 +152,7 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::EventLog;
     use chrono::Utc;
     use rust_decimal_macros::dec;
 
@@ -165,18 +167,18 @@ mod tests {
         }
     }
 
-    fn log_with(records: &[Record]) -> EventLog {
-        let log = EventLog::in_memory().unwrap();
+    async fn log_with(records: &[Record]) -> EventLog {
+        let log = EventLog::in_memory().await.unwrap();
         for r in records {
-            log.append(Utc::now(), Some("bot"), r).unwrap();
+            log.append(Utc::now(), Some("bot"), r).await.unwrap();
         }
         log
     }
 
-    #[test]
-    fn a_buy_increases_position_and_reduces_cash() {
-        let log = log_with(&[fill("Buy", "2", "100", "1.2")]);
-        let p = Projection::replay(&log).unwrap();
+    #[tokio::test]
+    async fn a_buy_increases_position_and_reduces_cash() {
+        let log = log_with(&[fill("Buy", "2", "100", "1.2")]).await;
+        let p = Projection::replay(&log).await.unwrap();
         assert_eq!(p.position("BTC-USD"), dec!(2));
         assert_eq!(p.cash, dec!(-201.2));
         assert_eq!(p.fees_paid, dec!(1.2));
@@ -184,8 +186,8 @@ mod tests {
     }
 
     /// A casing change or schema drift must not silently invert the book.
-    #[test]
-    fn an_unknown_side_is_refused_rather_than_treated_as_a_sell() {
+    #[tokio::test]
+    async fn an_unknown_side_is_refused_rather_than_treated_as_a_sell() {
         for bad in ["BUY", "buy", "B", "garbage"] {
             let log = log_with(&[Record::OrderFilled {
                 client_order_id: "o1".into(),
@@ -194,8 +196,9 @@ mod tests {
                 qty: "1".into(),
                 price: "100".into(),
                 fee: "0".into(),
-            }]);
-            let p = Projection::replay(&log).unwrap();
+            }])
+            .await;
+            let p = Projection::replay(&log).await.unwrap();
             assert_eq!(
                 p.position("BTC-USD"),
                 dec!(0),
@@ -206,17 +209,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_round_trip_returns_to_flat() {
-        let log = log_with(&[fill("Buy", "1", "100", "0"), fill("Sell", "1", "110", "0")]);
-        let p = Projection::replay(&log).unwrap();
+    #[tokio::test]
+    async fn a_round_trip_returns_to_flat() {
+        let log = log_with(&[fill("Buy", "1", "100", "0"), fill("Sell", "1", "110", "0")]).await;
+        let p = Projection::replay(&log).await.unwrap();
         assert_eq!(p.position("BTC-USD"), dec!(0));
         assert_eq!(p.cash, dec!(10));
     }
 
     /// **The M3 gate.** Replaying the log must reproduce state exactly.
-    #[test]
-    fn replay_reproduces_state_exactly() {
+    #[tokio::test]
+    async fn replay_reproduces_state_exactly() {
         let mut records = Vec::new();
         for i in 0..50 {
             records.push(Record::OrderSubmitted {
@@ -232,54 +235,58 @@ mod tests {
                 "0.6",
             ));
         }
-        let log = log_with(&records);
+        let log = log_with(&records).await;
 
-        let a = Projection::replay(&log).unwrap();
-        let b = Projection::replay(&log).unwrap();
+        let a = Projection::replay(&log).await.unwrap();
+        let b = Projection::replay(&log).await.unwrap();
         assert_eq!(a, b, "replay must be deterministic");
         assert_eq!(a.orders_filled, 50);
         assert_eq!(a.position("BTC-USD"), dec!(0));
     }
 
     /// A forged or corrupted snapshot must be REFUSED, not silently trusted.
-    #[test]
-    fn a_corrupt_snapshot_is_detected() {
-        let log = log_with(&[fill("Buy", "1", "100", "0")]);
-        let good = Projection::replay(&log).unwrap();
+    #[tokio::test]
+    async fn a_corrupt_snapshot_is_detected() {
+        let log = log_with(&[fill("Buy", "1", "100", "0")]).await;
+        let good = Projection::replay(&log).await.unwrap();
 
         // A snapshot claiming a position the log does not support.
         let mut forged = good.clone();
         forged.positions.insert("BTC-USD".into(), dec!(999));
         let state = serde_json::to_string(&forged).unwrap();
-        log.save_snapshot(forged.seq, Utc::now(), &state).unwrap();
+        log.save_snapshot(forged.seq, Utc::now(), &state).await.unwrap();
 
         assert_eq!(
-            Projection::restore(&log).unwrap().position("BTC-USD"),
+            Projection::restore(&log).await.unwrap().position("BTC-USD"),
             dec!(999),
             "restore alone trusts the snapshot"
         );
-        let err = Projection::restore_verified(&log).expect_err("must refuse");
+        let err = Projection::restore_verified(&log)
+            .await
+            .expect_err("must refuse");
         assert!(err.to_string().contains("SNAPSHOT_MISMATCH"));
     }
 
     /// A snapshot is a cache of a fold. If it disagrees with replaying from
     /// genesis, every subsequent restart is silently corrupt.
-    #[test]
-    fn a_snapshot_agrees_with_replay_from_genesis() {
+    #[tokio::test]
+    async fn a_snapshot_agrees_with_replay_from_genesis() {
         let log = log_with(&[
             fill("Buy", "3", "100", "0.5"),
             fill("Sell", "1", "120", "0.5"),
-        ]);
+        ])
+        .await;
 
-        let mid = Projection::replay(&log).unwrap();
-        mid.save_snapshot(&log).unwrap();
+        let mid = Projection::replay(&log).await.unwrap();
+        mid.save_snapshot(&log).await.unwrap();
 
         // More activity after the snapshot.
         log.append(Utc::now(), None, &fill("Buy", "2", "90", "0.5"))
+            .await
             .unwrap();
 
-        let from_snapshot = Projection::restore(&log).unwrap();
-        let from_genesis = Projection::replay(&log).unwrap();
+        let from_snapshot = Projection::restore(&log).await.unwrap();
+        let from_genesis = Projection::replay(&log).await.unwrap();
         assert_eq!(
             from_snapshot, from_genesis,
             "snapshot + tail must equal a full replay"
@@ -288,8 +295,8 @@ mod tests {
 
     /// Reconciliation must be *in* the log, or state is a projection of
     /// (log join venue) and replay is not exact.
-    #[test]
-    fn reconciliation_is_replayable() {
+    #[tokio::test]
+    async fn reconciliation_is_replayable() {
         let log = log_with(&[
             fill("Buy", "1", "100", "0"),
             Record::PositionAdjusted {
@@ -298,11 +305,12 @@ mod tests {
                 to_qty: "0.5".into(),
                 reason: "venue reported 0.5 after a stop triggered while down".into(),
             },
-        ]);
-        let p = Projection::replay(&log).unwrap();
+        ])
+        .await;
+        let p = Projection::replay(&log).await.unwrap();
         assert_eq!(p.position("BTC-USD"), dec!(0.5));
 
         // And it survives a re-fold.
-        assert_eq!(Projection::replay(&log).unwrap(), p);
+        assert_eq!(Projection::replay(&log).await.unwrap(), p);
     }
 }

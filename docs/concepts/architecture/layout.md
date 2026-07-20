@@ -21,7 +21,7 @@ src/
     ports.rs    ‡ no shared ports module — each port lives with its user
     secret.rs   ‡ the Secret newtype is in server/secrets.rs
 
-  store/        SQLite: append-only log, projections
+  store/        event store (SQLite ∣ PostgreSQL): append-only log, projections
   data/         Parquet catalog, DataFusion query, indicators, udwf, signals
   plugins/      the pluggable adapters, grouped by data direction, each behind a port:
     ingress/     data IN

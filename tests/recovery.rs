@@ -8,8 +8,7 @@
 use chrono::Utc;
 use rust_decimal_macros::dec;
 
-use quant::store::log::Record;
-use quant::store::{EventLog, Projection};
+use quant::store::{EventLog, EventStore, Projection, Record};
 
 fn submitted(i: usize) -> Record {
     Record::OrderSubmitted {
@@ -32,31 +31,33 @@ fn filled(i: usize, side: &str) -> Record {
 }
 
 /// **The M3 gate.** Kill the process mid-session; restart; state matches.
-#[test]
-fn state_survives_an_abrupt_death() {
+#[tokio::test]
+async fn state_survives_an_abrupt_death() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
 
     let before = {
-        let log = EventLog::open(&path).unwrap();
+        let log = EventLog::open(&path).await.unwrap();
         for i in 0..40 {
             log.append(Utc::now(), Some("btc_sma"), &submitted(i))
+                .await
                 .unwrap();
             log.append(
                 Utc::now(),
                 Some("btc_sma"),
                 &filled(i, if i % 2 == 0 { "Buy" } else { "Sell" }),
             )
+            .await
             .unwrap();
         }
-        Projection::replay(&log).unwrap()
+        Projection::replay(&log).await.unwrap()
         // The log is dropped here without any shutdown sequence — as if the
         // process had been killed.
     };
 
     let after = {
-        let log = EventLog::open(&path).unwrap();
-        Projection::replay(&log).unwrap()
+        let log = EventLog::open(&path).await.unwrap();
+        Projection::replay(&log).await.unwrap()
     };
 
     assert_eq!(before, after, "replayed state must match exactly");
@@ -71,21 +72,24 @@ fn state_survives_an_abrupt_death() {
 
 /// A crash *between* logging an order and it filling must leave a recoverable
 /// record — not an untracked live order.
-#[test]
-fn an_order_logged_but_never_filled_is_still_known_after_restart() {
+#[tokio::test]
+async fn an_order_logged_but_never_filled_is_still_known_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
 
     {
-        let log = EventLog::open(&path).unwrap();
-        log.append(Utc::now(), Some("b"), &submitted(1)).unwrap();
+        let log = EventLog::open(&path).await.unwrap();
+        log.append(Utc::now(), Some("b"), &submitted(1)).await.unwrap();
         log.append(Utc::now(), Some("b"), &filled(1, "Buy"))
+            .await
             .unwrap();
         // Submitted, then death before any fill arrives.
-        log.append(Utc::now(), Some("b"), &submitted(2)).unwrap();
+        log.append(Utc::now(), Some("b"), &submitted(2)).await.unwrap();
     }
 
-    let p = Projection::replay(&EventLog::open(&path).unwrap()).unwrap();
+    let p = Projection::replay(&EventLog::open(&path).await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(p.orders_submitted, 2);
     assert_eq!(p.orders_filled, 1);
     assert_eq!(
@@ -98,28 +102,32 @@ fn an_order_logged_but_never_filled_is_still_known_after_restart() {
 /// A snapshot is a cache of a fold. If it disagrees with replaying from
 /// genesis, every subsequent restart is silently corrupt — so it is verified,
 /// not trusted.
-#[test]
-fn a_snapshot_is_verified_against_replay_from_genesis() {
+#[tokio::test]
+async fn a_snapshot_is_verified_against_replay_from_genesis() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let log = EventLog::open(&path).unwrap();
+    let log = EventLog::open(&path).await.unwrap();
 
     for i in 0..20 {
         log.append(Utc::now(), Some("b"), &filled(i, "Buy"))
+            .await
             .unwrap();
     }
     Projection::replay(&log)
+        .await
         .unwrap()
         .save_snapshot(&log)
+        .await
         .unwrap();
 
     for i in 20..30 {
         log.append(Utc::now(), Some("b"), &filled(i, "Sell"))
+            .await
             .unwrap();
     }
 
-    let restored = Projection::restore(&log).unwrap();
-    let genesis = Projection::replay(&log).unwrap();
+    let restored = Projection::restore(&log).await.unwrap();
+    let genesis = Projection::replay(&log).await.unwrap();
     assert_eq!(
         restored, genesis,
         "snapshot + tail must equal a full replay"
@@ -130,14 +138,15 @@ fn a_snapshot_is_verified_against_replay_from_genesis() {
 /// post-reconciliation truth. Without this, state is a projection of
 /// (log join venue) and the replay test passes only when reconciliation was a
 /// no-op — green exactly when the failure it should catch is absent.
-#[test]
-fn reconciliation_survives_replay() {
+#[tokio::test]
+async fn reconciliation_survives_replay() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
 
     {
-        let log = EventLog::open(&path).unwrap();
+        let log = EventLog::open(&path).await.unwrap();
         log.append(Utc::now(), Some("b"), &filled(1, "Buy"))
+            .await
             .unwrap();
         // A stop triggered at the venue while the process was down.
         log.append(
@@ -150,10 +159,13 @@ fn reconciliation_survives_replay() {
                 reason: "venue reports flat; stop filled while process was down".into(),
             },
         )
+        .await
         .unwrap();
     }
 
-    let p = Projection::replay(&EventLog::open(&path).unwrap()).unwrap();
+    let p = Projection::replay(&EventLog::open(&path).await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(
         p.position("BTC-USD"),
         dec!(0),
@@ -166,35 +178,38 @@ fn reconciliation_survives_replay() {
 /// An asymmetric fixture: 3 buys, 1 sell. A symmetric one leaves position at
 /// zero even under an inverted sign convention, so it proves less than it
 /// appears to.
-#[test]
-fn replay_gets_the_direction_right_not_just_the_magnitude() {
-    let log = EventLog::in_memory().unwrap();
+#[tokio::test]
+async fn replay_gets_the_direction_right_not_just_the_magnitude() {
+    let log = EventLog::in_memory().await.unwrap();
     for _ in 0..3 {
         log.append(Utc::now(), Some("b"), &filled(0, "Buy"))
+            .await
             .unwrap();
     }
     log.append(Utc::now(), Some("b"), &filled(0, "Sell"))
+        .await
         .unwrap();
 
-    let p = Projection::replay(&log).unwrap();
+    let p = Projection::replay(&log).await.unwrap();
     assert_eq!(p.position("BTC-USD"), dec!(0.2), "3 buys - 1 sell of 0.1");
     // 3 buys at 42000 cost 12600; 1 sell returns 4200; fees 4 x 2.52.
     assert_eq!(p.cash, dec!(-8410.08));
 }
 
-#[test]
-fn replay_is_deterministic() {
-    let log = EventLog::in_memory().unwrap();
+#[tokio::test]
+async fn replay_is_deterministic() {
+    let log = EventLog::in_memory().await.unwrap();
     for i in 0..100 {
         log.append(
             Utc::now(),
             Some("b"),
             &filled(i, if i % 3 == 0 { "Sell" } else { "Buy" }),
         )
+        .await
         .unwrap();
     }
     assert_eq!(
-        Projection::replay(&log).unwrap(),
-        Projection::replay(&log).unwrap()
+        Projection::replay(&log).await.unwrap(),
+        Projection::replay(&log).await.unwrap()
     );
 }
