@@ -7,6 +7,8 @@
       .store{fill:#e8edf3;stroke:#c3ccd8;stroke-width:1.5}
       .actor{fill:#ffffff;stroke:#3b6ea5;stroke-width:1.5}
       .api{fill:#eaf1f8;stroke:#9dbfe0;stroke-width:1.5}
+      .planned{fill:#f6efe2;stroke:#b7791f;stroke-width:1.5;stroke-dasharray:5 4}
+      .tag{fill:#b7791f;font-size:8.5px;font-weight:700;letter-spacing:.6px}
       .name{fill:#1b2330;font-size:14px;font-weight:600}
       .sub{fill:#5b6675;font-size:10.5px}
       .eyebrow{fill:#3b6ea5;font-size:11px;font-weight:700;letter-spacing:1.2px}
@@ -18,6 +20,7 @@
       @media (prefers-color-scheme:dark){
         .bg{fill:#0f141b}.box{fill:#161d27;stroke:#26303d}.store{fill:#1d2733;stroke:#33404f}
         .actor{fill:#0f141b;stroke:#6ea3d8}.api{fill:#14202e;stroke:#3a5878}
+        .planned{fill:#241f16;stroke:#e0b25a}.tag{fill:#e0b25a}
         .name{fill:#e6eaf0}.sub{fill:#93a0b2}.eyebrow{fill:#6ea3d8}.title{fill:#e6eaf0}
         .lead{fill:#93a0b2}.flow{fill:#6ea3d8}.arrow{stroke:#6ea3d8}.feed{stroke:#6ea3d8}
       }
@@ -48,9 +51,9 @@
     <text class="sub"  x="246" y="280" text-anchor="middle">backfill</text>
 
     <rect class="store" x="344" y="214" width="116" height="80" rx="10"/>
-    <text class="name" x="402" y="248" text-anchor="middle">Catalog + Log</text>
-    <text class="sub"  x="402" y="266" text-anchor="middle">Parquet</text>
-    <text class="sub"  x="402" y="280" text-anchor="middle">SQLite event log</text>
+    <text class="name" x="402" y="246" text-anchor="middle">Catalog + Log</text>
+    <text class="sub"  x="402" y="263" text-anchor="middle">Parquet · SQLite</text>
+    <text class="tag"  x="402" y="281" text-anchor="middle">store: local·S3·GCS</text>
 
     <rect class="box"  x="500" y="214" width="116" height="80" rx="10"/>
     <text class="name" x="558" y="248" text-anchor="middle">Analytics</text>
@@ -95,4 +98,11 @@
   <text class="sub"  x="480" y="422" text-anchor="middle">poll bars/quotes · submit jobs · commands</text>
   <line class="arrow" x1="480" y1="384" x2="480" y2="152"/>
   <text class="flow" x="492" y="370" text-anchor="start">HTTP</text>
+
+  <!-- Planned: SurrealDB knowledge store, reached via the API. Straight vertical arrow. -->
+  <rect class="planned" x="632" y="386" width="296" height="46" rx="10"/>
+  <text class="tag"  x="918" y="400" text-anchor="end">PLANNED</text>
+  <text class="name" x="772" y="406" text-anchor="middle">Knowledge store · SurrealDB</text>
+  <text class="sub"  x="772" y="422" text-anchor="middle">entities · relations · news · RAG</text>
+  <line class="feed" x1="792" y1="384" x2="792" y2="152"/>
 </svg>

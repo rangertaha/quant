@@ -9,6 +9,7 @@
       .name{fill:#1b2330;font-size:13px;font-weight:600}
       .sub{fill:#5b6675;font-size:9.5px}
       .path{fill:#3b6ea5;font-size:11px;font-weight:600;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .plan{fill:#b7791f;font-size:10.5px;font-weight:600}
       .eyebrow{fill:#3b6ea5;font-size:11px;font-weight:700;letter-spacing:1.2px}
       .title{fill:#1b2330;font-size:21px;font-weight:700}
       .lead{fill:#5b6675;font-size:12.5px}
@@ -87,6 +88,8 @@
     <text class="sub"  x="831" y="358" text-anchor="middle">sma_cross</text>
     <text class="sub"  x="831" y="370" text-anchor="middle">the Strategy trait</text>
   </g>
+
+  <text class="plan" x="48" y="418">planned plugin kinds — knowledge_store · SurrealDB (entities · relations · news · RAG) · pluggable object-store backend (local · S3 · GCS)</text>
 
   <!-- desktop container -->
   <rect class="folder" x="32" y="424" width="896" height="164" rx="12"/>

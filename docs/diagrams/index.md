@@ -14,7 +14,9 @@ which also checks that every code component is mentioned in the docs.
 ## 1 · System data flow — the whole system
 
 How data moves end to end: venue feeds enter at the left, become orders, and
-return as fills — one API fronts every stage.
+return as fills — one API fronts every stage. Planned components are drawn
+dashed/amber: a **SurrealDB** knowledge store (entities · relations · news ·
+RAG) and a **pluggable catalog backend** (local · S3 · GCS).
 
 ![System data flow](01-system-dataflow.svg)
 
@@ -42,6 +44,7 @@ a projection folded from the log. Replay rebuilds it after a crash.
 
 Inbound kinds bring data in, the core processes, outbound kinds send it out.
 Adding a plugin is one registry entry; layer-bound ports stay in their layer.
+A planned `knowledge_store` kind (SurrealDB) is drawn dashed/amber.
 
 ![Plugins by kind](05-plugins.svg)
 

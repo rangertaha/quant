@@ -5,6 +5,8 @@
       .bg{fill:#ffffff}
       .box{fill:#f2f5f9;stroke:#d5dbe4;stroke-width:1.5}
       .core{fill:#eaf1f8;stroke:#9dbfe0;stroke-width:1.5}
+      .planned{fill:#f6efe2;stroke:#b7791f;stroke-width:1.5;stroke-dasharray:5 4}
+      .tag{fill:#b7791f;font-size:8.5px;font-weight:700;letter-spacing:.6px}
       .band{fill:#f7f9fb;stroke:#e6ebf1;stroke-width:1}
       .name{fill:#1b2330;font-size:13px;font-weight:600}
       .sub{fill:#5b6675;font-size:10px}
@@ -18,6 +20,7 @@
       @media (prefers-color-scheme:dark){
         .bg{fill:#0f141b}.box{fill:#161d27;stroke:#26303d}.core{fill:#14202e;stroke:#3a5878}
         .band{fill:#131a22;stroke:#212b36}.name{fill:#e6eaf0}.sub{fill:#93a0b2}.path{fill:#6ea3d8}
+        .planned{fill:#241f16;stroke:#e0b25a}.tag{fill:#e0b25a}
         .eyebrow{fill:#6ea3d8}.title{fill:#e6eaf0}.lead{fill:#93a0b2}.flow{fill:#6ea3d8}.layerlbl{fill:#6b7787}.arrow{stroke:#6ea3d8}
       }
     </style>
@@ -73,6 +76,13 @@
   <!-- Data-out arrow (core → right band): single straight horizontal -->
   <line class="arrow" x1="594" y1="270" x2="696" y2="270"/>
   <text class="flow" x="645" y="262" text-anchor="middle">orders · alerts</text>
+
+  <!-- Planned: SurrealDB knowledge store, a future store kind below the core. -->
+  <rect class="planned" x="366" y="360" width="228" height="56" rx="10"/>
+  <text class="tag"  x="584" y="376" text-anchor="end">PLANNED</text>
+  <text class="name" x="480" y="386" text-anchor="middle">knowledge_store · SurrealDB</text>
+  <text class="sub"  x="480" y="404" text-anchor="middle">entities · relations · news · RAG (vectors)</text>
+  <line class="arrow" x1="480" y1="340" x2="480" y2="358"/>
 
   <text class="sub" x="480" y="446" text-anchor="middle">Adding a plugin is one registry entry. Ports for layer-bound kinds (broker, risk, job, indicator) stay in their owning layer — the dependency rule.</text>
 </svg>
