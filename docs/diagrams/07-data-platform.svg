@@ -69,8 +69,7 @@
   <text class="sub"  x="744" y="284" text-anchor="middle">entities · relations · documents</text>
   <text class="sub"  x="744" y="299" text-anchor="middle">news · vectors (RAG)</text>
 
-  <rect class="planned" x="560" y="322" width="368" height="70" rx="9"/>
-  <text class="tag"  x="918" y="338" text-anchor="end">PLANNED</text>
+  <rect class="built" x="560" y="322" width="368" height="70" rx="9"/>
   <text class="name" x="744" y="352" text-anchor="middle">Object store — local · S3 · GCS</text>
   <text class="sub"  x="744" y="370" text-anchor="middle">shared port: DataFusion (Parquet) + any plugin</text>
   <text class="sub"  x="744" y="385" text-anchor="middle">one backend · key prefixes · pages · images · exports</text>

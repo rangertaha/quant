@@ -8,6 +8,15 @@
 Two stores, split by access pattern, with one query layer over both. Zero
 services.
 
+> **Pluggable backend (built).** The Parquet catalogue reads and writes through
+> an `object_store` backend selected by `config.toml` — **local by default**
+> (no services), or **S3 / GCS** when built with `--features aws`/`gcp`. The same
+> store instance is registered on DataFusion's `SessionContext` and shared with
+> plugins (`AppState.storage`), so catalogue bars, query, and plugin blobs all
+> ride one backend. The SQLite event log stays local. See
+> [operate/config.md](../../operate/config.md#configtoml) and
+> [planning/data-platform.md](../../planning/data-platform.md).
+
 | Data | Store | Why |
 |---|---|---|
 | Historical bars | Parquet | Immutable, bulk-scanned, compresses well |

@@ -14,9 +14,10 @@ which also checks that every code component is mentioned in the docs.
 ## 1 · System data flow — the whole system
 
 How data moves end to end: venue feeds enter at the left, become orders, and
-return as fills — one API fronts every stage. Planned components are drawn
-dashed/amber: a **SurrealDB** knowledge store (entities · relations · news ·
-RAG) and a **pluggable catalog backend** (local · S3 · GCS).
+return as fills — one API fronts every stage. The catalogue runs on a
+**pluggable object-store backend** (local · S3 · GCS — built). Still-planned
+components are drawn dashed/amber: the **SurrealDB** knowledge store (entities ·
+relations · news · RAG).
 
 ![System data flow](01-system-dataflow.svg)
 
