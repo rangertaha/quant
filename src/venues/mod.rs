@@ -6,10 +6,13 @@ pub mod coinbase;
 pub mod coinbase_broker;
 pub mod coinbase_ws;
 pub mod kraken;
+pub mod massive;
+pub mod massive_ws;
 pub mod source;
 pub use binance::Binance;
 pub use coinbase::Coinbase;
 pub use kraken::Kraken;
+pub use massive::Massive;
 pub use source::{for_venue, DataSource};
 
 use crate::core::event::Tick;
@@ -24,8 +27,9 @@ pub async fn stream_trades(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Tick>
     match venue {
         Venue::Coinbase => coinbase_ws::stream_trades(symbol, tx).await,
         Venue::Binance => binance_ws::stream_trades(symbol, tx).await,
+        Venue::Massive => massive_ws::stream_trades(symbol, tx).await,
         Venue::Kraken => Err(Error::VenueUnavailable(
-            "kraken has no live trade feed — use --venue coinbase or binance".into(),
+            "kraken has no live trade feed — use --venue coinbase, binance, or massive".into(),
         )),
     }
 }

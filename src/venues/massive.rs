@@ -1,0 +1,414 @@
+//! Massive adapter — a non-venue market-data provider, three access modes.
+//!
+//! Massive (the aggregates API formerly branded Polygon) is the first source
+//! that is a *provider*, not an exchange: it has no order book to trade against,
+//! which makes it the sharpest test of the `DataSource` port — a data source
+//! with no `Broker` attached, exactly the separation the port exists to allow.
+//!
+//! It also offers three ways in, and a real integration supports all three:
+//!
+//! - **REST** — `/v2/aggs/...` historical aggregates, the `DataSource::candles`
+//!   path. Requires `MASSIVE_API_KEY`.
+//! - **Flat files** — day-partitioned gzipped CSV of aggregates for bulk history,
+//!   parsed by [`bars_from_flat_gz`]. No per-request rate limit; the way to load
+//!   years without 50k-row REST pagination.
+//! - **Realtime websocket** — live trades, in [`super::massive_ws`].
+//!
+//! Where it disagrees with the exchanges:
+//!
+//! - **Prefixed, dashless tickers.** `BTC-USD` is `X:BTCUSD` (the `X:` marks a
+//!   crypto pair). The engine keeps `BTC-USD`; the translation lives here.
+//! - **Keyed, not keyless.** Unlike Coinbase/Kraken/Binance market data, Massive
+//!   needs an API key; a missing one fails at submission, named, not mid-fetch.
+//! - **Numeric OHLCV, millisecond `t`.** Aggregates carry JSON *numbers* (not the
+//!   exchange convention of strings) and a millisecond window-start.
+
+use std::io::Read;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::DateTime;
+use flate2::read::GzDecoder;
+use rust_decimal::Decimal;
+use serde_json::Value;
+
+use crate::core::{Bar, Error, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue};
+use crate::venues::source::DataSource;
+
+const BASE: &str = "https://api.polygon.io";
+const MAX_LIMIT: usize = 50_000;
+
+pub struct Massive {
+    http: reqwest::Client,
+    base: String,
+    key: Option<String>,
+}
+
+impl Default for Massive {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Massive {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("reqwest client builds with valid settings");
+        Massive {
+            http,
+            base: BASE.to_string(),
+            key: std::env::var("MASSIVE_API_KEY").ok(),
+        }
+    }
+
+    /// Point at a mock server, for tests.
+    pub fn with_base(mut self, base: impl Into<String>) -> Self {
+        self.base = base.into();
+        self
+    }
+
+    fn key(&self) -> Result<&str> {
+        self.key.as_deref().ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "VENUE.AUTH_FAILED: set MASSIVE_API_KEY — Massive requires an API key"
+            ))
+        })
+    }
+
+    /// One aggregates page over `[from_ms, to_ms]`.
+    async fn fetch_page(
+        &self,
+        symbol: &Symbol,
+        tf: Timeframe,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<Vec<Bar>> {
+        let (mult, span) = aggregate_span(tf);
+        let url = format!(
+            "{}/v2/aggs/ticker/{}/range/{}/{}/{}/{}?adjusted=true&sort=asc&limit={}",
+            self.base,
+            to_massive_ticker(symbol),
+            mult,
+            span,
+            from_ms,
+            to_ms,
+            MAX_LIMIT,
+        );
+
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(self.key()?)
+            .send()
+            .await
+            .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
+
+        let status = resp.status();
+        if status.as_u16() == 429 {
+            return Err(Error::VenueRateLimited);
+        }
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(Error::Other(anyhow::anyhow!(
+                "VENUE.AUTH_FAILED: Massive rejected the API key (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(Error::VenueRejected {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| Error::VenueUnavailable(format!("malformed aggregates JSON: {e}")))?;
+        Ok(parse_aggregates(&body, symbol, tf))
+    }
+}
+
+#[async_trait]
+impl DataSource for Massive {
+    fn venue(&self) -> Venue {
+        Venue::Massive
+    }
+
+    fn supported_timeframes(&self) -> &'static [Timeframe] {
+        &[
+            Timeframe::M1,
+            Timeframe::M5,
+            Timeframe::M15,
+            Timeframe::H1,
+            Timeframe::H6,
+            Timeframe::D1,
+        ]
+    }
+
+    async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>> {
+        self.ensure_supported(tf)?;
+
+        let end_ms = range.end.timestamp_millis();
+        let mut cursor = tf.bucket_start(range.start).timestamp_millis();
+        let step = tf_millis(tf);
+        let mut out: Vec<Bar> = Vec::new();
+
+        while cursor <= end_ms {
+            let page = self.fetch_page(symbol, tf, cursor, end_ms).await?;
+            if page.is_empty() {
+                break;
+            }
+            let last_open = page.last().expect("non-empty").ts_open.timestamp_millis();
+            let short = page.len() < MAX_LIMIT;
+            out.extend(page);
+            if short {
+                break;
+            }
+            let next = last_open + step;
+            if next <= cursor {
+                break;
+            }
+            cursor = next;
+        }
+
+        out.sort_by_key(|b| b.ts_open);
+        out.dedup_by_key(|b| b.ts_open);
+        out.retain(|b| range.contains(b.ts_open));
+        Ok(out)
+    }
+}
+
+// -- flat files --------------------------------------------------------------
+
+/// Parse a Massive **flat file** — a gzipped CSV of aggregates — into bars.
+///
+/// The bulk-history path: one gzipped day-file instead of paginated REST, so
+/// years load without a rate limit. Columns are addressed by *name* from the
+/// header row (`open`, `high`, `low`, `close`, `volume`, `window_start`), not by
+/// position, so a reordered or extended export still parses. `window_start` is a
+/// nanosecond epoch. A malformed row is dropped, never returned as a zero bar.
+pub fn bars_from_flat_gz(reader: impl Read, symbol: &Symbol, tf: Timeframe) -> Result<Vec<Bar>> {
+    let mut text = String::new();
+    GzDecoder::new(reader)
+        .read_to_string(&mut text)
+        .map_err(|e| Error::Other(anyhow::anyhow!("massive flat file: {e}")))?;
+    parse_flat_csv(&text, symbol, tf)
+}
+
+fn parse_flat_csv(text: &str, symbol: &Symbol, tf: Timeframe) -> Result<Vec<Bar>> {
+    let mut lines = text.lines();
+    let header = lines
+        .next()
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("massive flat file: empty")))?;
+    let cols: Vec<&str> = header.split(',').map(str::trim).collect();
+    let col = |name: &str| -> Result<usize> {
+        cols.iter()
+            .position(|c| *c == name)
+            .ok_or_else(|| Error::Other(anyhow::anyhow!("massive flat file: no `{name}` column")))
+    };
+    let (o, h, l, c, v, ws) = (
+        col("open")?,
+        col("high")?,
+        col("low")?,
+        col("close")?,
+        col("volume")?,
+        col("window_start")?,
+    );
+
+    let bars = lines
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split(',').collect();
+            let ns: i64 = f.get(ws)?.trim().parse().ok()?;
+            let ts_open = DateTime::from_timestamp_nanos(ns);
+            let dec = |i: usize| -> Option<Decimal> { f.get(i)?.trim().parse().ok() };
+            Some(Bar::new(
+                Venue::Massive,
+                symbol.clone(),
+                tf,
+                ts_open,
+                Price(dec(o)?),
+                Price(dec(h)?),
+                Price(dec(l)?),
+                Price(dec(c)?),
+                Quantity(dec(v)?),
+            ))
+        })
+        .collect();
+    Ok(bars)
+}
+
+// -- shared translation ------------------------------------------------------
+
+/// Timeframe → Massive's `(multiplier, timespan)`.
+fn aggregate_span(tf: Timeframe) -> (u32, &'static str) {
+    match tf {
+        Timeframe::M1 => (1, "minute"),
+        Timeframe::M5 => (5, "minute"),
+        Timeframe::M15 => (15, "minute"),
+        Timeframe::H1 => (1, "hour"),
+        Timeframe::H6 => (6, "hour"),
+        Timeframe::D1 => (1, "day"),
+    }
+}
+
+fn tf_millis(tf: Timeframe) -> i64 {
+    match tf {
+        Timeframe::M1 => 60_000,
+        Timeframe::M5 => 300_000,
+        Timeframe::M15 => 900_000,
+        Timeframe::H1 => 3_600_000,
+        Timeframe::H6 => 21_600_000,
+        Timeframe::D1 => 86_400_000,
+    }
+}
+
+/// `BTC-USD` → `X:BTCUSD`. The `X:` prefix marks a crypto pair; the dash is
+/// dropped and the quote passes through (USD stays USD, unlike Binance's USDT).
+/// Shared with the websocket, which subscribes by this ticker.
+pub(crate) fn to_massive_ticker(symbol: &Symbol) -> String {
+    let s = symbol.as_str();
+    let (base, quote) = s.split_once('-').unwrap_or((s, ""));
+    format!("X:{base}{quote}").to_uppercase()
+}
+
+/// Parse a Massive aggregates response. `results` is an array of objects keyed
+/// `t` (ms window-start), `o/h/l/c` (prices), `v` (volume) — JSON numbers.
+fn parse_aggregates(body: &Value, symbol: &Symbol, tf: Timeframe) -> Vec<Bar> {
+    let Some(rows) = body.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|r| {
+            let ms = r.get("t")?.as_i64()?;
+            let ts_open = DateTime::from_timestamp_millis(ms)?;
+            let px = |k: &str| -> Option<Price> {
+                Decimal::try_from(r.get(k)?.as_f64()?).ok().map(Price)
+            };
+            let vol = Decimal::try_from(r.get("v")?.as_f64()?)
+                .ok()
+                .map(Quantity)?;
+            Some(Bar::new(
+                Venue::Massive,
+                symbol.clone(),
+                tf,
+                ts_open,
+                px("o")?,
+                px("h")?,
+                px("l")?,
+                px("c")?,
+                vol,
+            ))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use rust_decimal_macros::dec;
+    use std::io::Write;
+
+    fn sym() -> Symbol {
+        Symbol::new("BTC-USD").unwrap()
+    }
+
+    // -- translation ---------------------------------------------------------
+
+    #[test]
+    fn a_pair_becomes_a_prefixed_dashless_ticker() {
+        assert_eq!(to_massive_ticker(&sym()), "X:BTCUSD");
+        assert_eq!(
+            to_massive_ticker(&Symbol::new("ETH-USD").unwrap()),
+            "X:ETHUSD"
+        );
+    }
+
+    #[test]
+    fn every_timeframe_has_a_span_and_a_stride() {
+        for &tf in Massive::new().supported_timeframes() {
+            let (m, s) = aggregate_span(tf);
+            assert!(m >= 1 && !s.is_empty());
+            assert!(tf_millis(tf) > 0);
+        }
+    }
+
+    // -- REST aggregates -----------------------------------------------------
+
+    #[test]
+    fn aggregates_parse_from_numbers_and_millis() {
+        let body: Value = serde_json::from_str(
+            r#"{"status":"OK","resultsCount":2,"results":[
+                {"t":1704067200000,"o":42000.0,"h":42100.5,"l":41950.0,"c":42080.0,"v":12.5},
+                {"t":1704070800000,"o":42080.0,"h":42200.0,"l":42050.0,"c":42150.0,"v":9.1}
+            ]}"#,
+        )
+        .unwrap();
+        let bars = parse_aggregates(&body, &sym(), Timeframe::H1);
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].venue, Venue::Massive);
+        assert_eq!(bars[0].ts_open.timestamp(), 1_704_067_200);
+        assert_eq!(bars[0].high, Price(dec!(42100.5)));
+        assert_eq!(bars[1].close, Price(dec!(42150.0)));
+    }
+
+    #[test]
+    fn an_error_envelope_yields_no_bars() {
+        let body: Value = serde_json::json!({ "status": "ERROR", "error": "Unknown API Key" });
+        assert!(parse_aggregates(&body, &sym(), Timeframe::H1).is_empty());
+    }
+
+    #[test]
+    fn a_missing_key_fails_before_any_request() {
+        // No MASSIVE_API_KEY set in the struct → key() is a named auth error.
+        let m = Massive {
+            http: reqwest::Client::new(),
+            base: BASE.into(),
+            key: None,
+        };
+        let err = m.key().unwrap_err();
+        assert!(err.to_string().contains("MASSIVE_API_KEY"));
+    }
+
+    // -- flat files ----------------------------------------------------------
+
+    fn gz(s: &str) -> Vec<u8> {
+        let mut e = GzEncoder::new(Vec::new(), Compression::default());
+        e.write_all(s.as_bytes()).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn a_flat_gz_file_parses_by_column_name() {
+        // Columns deliberately NOT in O/H/L/C/V order, to prove name-addressing.
+        let csv = "ticker,window_start,open,high,low,close,volume,transactions\n\
+                   X:BTCUSD,1704067200000000000,42000,42100.5,41950,42080,12.5,300\n\
+                   X:BTCUSD,1704070800000000000,42080,42200,42050,42150,9.1,270\n";
+        let bars = bars_from_flat_gz(gz(csv).as_slice(), &sym(), Timeframe::H1).unwrap();
+        assert_eq!(bars.len(), 2);
+        // window_start is nanoseconds.
+        assert_eq!(bars[0].ts_open.timestamp(), 1_704_067_200);
+        assert_eq!(bars[0].open, Price(dec!(42000)));
+        assert_eq!(bars[0].volume, Quantity(dec!(12.5)));
+        assert_eq!(bars[1].high, Price(dec!(42200)));
+    }
+
+    #[test]
+    fn a_flat_file_drops_a_malformed_row() {
+        let csv = "window_start,open,high,low,close,volume\n\
+                   1704067200000000000,42000,42100,41950,42080,12.5\n\
+                   1704070800000000000,bad,1,1,1,1\n";
+        let bars = bars_from_flat_gz(gz(csv).as_slice(), &sym(), Timeframe::H1).unwrap();
+        assert_eq!(bars.len(), 1, "only the well-formed row survives");
+    }
+
+    #[test]
+    fn a_flat_file_missing_a_required_column_is_an_error() {
+        let csv = "window_start,open,high,low,close\n1704067200000000000,1,1,1,1\n"; // no volume
+        assert!(bars_from_flat_gz(gz(csv).as_slice(), &sym(), Timeframe::H1).is_err());
+    }
+}

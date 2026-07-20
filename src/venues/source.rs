@@ -79,6 +79,7 @@ pub fn for_venue(venue: Venue) -> Box<dyn DataSource> {
         Venue::Coinbase => Box::new(super::Coinbase::new()),
         Venue::Kraken => Box::new(super::Kraken::new()),
         Venue::Binance => Box::new(super::Binance::new()),
+        Venue::Massive => Box::new(super::Massive::new()),
     }
 }
 

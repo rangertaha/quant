@@ -80,6 +80,7 @@ pub enum Venue {
     Coinbase,
     Kraken,
     Binance,
+    Massive,
 }
 
 impl Venue {
@@ -88,6 +89,7 @@ impl Venue {
             Venue::Coinbase => "coinbase",
             Venue::Kraken => "kraken",
             Venue::Binance => "binance",
+            Venue::Massive => "massive",
         }
     }
 }
@@ -105,6 +107,7 @@ impl std::str::FromStr for Venue {
             "coinbase" => Ok(Venue::Coinbase),
             "kraken" => Ok(Venue::Kraken),
             "binance" => Ok(Venue::Binance),
+            "massive" => Ok(Venue::Massive),
             other => Err(Error::UnknownVenue(other.to_string())),
         }
     }

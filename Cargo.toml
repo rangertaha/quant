@@ -50,6 +50,7 @@ rhai = { version = "1", features = ["sync", "no_custom_syntax"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
+flate2 = "1"
 axum = "0.8"
 tower-http = { version = "0.7", features = ["trace"] }
 sha2 = "0.10"

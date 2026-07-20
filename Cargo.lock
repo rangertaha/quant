@@ -3030,6 +3030,7 @@ dependencies = [
  "crossterm",
  "datafusion",
  "directories",
+ "flate2",
  "futures-util",
  "hmac",
  "parquet",
