@@ -349,6 +349,39 @@ impl RunArtifact {
             fills: compare_fills(&self.fills, &other.fills),
         }
     }
+
+    /// This run's recorded decisions, in the shape the parity check diffs.
+    ///
+    /// A run stores decisions as `DecisionPoint { ts, target }`; the parity
+    /// check speaks `backtest::Decision { bar_close, target }`. Same trace, and
+    /// `ts` *is* the bar close (that is when a decision is emitted), so the map
+    /// is a rename, not a reinterpretation.
+    pub fn decision_trace(&self) -> Vec<crate::backtest::Decision> {
+        self.decisions
+            .iter()
+            .map(|d| crate::backtest::Decision {
+                bar_close: d.ts,
+                target: d.target,
+            })
+            .collect()
+    }
+
+    /// Verify this recorded run against a fresh replay's decision trace.
+    ///
+    /// The stronger form of the parity gate. `verify-parity` today replays a
+    /// script against *itself* — it catches nondeterminism in the replay path,
+    /// but not the failure that actually matters: a live or paper run that
+    /// decided differently than a backtest would on the same bars. Diffing a
+    /// *recorded* run's trace against a replay of its ticks closes that gap —
+    /// the run is A (what happened), the replay is B (what the code says should
+    /// have). Equality is exact, as in [`crate::backtest::compare_parity`]: the
+    /// two targets come from identical arithmetic, so any difference is real.
+    pub fn verify_replay(
+        &self,
+        replay: &[crate::backtest::Decision],
+    ) -> crate::backtest::ParityReport {
+        crate::backtest::compare_parity(&self.decision_trace(), replay)
+    }
 }
 
 /// Pair two fill sequences and measure B's slippage against A. A count or side
@@ -751,6 +784,43 @@ mod tests {
                 at: Some(0),
             }
         );
+    }
+
+    /// A run verified against a replay that made the identical decisions
+    /// reconciles — no divergences.
+    #[test]
+    fn a_run_matching_its_replay_is_identical() {
+        let mut run = artifact("paper", RunKind::Paper, 1_000);
+        run.decisions = vec![
+            DecisionPoint { ts: t(1_000), target: 1.0 },
+            DecisionPoint { ts: t(2_000), target: 0.0 },
+        ];
+        let replay = run.decision_trace(); // same trace
+        let report = run.verify_replay(&replay);
+        assert!(report.is_identical(), "identical traces do not diverge");
+        assert_eq!(report.decisions, 2);
+    }
+
+    /// A replay that decided differently at one bar is flagged at that index —
+    /// the failure the stronger parity gate exists to catch.
+    #[test]
+    fn a_replay_that_decided_differently_diverges() {
+        let mut run = artifact("live", RunKind::Live, 1_000);
+        run.decisions = vec![
+            DecisionPoint { ts: t(1_000), target: 1.0 },
+            DecisionPoint { ts: t(2_000), target: 1.0 },
+        ];
+        // The replay flattened at the second bar where the run stayed long.
+        let replay = vec![
+            crate::backtest::Decision { bar_close: t(1_000), target: 1.0 },
+            crate::backtest::Decision { bar_close: t(2_000), target: 0.0 },
+        ];
+        let report = run.verify_replay(&replay);
+        assert!(!report.is_identical());
+        assert_eq!(report.divergences.len(), 1);
+        assert_eq!(report.divergences[0].index, 1);
+        assert_eq!(report.divergences[0].live, Some(1.0), "the run held");
+        assert_eq!(report.divergences[0].replay, Some(0.0), "the replay flattened");
     }
 
     /// **A real backtest maps into an artifact** — equity timestamped by the
