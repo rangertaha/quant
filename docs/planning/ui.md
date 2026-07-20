@@ -1,6 +1,11 @@
-# Dashboard
+# Dashboard (retired) & desktop app
 
-> Status: design, deferred to post-M5. See [roadmap.md](roadmap.md).
+> **Status: the static-HTML dashboard was RETIRED** in favour of the Tauri
+> desktop app — the current, active plan is
+> [desktop-app-plan.md](desktop-app-plan.md). The design below is kept only for
+> the run-artifact + chart principles it records (one screen renders backtest /
+> paper / live), which the desktop app reuses; the standalone static-HTML build
+> is not happening. See [roadmap.md](roadmap.md).
 
 A single-page dashboard served as static files by the same axum process.
 Charts via [Lightweight Charts](https://www.tradingview.com/lightweight-charts/)

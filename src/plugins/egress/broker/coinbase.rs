@@ -13,7 +13,7 @@ use rust_decimal::Decimal;
 use sha2::Sha256;
 
 use crate::core::event::{Fill, Side};
-use crate::core::{Error, Price, Quantity, Result, Symbol, Venue};
+use crate::core::{Error, Price, Result, Venue};
 use crate::engine::broker::{Broker, Order};
 use crate::server::secrets::Secret;
 
@@ -294,12 +294,10 @@ impl Broker for CoinbaseBroker {
 /// The venue this broker serves.
 pub const VENUE: Venue = Venue::Coinbase;
 
-#[allow(dead_code)]
-fn _assert_types(_: Symbol, _: Quantity) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{Quantity, Symbol};
     use crate::engine::SimulatedBroker;
     use chrono::TimeZone;
     use rust_decimal_macros::dec;

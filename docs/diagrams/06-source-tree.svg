@@ -1,116 +1,137 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 620" role="img" aria-label="Source tree: the Rust crate modules and the Tauri desktop app, as nested folders.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 672" role="img" aria-label="Source tree: the Rust crate modules with plugins grouped by data direction, plus the Tauri desktop app, as nested folders.">
   <defs>
     <style>
       text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
-      .bg{fill:#ffffff}
-      .folder{fill:#eef2f7;stroke:#cfd8e3;stroke-width:1.5}
-      .plug{fill:#eaf1f8;stroke:#9dbfe0;stroke-width:1.5}
-      .chip{fill:#ffffff;stroke:#dfe5ec;stroke-width:1.3}
-      .name{fill:#1b2330;font-size:13px;font-weight:600}
-      .sub{fill:#5b6675;font-size:9.5px}
-      .path{fill:#3b6ea5;font-size:11px;font-weight:600;font-family:ui-monospace,Menlo,Consolas,monospace}
-      .plan{fill:#b7791f;font-size:10.5px;font-weight:600}
-      .eyebrow{fill:#3b6ea5;font-size:11px;font-weight:700;letter-spacing:1.2px}
-      .title{fill:#1b2330;font-size:21px;font-weight:700}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .actor{fill:#ffffff;stroke:#3b6ea5;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
       .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .bandlbl{fill:#93a0b2;font-size:9.5px;font-weight:700;letter-spacing:1.3px}
+      .flow{fill:#3b6ea5;font-size:10px;font-weight:600}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .lgd{fill:#66707d;font-size:10px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      .feed{stroke:#7ba7d4;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah2)}
       @media (prefers-color-scheme:dark){
-        .bg{fill:#0f141b}.folder{fill:#141c26;stroke:#2a3644}.plug{fill:#14202e;stroke:#3a5878}
-        .chip{fill:#0f141b;stroke:#26303d}.name{fill:#e6eaf0}.sub{fill:#93a0b2}.path{fill:#6ea3d8}
-        .eyebrow{fill:#6ea3d8}.title{fill:#e6eaf0}.lead{fill:#93a0b2}
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .actor{fill:#0e1319;stroke:#6ea3d8}.api{fill:#152130;stroke:#3a5878}
+        .planned{fill:#241f16;stroke:#d8ab52}.title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}
+        .name{fill:#e6eaf0}.sub{fill:#8b95a3}.tag{fill:#d8ab52}.bandlbl{fill:#5f6b7a}.flow{fill:#6ea3d8}
+        .foot{fill:#5a6472}.lgd{fill:#8b95a3}.arrow{stroke:#6ea3d8}.feed{stroke:#4d7bb0}
       }
     </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+    <marker id="ah2" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#7ba7d4"/></marker>
   </defs>
 
-  <rect class="bg" x="0" y="0" width="960" height="620"/>
-  <text class="eyebrow" x="32" y="38">SYSTEM ▸ SOURCE TREE · NESTED FOLDERS</text>
-  <text class="title" x="32" y="66">Where the code lives</text>
-  <text class="lead" x="32" y="88">One Rust crate of modules, plus the Tauri desktop app — folders nest scope into components.</text>
+  <rect class="bg" x="0" y="0" width="960" height="672"/>
+  <text class="eyebrow" x="32" y="42">SYSTEM · SOURCE TREE · NESTED FOLDERS</text>
+  <text class="title" x="32" y="70">Where the code lives</text>
+  <text class="lead" x="32" y="92">One Rust crate of modules, plus the Tauri desktop app — folders nest scope into components.</text>
 
   <!-- src/ container -->
-  <rect class="folder" x="32" y="104" width="896" height="300" rx="12"/>
-  <text class="path" x="48" y="126">src/ — Rust crate (modules; split to a crate only when compile-time demands)</text>
+  <rect class="band" x="32" y="104" width="896" height="362" rx="12"/>
+  <text class="flow" x="48" y="126">src/ — Rust crate (modules; split to a crate only when compile-time demands)</text>
 
   <!-- row 1: 5 leaf modules -->
-  <g>
-    <rect class="chip" x="48"  y="140" width="164" height="56" rx="8"/>
-    <text class="name" x="130" y="162" text-anchor="middle">core</text>
-    <text class="sub"  x="130" y="180" text-anchor="middle">types · events · errors</text>
-    <rect class="chip" x="220" y="140" width="164" height="56" rx="8"/>
-    <text class="name" x="302" y="162" text-anchor="middle">store</text>
-    <text class="sub"  x="302" y="180" text-anchor="middle">event log · projections</text>
-    <rect class="chip" x="392" y="140" width="164" height="56" rx="8"/>
-    <text class="name" x="474" y="162" text-anchor="middle">data</text>
-    <text class="sub"  x="474" y="180" text-anchor="middle">catalog · query · udwf</text>
-    <rect class="chip" x="564" y="140" width="164" height="56" rx="8"/>
-    <text class="name" x="646" y="162" text-anchor="middle">engine</text>
-    <text class="sub"  x="646" y="180" text-anchor="middle">loop · sizer · risk · broker</text>
-    <rect class="chip" x="736" y="140" width="176" height="56" rx="8"/>
-    <text class="name" x="824" y="162" text-anchor="middle">script</text>
-    <text class="sub"  x="824" y="180" text-anchor="middle">Rhai host · bot runtime</text>
-  </g>
-  <!-- row 2: 4 leaf modules -->
-  <g>
-    <rect class="chip" x="48"  y="208" width="164" height="56" rx="8"/>
-    <text class="name" x="130" y="230" text-anchor="middle">server</text>
-    <text class="sub"  x="130" y="248" text-anchor="middle">http · jobs · supervisor</text>
-    <rect class="chip" x="220" y="208" width="164" height="56" rx="8"/>
-    <text class="name" x="302" y="230" text-anchor="middle">cli</text>
-    <text class="sub"  x="302" y="248" text-anchor="middle">arg parse · formatting</text>
-    <rect class="chip" x="392" y="208" width="164" height="56" rx="8"/>
-    <text class="name" x="474" y="230" text-anchor="middle">backtest</text>
-    <text class="sub"  x="474" y="248" text-anchor="middle">run loop · metrics · parity</text>
-    <rect class="chip" x="564" y="208" width="348" height="56" rx="8"/>
-    <text class="name" x="738" y="230" text-anchor="middle">main.rs · tui.rs</text>
-    <text class="sub"  x="738" y="248" text-anchor="middle">the quant binary and the full-screen terminal monitor</text>
-  </g>
-  <!-- plugins/ sub-container -->
-  <rect class="plug" x="48" y="284" width="864" height="108" rx="10"/>
-  <text class="path" x="62" y="304">plugins/ — the pluggable adapters, by kind</text>
-  <g>
-    <rect class="chip" x="62"  y="316" width="162" height="60" rx="8"/>
-    <text class="name" x="143" y="340" text-anchor="middle">data_source</text>
-    <text class="sub"  x="143" y="358" text-anchor="middle">coinbase · binance</text>
-    <text class="sub"  x="143" y="370" text-anchor="middle">kraken · massive · ws</text>
-    <rect class="chip" x="234" y="316" width="162" height="60" rx="8"/>
-    <text class="name" x="315" y="340" text-anchor="middle">broker</text>
-    <text class="sub"  x="315" y="358" text-anchor="middle">coinbase (live)</text>
-    <text class="sub"  x="315" y="370" text-anchor="middle">port in engine/</text>
-    <rect class="chip" x="406" y="316" width="162" height="60" rx="8"/>
-    <text class="name" x="487" y="340" text-anchor="middle">notifier</text>
-    <text class="sub"  x="487" y="358" text-anchor="middle">webhook</text>
-    <text class="sub"  x="487" y="370" text-anchor="middle">severity-routed</text>
-    <rect class="chip" x="578" y="316" width="162" height="60" rx="8"/>
-    <text class="name" x="659" y="340" text-anchor="middle">signal_source</text>
-    <text class="sub"  x="659" y="358" text-anchor="middle">http · ws · webhook</text>
-    <text class="sub"  x="659" y="370" text-anchor="middle">channel · published</text>
-    <rect class="chip" x="750" y="316" width="162" height="60" rx="8"/>
-    <text class="name" x="831" y="340" text-anchor="middle">strategy</text>
-    <text class="sub"  x="831" y="358" text-anchor="middle">sma_cross</text>
-    <text class="sub"  x="831" y="370" text-anchor="middle">the Strategy trait</text>
-  </g>
+  <rect class="comp" x="48"  y="140" width="164" height="56" rx="8"/>
+  <text class="name" x="130" y="162" text-anchor="middle">core</text>
+  <text class="sub"  x="130" y="180" text-anchor="middle">types · events · errors</text>
+  <rect class="comp" x="220" y="140" width="164" height="56" rx="8"/>
+  <text class="name" x="302" y="162" text-anchor="middle">store</text>
+  <text class="sub"  x="302" y="180" text-anchor="middle">event log · projections</text>
+  <rect class="comp" x="392" y="140" width="164" height="56" rx="8"/>
+  <text class="name" x="474" y="162" text-anchor="middle">data</text>
+  <text class="sub"  x="474" y="180" text-anchor="middle">catalog · query · udwf</text>
+  <rect class="comp" x="564" y="140" width="164" height="56" rx="8"/>
+  <text class="name" x="646" y="162" text-anchor="middle">engine</text>
+  <text class="sub"  x="646" y="180" text-anchor="middle">loop · sizer · risk · broker</text>
+  <rect class="comp" x="736" y="140" width="176" height="56" rx="8"/>
+  <text class="name" x="824" y="162" text-anchor="middle">script</text>
+  <text class="sub"  x="824" y="180" text-anchor="middle">Rhai host · bot runtime</text>
 
-  <text class="plan" x="48" y="418">planned plugin kinds — knowledge_store · SurrealDB (entities · relations · news · RAG) · pluggable object-store backend (local · S3 · GCS)</text>
+  <!-- row 2: 4 leaf modules -->
+  <rect class="comp" x="48"  y="208" width="164" height="56" rx="8"/>
+  <text class="name" x="130" y="230" text-anchor="middle">server</text>
+  <text class="sub"  x="130" y="248" text-anchor="middle">http · jobs · supervisor</text>
+  <rect class="comp" x="220" y="208" width="164" height="56" rx="8"/>
+  <text class="name" x="302" y="230" text-anchor="middle">cli</text>
+  <text class="sub"  x="302" y="248" text-anchor="middle">arg parse · formatting</text>
+  <rect class="comp" x="392" y="208" width="164" height="56" rx="8"/>
+  <text class="name" x="474" y="230" text-anchor="middle">backtest</text>
+  <text class="sub"  x="474" y="248" text-anchor="middle">run loop · metrics · parity</text>
+  <rect class="comp" x="564" y="208" width="348" height="56" rx="8"/>
+  <text class="name" x="738" y="230" text-anchor="middle">main.rs · tui.rs</text>
+  <text class="sub"  x="738" y="248" text-anchor="middle">the quant binary and the full-screen terminal monitor</text>
+
+  <!-- plugins/ sub-container: grouped by data direction -->
+  <rect class="store" x="48" y="286" width="864" height="128" rx="10"/>
+  <text class="flow" x="62" y="304">plugins/ — pluggable adapters, grouped by data direction</text>
+
+  <!-- ingress/ group -->
+  <rect class="band" x="60" y="314" width="396" height="92" rx="8"/>
+  <text class="flow" x="72" y="330">ingress/ — data in</text>
+  <rect class="comp" x="72" y="338" width="182" height="62" rx="8"/>
+  <text class="name" x="163" y="360" text-anchor="middle">data_source</text>
+  <text class="sub"  x="163" y="378" text-anchor="middle">coinbase · kraken · binance</text>
+  <text class="sub"  x="163" y="392" text-anchor="middle">massive · +ws feeds</text>
+  <rect class="comp" x="266" y="338" width="182" height="62" rx="8"/>
+  <text class="name" x="357" y="360" text-anchor="middle">signal_source</text>
+  <text class="sub"  x="357" y="378" text-anchor="middle">http · ws · webhook</text>
+  <text class="sub"  x="357" y="392" text-anchor="middle">channel · published</text>
+
+  <!-- egress/ group -->
+  <rect class="band" x="468" y="314" width="272" height="92" rx="8"/>
+  <text class="flow" x="480" y="330">egress/ — data out</text>
+  <rect class="comp" x="480" y="338" width="120" height="62" rx="8"/>
+  <text class="name" x="540" y="360" text-anchor="middle">broker</text>
+  <text class="sub"  x="540" y="378" text-anchor="middle">coinbase</text>
+  <text class="sub"  x="540" y="392" text-anchor="middle">(live)</text>
+  <rect class="comp" x="612" y="338" width="116" height="62" rx="8"/>
+  <text class="name" x="670" y="360" text-anchor="middle">notifier</text>
+  <text class="sub"  x="670" y="378" text-anchor="middle">webhook</text>
+  <text class="sub"  x="670" y="392" text-anchor="middle">severity-routed</text>
+
+  <!-- process/ group -->
+  <rect class="band" x="752" y="314" width="150" height="92" rx="8"/>
+  <text class="flow" x="764" y="330">process/ — transform</text>
+  <rect class="comp" x="762" y="338" width="130" height="62" rx="8"/>
+  <text class="name" x="827" y="360" text-anchor="middle">strategy</text>
+  <text class="sub"  x="827" y="378" text-anchor="middle">sma_cross</text>
+  <text class="sub"  x="827" y="392" text-anchor="middle">Strategy trait</text>
+
+  <!-- planned kinds -->
+  <rect class="planned" x="48" y="424" width="864" height="32" rx="8"/>
+  <text class="tag" x="62" y="444">PLANNED</text>
+  <text class="sub" x="120" y="444">knowledge_store · SurrealDB (entities · relations · news · RAG) · pluggable object-store backend (local · S3 · GCS)</text>
 
   <!-- desktop container -->
-  <rect class="folder" x="32" y="424" width="896" height="164" rx="12"/>
-  <text class="path" x="48" y="446">ui/ + src-tauri/ — Tauri desktop app (React + TypeScript over the HTTP API)</text>
-  <g>
-    <rect class="chip" x="48"  y="460" width="270" height="112" rx="8"/>
-    <text class="name" x="183" y="484" text-anchor="middle">ui/src/components</text>
-    <text class="sub"  x="183" y="504" text-anchor="middle">Chart · ChartPane</text>
-    <text class="sub"  x="183" y="520" text-anchor="middle">tv/ toolbar · rail · panels</text>
-    <text class="sub"  x="183" y="536" text-anchor="middle">indicator dialog · style bar</text>
+  <rect class="band" x="32" y="482" width="896" height="164" rx="12"/>
+  <text class="flow" x="48" y="504">ui/ + src-tauri/ — Tauri desktop app (React + TypeScript over the HTTP API)</text>
+  <rect class="comp" x="48"  y="516" width="270" height="112" rx="8"/>
+  <text class="name" x="183" y="540" text-anchor="middle">ui/src/components</text>
+  <text class="sub"  x="183" y="560" text-anchor="middle">Chart · ChartPane</text>
+  <text class="sub"  x="183" y="576" text-anchor="middle">tv/ toolbar · rail · panels</text>
+  <text class="sub"  x="183" y="592" text-anchor="middle">indicator dialog · style bar</text>
+  <rect class="comp" x="330" y="516" width="358" height="112" rx="8"/>
+  <text class="name" x="509" y="540" text-anchor="middle">ui/src/lib — registries</text>
+  <text class="sub"  x="509" y="560" text-anchor="middle">chartType · indicator · drawTool · panel</text>
+  <text class="sub"  x="509" y="576" text-anchor="middle">command · layout · contextMenu</text>
+  <text class="sub"  x="509" y="592" text-anchor="middle">api client · polling · themes</text>
+  <rect class="comp" x="700" y="516" width="212" height="112" rx="8"/>
+  <text class="name" x="806" y="540" text-anchor="middle">src-tauri/</text>
+  <text class="sub"  x="806" y="560" text-anchor="middle">Rust shell</text>
+  <text class="sub"  x="806" y="576" text-anchor="middle">HTTP client →</text>
+  <text class="sub"  x="806" y="592" text-anchor="middle">quant serve</text>
 
-    <rect class="chip" x="330" y="460" width="358" height="112" rx="8"/>
-    <text class="name" x="509" y="484" text-anchor="middle">ui/src/lib — registries</text>
-    <text class="sub"  x="509" y="504" text-anchor="middle">chartType · indicator · drawTool · panel</text>
-    <text class="sub"  x="509" y="520" text-anchor="middle">command · layout · contextMenu</text>
-    <text class="sub"  x="509" y="536" text-anchor="middle">api client · polling · themes</text>
-
-    <rect class="chip" x="700" y="460" width="212" height="112" rx="8"/>
-    <text class="name" x="806" y="484" text-anchor="middle">src-tauri/</text>
-    <text class="sub"  x="806" y="504" text-anchor="middle">Rust shell</text>
-    <text class="sub"  x="806" y="520" text-anchor="middle">HTTP client →</text>
-    <text class="sub"  x="806" y="536" text-anchor="middle">quant serve</text>
-  </g>
+  <text class="foot" x="32" y="662">Companion to docs/concepts/architecture · nested-folder map, theme-aware · see docs/diagrams/index.md</text>
 </svg>

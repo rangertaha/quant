@@ -1,71 +1,92 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" role="img" aria-label="State management: the append-only event log is the source of truth; state is a projection folded from it, and replay recovers it.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" role="img" aria-label="State management: the append-only EventLog is the source of truth; state is a projection folded from it, and replay rebuilds it on restart.">
   <defs>
     <style>
       text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
-      .bg{fill:#ffffff}
-      .box{fill:#f2f5f9;stroke:#d5dbe4;stroke-width:1.5}
-      .store{fill:#e8edf3;stroke:#c3ccd8;stroke-width:1.5}
-      .log{fill:#eaf1f8;stroke:#9dbfe0;stroke-width:1.5}
-      .name{fill:#1b2330;font-size:14px;font-weight:600}
-      .sub{fill:#5b6675;font-size:10.5px}
-      .mono{fill:#3b6ea5;font-size:11px;font-family:ui-monospace,Menlo,Consolas,monospace}
-      .eyebrow{fill:#3b6ea5;font-size:11px;font-weight:700;letter-spacing:1.2px}
-      .title{fill:#1b2330;font-size:21px;font-weight:700}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .actor{fill:#ffffff;stroke:#3b6ea5;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
       .lead{fill:#5b6675;font-size:12.5px}
-      .flow{fill:#3b6ea5;font-size:10.5px;font-weight:600}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .bandlbl{fill:#93a0b2;font-size:9.5px;font-weight:700;letter-spacing:1.3px}
+      .flow{fill:#3b6ea5;font-size:10px;font-weight:600}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .lgd{fill:#66707d;font-size:10px}
       .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
-      .feed{stroke:#3b6ea5;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah)}
+      .feed{stroke:#7ba7d4;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah2)}
       @media (prefers-color-scheme:dark){
-        .bg{fill:#0f141b}.box{fill:#161d27;stroke:#26303d}.store{fill:#1d2733;stroke:#33404f}
-        .log{fill:#14202e;stroke:#3a5878}.name{fill:#e6eaf0}.sub{fill:#93a0b2}.mono{fill:#6ea3d8}
-        .eyebrow{fill:#6ea3d8}.title{fill:#e6eaf0}.lead{fill:#93a0b2}.flow{fill:#6ea3d8}.arrow{stroke:#6ea3d8}.feed{stroke:#6ea3d8}
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .actor{fill:#0e1319;stroke:#6ea3d8}.api{fill:#152130;stroke:#3a5878}
+        .planned{fill:#241f16;stroke:#d8ab52}.title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}
+        .name{fill:#e6eaf0}.sub{fill:#8b95a3}.tag{fill:#d8ab52}.bandlbl{fill:#5f6b7a}.flow{fill:#6ea3d8}
+        .foot{fill:#5a6472}.lgd{fill:#8b95a3}.arrow{stroke:#6ea3d8}.feed{stroke:#4d7bb0}
       }
     </style>
     <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+    <marker id="ah2" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#7ba7d4"/></marker>
   </defs>
 
-  <rect class="bg" x="0" y="0" width="960" height="430"/>
-  <text class="eyebrow" x="32" y="38">SYSTEM ▸ STATE · EVENT SOURCING</text>
-  <text class="title" x="32" y="66">State is a projection of the log</text>
-  <text class="lead" x="32" y="88">There is no separate "current state" — every event is appended once, and state is folded from the log.</text>
+  <rect class="bg" x="0" y="0" width="960" height="470"/>
+  <text class="eyebrow" x="40" y="42">QUANT · CORE · STATE (EVENT SOURCING)</text>
+  <text class="title" x="40" y="70">State is a projection of the log</text>
+  <text class="lead" x="40" y="92">There is no separate current state — every event is appended once, and state is folded from the log.</text>
 
-  <!-- Events in (left) -> append-only log (center) -> projections (right); replay loops back up. -->
-  <rect class="box" x="32" y="188" width="150" height="70" rx="10"/>
-  <text class="name" x="107" y="218" text-anchor="middle">Events</text>
-  <text class="sub"  x="107" y="236" text-anchor="middle">bar · signal</text>
-  <text class="sub"  x="107" y="250" text-anchor="middle">target · order · fill</text>
+  <!-- Legend -->
+  <rect class="comp" x="700" y="35" width="14" height="12" rx="2"/><text class="lgd" x="720" y="45">component</text>
+  <rect class="store" x="822" y="35" width="14" height="12" rx="2"/><text class="lgd" x="842" y="45">store</text>
 
-  <rect class="log" x="290" y="176" width="230" height="94" rx="10"/>
-  <text class="name" x="405" y="204" text-anchor="middle">Event log — append only</text>
-  <text class="sub"  x="405" y="222" text-anchor="middle">SQLite · seq defines replay order</text>
-  <text class="sub"  x="405" y="238" text-anchor="middle">append first · fsync before dispatch</text>
-  <text class="mono" x="405" y="258" text-anchor="middle">seq 1 · 2 · 3 · 4 · 5 · …</text>
+  <!-- Replay: on restart, replay the log to rebuild projections (straight horizontal, in the channel above). -->
+  <line class="feed" x1="368" y1="164" x2="703" y2="164"/>
+  <text class="flow" x="535" y="156" text-anchor="middle">on restart: replay the log rebuilds state — crash-only recovery</text>
 
-  <rect class="store" x="628" y="176" width="150" height="46" rx="10"/>
-  <text class="name" x="703" y="204" text-anchor="middle">Projections</text>
-  <rect class="store" x="628" y="234" width="150" height="46" rx="10"/>
-  <text class="name" x="703" y="262" text-anchor="middle">Snapshot</text>
+  <!-- Scope band -->
+  <rect class="band" x="24" y="176" width="912" height="134" rx="10"/>
+  <text class="bandlbl" x="40" y="194">EVENT SOURCING</text>
 
-  <rect class="box" x="810" y="176" width="118" height="104" rx="10"/>
-  <text class="name" x="869" y="212" text-anchor="middle">Readers</text>
-  <text class="sub"  x="869" y="232" text-anchor="middle">portfolio</text>
-  <text class="sub"  x="869" y="248" text-anchor="middle">API · dashboard</text>
-  <text class="sub"  x="869" y="264" text-anchor="middle">TUI</text>
+  <!-- Events (left) -> EventLog (center) -> projections -> readers. All arrows straight horizontal. -->
+  <rect class="comp"  x="40" y="204" width="150" height="72" rx="10"/>
+  <text class="name"  x="115" y="234" text-anchor="middle">Events</text>
+  <text class="sub"   x="115" y="252" text-anchor="middle">Bar · Signal</text>
+  <text class="sub"   x="115" y="266" text-anchor="middle">Order · Fill</text>
 
-  <!-- Horizontal arrows -->
-  <line class="arrow" x1="182" y1="223" x2="288" y2="223"/>
-  <text class="flow"  x="235" y="215" text-anchor="middle">append</text>
-  <line class="arrow" x1="520" y1="199" x2="626" y2="199"/>
-  <text class="flow"  x="573" y="191" text-anchor="middle">fold</text>
-  <line class="arrow" x1="520" y1="257" x2="626" y2="257"/>
-  <text class="flow"  x="573" y="249" text-anchor="middle">fold</text>
-  <line class="arrow" x1="778" y1="228" x2="808" y2="228"/>
+  <rect class="store" x="250" y="190" width="236" height="104" rx="10"/>
+  <text class="name"  x="368" y="220" text-anchor="middle">EventLog — append only</text>
+  <text class="sub"   x="368" y="240" text-anchor="middle">SQLite · seq defines replay order</text>
+  <text class="sub"   x="368" y="256" text-anchor="middle">append first · fsync before dispatch</text>
+  <text class="flow"  x="368" y="278" text-anchor="middle">seq 1 · 2 · 3 · 4 · 5 · …</text>
 
-  <!-- Recovery: on restart, replay the log to rebuild projections. One straight vertical arrow. -->
-  <line class="feed" x1="703" y1="150" x2="703" y2="174"/>
-  <text class="flow" x="703" y="142" text-anchor="middle">on restart: replay the log → rebuild state (crash-only recovery)</text>
+  <rect class="store" x="560" y="196" width="150" height="46" rx="10"/>
+  <text class="name"  x="635" y="224" text-anchor="middle">Projections</text>
+  <rect class="store" x="560" y="254" width="150" height="46" rx="10"/>
+  <text class="name"  x="635" y="282" text-anchor="middle">Snapshot</text>
 
-  <text class="sub" x="32" y="330" text-anchor="start">Frontend state, by contrast, is intentionally minimal — plain React state + refs, registry-driven extensibility, and</text>
-  <text class="sub" x="32" y="348" text-anchor="start">localStorage for UI-only preferences (watchlist, drawings, chart settings, layout). No Redux/Zustand: the server log stays</text>
-  <text class="sub" x="32" y="366" text-anchor="start">the source of truth, and the UI is a pollable view over it.</text>
+  <rect class="comp"  x="772" y="196" width="150" height="104" rx="10"/>
+  <text class="name"  x="847" y="224" text-anchor="middle">Readers</text>
+  <text class="sub"   x="847" y="246" text-anchor="middle">portfolio</text>
+  <text class="sub"   x="847" y="262" text-anchor="middle">API · dashboard</text>
+  <text class="sub"   x="847" y="278" text-anchor="middle">TUI</text>
+
+  <!-- Horizontal data arrows -->
+  <line class="arrow" x1="192" y1="240" x2="248" y2="240"/>
+  <text class="flow"  x="220" y="232" text-anchor="middle">append</text>
+  <line class="arrow" x1="488" y1="219" x2="558" y2="219"/>
+  <text class="flow"  x="523" y="211" text-anchor="middle">fold</text>
+  <line class="arrow" x1="488" y1="277" x2="558" y2="277"/>
+  <text class="flow"  x="523" y="269" text-anchor="middle">fold</text>
+  <line class="arrow" x1="712" y1="219" x2="770" y2="219"/>
+  <line class="arrow" x1="712" y1="277" x2="770" y2="277"/>
+
+  <!-- Frontend note -->
+  <text class="sub" x="40" y="346" text-anchor="start">Frontend state, by contrast, is intentionally minimal — plain React state + refs, registry-driven extensibility, and</text>
+  <text class="sub" x="40" y="364" text-anchor="start">localStorage for UI-only preferences (watchlist, drawings, chart settings, layout). No Redux/Zustand: the server log</text>
+  <text class="sub" x="40" y="382" text-anchor="start">stays the source of truth, and the UI is a pollable view over it.</text>
+
+  <text class="foot" x="40" y="452">Companion to docs/concepts/architecture/recovery.md · straight-arrow, theme-aware · see docs/diagrams/index.md</text>
 </svg>

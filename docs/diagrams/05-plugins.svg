@@ -1,88 +1,114 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" role="img" aria-label="Plugins by kind: data flows in through data sources and signals, and out through brokers and notifiers; ports live in their owning layer.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" role="img" aria-label="Plugins by data direction: ingress brings data in, process transforms it in the core, egress sends it out; ports stay in their owning layer.">
   <defs>
     <style>
       text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
-      .bg{fill:#ffffff}
-      .box{fill:#f2f5f9;stroke:#d5dbe4;stroke-width:1.5}
-      .core{fill:#eaf1f8;stroke:#9dbfe0;stroke-width:1.5}
-      .planned{fill:#f6efe2;stroke:#b7791f;stroke-width:1.5;stroke-dasharray:5 4}
-      .tag{fill:#b7791f;font-size:8.5px;font-weight:700;letter-spacing:.6px}
-      .band{fill:#f7f9fb;stroke:#e6ebf1;stroke-width:1}
-      .name{fill:#1b2330;font-size:13px;font-weight:600}
-      .sub{fill:#5b6675;font-size:10px}
-      .path{fill:#3b6ea5;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
-      .eyebrow{fill:#3b6ea5;font-size:11px;font-weight:700;letter-spacing:1.2px}
-      .title{fill:#1b2330;font-size:21px;font-weight:700}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .actor{fill:#ffffff;stroke:#3b6ea5;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
       .lead{fill:#5b6675;font-size:12.5px}
-      .flow{fill:#3b6ea5;font-size:10.5px;font-weight:600}
-      .layerlbl{fill:#8792a2;font-size:10px;font-weight:700;letter-spacing:1px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .bandlbl{fill:#93a0b2;font-size:9.5px;font-weight:700;letter-spacing:1.3px}
+      .flow{fill:#3b6ea5;font-size:10px;font-weight:600}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .lgd{fill:#66707d;font-size:10px}
       .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      .feed{stroke:#7ba7d4;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah2)}
       @media (prefers-color-scheme:dark){
-        .bg{fill:#0f141b}.box{fill:#161d27;stroke:#26303d}.core{fill:#14202e;stroke:#3a5878}
-        .band{fill:#131a22;stroke:#212b36}.name{fill:#e6eaf0}.sub{fill:#93a0b2}.path{fill:#6ea3d8}
-        .planned{fill:#241f16;stroke:#e0b25a}.tag{fill:#e0b25a}
-        .eyebrow{fill:#6ea3d8}.title{fill:#e6eaf0}.lead{fill:#93a0b2}.flow{fill:#6ea3d8}.layerlbl{fill:#6b7787}.arrow{stroke:#6ea3d8}
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .actor{fill:#0e1319;stroke:#6ea3d8}.api{fill:#152130;stroke:#3a5878}
+        .planned{fill:#241f16;stroke:#d8ab52}.title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}
+        .name{fill:#e6eaf0}.sub{fill:#8b95a3}.tag{fill:#d8ab52}.bandlbl{fill:#5f6b7a}.flow{fill:#6ea3d8}
+        .foot{fill:#5a6472}.lgd{fill:#8b95a3}.arrow{stroke:#6ea3d8}.feed{stroke:#4d7bb0}
       }
     </style>
     <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+    <marker id="ah2" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#7ba7d4"/></marker>
   </defs>
 
-  <rect class="bg" x="0" y="0" width="960" height="470"/>
-  <text class="eyebrow" x="32" y="38">SYSTEM ▸ PLUGINS · DATA IN + OUT</text>
-  <text class="title" x="32" y="66">Plugins are the edges data crosses</text>
-  <text class="lead" x="32" y="88">Inbound kinds bring data in (left); the core processes (center); outbound kinds send it out (right).</text>
+  <rect class="bg" x="0" y="0" width="1000" height="520"/>
+  <text class="eyebrow" x="40" y="42">SYSTEM · PLUGINS · INGRESS ▸ PROCESS ▸ EGRESS</text>
+  <text class="title" x="40" y="70">Plugins are the edges data crosses</text>
+  <text class="lead" x="40" y="92">Ingress brings data in (left); process transforms it in the core (center); egress sends it out (right).</text>
 
-  <!-- Inbound plugins (left) -->
-  <rect class="band" x="32" y="120" width="230" height="300" rx="10"/>
-  <text class="layerlbl" x="147" y="142" text-anchor="middle">INBOUND — DATA IN</text>
-  <rect class="box" x="52" y="156" width="190" height="52" rx="8"/>
-  <text class="name" x="147" y="178" text-anchor="middle">data_source</text>
-  <text class="path" x="147" y="196" text-anchor="middle">plugins/data_source/</text>
-  <rect class="box" x="52" y="222" width="190" height="52" rx="8"/>
-  <text class="name" x="147" y="244" text-anchor="middle">signal_source</text>
-  <text class="path" x="147" y="262" text-anchor="middle">plugins/signal_source/</text>
-  <rect class="box" x="52" y="288" width="190" height="52" rx="8"/>
-  <text class="name" x="147" y="310" text-anchor="middle">indicator</text>
-  <text class="path" x="147" y="328" text-anchor="middle">data/  (port stays in data)</text>
-  <rect class="box" x="52" y="354" width="190" height="52" rx="8"/>
-  <text class="name" x="147" y="376" text-anchor="middle">strategy</text>
-  <text class="path" x="147" y="394" text-anchor="middle">plugins/strategy/</text>
+  <!-- Legend -->
+  <rect class="comp" x="778" y="35" width="14" height="12" rx="2"/><text class="lgd" x="798" y="45">component</text>
+  <rect class="planned" x="890" y="35" width="14" height="12" rx="2"/><text class="lgd" x="910" y="45">planned</text>
 
-  <!-- Core (center) -->
-  <rect class="core" x="366" y="200" width="228" height="140" rx="12"/>
-  <text class="name" x="480" y="238" text-anchor="middle" style="font-size:15px">Fixed core</text>
-  <text class="sub"  x="480" y="262" text-anchor="middle">single-threaded loop</text>
-  <text class="sub"  x="480" y="280" text-anchor="middle">holds Box&lt;dyn Broker&gt;,</text>
-  <text class="sub"  x="480" y="296" text-anchor="middle">never a concrete plugin</text>
-  <text class="path" x="480" y="320" text-anchor="middle">ports: engine/broker · engine/risk</text>
+  <!-- INGRESS band (left) -->
+  <rect class="band" x="40" y="132" width="228" height="190" rx="10"/>
+  <text class="bandlbl" x="56" y="150">INGRESS — DATA IN</text>
+  <rect class="comp" x="58" y="160" width="192" height="72" rx="10"/>
+  <text class="name" x="154" y="182" text-anchor="middle">data_source</text>
+  <text class="sub"  x="154" y="200" text-anchor="middle">plugins/ingress/data_source/</text>
+  <text class="sub"  x="154" y="215" text-anchor="middle">coinbase · kraken · binance · massive (+ws)</text>
+  <rect class="comp" x="58" y="244" width="192" height="72" rx="10"/>
+  <text class="name" x="154" y="266" text-anchor="middle">signal_source</text>
+  <text class="sub"  x="154" y="284" text-anchor="middle">plugins/ingress/signal_source/</text>
+  <text class="sub"  x="154" y="299" text-anchor="middle">http · ws · webhook · channel · published</text>
 
-  <!-- Outbound plugins (right) -->
-  <rect class="band" x="698" y="120" width="230" height="300" rx="10"/>
-  <text class="layerlbl" x="813" y="142" text-anchor="middle">OUTBOUND — DATA OUT</text>
-  <rect class="box" x="718" y="188" width="190" height="52" rx="8"/>
-  <text class="name" x="813" y="210" text-anchor="middle">broker</text>
-  <text class="path" x="813" y="228" text-anchor="middle">plugins/broker/</text>
-  <rect class="box" x="718" y="254" width="190" height="52" rx="8"/>
-  <text class="name" x="813" y="276" text-anchor="middle">notifier</text>
-  <text class="path" x="813" y="294" text-anchor="middle">plugins/notifier/</text>
-  <rect class="box" x="718" y="320" width="190" height="52" rx="8"/>
-  <text class="name" x="813" y="342" text-anchor="middle">job</text>
-  <text class="path" x="813" y="360" text-anchor="middle">server/jobs/  (layer-internal)</text>
+  <!-- CORE (center) -->
+  <rect class="api" x="330" y="178" width="340" height="96" rx="12"/>
+  <text class="name" x="500" y="202" text-anchor="middle">Fixed core</text>
+  <text class="sub"  x="500" y="220" text-anchor="middle">single-threaded event loop</text>
+  <text class="sub"  x="500" y="238" text-anchor="middle">holds Box&lt;dyn Broker&gt; — never a concrete plugin</text>
+  <text class="sub"  x="500" y="256" text-anchor="middle">allocator · sizer · risk · portfolio</text>
 
-  <!-- Data-in arrow (left band → core): single straight horizontal -->
-  <line class="arrow" x1="264" y1="270" x2="364" y2="270"/>
-  <text class="flow" x="314" y="262" text-anchor="middle">bars · signals</text>
+  <!-- EGRESS band (right) -->
+  <rect class="band" x="732" y="132" width="228" height="190" rx="10"/>
+  <text class="bandlbl" x="748" y="150">EGRESS — DATA OUT</text>
+  <rect class="comp" x="750" y="160" width="192" height="72" rx="10"/>
+  <text class="name" x="846" y="182" text-anchor="middle">broker</text>
+  <text class="sub"  x="846" y="200" text-anchor="middle">plugins/egress/broker/</text>
+  <text class="sub"  x="846" y="215" text-anchor="middle">coinbase (live)</text>
+  <rect class="comp" x="750" y="244" width="192" height="72" rx="10"/>
+  <text class="name" x="846" y="266" text-anchor="middle">notifier</text>
+  <text class="sub"  x="846" y="284" text-anchor="middle">plugins/egress/notifier/</text>
+  <text class="sub"  x="846" y="299" text-anchor="middle">webhook · severity-routed</text>
 
-  <!-- Data-out arrow (core → right band): single straight horizontal -->
-  <line class="arrow" x1="594" y1="270" x2="696" y2="270"/>
-  <text class="flow" x="645" y="262" text-anchor="middle">orders · alerts</text>
+  <!-- Main flow: ingress → core → egress (single straight horizontals at core centre) -->
+  <line class="arrow" x1="272" y1="226" x2="328" y2="226"/>
+  <text class="flow" x="300" y="218" text-anchor="middle">bars · signals</text>
+  <line class="arrow" x1="672" y1="226" x2="730" y2="226"/>
+  <text class="flow" x="701" y="218" text-anchor="middle">orders · alerts</text>
 
-  <!-- Planned: SurrealDB knowledge store, a future store kind below the core. -->
-  <rect class="planned" x="366" y="360" width="228" height="56" rx="10"/>
-  <text class="tag"  x="584" y="376" text-anchor="end">PLANNED</text>
-  <text class="name" x="480" y="386" text-anchor="middle">knowledge_store · SurrealDB</text>
-  <text class="sub"  x="480" y="404" text-anchor="middle">entities · relations · news · RAG (vectors)</text>
-  <line class="arrow" x1="480" y1="340" x2="480" y2="358"/>
+  <!-- PROCESS (transform, near the core) -->
+  <rect class="comp" x="330" y="306" width="160" height="66" rx="10"/>
+  <text class="name" x="410" y="328" text-anchor="middle">process — strategy</text>
+  <text class="sub"  x="410" y="345" text-anchor="middle">plugins/process/strategy/</text>
+  <text class="sub"  x="410" y="360" text-anchor="middle">sma_cross</text>
+  <line class="arrow" x1="410" y1="304" x2="410" y2="276"/>
+  <text class="flow" x="402" y="296" text-anchor="end">signals</text>
 
-  <text class="sub" x="480" y="446" text-anchor="middle">Adding a plugin is one registry entry. Ports for layer-bound kinds (broker, risk, job, indicator) stay in their owning layer — the dependency rule.</text>
+  <!-- PLANNED store, a future kind -->
+  <rect class="planned" x="510" y="306" width="160" height="66" rx="10"/>
+  <text class="tag"  x="660" y="322" text-anchor="end">PLANNED</text>
+  <text class="name" x="590" y="336" text-anchor="middle">knowledge_store</text>
+  <text class="sub"  x="590" y="353" text-anchor="middle">SurrealDB · RAG · news</text>
+  <line class="feed" x1="590" y1="304" x2="590" y2="276"/>
+
+  <!-- PORTS band: layer-bound kinds keep their trait in the owning layer -->
+  <rect class="band" x="40" y="392" width="920" height="72" rx="10"/>
+  <text class="bandlbl" x="56" y="410">PORTS — LAYER-BOUND KINDS KEEP THEIR TRAIT IN THE OWNING LAYER · THE DEPENDENCY RULE</text>
+  <rect class="comp" x="58" y="416" width="204" height="42" rx="9"/>
+  <text class="name" x="160" y="435" text-anchor="middle">Broker (trait)</text>
+  <text class="sub"  x="160" y="450" text-anchor="middle">engine/broker.rs</text>
+  <rect class="comp" x="286" y="416" width="204" height="42" rx="9"/>
+  <text class="name" x="388" y="435" text-anchor="middle">RiskCheck</text>
+  <text class="sub"  x="388" y="450" text-anchor="middle">engine/risk/</text>
+  <rect class="comp" x="514" y="416" width="204" height="42" rx="9"/>
+  <text class="name" x="616" y="435" text-anchor="middle">Job</text>
+  <text class="sub"  x="616" y="450" text-anchor="middle">server/jobs/</text>
+  <rect class="comp" x="742" y="416" width="204" height="42" rx="9"/>
+  <text class="name" x="844" y="435" text-anchor="middle">Indicator</text>
+  <text class="sub"  x="844" y="450" text-anchor="middle">data/</text>
+
+  <text class="foot" x="40" y="500">Companion to docs/concepts/plugins · adding a plugin is one registry entry · straight-arrow, theme-aware · see docs/diagrams/index.md</text>
 </svg>
