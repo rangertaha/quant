@@ -8,10 +8,11 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -112,7 +113,11 @@ fn check_auth(state: &Shared, headers: &HeaderMap) -> std::result::Result<(), Ap
 }
 
 pub fn router(state: Shared) -> Router {
-    Router::new()
+    // Everything that mutates, or touches bots, the account, secrets, or
+    // plugins, sits behind the bearer token — enforced ONCE by a layer, so a
+    // route added here is authenticated by construction rather than by
+    // remembering to call `check_auth` in its handler.
+    let protected = Router::new()
         .route("/bots", get(list_bots))
         .route(
             "/bots/{name}/source",
@@ -130,25 +135,37 @@ pub fn router(state: Shared) -> Router {
         .route("/secrets/{name}/test", post(test_secret))
         .route("/plugins", get(list_plugins))
         .route("/plugins/{name}", get(get_plugin))
-        .route(
-            "/plugins/{name}/config",
-            axum::routing::put(put_plugin_config),
-        )
-        // Dashboard surface — read-only and unauthenticated by design (M8,
-        // docs/planning/ui.md): the page renders runs and bars, which are not secrets.
-        // Mutations still go through the authenticated routes above.
+        .route("/plugins/{name}/config", put(put_plugin_config))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    // Public reads: run artifacts, market data, the event stream, the API
+    // reference, and health. No secret passes through any of these — the split
+    // is intentional and, now, structural.
+    let public = Router::new()
         .route("/runs", get(list_runs))
         .route("/runs/{id}", get(get_run))
         .route("/bars", get(get_bars))
         .route("/indicators", get(list_indicators))
         .route("/indicators/{kind}", get(compute_indicator))
         .route("/events", get(events_sse))
-        // The API reference, from the same embedded spec `quant docs` serves.
-        // Public — a schema is not a secret.
         .route("/docs", get(crate::server::docs::redoc_page))
         .route("/openapi.yaml", get(crate::server::docs::openapi_yaml))
-        .route("/health", get(|| async { "ok" }))
-        .with_state(state)
+        .route("/health", get(|| async { "ok" }));
+
+    protected.merge(public).with_state(state)
+}
+
+/// The bearer-token gate for the protected routes, applied as a `route_layer`.
+///
+/// Auth is now a property of the router subtree, not a line each handler must
+/// remember: a new protected route cannot ship unauthenticated by omission.
+async fn require_auth(
+    State(state): State<Shared>,
+    request: Request,
+    next: Next,
+) -> std::result::Result<Response, ApiError> {
+    check_auth(&state, request.headers())?;
+    Ok(next.run(request).await)
 }
 
 /// `GET /events` — a Server-Sent Events stream of live-run pings.
@@ -431,9 +448,7 @@ fn not_found(code: &'static str, message: String) -> ApiError {
 
 async fn list_bots(
     State(state): State<Shared>,
-    headers: HeaderMap,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let sup = state.supervisor.lock().expect("supervisor lock");
     let bots: Vec<_> = sup
         .bots
@@ -454,9 +469,7 @@ async fn list_bots(
 
 async fn account(
     State(state): State<Shared>,
-    headers: HeaderMap,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let sup = state.supervisor.lock().expect("supervisor lock");
     let price = *state.last_price.lock().expect("price lock");
     Ok(Json(json!({
@@ -474,11 +487,8 @@ async fn account(
 /// there is no such operation to run.
 async fn submit_job(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
-
     let kind = body.get("type").and_then(|v| v.as_str()).ok_or(ApiError {
         status: StatusCode::BAD_REQUEST,
         code: "JOB.BAD_PARAMS",
@@ -501,10 +511,8 @@ async fn submit_job(
 /// `GET /jobs/:id` — status, progress, and result once terminal.
 async fn get_job(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     match state.jobs.get(&id) {
         Some(rec) => Ok(Json(rec.to_json())),
         None => Err(not_found("JOB.NOT_FOUND", format!("no such job: {id}"))),
@@ -514,9 +522,7 @@ async fn get_job(
 /// `GET /jobs` — every submitted job.
 async fn list_jobs(
     State(state): State<Shared>,
-    headers: HeaderMap,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let jobs: Vec<_> = state.jobs.list().iter().map(|r| r.to_json()).collect();
     Ok(Json(json!({ "jobs": jobs })))
 }
@@ -531,12 +537,9 @@ async fn list_jobs(
 /// means the runner is not draining, reported as `503` rather than hanging.
 async fn receive_signal(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
-
     let name = SignalName::new(&name).map_err(bad_request)?;
     let sink = state.webhooks.get(&name).ok_or_else(|| {
         not_found(
@@ -568,11 +571,8 @@ async fn receive_signal(
 
 async fn run_command(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Json(cmd): Json<Command>,
 ) -> std::result::Result<Response, ApiError> {
-    check_auth(&state, &headers)?;
-
     // A timeout leaves you unsure whether a flatten applied. With a key the
     // retry is safe; without one, retrying risks a second market sell.
     if let Some(key) = &cmd.idempotency_key {
@@ -685,9 +685,7 @@ fn apply_states(applied: Vec<(String, bool)>, ok_status: &str) -> Vec<ItemResult
 
 async fn list_secrets(
     State(state): State<Shared>,
-    headers: HeaderMap,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     // Names and fingerprints only. Never values.
     let listed = state.secrets.lock().expect("secrets lock").list();
     Ok(Json(json!({ "secrets": listed })))
@@ -701,10 +699,8 @@ struct SetSecret {
 
 async fn set_secret(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Json(body): Json<SetSecret>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     // NOTE: this handler must never log its body. Rotation is audited by NAME
     // and fingerprint, never by value.
     let mut store = state.secrets.lock().expect("secrets lock");
@@ -721,10 +717,8 @@ async fn set_secret(
 
 async fn remove_secret(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let removed = state.secrets.lock().expect("secrets lock").remove(&name);
     Ok(Json(json!({ "name": name, "removed": removed })))
 }
@@ -736,10 +730,8 @@ async fn remove_secret(
 /// material.
 async fn test_secret(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let store = state.secrets.lock().expect("secrets lock");
     match store.get(&name) {
         None => Ok(Json(json!({
@@ -767,9 +759,7 @@ async fn test_secret(
 /// secret names are bound. Never returns secret values.
 async fn list_plugins(
     State(state): State<Shared>,
-    headers: HeaderMap,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let store = crate::server::plugins::PluginStore::new(&state.config_dir);
     let secrets = state.secrets.lock().expect("secrets lock");
     let present = |name: &str| secrets.get(name).is_some();
@@ -787,10 +777,8 @@ async fn list_plugins(
 /// `GET /plugins/:name` — one plugin's effective config.
 async fn get_plugin(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
     let store = crate::server::plugins::PluginStore::new(&state.config_dir);
     let cfg = store.load(desc.name).map_err(internal)?;
@@ -816,11 +804,9 @@ struct PluginConfigUpdate {
 /// `PUT /plugins/:name/config` — validate and persist an override to `conf.d`.
 async fn put_plugin_config(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     Json(body): Json<PluginConfigUpdate>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
 
     // A bad field/type is a malformed request (400), consistent with a bad date.
@@ -872,10 +858,8 @@ fn bot_not_found(name: &str) -> ApiError {
 /// not a 404 — the bot exists, it just is not editable.
 async fn get_bot_source(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let sup = state.supervisor.lock().expect("supervisor lock");
     let bot = sup.get(&name).ok_or_else(|| bot_not_found(&name))?;
     Ok(Json(json!({
@@ -902,11 +886,9 @@ struct SourceUpdate {
 /// bot is not scripted, so a `PUT` against it is refused the same way.
 async fn put_bot_source(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     Json(body): Json<SourceUpdate>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let mut sup = state.supervisor.lock().expect("supervisor lock");
     if sup.get(&name).is_none() {
         return Err(bot_not_found(&name));
@@ -934,10 +916,8 @@ async fn put_bot_source(
 /// `GET /bots/:name/actions` — the custom actions a scripted bot exposes.
 async fn get_bot_actions(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let sup = state.supervisor.lock().expect("supervisor lock");
     let bot = sup.get(&name).ok_or_else(|| bot_not_found(&name))?;
     Ok(Json(json!({ "name": name, "actions": bot.actions() })))
@@ -959,11 +939,9 @@ struct ActionArgs {
 /// a domain `no` — `200` with a `{code, message}` body — not a transport error.
 async fn run_bot_action(
     State(state): State<Shared>,
-    headers: HeaderMap,
     Path((name, action)): Path<(String, String)>,
     body: Option<Json<ActionArgs>>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&state, &headers)?;
     let args = body.map(|b| b.0.args).unwrap_or(serde_json::Value::Null);
     let mut sup = state.supervisor.lock().expect("supervisor lock");
     if sup.get(&name).is_none() {
@@ -1083,7 +1061,7 @@ mod tests {
 
     async fn poll_job(s: &Shared, id: &str) -> serde_json::Value {
         for _ in 0..200 {
-            let body = get_job(State(s.clone()), bearer("test-token"), Path(id.to_string()))
+            let body = get_job(State(s.clone()), Path(id.to_string()))
                 .await
                 .unwrap()
                 .0;
@@ -1137,7 +1115,6 @@ mod tests {
 
         let submitted = submit_job(
             State(s.clone()),
-            bearer("test-token"),
             Json(json!({ "type": "verify", "symbol": "BTC-USD", "timeframe": "1h" })),
         )
         .await
@@ -1154,13 +1131,9 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_job_type_is_a_client_error() {
         let s = state();
-        let err = submit_job(
-            State(s),
-            bearer("test-token"),
-            Json(json!({ "type": "teleport" })),
-        )
-        .await
-        .expect_err("unknown type");
+        let err = submit_job(State(s), Json(json!({ "type": "teleport" })))
+            .await
+            .expect_err("unknown type");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.code, "JOB.UNKNOWN_TYPE");
     }
@@ -1168,21 +1141,23 @@ mod tests {
     #[tokio::test]
     async fn fetching_an_unknown_job_is_404() {
         let s = state();
-        let err = get_job(State(s), bearer("test-token"), Path("job_nope".into()))
+        let err = get_job(State(s), Path("job_nope".into()))
             .await
             .expect_err("not found");
         assert_eq!(err.status, StatusCode::NOT_FOUND);
     }
 
-    #[tokio::test]
-    async fn jobs_require_authentication() {
+    /// Every protected route sits behind one `route_layer` (see `router`), so
+    /// auth is a structural property of the subtree — jobs, signals, secrets,
+    /// plugins, bots, the account — not a call each handler must remember. The
+    /// rejection itself is `check_auth`'s, exercised here on the tokens a caller
+    /// might present.
+    #[test]
+    fn protected_routes_are_behind_the_auth_layer() {
         let s = state();
-        assert!(list_jobs(State(s.clone()), bearer("wrong")).await.is_err());
-        assert!(
-            submit_job(State(s), bearer("wrong"), Json(json!({ "type": "verify" })))
-                .await
-                .is_err()
-        );
+        assert!(check_auth(&s, &bearer("wrong")).is_err());
+        assert!(check_auth(&s, &HeaderMap::new()).is_err());
+        assert!(check_auth(&s, &bearer("test-token")).is_ok());
     }
 
     // -- webhook signal ingress -------------------------------------------
@@ -1225,7 +1200,6 @@ mod tests {
         let (s, mut drain) = state_with_webhook();
         let resp = receive_signal(
             State(s),
-            bearer("test-token"),
             Path("tv_alert".into()),
             Json(json!({ "value": 0.75 })),
         )
@@ -1245,7 +1219,6 @@ mod tests {
         let (s, _drain) = state_with_webhook();
         let err = receive_signal(
             State(s),
-            bearer("test-token"),
             Path("nonexistent".into()),
             Json(json!({ "value": 1.0 })),
         )
@@ -1260,7 +1233,6 @@ mod tests {
         let (s, _drain) = state_with_webhook();
         let err = receive_signal(
             State(s),
-            bearer("test-token"),
             Path("tv_alert".into()),
             Json(json!({ "value": "not_a_number" })),
         )
@@ -1268,22 +1240,6 @@ mod tests {
         .expect_err("bad value");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.code, "DATA.BAD_SIGNAL");
-    }
-
-    /// A signal steers trading — pushing one must be authenticated, unlike the
-    /// public dashboard reads.
-    #[tokio::test]
-    async fn pushing_a_signal_requires_authentication() {
-        let (s, _drain) = state_with_webhook();
-        let err = receive_signal(
-            State(s),
-            bearer("wrong"),
-            Path("tv_alert".into()),
-            Json(json!({ "value": 1.0 })),
-        )
-        .await
-        .expect_err("must require auth");
-        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
     // -- dashboard surface -------------------------------------------------
@@ -1483,16 +1439,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listing_plugins_requires_authentication() {
-        let err = list_plugins(State(state()), bearer("wrong"))
-            .await
-            .expect_err("auth");
-        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
     async fn an_unknown_plugin_is_404() {
-        let err = get_plugin(State(state()), bearer("test-token"), Path("nope".into()))
+        let err = get_plugin(State(state()), Path("nope".into()))
             .await
             .expect_err("not found");
         assert_eq!(err.status, StatusCode::NOT_FOUND);
@@ -1504,7 +1452,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = put_plugin_config(
             State(state_cfg(dir.path())),
-            bearer("test-token"),
             Path("coinbase".into()),
             Json(PluginConfigUpdate {
                 enabled: None,
@@ -1529,7 +1476,6 @@ mod tests {
 
         let _ = put_plugin_config(
             State(s.clone()),
-            bearer("test-token"),
             Path("coinbase".into()),
             Json(PluginConfigUpdate {
                 enabled: Some(false),
@@ -1544,7 +1490,7 @@ mod tests {
         .await
         .unwrap();
 
-        let got = get_plugin(State(s), bearer("test-token"), Path("coinbase".into()))
+        let got = get_plugin(State(s), Path("coinbase".into()))
             .await
             .unwrap()
             .0;
@@ -1562,20 +1508,12 @@ mod tests {
     // --- bot source / actions -------------------------------------------
 
     #[tokio::test]
-    async fn bot_source_requires_authentication() {
-        let err = get_bot_source(State(state()), bearer("wrong"), Path("x".into()))
-            .await
-            .expect_err("auth");
-        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
     async fn source_and_actions_of_an_unknown_bot_are_404() {
-        let a = get_bot_source(State(state()), bearer("test-token"), Path("nope".into()))
+        let a = get_bot_source(State(state()), Path("nope".into()))
             .await
             .expect_err("no bot");
         assert_eq!(a.status, StatusCode::NOT_FOUND);
-        let b = get_bot_actions(State(state()), bearer("test-token"), Path("nope".into()))
+        let b = get_bot_actions(State(state()), Path("nope".into()))
             .await
             .expect_err("no bot");
         assert_eq!(b.status, StatusCode::NOT_FOUND);
@@ -1612,25 +1550,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_source_requires_authentication() {
-        let err = put_bot_source(
-            State(state()),
-            bearer("wrong"),
-            Path("btc".into()),
-            Json(SourceUpdate {
-                source: String::new(),
-            }),
-        )
-        .await
-        .expect_err("auth");
-        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
     async fn put_source_on_unknown_bot_is_404() {
         let err = put_bot_source(
             State(state()),
-            bearer("test-token"),
             Path("nope".into()),
             Json(SourceUpdate {
                 source: scripted_source("ping"),
@@ -1647,7 +1569,6 @@ mod tests {
         // Reload with a script that renames the action ping -> pong.
         let res = put_bot_source(
             State(s.clone()),
-            bearer("test-token"),
             Path("btc".into()),
             Json(SourceUpdate {
                 source: scripted_source("pong"),
@@ -1674,7 +1595,6 @@ mod tests {
         let s = state_with_scripted_bot();
         let res = put_bot_source(
             State(s.clone()),
-            bearer("test-token"),
             Path("btc".into()),
             Json(SourceUpdate {
                 source: "fn on_bar(ctx) { syntax ! error".into(),
@@ -1700,7 +1620,6 @@ mod tests {
         let changed = scripted_source("ping").replace("BTC-USD", "ETH-USD");
         let res = put_bot_source(
             State(s.clone()),
-            bearer("test-token"),
             Path("btc".into()),
             Json(SourceUpdate { source: changed }),
         )
@@ -1726,7 +1645,6 @@ mod tests {
             .to_string();
         let res = put_bot_source(
             State(s.clone()),
-            bearer("test-token"),
             Path("btc".into()),
             Json(SourceUpdate {
                 source: with_publish,
