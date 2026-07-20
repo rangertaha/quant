@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{Error, Result};
-use crate::store::log::{EventLog, Record};
+use crate::store::log::{EventStore, Record};
 
 /// Everything derivable from the log.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -88,7 +88,7 @@ impl Projection {
     }
 
     /// Fold the whole log from genesis.
-    pub fn replay(log: &EventLog) -> Result<Self> {
+    pub fn replay(log: &EventStore) -> Result<Self> {
         let mut p = Projection::default();
         for event in log.read_all()? {
             let record: Record = serde_json::from_value(event.payload.clone())
@@ -106,7 +106,7 @@ impl Projection {
     /// A snapshot is a CACHE of a fold. `restore_verified` re-derives from
     /// genesis and refuses a mismatch — see its docs for why trusting one
     /// silently corrupts every subsequent restart.
-    pub fn restore(log: &EventLog) -> Result<Self> {
+    pub fn restore(log: &EventStore) -> Result<Self> {
         let mut p = match log.latest_snapshot()? {
             Some((_, state)) => serde_json::from_str(&state).map_err(|e| Error::Other(e.into()))?,
             None => Projection::default(),
@@ -124,7 +124,7 @@ impl Projection {
     /// A wrong snapshot is silently authoritative forever: every later restart
     /// inherits it, and nothing ever recomputes the truth. Verification is the
     /// difference between a cache and a second, unchecked source of state.
-    pub fn restore_verified(log: &EventLog) -> Result<Self> {
+    pub fn restore_verified(log: &EventStore) -> Result<Self> {
         let restored = Self::restore(log)?;
         let genesis = Self::replay(log)?;
         if restored != genesis {
@@ -138,7 +138,7 @@ impl Projection {
         Ok(restored)
     }
 
-    pub fn save_snapshot(&self, log: &EventLog) -> Result<()> {
+    pub fn save_snapshot(&self, log: &EventStore) -> Result<()> {
         let state = serde_json::to_string(self).map_err(|e| Error::Other(e.into()))?;
         log.save_snapshot(self.seq, chrono::Utc::now(), &state)
     }
@@ -165,8 +165,8 @@ mod tests {
         }
     }
 
-    fn log_with(records: &[Record]) -> EventLog {
-        let log = EventLog::in_memory().unwrap();
+    fn log_with(records: &[Record]) -> EventStore {
+        let log = EventStore::in_memory().unwrap();
         for r in records {
             log.append(Utc::now(), Some("bot"), r).unwrap();
         }

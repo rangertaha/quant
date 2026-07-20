@@ -79,7 +79,7 @@ exactly what was there before — *and* a snapshot verified against
 replay-from-genesis agrees.
 
 **Not met.** The allocator, sizer, and both risk tiers are real
-(`src/engine/`). `EventLog` and `Projection` exist in `src/store/` and
+(`src/engine/`). `EventStore` and `Projection` exist in `src/store/` and
 `tests/recovery.rs` exercises the replay property — but **nothing outside
 `src/store/` references them.** The log is not wired into `main.rs`, the
 backtest, the server, or the engine, so the criterion holds inside a unit test

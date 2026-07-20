@@ -2,15 +2,15 @@
 
 > Part of the [architecture](index.md) section. See the [docs index](../../index.md).
 
-> **Status: convention only — one exception applied.** This document is the agreed
-> *target* vocabulary. It records how the existing modules and types map onto
-> **Domain-Driven Design** (the industry-standard tactical patterns, layered over
-> Hexagonal / Ports & Adapters). The **Infrastructure `DataSource` adapters have
-> been renamed to `<Vendor>DataSource`** (`CoinbaseDataSource`, `KrakenDataSource`,
-> `BinanceDataSource`, `MassiveDataSource`) — the adapter-naming rule is now real in
-> code for that port. Every other layer still uses today's names; the rest of the
-> rename is a later, staged effort (see [Migration](#migration)). Until then, read
-> the unmigrated parts as "when we say *Repository*, we mean `store/log.rs`."
+> **Status: partially migrated.** This document is the agreed *target*
+> vocabulary — how the modules and types map onto **Domain-Driven Design**
+> (tactical patterns over Hexagonal / Ports & Adapters). Applied in code so far:
+> the Infrastructure **`DataSource` adapters** are renamed to `<Vendor>DataSource`
+> (`CoinbaseDataSource`, …), and the event-log **Repository** is now
+> **`EventStore`** (`src/store/log.rs`, was `EventLog`) — matching the cheat-sheet.
+> The remaining moves (past-tense domain events, Repository/port trait extraction,
+> and regrouping modules into layer folders) are staged (see
+> [Migration](#migration)); until each lands, read its mapping as aspirational.
 
 ## Why DDD, and why "lite"
 

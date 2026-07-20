@@ -3,5 +3,5 @@
 pub mod log;
 pub mod projection;
 
-pub use log::{EventLog, LoggedEvent};
+pub use log::{EventStore, LoggedEvent};
 pub use projection::{Projection, Snapshot};
