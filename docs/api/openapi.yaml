@@ -237,7 +237,7 @@ paths:
       tags: [Bots]
       operationId: getBotSource
       summary: A scripted bot's editable source
-      description: A compiled-in Rust bot has no source — that is a 200 with `source: null`, not a 404.
+      description: "A compiled-in Rust bot has no source — that is a 200 with a null source, not a 404."
       responses:
         "200":
           description: The bot's source (or null if not scripted).
