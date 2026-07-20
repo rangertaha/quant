@@ -9,7 +9,7 @@ use chrono::Utc;
 use rust_decimal_macros::dec;
 
 use quant::store::log::Record;
-use quant::store::{EventStore, Projection};
+use quant::store::{EventLog, Projection};
 
 fn submitted(i: usize) -> Record {
     Record::OrderSubmitted {
@@ -38,7 +38,7 @@ fn state_survives_an_abrupt_death() {
     let path = dir.path().join("state.db");
 
     let before = {
-        let log = EventStore::open(&path).unwrap();
+        let log = EventLog::open(&path).unwrap();
         for i in 0..40 {
             log.append(Utc::now(), Some("btc_sma"), &submitted(i))
                 .unwrap();
@@ -55,7 +55,7 @@ fn state_survives_an_abrupt_death() {
     };
 
     let after = {
-        let log = EventStore::open(&path).unwrap();
+        let log = EventLog::open(&path).unwrap();
         Projection::replay(&log).unwrap()
     };
 
@@ -77,7 +77,7 @@ fn an_order_logged_but_never_filled_is_still_known_after_restart() {
     let path = dir.path().join("state.db");
 
     {
-        let log = EventStore::open(&path).unwrap();
+        let log = EventLog::open(&path).unwrap();
         log.append(Utc::now(), Some("b"), &submitted(1)).unwrap();
         log.append(Utc::now(), Some("b"), &filled(1, "Buy"))
             .unwrap();
@@ -85,7 +85,7 @@ fn an_order_logged_but_never_filled_is_still_known_after_restart() {
         log.append(Utc::now(), Some("b"), &submitted(2)).unwrap();
     }
 
-    let p = Projection::replay(&EventStore::open(&path).unwrap()).unwrap();
+    let p = Projection::replay(&EventLog::open(&path).unwrap()).unwrap();
     assert_eq!(p.orders_submitted, 2);
     assert_eq!(p.orders_filled, 1);
     assert_eq!(
@@ -102,7 +102,7 @@ fn an_order_logged_but_never_filled_is_still_known_after_restart() {
 fn a_snapshot_is_verified_against_replay_from_genesis() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let log = EventStore::open(&path).unwrap();
+    let log = EventLog::open(&path).unwrap();
 
     for i in 0..20 {
         log.append(Utc::now(), Some("b"), &filled(i, "Buy"))
@@ -136,7 +136,7 @@ fn reconciliation_survives_replay() {
     let path = dir.path().join("state.db");
 
     {
-        let log = EventStore::open(&path).unwrap();
+        let log = EventLog::open(&path).unwrap();
         log.append(Utc::now(), Some("b"), &filled(1, "Buy"))
             .unwrap();
         // A stop triggered at the venue while the process was down.
@@ -153,7 +153,7 @@ fn reconciliation_survives_replay() {
         .unwrap();
     }
 
-    let p = Projection::replay(&EventStore::open(&path).unwrap()).unwrap();
+    let p = Projection::replay(&EventLog::open(&path).unwrap()).unwrap();
     assert_eq!(
         p.position("BTC-USD"),
         dec!(0),
@@ -168,7 +168,7 @@ fn reconciliation_survives_replay() {
 /// appears to.
 #[test]
 fn replay_gets_the_direction_right_not_just_the_magnitude() {
-    let log = EventStore::in_memory().unwrap();
+    let log = EventLog::in_memory().unwrap();
     for _ in 0..3 {
         log.append(Utc::now(), Some("b"), &filled(0, "Buy"))
             .unwrap();
@@ -184,7 +184,7 @@ fn replay_gets_the_direction_right_not_just_the_magnitude() {
 
 #[test]
 fn replay_is_deterministic() {
-    let log = EventStore::in_memory().unwrap();
+    let log = EventLog::in_memory().unwrap();
     for i in 0..100 {
         log.append(
             Utc::now(),

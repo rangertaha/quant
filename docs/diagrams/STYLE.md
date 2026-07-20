@@ -42,8 +42,9 @@ Neutral blue-grey grounds; one accent `#3b6ea5` (dark `#6ea3d8`). Classes:
 - Files: `NN-topic.svg` (two-digit order). One diagram per major section/
   component; embed it in that doc via `![alt](../../diagrams/NN-topic.svg)` and
   list it in `index.md`.
-- Use the **current** code names (post-DDD): `CoinbaseDataSource` etc.; plugins
-  live under `plugins/<kind>/`.
+- Use the **current** code names: the DataSource adapters are `Coinbase`,
+  `Kraken`, `Binance`, `Massive`; the event log is `EventLog`; the `Event`
+  variants are `Bar`, `Order`, `Signal`. Plugins live under `plugins/<kind>/`.
 
 ## Verify
 - `python3 -c "import xml.dom.minidom;xml.dom.minidom.parse('<file>')"` — well-formed.

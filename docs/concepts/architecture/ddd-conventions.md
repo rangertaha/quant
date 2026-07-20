@@ -2,16 +2,15 @@
 
 > Part of the [architecture](index.md) section. See the [docs index](../../index.md).
 
-> **Status: partially migrated.** This document is the agreed *target*
-> vocabulary — how the modules and types map onto **Domain-Driven Design**
-> (tactical patterns over Hexagonal / Ports & Adapters). Applied in code so far:
-> the Infrastructure **`DataSource` adapters** are renamed to `<Vendor>DataSource`
-> (`CoinbaseDataSource`, …), and the event-log **Repository** is now
-> **`EventStore`** (`src/store/log.rs`, was `EventLog`) — matching the cheat-sheet.
-> The `Event` variants keep short message names (`Bar`, `Order`, `Signal`). The
-> remaining moves (Repository/port **trait** extraction and regrouping modules
-> into **layer folders**) are staged (see [Migration](#migration)); until each
-> lands, read its mapping as aspirational.
+> **Status: convention only (one change applied).** This document is the agreed
+> *target* vocabulary — how the modules and types map onto **Domain-Driven
+> Design** (tactical patterns over Hexagonal / Ports & Adapters). In code today,
+> only the `Event` variant `Fill` is renamed to **`Order`** (the enum keeps short
+> message names: `Bar`, `Order`, `Signal`). The rest — the `<Vendor>DataSource`
+> adapter naming, the `EventStore` Repository name, port-trait extraction, and
+> layer folders — remains the *target*, deliberately not applied (the adapters
+> stay `Coinbase`/`Kraken`/…, the event log stays `EventLog`). Read the mappings
+> below as aspirational; see [Migration](#migration).
 
 ## Why DDD, and why "lite"
 

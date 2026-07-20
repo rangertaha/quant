@@ -73,11 +73,11 @@ impl Record {
     }
 }
 
-pub struct EventStore {
+pub struct EventLog {
     conn: Connection,
 }
 
-impl EventStore {
+impl EventLog {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let conn = Connection::open(path).map_err(|e| Error::Other(e.into()))?;
         Self::init(conn)
@@ -112,7 +112,7 @@ impl EventStore {
              );",
         )
         .map_err(|e| Error::Other(e.into()))?;
-        Ok(EventStore { conn })
+        Ok(EventLog { conn })
     }
 
     /// Append and commit. Returns the assigned sequence number.
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn events_are_returned_in_sequence_order() {
-        let log = EventStore::in_memory().unwrap();
+        let log = EventLog::in_memory().unwrap();
         for i in 0..5 {
             log.append(Utc::now(), Some("b"), &submitted(&format!("o{i}")))
                 .unwrap();
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn read_from_is_exclusive() {
-        let log = EventStore::in_memory().unwrap();
+        let log = EventLog::in_memory().unwrap();
         let a = log.append(Utc::now(), None, &submitted("a")).unwrap();
         log.append(Utc::now(), None, &submitted("b")).unwrap();
         let after = log.read_from(a).unwrap();
@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn payloads_round_trip() {
-        let log = EventStore::in_memory().unwrap();
+        let log = EventLog::in_memory().unwrap();
         let rec = submitted("abc");
         log.append(Utc::now(), Some("bot1"), &rec).unwrap();
         let got = &log.read_all().unwrap()[0];
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn snapshots_keep_only_the_newest() {
-        let log = EventStore::in_memory().unwrap();
+        let log = EventLog::in_memory().unwrap();
         log.save_snapshot(10, Utc::now(), "{\"a\":1}").unwrap();
         log.save_snapshot(20, Utc::now(), "{\"a\":2}").unwrap();
         let (seq, state) = log.latest_snapshot().unwrap().unwrap();
@@ -264,14 +264,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
         {
-            let log = EventStore::open(&path).unwrap();
+            let log = EventLog::open(&path).unwrap();
             for i in 0..10 {
                 log.append(Utc::now(), None, &submitted(&format!("o{i}")))
                     .unwrap();
             }
         } // dropped, as if the process died
 
-        let reopened = EventStore::open(&path).unwrap();
+        let reopened = EventLog::open(&path).unwrap();
         assert_eq!(reopened.len().unwrap(), 10);
     }
 }
