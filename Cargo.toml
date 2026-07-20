@@ -35,6 +35,11 @@ chrono = { version = "0.4", features = ["serde"] }
 arrow = "58"
 parquet = "58"
 datafusion = "54"
+# Pluggable object storage shared by DataFusion and plugins (local default; S3/GCS
+# behind the `aws`/`gcp` features). Pinned to DataFusion's object_store so the same
+# store instance can be registered on a SessionContext. See docs/planning/data-platform.md.
+object_store = "0.13"
+url = "2"
 
 # --- cli & observability ---
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
@@ -58,6 +63,14 @@ hmac = "0.12"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 crossterm = "0.29.0"
+
+[features]
+default = []
+# Cloud object-store backends — kept off by default so the base build stays light
+# and service-free (local filesystem). Enable to store the catalogue / plugin blobs
+# on AWS S3 or Google Cloud Storage (selected at runtime via config.toml).
+aws = ["object_store/aws"]
+gcp = ["object_store/gcp"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }

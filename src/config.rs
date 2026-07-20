@@ -1,0 +1,150 @@
+//! Top-level configuration: `config.toml`.
+//!
+//! One file drives the configurable surfaces the process needs before it can do
+//! anything — where data lives and which storage backend holds it. It is
+//! deliberately small today (data dir + storage backend); the plugin `conf.d`
+//! drop-ins (`server/plugins.rs`) stay as they are. See
+//! `docs/planning/data-platform.md` and `docs/operate/config.md`.
+//!
+//! **Precedence** (lowest to highest): built-in defaults ⊕ the file ⊕
+//! environment overrides. CLI flags apply last, in `main.rs`, since they are
+//! parsed there. A missing file is not an error — defaults stand, so the
+//! zero-config local run is unchanged.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::core::{Error, Result};
+
+/// The whole configuration, as parsed from `config.toml` (every section
+/// optional; `#[serde(default)]` fills the rest with the defaults below).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub data: DataConfig,
+    pub storage: StorageConfig,
+}
+
+/// Where the catalogue and state live on the local machine.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DataConfig {
+    /// Overrides the platform data dir. `None` = use the resolved default.
+    pub dir: Option<PathBuf>,
+}
+
+/// The object-storage backend the catalogue and plugins write through. `local`
+/// is the default and needs no services; `s3`/`gcs` require the `aws`/`gcp`
+/// build features and are selected here at runtime.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
+pub enum StorageConfig {
+    /// Local filesystem. `path` defaults to the data dir when omitted.
+    Local { #[serde(default)] path: Option<PathBuf> },
+    /// AWS S3 (requires the `aws` feature). Credentials resolve from the
+    /// environment / instance role, never from this file.
+    S3 {
+        bucket: String,
+        #[serde(default)]
+        region: Option<String>,
+        #[serde(default)]
+        prefix: Option<String>,
+        #[serde(default)]
+        endpoint: Option<String>,
+    },
+    /// Google Cloud Storage (requires the `gcp` feature).
+    Gcs {
+        bucket: String,
+        #[serde(default)]
+        prefix: Option<String>,
+    },
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        StorageConfig::Local { path: None }
+    }
+}
+
+impl Config {
+    /// Load configuration, applying the precedence chain.
+    ///
+    /// The file is looked up at, in order: `explicit` (a `--config` flag),
+    /// `$QUANT_CONFIG`, then `<config_dir>/config.toml`. A missing file yields
+    /// the defaults. Environment overrides are applied last.
+    pub fn load(explicit: Option<&Path>, config_dir: &Path) -> Result<Self> {
+        let path = explicit
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("QUANT_CONFIG").map(PathBuf::from))
+            .unwrap_or_else(|| config_dir.join("config.toml"));
+
+        let mut cfg = if path.exists() {
+            let text = std::fs::read_to_string(&path)?;
+            toml::from_str(&text)
+                .map_err(|e| Error::Other(anyhow::anyhow!("config {}: {e}", path.display())))?
+        } else {
+            Config::default()
+        };
+        cfg.apply_env();
+        Ok(cfg)
+    }
+
+    /// Environment overrides for the most operational knobs, so a deployment can
+    /// set them without a file. Keeps the surface tiny on purpose.
+    fn apply_env(&mut self) {
+        if let Some(dir) = std::env::var_os("QUANT_DATA_DIR") {
+            self.data.dir = Some(PathBuf::from(dir));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_is_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load(None, dir.path()).unwrap();
+        assert!(cfg.data.dir.is_none());
+        assert!(matches!(cfg.storage, StorageConfig::Local { path: None }));
+    }
+
+    #[test]
+    fn parses_local_and_s3() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("config.toml");
+        std::fs::write(
+            &f,
+            r#"
+            [data]
+            dir = "/srv/quant"
+            [storage]
+            backend = "s3"
+            bucket = "my-bars"
+            region = "us-east-1"
+            prefix = "catalog"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&f), dir.path()).unwrap();
+        assert_eq!(cfg.data.dir.as_deref(), Some(Path::new("/srv/quant")));
+        match cfg.storage {
+            StorageConfig::S3 { bucket, region, prefix, .. } => {
+                assert_eq!(bucket, "my-bars");
+                assert_eq!(region.as_deref(), Some("us-east-1"));
+                assert_eq!(prefix.as_deref(), Some("catalog"));
+            }
+            other => panic!("expected S3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("config.toml");
+        std::fs::write(&f, "nonsense = true\n").unwrap();
+        assert!(Config::load(Some(&f), dir.path()).is_err());
+    }
+}
