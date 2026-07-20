@@ -40,6 +40,15 @@ export function DetailsPanel({ symbol, venue, data, hover }: Props) {
   const span = lo != null && hi != null ? hi - lo : 0
   const pos = lo != null && cl != null && span > 0 ? ((cl - lo) / span) * 100 : 50
 
+  // Range statistics over the loaded bars (a client-side stand-in for the
+  // scanner metadata TradingView shows — no backend route needed).
+  const first = bars[0]
+  const periodHigh = bars.length ? bars.reduce((m, b) => Math.max(m, b.high), -Infinity) : undefined
+  const periodLow = bars.length ? bars.reduce((m, b) => Math.min(m, b.low), Infinity) : undefined
+  const perf =
+    first && last && first.close ? ((last.close - first.close) / first.close) * 100 : undefined
+  const avgVol = bars.length ? bars.reduce((a, b) => a + b.volume, 0) / bars.length : undefined
+
   return (
     <div className="details">
       <div className="details-head">
@@ -77,6 +86,21 @@ export function DetailsPanel({ symbol, venue, data, hover }: Props) {
         <Cell label="Close" value={fmt(show?.close)} />
         <Cell label="Volume" value={fmtCompact(show?.volume)} wide />
       </div>
+
+      {bars.length > 1 && (
+        <>
+          <div className="details-section">Loaded range</div>
+          <div className="ohlc-grid">
+            <Cell label="Range high" value={fmt(periodHigh)} />
+            <Cell label="Range low" value={fmt(periodLow)} />
+            <Cell
+              label="Performance"
+              value={perf != null ? `${perf >= 0 ? '+' : ''}${perf.toFixed(2)}%` : '—'}
+            />
+            <Cell label="Avg volume" value={fmtCompact(avgVol)} />
+          </div>
+        </>
+      )}
 
       {!last && <div className="empty">No data</div>}
     </div>

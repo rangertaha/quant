@@ -378,6 +378,11 @@ export default function App() {
               onCrosshair={setHover}
               onSelect={setSelectedDrawing}
               onOpenChartSettings={() => setModal('chartSettings')}
+              onCreateAlert={(price) => {
+                const last = shownBars.at(-1)?.close
+                alerts.add(symbol, price, last != null && price < last ? 'below' : 'above')
+                setRightTab('alerts')
+              }}
               goToTime={goToTime}
             />
             {selDrawing && (

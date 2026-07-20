@@ -60,6 +60,8 @@ interface Props {
   onSelect?: (id: string | null) => void
   /** Open the chart-settings dialog (from the right-click menu). */
   onOpenChartSettings: () => void
+  /** Create a price alert at the given price (from the right-click menu). */
+  onCreateAlert: (price: number) => void
   /** When set, scroll the chart to center this time (unix seconds). */
   goToTime?: number | null
 }
@@ -81,6 +83,7 @@ export function Chart({
   onCrosshair,
   onSelect,
   onOpenChartSettings,
+  onCreateAlert,
   goToTime,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -113,6 +116,8 @@ export function Chart({
   onSelectRef.current = onSelect
   const onOpenChartSettingsRef = useRef(onOpenChartSettings)
   onOpenChartSettingsRef.current = onOpenChartSettings
+  const onCreateAlertRef = useRef(onCreateAlert)
+  onCreateAlertRef.current = onCreateAlert
 
   // Right-click context menu (position + the price under the cursor).
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; price: number | null } | null>(
@@ -588,6 +593,9 @@ export function Chart({
       hasDrawings: drawingsRef.current.length > 0,
       saveImage: saveChartImage,
       openSettings: () => onOpenChartSettingsRef.current(),
+      addAlert: () => {
+        if (ctxMenu.price != null) onCreateAlertRef.current(ctxMenu.price)
+      },
     }
   }
 
