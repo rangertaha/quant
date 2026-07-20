@@ -4,6 +4,7 @@ import { QuantClient } from './lib/api'
 import { loadConnection, saveConnection, type Connection } from './lib/settings'
 import { usePolling } from './lib/usePolling'
 import { useQuotes } from './lib/useQuotes'
+import { useEventStream } from './lib/useEventStream'
 import { useTheme } from './lib/useTheme'
 import {
   DEFAULT_INDICATORS,
@@ -84,6 +85,14 @@ export default function App() {
   const runs = usePolling(() => client.runs(), 30_000, [connection.baseUrl])
   const jobs = usePolling(() => client.jobs(), 15_000, [connection.baseUrl, connection.token])
   const health = usePolling(() => client.health(), 20_000, [connection.baseUrl])
+
+  // Live-run pings: refetch runs (and jobs, which a run drives) the instant the
+  // server rewrites a run artifact, so a live session updates without waiting for
+  // the 30s poll. Polling stays as the fallback if the stream can't connect.
+  useEventStream(connection.baseUrl, () => {
+    runs.refresh()
+    jobs.refresh()
+  })
 
   const addSymbol = (s: string) => {
     setWatch((w) => (w.includes(s) ? w : [...w, s]))

@@ -151,13 +151,13 @@ pub fn router(state: Shared) -> Router {
 /// just rewritten. The dashboard refetches the run on each ping, so the page
 /// tracks a live session without polling. Public, like the other dashboard
 /// reads — a ping carries only a run id, never a secret.
-async fn events_sse(
-    State(state): State<Shared>,
-) -> axum::response::Sse<
-    impl futures_util::Stream<
-        Item = std::result::Result<axum::response::sse::Event, std::convert::Infallible>,
-    >,
-> {
+///
+/// A permissive `Access-Control-Allow-Origin: *` is attached because the desktop
+/// app consumes this with the browser's native `EventSource` (the Tauri HTTP
+/// plugin buffers responses and so cannot stream). CORS is safe here precisely
+/// because the stream is public and secret-free — no authenticated route carries
+/// this header.
+async fn events_sse(State(state): State<Shared>) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use tokio::sync::broadcast::error::RecvError;
 
@@ -169,7 +169,12 @@ async fn events_sse(
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         loop {
             match rx.recv().await {
-                Ok(msg) => return Some((Ok(Event::default().data(msg)), rx)),
+                Ok(msg) => {
+                    return Some((
+                        Ok::<_, std::convert::Infallible>(Event::default().data(msg)),
+                        rx,
+                    ))
+                }
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return None,
             }
@@ -177,7 +182,8 @@ async fn events_sse(
     });
     // A keep-alive comment stops an idle connection (a quiet session) from being
     // reaped by a proxy between pings.
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let sse = Sse::new(stream).keep_alive(KeepAlive::default());
+    ([("access-control-allow-origin", "*")], sse).into_response()
 }
 
 /// `GET /runs` — every run's summary, newest first.
@@ -1599,5 +1605,17 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("SCRIPT.RELOAD_CONTRACT_CHANGED"));
+    }
+
+    // --- live event stream ----------------------------------------------
+
+    #[tokio::test]
+    async fn the_event_stream_is_cors_open_so_the_desktop_app_can_subscribe() {
+        // The desktop app reads this with native EventSource (cross-origin), so
+        // the response must carry a permissive CORS header. Public + secret-free,
+        // so this is safe here and nowhere else.
+        let resp = events_sse(State(state())).await;
+        let origin = resp.headers().get("access-control-allow-origin");
+        assert_eq!(origin.map(|v| v.to_str().unwrap()), Some("*"));
     }
 }

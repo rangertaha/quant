@@ -56,8 +56,11 @@ Original plan:
   - Full indicator library + indicator settings dialogs; multi-pane (RSI/MACD sub-charts).
   - Multiple chart layouts / grid; saved templates & workspaces.
   - Bar replay mode; alerts (price/indicator crossing) + notifications.
-  - Real-time streaming updates (today: 15s poll of `/bars`). Needs a live feed
-    (WS/SSE) from the server.
+  - Real-time streaming updates: 🟡 **live-run SSE wired** — `useEventStream`
+    subscribes to `/events` (native EventSource; server now sends CORS on that
+    public route since the Tauri HTTP plugin can't stream) and refetches runs/jobs
+    on each ping. Bars/quotes/fills still poll; a `/bars` or trade WS is the next
+    step for true tick streaming.
   - **Indicator parity:** overlays are computed in JS and *approximate* the engine.
     True parity needs `GET /indicators` backed by `src/data/udwf.rs` so chart and
     engine never diverge.
