@@ -266,6 +266,20 @@ enum Command {
         tolerance_bps: f64,
     },
 
+    /// Serve the API reference — the OpenAPI spec and a browsable viewer.
+    ///
+    /// Renders the same embedded spec `quant serve` exposes at `/docs`, so the
+    /// reference is available without a running control plane. The raw spec is
+    /// at `/openapi.yaml` for any OpenAPI tooling.
+    #[command(after_help = "EXAMPLE:\n\
+        \x20 quant docs                       # then open http://127.0.0.1:8090\n\
+        \x20 quant docs --bind 127.0.0.1:0    # any free port")]
+    Docs {
+        /// Address to bind the docs server
+        #[arg(long, default_value = "127.0.0.1:8090", value_name = "ADDR")]
+        bind: String,
+    },
+
     /// Print a shell completion script.
     ///
     /// Enable, e.g. for bash: `quant completions bash > ~/.local/share/bash-completion/completions/quant`
@@ -438,6 +452,7 @@ async fn run() -> Result<()> {
             b,
             tolerance_bps,
         } => compare_runs(&catalog, &a, &b, tolerance_bps),
+        Command::Docs { bind } => quant::server::docs::serve(&bind).await,
         Command::Completions { shell } => {
             completions(shell);
             Ok(())
