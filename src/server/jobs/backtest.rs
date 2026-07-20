@@ -403,11 +403,110 @@ fn comparison_json(cmp: &crate::server::runs::RunComparison, tolerance_bps: f64)
     })
 }
 
+// -- parity -----------------------------------------------------------------
+
+/// Verify a recorded run against a replay of its ticks — the API face of the
+/// M4 parity gate, and `RunArtifact::verify_replay`'s caller.
+///
+/// Where `compare` measures outcomes, this measures *decisions*: replay the
+/// recorded ticks through the bot and diff the resulting target sequence
+/// against the one the run actually made. A divergence means the paper/live
+/// path and the backtest path decided differently on the same bars — the
+/// failure "same code, three modes" must not have. Always `SUCCEEDED` — a
+/// divergence is a finding in the result, not a failed job.
+///
+/// The ticks and the bot source come in the request (as `quant paper --record`
+/// wrote them); the recorded decisions come from the stored run. A missing run,
+/// or no usable ticks, is `JOB.BAD_PARAMS`.
+pub struct ParityJob {
+    pub data_dir: PathBuf,
+}
+
+#[async_trait]
+impl Job for ParityJob {
+    fn kind(&self) -> &str {
+        "parity"
+    }
+
+    async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
+        let run_id = required_str(&params, "run")?;
+        let source = required_str(&params, "bot")?;
+
+        ctx.progress(0.2, "loading run");
+        let store = RunStore::new(&self.data_dir);
+        let run = load_run(&store, run_id)?;
+        let symbol = Symbol::new(&run.summary.symbol)?;
+        let tf: Timeframe = run.summary.timeframe.parse()?;
+
+        let rows = params.get("ticks").and_then(|v| v.as_array()).ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "JOB.BAD_PARAMS: 'ticks' must be an array of recorded ticks"
+            ))
+        })?;
+        let ticks = parse_tick_rows(rows, &symbol);
+        if ticks.is_empty() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "JOB.BAD_PARAMS: no usable ticks to replay"
+            )));
+        }
+
+        ctx.progress(0.5, "replaying");
+        // The venue is Coinbase, matching `quant paper` and the aggregator the
+        // run itself used — the point-in-time split lives in `ts_close`.
+        let end = ticks.last().expect("non-empty").ts;
+        let bars = crate::data::aggregate::aggregate(&ticks, tf, Venue::Coinbase, end);
+        let mut bot = crate::script::RhaiBot::compile("replay", source)?;
+        let replay = run_backtest(&bars, &mut bot, &BacktestConfig::default())?;
+
+        ctx.progress(0.9, "diffing decisions");
+        let report = run.verify_replay(&replay.decisions);
+        ctx.progress(1.0, "done");
+
+        let divergences: Vec<_> = report.divergences.iter().map(divergence_json).collect();
+        Ok(JobOutcome::done(json!({
+            "run": run.summary.id,
+            "identical": report.is_identical(),
+            "decisions": report.decisions,
+            "replayed_bars": bars.len(),
+            "divergences": divergences,
+        })))
+    }
+}
+
+/// Parse recorded tick rows — as `quant paper --record` writes them, with
+/// `price`/`size` as decimal strings — into `Tick`s. A row missing or with an
+/// unparseable field is skipped rather than aborting the replay.
+fn parse_tick_rows(rows: &[Value], symbol: &Symbol) -> Vec<crate::core::event::Tick> {
+    use crate::core::{Price, Quantity};
+    rows.iter()
+        .filter_map(|r| {
+            Some(crate::core::event::Tick {
+                ts: r.get("ts")?.as_str()?.parse().ok()?,
+                symbol: symbol.clone(),
+                price: Price(r.get("price")?.as_str()?.parse::<Decimal>().ok()?),
+                size: Quantity(r.get("size")?.as_str()?.parse::<Decimal>().ok()?),
+            })
+        })
+        .collect()
+}
+
+/// One decision-trace divergence as a JSON row. `recorded` is the run's target
+/// (what happened), `replay` the fresh replay's (what the code says should have).
+fn divergence_json(d: &crate::backtest::parity::Divergence) -> Value {
+    json!({
+        "index": d.index,
+        "at": d.at.map(|t| t.to_rfc3339()),
+        "recorded": d.live,
+        "replay": d.replay,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::{Price, Quantity};
     use crate::server::jobs::{build_job, JobState, Jobs};
+    use crate::server::runs::DecisionPoint;
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
     use std::time::Duration;
@@ -529,6 +628,140 @@ mod tests {
         let jobs = Jobs::new();
         let job = build_job("compare", dir.path().to_path_buf()).unwrap();
         let id = jobs.submit(job, json!({ "a": "nope", "b": "nope" }), "c2");
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Failed);
+        assert!(rec.error.unwrap().contains("JOB.BAD_PARAMS"));
+    }
+
+    // -- parity job ---------------------------------------------------------
+
+    /// A run carrying `decisions`, otherwise minimal.
+    fn run_with_decisions(id: &str, decisions: Vec<DecisionPoint>) -> RunArtifact {
+        use crate::server::runs::{RunKind, RunSummary};
+        RunArtifact {
+            summary: RunSummary {
+                id: id.into(),
+                kind: RunKind::Paper,
+                symbol: "BTC-USD".into(),
+                timeframe: "1h".into(),
+                created: Utc.timestamp_opt(1_000, 0).unwrap(),
+                ending_equity: 10_000.0,
+                total_return: 0.0,
+            },
+            metrics: json!({}),
+            equity: vec![],
+            fills: vec![],
+            decisions,
+            rejections: vec![],
+        }
+    }
+
+    /// Two ticks straddling an hour boundary, so the first `1h` bucket closes
+    /// (its `ts_close` is 2024-01-01T01:00:00Z) and the second is withheld.
+    fn tick_rows() -> Value {
+        let t1 = Utc.timestamp_opt(1_704_067_210, 0).unwrap().to_rfc3339(); // 00:00:10
+        let t2 = Utc.timestamp_opt(1_704_070_810, 0).unwrap().to_rfc3339(); // 01:00:10
+        json!([
+            { "ts": t1, "price": "100", "size": "1" },
+            { "ts": t2, "price": "101", "size": "1" },
+        ])
+    }
+
+    /// The bar close of that single closed bucket.
+    fn bar_close() -> DecisionPoint {
+        DecisionPoint {
+            ts: Utc.timestamp_opt(1_704_070_800, 0).unwrap(),
+            target: 0.5,
+        }
+    }
+
+    /// **The parity job when the replay matches** — a run whose recorded
+    /// decision equals what replaying its ticks through the bot produces
+    /// reconciles: no divergences.
+    #[tokio::test]
+    async fn parity_job_reports_identical_when_the_replay_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        RunStore::new(dir.path())
+            .write(&run_with_decisions("r1", vec![bar_close()]))
+            .unwrap();
+
+        let jobs = Jobs::new();
+        let job = build_job("parity", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            json!({ "run": "r1", "bot": "fn config() { #{ instrument: \"BTC-USD\", timeframe: \"1h\" } } fn on_bar(ctx) { 0.5 }", "ticks": tick_rows() }),
+            "p1",
+        );
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Succeeded, "{:?}", rec.error);
+        let r = rec.result.unwrap();
+        assert_eq!(r["identical"], true, "{r}");
+        assert_eq!(r["decisions"], 1);
+        assert_eq!(r["divergences"].as_array().unwrap().len(), 0);
+    }
+
+    /// **A divergence is flagged** — the run recorded a flat target where the
+    /// replay goes long, so the traces disagree at that bar.
+    #[tokio::test]
+    async fn parity_job_flags_a_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut flat = bar_close();
+        flat.target = 0.0; // the run stayed flat…
+        RunStore::new(dir.path())
+            .write(&run_with_decisions("r2", vec![flat]))
+            .unwrap();
+
+        let jobs = Jobs::new();
+        let job = build_job("parity", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            // …but replaying the ticks through this bot goes long.
+            json!({ "run": "r2", "bot": "fn config() { #{ instrument: \"BTC-USD\", timeframe: \"1h\" } } fn on_bar(ctx) { 0.5 }", "ticks": tick_rows() }),
+            "p2",
+        );
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Succeeded, "{:?}", rec.error);
+        let r = rec.result.unwrap();
+        assert_eq!(r["identical"], false);
+        let divs = r["divergences"].as_array().unwrap();
+        assert_eq!(divs.len(), 1);
+        assert_eq!(divs[0]["recorded"], 0.0);
+        assert_eq!(divs[0]["replay"], 0.5);
+    }
+
+    #[tokio::test]
+    async fn parity_job_rejects_a_missing_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Jobs::new();
+        let job = build_job("parity", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            json!({ "run": "nope", "bot": "fn on_bar(ctx){0.0}", "ticks": tick_rows() }),
+            "p3",
+        );
+
+        let rec = wait(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Failed);
+        assert!(rec.error.unwrap().contains("JOB.BAD_PARAMS"));
+    }
+
+    #[tokio::test]
+    async fn parity_job_rejects_empty_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        RunStore::new(dir.path())
+            .write(&run_with_decisions("r3", vec![]))
+            .unwrap();
+
+        let jobs = Jobs::new();
+        let job = build_job("parity", dir.path().to_path_buf()).unwrap();
+        let id = jobs.submit(
+            job,
+            json!({ "run": "r3", "bot": "fn on_bar(ctx){0.0}", "ticks": [] }),
+            "p4",
+        );
 
         let rec = wait(&jobs, &id).await;
         assert_eq!(rec.state, JobState::Failed);
