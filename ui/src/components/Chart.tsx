@@ -62,7 +62,7 @@ export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair 
       layout: {
         background: { type: ColorType.Solid, color: p['--bg'] },
         textColor: p['--text-dim'],
-        fontFamily: 'Inter, system-ui, sans-serif',
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
         panes: { separatorColor: p['--border'] },
       },
       grid: {

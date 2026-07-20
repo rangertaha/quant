@@ -700,8 +700,8 @@
   font-size: 15px;
 }
 .tb-icon.active {
-  background: var(--accent);
-  color: #fff;
+  background: var(--bg-3);
+  color: var(--accent);
 }
 .charttype-group {
   display: flex;
@@ -741,8 +741,8 @@
   color: var(--text);
 }
 .rrail-btn.active {
-  background: var(--accent);
-  color: #fff;
+  background: var(--bg-3);
+  color: var(--accent);
 }
 .rrail-btn.soon {
   opacity: 0.35;
@@ -772,8 +772,8 @@
   background: var(--border);
 }
 .rail-btn.active {
-  background: var(--accent);
-  color: #fff;
+  background: var(--bg-3);
+  color: var(--accent);
 }
 .rail-btn.soon {
   opacity: 0.4;
@@ -1341,6 +1341,6 @@
   color: var(--text);
 }
 .range-btn.active {
-  background: var(--accent);
-  color: #fff;
+  background: var(--bg-3);
+  color: var(--accent);
 }

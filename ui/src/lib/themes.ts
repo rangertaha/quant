@@ -32,9 +32,9 @@ export interface Theme {
 
 const TV_DARK: Palette = {
   '--bg': '#131722',
-  '--bg-2': '#1b1f2a',
+  '--bg-2': '#1e222d',
   '--bg-3': '#2a2e39',
-  '--panel': '#1b1f2a',
+  '--panel': '#1e222d',
   '--border': '#2a2e39',
   '--border-2': '#363a45',
   '--text': '#d1d4dc',
