@@ -9,7 +9,6 @@
 //! Partitioned by year so a backfill rewrites one file rather than the whole
 //! history, and so a range query touches only the years it needs.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,14 +16,20 @@ use arrow::array::{Array, ArrayRef, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use chrono::{Datelike, TimeZone, Utc};
+use futures_util::StreamExt;
+use object_store::local::LocalFileSystem;
+use object_store::path::Path as StorePath;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
+use url::Url;
 
 use crate::core::{Bar, Error, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue};
+use crate::data::Storage;
 
 /// A gap in an otherwise contiguous series.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,27 +54,115 @@ impl VerifyReport {
     }
 }
 
+/// The Parquet bar catalogue, backed by a pluggable [`object_store`] backend.
+///
+/// The on-disk layout (`<venue>/<symbol>/<tf>/<year>.parquet`) is preserved as an
+/// object-store key layout under `prefix`. The default backend is the local
+/// filesystem ([`Catalog::new`]); [`Catalog::with_storage`] adopts whatever the
+/// configured [`Storage`] selects (local, S3 or GCS).
 pub struct Catalog {
+    store: Arc<dyn ObjectStore>,
+    /// Key prefix the `<venue>/<symbol>/<tf>/<year>.parquet` layout hangs under.
+    /// For the local default this is the absolute data dir; for a store already
+    /// rooted at the data dir/bucket it is the (possibly empty) config prefix.
+    prefix: StorePath,
+    /// The object-store URL the `store` is registered at, for DataFusion
+    /// (`register_object_store`). e.g. `file:///`, `s3://bucket/`.
+    base_url: Url,
+    /// The local filesystem path this catalogue maps to, for callers that still
+    /// need a `Path` (the sibling `RunStore`, `--data-dir` display). Best-effort
+    /// for a non-local backend.
     root: PathBuf,
 }
 
 impl Catalog {
+    /// A catalogue over the local filesystem rooted at `dir` — the zero-config
+    /// default. Infallible and lazy: the directory is created on first write.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Catalog { root: root.into() }
+        let root = root.into();
+        // A scheme-rooted local store (keys are absolute paths from `/`), so the
+        // prefix carries the full absolute data dir. `std::path::absolute` needs
+        // no filesystem access, so this stays lazy like the old `std::fs` path.
+        let abs = std::path::absolute(&root).unwrap_or_else(|_| root.clone());
+        let prefix = StorePath::from_absolute_path(&abs).unwrap_or_default();
+        Catalog {
+            store: Arc::new(LocalFileSystem::new()),
+            prefix,
+            base_url: Url::parse("file:///").expect("valid file url"),
+            root,
+        }
+    }
+
+    /// A catalogue over the configured [`Storage`] backend (local default, or
+    /// S3/GCS). The layout keys hang under the storage's prefix.
+    pub fn with_storage(storage: &Storage) -> Self {
+        let base = storage.base_url();
+        if base.scheme() == "file" {
+            // `Storage::from_config` roots the local store AT the data dir
+            // (`new_with_prefix`), so keys are relative and the prefix is empty.
+            let root = base.to_file_path().unwrap_or_default();
+            Catalog {
+                store: storage.store(),
+                prefix: StorePath::default(),
+                base_url: base.clone(),
+                root,
+            }
+        } else {
+            // A cloud store is rooted at the bucket, so keys must carry the
+            // config prefix, which lives in the base URL's path.
+            let prefix = StorePath::from(base.path().trim_matches('/'));
+            Catalog {
+                store: storage.store(),
+                prefix,
+                base_url: base.clone(),
+                root: PathBuf::new(),
+            }
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    fn dir(&self, venue: Venue, symbol: &Symbol, tf: Timeframe) -> PathBuf {
-        self.root
+    /// The shared object store, for DataFusion registration.
+    pub fn store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.store)
+    }
+
+    /// The object-store URL the store is registered at (for DataFusion).
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    /// The object-store key prefix for one series directory.
+    fn dir(&self, venue: Venue, symbol: &Symbol, tf: Timeframe) -> StorePath {
+        self.prefix
+            .clone()
             .join(venue.as_str())
             .join(symbol.as_str())
             .join(tf.as_str())
     }
 
-    fn file(&self, venue: Venue, symbol: &Symbol, tf: Timeframe, year: i32) -> PathBuf {
+    /// The full object-store URL for one series directory (for DataFusion's
+    /// `register_parquet` / table registration).
+    pub fn series_url(&self, venue: Venue, symbol: &Symbol, tf: Timeframe) -> Result<Url> {
+        let dir = self.dir(venue, symbol, tf);
+        let mut url = self.base_url.clone();
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| Error::Other(anyhow::anyhow!("base url cannot be a base")))?;
+            segs.pop_if_empty();
+            for part in dir.parts() {
+                segs.push(part.as_ref());
+            }
+            // Trailing slash so DataFusion treats it as a directory of parquet.
+            segs.push("");
+        }
+        Ok(url)
+    }
+
+    fn file(&self, venue: Venue, symbol: &Symbol, tf: Timeframe, year: i32) -> StorePath {
         self.dir(venue, symbol, tf).join(format!("{year}.parquet"))
     }
 
@@ -79,7 +172,7 @@ impl Catalog {
     /// no-op, and overlapping ranges merge rather than duplicating. That is
     /// what lets `quant backfill` be run constantly without a "am I about to
     /// re-download two years?" decision.
-    pub fn write(&self, bars: &[Bar]) -> Result<usize> {
+    pub async fn write(&self, bars: &[Bar]) -> Result<usize> {
         if bars.is_empty() {
             return Ok(0);
         }
@@ -97,53 +190,54 @@ impl Catalog {
 
         let mut written = 0;
         for (year, incoming) in by_year {
-            let path = self.file(venue, &symbol, tf, year);
+            let key = self.file(venue, &symbol, tf, year);
             // INCOMING FIRST. `sort_by_key` is stable and `dedup_by_key` keeps
             // the FIRST of each run, so ordering the fresh bars ahead of the
             // stored ones is what makes a re-fetch replace rather than be
             // ignored. Reversed, a bar captured mid-formation would be frozen
             // into the catalogue permanently and no re-run would repair it.
             let mut merged = incoming;
-            merged.extend(self.read_file(&path)?);
+            merged.extend(self.read_file(&key).await?);
             merged.sort_by_key(|b| b.ts_open);
             merged.dedup_by_key(|b| b.ts_open);
 
-            fs::create_dir_all(path.parent().expect("file has a parent"))?;
-            self.write_file(&path, &merged)?;
+            // The object store creates any missing parent directories on put.
+            self.write_file(&key, &merged).await?;
             written += merged.len();
         }
         Ok(written)
     }
 
     /// Every stored bar for a symbol/timeframe, oldest first.
-    pub fn read(&self, venue: Venue, symbol: &Symbol, tf: Timeframe) -> Result<Vec<Bar>> {
+    pub async fn read(&self, venue: Venue, symbol: &Symbol, tf: Timeframe) -> Result<Vec<Bar>> {
         let dir = self.dir(venue, symbol, tf);
-        if !dir.exists() {
-            return Ok(Vec::new());
+        let mut keys: Vec<StorePath> = Vec::new();
+        let mut listing = self.store.list(Some(&dir));
+        while let Some(meta) = listing.next().await {
+            let meta = meta.map_err(|e| Error::Other(e.into()))?;
+            if meta.location.as_ref().ends_with(".parquet") {
+                keys.push(meta.location);
+            }
         }
-        let mut files: Vec<_> = fs::read_dir(&dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "parquet"))
-            .collect();
-        files.sort();
+        keys.sort();
 
         let mut out = Vec::new();
-        for path in files {
-            out.extend(self.read_file(&path)?);
+        for key in keys {
+            out.extend(self.read_file(&key).await?);
         }
         out.sort_by_key(|b| b.ts_open);
         Ok(out)
     }
 
     /// Only the bars falling inside `range`.
-    pub fn read_range(
+    pub async fn read_range(
         &self,
         venue: Venue,
         symbol: &Symbol,
         tf: Timeframe,
         range: TimeRange,
     ) -> Result<Vec<Bar>> {
-        let mut bars = self.read(venue, symbol, tf)?;
+        let mut bars = self.read(venue, symbol, tf).await?;
         bars.retain(|b| range.contains(b.ts_open));
         Ok(bars)
     }
@@ -152,14 +246,14 @@ impl Catalog {
     ///
     /// This is what makes backfill incremental: only these are fetched, so
     /// re-running costs one cheap local read rather than a re-download.
-    pub fn missing_ranges(
+    pub async fn missing_ranges(
         &self,
         venue: Venue,
         symbol: &Symbol,
         tf: Timeframe,
         want: TimeRange,
     ) -> Result<Vec<TimeRange>> {
-        let have = self.read_range(venue, symbol, tf, want)?;
+        let have = self.read_range(venue, symbol, tf, want).await?;
         if have.is_empty() {
             return Ok(vec![want]);
         }
@@ -181,8 +275,13 @@ impl Catalog {
     }
 
     /// Check stored bars for gaps, duplicates and malformed rows.
-    pub fn verify(&self, venue: Venue, symbol: &Symbol, tf: Timeframe) -> Result<VerifyReport> {
-        let bars = self.read(venue, symbol, tf)?;
+    pub async fn verify(
+        &self,
+        venue: Venue,
+        symbol: &Symbol,
+        tf: Timeframe,
+    ) -> Result<VerifyReport> {
+        let bars = self.read(venue, symbol, tf).await?;
         let mut report = VerifyReport {
             bars: bars.len(),
             ..Default::default()
@@ -206,26 +305,41 @@ impl Catalog {
         Ok(report)
     }
 
-    /// Every (venue, symbol, timeframe) series present on disk.
-    pub fn series(&self) -> Result<Vec<(Venue, Symbol, Timeframe)>> {
+    /// Every (venue, symbol, timeframe) series present in the store.
+    pub async fn series(&self) -> Result<Vec<(Venue, Symbol, Timeframe)>> {
+        // Enumerate every stored object under the layout prefix and recover the
+        // `<venue>/<symbol>/<tf>` segments from each key. The same key may recur
+        // across year files, so dedupe as we go.
+        let plen = self.prefix.parts().count();
+        let mut seen: std::collections::HashSet<(String, String, String)> = Default::default();
         let mut out = Vec::new();
-        if !self.root.exists() {
-            return Ok(out);
-        }
-        for venue_dir in read_subdirs(&self.root)? {
-            let Ok(venue) = dir_name(&venue_dir).parse::<Venue>() else {
+
+        let mut listing = self.store.list(Some(&self.prefix));
+        while let Some(meta) = listing.next().await {
+            let meta = meta.map_err(|e| Error::Other(e.into()))?;
+            let parts: Vec<String> = meta
+                .location
+                .parts()
+                .map(|p| p.as_ref().to_string())
+                .collect();
+            // Need venue/symbol/tf plus a file: at least plen + 4 segments.
+            if parts.len() < plen + 4 {
+                continue;
+            }
+            let (Ok(venue), Some(sym), Ok(tf)) = (
+                parts[plen].parse::<Venue>(),
+                Symbol::new(&parts[plen + 1]).ok(),
+                parts[plen + 2].parse::<Timeframe>(),
+            ) else {
                 continue;
             };
-            for sym_dir in read_subdirs(&venue_dir)? {
-                let Ok(symbol) = Symbol::new(dir_name(&sym_dir)) else {
-                    continue;
-                };
-                for tf_dir in read_subdirs(&sym_dir)? {
-                    let Ok(tf) = dir_name(&tf_dir).parse::<Timeframe>() else {
-                        continue;
-                    };
-                    out.push((venue, symbol.clone(), tf));
-                }
+            let key = (
+                parts[plen].clone(),
+                parts[plen + 1].clone(),
+                parts[plen + 2].clone(),
+            );
+            if seen.insert(key) {
+                out.push((venue, sym, tf));
             }
         }
         out.sort_by(|a, b| {
@@ -236,12 +350,15 @@ impl Catalog {
 
     // -- parquet i/o --------------------------------------------------------
 
-    fn read_file(&self, path: &Path) -> Result<Vec<Bar>> {
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let file = fs::File::open(path)?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+    async fn read_file(&self, key: &StorePath) -> Result<Vec<Bar>> {
+        let got = match self.store.get(key).await {
+            Ok(got) => got,
+            Err(object_store::Error::NotFound { .. }) => return Ok(Vec::new()),
+            Err(e) => return Err(Error::Other(e.into())),
+        };
+        let bytes = got.bytes().await.map_err(|e| Error::Other(e.into()))?;
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
             .map_err(|e| Error::Other(e.into()))?
             .build()
             .map_err(|e| Error::Other(e.into()))?;
@@ -254,32 +371,23 @@ impl Catalog {
         Ok(bars)
     }
 
-    fn write_file(&self, path: &Path, bars: &[Bar]) -> Result<()> {
+    async fn write_file(&self, key: &StorePath, bars: &[Bar]) -> Result<()> {
         let batch = bars_to_batch(bars)?;
-        let file = fs::File::create(path)?;
+        let mut buf: Vec<u8> = Vec::new();
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .build();
-        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))
             .map_err(|e| Error::Other(e.into()))?;
         writer.write(&batch).map_err(|e| Error::Other(e.into()))?;
         writer.close().map_err(|e| Error::Other(e.into()))?;
+
+        self.store
+            .put(key, PutPayload::from_bytes(buf.into()))
+            .await
+            .map_err(|e| Error::Other(e.into()))?;
         Ok(())
     }
-}
-
-fn dir_name(p: &Path) -> String {
-    p.file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn read_subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
-    Ok(fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect())
 }
 
 fn schema() -> SchemaRef {
@@ -418,14 +526,14 @@ mod tests {
     const T0: i64 = 1_704_117_600; // 2024-01-01T14:00:00Z
     const H: i64 = 3_600;
 
-    #[test]
-    fn round_trips_through_parquet() {
+    #[tokio::test]
+    async fn round_trips_through_parquet() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         let bars: Vec<Bar> = (0..5).map(|i| bar_at(T0 + i * H)).collect();
 
-        cat.write(&bars).unwrap();
-        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).unwrap();
+        cat.write(&bars).await.unwrap();
+        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
 
         assert_eq!(read, bars, "bars must survive the round trip unchanged");
         assert_eq!(
@@ -435,36 +543,36 @@ mod tests {
     }
 
     /// The property that makes `quant backfill` safe to run constantly.
-    #[test]
-    fn writing_is_idempotent() {
+    #[tokio::test]
+    async fn writing_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         let bars: Vec<Bar> = (0..5).map(|i| bar_at(T0 + i * H)).collect();
 
-        cat.write(&bars).unwrap();
-        cat.write(&bars).unwrap();
-        cat.write(&bars).unwrap();
+        cat.write(&bars).await.unwrap();
+        cat.write(&bars).await.unwrap();
+        cat.write(&bars).await.unwrap();
 
-        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).unwrap();
+        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
         assert_eq!(read.len(), 5, "re-writing the same bars must not duplicate");
     }
 
     /// A re-fetch must REPLACE a stored bar, not be silently ignored. A bar
     /// captured mid-formation is otherwise frozen forever.
-    #[test]
-    fn a_refetch_corrects_a_stored_bar() {
+    #[tokio::test]
+    async fn a_refetch_corrects_a_stored_bar() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
 
         let mut early = bar_at(T0);
         early.close = Price(dec!(100));
-        cat.write(&[early]).unwrap();
+        cat.write(&[early]).await.unwrap();
 
         let mut corrected = bar_at(T0);
         corrected.close = Price(dec!(105));
-        cat.write(&[corrected]).unwrap();
+        cat.write(&[corrected]).await.unwrap();
 
-        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).unwrap();
+        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
         assert_eq!(read.len(), 1, "still one bar");
         assert_eq!(
             read[0].close,
@@ -473,37 +581,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn overlapping_writes_merge() {
+    #[tokio::test]
+    async fn overlapping_writes_merge() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         cat.write(&(0..5).map(|i| bar_at(T0 + i * H)).collect::<Vec<_>>())
-            .unwrap();
+            .await.unwrap();
         cat.write(&(3..8).map(|i| bar_at(T0 + i * H)).collect::<Vec<_>>())
-            .unwrap();
+            .await.unwrap();
 
-        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).unwrap();
+        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
         assert_eq!(read.len(), 8, "overlap merges rather than duplicating");
     }
 
-    #[test]
-    fn missing_ranges_on_an_empty_catalogue_is_the_whole_range() {
+    #[tokio::test]
+    async fn missing_ranges_on_an_empty_catalogue_is_the_whole_range() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         let want = range(T0, T0 + 5 * H);
 
         let missing = cat
             .missing_ranges(Venue::Coinbase, &sym(), Timeframe::H1, want)
-            .unwrap();
+            .await.unwrap();
         assert_eq!(missing, vec![want]);
     }
 
-    #[test]
-    fn a_fully_stored_range_has_nothing_missing() {
+    #[tokio::test]
+    async fn a_fully_stored_range_has_nothing_missing() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         cat.write(&(0..5).map(|i| bar_at(T0 + i * H)).collect::<Vec<_>>())
-            .unwrap();
+            .await.unwrap();
 
         let missing = cat
             .missing_ranges(
@@ -512,12 +620,12 @@ mod tests {
                 Timeframe::H1,
                 range(T0, T0 + 5 * H),
             )
-            .unwrap();
+            .await.unwrap();
         assert!(missing.is_empty(), "nothing to fetch, got {missing:?}");
     }
 
-    #[test]
-    fn a_hole_in_the_middle_is_reported_as_missing() {
+    #[tokio::test]
+    async fn a_hole_in_the_middle_is_reported_as_missing() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         // present: 0, 1, 4   missing: 2, 3
@@ -527,7 +635,7 @@ mod tests {
                 .map(|i| bar_at(T0 + i * H))
                 .collect::<Vec<_>>(),
         )
-        .unwrap();
+        .await.unwrap();
 
         let missing = cat
             .missing_ranges(
@@ -536,14 +644,14 @@ mod tests {
                 Timeframe::H1,
                 range(T0, T0 + 5 * H),
             )
-            .unwrap();
+            .await.unwrap();
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].start.timestamp(), T0 + 2 * H);
         assert_eq!(missing[0].end.timestamp(), T0 + 4 * H);
     }
 
-    #[test]
-    fn verify_finds_gaps() {
+    #[tokio::test]
+    async fn verify_finds_gaps() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         cat.write(
@@ -552,51 +660,52 @@ mod tests {
                 .map(|i| bar_at(T0 + i * H))
                 .collect::<Vec<_>>(),
         )
-        .unwrap();
+        .await.unwrap();
 
-        let report = cat.verify(Venue::Coinbase, &sym(), Timeframe::H1).unwrap();
+        let report = cat.verify(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
         assert!(!report.is_clean());
         assert_eq!(report.gaps.len(), 1);
         assert_eq!(report.gaps[0].missing_bars, 2);
         assert_eq!(report.duplicates, 0);
     }
 
-    #[test]
-    fn verify_is_clean_on_a_contiguous_series() {
+    #[tokio::test]
+    async fn verify_is_clean_on_a_contiguous_series() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         cat.write(&(0..24).map(|i| bar_at(T0 + i * H)).collect::<Vec<_>>())
-            .unwrap();
+            .await.unwrap();
 
-        let report = cat.verify(Venue::Coinbase, &sym(), Timeframe::H1).unwrap();
+        let report = cat.verify(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
         assert!(report.is_clean(), "{report:?}");
         assert_eq!(report.bars, 24);
     }
 
-    #[test]
-    fn bars_spanning_a_year_boundary_split_across_files() {
+    #[tokio::test]
+    async fn bars_spanning_a_year_boundary_split_across_files() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         // 2023-12-29T23:00Z and 2023-12-30T00:00Z are both 2023; use a real
         // boundary: 2023-12-31T23:00Z -> 2024-01-01T00:00Z
         cat.write(&[bar_at(1_703_984_400), bar_at(1_703_988_000)])
-            .unwrap();
+            .await.unwrap();
 
         assert_eq!(
             cat.read(Venue::Coinbase, &sym(), Timeframe::H1)
+                .await
                 .unwrap()
                 .len(),
             2
         );
     }
 
-    #[test]
-    fn series_lists_what_is_on_disk() {
+    #[tokio::test]
+    async fn series_lists_what_is_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
-        cat.write(&[bar_at(T0)]).unwrap();
+        cat.write(&[bar_at(T0)]).await.unwrap();
 
-        let series = cat.series().unwrap();
+        let series = cat.series().await.unwrap();
         assert_eq!(series.len(), 1);
         assert_eq!(series[0].0, Venue::Coinbase);
         assert_eq!(series[0].1.as_str(), "BTC-USD");

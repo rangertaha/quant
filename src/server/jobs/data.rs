@@ -159,7 +159,7 @@ impl Job for VerifyJob {
 
         ctx.progress(0.1, "reading catalogue");
         let catalog = Catalog::new(&self.data_dir);
-        let report = catalog.verify(venue, &symbol, tf)?;
+        let report = catalog.verify(venue, &symbol, tf).await?;
         ctx.progress(1.0, "verified");
 
         Ok(JobOutcome::done(json!({
@@ -214,7 +214,7 @@ impl Job for BackfillJob {
         let range = TimeRange::new(from, to)?;
 
         let catalog = Catalog::new(&self.data_dir);
-        let missing = catalog.missing_ranges(venue, &symbol, tf, range)?;
+        let missing = catalog.missing_ranges(venue, &symbol, tf, range).await?;
         if missing.is_empty() {
             ctx.progress(1.0, "already complete");
             return Ok(JobOutcome::done(json!({
@@ -237,12 +237,12 @@ impl Job for BackfillJob {
             let bars = source.candles(&symbol, tf, *r).await?;
             if !bars.is_empty() {
                 fetched += bars.len();
-                catalog.write(&bars)?;
+                catalog.write(&bars).await?;
             }
         }
 
         ctx.progress(0.95, "verifying");
-        let report = catalog.verify(venue, &symbol, tf)?;
+        let report = catalog.verify(venue, &symbol, tf).await?;
         let value = json!({
             "venue": venue.as_str(),
             "symbol": symbol.as_str(),
@@ -317,7 +317,7 @@ impl Job for ReconcileJob {
 
         ctx.progress(0.1, "reading catalogue");
         let catalog = Catalog::new(&self.data_dir);
-        let mut stored = catalog.read(venue, &symbol, tf)?;
+        let mut stored = catalog.read(venue, &symbol, tf).await?;
         stored.retain(|b| range.contains(b.ts_open));
 
         ctx.progress(0.4, "re-fetching from venue");
@@ -472,7 +472,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let catalog = Catalog::new(dir.path());
         let bars: Vec<_> = (0..24).map(|i| bar_at(1_704_117_600 + i * 3600)).collect();
-        catalog.write(&bars).unwrap();
+        catalog.write(&bars).await.unwrap();
 
         let jobs = Jobs::new();
         let job = build_job("verify", dir.path().to_path_buf()).unwrap();
@@ -497,6 +497,7 @@ mod tests {
                     .map(|i| bar_at(1_704_117_600 + i * 3600))
                     .collect::<Vec<_>>(),
             )
+            .await
             .unwrap();
 
         let jobs = Jobs::new();
@@ -536,7 +537,7 @@ mod tests {
             .unwrap()
             .timestamp();
         let bars: Vec<_> = (0..24).map(|i| bar_at(start + i * 3600)).collect();
-        catalog.write(&bars).unwrap();
+        catalog.write(&bars).await.unwrap();
 
         let jobs = Jobs::new();
         let job = build_job("backfill", dir.path().to_path_buf()).unwrap();

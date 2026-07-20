@@ -17,20 +17,21 @@ pub struct Query {
 
 impl Query {
     /// Register one series as the table `bars`.
+    ///
+    /// Reads through the catalogue's object store, so a query works for any
+    /// configured backend (local default, S3, GCS): the store is registered on
+    /// the `SessionContext` and the series is registered by its object-store URL.
     pub async fn open(
         catalog: &Catalog,
         venue: Venue,
         symbol: &Symbol,
         tf: Timeframe,
     ) -> Result<Self> {
-        let dir = catalog
-            .root()
-            .join(venue.as_str())
-            .join(symbol.as_str())
-            .join(tf.as_str());
+        let url = catalog.series_url(venue, symbol, tf)?;
         let ctx = SessionContext::new();
         register_indicators(&ctx);
-        ctx.register_parquet("bars", dir.to_string_lossy().as_ref(), Default::default())
+        ctx.register_object_store(catalog.base_url(), catalog.store());
+        ctx.register_parquet("bars", url.as_str(), Default::default())
             .await
             .map_err(|e| Error::Other(e.into()))?;
         Ok(Query { ctx })
@@ -114,7 +115,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         let series = bars(300);
-        cat.write(&series).unwrap();
+        cat.write(&series).await.unwrap();
 
         let q = Query::open(
             &cat,
@@ -167,7 +168,7 @@ mod tests {
     async fn both_registered_indicators_are_callable_from_sql() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
-        cat.write(&bars(120)).unwrap();
+        cat.write(&bars(120)).await.unwrap();
         let q = Query::open(
             &cat,
             Venue::Coinbase,

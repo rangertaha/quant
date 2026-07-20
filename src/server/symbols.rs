@@ -30,9 +30,9 @@ pub struct SymbolEntry {
 /// Collapses the catalogue's per-timeframe series into one row per
 /// `(symbol, venue)`, gathering the timeframes each has. Rows are ordered by
 /// symbol then venue, so the listing is stable.
-pub fn catalogue(catalog: &Catalog, venue: Option<Venue>) -> Result<Vec<SymbolEntry>> {
+pub async fn catalogue(catalog: &Catalog, venue: Option<Venue>) -> Result<Vec<SymbolEntry>> {
     let mut by_key: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for (v, sym, tf) in catalog.series()? {
+    for (v, sym, tf) in catalog.series().await? {
         if let Some(want) = venue {
             if v != want {
                 continue;
@@ -64,13 +64,13 @@ pub fn catalogue(catalog: &Catalog, venue: Option<Venue>) -> Result<Vec<SymbolEn
 /// instruments whose symbol contains it, ranked exact < prefix < substring, then
 /// by match position, then shortest symbol — the intuitive order for a
 /// type-ahead.
-pub fn search(
+pub async fn search(
     catalog: &Catalog,
     query: &str,
     venue: Option<Venue>,
     limit: usize,
 ) -> Result<Vec<SymbolEntry>> {
-    let entries = catalogue(catalog, venue)?;
+    let entries = catalogue(catalog, venue).await?;
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         let mut entries = entries;
@@ -124,24 +124,28 @@ mod tests {
         )
     }
 
-    fn seeded() -> (tempfile::TempDir, Catalog) {
+    async fn seeded() -> (tempfile::TempDir, Catalog) {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         cat.write(&[bar(Venue::Coinbase, "BTC-USD", Timeframe::H1)])
+            .await
             .unwrap();
         cat.write(&[bar(Venue::Coinbase, "BTC-USD", Timeframe::M1)])
+            .await
             .unwrap();
         cat.write(&[bar(Venue::Coinbase, "ETH-USD", Timeframe::H1)])
+            .await
             .unwrap();
         cat.write(&[bar(Venue::Kraken, "BTC-USD", Timeframe::H1)])
+            .await
             .unwrap();
         (dir, cat)
     }
 
-    #[test]
-    fn catalogue_collapses_timeframes_per_instrument() {
-        let (_dir, cat) = seeded();
-        let all = catalogue(&cat, None).unwrap();
+    #[tokio::test]
+    async fn catalogue_collapses_timeframes_per_instrument() {
+        let (_dir, cat) = seeded().await;
+        let all = catalogue(&cat, None).await.unwrap();
         // BTC-USD@coinbase, BTC-USD@kraken, ETH-USD@coinbase
         assert_eq!(all.len(), 3);
         let btc_cb = all
@@ -151,40 +155,42 @@ mod tests {
         assert_eq!(btc_cb.timeframes, vec!["1m", "1h"]);
     }
 
-    #[test]
-    fn catalogue_filters_by_venue() {
-        let (_dir, cat) = seeded();
-        let kraken = catalogue(&cat, Some(Venue::Kraken)).unwrap();
+    #[tokio::test]
+    async fn catalogue_filters_by_venue() {
+        let (_dir, cat) = seeded().await;
+        let kraken = catalogue(&cat, Some(Venue::Kraken)).await.unwrap();
         assert_eq!(kraken.len(), 1);
         assert_eq!(kraken[0].symbol, "BTC-USD");
         assert_eq!(kraken[0].venue, "kraken");
     }
 
-    #[test]
-    fn search_is_case_insensitive_substring() {
-        let (_dir, cat) = seeded();
-        let hits = search(&cat, "btc", None, 50).unwrap();
+    #[tokio::test]
+    async fn search_is_case_insensitive_substring() {
+        let (_dir, cat) = seeded().await;
+        let hits = search(&cat, "btc", None, 50).await.unwrap();
         assert!(hits.iter().all(|e| e.symbol.contains("BTC")));
         assert_eq!(hits.len(), 2, "BTC on two venues");
     }
 
-    #[test]
-    fn search_ranks_prefix_before_interior_match() {
+    #[tokio::test]
+    async fn search_ranks_prefix_before_interior_match() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         cat.write(&[bar(Venue::Coinbase, "ETH-USD", Timeframe::H1)])
+            .await
             .unwrap();
         cat.write(&[bar(Venue::Coinbase, "USDC-USD", Timeframe::H1)])
+            .await
             .unwrap();
-        let hits = search(&cat, "usd", None, 50).unwrap();
+        let hits = search(&cat, "usd", None, 50).await.unwrap();
         // USDC-USD starts with "usd" (prefix), ETH-USD only contains it.
         assert_eq!(hits[0].symbol, "USDC-USD");
     }
 
-    #[test]
-    fn empty_query_returns_capped_catalogue() {
-        let (_dir, cat) = seeded();
-        let hits = search(&cat, "  ", None, 2).unwrap();
+    #[tokio::test]
+    async fn empty_query_returns_capped_catalogue() {
+        let (_dir, cat) = seeded().await;
+        let hits = search(&cat, "  ", None, 2).await.unwrap();
         assert_eq!(hits.len(), 2, "empty query is capped at limit");
     }
 }

@@ -40,14 +40,14 @@ use crate::plugins::strategy::{SmaCross, Strategy};
 /// input yields the same run whichever surface asked for it. An empty result is
 /// `JOB.NO_DATA`, not an empty backtest, so a caller does not read a flat equity
 /// curve as a strategy that never traded.
-fn load_bars(
+async fn load_bars(
     catalog: &Catalog,
     venue: Venue,
     symbol: &Symbol,
     tf: Timeframe,
     params: &Value,
 ) -> Result<Vec<Bar>> {
-    let mut bars = catalog.read(venue, symbol, tf)?;
+    let mut bars = catalog.read(venue, symbol, tf).await?;
     if let Some(from) = params.get("from").and_then(|v| v.as_str()) {
         let to = match params.get("to").and_then(|v| v.as_str()) {
             Some(t) => parse_date(t)?,
@@ -201,7 +201,7 @@ impl Job for BacktestJob {
 
         ctx.progress(0.1, "reading catalogue");
         let catalog = Catalog::new(&self.data_dir);
-        let bars = load_bars(&catalog, venue, &symbol, tf, &params)?;
+        let bars = load_bars(&catalog, venue, &symbol, tf, &params).await?;
         let config = build_config(&params);
 
         // Build the strategy before reporting progress so a bad script or bad
@@ -332,7 +332,7 @@ impl Job for SweepJob {
 
         ctx.progress(0.05, "reading catalogue");
         let catalog = Catalog::new(&self.data_dir);
-        let bars = load_bars(&catalog, venue, &symbol, tf, &params)?;
+        let bars = load_bars(&catalog, venue, &symbol, tf, &params).await?;
         let config = build_config(&params);
 
         let fasts = parse_grid(&params, "fast")?;
@@ -663,7 +663,7 @@ mod tests {
     }
 
     /// A catalogue with a sine-wave price so the SMA cross actually trades.
-    fn seeded_catalog() -> (tempfile::TempDir, Catalog) {
+    async fn seeded_catalog() -> (tempfile::TempDir, Catalog) {
         let dir = tempfile::tempdir().unwrap();
         let catalog = Catalog::new(dir.path());
         let start = Utc
@@ -673,7 +673,7 @@ mod tests {
         let bars: Vec<Bar> = (0..300)
             .map(|i| bar_at(start + i * 3600, 100.0 + (i as f64 / 8.0).sin() * 20.0))
             .collect();
-        catalog.write(&bars).unwrap();
+        catalog.write(&bars).await.unwrap();
         (dir, catalog)
     }
 
@@ -902,7 +902,7 @@ mod tests {
     /// strategy replays stored bars and reports its metrics.
     #[tokio::test]
     async fn backtest_job_runs_the_builtin_strategy() {
-        let (dir, _) = seeded_catalog();
+        let (dir, _) = seeded_catalog().await;
         let jobs = Jobs::new();
         let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
         let id = jobs.submit(
@@ -931,7 +931,7 @@ mod tests {
     /// no file needed.
     #[tokio::test]
     async fn backtest_job_runs_an_inline_bot() {
-        let (dir, _) = seeded_catalog();
+        let (dir, _) = seeded_catalog().await;
         let jobs = Jobs::new();
         let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
         // Minimal always-flat bot: valid source, deterministic.
@@ -948,7 +948,7 @@ mod tests {
     /// must reject it cleanly as a failure, not strand itself in RUNNING.
     #[tokio::test]
     async fn backtest_job_rejects_fast_not_less_than_slow() {
-        let (dir, _) = seeded_catalog();
+        let (dir, _) = seeded_catalog().await;
         let jobs = Jobs::new();
         let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
         let id = jobs.submit(
@@ -979,7 +979,7 @@ mod tests {
     /// valid `fast < slow` pairs.
     #[tokio::test]
     async fn sweep_job_ranks_the_grid_best_first() {
-        let (dir, _) = seeded_catalog();
+        let (dir, _) = seeded_catalog().await;
         let jobs = Jobs::new();
         let job = build_job("sweep", dir.path().to_path_buf()).unwrap();
         let id = jobs.submit(
@@ -1007,7 +1007,7 @@ mod tests {
     /// A grid whose every pair has `fast >= slow` has nothing to evaluate.
     #[tokio::test]
     async fn sweep_job_rejects_a_grid_with_no_valid_pair() {
-        let (dir, _) = seeded_catalog();
+        let (dir, _) = seeded_catalog().await;
         let jobs = Jobs::new();
         let job = build_job("sweep", dir.path().to_path_buf()).unwrap();
         let id = jobs.submit(

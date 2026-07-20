@@ -369,8 +369,8 @@ async fn run() -> Result<()> {
                 from,
                 to,
             } => backfill(&catalog, &symbol, &tf, &venue, &from, to.as_deref()).await,
-            Backfill::Status => status(&catalog),
-            Backfill::Verify => verify(&catalog),
+            Backfill::Status => status(&catalog).await,
+            Backfill::Verify => verify(&catalog).await,
             Backfill::Bars {
                 symbol,
                 tf,
@@ -446,7 +446,8 @@ async fn run() -> Result<()> {
             cash,
             fee_bps,
             slippage_bps,
-        ),
+        )
+        .await,
         Command::Compare {
             a,
             b,
@@ -1176,7 +1177,7 @@ fn load_run(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn backtest(
+async fn backtest(
     catalog: &Catalog,
     symbol: &str,
     tf: &str,
@@ -1197,7 +1198,7 @@ fn backtest(
     let symbol = Symbol::new(symbol)?;
     let tf: Timeframe = tf.parse()?;
 
-    let mut bars = catalog.read(Venue::Coinbase, &symbol, tf)?;
+    let mut bars = catalog.read(Venue::Coinbase, &symbol, tf).await?;
     if let (Some(f), t) = (from, to) {
         let range = TimeRange::new(
             parse_date(f)?,
@@ -1357,7 +1358,7 @@ async fn backfill(
     )?;
 
     // Only fetch what is missing. Re-running is cheap by construction.
-    let missing = catalog.missing_ranges(venue, &symbol, tf, range)?;
+    let missing = catalog.missing_ranges(venue, &symbol, tf, range).await?;
     if missing.is_empty() {
         println!("  {symbol} {tf}  already complete for that range — nothing to fetch");
         return Ok(());
@@ -1382,7 +1383,7 @@ async fn backfill(
             continue;
         }
         written += bars.len();
-        catalog.write(&bars)?;
+        catalog.write(&bars).await?;
         println!(
             "    {} .. {}  {} bars",
             r.start.format("%Y-%m-%d"),
@@ -1391,7 +1392,7 @@ async fn backfill(
         );
     }
 
-    let report = catalog.verify(venue, &symbol, tf)?;
+    let report = catalog.verify(venue, &symbol, tf).await?;
     println!(
         "\n  ✓ {written} bars written · {} stored total",
         report.bars
@@ -1405,8 +1406,8 @@ async fn backfill(
     Ok(())
 }
 
-fn status(catalog: &Catalog) -> Result<()> {
-    let series = catalog.series()?;
+async fn status(catalog: &Catalog) -> Result<()> {
+    let series = catalog.series().await?;
     if series.is_empty() {
         println!("  no data yet — try `quant backfill run BTC-USD --from 2024-01-01`");
         return Ok(());
@@ -1418,8 +1419,8 @@ fn status(catalog: &Catalog) -> Result<()> {
         "VENUE", "SYMBOL", "TF", "BARS", "RANGE"
     );
     for (venue, symbol, tf) in series {
-        let bars = catalog.read(venue, &symbol, tf)?;
-        let report = catalog.verify(venue, &symbol, tf)?;
+        let bars = catalog.read(venue, &symbol, tf).await?;
+        let report = catalog.verify(venue, &symbol, tf).await?;
         let range = match (bars.first(), bars.last()) {
             (Some(a), Some(b)) => format!(
                 "{} .. {}",
@@ -1445,8 +1446,8 @@ fn status(catalog: &Catalog) -> Result<()> {
     Ok(())
 }
 
-fn verify(catalog: &Catalog) -> Result<()> {
-    let series = catalog.series()?;
+async fn verify(catalog: &Catalog) -> Result<()> {
+    let series = catalog.series().await?;
     if series.is_empty() {
         println!("  no data to verify");
         return Ok(());
@@ -1454,7 +1455,7 @@ fn verify(catalog: &Catalog) -> Result<()> {
 
     let mut clean = true;
     for (venue, symbol, tf) in series {
-        let report = catalog.verify(venue, &symbol, tf)?;
+        let report = catalog.verify(venue, &symbol, tf).await?;
         if report.is_clean() {
             println!("  ✓ {venue} {symbol} {tf}  {} bars", report.bars);
             continue;

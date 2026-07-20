@@ -346,7 +346,8 @@ async fn get_bars(
         venue,
         q.from.as_deref(),
         q.to.as_deref(),
-    )?;
+    )
+    .await?;
 
     use rust_decimal::prelude::ToPrimitive;
     let candles: Vec<_> = bars
@@ -376,7 +377,7 @@ async fn get_bars(
 /// window. Shared by `/bars` and `/indicators/{kind}` so both read the identical
 /// series — an indicator can never be computed over different bars than the chart
 /// draws. A bad date is a client error; a read failure is internal.
-fn load_bars_windowed(
+async fn load_bars_windowed(
     state: &Shared,
     symbol: &crate::core::Symbol,
     tf: crate::core::Timeframe,
@@ -384,8 +385,8 @@ fn load_bars_windowed(
     from: Option<&str>,
     to: Option<&str>,
 ) -> std::result::Result<Vec<crate::core::Bar>, ApiError> {
-    let catalog = crate::data::Catalog::new(&state.data_dir);
-    let mut bars = catalog.read(venue, symbol, tf).map_err(internal)?;
+    let catalog = crate::data::Catalog::with_storage(&state.storage);
+    let mut bars = catalog.read(venue, symbol, tf).await.map_err(internal)?;
     if let Some(from) = from {
         let from = parse_day(from).map_err(bad_request)?;
         bars.retain(|b| b.ts_open >= from);
@@ -416,8 +417,10 @@ async fn list_symbols(
         Some(v) => Some(v.parse::<crate::core::Venue>().map_err(bad_request)?),
         None => None,
     };
-    let catalog = crate::data::Catalog::new(&state.data_dir);
-    let symbols = crate::server::symbols::catalogue(&catalog, venue).map_err(internal)?;
+    let catalog = crate::data::Catalog::with_storage(&state.storage);
+    let symbols = crate::server::symbols::catalogue(&catalog, venue)
+        .await
+        .map_err(internal)?;
     Ok(Json(json!({ "symbols": symbols })))
 }
 
@@ -444,9 +447,10 @@ async fn search_symbols(
         None => None,
     };
     let limit = q.limit.unwrap_or(50).clamp(1, 50);
-    let catalog = crate::data::Catalog::new(&state.data_dir);
-    let results =
-        crate::server::symbols::search(&catalog, &q.query, venue, limit).map_err(internal)?;
+    let catalog = crate::data::Catalog::with_storage(&state.storage);
+    let results = crate::server::symbols::search(&catalog, &q.query, venue, limit)
+        .await
+        .map_err(internal)?;
     Ok(Json(json!({ "results": results })))
 }
 
@@ -520,7 +524,8 @@ async fn compute_indicator(
         venue,
         q.from.as_deref(),
         q.to.as_deref(),
-    )?;
+    )
+    .await?;
 
     use rust_decimal::prelude::ToPrimitive;
     let mut ind = builder(period);
@@ -1292,7 +1297,7 @@ mod tests {
                 )
             })
             .collect();
-        catalog.write(&bars).unwrap();
+        catalog.write(&bars).await.unwrap();
 
         let s = Arc::new(AppState {
             supervisor: Arc::new(Mutex::new(Supervisor::new(Decimal::from(100_000)))),
@@ -1613,7 +1618,7 @@ mod tests {
                 )
             })
             .collect();
-        catalog.write(&bars).unwrap();
+        catalog.write(&bars).await.unwrap();
 
         let s = state_in(dir.path());
         let body = get_bars(
@@ -1952,7 +1957,7 @@ mod tests {
                 )
             })
             .collect();
-        catalog.write(&bars).unwrap();
+        catalog.write(&bars).await.unwrap();
 
         let body = compute_indicator(
             State(state_in(dir.path())),
