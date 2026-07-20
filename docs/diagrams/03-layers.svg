@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" role="img" aria-label="Dependency layers: cli/server to engine/script to store/data/plugins to core; dependencies point inward.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#ffffff}
+      .box{fill:#f2f5f9;stroke:#d5dbe4;stroke-width:1.5}
+      .core{fill:#eaf1f8;stroke:#9dbfe0;stroke-width:1.5}
+      .band{fill:#f7f9fb;stroke:#e6ebf1;stroke-width:1}
+      .name{fill:#1b2330;font-size:14px;font-weight:600}
+      .sub{fill:#5b6675;font-size:10.5px}
+      .eyebrow{fill:#3b6ea5;font-size:11px;font-weight:700;letter-spacing:1.2px}
+      .title{fill:#1b2330;font-size:21px;font-weight:700}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .flow{fill:#3b6ea5;font-size:10.5px;font-weight:600}
+      .layerlbl{fill:#8792a2;font-size:10px;font-weight:700;letter-spacing:1px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0f141b}.box{fill:#161d27;stroke:#26303d}.core{fill:#14202e;stroke:#3a5878}
+        .band{fill:#131a22;stroke:#212b36}.name{fill:#e6eaf0}.sub{fill:#93a0b2}.eyebrow{fill:#6ea3d8}
+        .title{fill:#e6eaf0}.lead{fill:#93a0b2}.flow{fill:#6ea3d8}.layerlbl{fill:#6b7787}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="420"/>
+  <text class="eyebrow" x="32" y="38">SYSTEM ▸ MODULE LAYERS</text>
+  <text class="title" x="32" y="66">Dependencies point inward</text>
+  <text class="lead" x="32" y="88">Each layer may import only what is to its right. <tspan class="name">core</tspan> depends on nothing.</text>
+
+  <!-- Four vertical layer bands, outer (left) → inner (right). Arrows flow right. -->
+  <!-- band x: 32,262,492,722 ; w=206 ; gap 24 -->
+  <g>
+    <rect class="band" x="32"  y="120" width="206" height="250" rx="10"/>
+    <text class="layerlbl" x="135" y="142" text-anchor="middle">ENTRYPOINTS</text>
+    <rect class="box" x="52"  y="158" width="166" height="46" rx="8"/>
+    <text class="name" x="135" y="186" text-anchor="middle">cli · server</text>
+    <text class="sub"  x="135" y="230" text-anchor="middle">control plane, CLI,</text>
+    <text class="sub"  x="135" y="246" text-anchor="middle">TUI · may import anything</text>
+
+    <rect class="band" x="262" y="120" width="206" height="250" rx="10"/>
+    <text class="layerlbl" x="365" y="142" text-anchor="middle">CORE LOGIC</text>
+    <rect class="box" x="282" y="158" width="166" height="46" rx="8"/>
+    <text class="name" x="365" y="186" text-anchor="middle">engine · script</text>
+    <text class="sub"  x="365" y="230" text-anchor="middle">the fixed loop, risk,</text>
+    <text class="sub"  x="365" y="246" text-anchor="middle">sizer · Rhai host</text>
+
+    <rect class="band" x="492" y="120" width="206" height="250" rx="10"/>
+    <text class="layerlbl" x="595" y="142" text-anchor="middle">ADAPTERS + DATA</text>
+    <rect class="box" x="512" y="158" width="166" height="46" rx="8"/>
+    <text class="name" x="595" y="186" text-anchor="middle">store · data · plugins</text>
+    <text class="sub"  x="595" y="230" text-anchor="middle">Parquet · SQLite ·</text>
+    <text class="sub"  x="595" y="246" text-anchor="middle">venues, brokers, …</text>
+
+    <rect class="core" x="722" y="120" width="206" height="250" rx="10"/>
+    <text class="layerlbl" x="825" y="142" text-anchor="middle">FOUNDATION</text>
+    <rect class="box" x="742" y="158" width="166" height="46" rx="8"/>
+    <text class="name" x="825" y="186" text-anchor="middle">core</text>
+    <text class="sub"  x="825" y="230" text-anchor="middle">types · events · errors</text>
+    <text class="sub"  x="825" y="246" text-anchor="middle">depends on nothing</text>
+  </g>
+
+  <!-- Horizontal "may import" arrows, pointing right (inward) -->
+  <line class="arrow" x1="238" y1="181" x2="280" y2="181"/>
+  <line class="arrow" x1="468" y1="181" x2="510" y2="181"/>
+  <line class="arrow" x1="698" y1="181" x2="740" y2="181"/>
+  <text class="flow" x="259" y="173" text-anchor="middle">imports</text>
+  <text class="flow" x="489" y="173" text-anchor="middle">imports</text>
+  <text class="flow" x="719" y="173" text-anchor="middle">imports</text>
+
+  <text class="sub" x="480" y="398" text-anchor="middle">The one inward exception: a broker adapter in plugins/ implements the Broker port that lives in engine — the port, nothing else.</text>
+</svg>

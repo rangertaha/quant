@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 460" role="img" aria-label="System data flow: venue feeds become orders and return as fills, fronted by one API.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#ffffff}
+      .box{fill:#f2f5f9;stroke:#d5dbe4;stroke-width:1.5}
+      .store{fill:#e8edf3;stroke:#c3ccd8;stroke-width:1.5}
+      .actor{fill:#ffffff;stroke:#3b6ea5;stroke-width:1.5}
+      .api{fill:#eaf1f8;stroke:#9dbfe0;stroke-width:1.5}
+      .name{fill:#1b2330;font-size:14px;font-weight:600}
+      .sub{fill:#5b6675;font-size:10.5px}
+      .eyebrow{fill:#3b6ea5;font-size:11px;font-weight:700;letter-spacing:1.2px}
+      .title{fill:#1b2330;font-size:21px;font-weight:700}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .flow{fill:#3b6ea5;font-size:10.5px;font-weight:600}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      .feed{stroke:#3b6ea5;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0f141b}.box{fill:#161d27;stroke:#26303d}.store{fill:#1d2733;stroke:#33404f}
+        .actor{fill:#0f141b;stroke:#6ea3d8}.api{fill:#14202e;stroke:#3a5878}
+        .name{fill:#e6eaf0}.sub{fill:#93a0b2}.eyebrow{fill:#6ea3d8}.title{fill:#e6eaf0}
+        .lead{fill:#93a0b2}.flow{fill:#6ea3d8}.arrow{stroke:#6ea3d8}.feed{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="460"/>
+  <text class="eyebrow" x="32" y="38">QUANT · SYSTEM SCOPE · DATA FLOW</text>
+  <text class="title" x="32" y="66">How data flows through the system</text>
+  <text class="lead" x="32" y="88">Venue feeds enter at the left, become orders, and return as fills — one API fronts every stage.</text>
+
+  <!-- API façade band (top), with vertical control/read arrows down to the river -->
+  <rect class="api" x="32" y="112" width="896" height="38" rx="8"/>
+  <text class="name" x="480" y="136" text-anchor="middle">API — one façade over every stage · REST · Sockets · NATS</text>
+
+  <!-- River: six data-flow stages, left to right. All arrows are horizontal. -->
+  <!-- x = 32,188,344,500,656,812 ; w=116 ; center = x+58 -->
+  <g>
+    <rect class="actor" x="32"  y="214" width="116" height="80" rx="10"/>
+    <text class="name" x="90"  y="248" text-anchor="middle">Venues</text>
+    <text class="sub"  x="90"  y="266" text-anchor="middle">coinbase · kraken</text>
+    <text class="sub"  x="90"  y="280" text-anchor="middle">binance · massive</text>
+
+    <rect class="box"  x="188" y="214" width="116" height="80" rx="10"/>
+    <text class="name" x="246" y="248" text-anchor="middle">Ingest</text>
+    <text class="sub"  x="246" y="266" text-anchor="middle">ws feed · REST</text>
+    <text class="sub"  x="246" y="280" text-anchor="middle">backfill</text>
+
+    <rect class="store" x="344" y="214" width="116" height="80" rx="10"/>
+    <text class="name" x="402" y="248" text-anchor="middle">Catalog + Log</text>
+    <text class="sub"  x="402" y="266" text-anchor="middle">Parquet</text>
+    <text class="sub"  x="402" y="280" text-anchor="middle">SQLite event log</text>
+
+    <rect class="box"  x="500" y="214" width="116" height="80" rx="10"/>
+    <text class="name" x="558" y="248" text-anchor="middle">Analytics</text>
+    <text class="sub"  x="558" y="266" text-anchor="middle">DataFusion query</text>
+    <text class="sub"  x="558" y="280" text-anchor="middle">indicators (udwf)</text>
+
+    <rect class="box"  x="656" y="214" width="116" height="80" rx="10"/>
+    <text class="name" x="714" y="244" text-anchor="middle">Decision</text>
+    <text class="sub"  x="714" y="262" text-anchor="middle">bots → allocator</text>
+    <text class="sub"  x="714" y="276" text-anchor="middle">→ sizer → risk</text>
+
+    <rect class="box"  x="812" y="214" width="116" height="80" rx="10"/>
+    <text class="name" x="870" y="248" text-anchor="middle">Broker</text>
+    <text class="sub"  x="870" y="266" text-anchor="middle">simulated ·</text>
+    <text class="sub"  x="870" y="280" text-anchor="middle">coinbase (live)</text>
+  </g>
+
+  <!-- Horizontal data arrows between stages (y = 254, the box mid-line gaps) -->
+  <line class="arrow" x1="148" y1="254" x2="186" y2="254"/>
+  <text class="flow"  x="167" y="246" text-anchor="middle">ticks·bars</text>
+  <line class="arrow" x1="304" y1="254" x2="342" y2="254"/>
+  <text class="flow"  x="323" y="246" text-anchor="middle">write</text>
+  <line class="arrow" x1="460" y1="254" x2="498" y2="254"/>
+  <text class="flow"  x="479" y="246" text-anchor="middle">read</text>
+  <line class="arrow" x1="616" y1="254" x2="654" y2="254"/>
+  <text class="flow"  x="635" y="246" text-anchor="middle">context</text>
+  <line class="arrow" x1="772" y1="254" x2="810" y2="254"/>
+  <text class="flow"  x="791" y="246" text-anchor="middle">orders</text>
+
+  <!-- Feedback: fills re-enter the log. Single straight horizontal arrow, right→left. -->
+  <line class="feed" x1="870" y1="330" x2="402" y2="330"/>
+  <text class="flow" x="636" y="322" text-anchor="middle">fills re-enter the event log — the loop closes</text>
+
+  <!-- API vertical arrows (control/read) down to two stages -->
+  <line class="feed" x1="714" y1="150" x2="714" y2="212"/>
+  <line class="feed" x1="870" y1="150" x2="870" y2="212"/>
+  <text class="flow" x="792" y="175" text-anchor="middle">control · read</text>
+
+  <!-- Consumers read the API over HTTP (vertical arrow up into the API band) -->
+  <rect class="box" x="344" y="386" width="272" height="46" rx="10"/>
+  <text class="name" x="480" y="406" text-anchor="middle">Desktop (Quant Terminal) · CLI · TUI</text>
+  <text class="sub"  x="480" y="422" text-anchor="middle">poll bars/quotes · submit jobs · commands</text>
+  <line class="arrow" x1="480" y1="384" x2="480" y2="152"/>
+  <text class="flow" x="492" y="370" text-anchor="start">HTTP</text>
+</svg>

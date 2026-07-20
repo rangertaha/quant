@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 660" role="img" aria-label="Decision data flow: an event becomes an order through log, bot, sizer, risk, and broker; fills re-enter.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#ffffff}
+      .box{fill:#f2f5f9;stroke:#d5dbe4;stroke-width:1.5}
+      .store{fill:#e8edf3;stroke:#c3ccd8;stroke-width:1.5}
+      .gate{fill:#f6efe2;stroke:#dcc79c;stroke-width:1.5}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#5b6675;font-size:10.5px}
+      .eyebrow{fill:#3b6ea5;font-size:11px;font-weight:700;letter-spacing:1.2px}
+      .title{fill:#1b2330;font-size:21px;font-weight:700}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .flow{fill:#3b6ea5;font-size:10.5px;font-weight:600}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      .feed{stroke:#3b6ea5;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0f141b}.box{fill:#161d27;stroke:#26303d}.store{fill:#1d2733;stroke:#33404f}
+        .gate{fill:#241f16;stroke:#5a4a2a}.name{fill:#e6eaf0}.sub{fill:#93a0b2}.eyebrow{fill:#6ea3d8}
+        .title{fill:#e6eaf0}.lead{fill:#93a0b2}.flow{fill:#6ea3d8}.arrow{stroke:#6ea3d8}.feed{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="720" height="660"/>
+  <text class="eyebrow" x="32" y="38">SYSTEM ▸ PROCESS · DATA FLOW</text>
+  <text class="title" x="32" y="66">A single event becomes an order</text>
+  <text class="lead" x="32" y="88">The money path, top to bottom — logged before it acts, gated before it dispatches.</text>
+
+  <!-- Single column; every arrow is a straight vertical segment. x center = 380, box x=240 w=280 -->
+  <g>
+    <rect class="box"   x="240" y="112" width="280" height="48" rx="9"/>
+    <text class="name"  x="380" y="140" text-anchor="middle">Event · bar · signal · fill</text>
+
+    <rect class="store" x="240" y="196" width="280" height="48" rx="9"/>
+    <text class="name"  x="380" y="217" text-anchor="middle">Event log</text>
+    <text class="sub"   x="380" y="233" text-anchor="middle">append first · fsync before dispatch</text>
+
+    <rect class="box"   x="240" y="280" width="280" height="48" rx="9"/>
+    <text class="name"  x="380" y="301" text-anchor="middle">Bot (*.rhai)</text>
+    <text class="sub"   x="380" y="317" text-anchor="middle">emits a target — never an order</text>
+
+    <rect class="box"   x="240" y="364" width="280" height="48" rx="9"/>
+    <text class="name"  x="380" y="385" text-anchor="middle">Allocator → Sizer</text>
+    <text class="sub"   x="380" y="401" text-anchor="middle">target × sleeve, then target → order</text>
+
+    <rect class="gate"  x="240" y="448" width="280" height="48" rx="9"/>
+    <text class="name"  x="380" y="469" text-anchor="middle">Risk gate</text>
+    <text class="sub"   x="380" y="485" text-anchor="middle">may reject or reduce — never sign-flip</text>
+
+    <rect class="box"   x="240" y="532" width="280" height="48" rx="9"/>
+    <text class="name"  x="380" y="553" text-anchor="middle">Order state machine → Broker</text>
+    <text class="sub"   x="380" y="569" text-anchor="middle">logged again, then dispatched</text>
+  </g>
+
+  <!-- Vertical data arrows between stages -->
+  <line class="arrow" x1="380" y1="160" x2="380" y2="194"/>
+  <text class="flow"  x="392" y="181" text-anchor="start">logged</text>
+  <line class="arrow" x1="380" y1="244" x2="380" y2="278"/>
+  <text class="flow"  x="392" y="265" text-anchor="start">dispatched to bot</text>
+  <line class="arrow" x1="380" y1="328" x2="380" y2="362"/>
+  <text class="flow"  x="392" y="349" text-anchor="start">target</text>
+  <line class="arrow" x1="380" y1="412" x2="380" y2="446"/>
+  <text class="flow"  x="392" y="433" text-anchor="start">order</text>
+  <line class="arrow" x1="380" y1="496" x2="380" y2="530"/>
+  <text class="flow"  x="392" y="517" text-anchor="start">approved order</text>
+
+  <!-- Feedback rail: fills re-enter the log. One straight vertical arrow (up). -->
+  <line class="feed" x1="150" y1="556" x2="150" y2="220"/>
+  <text class="flow" x="138" y="388" text-anchor="middle" transform="rotate(-90 138 388)">fills re-enter as new events</text>
+</svg>

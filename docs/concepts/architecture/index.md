@@ -16,6 +16,15 @@
 - [Layout](layout.md) — where code lives, and what may import what
 - [DDD naming & layering conventions](ddd-conventions.md) — the current→DDD vocabulary mapping (convention only)
 - [Where the code differs](divergences.md) — the standing gap between this document and `src/`
+- [Diagrams](../../diagrams/index.md) — data-flow-centric SVG diagrams (system → layers → folders)
+
+## Data flow at a glance
+
+The whole system as one data flow — venue feeds enter left, become orders, and
+return as fills, with one API fronting every stage. The full set (decision flow,
+layers, state, plugins, source tree) is in [diagrams/](../../diagrams/index.md).
+
+![System data flow](../../diagrams/01-system-dataflow.svg)
 
 ## The system (API · Input · Process · Output)
 

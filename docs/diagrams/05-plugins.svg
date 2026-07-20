@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" role="img" aria-label="Plugins by kind: data flows in through data sources and signals, and out through brokers and notifiers; ports live in their owning layer.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#ffffff}
+      .box{fill:#f2f5f9;stroke:#d5dbe4;stroke-width:1.5}
+      .core{fill:#eaf1f8;stroke:#9dbfe0;stroke-width:1.5}
+      .band{fill:#f7f9fb;stroke:#e6ebf1;stroke-width:1}
+      .name{fill:#1b2330;font-size:13px;font-weight:600}
+      .sub{fill:#5b6675;font-size:10px}
+      .path{fill:#3b6ea5;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .eyebrow{fill:#3b6ea5;font-size:11px;font-weight:700;letter-spacing:1.2px}
+      .title{fill:#1b2330;font-size:21px;font-weight:700}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .flow{fill:#3b6ea5;font-size:10.5px;font-weight:600}
+      .layerlbl{fill:#8792a2;font-size:10px;font-weight:700;letter-spacing:1px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0f141b}.box{fill:#161d27;stroke:#26303d}.core{fill:#14202e;stroke:#3a5878}
+        .band{fill:#131a22;stroke:#212b36}.name{fill:#e6eaf0}.sub{fill:#93a0b2}.path{fill:#6ea3d8}
+        .eyebrow{fill:#6ea3d8}.title{fill:#e6eaf0}.lead{fill:#93a0b2}.flow{fill:#6ea3d8}.layerlbl{fill:#6b7787}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="960" height="470"/>
+  <text class="eyebrow" x="32" y="38">SYSTEM ▸ PLUGINS · DATA IN + OUT</text>
+  <text class="title" x="32" y="66">Plugins are the edges data crosses</text>
+  <text class="lead" x="32" y="88">Inbound kinds bring data in (left); the core processes (center); outbound kinds send it out (right).</text>
+
+  <!-- Inbound plugins (left) -->
+  <rect class="band" x="32" y="120" width="230" height="300" rx="10"/>
+  <text class="layerlbl" x="147" y="142" text-anchor="middle">INBOUND — DATA IN</text>
+  <rect class="box" x="52" y="156" width="190" height="52" rx="8"/>
+  <text class="name" x="147" y="178" text-anchor="middle">data_source</text>
+  <text class="path" x="147" y="196" text-anchor="middle">plugins/data_source/</text>
+  <rect class="box" x="52" y="222" width="190" height="52" rx="8"/>
+  <text class="name" x="147" y="244" text-anchor="middle">signal_source</text>
+  <text class="path" x="147" y="262" text-anchor="middle">plugins/signal_source/</text>
+  <rect class="box" x="52" y="288" width="190" height="52" rx="8"/>
+  <text class="name" x="147" y="310" text-anchor="middle">indicator</text>
+  <text class="path" x="147" y="328" text-anchor="middle">data/  (port stays in data)</text>
+  <rect class="box" x="52" y="354" width="190" height="52" rx="8"/>
+  <text class="name" x="147" y="376" text-anchor="middle">strategy</text>
+  <text class="path" x="147" y="394" text-anchor="middle">plugins/strategy/</text>
+
+  <!-- Core (center) -->
+  <rect class="core" x="366" y="200" width="228" height="140" rx="12"/>
+  <text class="name" x="480" y="238" text-anchor="middle" style="font-size:15px">Fixed core</text>
+  <text class="sub"  x="480" y="262" text-anchor="middle">single-threaded loop</text>
+  <text class="sub"  x="480" y="280" text-anchor="middle">holds Box&lt;dyn Broker&gt;,</text>
+  <text class="sub"  x="480" y="296" text-anchor="middle">never a concrete plugin</text>
+  <text class="path" x="480" y="320" text-anchor="middle">ports: engine/broker · engine/risk</text>
+
+  <!-- Outbound plugins (right) -->
+  <rect class="band" x="698" y="120" width="230" height="300" rx="10"/>
+  <text class="layerlbl" x="813" y="142" text-anchor="middle">OUTBOUND — DATA OUT</text>
+  <rect class="box" x="718" y="188" width="190" height="52" rx="8"/>
+  <text class="name" x="813" y="210" text-anchor="middle">broker</text>
+  <text class="path" x="813" y="228" text-anchor="middle">plugins/broker/</text>
+  <rect class="box" x="718" y="254" width="190" height="52" rx="8"/>
+  <text class="name" x="813" y="276" text-anchor="middle">notifier</text>
+  <text class="path" x="813" y="294" text-anchor="middle">plugins/notifier/</text>
+  <rect class="box" x="718" y="320" width="190" height="52" rx="8"/>
+  <text class="name" x="813" y="342" text-anchor="middle">job</text>
+  <text class="path" x="813" y="360" text-anchor="middle">server/jobs/  (layer-internal)</text>
+
+  <!-- Data-in arrow (left band → core): single straight horizontal -->
+  <line class="arrow" x1="264" y1="270" x2="364" y2="270"/>
+  <text class="flow" x="314" y="262" text-anchor="middle">bars · signals</text>
+
+  <!-- Data-out arrow (core → right band): single straight horizontal -->
+  <line class="arrow" x1="594" y1="270" x2="696" y2="270"/>
+  <text class="flow" x="645" y="262" text-anchor="middle">orders · alerts</text>
+
+  <text class="sub" x="480" y="446" text-anchor="middle">Adding a plugin is one registry entry. Ports for layer-bound kinds (broker, risk, job, indicator) stay in their owning layer — the dependency rule.</text>
+</svg>
