@@ -23,12 +23,15 @@ src/
 
   store/        SQLite: append-only log, projections
   data/         Parquet catalog, DataFusion query, indicators, udwf, signals
-  plugins/      the pluggable adapters, each behind a port:
-    data_source/   coinbase, kraken, binance, massive (REST/ws); source (DataSource, for_venue); stream_trades (live-feed dispatcher)
-    broker/        coinbase (HMAC live broker) — implements the engine::broker port
-    strategy/      the Strategy trait and the built-in sma_cross
-    notifier/      Notifier, severity-routed; webhook sink (M7)
-    signal_source/ HTTP + ws + channel + webhook sources, publish bookkeeping (M7)
+  plugins/      the pluggable adapters, grouped by data direction, each behind a port:
+    ingress/     data IN
+      data_source/   coinbase, kraken, binance, massive (REST/ws); source (DataSource, for_venue); stream_trades (live-feed dispatcher)
+      signal_source/ HTTP + ws + channel + webhook sources, publish bookkeeping (M7)
+    egress/      data OUT
+      broker/        coinbase (HMAC live broker) — implements the engine::broker port
+      notifier/      Notifier, severity-routed; webhook sink (M7)
+    process/     transform
+      strategy/      the Strategy trait and the built-in sma_cross
   backtest/     the backtest run loop, metrics, parity
 
   engine/       the fixed core
