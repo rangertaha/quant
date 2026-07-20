@@ -12,6 +12,8 @@ use clap::{Parser, Subcommand};
 use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
 
+mod top;
+
 /// The `quant` wordmark in ASCII (figlet, "slant"). Shown at the top of `--help`
 /// and printed when the control plane starts. Raw string so the backslashes and
 /// backtick in the art stay literal.
@@ -194,6 +196,27 @@ enum Command {
         equity: f64,
     },
 
+    /// Live terminal monitor for a running `quant serve` (like Unix `top`).
+    ///
+    /// Polls the control plane — `/bots`, `/account`, `/jobs` — and repaints a
+    /// compact status board on an interval. Strictly read-only: it never
+    /// mutates trading state. Needs `QUANT_TOKEN` set to the server's bearer
+    /// token, since the bot and account views are authenticated.
+    #[command(after_help = "EXAMPLE:\n\
+        \x20 QUANT_TOKEN=secret quant top --url http://127.0.0.1:8088\n\
+        \x20 quant top --once            # one frame, for scripts/CI")]
+    Top {
+        /// Base URL of the running server.
+        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
+        url: String,
+        /// Seconds between refreshes.
+        #[arg(long, default_value_t = 2.0, value_name = "SECS")]
+        interval: f64,
+        /// Render a single frame and exit — no clear-screen loop, for scripts.
+        #[arg(long)]
+        once: bool,
+    },
+
     /// Replay recorded ticks and diff the decision trace against a fresh run.
     ///
     /// `compare` measures outcomes (slippage, P&L); this measures DECISIONS —
@@ -341,6 +364,11 @@ async fn run() -> Result<()> {
             )
             .await
         }
+        Command::Top {
+            url,
+            interval,
+            once,
+        } => top::run(&url, interval, once).await,
         Command::VerifyParity {
             ticks,
             bot,
