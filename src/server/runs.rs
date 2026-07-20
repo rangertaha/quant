@@ -851,7 +851,7 @@ mod tests {
     fn a_backtest_result_becomes_an_artifact() {
         use crate::backtest::{run, BacktestConfig};
         use crate::core::{Price, Quantity, Symbol, Timeframe, Venue};
-        use crate::plugins::strategy::SmaCross;
+        use crate::plugins::process::strategy::SmaCross;
         use rust_decimal::Decimal;
 
         // A short upward ramp of bars, enough for the SMA to converge and trade.

@@ -100,7 +100,7 @@ a violation:
 #[test]  // designed, not yet written
 fn dependencies_point_inward() {
     assert_no_import("src/core",   &["crate::engine", "crate::store", "crate::plugins"]);
-    assert_no_import("src/plugins/data_source", &["crate::engine", "crate::script"]);
+    assert_no_import("src/plugins/ingress/data_source", &["crate::engine", "crate::script"]);
     assert_no_import("src/engine", &["crate::plugins", "crate::server", "crate::cli"]);
 }
 ```

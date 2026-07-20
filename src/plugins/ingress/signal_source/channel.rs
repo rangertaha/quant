@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::core::signal::{SignalSpec, SignalValue};
 use crate::core::Result;
-use crate::plugins::signal_source::SignalSource;
+use crate::plugins::ingress::signal_source::SignalSource;
 
 /// A signal source fed over a channel by a spawned producer task.
 pub struct ChannelSignalSource {

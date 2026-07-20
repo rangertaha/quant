@@ -13,7 +13,7 @@ use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 
 use crate::core::{Bar, Error, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue};
-use crate::plugins::data_source::source::DataSource;
+use crate::plugins::ingress::data_source::source::DataSource;
 
 const BASE: &str = "https://api.exchange.coinbase.com";
 

@@ -28,7 +28,7 @@ use crate::server::commands::{Action, Command, CommandResult, ItemResult};
 use crate::server::jobs::{build_job, Jobs};
 use crate::server::secrets::SecretStore;
 use crate::server::supervisor::Supervisor;
-use crate::plugins::signal_source::WebhookSink;
+use crate::plugins::ingress::signal_source::WebhookSink;
 
 pub struct AppState {
     /// Shared with the feed runner: HTTP commands and market data drive the
@@ -1364,9 +1364,9 @@ mod tests {
 
     /// A state with one webhook sink registered, plus the source that drains it
     /// so a test can confirm a POSTed value actually lands on the channel.
-    fn state_with_webhook() -> (Shared, crate::plugins::signal_source::ChannelSignalSource) {
+    fn state_with_webhook() -> (Shared, crate::plugins::ingress::signal_source::ChannelSignalSource) {
         use crate::core::signal::SignalSpec;
-        use crate::plugins::signal_source::{ChannelSignalSource, WebhookSignalSource, WebhookSink};
+        use crate::plugins::ingress::signal_source::{ChannelSignalSource, WebhookSignalSource, WebhookSink};
 
         let spec = SignalSpec::float("tv_alert", chrono::Duration::minutes(15)).unwrap();
         let (drain, tx) = ChannelSignalSource::new("tv_alert", vec![spec.clone()], 8);
@@ -1396,7 +1396,7 @@ mod tests {
     #[tokio::test]
     async fn a_posted_value_is_accepted_and_reaches_the_channel() {
         use crate::core::signal::SignalDatum;
-        use crate::plugins::signal_source::SignalSource;
+        use crate::plugins::ingress::signal_source::SignalSource;
 
         let (s, mut drain) = state_with_webhook();
         let resp = receive_signal(

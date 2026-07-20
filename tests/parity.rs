@@ -8,7 +8,7 @@ use quant::backtest::{run, BacktestConfig};
 use quant::core::{Bar, Price, Quantity, Symbol, Timeframe, Venue};
 use quant::engine::{FillConfig, SizerConfig};
 use quant::script::RhaiBot;
-use quant::plugins::strategy::SmaCross;
+use quant::plugins::process::strategy::SmaCross;
 
 /// The same logic the compiled `SmaCross` implements.
 const SMA_CROSS_RHAI: &str = r#"
@@ -119,7 +119,7 @@ fn mixed_period_indicators_stay_in_sync() {
     let bars = synthetic_bars(60);
     let mut bot = RhaiBot::compile("mixed", MIXED).unwrap();
 
-    use quant::plugins::strategy::Strategy;
+    use quant::plugins::process::strategy::Strategy;
     // The slowest indicator is sma(11): the 11th bar (index 10) completes it.
     for (i, bar) in bars.iter().enumerate().take(10) {
         assert_eq!(bot.on_bar(bar), None, "still warming at bar {i}");

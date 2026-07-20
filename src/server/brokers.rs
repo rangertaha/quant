@@ -46,7 +46,7 @@ pub struct BrokerView {
     /// Orders would fill against simulated prices rather than reach the venue.
     /// The paper broker is always paper; a live broker is paper until it is both
     /// enabled and credential-resolved (and even then, live submission is
-    /// deliberately unbuilt — see `plugins::broker::coinbase`).
+    /// deliberately unbuilt — see `plugins::egress::broker::coinbase`).
     pub paper: bool,
     /// The plugin's `enabled` flag (always true for the paper broker).
     pub enabled: bool,

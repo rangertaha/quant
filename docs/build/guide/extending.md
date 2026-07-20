@@ -1,8 +1,8 @@
 # Extending quant
 
 > **Status: mixed.** M7 landed four of the ports these recipes name —
-> `DataSource` (`src/plugins/data_source/source.rs`), `SignalSource` (`src/core/signal.rs`),
-> `Notifier` (`src/plugins/notifier/`), and `Job` (`src/server/jobs/`, reachable at
+> `DataSource` (`src/plugins/ingress/data_source/source.rs`), `SignalSource` (`src/core/signal.rs`),
+> `Notifier` (`src/plugins/egress/notifier/`), and `Job` (`src/server/jobs/`, reachable at
 > `POST /jobs`) — with Kraken as the second venue and Binance now the third (and
 > the first *pure* `DataSource`, a data provider with no broker). Registration is
 > still not the `inventory`-based mechanism shown below (it is a hand-written
@@ -23,7 +23,7 @@ machine, determinism, or the event log — see
 The largest recipe, and the one that defines whether the ports are right.
 
 > **How this actually works today.** M7 extracted a real `DataSource` port
-> (`src/plugins/data_source/source.rs`) once a second venue — Kraken (`src/plugins/data_source/kraken.rs`)
+> (`src/plugins/ingress/data_source/source.rs`) once a second venue — Kraken (`src/plugins/ingress/data_source/kraken.rs`)
 > — forced its shape. There are now **three** implementations behind that one
 > port, reached through the `for_venue` factory: Coinbase, Kraken, and Binance.
 > `quant backfill run --venue kraken` (or `binance`) reaches them. Kraken is what
@@ -37,13 +37,13 @@ The largest recipe, and the one that defines whether the ports are right.
 > no broker at all.** It is wired for backfill only, never as a `Broker`. It is
 > also the keyless one — its `api.binance.com` returns HTTP 451 from restricted
 > regions, but the market-data hosts `data-api.binance.vision` (batch klines,
-> `src/plugins/data_source/binance.rs`) and `data-stream.binance.vision` (live trades,
-> `src/plugins/data_source/binance_ws.rs`) are geo-unrestricted and need no credentials. It
+> `src/plugins/ingress/data_source/binance.rs`) and `data-stream.binance.vision` (live trades,
+> `src/plugins/ingress/data_source/binance_ws.rs`) are geo-unrestricted and need no credentials. It
 > offers a 6-hour candle like Coinbase (unlike Kraken), and translates symbols
 > `BTC-USD` → `BTCUSDT` (USD settles in USDT).
 >
 > **The live feed is dispatched in one place.** `data_source::stream_trades(venue,
-> symbol, tx)` (`src/plugins/data_source/mod.rs`) is the single map from a `Venue` to its
+> symbol, tx)` (`src/plugins/ingress/data_source/mod.rs`) is the single map from a `Venue` to its
 > websocket adapter — Coinbase → `coinbase_ws`, Binance → `binance_ws`, Kraken →
 > refused (no ws adapter yet). `quant paper --venue coinbase|binance` streams a
 > live feed through it.
@@ -53,7 +53,7 @@ The largest recipe, and the one that defines whether the ports are right.
 > the port they implement is now real.
 
 ```
-src/plugins/data_source/kraken/
+src/plugins/ingress/data_source/kraken/
   mod.rs        registration + VenueCapabilities
   rest.rs       candles, instruments, balances
   ws.rs         live feed → MarketEvent

@@ -19,8 +19,12 @@
 //! engine holds `dyn Broker`, never a concrete broker); only the concrete
 //! broker impls live under [`broker`].
 
-pub mod broker;
-pub mod data_source;
-pub mod notifier;
-pub mod signal_source;
-pub mod strategy;
+//! Plugins are grouped by **data direction**:
+//!
+//! - [`ingress`] — data comes **in** (`data_source`, `signal_source`).
+//! - [`egress`] — data goes **out** (`notifier`, `broker`).
+//! - [`process`] — transforms in the **middle** (`strategy`).
+
+pub mod egress;
+pub mod ingress;
+pub mod process;

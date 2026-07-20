@@ -70,7 +70,7 @@ flowchart RL
 | **Application Service** | orchestrates a use case; no business rules of its own | `Supervisor`, `Runner`, `Commands`, the `Job`s |
 | **Repository** | collection-like access to persisted aggregates; hides storage | `store/log.rs` (event store), `SecretStore` |
 | **Port** | an interface the app defines for the outside (driven) | `Broker`, `DataSource`, `SignalSource`, `Notifier` traits |
-| **Adapter** | a concrete implementation of a port | `plugins/broker/coinbase`, `plugins/data_source/kraken`, `plugins/notifier/telegram` |
+| **Adapter** | a concrete implementation of a port | `plugins/egress/broker/coinbase`, `plugins/ingress/data_source/kraken`, `plugins/egress/notifier/telegram` |
 | **Factory** | encapsulates non-trivial construction | used sparingly — only where building an aggregate is non-obvious (not a blanket pattern) |
 
 ## Ports & Adapters naming

@@ -39,9 +39,9 @@ incentivizes padding the cheap parts.
 | `core/` | **100%** | 100% | Domain types and the status catalogue. Cheap to cover, and everything depends on them. |
 | `engine/` | **100%** | 100% | The money paths — sizer, risk gate, portfolio accounting, recovery. Nothing here may be untested. |
 | `store/` | **100%** | 95% | Durability and replay. A gap here is a lost order. |
-| `data/` `script/` `plugins/strategy/` `backtest/` | 95% | 90% | Indicators, catalogue, Rhai host API, strategies, backtest engine. |
-| `plugins/data_source/` `plugins/signal_source/` `plugins/broker/` | 85% | 80% | Network error paths need fault injection; the rest must be covered. `signal_source/` is `http`/`ws` sources and `broker/` the live HMAC broker — network-bound like a venue. |
-| `server/` `plugins/notifier/` `main.rs` | 90% | 85% | Handlers, supervisor, jobs, notifiers, and the CLI dispatch. |
+| `data/` `script/` `plugins/process/strategy/` `backtest/` | 95% | 90% | Indicators, catalogue, Rhai host API, strategies, backtest engine. |
+| `plugins/ingress/data_source/` `plugins/ingress/signal_source/` `plugins/egress/broker/` | 85% | 80% | Network error paths need fault injection; the rest must be covered. `signal_source/` is `http`/`ws` sources and `broker/` the live HMAC broker — network-bound like a venue. |
+| `server/` `plugins/egress/notifier/` `main.rs` | 90% | 85% | Handlers, supervisor, jobs, notifiers, and the CLI dispatch. |
 
 The gate is **per-module, not a flat workspace number** — `make coverage-check`
 runs `scripts/coverage-check.sh`, which aggregates line/region counts per
@@ -56,7 +56,7 @@ unreachable panics and third-party error variants that cannot be constructed.
 
 > **Current state (not yet met).** The tiers above are the target; several
 > modules are under, chiefly where the fault-injection tests this document calls
-> for are unwritten: `plugins/data_source/` (~74%), `server/` (~86%), `main.rs` (~24% — it is
+> for are unwritten: `plugins/ingress/data_source/` (~74%), `server/` (~86%), `main.rs` (~24% — it is
 > serve/paper I/O glue, and a candidate for extracting its logic into the lib so
 > the tier becomes reachable). `make coverage-check` prints the full per-module
 > table.

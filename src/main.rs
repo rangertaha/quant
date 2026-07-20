@@ -489,7 +489,7 @@ async fn paper(
     use quant::server::runs::{
         DecisionPoint, EquityPoint, RunArtifact, RunFill, RunKind, RunStore,
     };
-    use quant::plugins::strategy::Strategy;
+    use quant::plugins::process::strategy::Strategy;
     use rust_decimal::prelude::ToPrimitive;
     use rust_decimal::Decimal;
 
@@ -516,7 +516,7 @@ async fn paper(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Tick>(4096);
     let feed_symbol = symbol.clone();
     tokio::spawn(async move {
-        if let Err(e) = quant::plugins::data_source::stream_trades(venue, &feed_symbol, tx).await {
+        if let Err(e) = quant::plugins::ingress::data_source::stream_trades(venue, &feed_symbol, tx).await {
             tracing::error!("VENUE.UNAVAILABLE: {e}");
         }
     });
@@ -723,7 +723,7 @@ async fn reconcile_session(
 
     let start = local.first().expect("non-empty").ts_open;
     let end = local.last().expect("non-empty").ts_close;
-    let official = quant::plugins::data_source::for_venue(venue)
+    let official = quant::plugins::ingress::data_source::for_venue(venue)
         .candles(symbol, tf, TimeRange::new(start, end)?)
         .await?;
 
@@ -789,7 +789,7 @@ async fn serve(
     use quant::server::http::{serve as http_serve, AppState};
     use quant::server::supervisor::{BotHandle, Supervisor};
     use quant::server::SecretStore;
-    use quant::plugins::signal_source::{
+    use quant::plugins::ingress::signal_source::{
         ChannelSignalSource, HttpSignalSource, SignalSource, SignalSourceConfig,
         WebhookSignalSource, WebhookSignalSourceConfig, WebhookSink, WsSignalSource,
         WsSignalSourceConfig,
@@ -847,7 +847,7 @@ async fn serve(
         let (chan, tx) = ChannelSignalSource::new(cfg.name.clone(), vec![http.spec.clone()], 256);
         sources.push(Box::new(chan));
         println!("  signal {} · {} · every {}", cfg.name, cfg.url, cfg.poll);
-        tokio::spawn(quant::plugins::signal_source::http::poll_loop(http, tx));
+        tokio::spawn(quant::plugins::ingress::signal_source::http::poll_loop(http, tx));
     }
 
     // Websocket signal sources, same conf.d shape but push instead of poll: each
@@ -871,7 +871,7 @@ async fn serve(
         let (chan, tx) = ChannelSignalSource::new(cfg.name.clone(), vec![ws.spec.clone()], 256);
         sources.push(Box::new(chan));
         println!("  signal {} · {} · streaming", cfg.name, cfg.url);
-        tokio::spawn(quant::plugins::signal_source::ws::stream_loop(ws, tx));
+        tokio::spawn(quant::plugins::ingress::signal_source::ws::stream_loop(ws, tx));
     }
 
     // Webhook signal sources: values arrive by POST /signals/<name>, so there is
@@ -1192,7 +1192,7 @@ async fn backtest(
 ) -> Result<()> {
     use quant::backtest::{run as run_backtest, BacktestConfig};
     use quant::engine::{FillConfig, SizerConfig};
-    use quant::plugins::strategy::SmaCross;
+    use quant::plugins::process::strategy::SmaCross;
     use rust_decimal::Decimal;
 
     let symbol = Symbol::new(symbol)?;
@@ -1234,7 +1234,7 @@ async fn backtest(
     // Same runner either way — the strategy is the only thing that varies.
     let mut compiled;
     let mut scripted;
-    let (strategy, label): (&mut dyn quant::plugins::strategy::Strategy, String) = match bot {
+    let (strategy, label): (&mut dyn quant::plugins::process::strategy::Strategy, String) = match bot {
         Some(path) => {
             let source = std::fs::read_to_string(path)?;
             let name = path
@@ -1375,7 +1375,7 @@ async fn backfill(
 
     // The one place a venue becomes a concrete adapter. Everything below treats
     // it as a `DataSource` and never learns which venue it is.
-    let source = quant::plugins::data_source::for_venue(venue);
+    let source = quant::plugins::ingress::data_source::for_venue(venue);
     let mut written = 0usize;
     for r in missing {
         let bars = source.candles(&symbol, tf, r).await?;

@@ -41,8 +41,10 @@ while read -r file rtot rmiss _rcov _ftot _fmiss _fcov ltot lmiss _rest; do
   [ "$dir" = "$file" ] && dir="main"  # main.rs has no directory
   # Plugins are graded per KIND, not lumped under one `plugins/` tier — a network
   # data_source and a hand-written strategy have different coverage expectations.
+  # Plugins live at plugins/<group>/<kind>/… (group = ingress|egress|process);
+  # strip both the `plugins/` prefix and the direction group to reach the KIND.
   if [ "$dir" = "plugins" ]; then
-    rest="${file#plugins/}"; dir="${rest%%/*}"
+    rest="${file#plugins/}"; rest="${rest#*/}"; dir="${rest%%/*}"
   fi
   LT[$dir]=$(( ${LT[$dir]:-0} + ltot ));  LM[$dir]=$(( ${LM[$dir]:-0} + lmiss ))
   RT[$dir]=$(( ${RT[$dir]:-0} + rtot ));  RM[$dir]=$(( ${RM[$dir]:-0} + rmiss ))

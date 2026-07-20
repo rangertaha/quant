@@ -29,7 +29,7 @@ use crate::server::jobs::data::{
 use crate::server::jobs::{param, Job, JobCtx, JobOutcome};
 use crate::server::plugins::{FieldKind, FieldSpec};
 use crate::server::runs::{RunArtifact, RunStore};
-use crate::plugins::strategy::{SmaCross, Strategy};
+use crate::plugins::process::strategy::{SmaCross, Strategy};
 
 // -- shared: bars, config, and the built-in strategy ------------------------
 
