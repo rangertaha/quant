@@ -205,18 +205,11 @@ async fn get_run(
     let store = crate::server::runs::RunStore::new(&state.data_dir);
     match store.get(&id).map_err(internal)? {
         Some(artifact) => {
-            let value = serde_json::to_value(artifact).map_err(|e| ApiError {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "INTERNAL",
-                message: e.to_string(),
-            })?;
+            let value =
+                serde_json::to_value(artifact).map_err(|e| internal(Error::Other(e.into())))?;
             Ok(Json(value))
         }
-        None => Err(ApiError {
-            status: StatusCode::NOT_FOUND,
-            code: "RUN.NOT_FOUND",
-            message: format!("no such run: {id}"),
-        }),
+        None => Err(not_found("RUN.NOT_FOUND", format!("no such run: {id}"))),
     }
 }
 
@@ -361,10 +354,11 @@ async fn compute_indicator(
         .into_iter()
         .find(|(name, _)| *name == kind)
         .map(|(_, b)| b)
-        .ok_or_else(|| ApiError {
-            status: StatusCode::NOT_FOUND,
-            code: "VALIDATION.UNKNOWN_INDICATOR",
-            message: format!("no indicator '{kind}' (see GET /indicators)"),
+        .ok_or_else(|| {
+            not_found(
+                "VALIDATION.UNKNOWN_INDICATOR",
+                format!("no indicator '{kind}' (see GET /indicators)"),
+            )
         })?;
 
     let bars = load_bars_windowed(
@@ -406,7 +400,10 @@ fn parse_day(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
 fn internal(e: Error) -> ApiError {
     ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
-        code: "INTERNAL",
+        // Preserve the domain/IO code (a Catalog or RunStore failure carries
+        // one) rather than flattening every 500 to "INTERNAL" — `bad_request`
+        // already keeps it, and the two should behave alike.
+        code: e.code(),
         message: e.to_string(),
     }
 }
@@ -416,6 +413,15 @@ fn bad_request(e: Error) -> ApiError {
         status: StatusCode::BAD_REQUEST,
         code: e.code(),
         message: e.to_string(),
+    }
+}
+
+/// A `404` for a named resource that does not exist.
+fn not_found(code: &'static str, message: String) -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        code,
+        message,
     }
 }
 
@@ -497,11 +503,7 @@ async fn get_job(
     check_auth(&state, &headers)?;
     match state.jobs.get(&id) {
         Some(rec) => Ok(Json(rec.to_json())),
-        None => Err(ApiError {
-            status: StatusCode::NOT_FOUND,
-            code: "JOB.NOT_FOUND",
-            message: format!("no such job: {id}"),
-        }),
+        None => Err(not_found("JOB.NOT_FOUND", format!("no such job: {id}"))),
     }
 }
 
@@ -532,10 +534,11 @@ async fn receive_signal(
     check_auth(&state, &headers)?;
 
     let name = SignalName::new(&name).map_err(bad_request)?;
-    let sink = state.webhooks.get(&name).ok_or_else(|| ApiError {
-        status: StatusCode::NOT_FOUND,
-        code: "VALIDATION.UNKNOWN_SIGNAL",
-        message: format!("no webhook signal source named '{name}'"),
+    let sink = state.webhooks.get(&name).ok_or_else(|| {
+        not_found(
+            "VALIDATION.UNKNOWN_SIGNAL",
+            format!("no webhook signal source named '{name}'"),
+        )
     })?;
 
     let value = sink
@@ -570,7 +573,15 @@ async fn run_command(
     // retry is safe; without one, retrying risks a second market sell.
     if let Some(key) = &cmd.idempotency_key {
         if let Some(prior) = state.applied.lock().expect("lock").get(key) {
-            return Ok((StatusCode::OK, Json(json!(prior))).into_response());
+            // Replay the ORIGINAL status, not a blanket 200: a mixed-outcome
+            // flatten was 207, and downgrading the retry to 200 reads as full
+            // success on a command that only partly applied.
+            let status = if prior.is_mixed() {
+                StatusCode::MULTI_STATUS
+            } else {
+                StatusCode::OK
+            };
+            return Ok((status, Json(prior.clone())).into_response());
         }
     }
 
@@ -653,7 +664,7 @@ async fn run_command(
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(json!(result))).into_response())
+    Ok((status, Json(result)).into_response())
 }
 
 fn apply_states(applied: Vec<(String, bool)>, ok_status: &str) -> Vec<ItemResult> {
