@@ -240,6 +240,169 @@ impl RunArtifact {
     }
 }
 
+/// Metrics compared by `quant compare`, in the order they are shown. A curated
+/// subset of the metrics object — the outcome numbers that decide whether a
+/// paper run tracks its backtest closely enough to promote.
+const COMPARED_METRICS: &[&str] = &[
+    "total_return",
+    "ending_equity",
+    "sharpe",
+    "max_drawdown",
+    "win_rate",
+    "gross_pnl",
+    "fees",
+    "cost_ratio",
+    "trades",
+    "round_trips",
+];
+
+/// The outcome comparison between two runs — the core of `quant compare`.
+///
+/// Where [`crate::backtest::compare_parity`] asks "did the two make the same
+/// *decisions*?", this asks "given what they did, how different were the
+/// *outcomes*?" — the P&L-and-slippage view that gates a paper run against its
+/// backtest. Run A is the baseline (typically the backtest); B is measured
+/// against it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunComparison {
+    pub a_id: String,
+    pub b_id: String,
+    /// Labelled-metric deltas, in `COMPARED_METRICS` order, skipping any a run
+    /// does not carry.
+    pub metrics: Vec<MetricDelta>,
+    /// Fill-level alignment and execution slippage — or a note that the fill
+    /// sequences diverged, in which case slippage is undefined.
+    pub fills: FillComparison,
+}
+
+/// One metric, side by side. `delta` is B − A.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricDelta {
+    pub key: String,
+    pub a: f64,
+    pub b: f64,
+}
+
+impl MetricDelta {
+    pub fn delta(&self) -> f64 {
+        self.b - self.a
+    }
+}
+
+/// Fills paired one-to-one and measured, or found not to line up.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FillComparison {
+    /// The fill sequences matched in count and side; slippage was measured.
+    Aligned(Slippage),
+    /// The fill sequences differ — a different count, or a different side at
+    /// index `at`. Outcomes are not comparable at the fill level because the
+    /// runs took different actions; `verify-parity` is the tool for that.
+    Diverged {
+        a_fills: usize,
+        b_fills: usize,
+        at: Option<usize>,
+    },
+}
+
+/// Execution slippage of B relative to A, over paired fills. "Worse" means B
+/// paid more on a buy or received less on a sell, and is the positive
+/// direction throughout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slippage {
+    pub pairs: usize,
+    /// Mean per-fill slippage, in basis points of A's fill price.
+    pub mean_bps: f64,
+    /// The single largest slippage by magnitude, signed.
+    pub worst_bps: f64,
+    /// Summed cost difference, `per_unit × qty`, in quote units (A's quantity
+    /// as the reference).
+    pub notional: f64,
+    /// Total fee difference, B − A, in quote units.
+    pub fee_diff: f64,
+}
+
+impl RunArtifact {
+    /// Compare this run (the baseline, A) against a candidate (B).
+    ///
+    /// Outcome comparison — metric deltas plus fill-level execution slippage of
+    /// B versus A. Fills are paired in order; if their count or sides differ the
+    /// runs diverged and slippage is left undefined (that is a *decision*
+    /// difference, which `verify-parity` measures).
+    pub fn compare(&self, other: &RunArtifact) -> RunComparison {
+        let metrics = COMPARED_METRICS
+            .iter()
+            .filter_map(|&key| {
+                let a = self.metrics.get(key).and_then(|v| v.as_f64())?;
+                let b = other.metrics.get(key).and_then(|v| v.as_f64())?;
+                Some(MetricDelta {
+                    key: key.to_string(),
+                    a,
+                    b,
+                })
+            })
+            .collect();
+
+        RunComparison {
+            a_id: self.summary.id.clone(),
+            b_id: other.summary.id.clone(),
+            metrics,
+            fills: compare_fills(&self.fills, &other.fills),
+        }
+    }
+}
+
+/// Pair two fill sequences and measure B's slippage against A. A count or side
+/// mismatch is a divergence, not a slippage — the runs did different things.
+fn compare_fills(a: &[RunFill], b: &[RunFill]) -> FillComparison {
+    if a.len() != b.len() {
+        return FillComparison::Diverged {
+            a_fills: a.len(),
+            b_fills: b.len(),
+            at: None,
+        };
+    }
+    let (mut sum_bps, mut worst, mut notional, mut fee_diff) = (0.0, 0.0f64, 0.0, 0.0);
+    for (i, (fa, fb)) in a.iter().zip(b.iter()).enumerate() {
+        if fa.side != fb.side {
+            return FillComparison::Diverged {
+                a_fills: a.len(),
+                b_fills: b.len(),
+                at: Some(i),
+            };
+        }
+        // Per-unit cost B bears over A. On a sell, receiving less is worse; on a
+        // buy, paying more is worse — both positive.
+        let per_unit = if fa.side == "sell" {
+            fa.price - fb.price
+        } else {
+            fb.price - fa.price
+        };
+        let bps = if fa.price != 0.0 {
+            per_unit / fa.price * 10_000.0
+        } else {
+            0.0
+        };
+        sum_bps += bps;
+        if bps.abs() > worst.abs() {
+            worst = bps;
+        }
+        notional += per_unit * fa.qty;
+        fee_diff += fb.fee - fa.fee;
+    }
+    let pairs = a.len();
+    FillComparison::Aligned(Slippage {
+        pairs,
+        mean_bps: if pairs > 0 {
+            sum_bps / pairs as f64
+        } else {
+            0.0
+        },
+        worst_bps: worst,
+        notional,
+        fee_diff,
+    })
+}
+
 /// Spread an engine `Metrics` into the dashboard's labelled-number object.
 ///
 /// One mapping, shared by every run kind, so a backtest and a paper session
@@ -500,6 +663,94 @@ mod tests {
         assert_eq!(value["kind"], "live");
         assert_eq!(value["symbol"], "BTC-USD");
         assert!(value["equity"].is_array());
+    }
+
+    /// Two runs with the same one buy, B a touch higher, gives a positive
+    /// slippage in bps and a metric delta.
+    #[test]
+    fn compare_measures_slippage_and_metric_deltas() {
+        let mut a = artifact("bt", RunKind::Backtest, 1_000);
+        let mut b = artifact("paper", RunKind::Paper, 2_000);
+        // A bought at 42_000 (the fixture). Make B pay 42_420 — 100 bps worse.
+        a.metrics = json!({ "total_return": 0.05, "ending_equity": 10_500.0 });
+        b.metrics = json!({ "total_return": 0.03, "ending_equity": 10_300.0 });
+        b.fills[0].price = 42_420.0;
+
+        let cmp = a.compare(&b);
+        assert_eq!(cmp.a_id, "bt");
+        assert_eq!(cmp.b_id, "paper");
+
+        // Metric deltas, in COMPARED_METRICS order, B − A.
+        let ret = cmp
+            .metrics
+            .iter()
+            .find(|m| m.key == "total_return")
+            .unwrap();
+        assert!((ret.delta() - (-0.02)).abs() < 1e-9, "return fell 2pp");
+
+        let FillComparison::Aligned(s) = cmp.fills else {
+            panic!("fills should align — same one buy");
+        };
+        assert_eq!(s.pairs, 1);
+        assert!((s.mean_bps - 100.0).abs() < 1e-6, "420/42000 = 100 bps");
+        assert!((s.notional - 42.0).abs() < 1e-6, "420 × 0.1 qty");
+    }
+
+    /// A sell where B receives *less* is worse — positive slippage.
+    #[test]
+    fn a_worse_sell_is_positive_slippage() {
+        let mut a = artifact("a", RunKind::Backtest, 1_000);
+        let mut b = artifact("b", RunKind::Paper, 2_000);
+        a.fills[0].side = "sell".into();
+        b.fills[0].side = "sell".into();
+        a.fills[0].price = 42_000.0;
+        b.fills[0].price = 41_580.0; // received 420 less → +100 bps worse
+
+        let FillComparison::Aligned(s) = a.compare(&b).fills else {
+            panic!("aligned");
+        };
+        assert!((s.mean_bps - 100.0).abs() < 1e-6);
+    }
+
+    /// Differing fill counts is a divergence, not a slippage — the runs did
+    /// different things, so outcomes are not comparable at the fill level.
+    #[test]
+    fn mismatched_fill_counts_are_a_divergence() {
+        let a = artifact("a", RunKind::Backtest, 1_000);
+        let mut b = artifact("b", RunKind::Paper, 2_000);
+        b.fills.push(RunFill {
+            ts: t(2_500),
+            side: "sell".into(),
+            qty: 0.1,
+            price: 43_000.0,
+            fee: 2.5,
+        });
+
+        assert_eq!(
+            a.compare(&b).fills,
+            FillComparison::Diverged {
+                a_fills: 1,
+                b_fills: 2,
+                at: None,
+            }
+        );
+    }
+
+    /// A side mismatch at the same index is a divergence, flagged at that index.
+    #[test]
+    fn a_side_mismatch_is_a_divergence_at_its_index() {
+        let a = artifact("a", RunKind::Backtest, 1_000);
+        let mut b = artifact("b", RunKind::Paper, 2_000);
+        b.fills[0].side = "sell".into(); // A bought, B sold
+
+        assert_eq!(
+            a.compare(&b).fills,
+            FillComparison::Diverged {
+                a_fills: 1,
+                b_fills: 1,
+                at: Some(0),
+            }
+        );
     }
 
     /// **A real backtest maps into an artifact** — equity timestamped by the
