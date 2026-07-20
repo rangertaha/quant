@@ -7,15 +7,19 @@ interface Props {
   bots: Bot[] | undefined
 }
 
-// The quant analogue of TradingView's Pine editor. This slice: pick a scripted
-// bot, view its source (read-only), and run the custom actions it registered
-// (`fn action_*`). Actions run in the script sandbox — they return a value and
-// cannot place orders. Editing/reloading source is the next slice (needs
-// PUT /bots/{name}/source + supervisor hot-reload).
+// The quant analogue of TradingView's Pine editor: pick a scripted bot, edit its
+// source, hot-reload it (PUT /bots/{name}/source → supervisor swaps the decision
+// logic in place, keeping the bot's position), and run the custom actions it
+// registered (`fn action_*`). Actions run in the script sandbox — they return a
+// value and cannot place orders. A compile error or a change to the deploy-time
+// contract (instrument / signals) comes back as a domain no and the running
+// script is left untouched.
 export function RhaiPanel({ client, bots }: Props) {
   const [selected, setSelected] = useState<string>()
-  const [source, setSource] = useState<string | null>(null)
+  const [source, setSource] = useState<string>('')
   const [scripted, setScripted] = useState(true)
+  const [dirty, setDirty] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [actions, setActions] = useState<string[]>([])
   const [result, setResult] = useState<string>()
   const [error, setError] = useState<Error>()
@@ -30,9 +34,11 @@ export function RhaiPanel({ client, bots }: Props) {
       try {
         const [src, acts] = await Promise.all([client.botSource(active), client.botActions(active)])
         if (!alive) return
-        setSource(src.source)
+        setSource(src.source ?? '')
         setScripted(src.scripted)
         setActions(acts)
+        setDirty(false)
+        setResult(undefined)
         setError(undefined)
       } catch (e) {
         if (alive) setError(e as Error)
@@ -53,6 +59,27 @@ export function RhaiPanel({ client, bots }: Props) {
     }
   }
 
+  const save = async () => {
+    if (!active) return
+    setSaving(true)
+    setResult('Reloading…')
+    try {
+      const r = await client.putBotSource(active, source)
+      if (r.reloaded) {
+        setActions(r.actions ?? [])
+        setDirty(false)
+        setResult(`✓ Reloaded ${active}`)
+      } else {
+        // Domain no: compile error or contract change — running script untouched.
+        setResult(`✗ ${r.code ?? 'REJECTED'}: ${r.message ?? 'reload refused'}`)
+      }
+    } catch (e) {
+      setResult(String(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const authNeeded = error instanceof ApiError && (error.code === 'NO_TOKEN' || error.status === 401)
 
   return (
@@ -70,6 +97,16 @@ export function RhaiPanel({ client, bots }: Props) {
             </option>
           ))}
         </select>
+        {scripted && (
+          <button
+            className="btn small"
+            disabled={!dirty || saving || !active}
+            onClick={save}
+            title="Hot-reload this bot's source (PUT /bots/{name}/source)"
+          >
+            {saving ? 'Reloading…' : dirty ? '● Save & reload' : 'Saved'}
+          </button>
+        )}
         <div className="action-buttons">
           {actions.map((a) => (
             <button key={a} className="btn small primary" onClick={() => run(a)}>
@@ -88,12 +125,16 @@ export function RhaiPanel({ client, bots }: Props) {
         <textarea
           className="rhai-editor"
           spellCheck={false}
-          readOnly
+          readOnly={!scripted}
           value={
             scripted
-              ? (source ?? '')
+              ? source
               : `// ${active ?? 'this bot'} is a compiled-in Rust strategy — no editable source.`
           }
+          onChange={(e) => {
+            setSource(e.target.value)
+            setDirty(true)
+          }}
         />
       )}
 

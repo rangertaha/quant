@@ -192,12 +192,13 @@ impl RhaiBot {
             .iter_functions()
             .any(|f| f.name == "on_signal" && f.params.len() == 2);
 
-        // Custom actions: any zero-arg `fn action_<name>()`. Deduped and sorted
-        // so the UI order is stable. Args are a later slice — for now an action
-        // is a named, no-argument computation the operator can trigger.
+        // Custom actions: `fn action_<name>()` or `fn action_<name>(args)`. The
+        // one-arg form receives the request body as a map (`args.threshold`);
+        // the zero-arg form is a bare trigger. Anything with 2+ params can't be
+        // invoked, so it is not listed. Deduped and sorted for a stable UI order.
         let mut actions: Vec<String> = ast
             .iter_functions()
-            .filter(|f| f.name.starts_with("action_") && f.params.is_empty())
+            .filter(|f| f.name.starts_with("action_") && f.params.len() <= 1)
             .map(|f| f.name.trim_start_matches("action_").to_string())
             .collect();
         actions.sort_unstable();
@@ -357,6 +358,52 @@ impl RhaiBot {
         &self.config
     }
 
+    /// Hot-reload the decision logic from new source, in place.
+    ///
+    /// Compilation and validation are identical to `compile`, so a syntax error
+    /// or a missing handler is caught here and the running script is left
+    /// untouched — a broken edit never takes a live bot down.
+    ///
+    /// A reload swaps `on_bar`/`on_signal`/`config`/actions wholesale but may not
+    /// change what the supervisor wired in at deploy: the **instrument** (bar
+    /// routing) and the **signal contract** (`subscribe`/`publishes`, registered
+    /// in the `SignalRegistry`). Those cannot be re-registered from here, so a
+    /// change to them is refused rather than silently dropped — it needs a
+    /// redeploy. The target memo is reset so the first bar after a reload
+    /// re-evaluates cleanly instead of being suppressed as "unchanged".
+    pub fn reload(&mut self, source: &str) -> Result<()> {
+        let fresh = RhaiBot::compile(self.name.clone(), source)?;
+
+        if fresh.config.instrument != self.config.instrument {
+            return Err(Error::Other(anyhow::anyhow!(
+                "SCRIPT.RELOAD_CONTRACT_CHANGED: instrument changed {} -> {} (redeploy required)",
+                self.config.instrument,
+                fresh.config.instrument
+            )));
+        }
+        if fresh.config.subscribe != self.config.subscribe
+            || fresh.config.publishes != self.config.publishes
+        {
+            return Err(Error::Other(anyhow::anyhow!(
+                "SCRIPT.RELOAD_CONTRACT_CHANGED: the signal contract (subscribe/publishes) \
+                 changed (redeploy required)"
+            )));
+        }
+
+        // Adopt the freshly compiled script; identity (name) is kept.
+        self.engine = fresh.engine;
+        self.ast = fresh.ast;
+        self.config = fresh.config;
+        self.indicators = fresh.indicators;
+        self.has_on_signal = fresh.has_on_signal;
+        self.current_signals = fresh.current_signals;
+        self.published = fresh.published;
+        self.source = fresh.source;
+        self.actions = fresh.actions;
+        self.last_target = None;
+        Ok(())
+    }
+
     /// Turn a handler's return value into a validated target, or `None`.
     ///
     /// Shared by `on_bar` and `on_signal` so both apply the identical guards: a
@@ -423,22 +470,37 @@ impl Strategy for RhaiBot {
         self.actions.clone()
     }
 
-    /// Invoke `action_<name>()` and return its value as JSON.
+    fn reload_source(&mut self, source: &str) -> Result<()> {
+        self.reload(source)
+    }
+
+    /// Invoke `action_<name>(...)` and return its value as JSON.
     ///
     /// The call runs against the same sandboxed engine as `on_bar`, with a fresh
     /// scope, so an action is a pure named computation — it cannot place an order
-    /// or resize a position. An unknown action is rejected before any call.
-    fn run_action(&mut self, name: &str) -> Result<serde_json::Value> {
+    /// or resize a position. A one-arg action receives `args` (the request body)
+    /// as a map; a zero-arg action ignores it. An unknown action is rejected
+    /// before any call.
+    fn run_action(&mut self, name: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
         if !self.actions.iter().any(|a| a == name) {
             return Err(Error::Other(anyhow::anyhow!(
                 "SCRIPT.NO_SUCH_ACTION: {name}"
             )));
         }
+        let fname = format!("action_{name}");
+        // Dispatch on the declared arity, captured the same way `actions` was.
+        let takes_args = self
+            .ast
+            .iter_functions()
+            .any(|f| f.name == fname && f.params.len() == 1);
         let mut scope = Scope::new();
-        let result: Dynamic = self
-            .engine
-            .call_fn(&mut scope, &self.ast, format!("action_{name}"), ())
-            .map_err(|e| Error::Other(anyhow::anyhow!("SCRIPT.ACTION_FAILED: {e}")))?;
+        let result: Dynamic = if takes_args {
+            self.engine
+                .call_fn(&mut scope, &self.ast, &fname, (json_to_dynamic(args),))
+        } else {
+            self.engine.call_fn(&mut scope, &self.ast, &fname, ())
+        }
+        .map_err(|e| Error::Other(anyhow::anyhow!("SCRIPT.ACTION_FAILED: {e}")))?;
         Ok(dynamic_to_json(result))
     }
 
@@ -569,6 +631,35 @@ impl Strategy for RhaiBot {
     }
 }
 
+/// Convert JSON action arguments into a Rhai value the script can read.
+///
+/// The inverse of `dynamic_to_json`, hand-mapped for the same reason (no Rhai
+/// `serde` feature). An integer that fits `i64` stays an int; every other number
+/// becomes a float, matching how a script author writes numeric literals.
+fn json_to_dynamic(v: &serde_json::Value) -> Dynamic {
+    use serde_json::Value;
+    match v {
+        Value::Null => Dynamic::UNIT,
+        Value::Bool(b) => (*b).into(),
+        Value::Number(n) => n
+            .as_i64()
+            .map(Dynamic::from_int)
+            .unwrap_or_else(|| Dynamic::from_float(n.as_f64().unwrap_or(0.0))),
+        Value::String(s) => s.clone().into(),
+        Value::Array(a) => {
+            let arr: rhai::Array = a.iter().map(json_to_dynamic).collect();
+            Dynamic::from_array(arr)
+        }
+        Value::Object(o) => {
+            let mut m = Map::new();
+            for (k, val) in o {
+                m.insert(k.as_str().into(), json_to_dynamic(val));
+            }
+            Dynamic::from_map(m)
+        }
+    }
+}
+
 /// Convert a Rhai value to JSON for an action's result.
 ///
 /// The crate is built without Rhai's `serde` feature, so this maps the value
@@ -653,8 +744,48 @@ mod tests {
             bot.actions(),
             vec!["answer".to_string(), "ping".to_string()]
         );
-        assert_eq!(bot.run_action("ping").unwrap(), serde_json::json!("pong"));
-        assert_eq!(bot.run_action("answer").unwrap(), serde_json::json!(42));
+        let no_args = serde_json::Value::Null;
+        assert_eq!(
+            bot.run_action("ping", &no_args).unwrap(),
+            serde_json::json!("pong")
+        );
+        assert_eq!(
+            bot.run_action("answer", &no_args).unwrap(),
+            serde_json::json!(42)
+        );
+    }
+
+    #[test]
+    fn a_one_arg_action_receives_the_request_body() {
+        let src = r#"
+            fn config() { #{ instrument: "BTC-USD" } }
+            fn on_bar(ctx) { 0.0 }
+            fn action_scale(args) { args.factor * 2 }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        // The one-arg action is listed exactly like a zero-arg one.
+        assert_eq!(bot.actions(), vec!["scale".to_string()]);
+        let args = serde_json::json!({ "factor": 21 });
+        assert_eq!(
+            bot.run_action("scale", &args).unwrap(),
+            serde_json::json!(42)
+        );
+    }
+
+    #[test]
+    fn a_zero_arg_action_ignores_a_body() {
+        let src = r#"
+            fn config() { #{ instrument: "BTC-USD" } }
+            fn on_bar(ctx) { 0.0 }
+            fn action_ping() { "pong" }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        // Sending args to a zero-arg action is harmless — they are simply unused.
+        let args = serde_json::json!({ "ignored": true });
+        assert_eq!(
+            bot.run_action("ping", &args).unwrap(),
+            serde_json::json!("pong")
+        );
     }
 
     #[test]
@@ -665,7 +796,7 @@ mod tests {
         "#;
         let mut bot = RhaiBot::compile("t", src).unwrap();
         assert!(bot.actions().is_empty());
-        assert!(bot.run_action("nope").is_err());
+        assert!(bot.run_action("nope", &serde_json::Value::Null).is_err());
     }
 
     #[test]
@@ -677,7 +808,7 @@ mod tests {
             fn action_note() { #{ ok: true, n: 3 } }
         "#;
         let mut bot = RhaiBot::compile("t", src).unwrap();
-        let v = bot.run_action("note").unwrap();
+        let v = bot.run_action("note", &serde_json::Value::Null).unwrap();
         assert_eq!(v["ok"], serde_json::json!(true));
         assert_eq!(v["n"], serde_json::json!(3));
     }

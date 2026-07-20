@@ -1,6 +1,8 @@
 // Shared chart configuration types, kept out of Chart.tsx so toolbars/menus can
 // import them without pulling in the chart component.
 
+import type { DrawToolId } from './drawToolRegistry'
+
 export type ChartType = 'candles' | 'line' | 'area' | 'bars'
 
 /** One indicator instance placed on the chart (a registry def + its params). */
@@ -30,4 +32,5 @@ export interface Crosshair {
   volume?: number
 }
 
-export type DrawTool = 'cursor' | 'crosshair' | 'hline' | 'trend' | 'clear'
+/** A drawing tool id — the tool set is defined by the drawToolRegistry. */
+export type DrawTool = DrawToolId

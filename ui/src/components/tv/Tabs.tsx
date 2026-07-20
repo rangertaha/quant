@@ -10,11 +10,21 @@ interface Props {
   tabs: TabDef[]
   initial?: string
   className?: string
+  /** Controlled active key. When set, `onActive` should update it. */
+  active?: string
+  onActive?: (key: string) => void
 }
 
-export function Tabs({ tabs, initial, className }: Props) {
-  const [active, setActive] = useState(initial ?? tabs[0]?.key)
-  const current = tabs.find((t) => t.key === active) ?? tabs[0]
+export function Tabs({ tabs, initial, className, active, onActive }: Props) {
+  // Uncontrolled fallback: used only when `active` isn't supplied.
+  const [internal, setInternal] = useState(initial ?? tabs[0]?.key)
+  const activeKey = active ?? internal
+  const current = tabs.find((t) => t.key === activeKey) ?? tabs[0]
+
+  const select = (key: string) => {
+    if (onActive) onActive(key)
+    else setInternal(key)
+  }
 
   return (
     <div className={`tabs-container ${className ?? ''}`}>
@@ -23,7 +33,7 @@ export function Tabs({ tabs, initial, className }: Props) {
           <button
             key={t.key}
             className={`tab-btn ${t.key === current?.key ? 'active' : ''}`}
-            onClick={() => setActive(t.key)}
+            onClick={() => select(t.key)}
           >
             {t.label}
           </button>

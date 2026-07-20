@@ -129,12 +129,14 @@ fn worst_field(local: &Bar, official: &Bar, tolerance_bps: f64) -> Option<Mismat
             worst = Some((field, l, o, bps));
         }
     }
-    worst.map(|(field, local, official, bps)| MismatchKind::FieldDiverged {
-        field,
-        local,
-        official,
-        bps,
-    })
+    worst.map(
+        |(field, local, official, bps)| MismatchKind::FieldDiverged {
+            field,
+            local,
+            official,
+            bps,
+        },
+    )
 }
 
 /// Relative deviation of `local` from `official`, in basis points. Zero when
@@ -220,7 +222,10 @@ mod tests {
 
     #[test]
     fn a_bucket_only_local_is_missing_officially() {
-        let local = vec![bar(0, "100", "110", "95", "105"), bar(H, "1", "1", "1", "1")];
+        let local = vec![
+            bar(0, "100", "110", "95", "105"),
+            bar(H, "1", "1", "1", "1"),
+        ];
         let official = vec![bar(0, "100", "110", "95", "105")];
         let out = reconcile(&local, &official, 10.0);
         assert_eq!(out.len(), 1);
@@ -231,7 +236,10 @@ mod tests {
     #[test]
     fn a_bucket_only_official_is_missing_locally() {
         let local = vec![bar(0, "100", "110", "95", "105")];
-        let official = vec![bar(0, "100", "110", "95", "105"), bar(H, "1", "1", "1", "1")];
+        let official = vec![
+            bar(0, "100", "110", "95", "105"),
+            bar(H, "1", "1", "1", "1"),
+        ];
         let out = reconcile(&local, &official, 10.0);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].kind, MismatchKind::MissingLocal);

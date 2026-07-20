@@ -1,0 +1,125 @@
+// Panel registry — the right sidebar and bottom dock are assembled from
+// registered panels rather than hardcoded in App. A panel declares its slot
+// ('right' | 'bottom'), a label, an order, and a render function that receives
+// the shared PanelContext. Add a panel here (or from a plugin later) and it
+// appears in its slot with no App.tsx changes — mirrors the backend registry
+// pattern (server::plugins::registry, indicatorRegistry).
+
+import type { ReactNode } from 'react'
+import type { QuantClient } from './api'
+import type { Poll } from './usePolling'
+import type { Quote } from './useQuotes'
+import type { Crosshair } from './chartConfig'
+import type { Account, BarsResponse, Bot, Run, Timeframe, Venue } from '../types'
+
+import { Watchlist } from '../components/Watchlist'
+import { DetailsPanel } from '../components/tv/DetailsPanel'
+import { AccountPanel } from '../components/AccountPanel'
+import { OrderPanel } from '../components/OrderPanel'
+import { RunsPanel } from '../components/RunsPanel'
+import { JobsPanel } from '../components/JobsPanel'
+import { RhaiPanel } from '../components/RhaiPanel'
+
+export type PanelSlot = 'right' | 'bottom'
+
+/** Everything a panel might need. App builds this once per render and passes it
+ *  to each registered panel's `render`. Keep it a plain data+callbacks bag so
+ *  panels stay declarative and testable. */
+export interface PanelContext {
+  client: QuantClient
+  symbol: string
+  timeframe: Timeframe
+  venue: Venue
+  watch: string[]
+  quotes: Record<string, Quote>
+  hover: Crosshair | undefined
+  bars: Poll<BarsResponse>
+  account: Poll<Account>
+  bots: Poll<Bot[]>
+  runs: Poll<Run[]>
+  jobs: Poll<unknown[]>
+  onSelectSymbol: (s: string) => void
+  onAddSymbol: (s: string) => void
+  onRemoveSymbol: (s: string) => void
+  refreshAll: () => void
+}
+
+export interface PanelDef {
+  id: string
+  slot: PanelSlot
+  label: string
+  /** Lower sorts first within a slot. */
+  order: number
+  render: (ctx: PanelContext) => ReactNode
+}
+
+export const PANELS: PanelDef[] = [
+  {
+    id: 'watch',
+    slot: 'right',
+    label: 'Watchlist',
+    order: 10,
+    render: (c) => (
+      <Watchlist
+        symbols={c.watch}
+        active={c.symbol}
+        quotes={c.quotes}
+        onSelect={c.onSelectSymbol}
+        onAdd={c.onAddSymbol}
+        onRemove={c.onRemoveSymbol}
+      />
+    ),
+  },
+  {
+    id: 'details',
+    slot: 'right',
+    label: 'Details',
+    order: 20,
+    render: (c) => (
+      <DetailsPanel symbol={c.symbol} venue={c.venue} data={c.bars.data} hover={c.hover} />
+    ),
+  },
+  {
+    id: 'bots',
+    slot: 'right',
+    label: 'Bots',
+    order: 30,
+    render: (c) => (
+      <div className="stacked">
+        <AccountPanel account={c.account.data} bots={c.bots.data} error={c.account.error} />
+        <OrderPanel client={c.client} bots={c.bots.data} onDone={c.refreshAll} />
+      </div>
+    ),
+  },
+  {
+    id: 'runs',
+    slot: 'bottom',
+    label: 'Runs',
+    order: 10,
+    render: (c) => <RunsPanel runs={c.runs.data} error={c.runs.error} />,
+  },
+  {
+    id: 'jobs',
+    slot: 'bottom',
+    label: 'Jobs',
+    order: 20,
+    render: (c) => <JobsPanel jobs={c.jobs} />,
+  },
+  {
+    id: 'rhai',
+    slot: 'bottom',
+    label: 'Rhai',
+    order: 30,
+    render: (c) => <RhaiPanel client={c.client} bots={c.bots.data} />,
+  },
+]
+
+/** Registered panels for a slot, ordered, as ready-to-render Tabs defs. */
+export function panelsForSlot(
+  slot: PanelSlot,
+  ctx: PanelContext,
+): { key: string; label: string; content: ReactNode }[] {
+  return PANELS.filter((p) => p.slot === slot)
+    .sort((a, b) => a.order - b.order)
+    .map((p) => ({ key: p.id, label: p.label, content: p.render(ctx) }))
+}

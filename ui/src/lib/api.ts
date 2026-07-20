@@ -202,6 +202,23 @@ export class QuantClient {
     )
   }
 
+  /**
+   * Hot-reload a scripted bot's source. A compile error or a change to the
+   * deploy-time contract (instrument / signals) comes back as a domain no:
+   * `{reloaded:false, code, message}` with HTTP 200 — the caller inspects
+   * `reloaded`, it is not thrown.
+   */
+  async putBotSource(
+    name: string,
+    source: string,
+  ): Promise<{ name: string; reloaded: boolean; actions?: string[]; code?: string; message?: string }> {
+    return this.request(`/bots/${encodeURIComponent(name)}/source`, {
+      method: 'PUT',
+      body: { source },
+      auth: true,
+    })
+  }
+
   async jobs(): Promise<unknown[]> {
     const r = await this.request<{ jobs: unknown[] }>('/jobs', { auth: true })
     return r.jobs ?? []

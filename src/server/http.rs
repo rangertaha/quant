@@ -114,7 +114,10 @@ fn check_auth(state: &Shared, headers: &HeaderMap) -> std::result::Result<(), Ap
 pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/bots", get(list_bots))
-        .route("/bots/{name}/source", get(get_bot_source))
+        .route(
+            "/bots/{name}/source",
+            get(get_bot_source).put(put_bot_source),
+        )
         .route("/bots/{name}/actions", get(get_bot_actions))
         .route("/bots/{name}/actions/{action}", post(run_bot_action))
         .route("/account", get(account))
@@ -751,6 +754,52 @@ async fn get_bot_source(
     })))
 }
 
+/// Body of `PUT /bots/:name/source`.
+#[derive(serde::Deserialize)]
+struct SourceUpdate {
+    source: String,
+}
+
+/// `PUT /bots/:name/source { "source": "..." }` — hot-reload a scripted bot.
+///
+/// The new source is compiled and validated exactly as at deploy. A syntax
+/// error, or a change to the deploy-time contract (instrument / signal
+/// subscriptions), is a domain `no` — `200` with a `{reloaded:false, code,
+/// message}` body — and the running script is left untouched. On success the
+/// decision logic is swapped in place; the bot keeps its position and state, and
+/// the response returns its (possibly changed) action list. A compiled-in Rust
+/// bot is not scripted, so a `PUT` against it is refused the same way.
+async fn put_bot_source(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<SourceUpdate>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    check_auth(&state, &headers)?;
+    let mut sup = state.supervisor.lock().expect("supervisor lock");
+    if sup.get(&name).is_none() {
+        return Err(bot_not_found(&name));
+    }
+    match sup.reload_bot(&name, &body.source) {
+        Ok(()) => {
+            let bot = sup
+                .get(&name)
+                .expect("bot present immediately after reload");
+            Ok(Json(json!({
+                "name": name,
+                "reloaded": true,
+                "actions": bot.actions(),
+            })))
+        }
+        Err(e) => Ok(Json(json!({
+            "name": name,
+            "reloaded": false,
+            "code": e.code(),
+            "message": e.to_string(),
+        }))),
+    }
+}
+
 /// `GET /bots/:name/actions` — the custom actions a scripted bot exposes.
 async fn get_bot_actions(
     State(state): State<Shared>,
@@ -763,7 +812,16 @@ async fn get_bot_actions(
     Ok(Json(json!({ "name": name, "actions": bot.actions() })))
 }
 
-/// `POST /bots/:name/actions/:action` — invoke a custom action.
+/// Optional body of `POST /bots/:name/actions/:action`: `{ "args": <any> }`.
+/// Absent for a bare trigger; a one-arg action reads it as a map.
+#[derive(serde::Deserialize, Default)]
+struct ActionArgs {
+    #[serde(default)]
+    args: serde_json::Value,
+}
+
+/// `POST /bots/:name/actions/:action` — invoke a custom action, optionally with
+/// a `{ "args": ... }` body handed to a one-arg `action_<name>(args)`.
 ///
 /// The action runs in the script sandbox and returns a value; it cannot place
 /// an order (sizing and risk are unbypassable). A failing or unknown action is
@@ -772,13 +830,15 @@ async fn run_bot_action(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path((name, action)): Path<(String, String)>,
+    body: Option<Json<ActionArgs>>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
+    let args = body.map(|b| b.0.args).unwrap_or(serde_json::Value::Null);
     let mut sup = state.supervisor.lock().expect("supervisor lock");
     if sup.get(&name).is_none() {
         return Err(bot_not_found(&name));
     }
-    match sup.run_action(&name, &action) {
+    match sup.run_action(&name, &action, &args) {
         Ok(result) => Ok(Json(
             json!({ "name": name, "action": action, "result": result }),
         )),
@@ -1378,5 +1438,166 @@ mod tests {
             .await
             .expect_err("no bot");
         assert_eq!(b.status, StatusCode::NOT_FOUND);
+    }
+
+    // --- bot source hot-reload (PUT) ------------------------------------
+
+    /// A minimal valid scripted bot: one indicator, an `on_bar`, and a custom
+    /// action so a reload's action-list change is observable.
+    fn scripted_source(action: &str) -> String {
+        format!(
+            "fn config() {{ #{{ instrument: \"BTC-USD\", timeframe: \"1h\", \
+                 indicators: #{{ fast: sma(2) }} }} }}\n\
+             fn on_bar(ctx) {{ 0.0 }}\n\
+             fn action_{action}() {{ 1 }}\n"
+        )
+    }
+
+    /// A state with one scripted bot named `btc` deployed on BTC-USD.
+    fn state_with_scripted_bot() -> Shared {
+        let s = state();
+        {
+            let mut sup = s.supervisor.lock().expect("lock");
+            let bot =
+                crate::script::RhaiBot::compile("btc", &scripted_source("ping")).expect("compile");
+            let instrument = crate::core::Symbol::new("BTC-USD").expect("symbol");
+            sup.add(
+                crate::server::supervisor::BotHandle::new("btc", instrument, Box::new(bot)),
+                Decimal::try_from(0.1).unwrap(),
+            )
+            .expect("add");
+        }
+        s
+    }
+
+    #[tokio::test]
+    async fn put_source_requires_authentication() {
+        let err = put_bot_source(
+            State(state()),
+            bearer("wrong"),
+            Path("btc".into()),
+            Json(SourceUpdate {
+                source: String::new(),
+            }),
+        )
+        .await
+        .expect_err("auth");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn put_source_on_unknown_bot_is_404() {
+        let err = put_bot_source(
+            State(state()),
+            bearer("test-token"),
+            Path("nope".into()),
+            Json(SourceUpdate {
+                source: scripted_source("ping"),
+            }),
+        )
+        .await
+        .expect_err("no bot");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_valid_reload_swaps_the_source_and_actions() {
+        let s = state_with_scripted_bot();
+        // Reload with a script that renames the action ping -> pong.
+        let res = put_bot_source(
+            State(s.clone()),
+            bearer("test-token"),
+            Path("btc".into()),
+            Json(SourceUpdate {
+                source: scripted_source("pong"),
+            }),
+        )
+        .await
+        .expect("ok")
+        .0;
+        assert_eq!(res["reloaded"], serde_json::json!(true));
+        assert_eq!(res["actions"], serde_json::json!(["pong"]));
+
+        // The bot's live source now reflects the edit.
+        let sup = s.supervisor.lock().expect("lock");
+        assert!(sup
+            .get("btc")
+            .unwrap()
+            .source()
+            .unwrap()
+            .contains("action_pong"));
+    }
+
+    #[tokio::test]
+    async fn a_broken_reload_is_refused_and_leaves_the_bot_intact() {
+        let s = state_with_scripted_bot();
+        let res = put_bot_source(
+            State(s.clone()),
+            bearer("test-token"),
+            Path("btc".into()),
+            Json(SourceUpdate {
+                source: "fn on_bar(ctx) { syntax ! error".into(),
+            }),
+        )
+        .await
+        .expect("domain no is 200")
+        .0;
+        assert_eq!(res["reloaded"], serde_json::json!(false));
+        assert!(res["message"]
+            .as_str()
+            .unwrap()
+            .contains("VALIDATION.SCRIPT_COMPILE_ERROR"));
+
+        // The original action is still present — the running script was untouched.
+        let sup = s.supervisor.lock().expect("lock");
+        assert_eq!(sup.get("btc").unwrap().actions(), vec!["ping".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_changes_the_instrument_is_refused() {
+        let s = state_with_scripted_bot();
+        let changed = scripted_source("ping").replace("BTC-USD", "ETH-USD");
+        let res = put_bot_source(
+            State(s.clone()),
+            bearer("test-token"),
+            Path("btc".into()),
+            Json(SourceUpdate { source: changed }),
+        )
+        .await
+        .expect("domain no is 200")
+        .0;
+        assert_eq!(res["reloaded"], serde_json::json!(false));
+        assert!(res["message"]
+            .as_str()
+            .unwrap()
+            .contains("SCRIPT.RELOAD_CONTRACT_CHANGED"));
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_changes_the_signal_contract_is_refused() {
+        let s = state_with_scripted_bot();
+        // The deployed bot publishes nothing; a reload that adds a `publish`
+        // declaration changes the contract the SignalRegistry was built from.
+        let with_publish = "fn config() { #{ instrument: \"BTC-USD\", timeframe: \"1h\", \
+             indicators: #{ fast: sma(2) }, \
+             publish: #{ regime: #{ kind: \"text\", staleness: \"2h\" } } } }\n\
+             fn on_bar(ctx) { ctx.publish(\"regime\", \"risk_off\"); 0.0 }\n"
+            .to_string();
+        let res = put_bot_source(
+            State(s.clone()),
+            bearer("test-token"),
+            Path("btc".into()),
+            Json(SourceUpdate {
+                source: with_publish,
+            }),
+        )
+        .await
+        .expect("domain no is 200")
+        .0;
+        assert_eq!(res["reloaded"], serde_json::json!(false));
+        assert!(res["message"]
+            .as_str()
+            .unwrap()
+            .contains("SCRIPT.RELOAD_CONTRACT_CHANGED"));
     }
 }

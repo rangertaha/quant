@@ -711,9 +711,42 @@
 /* Body: rail | center | right */
 .tv-body {
   display: grid;
-  grid-template-columns: 44px 1fr 300px;
+  grid-template-columns: 44px 1fr 300px 40px;
   flex: 1 1 auto;
   min-height: 0;
+}
+
+/* Far-right icon strip */
+.right-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 0;
+  background: var(--bg-2);
+  border-left: 1px solid var(--border);
+}
+.rrail-btn {
+  width: 30px;
+  height: 30px;
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  border-radius: 4px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.rrail-btn:hover:not(:disabled) {
+  background: var(--border);
+  color: var(--text);
+}
+.rrail-btn.active {
+  background: var(--accent);
+  color: #fff;
+}
+.rrail-btn.soon {
+  opacity: 0.35;
+  cursor: default;
 }
 
 /* Left drawing rail */
@@ -852,21 +885,73 @@
 .details {
   padding: 12px;
 }
+.details-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
 .details-symbol {
   font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+}
+.details-venue {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.details-price-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+.details-price {
+  font-size: 22px;
   font-weight: 700;
   color: var(--text);
 }
 .details-change {
   font-size: 13px;
   font-weight: 600;
-  margin-top: 2px;
 }
 .details-change.up {
   color: var(--up);
 }
 .details-change.down {
   color: var(--down);
+}
+/* Day-range meter: current close positioned between session low and high. */
+.day-range {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.dr-end {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.dr-track {
+  position: relative;
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--down), var(--text-muted), var(--up));
+  opacity: 0.65;
+}
+.dr-marker {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text);
+  border: 2px solid var(--bg);
+  transform: translate(-50%, -50%);
 }
 .ohlc-grid {
   display: grid;

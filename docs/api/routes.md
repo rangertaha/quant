@@ -8,6 +8,14 @@
 GET  /bots                     list + status
 GET  /bots/:name               detail, P&L, positions
 GET  /bots/:name/logs
+GET  /bots/:name/source        editable source of a scripted bot; {source, scripted}
+PUT  /bots/:name/source        {source} hot-reload — swaps decision logic in
+                               place, keeps position; a compile error or a
+                               changed instrument/signal contract is a domain
+                               no ({reloaded:false, code, message}), running
+                               script untouched
+GET  /bots/:name/actions       custom actions the script registered
+POST /bots/:name/actions/:name run one custom action (sandboxed — no orders)
 GET  /jobs/:id                 status, progress, result
 GET  /commands/:id             command outcome
 GET  /events                   SSE stream (from the in-process bus)

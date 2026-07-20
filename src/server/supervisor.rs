@@ -70,9 +70,22 @@ impl BotHandle {
         self.strategy.actions()
     }
 
-    /// Run one of the bot's custom actions, returning its JSON result.
-    pub fn run_action(&mut self, action: &str) -> Result<serde_json::Value> {
-        self.strategy.run_action(action)
+    /// Run one of the bot's custom actions with `args` (the request body),
+    /// returning its JSON result.
+    pub fn run_action(
+        &mut self,
+        action: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.strategy.run_action(action, args)
+    }
+
+    /// Hot-reload this bot's source in place. The bot keeps its position, state,
+    /// venue, and instrument — only the strategy's decision logic is swapped.
+    /// Errors if the bot is not scripted or the new source fails to compile or
+    /// changes the deploy-time contract (see `RhaiBot::reload`).
+    pub fn reload_source(&mut self, source: &str) -> Result<()> {
+        self.strategy.reload_source(source)
     }
 }
 
@@ -186,14 +199,32 @@ impl Supervisor {
     /// Run a named bot's custom action. A `flatten`-style command goes through
     /// the command path; an action is a script-defined computation, so it lives
     /// on the bot, not in the fixed `Action` set.
-    pub fn run_action(&mut self, bot: &str, action: &str) -> Result<serde_json::Value> {
+    pub fn run_action(
+        &mut self,
+        bot: &str,
+        action: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
         self.bots
             .iter_mut()
             .find(|b| b.name == bot)
             .ok_or_else(|| {
                 crate::core::Error::Other(anyhow::anyhow!("COMMAND.NO_MATCH: no such bot: {bot}"))
             })?
-            .run_action(action)
+            .run_action(action, args)
+    }
+
+    /// Hot-reload a named bot's source. The bot keeps its position and state;
+    /// only its decision logic changes. Errors identically to
+    /// `BotHandle::reload_source` — plus a `COMMAND.NO_MATCH` for an unknown bot.
+    pub fn reload_bot(&mut self, bot: &str, source: &str) -> Result<()> {
+        self.bots
+            .iter_mut()
+            .find(|b| b.name == bot)
+            .ok_or_else(|| {
+                crate::core::Error::Other(anyhow::anyhow!("COMMAND.NO_MATCH: no such bot: {bot}"))
+            })?
+            .reload_source(source)
     }
 
     /// Stage bot `i`'s subscribed signals as of `bar.ts_close`.

@@ -77,15 +77,33 @@ pub trait Strategy: Send {
         Vec::new()
     }
 
-    /// Invoke a named custom action and return its result.
+    /// Invoke a named custom action, passing `args` (the request body, or
+    /// `Null` when none was sent), and return its result.
     ///
     /// Actions run in the *same sandbox* as the rest of the script: they can
     /// compute and return a value, but there is no channel through which one can
     /// place an order or resize a position — sizing and risk stay unbypassable,
     /// exactly as for `on_bar`. The default is that no such action exists.
-    fn run_action(&mut self, name: &str) -> crate::core::Result<serde_json::Value> {
+    fn run_action(
+        &mut self,
+        name: &str,
+        _args: &serde_json::Value,
+    ) -> crate::core::Result<serde_json::Value> {
         Err(crate::core::Error::Other(anyhow::anyhow!(
             "SCRIPT.NO_SUCH_ACTION: {name}"
+        )))
+    }
+
+    /// Recompile the strategy from new source, in place, preserving its name and
+    /// runtime position. Only a scripted bot can be reloaded; a compiled-in Rust
+    /// strategy has no source to replace, so the default refuses.
+    ///
+    /// A reload swaps decision logic only — an implementation must reject a
+    /// change to anything the supervisor wired in at deploy (the instrument, the
+    /// signal contract), because those cannot be re-registered from here.
+    fn reload_source(&mut self, _source: &str) -> crate::core::Result<()> {
+        Err(crate::core::Error::Other(anyhow::anyhow!(
+            "SCRIPT.NOT_SCRIPTED: strategy has no editable source to reload"
         )))
     }
 }
@@ -125,7 +143,13 @@ mod tests {
         assert!(s.drain_published().is_empty());
 
         // The default action path is a named, machine-readable refusal.
-        let err = s.run_action("rebalance").unwrap_err();
+        let err = s
+            .run_action("rebalance", &serde_json::Value::Null)
+            .unwrap_err();
         assert!(err.to_string().contains("SCRIPT.NO_SUCH_ACTION"));
+
+        // A compiled-in Rust bot cannot be hot-reloaded: no source to replace.
+        let err = s.reload_source("fn on_bar(ctx) {}").unwrap_err();
+        assert!(err.to_string().contains("SCRIPT.NOT_SCRIPTED"));
     }
 }

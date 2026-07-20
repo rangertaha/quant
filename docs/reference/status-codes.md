@@ -167,6 +167,10 @@ verifies the mandatory set is non-empty.
 | `SCRIPT.TIMEOUT` | Handler exceeded its time budget |
 | `SCRIPT.OPERATION_LIMIT` | Rhai operation cap hit — likely a runaway loop |
 | `SCRIPT.BAD_TARGET` | `target()` non-finite (NaN/inf) or outside `[-1, 1]` |
+| `SCRIPT.NO_SUCH_ACTION` | `POST /bots/{name}/actions/{action}` named an action the script does not define |
+| `SCRIPT.ACTION_FAILED` | A custom action raised while running |
+| `SCRIPT.NOT_SCRIPTED` | `PUT /bots/{name}/source` against a compiled-in Rust bot (no editable source) |
+| `SCRIPT.RELOAD_CONTRACT_CHANGED` | A hot reload changed the instrument or signal contract; needs a redeploy |
 
 `RUNTIME_ERROR`, `OPERATION_LIMIT`, and `BAD_TARGET` flatten immediately.
 `TIMEOUT` escalates — see the policy above.
@@ -219,6 +223,17 @@ silently dropped order is indistinguishable from a bot that chose not to trade.
 | `DATA.BAR_MISMATCH` | Locally aggregated bar differs from the venue's official candle |
 | `DATA.PARITY_DIVERGENCE` | Replay produced a different target sequence than the live run |
 | `DATA.SNAPSHOT_MISMATCH` | Snapshot disagrees with replay-from-genesis — **Critical**, blocks truncation |
+
+### `COMPARE.*` — `quant compare` gates
+
+The outcome counterpart to `DATA.PARITY_DIVERGENCE`: where parity checks the
+*decisions* match, these check the *outcomes* are close enough to promote. Both
+exit non-zero so a promotion script stops on them.
+
+| Code | Meaning |
+|---|---|
+| `COMPARE.SLIPPAGE_EXCEEDED` | Mean execution slippage of B vs A is over the `--tolerance-bps` budget |
+| `COMPARE.FILLS_DIVERGED` | The two runs' fills do not line up (count or side) — outcomes are not comparable at the fill level; use `verify-parity` |
 
 ### `COMMAND.*`
 

@@ -38,8 +38,10 @@ Done: left tool rail, top toolbar (symbol search/tf/chart-type/indicators), righ
 tabbed panel, bottom tabs, dark theme, **on-chart OHLC legend** (follows crosshair),
 **bottom timeframe-range bar** (1D…All, wired to /bars `from`), **grouped watchlist**
 (CRYPTO/STOCKS/INDICES/FX sections via `watchGroups.ts` registry, collapsible, with
-Last/Chg/Chg% columns fed by `useQuotes` daily-bar quotes). Remaining: far-right
-icon strip, details card polish.
+Last/Chg/Chg% columns fed by `useQuotes` daily-bar quotes), **far-right icon strip**
+(`RightRail` registry — icons drive the controlled right-panel tab; alerts/calendar/
+news dimmed as "soon"), **details card polish** (big last price, ▲/▼ change chip,
+day-range meter, O/H/L/C/Vol grid). §1a layout/look **complete**.
 Original plan:
 - Left vertical drawing-tool rail; top toolbar (symbol search modal, timeframe
   dropdown, chart-type toggle cand/line/area/bars, indicators button, settings,
@@ -121,20 +123,32 @@ mirroring the backend (`udwf::registry()`, `server::plugins::registry()`). Targe
 - **Indicator registry** (frontend) — `IndicatorDef {id,label,pane,params,compute}`; chart +
   menu render from it. ✅ landing this pass. Adding an indicator = one entry.
 - **Panel registry** — tabbed panels (Watchlist/Details/Bots/Runs/Jobs/Rhai) register with
-  metadata; layout renders from the list. (next)
-- **Drawing-tool registry** — tools declare id/glyph/behavior. (next)
+  metadata; layout renders from the list. ✅ `panelRegistry.tsx`: `PanelDef {id,slot,label,
+  order,render(ctx)}` + `panelsForSlot()`; App builds a `PanelContext` bag and both right &
+  bottom docks render from the registry. Adding a panel = one entry, no App.tsx change.
+- **Drawing-tool registry** — tools declare id/glyph/behavior. ✅ `drawToolRegistry.ts`:
+  `DrawToolDef {id,glyph,title,order,ready,place,clears,crosshair}`; `ToolRail` renders
+  from it and `Chart` reads behavior from it (`place:'hline'` → click-to-draw, `clears`
+  → wipe drawings, `crosshair` → magnet/normal mode). Adding a tool = one entry.
 - **Chart-type registry**; **command/action registry** driven by server `/bots/{n}/actions`.
 - Backend already registry-based; keep new plugin kinds/venues/indicators additive.
 
-## 4. Bot management — 🟡 state ✅ · source view ✅ · custom actions ✅ (slice 1)
-**Landed this pass:** `Strategy::source()/actions()/run_action()` (defaults for Rust bots);
+## 4. Bot management — 🟡 state ✅ · source view+edit ✅ · custom actions ✅ · hot-reload ✅ (slices 1–2)
+**Slice 1:** `Strategy::source()/actions()/run_action()` (defaults for Rust bots);
 `RhaiBot` retains source + captures `fn action_*` at compile; `Supervisor::run_action`;
 endpoints `GET /bots/{name}/source`, `GET /bots/{name}/actions`,
 `POST /bots/{name}/actions/{action}` (sandboxed — actions return values, cannot place
-orders). Frontend Rhai tab loads source (read-only) + runs actions. Tests green.
-**Deferred (slice 2):** `PUT /bots/{name}/source` with compile + `Supervisor::reload`
-(swap strategy, preserve position/state, reject instrument change); action arguments;
-host-fn effect channel if actions must mutate trading state.
+orders). Frontend Rhai tab loads source + runs actions.
+**Slice 2 (this pass):** `PUT /bots/{name}/source` → `Supervisor::reload_bot` →
+`BotHandle::reload_source` → `RhaiBot::reload`. A reload recompiles/validates exactly as
+deploy (broken edit rejected, running script untouched), swaps decision logic in place
+**preserving position/state**, and **refuses** a changed instrument or signal contract
+(`SCRIPT.RELOAD_CONTRACT_CHANGED` — those are wired into the SignalRegistry at deploy) and
+a compiled-in Rust bot (`SCRIPT.NOT_SCRIPTED`). Target memo reset so the first post-reload
+bar re-evaluates. Frontend Rhai tab: editable textarea + "Save & reload" (dirty-tracked);
+domain-no surfaced inline. Codes catalogued; routes documented. 388 lib tests green.
+**Deferred (slice 3):** action arguments; host-fn effect channel if actions must mutate
+trading state; in-app CodeMirror editor with syntax highlighting.
 
 ## 4-old. Bot management — original gap analysis
 **Requested:** manage bots, change state, **edit code**, **add registered actions**,

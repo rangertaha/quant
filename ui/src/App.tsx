@@ -18,16 +18,11 @@ import { ToolRail } from './components/tv/ToolRail'
 import { Tabs } from './components/tv/Tabs'
 import { SymbolSearch } from './components/tv/SymbolSearch'
 import { IndicatorMenu } from './components/tv/IndicatorMenu'
-import { DetailsPanel } from './components/tv/DetailsPanel'
 import { ChartLegend } from './components/tv/ChartLegend'
 import { RangeBar, rangeToFrom, type Range } from './components/tv/RangeBar'
-import { Watchlist } from './components/Watchlist'
-import { AccountPanel } from './components/AccountPanel'
-import { OrderPanel } from './components/OrderPanel'
-import { RunsPanel } from './components/RunsPanel'
-import { JobsPanel } from './components/JobsPanel'
-import { RhaiPanel } from './components/RhaiPanel'
+import { RightRail } from './components/tv/RightRail'
 import { SettingsModal } from './components/SettingsModal'
+import { panelsForSlot, type PanelContext } from './lib/panelRegistry'
 import type { Timeframe, Venue } from './types'
 
 const WATCH_KEY = 'quant.watchlist'
@@ -59,6 +54,7 @@ export default function App() {
   const [tool, setTool] = useState<DrawTool>('cursor')
   const [hover, setHover] = useState<Crosshair>()
   const [range, setRange] = useState<Range>('All')
+  const [rightTab, setRightTab] = useState('watch')
   // Recompute the lower bound only when the range changes (stamps "now" then).
   const from = useMemo(() => rangeToFrom(range), [range])
   const [bottomOpen, setBottomOpen] = useState(true)
@@ -105,6 +101,27 @@ export default function App() {
   }
 
   const connected = health.error ? false : health.data !== undefined ? true : undefined
+
+  // Shared bag handed to every registered panel (see panelRegistry). Rebuilt
+  // each render — cheap, and keeps panels reading live poll state.
+  const panelCtx: PanelContext = {
+    client,
+    symbol,
+    timeframe,
+    venue,
+    watch,
+    quotes,
+    hover,
+    bars,
+    account,
+    bots,
+    runs,
+    jobs,
+    onSelectSymbol: setSymbol,
+    onAddSymbol: addSymbol,
+    onRemoveSymbol: removeSymbol,
+    refreshAll,
+  }
 
   return (
     <div className="tv-app">
@@ -154,54 +171,15 @@ export default function App() {
                 {bottomOpen ? '▾' : '▴'}
               </button>
             </div>
-            {bottomOpen && (
-              <Tabs
-                className="bottom-tabs"
-                tabs={[
-                  { key: 'runs', label: 'Runs', content: <RunsPanel runs={runs.data} error={runs.error} /> },
-                  { key: 'jobs', label: 'Jobs', content: <JobsPanel jobs={jobs} /> },
-                  { key: 'rhai', label: 'Rhai', content: <RhaiPanel client={client} bots={bots.data} /> },
-                ]}
-              />
-            )}
+            {bottomOpen && <Tabs className="bottom-tabs" tabs={panelsForSlot('bottom', panelCtx)} />}
           </div>
         </div>
 
         <aside className="tv-right">
-          <Tabs
-            tabs={[
-              {
-                key: 'watch',
-                label: 'Watchlist',
-                content: (
-                  <Watchlist
-                    symbols={watch}
-                    active={symbol}
-                    quotes={quotes}
-                    onSelect={setSymbol}
-                    onAdd={addSymbol}
-                    onRemove={removeSymbol}
-                  />
-                ),
-              },
-              {
-                key: 'details',
-                label: 'Details',
-                content: <DetailsPanel symbol={symbol} data={bars.data} hover={hover} />,
-              },
-              {
-                key: 'bots',
-                label: 'Bots',
-                content: (
-                  <div className="stacked">
-                    <AccountPanel account={account.data} bots={bots.data} error={account.error} />
-                    <OrderPanel client={client} bots={bots.data} onDone={refreshAll} />
-                  </div>
-                ),
-              },
-            ]}
-          />
+          <Tabs active={rightTab} onActive={setRightTab} tabs={panelsForSlot('right', panelCtx)} />
         </aside>
+
+        <RightRail active={rightTab} onSelect={setRightTab} />
       </div>
 
       {modal === 'search' && (

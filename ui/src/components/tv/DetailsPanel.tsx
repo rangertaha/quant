@@ -1,8 +1,9 @@
 import type { Crosshair } from '../../lib/chartConfig'
-import type { BarsResponse } from '../../types'
+import type { BarsResponse, Venue } from '../../types'
 
 interface Props {
   symbol: string
+  venue: Venue
   data: BarsResponse | undefined
   hover: Crosshair | undefined
 }
@@ -12,34 +13,72 @@ function fmt(n?: number): string {
   return n.toLocaleString(undefined, { maximumFractionDigits: 8 })
 }
 
-// Right-panel "Details": OHLCV under the crosshair, else the latest bar, plus a
-// session change readout.
-export function DetailsPanel({ symbol, data, hover }: Props) {
+function fmtCompact(n?: number): string {
+  if (n == null) return '—'
+  return n.toLocaleString(undefined, { notation: 'compact', maximumFractionDigits: 2 })
+}
+
+// Right-panel "Details": a TradingView-style instrument card. Big last price +
+// session change up top, then a day-range meter (where the current close sits
+// between the session low/high) and an O/H/L/C/Vol stat grid. Follows the
+// crosshair when hovering, else the latest bar.
+export function DetailsPanel({ symbol, venue, data, hover }: Props) {
   const bars = data?.bars ?? []
   const last = bars[bars.length - 1]
-  const first = bars[0]
+  const prev = bars[bars.length - 2]
   const show = hover ?? last
-  const changeAbs = last && first ? last.close - first.open : undefined
-  const changePct = last && first && first.open ? ((last.close - first.open) / first.open) * 100 : undefined
+
+  // Session change: latest close vs the previous bar's close.
+  const changeAbs = last && prev ? last.close - prev.close : undefined
+  const changePct = changeAbs != null && prev?.close ? (changeAbs / prev.close) * 100 : undefined
   const up = (changeAbs ?? 0) >= 0
+
+  // Where the shown close sits within its own low→high span (0–100%).
+  const lo = show?.low
+  const hi = show?.high
+  const cl = show?.close
+  const span = lo != null && hi != null ? hi - lo : 0
+  const pos = lo != null && cl != null && span > 0 ? ((cl - lo) / span) * 100 : 50
 
   return (
     <div className="details">
-      <div className="details-symbol">{symbol}</div>
-      {changeAbs !== undefined && (
-        <div className={`details-change ${up ? 'up' : 'down'}`}>
-          {up ? '+' : ''}
-          {fmt(changeAbs)} ({up ? '+' : ''}
-          {changePct?.toFixed(2)}%)
+      <div className="details-head">
+        <div className="details-symbol">{symbol}</div>
+        <div className="details-venue">{venue}</div>
+      </div>
+
+      {last && (
+        <div className="details-price-row">
+          <span className="details-price mono">{fmt(last.close)}</span>
+          {changeAbs !== undefined && (
+            <span className={`details-change ${up ? 'up' : 'down'}`}>
+              {up ? '▲' : '▼'} {up ? '+' : ''}
+              {fmt(changeAbs)} ({up ? '+' : ''}
+              {changePct?.toFixed(2)}%)
+            </span>
+          )}
         </div>
       )}
+
+      {show && span > 0 && (
+        <div className="day-range">
+          <span className="dr-end mono">{fmt(show.low)}</span>
+          <div className="dr-track">
+            <div className="dr-marker" style={{ left: `${Math.min(100, Math.max(0, pos))}%` }} />
+          </div>
+          <span className="dr-end mono">{fmt(show.high)}</span>
+        </div>
+      )}
+
       <div className="ohlc-grid">
-        <Cell label="O" value={fmt(show?.open)} />
-        <Cell label="H" value={fmt(show?.high)} />
-        <Cell label="L" value={fmt(show?.low)} />
-        <Cell label="C" value={fmt(show?.close)} />
-        <Cell label="Vol" value={fmt(show?.volume)} wide />
+        <Cell label="Open" value={fmt(show?.open)} />
+        <Cell label="High" value={fmt(show?.high)} />
+        <Cell label="Low" value={fmt(show?.low)} />
+        <Cell label="Close" value={fmt(show?.close)} />
+        <Cell label="Volume" value={fmtCompact(show?.volume)} wide />
       </div>
+
+      {!last && <div className="empty">No data</div>}
     </div>
   )
 }

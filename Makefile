@@ -191,6 +191,11 @@ config-path: ## Print every resolved config and data location
 # control-plane server; see docs/desktop-app-plan.md.
 # ---------------------------------------------------------------------------
 
+.PHONY: app
+app: ## Run the desktop app (installs deps if missing, then Vite + Tauri window)
+	@[ -d ui/node_modules ] || npm --prefix ui install
+	cargo tauri dev
+
 .PHONY: app-install
 app-install: ## Install the desktop app's frontend dependencies
 	npm --prefix ui install

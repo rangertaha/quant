@@ -19,6 +19,7 @@ import type { Bar } from '../types'
 import type { ChartType, Crosshair, DrawTool, IndicatorConfig } from '../lib/chartConfig'
 import type { LinePoint } from '../lib/indicators'
 import { indicatorById, instanceLabel } from '../lib/indicatorRegistry'
+import { crosshairModeFor, drawToolById } from '../lib/drawToolRegistry'
 import type { Palette } from '../lib/themes'
 
 const toLine = (pts: LinePoint[]) => pts.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
@@ -90,9 +91,11 @@ export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair 
       )
     })
 
-    // Click-to-draw: horizontal price line at the clicked price.
+    // Click-to-draw: registry-driven. A tool whose def declares `place: 'hline'`
+    // drops a horizontal price line at the clicked price.
     chart.subscribeClick((param: MouseEventParams) => {
-      if (toolRef.current !== 'hline' || !param.point || !mainRef.current) return
+      if (drawToolById(toolRef.current)?.place !== 'hline' || !param.point || !mainRef.current)
+        return
       const price = mainRef.current.coordinateToPrice(param.point.y)
       if (price == null) return
       const line = mainRef.current.createPriceLine({
@@ -117,12 +120,15 @@ export function Chart({ bars, chartType, indicators, tool, palette, onCrosshair 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Clear drawings when the tool is switched to 'clear'.
+  // Clear drawings when a tool that declares `clears` is selected, and reflect
+  // the tool's crosshair mode (cursor = magnet, crosshair = normal).
   useEffect(() => {
-    if (tool === 'clear' && mainRef.current) {
+    const chart = chartRef.current
+    if (drawToolById(tool)?.clears && mainRef.current) {
       for (const l of priceLinesRef.current) mainRef.current.removePriceLine(l)
       priceLinesRef.current = []
     }
+    if (chart) chart.applyOptions({ crosshair: { mode: crosshairModeFor(tool) } })
   }, [tool])
 
   // (Re)create the main price series when the chart type OR palette changes, so
