@@ -421,6 +421,34 @@ paths:
               schema: { $ref: "#/components/schemas/ApiError" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /jobs/schema:
+    get:
+      tags: [Jobs]
+      operationId: jobSchemas
+      summary: Parameter schema for every job type — for building submission forms
+      description: |
+        One schema per job type. Each field carries the same shape as a plugin
+        descriptor's field, so a client renders a submission form for any job
+        type from data alone rather than hardcoding each one's fields.
+      responses:
+        "200":
+          description: The per-type parameter schemas.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        type: { type: string }
+                        fields:
+                          type: array
+                          items: { $ref: "#/components/schemas/FieldSchema" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /jobs/{id}:
     get:
       tags: [Jobs]
@@ -762,6 +790,21 @@ components:
               ok: { type: boolean }
               status: { type: [string, "null"] }
               code: { type: [string, "null"] }
+
+    FieldSchema:
+      type: object
+      description: One form field — the shape shared by plugin descriptors and job schemas.
+      properties:
+        key: { type: string }
+        type: { type: string, enum: [string, text, number, boolean, enum, secret] }
+        required: { type: boolean }
+        help: { type: string }
+        default: { description: The default value, or null. }
+        options:
+          type: array
+          items: { type: string }
+          description: Present only for an enum field.
+      required: [key, type, required]
 
     JobRecord:
       type: object

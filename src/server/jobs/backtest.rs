@@ -23,9 +23,11 @@ use crate::core::{Bar, Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use crate::data::Catalog;
 use crate::engine::{FillConfig, GateLimits, SizerConfig};
 use crate::server::jobs::data::{
-    parse_date, parse_symbol, parse_timeframe, parse_venue, required_str,
+    from_field, parse_date, parse_symbol, parse_timeframe, parse_venue, required_str, symbol_field,
+    timeframe_field, to_field, venue_field,
 };
-use crate::server::jobs::{Job, JobCtx, JobOutcome};
+use crate::server::jobs::{param, Job, JobCtx, JobOutcome};
+use crate::server::plugins::{FieldKind, FieldSpec};
 use crate::server::runs::{RunArtifact, RunStore};
 use crate::plugins::strategy::{SmaCross, Strategy};
 
@@ -140,6 +142,58 @@ impl Job for BacktestJob {
         "backtest"
     }
 
+    fn params(&self) -> Vec<FieldSpec> {
+        vec![
+            symbol_field(),
+            timeframe_field(),
+            venue_field(),
+            from_field(false),
+            to_field(),
+            param(
+                "bot",
+                FieldKind::Text,
+                false,
+                None,
+                "Rhai bot source [default: the built-in sma_cross]",
+            ),
+            param(
+                "fast",
+                FieldKind::Integer,
+                false,
+                Some(json!(20)),
+                "Fast MA period (built-in strategy)",
+            ),
+            param(
+                "slow",
+                FieldKind::Integer,
+                false,
+                Some(json!(50)),
+                "Slow MA period (built-in strategy)",
+            ),
+            param(
+                "cash",
+                FieldKind::Float,
+                false,
+                Some(json!(10_000.0)),
+                "Starting cash, in quote currency",
+            ),
+            param(
+                "fee_bps",
+                FieldKind::Integer,
+                false,
+                Some(json!(60)),
+                "Taker fee, in basis points",
+            ),
+            param(
+                "slippage_bps",
+                FieldKind::Integer,
+                false,
+                Some(json!(5)),
+                "Slippage assumption, in basis points",
+            ),
+        ]
+    }
+
     async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
         let symbol = parse_symbol(&params)?;
         let tf = parse_timeframe(&params)?;
@@ -247,6 +301,30 @@ impl Job for SweepJob {
         "sweep"
     }
 
+    fn params(&self) -> Vec<FieldSpec> {
+        vec![
+            symbol_field(),
+            timeframe_field(),
+            venue_field(),
+            from_field(false),
+            to_field(),
+            param(
+                "fast",
+                FieldKind::Integer,
+                true,
+                None,
+                "Fast MA period — or a JSON array like [5, 10, 20] to sweep a grid",
+            ),
+            param(
+                "slow",
+                FieldKind::Integer,
+                true,
+                None,
+                "Slow MA period — or a JSON array like [30, 50, 100] to sweep a grid",
+            ),
+        ]
+    }
+
     async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
         let symbol = parse_symbol(&params)?;
         let tf = parse_timeframe(&params)?;
@@ -330,6 +408,32 @@ pub struct CompareJob {
 impl Job for CompareJob {
     fn kind(&self) -> &str {
         "compare"
+    }
+
+    fn params(&self) -> Vec<FieldSpec> {
+        vec![
+            param(
+                "a",
+                FieldKind::String,
+                true,
+                None,
+                "Baseline run id (e.g. the backtest)",
+            ),
+            param(
+                "b",
+                FieldKind::String,
+                true,
+                None,
+                "Candidate run id (e.g. the paper session)",
+            ),
+            param(
+                "tolerance_bps",
+                FieldKind::Float,
+                false,
+                Some(json!(10.0)),
+                "Flag if mean execution slippage exceeds this, in basis points",
+            ),
+        ]
     }
 
     async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
@@ -426,6 +530,32 @@ pub struct ParityJob {
 impl Job for ParityJob {
     fn kind(&self) -> &str {
         "parity"
+    }
+
+    fn params(&self) -> Vec<FieldSpec> {
+        vec![
+            param(
+                "run",
+                FieldKind::String,
+                true,
+                None,
+                "Recorded run id to verify",
+            ),
+            param(
+                "bot",
+                FieldKind::Text,
+                true,
+                None,
+                "Rhai bot source that produced the run",
+            ),
+            param(
+                "ticks",
+                FieldKind::Text,
+                true,
+                None,
+                "JSON array of recorded ticks (from quant paper --record)",
+            ),
+        ]
     }
 
     async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {

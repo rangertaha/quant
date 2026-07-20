@@ -128,6 +128,7 @@ pub fn router(state: Shared) -> Router {
         .route("/account", get(account))
         .route("/commands", post(run_command))
         .route("/jobs", get(list_jobs).post(submit_job))
+        .route("/jobs/schema", get(list_job_schemas))
         .route("/jobs/{id}", get(get_job))
         .route("/signals/{name}", post(receive_signal))
         .route("/secrets", get(list_secrets).post(set_secret))
@@ -547,6 +548,28 @@ async fn list_jobs(
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
     let jobs: Vec<_> = state.jobs.list().iter().map(|r| r.to_json()).collect();
     Ok(Json(json!({ "jobs": jobs })))
+}
+
+/// `GET /jobs/schema` — the parameter schema for every job type, so a client can
+/// render a submission form for any of them from data alone rather than
+/// hardcoding each job's fields. Each field carries the same shape as a plugin
+/// descriptor's (`key`, `type`, `required`, `help`, `default`, enum `options`).
+async fn list_job_schemas(State(state): State<Shared>) -> Json<serde_json::Value> {
+    use crate::server::jobs::{build_job, JOB_KINDS};
+    let jobs: Vec<_> = JOB_KINDS
+        .iter()
+        .filter_map(|kind| {
+            build_job(kind, state.data_dir.clone()).map(|job| {
+                let fields: Vec<_> = job
+                    .params()
+                    .iter()
+                    .map(crate::server::plugins::field_schema_json)
+                    .collect();
+                json!({ "type": kind, "fields": fields })
+            })
+        })
+        .collect();
+    Json(json!({ "jobs": jobs }))
 }
 
 /// `POST /signals/:name { "value": .., "ts_event"? }` — push to a webhook source.
@@ -1350,6 +1373,27 @@ mod tests {
         assert_eq!(page.status(), StatusCode::OK);
         let spec = crate::server::docs::openapi_yaml().await.into_response();
         assert_eq!(spec.status(), StatusCode::OK);
+    }
+
+    /// `GET /jobs/schema` offers a renderable form for every job type — one
+    /// schema per kind, each field carrying type/required/help.
+    #[tokio::test]
+    async fn job_schemas_cover_every_type() {
+        let schemas = list_job_schemas(State(state())).await.0;
+        let jobs = schemas["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 7, "one schema per job kind");
+
+        let compare = jobs.iter().find(|j| j["type"] == "compare").unwrap();
+        let keys: Vec<_> = compare["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert!(keys.contains(&"a") && keys.contains(&"b") && keys.contains(&"tolerance_bps"));
+
+        let f0 = &compare["fields"][0];
+        assert!(f0["type"].is_string() && f0["required"].is_boolean() && f0["help"].is_string());
     }
 
     #[tokio::test]

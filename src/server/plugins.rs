@@ -53,6 +53,9 @@ impl PluginKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldKind {
     String,
+    /// A multi-line string — Rhai bot source, a JSON blob — the UI renders as a
+    /// textarea rather than a single-line input.
+    Text,
     Integer,
     Float,
     Boolean,
@@ -68,6 +71,7 @@ impl FieldKind {
     fn wire(&self) -> &'static str {
         match self {
             FieldKind::String => "string",
+            FieldKind::Text => "text",
             FieldKind::Integer | FieldKind::Float => "number",
             FieldKind::Boolean => "boolean",
             FieldKind::Enum(_) => "enum",
@@ -77,7 +81,7 @@ impl FieldKind {
 
     fn accepts(&self, v: &Value) -> bool {
         match self {
-            FieldKind::String => v.is_string(),
+            FieldKind::String | FieldKind::Text => v.is_string(),
             FieldKind::Integer => v.is_i64() || v.is_u64(),
             FieldKind::Float => v.is_number(),
             FieldKind::Boolean => v.is_boolean(),
@@ -349,6 +353,30 @@ pub fn descriptor_json(
         "enabled": cfg.plugin.enabled,
         "fields": fields,
     })
+}
+
+/// Render one field's schema as JSON — key, type, whether it's required, help,
+/// default, and (for an enum) its options.
+///
+/// The shape a UI builds a form control from, WITHOUT any bound config value or
+/// secret state: it describes the field, not a stored configuration. Shared by
+/// the plugin descriptors and the job-parameter schemas, so a client learns one
+/// field format for both.
+pub fn field_schema_json(f: &FieldSpec) -> Value {
+    let mut field = json!({
+        "key": f.key,
+        "type": f.kind.wire(),
+        "required": f.required,
+        "help": f.help,
+        "default": f.default.clone().unwrap_or(Value::Null),
+    });
+    if let FieldKind::Enum(opts) = &f.kind {
+        field
+            .as_object_mut()
+            .expect("object")
+            .insert("options".into(), json!(opts));
+    }
+    field
 }
 
 // --- the registry --------------------------------------------------------

@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 
 use crate::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use crate::data::Catalog;
-use crate::server::jobs::{Job, JobCtx, JobOutcome};
+use crate::server::jobs::{param, Job, JobCtx, JobOutcome};
+use crate::server::plugins::{FieldKind, FieldSpec};
 
 /// Map a job type string to its implementation.
 ///
@@ -72,6 +73,63 @@ pub(super) fn parse_date(s: &str) -> Result<chrono::DateTime<Utc>> {
     Ok(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).expect("midnight is valid")))
 }
 
+// -- shared param schemas ---------------------------------------------------
+
+/// The instrument field — every data job needs one.
+pub(super) fn symbol_field() -> FieldSpec {
+    param(
+        "symbol",
+        FieldKind::String,
+        true,
+        None,
+        "Instrument, e.g. BTC-USD",
+    )
+}
+
+/// Bar interval, as a dropdown defaulting to 1h.
+pub(super) fn timeframe_field() -> FieldSpec {
+    param(
+        "timeframe",
+        FieldKind::Enum(vec!["1m", "5m", "15m", "1h", "6h", "1d"]),
+        false,
+        Some(json!("1h")),
+        "Bar interval",
+    )
+}
+
+/// Data source, as a dropdown defaulting to coinbase.
+pub(super) fn venue_field() -> FieldSpec {
+    param(
+        "venue",
+        FieldKind::Enum(vec!["coinbase", "kraken", "binance", "massive"]),
+        false,
+        Some(json!("coinbase")),
+        "Data source",
+    )
+}
+
+/// Inclusive start date; `required` differs by job.
+pub(super) fn from_field(required: bool) -> FieldSpec {
+    param(
+        "from",
+        FieldKind::String,
+        required,
+        None,
+        "Inclusive start, YYYY-MM-DD",
+    )
+}
+
+/// Exclusive end date, defaulting to now when omitted.
+pub(super) fn to_field() -> FieldSpec {
+    param(
+        "to",
+        FieldKind::String,
+        false,
+        None,
+        "Exclusive end, YYYY-MM-DD [default: now]",
+    )
+}
+
 // -- verify -----------------------------------------------------------------
 
 /// Check stored bars for gaps, duplicates, and malformed rows.
@@ -88,6 +146,10 @@ pub struct VerifyJob {
 impl Job for VerifyJob {
     fn kind(&self) -> &str {
         "verify"
+    }
+
+    fn params(&self) -> Vec<FieldSpec> {
+        vec![symbol_field(), timeframe_field(), venue_field()]
     }
 
     async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
@@ -128,6 +190,16 @@ pub struct BackfillJob {
 impl Job for BackfillJob {
     fn kind(&self) -> &str {
         "backfill"
+    }
+
+    fn params(&self) -> Vec<FieldSpec> {
+        vec![
+            symbol_field(),
+            timeframe_field(),
+            venue_field(),
+            from_field(true),
+            to_field(),
+        ]
     }
 
     async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
@@ -208,6 +280,23 @@ pub struct ReconcileJob {
 impl Job for ReconcileJob {
     fn kind(&self) -> &str {
         "reconcile"
+    }
+
+    fn params(&self) -> Vec<FieldSpec> {
+        vec![
+            symbol_field(),
+            timeframe_field(),
+            venue_field(),
+            from_field(true),
+            to_field(),
+            param(
+                "tolerance_bps",
+                FieldKind::Float,
+                false,
+                Some(json!(5.0)),
+                "Max OHLC deviation before a bar is flagged, in basis points",
+            ),
+        ]
     }
 
     async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome> {
@@ -325,6 +414,27 @@ mod tests {
         assert!(build_job("reconcile", PathBuf::from("/tmp")).is_some());
         assert!(build_job("backfill", PathBuf::from("/tmp")).is_some());
         assert!(build_job("nonsense", PathBuf::from("/tmp")).is_none());
+    }
+
+    /// `JOB_KINDS` and `build_job` stay in step, and every job declares a
+    /// non-empty param schema (so `GET /jobs/schema` never lists an empty form).
+    #[test]
+    fn every_declared_job_kind_builds_and_has_a_schema() {
+        use crate::server::jobs::JOB_KINDS;
+        for kind in JOB_KINDS {
+            let job = build_job(kind, PathBuf::from("/tmp"))
+                .unwrap_or_else(|| panic!("JOB_KINDS lists '{kind}' but build_job does not build it"));
+            let fields = job.params();
+            assert!(!fields.is_empty(), "{kind} declares no params");
+            // A required field with a default is contradictory.
+            for f in &fields {
+                assert!(
+                    !(f.required && f.default.is_some()),
+                    "{kind}.{} is required yet has a default",
+                    f.key
+                );
+            }
+        }
     }
 
     /// The reconcile job's result rows carry the mismatch kind and, for a

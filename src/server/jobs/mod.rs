@@ -142,7 +142,46 @@ pub trait Job: Send + Sync {
     /// job reads the fields it needs and validates them, so a bad request fails
     /// as `JOB.BAD_PARAMS` here rather than midway through.
     async fn run(&self, params: Value, ctx: JobCtx) -> Result<JobOutcome>;
+
+    /// The parameters this job accepts, as a schema a UI can render a
+    /// submission form from — the same `FieldSpec` shape the plugin descriptors
+    /// use. Empty by default; each job declares its own. `GET /jobs/schema`
+    /// serves these so a client builds a form for any job type from data alone,
+    /// without hardcoding each one's fields.
+    fn params(&self) -> Vec<crate::server::plugins::FieldSpec> {
+        Vec::new()
+    }
 }
+
+/// Build a `FieldSpec` for a job parameter. A small constructor so a job's
+/// `params()` reads as a list of fields rather than struct-literal noise.
+pub(crate) fn param(
+    key: &'static str,
+    kind: crate::server::plugins::FieldKind,
+    required: bool,
+    default: Option<Value>,
+    help: &'static str,
+) -> crate::server::plugins::FieldSpec {
+    crate::server::plugins::FieldSpec {
+        key,
+        kind,
+        required,
+        default,
+        help,
+    }
+}
+
+/// The job type strings `build_job` knows, so `GET /jobs/schema` can enumerate
+/// them without duplicating the match. A test asserts the two stay in step.
+pub const JOB_KINDS: &[&str] = &[
+    "backfill",
+    "verify",
+    "reconcile",
+    "backtest",
+    "sweep",
+    "compare",
+    "parity",
+];
 
 /// The registry of submitted jobs and their live state.
 ///
