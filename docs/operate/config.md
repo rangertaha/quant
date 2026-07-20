@@ -51,20 +51,24 @@ approximated.
 
 ## Which set is used
 
-Resolution order, first match wins:
+Resolution order for the config **file**, first match wins (`Config::load`):
 
 ```
-1.  --config <path>            explicit flag
-2.  $QUANT_CONFIG_DIR          environment
-3.  euid == 0                  -> system paths
-4.  otherwise                  -> user paths
+1.  --config <path>            explicit flag  (path to the file)
+2.  $QUANT_CONFIG              environment    (path to the file)
+3.  <config_dir>/config.toml   the resolved config dir (see Locations)
 ```
 
-**Why `euid` and not "is there an `/etc/quant`":** a systemd unit running as a
-dedicated non-root `quant` user must still use system paths. That case is
-handled by `QUANT_CONFIG_DIR` in the unit's `Environment=`, which is explicit
-and auditable — rather than inferring intent from a file's existence, which
-silently changes behavior when someone creates a directory.
+The `config_dir` follows the [`directories`](https://docs.rs/directories)
+crate's user-path conventions ([Locations](#locations)); `$QUANT_DATA_DIR` roots
+where data and config live when set.
+
+> **Still design:** selecting the *system* set (`/etc/quant`) automatically. The
+> intended rule is `euid == 0 → system paths`, with a dedicated non-root `quant`
+> service user opting in explicitly via its systemd `Environment=` — explicit and
+> auditable, rather than inferring intent from whether `/etc/quant` exists (which
+> silently changes behavior the moment someone creates the directory). Not wired
+> yet: today the directory comes from the `directories` crate.
 
 `quant config path` prints every resolved location and why, which is the first
 thing to run when something is not where you expect:
