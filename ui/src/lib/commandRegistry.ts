@@ -30,6 +30,10 @@ export interface CommandContext {
   openSearch: () => void
   openIndicators: () => void
   openSettings: () => void
+  /** Export the active chart (with drawings) as a PNG (F1 snapshot). */
+  snapshot: () => void
+  /** Toggle app fullscreen (Tauri window / browser document). */
+  fullscreen: () => void
 }
 
 /** Every command available right now, grouped for display. */
@@ -38,6 +42,8 @@ export function buildCommands(ctx: CommandContext): Command[] {
     { id: 'act-search', title: 'Symbol search', group: 'Actions', hint: '⌘', run: ctx.openSearch },
     { id: 'act-indicators', title: 'Indicators…', group: 'Actions', run: ctx.openIndicators },
     { id: 'act-settings', title: 'Settings', group: 'Actions', run: ctx.openSettings },
+    { id: 'act-snapshot', title: 'Snapshot — export chart as PNG', group: 'Actions', run: ctx.snapshot },
+    { id: 'act-fullscreen', title: 'Toggle fullscreen', group: 'Actions', run: ctx.fullscreen },
   ]
   for (const s of ctx.symbols) {
     cmds.push({ id: `sym-${s}`, title: `Go to ${s}`, group: 'Symbol', run: () => ctx.onSymbol(s) })

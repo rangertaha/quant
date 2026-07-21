@@ -457,12 +457,22 @@ export default function App() {
     openSearch: () => setModal('search'),
     openIndicators: () => setModal('indicators'),
     openSettings: () => setModal('settings'),
+    snapshot: takeSnapshot,
+    fullscreen: () => void toggleFullscreen(),
   }
 
   // Replay: the chart and legend see only bars up to the cursor while active.
-  const allBars = bars.data?.bars ?? []
-  const shownBars = replay ? allBars.slice(0, replay.i + 1) : allBars
-  const shownData = replay && bars.data ? { ...bars.data, bars: shownBars } : bars.data
+  // Memoized so consumers (Chart, legend, DataWindow) keep a stable identity
+  // between polls — a fresh array every render re-ran their memos for nothing.
+  const allBars = useMemo(() => bars.data?.bars ?? [], [bars.data])
+  const shownBars = useMemo(
+    () => (replay ? allBars.slice(0, replay.i + 1) : allBars),
+    [allBars, replay],
+  )
+  const shownData = useMemo(
+    () => (replay && bars.data ? { ...bars.data, bars: shownBars } : bars.data),
+    [bars.data, replay, shownBars],
+  )
 
   const toggleReplay = () => {
     if (replay) setReplay(null)
