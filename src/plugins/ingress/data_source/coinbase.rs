@@ -312,4 +312,103 @@ mod tests {
             Utc.timestamp_opt(start + 5 * step, 0).unwrap(),
         ));
     }
+
+    // --- networked paths, against an API-doc-shaped mock (wiremock) ------------
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The documented Coinbase Exchange candles response is a JSON array of
+    /// `[time, low, high, open, close, volume]` rows, newest-first. `candles`
+    /// must parse it, order oldest-first, and clamp to the requested range.
+    #[tokio::test]
+    async fn candles_parses_a_documented_response_oldest_first() {
+        let server = MockServer::start().await;
+        let step = Timeframe::H1.seconds();
+        let t0 = 1_704_117_600;
+        // Two hourly rows, newest-first as the venue returns them.
+        let body = serde_json::json!([
+            [t0 + step, 101.0, 111.0, 105.0, 108.0, 2.0],
+            [t0,        90.0,  110.0, 100.0, 105.0, 3.5],
+        ]);
+        Mock::given(method("GET"))
+            .and(path("/products/BTC-USD/candles"))
+            .and(query_param("granularity", step.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let cb = Coinbase::new().with_base(server.uri());
+        let bars = cb
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 2 * step))
+            .await
+            .unwrap();
+
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].ts_open.timestamp(), t0, "oldest first");
+        assert_eq!(bars[1].ts_open.timestamp(), t0 + step);
+        assert_eq!(bars[0].close, Price(Decimal::from(105)));
+    }
+
+    /// HTTP 429 maps to the dedicated rate-limit error, not a generic failure —
+    /// backfill retry/backoff keys off it.
+    #[tokio::test]
+    async fn candles_maps_429_to_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+
+        let cb = Coinbase::new().with_base(server.uri());
+        let t0 = 1_704_117_600;
+        let err = cb
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::VenueRateLimited), "got {err:?}");
+    }
+
+    /// A non-success, non-429 status is a rejection carrying the venue's body.
+    #[tokio::test]
+    async fn candles_maps_400_to_a_rejection_with_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string("granularity too small"),
+            )
+            .mount(&server)
+            .await;
+
+        let cb = Coinbase::new().with_base(server.uri());
+        let t0 = 1_704_117_600;
+        let err = cb
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        match err {
+            Error::VenueRejected { status, body } => {
+                assert_eq!(status, 400);
+                assert!(body.contains("granularity"), "body carried: {body}");
+            }
+            other => panic!("expected VenueRejected, got {other:?}"),
+        }
+    }
+
+    /// Malformed JSON (not the documented array shape) is surfaced as an error,
+    /// never silently treated as an empty result.
+    #[tokio::test]
+    async fn candles_rejects_malformed_json() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{\"not\":\"an array\"}"))
+            .mount(&server)
+            .await;
+
+        let cb = Coinbase::new().with_base(server.uri());
+        let t0 = 1_704_117_600;
+        assert!(cb
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .is_err());
+    }
 }

@@ -83,6 +83,10 @@ postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring"]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = "3"
 rust_decimal_macros = "1"
+# Mock HTTP server for testing venue adapters against API-doc-shaped fixtures
+# (request assertions, pagination, rate-limit / rejection / malformed paths)
+# without touching a live venue.
+wiremock = "0.6"
 
 [profile.release]
 lto = "thin"
