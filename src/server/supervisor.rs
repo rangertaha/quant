@@ -150,6 +150,19 @@ impl Supervisor {
     }
 
     pub fn add(&mut self, bot: BotHandle, sleeve: Decimal) -> Result<()> {
+        // Reject a duplicate name HERE, where the collision is visible. The
+        // allocator is a map keyed by name, so a second bot would silently
+        // OVERWRITE the sleeve (one entry) while `bots` gained a second handle
+        // sharing the name — both sizing against the one surviving sleeve (~2x the
+        // intended notional), fills landing on only the first (every lookup is
+        // `find(|b| b.name == name)`), and the second's tracked book diverging
+        // from the venue without bound. A silent double-deploy on the money path.
+        if self.bots.iter().any(|b| b.name == bot.name) {
+            return Err(crate::core::Error::Other(anyhow::anyhow!(
+                "VALIDATION.DUPLICATE_NAME: a bot named {:?} is already deployed",
+                bot.name
+            )));
+        }
         self.allocator.allocate(bot.name.clone(), sleeve)?;
         self.bots.push(bot);
         Ok(())
@@ -802,6 +815,24 @@ mod tests {
     }
 
     /// A scoped `flatten` must touch ONLY the named bots — flattening every bot
+    /// A second bot sharing a name must be REFUSED — otherwise both size against
+    /// the one surviving sleeve (double exposure), fills land on only the first
+    /// (find-by-name), and the second's book diverges. The collision is invisible
+    /// to the allocator (a map that just overwrites), so `add` must catch it.
+    #[test]
+    fn a_duplicate_bot_name_is_refused() {
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.add(BotHandle::new("momentum", sym.clone(), Box::new(NoOp)), dec!(0.3))
+            .unwrap();
+        let err = sup
+            .add(BotHandle::new("momentum", sym, Box::new(NoOp)), dec!(0.4))
+            .expect_err("a duplicate name must be refused");
+        assert!(err.to_string().contains("DUPLICATE_NAME"), "got {err}");
+        // The second deploy neither added a handle nor overwrote the sleeve.
+        assert_eq!(sup.bots.len(), 1, "no second handle");
+    }
+
     /// on a per-bot request would silently liquidate positions the operator meant
     /// to leave open.
     #[test]
