@@ -177,11 +177,19 @@ impl CoinbaseBroker {
             .await
             .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
 
-        if !resp.status().is_success() {
-            return Err(Error::VenueRejected {
-                status: resp.status().as_u16(),
-                body: resp.text().await.unwrap_or_default(),
-            });
+        match resp.status().as_u16() {
+            200..=299 => {}
+            // A rate-limited read is retryable — surface VenueRateLimited (which
+            // `Error::retryable()` says to back off on) rather than folding it into
+            // the non-retryable VenueRejected, matching the Polymarket broker and
+            // the candle adapters so reconciliation backs off instead of aborting.
+            429 => return Err(Error::VenueRateLimited),
+            other => {
+                return Err(Error::VenueRejected {
+                    status: other,
+                    body: resp.text().await.unwrap_or_default(),
+                });
+            }
         }
 
         let rows: Vec<serde_json::Value> = resp
@@ -245,11 +253,17 @@ impl CoinbaseBroker {
                 .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
 
             // Fail loud on a non-success status — an empty book here is dangerous.
-            if !resp.status().is_success() {
-                return Err(Error::VenueRejected {
-                    status: resp.status().as_u16(),
-                    body: resp.text().await.unwrap_or_default(),
-                });
+            // A 429 is retryable (VenueRateLimited), not a hard rejection, so a
+            // paginated walk that trips the rate limit can back off and resume.
+            match resp.status().as_u16() {
+                200..=299 => {}
+                429 => return Err(Error::VenueRateLimited),
+                other => {
+                    return Err(Error::VenueRejected {
+                        status: other,
+                        body: resp.text().await.unwrap_or_default(),
+                    });
+                }
             }
 
             // The next-page cursor is a response header, read before the body is
@@ -718,6 +732,38 @@ mod tests {
                 other => panic!("a {status} must be an error, got {other:?}"),
             }
         }
+    }
+
+    /// A 429 on a reconciliation read is retryable — `VenueRateLimited`, not the
+    /// non-retryable `VenueRejected` — so backoff logic engages instead of a hard
+    /// abort. Covers both `balances` and the paginated `open_orders`, and
+    /// `test_credentials` (which probes via `balances`) propagates it as an error
+    /// rather than mis-reading a rate limit as an auth failure.
+    #[tokio::test]
+    async fn a_429_on_a_read_is_retryable_not_a_hard_rejection() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(429).set_body_string("rate limited"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/orders"))
+            .respond_with(ResponseTemplate::new(429).set_body_string("rate limited"))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+
+        assert!(matches!(broker.balances().await, Err(Error::VenueRateLimited)));
+        assert!(matches!(broker.open_orders().await, Err(Error::VenueRateLimited)));
+        // A rate-limited probe must not read as "bad credentials" (Ok(false)).
+        assert!(matches!(
+            broker.test_credentials().await,
+            Err(Error::VenueRateLimited)
+        ));
     }
 
     /// `test_credentials` maps a working `/accounts` read to `Ok(true)`.
