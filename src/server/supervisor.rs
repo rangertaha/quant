@@ -323,6 +323,37 @@ impl Supervisor {
             }
         }
 
+        // Flattening bots close their position THIS bar, through the same gate
+        // and dispatch path as any order. Without this a `flatten` command only
+        // marks the bot and its exit is never traded — the position is stranded.
+        // A flatten is exposure-reducing, so the gate permits it even with the
+        // kill switch engaged. `apply_fill` marks the bot Stopped once it is flat.
+        let mut flattening: Vec<usize> = (0..self.bots.len())
+            .filter(|&i| {
+                self.bots[i].state == BotState::Flattening
+                    && self.bots[i].instrument == bar.symbol
+                    && !self.bots[i].position.is_zero()
+            })
+            .collect();
+        flattening.sort_by_key(|&i| self.bots[i].name.clone());
+        for &i in &flattening {
+            let bot = &self.bots[i];
+            let side = if bot.position > Decimal::ZERO {
+                crate::core::event::Side::Sell
+            } else {
+                crate::core::event::Side::Buy
+            };
+            proposed.push((
+                bot.name.clone(),
+                Order {
+                    venue: bot.venue,
+                    symbol: bot.instrument.clone(),
+                    side,
+                    qty: crate::core::Quantity(bot.position.abs()),
+                },
+            ));
+        }
+
         // Publications, drained only now that every bot has decided. Observed
         // into the book here, they carry `ts_available = bar.ts_close` and so
         // become visible from the NEXT bar — never this one.
@@ -451,6 +482,10 @@ impl Supervisor {
     pub fn apply_fill(&mut self, bot: &str, signed_qty: Decimal) {
         if let Some(b) = self.bots.iter_mut().find(|b| b.name == bot) {
             b.position += signed_qty;
+            // A flattening bot that has returned to flat has finished flattening.
+            if b.state == BotState::Flattening && b.position.is_zero() {
+                b.state = BotState::Stopped;
+            }
         }
     }
 
@@ -519,5 +554,82 @@ impl Supervisor {
             .filter(|b| b.instrument.as_str() == symbol)
             .map(|b| b.position * price.0)
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::event::Side;
+    use crate::core::{Quantity, Timeframe};
+    use chrono::{TimeZone, Utc};
+    use rust_decimal_macros::dec;
+
+    /// A strategy that never trades — enough to stand up a bot in a test.
+    struct NoOp;
+    impl Strategy for NoOp {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        fn on_bar(&mut self, _bar: &Bar) -> Option<f64> {
+            None
+        }
+    }
+
+    fn btc_bar(close: f64) -> Bar {
+        let p = |v: f64| Price(Decimal::try_from(v).unwrap());
+        Bar::new(
+            Venue::Coinbase,
+            Symbol::new("BTC-USD").unwrap(),
+            Timeframe::H1,
+            Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
+            p(close),
+            p(close),
+            p(close),
+            p(close),
+            Quantity(Decimal::ONE),
+        )
+    }
+
+    /// The `flatten` regression: a flattening bot must actually close its
+    /// position through the pipeline, then stop — not sit stranded.
+    #[test]
+    fn a_flattening_bot_closes_its_position_then_stops() {
+        let mut sup = Supervisor::new(dec!(100000));
+        let sym = Symbol::new("BTC-USD").unwrap();
+        sup.add(BotHandle::new("b", sym, Box::new(NoOp)), dec!(0.5))
+            .unwrap();
+
+        // A long position, marked to flatten.
+        sup.bots[0].position = dec!(2);
+        sup.bots[0].state = BotState::Flattening;
+
+        // The next bar emits a full closing sell through the gate + dispatch.
+        let tick = sup.on_bar(&btc_bar(50_000.0));
+        assert!(
+            tick.orders
+                .iter()
+                .any(|(n, o)| n == "b" && o.side == Side::Sell && o.qty.0 == dec!(2)),
+            "a flattening bot must emit its closing order: {:?}",
+            tick.orders
+        );
+
+        // Applying that fill returns the bot to flat and stops it.
+        sup.apply_fill("b", dec!(-2));
+        assert_eq!(sup.bots[0].position, dec!(0));
+        assert!(matches!(sup.bots[0].state, BotState::Stopped));
+    }
+
+    /// A flattening bot with no position has nothing to close and emits nothing.
+    #[test]
+    fn a_flat_flattening_bot_emits_no_order() {
+        let mut sup = Supervisor::new(dec!(100000));
+        let sym = Symbol::new("BTC-USD").unwrap();
+        sup.add(BotHandle::new("b", sym, Box::new(NoOp)), dec!(0.5))
+            .unwrap();
+        sup.bots[0].state = BotState::Flattening; // position stays 0
+
+        let tick = sup.on_bar(&btc_bar(50_000.0));
+        assert!(tick.orders.is_empty(), "no position → no close order");
     }
 }
