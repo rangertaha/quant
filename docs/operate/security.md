@@ -18,9 +18,12 @@ implemented.
 > `SecretStore` and never calls `load_file`, and there is no save path — so
 > `secrets.toml` is NOT read on startup, and secrets set via `POST /secrets`
 > live in process memory only and are **lost on restart**. Until file/keyring
-> persistence lands, provide broker credentials via **environment variables**
-> (`KALSHI_API_KEY_ID` / `KALSHI_PRIVATE_KEY`, `POLYMARKET_API_KEY` / `_SECRET`
-> / `_PASSPHRASE`, `MASSIVE_API_KEY`) — what the adapters actually read. The
+> persistence lands, provide broker credentials via **environment variables** —
+> what the adapters actually read: `KALSHI_API_KEY_ID` + `KALSHI_PRIVATE_KEY`;
+> `MASSIVE_API_KEY`; and for Polymarket **all four** of `POLYMARKET_API_KEY`,
+> `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`, `POLYMARKET_WALLET_ADDRESS`
+> (any missing → the broker stays disarmed), plus `POLYMARKET_WALLET_KEY` to place
+> orders (see `polymarket.env.example`). The
 > `secrets.toml`/deployment examples below describe the intended end state, not
 > current behavior.
 
