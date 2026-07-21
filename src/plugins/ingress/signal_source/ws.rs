@@ -166,8 +166,12 @@ pub async fn stream_loop(source: WsSignalSource, tx: mpsc::Sender<SignalValue>) 
     const HEALTHY: StdDuration = StdDuration::from_secs(30);
     let mut backoff = 1u64;
     loop {
-        let started = tokio::time::Instant::now();
-        match connect_and_stream(&source, &tx).await {
+        // Set once the handshake+subscribe succeed and streaming begins — NOT at
+        // connect start. A connection is "healthy" by how long it actually
+        // *streamed*, so a handshake that hangs and then errors doesn't count as
+        // a healthy session (see the reset below).
+        let mut connected_at: Option<tokio::time::Instant> = None;
+        match connect_and_stream(&source, &tx, &mut connected_at).await {
             // The consumer is gone: nothing left to feed, stop cleanly.
             Ok(()) => break,
             Err(e) => tracing::warn!(
@@ -175,9 +179,11 @@ pub async fn stream_loop(source: WsSignalSource, tx: mpsc::Sender<SignalValue>) 
                 "{}: ws signal source dropped, reconnecting in {backoff}s", e.code()
             ),
         }
-        // Reset after a healthy session so a flapping-but-recovering feed doesn't
-        // drift to the 60s cap; keep escalating only on fast, repeated failures.
-        if started.elapsed() >= HEALTHY {
+        // Reset after a session that actually connected and streamed for HEALTHY,
+        // so a flapping-but-recovering feed doesn't drift to the 60s cap. A
+        // handshake that hung ~30s and then failed never set `connected_at`, so it
+        // keeps escalating instead of resetting to 1s and reconnecting forever.
+        if connected_at.is_some_and(|c| c.elapsed() >= HEALTHY) {
             backoff = 1;
         }
         tokio::time::sleep(StdDuration::from_secs(backoff)).await;
@@ -187,7 +193,15 @@ pub async fn stream_loop(source: WsSignalSource, tx: mpsc::Sender<SignalValue>) 
 
 /// One connection's lifetime. `Ok(())` means the receiver was dropped (stop);
 /// `Err` means the stream ended or errored and the caller should reconnect.
-async fn connect_and_stream(source: &WsSignalSource, tx: &mpsc::Sender<SignalValue>) -> Result<()> {
+///
+/// `connected_at` is set to the instant the handshake and subscribe complete and
+/// the read loop begins, so the caller can tell a genuinely-streamed session from
+/// one that never got past a hung handshake.
+async fn connect_and_stream(
+    source: &WsSignalSource,
+    tx: &mpsc::Sender<SignalValue>,
+    connected_at: &mut Option<tokio::time::Instant>,
+) -> Result<()> {
     let (mut ws, _) = tokio_tungstenite::connect_async(&source.url)
         .await
         .map_err(|e| Error::VenueUnavailable(format!("ws connect: {e}")))?;
@@ -197,6 +211,9 @@ async fn connect_and_stream(source: &WsSignalSource, tx: &mpsc::Sender<SignalVal
             .await
             .map_err(|e| Error::VenueUnavailable(format!("ws subscribe: {e}")))?;
     }
+
+    // Handshake + subscribe are done; from here we are actually streaming.
+    *connected_at = Some(tokio::time::Instant::now());
 
     while let Some(msg) = ws.next().await {
         let msg = msg.map_err(|e| Error::VenueUnavailable(format!("ws stream: {e}")))?;
@@ -400,11 +417,13 @@ mod tests {
 
         let src = src_at(format!("ws://{addr}"), "data.p", None);
         let (tx, mut rx) = mpsc::channel(4);
-        let result = connect_and_stream(&src, &tx).await;
+        let mut connected_at = None;
+        let result = connect_and_stream(&src, &tx, &mut connected_at).await;
 
         let v = rx.recv().await.expect("one value made it through");
         assert_eq!(v.value, SignalDatum::Float(41999.5));
         assert!(result.is_err(), "a closed stream is a reconnect-worthy Err");
+        assert!(connected_at.is_some(), "a session that streamed marks itself connected");
     }
 
     /// The subscribe frame is sent verbatim on connect — the server captures the
@@ -426,7 +445,7 @@ mod tests {
         let frame = r#"{"method":"SUBSCRIBE","params":["btcusdt@markPrice"],"id":1}"#;
         let src = src_at(format!("ws://{addr}"), "data.p", Some(frame.to_string()));
         let (tx, _rx) = mpsc::channel(4);
-        let _ = connect_and_stream(&src, &tx).await;
+        let _ = connect_and_stream(&src, &tx, &mut None).await;
 
         assert_eq!(got_rx.await.unwrap(), frame, "subscribe passed through verbatim");
     }
@@ -450,7 +469,7 @@ mod tests {
         let src = src_at(format!("ws://{addr}"), "data.p", None);
         let (tx, rx) = mpsc::channel(4);
         drop(rx); // receiver gone before the value arrives
-        let result = connect_and_stream(&src, &tx).await;
+        let result = connect_and_stream(&src, &tx, &mut None).await;
         assert!(result.is_ok(), "a dropped receiver is a clean stop, not an error");
     }
 
@@ -460,12 +479,16 @@ mod tests {
         // Port 1 is privileged and not listening — connect is refused.
         let src = src_at("ws://127.0.0.1:1".into(), "data.p", None);
         let (tx, _rx) = mpsc::channel(1);
-        match connect_and_stream(&src, &tx).await {
+        // A failure before the read loop must NOT mark the session connected —
+        // that is what stops a hung/failing handshake from resetting the backoff.
+        let mut connected_at = None;
+        match connect_and_stream(&src, &tx, &mut connected_at).await {
             Err(Error::VenueUnavailable(msg)) => {
                 assert!(msg.contains("ws connect"), "names the connect stage: {msg}")
             }
             other => panic!("expected a connect failure, got {other:?}"),
         }
+        assert!(connected_at.is_none(), "a connect failure never marks the session connected");
     }
 
     /// `stream_loop` returns (rather than reconnecting forever) once a connection
