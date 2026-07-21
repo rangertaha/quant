@@ -37,14 +37,33 @@ const GRADIENT = [
   { offset: 1, color: '#fde725' },
 ]
 
-/** Render one algorithm's x/y/z output onto the surface. */
+/** Delete a renderable series and every WASM-backed object hanging off it.
+ *  `renderableSeries.clear()` only DETACHES — the native (WASM heap) allocations
+ *  are not reclaimed by JS GC, so they must be `.delete()`d explicitly. The
+ *  SciChart types don't expose all of these sub-objects, hence the `any` reads. */
+function disposeSeries(rs: unknown) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const s = rs as any
+  s?.dataSeries?.delete?.()
+  s?.meshColorPalette?.delete?.()
+  s?.pointMarker?.delete?.()
+  s?.delete?.()
+}
+
+/** Render one algorithm's x/y/z output onto the surface, reusing nothing. */
 function draw(chart: TWebAssemblyChart3D, data: Data3D) {
   const { sciChart3DSurface, wasmContext } = chart
+  // Delete the previous series + their data BEFORE clearing, so a redraw (e.g.
+  // dragging a parameter slider fires this on every value) doesn't leak native
+  // memory that `clear()` merely orphans.
+  const previous = sciChart3DSurface.renderableSeries.asArray()
   sciChart3DSurface.renderableSeries.clear()
+  previous.forEach(disposeSeries)
 
   if (data.kind === 'surface') {
     const zCount = data.y.length
     const xCount = data.y[0]?.length ?? 0
+    if (zCount === 0 || xCount === 0) return // nothing to draw (e.g. no bars loaded yet)
     // UniformGridDataSeries3D wants a `yValues[z][x]` grid.
     const yValues = zeroArray2D([zCount, xCount])
     for (let z = 0; z < zCount; z++) for (let x = 0; x < xCount; x++) yValues[z][x] = data.y[z][x]
@@ -67,6 +86,7 @@ function draw(chart: TWebAssemblyChart3D, data: Data3D) {
       }),
     )
   } else {
+    if (data.points.length === 0) return
     const xyz = new XyzDataSeries3D(wasmContext)
     for (const pt of data.points) xyz.append(pt.x, pt.y, pt.z)
     sciChart3DSurface.renderableSeries.add(
@@ -132,14 +152,20 @@ export function Chart3D({ algo, params, bars }: Props) {
     }
   }, [])
 
-  // Re-render when the algorithm, its params, or the bars change.
+  // Re-render when the algorithm, its params, or the bars change. Guarded like
+  // the initial draw (whose .catch swallows errors) so a throw from compute/draw
+  // on a degenerate input leaves the pane as-is instead of crashing React.
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
-    chart.sciChart3DSurface.xAxis.axisTitle = algo.axes[0]
-    chart.sciChart3DSurface.yAxis.axisTitle = algo.axes[1]
-    chart.sciChart3DSurface.zAxis.axisTitle = algo.axes[2]
-    draw(chart, algo.compute(params, bars))
+    try {
+      chart.sciChart3DSurface.xAxis.axisTitle = algo.axes[0]
+      chart.sciChart3DSurface.yAxis.axisTitle = algo.axes[1]
+      chart.sciChart3DSurface.zAxis.axisTitle = algo.axes[2]
+      draw(chart, algo.compute(params, bars))
+    } catch (e) {
+      console.error('[Chart3D] draw failed', e)
+    }
   }, [algo, params, bars])
 
   return <div ref={divRef} className="chart-canvas" style={{ width: '100%', height: '100%' }} />
