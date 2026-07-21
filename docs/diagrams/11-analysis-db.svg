@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 400" role="img" aria-label="Analysis store zoom (planned): a SurrealDB knowledge store of entities, relations, news and RAG.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}.band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .actor{fill:#ffffff;stroke:#3b6ea5;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13px;font-weight:600}
+      .sub{fill:#66707d;font-size:10px}.tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .bandlbl{fill:#93a0b2;font-size:9.5px;font-weight:700;letter-spacing:1.3px}
+      .flow{fill:#3b6ea5;font-size:9.5px;font-weight:600}.foot{fill:#98a2b0;font-size:9.5px}.lgd{fill:#66707d;font-size:10px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      .feed{stroke:#7ba7d4;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah2)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .actor{fill:#0e1319;stroke:#6ea3d8}.planned{fill:#241f16;stroke:#d8ab52}.title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}
+        .lead{fill:#93a0b2}.name{fill:#e6eaf0}.sub{fill:#8b95a3}.tag{fill:#d8ab52}.bandlbl{fill:#5f6b7a}.flow{fill:#6ea3d8}
+        .foot{fill:#5a6472}.lgd{fill:#8b95a3}.arrow{stroke:#6ea3d8}.feed{stroke:#4d7bb0}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+    <marker id="ah2" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#7ba7d4"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="400"/>
+  <text class="eyebrow" x="40" y="42">QUANT ▸ STORES · ANALYSIS  ·  PLANNED</text>
+  <text class="title" x="40" y="70">Analysis — entities, relations, news, RAG</text>
+  <text class="lead" x="40" y="92">A planned SurrealDB knowledge store: the non-time-series side — who/what/why behind the prices. Design in data-platform.md.</text>
+
+  <rect class="planned" x="828" y="35" width="14" height="12" rx="2"/><text class="lgd" x="848" y="45">planned</text>
+
+  <!-- Sources -->
+  <rect class="actor" x="40" y="150" width="160" height="96" rx="10"/>
+  <text class="name" x="120" y="180" text-anchor="middle">Sources</text>
+  <text class="sub"  x="120" y="200" text-anchor="middle">news · web pages</text>
+  <text class="sub"  x="120" y="215" text-anchor="middle">filings · images</text>
+
+  <!-- Ingest/NLP -->
+  <rect class="planned" x="250" y="150" width="180" height="96" rx="10"/>
+  <text class="tag"  x="340" y="168" text-anchor="middle">PLANNED</text>
+  <text class="name" x="340" y="188" text-anchor="middle">Extract / NLP</text>
+  <text class="sub"  x="340" y="208" text-anchor="middle">entity resolution</text>
+  <text class="sub"  x="340" y="223" text-anchor="middle">embeddings</text>
+
+  <!-- SurrealDB -->
+  <rect class="planned" x="480" y="150" width="200" height="96" rx="10"/>
+  <text class="tag"  x="580" y="168" text-anchor="middle">PLANNED</text>
+  <text class="name" x="580" y="188" text-anchor="middle">SurrealDB</text>
+  <text class="sub"  x="580" y="208" text-anchor="middle">entities · relations</text>
+  <text class="sub"  x="580" y="223" text-anchor="middle">news · RAG / vectors</text>
+
+  <!-- Consumers -->
+  <rect class="comp" x="730" y="150" width="230" height="96" rx="10"/>
+  <text class="name" x="845" y="180" text-anchor="middle">Consumers</text>
+  <text class="sub"  x="845" y="200" text-anchor="middle">strategies · alerts</text>
+  <text class="sub"  x="845" y="215" text-anchor="middle">RAG queries · context</text>
+
+  <line class="feed"  x1="202" y1="198" x2="248" y2="198"/><text class="flow" x="225" y="191" text-anchor="middle">docs</text>
+  <line class="feed"  x1="432" y1="198" x2="478" y2="198"/><text class="flow" x="455" y="191" text-anchor="middle">upsert</text>
+  <line class="feed"  x1="682" y1="198" x2="728" y2="198"/><text class="flow" x="705" y="191" text-anchor="middle">query</text>
+
+  <text class="foot" x="40" y="380">Zoom of the (planned) Analysis store · companion to docs/planning/data-platform.md &amp; the SurrealDB plugin-store backlog · see 00-architecture.svg</text>
+</svg>

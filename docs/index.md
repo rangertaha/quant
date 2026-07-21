@@ -23,6 +23,23 @@ A plugin-centric, event-driven trading system in Rust. Trading bots are Rhai
 scripts submitted to a long-running server. One process, zero required
 services.
 
+## Architecture by block
+
+The system is the [top-level diagram](diagrams/00-architecture.svg) above. Start
+from a block, open its zoom, then read the docs behind it. Each block drills down
+to its components.
+
+| Block | What it does | Zoom | Reference |
+|---|---|---|---|
+| **API** | one façade over every stage — REST · Sockets · NATS | [00](diagrams/00-architecture.svg) | [interfaces/api](interfaces/api/) |
+| **Ingress** | feeds in — `DataSource` / `SignalSource` adapters → bars, quotes, books, signals | [08](diagrams/08-ingress.svg) | [market-data-levels](planning/market-data-levels.md) · [prediction-markets](planning/prediction-markets.md) |
+| **Process** | the decision pipeline — bots → allocator → sizer → risk | [02](diagrams/02-decision-flow.svg) | [concepts/architecture](concepts/architecture/index.md) |
+| **Egress** | orders/alerts out — `Broker` / `Notifier` ports; fills return | [09](diagrams/09-egress.svg) | [concepts/architecture](concepts/architecture/index.md) |
+| **Secrets** | shared `SecretStore` — names in config, values `0600`/keyring | — | [operate/config](operate/config.md) |
+| **Market Data store** | Parquet catalogue + DataFusion over a pluggable object store | [10](diagrams/10-market-data-db.svg) | [concepts/data/storage](concepts/data/storage.md) |
+| **Analysis store** | *(planned)* SurrealDB — entities · relations · news · RAG | [11](diagrams/11-analysis-db.svg) | [planning/data-platform](planning/data-platform.md) |
+| **Orders store** | append-only event store (SQLite \| PostgreSQL) → projections | [12](diagrams/12-orders-db.svg) | [concepts/data/storage](concepts/data/storage.md) |
+
 ## Documentation map
 
 The docs are grouped into five scopes — **concepts** (how it's designed),

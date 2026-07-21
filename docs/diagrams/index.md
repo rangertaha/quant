@@ -74,3 +74,43 @@ Where the code lives: one Rust crate of modules (`src/…`, `plugins/<kind>/…`
 plus the Tauri desktop app (`ui/` + `src-tauri/`).
 
 ![Source tree](06-source-tree.svg)
+
+## Block zooms — drilling into each top-level block
+
+Each block of `00-architecture.svg` opens into its own view. This is the second
+level of the hierarchy; components sit below these.
+
+### 8 · Ingress — feeds become bars, quotes, books
+
+Two ports bring the outside in — `DataSource` (prices) and `SignalSource`
+(features) — each normalized before it lands in a store.
+
+![Ingress](08-ingress.svg)
+
+### 9 · Egress — approved orders leave, fills return
+
+Two ports send the inside out — `Broker` (orders → venue) and `Notifier`
+(alerts → channels); fills loop back into the log.
+
+![Egress](09-egress.svg)
+
+### 10 · Market Data store — immutable bars, one query surface
+
+A Parquet catalogue over a pluggable object store, with DataFusion as the single
+SQL surface. Ticks are transient; L1/L2/L3 are planned.
+
+![Market Data store](10-market-data-db.svg)
+
+### 11 · Analysis store — entities, relations, news, RAG (planned)
+
+The planned SurrealDB knowledge store: the non-time-series side behind the
+prices. See [planning/data-platform.md](../planning/data-platform.md).
+
+![Analysis store](11-analysis-db.svg)
+
+### 12 · Orders store — an append-only event store
+
+Every order/fill logged before it acts; state is a projection folded from the
+log, re-verified from genesis on recovery. Backend is SQLite or PostgreSQL.
+
+![Orders store](12-orders-db.svg)
