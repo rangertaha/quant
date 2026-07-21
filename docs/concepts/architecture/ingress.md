@@ -47,8 +47,9 @@ the port — so they are compared here rather than drawn one by one:
   disagrees with Coinbase in three ways the port must absorb (symbology `XBTUSD`,
   no 6h candle, errors as HTTP-200 bodies).
 - **`binance`** — klines backfill + public trade + keyless L2 depth sockets.
-- **`massive`** — Polygon-backed; three access modes (flat-file, REST, WS), the
-  authenticated one keyed by `MASSIVE_API_KEY`.
+- **`massive`** — Polygon-backed; REST candles (`--venue massive`, keyed by
+  `MASSIVE_API_KEY`) + a live trade WS. A flat-file bulk parser exists and is
+  tested but is not yet wired to a CLI ingest path.
 - **`kalshi`** — a prediction-market adapter; **book-first** (no candles), see
   below.
 - **`polymarket`** — a prediction-market adapter, all keyless: CLOB

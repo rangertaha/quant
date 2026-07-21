@@ -3,7 +3,15 @@
 //! The stage an earlier draft of the design omitted entirely, and the reason
 //! six separate defects were possible. Everything that converts *intent* into
 //! something a venue can accept belongs here: delta against the current
-//! position, buying-power clipping, rounding, and the min-notional gate.
+//! position, rounding, and the min-notional gate.
+//!
+//! **Not yet implemented: buying-power clipping.** `plan` sizes `equity · target
+//! / price` and emits the full delta; it does not clip against available cash.
+//! In the backtest (size at bar close, fill at next open) an up-gap between the
+//! two can make a fill cost slightly more than cash on hand — a modest spot-
+//! accounting over-allocation on gaps. The live path fills at the same close it
+//! sized against, so it does not hit this. A follow-up should clip to buying
+//! power (and a spot venue would reject/scale an over-cash order anyway).
 
 use rust_decimal::Decimal;
 

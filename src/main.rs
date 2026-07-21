@@ -1,7 +1,8 @@
 //! The `quant` binary.
 //!
-//! M0 surface only: `backfill`, `backfill status`, `backfill verify`.
-//! See docs/cli/index.md for where the rest is going.
+//! Commands: `backfill run/status/verify/bars`, `test` (alias `backtest`),
+//! `paper`, `serve`, `tui`, `verify-parity`, `compare`, `docs`, `completions`.
+//! See docs/cli/index.md for the full reference.
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -305,7 +306,7 @@ enum Backfill {
         symbol: String,
         #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
         tf: String,
-        /// Data source to fetch from: coinbase | kraken
+        /// Data source to fetch candles from: coinbase | kraken | binance | massive
         #[arg(long, default_value = "coinbase", value_name = "VENUE")]
         venue: String,
         /// Inclusive start

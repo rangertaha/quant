@@ -385,8 +385,10 @@ mod tests {
         assert_eq!(src.fetch().await.unwrap().value, SignalDatum::Float(0.02));
     }
 
-    /// HTTP 429 maps to the dedicated rate-limit error, not a generic failure —
-    /// the poll loop's backoff keys off it.
+    /// HTTP 429 maps to the dedicated rate-limit error (`VENUE.RATE_LIMITED`),
+    /// not a generic failure, so a caller can tell a rate limit from a real fault.
+    /// (The `poll_loop` itself retries on a fixed `poll_interval` cadence — it
+    /// does NOT yet apply per-error backoff, unlike the ws `stream_loop`.)
     #[tokio::test]
     async fn fetch_maps_429_to_rate_limited() {
         let server = MockServer::start().await;

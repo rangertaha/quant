@@ -5,13 +5,16 @@
 //! which makes it the sharpest test of the `DataSource` port — a data source
 //! with no `Broker` attached, exactly the separation the port exists to allow.
 //!
-//! It also offers three ways in, and a real integration supports all three:
+//! It offers three ways in:
 //!
 //! - **REST** — `/v2/aggs/...` historical aggregates, the `DataSource::candles`
-//!   path. Requires `MASSIVE_API_KEY`.
+//!   path. Requires `MASSIVE_API_KEY`. This is the mode `quant backfill --venue
+//!   massive` uses today.
 //! - **Flat files** — day-partitioned gzipped CSV of aggregates for bulk history,
-//!   parsed by [`bars_from_flat_gz`]. No per-request rate limit; the way to load
-//!   years without 50k-row REST pagination.
+//!   parsed by [`bars_from_flat_gz`]. No per-request rate limit; the intended way
+//!   to load years without 50k-row REST pagination. **The parser is built and
+//!   tested but not yet wired to a CLI ingest path** — a follow-up (there is no
+//!   `--from-flat-file` flag).
 //! - **Realtime websocket** — live trades, in [`super::massive_ws`].
 //!
 //! Where it disagrees with the exchanges:

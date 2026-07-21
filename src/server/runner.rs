@@ -22,16 +22,21 @@ use crate::server::runs::{DecisionPoint, EquityPoint, RunArtifact, RunFill, RunK
 use crate::server::supervisor::Supervisor;
 use crate::plugins::ingress::signal_source::SignalSource;
 
-/// Accumulates a live session into the same run-artifact shape a backtest and a
+/// Accumulates a live session into the same run-artifact SHAPE a backtest and a
 /// paper session produce, and rewrites it each bar so the dashboard shows the
-/// session as it unfolds.
+/// session as it unfolds — "watching live" and "reviewing a backtest" are one
+/// screen pointed at a different run.
 ///
-/// Marks a portfolio to market at every bar close — the same curve, fills, and
-/// metrics (`Metrics::compute`) a backtest reports, so "watching live" and
-/// "reviewing a backtest" really are one screen pointed at a different run.
-/// Rewriting the whole artifact per bar is O(bars) and fine for the sessions a
-/// single-process supervisor runs; a very long session would want an append
-/// path, noted for later.
+/// Marks a portfolio to market at every bar close, producing the same
+/// artifact-shaped curve/fills/metrics (`Metrics::compute`) the dashboard renders
+/// for any run. The NUMBERS are not directly comparable to a backtest of the same
+/// strategy, though: the live path decides and **fills at the same bar's close**
+/// (real-time execution), whereas the backtest and CLI `paper` defer and fill at
+/// the **next bar's open** to avoid look-ahead in historical replay. So a
+/// live-vs-backtest `compare` will diverge by design (a known reconciliation
+/// item — the three loops should agree on one fill model). Rewriting the whole artifact per
+/// bar is O(bars) and fine for the sessions a single-process supervisor runs; a
+/// very long session would want an append path, noted for later.
 struct LiveRecorder {
     store: RunStore,
     id: String,
