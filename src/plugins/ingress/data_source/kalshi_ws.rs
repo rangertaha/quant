@@ -145,6 +145,18 @@ pub async fn stream_book(
     tx: mpsc::Sender<MarketData>,
 ) -> Result<()> {
     let url = std::env::var("KALSHI_WS_URL").unwrap_or_else(|_| WS_URL.to_string());
+    stream_book_at(&url, symbol, creds, tx).await
+}
+
+/// The body of [`stream_book`] with the endpoint injected, so a test can point it
+/// at an in-process server. Production callers go through `stream_book`, which
+/// supplies the venue URL (overridable by `KALSHI_WS_URL`).
+async fn stream_book_at(
+    url: &str,
+    symbol: &Symbol,
+    creds: &KalshiCreds,
+    tx: mpsc::Sender<MarketData>,
+) -> Result<()> {
     let ts = Utc::now().timestamp_millis();
 
     let mut request = url
@@ -597,5 +609,147 @@ mod tests {
         assert_eq!(s.bids.len(), 1);
         assert!(s.asks.is_empty());
         assert!(b.quote().is_none(), "one-sided book has no quote");
+    }
+
+    // -- live socket: stream_book_at ------------------------------------------
+    //
+    // A throwaway in-process websocket server exercises the streaming loop the
+    // pure book/message tests cannot reach: the signed handshake, the documented
+    // subscribe frame, folding orderbook frames into `tx`, and the two ways the
+    // connection ends (receiver-gone -> Ok, stream reset -> Err).
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    use rsa::RsaPrivateKey;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc as test_mpsc;
+    use tokio_tungstenite::accept_async;
+
+    /// Test credentials from a fresh key. 1024-bit is the smallest that still
+    /// satisfies RSA-PSS/SHA-256 and keeps keygen fast; the mock server accepts
+    /// any handshake headers, so the signature is never verified — only that
+    /// `headers()` succeeds and the request connects.
+    fn test_creds() -> KalshiCreds {
+        let mut rng = rand::rngs::OsRng;
+        let key = RsaPrivateKey::new(&mut rng, 1024).expect("keygen");
+        let pem = key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap();
+        KalshiCreds::from_pem("test-kid", pem.as_str()).unwrap()
+    }
+
+    /// The book loop: the subscribe frame names the `orderbook_delta` channel and
+    /// this market, an `orderbook_snapshot` with both sides becomes a
+    /// `MarketData::Book` on `tx`, and a clean server close ends the loop `Ok`.
+    #[tokio::test]
+    async fn stream_book_at_subscribes_and_emits_a_book() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let market = ticker();
+        let market_str = market.as_str().to_string();
+        let (sub_tx, sub_rx) = tokio::sync::oneshot::channel::<String>();
+        let snap = serde_json::json!({
+            "type": "orderbook_snapshot",
+            "msg": {
+                "market_ticker": market_str,
+                "yes": [[60, 100], [59, 50]],
+                "no":  [[30, 80],  [25, 40]],
+            },
+        })
+        .to_string();
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(t))) = ws.next().await {
+                let _ = sub_tx.send(t.to_string());
+            }
+            // A binary frame is not JSON text — it must be skipped, not parsed.
+            ws.send(Message::Binary(vec![1, 2, 3].into())).await.ok();
+            ws.send(Message::Text(snap.into())).await.ok();
+            // Give the client time to emit before the close races it.
+            ws.flush().await.ok();
+            ws.close(None).await.ok();
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let url = format!("ws://{addr}");
+        let market_for_loop = market.clone();
+        let handle = tokio::spawn(async move {
+            stream_book_at(&url, &market_for_loop, &test_creds(), tx).await
+        });
+
+        let got = rx.recv().await.expect("a book was emitted");
+        match got {
+            MarketData::Book(snap) => {
+                // yes@60¢ -> best bid 0.60; no@30¢ -> best ask 1 - 0.30 = 0.70.
+                assert_eq!(snap.best_bid().expect("a bid").price, Price(dec!(0.60)));
+                assert_eq!(snap.best_ask().expect("an ask").price, Price(dec!(0.70)));
+            }
+            other => panic!("expected a Book, got {other:?}"),
+        }
+
+        let sub = sub_rx.await.unwrap();
+        assert!(sub.contains("orderbook_delta"), "subscribe names the channel: {sub}");
+        assert!(sub.contains(market.as_str()), "subscribe names the market: {sub}");
+        assert!(handle.await.unwrap().is_ok(), "a clean close ends the loop Ok");
+    }
+
+    /// A mid-stream reset (server drops without a close handshake) surfaces as a
+    /// named `VenueUnavailable`, which a supervisor treats as reconnect-worthy.
+    #[tokio::test]
+    async fn stream_book_at_reports_a_reset_as_a_stream_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // read the subscribe, then drop hard
+        });
+
+        let (tx, _rx) = test_mpsc::channel(4);
+        let url = format!("ws://{addr}");
+        let err = stream_book_at(&url, &ticker(), &test_creds(), tx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::VenueUnavailable(_)), "got {err:?}");
+    }
+
+    /// When the consumer drops the receiver, the loop stops cleanly (`Ok`) rather
+    /// than erroring — a gone consumer is a normal shutdown, not a fault.
+    #[tokio::test]
+    async fn stream_book_at_stops_when_the_receiver_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let market = ticker();
+        let market_str = market.as_str().to_string();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // subscribe
+            // Emit a full book repeatedly; the client should stop once rx is gone.
+            let snap = serde_json::json!({
+                "type": "orderbook_snapshot",
+                "msg": { "market_ticker": market_str, "yes": [[60, 100]], "no": [[30, 80]] },
+            })
+            .to_string();
+            for _ in 0..100 {
+                if ws.send(Message::Text(snap.clone().into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (tx, rx) = test_mpsc::channel(1);
+        drop(rx); // consumer is gone before the loop starts sending
+        let url = format!("ws://{addr}");
+        let res = stream_book_at(&url, &market, &test_creds(), tx).await;
+        assert!(res.is_ok(), "a dropped receiver is a clean stop, got {res:?}");
+    }
+
+    /// A connect failure (nothing listening) is a named error, not a panic.
+    #[tokio::test]
+    async fn stream_book_at_reports_a_connect_failure() {
+        let (tx, _rx) = test_mpsc::channel(1);
+        let err = stream_book_at("ws://127.0.0.1:1", &ticker(), &test_creds(), tx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::VenueUnavailable(_)), "got {err:?}");
     }
 }
