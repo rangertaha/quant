@@ -180,17 +180,24 @@ export function useAlerts(client?: QuantClient): AlertsApi {
   }, [api])
 
   const evaluate: AlertsApi['evaluate'] = useCallback((prices) => {
+    // Snapshot the baseline BEFORE scheduling. `setAlerts`'s functional updater
+    // is DEFERRED (React batches it), so the `prev.current` overwrite below runs
+    // first — clobbering the baseline the updater needs, making `before === cur`
+    // so no crossing is ever detected and alerts silently never fire. Reading a
+    // captured snapshot instead makes the crossing test correct regardless of
+    // when the updater runs.
+    const before = prev.current
     setAlerts((list) => {
       let changed = false
       const next = list.map((a) => {
         if (a.triggered) return a
         const cur = prices[a.symbol]
-        const before = prev.current[a.symbol]
-        if (cur == null || before == null) return a
+        const b = before[a.symbol]
+        if (cur == null || b == null) return a
         const crossed =
           a.condition === 'above'
-            ? before < a.price && cur >= a.price
-            : before > a.price && cur <= a.price
+            ? b < a.price && cur >= a.price
+            : b > a.price && cur <= a.price
         if (!crossed) return a
         changed = true
         notify(a, cur)

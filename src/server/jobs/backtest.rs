@@ -92,14 +92,23 @@ fn build_config(params: &Value) -> BacktestConfig {
 
 /// Construct the built-in strategy, refusing the periods it would panic on.
 ///
+/// Upper bound for any user-supplied indicator period. A period backs a
+/// `VecDeque::with_capacity(period)`, so an unbounded value is a process-abort
+/// via failed allocation. No real strategy needs a 100k-bar window.
+const MAX_INDICATOR_PERIOD: usize = 100_000;
+
 /// `SmaCross::new` asserts `fast < slow`. A job runs on a spawned task, so an
 /// assertion there is an un-catchable panic that would strand the record in
 /// `RUNNING` forever — the parameters are validated to a clean `JOB.BAD_PARAMS`
 /// here instead.
 fn make_sma(fast: usize, slow: usize) -> Result<SmaCross> {
-    if fast == 0 || fast >= slow {
+    // Also bound the upper end: a period feeds `VecDeque::with_capacity(period)`,
+    // so a fat-finger `slow: 4000000000` requests ~32 GB up front — an allocation
+    // failure is a hard `abort` (uncatchable), taking the whole trading process
+    // down. Reject it as a clean JOB.BAD_PARAMS like every other bad param.
+    if fast == 0 || fast >= slow || slow > MAX_INDICATOR_PERIOD {
         return Err(Error::Other(anyhow::anyhow!(
-            "JOB.BAD_PARAMS: moving-average periods must satisfy 0 < fast < slow \
+            "JOB.BAD_PARAMS: moving-average periods must satisfy 0 < fast < slow <= {MAX_INDICATOR_PERIOD} \
              (got fast={fast}, slow={slow})"
         )));
     }
@@ -284,9 +293,17 @@ fn parse_grid(params: &Value, key: &str) -> Result<Vec<usize>> {
     let out = match params.get(key) {
         Some(Value::Array(arr)) => arr
             .iter()
-            .map(|v| v.as_u64().map(|n| n as usize).ok_or_else(bad))
+            .map(|v| {
+                v.as_u64()
+                    .filter(|&n| n <= MAX_INDICATOR_PERIOD as u64)
+                    .map(|n| n as usize)
+                    .ok_or_else(bad)
+            })
             .collect::<Result<Vec<_>>>()?,
-        Some(Value::Number(n)) => vec![n.as_u64().ok_or_else(bad)? as usize],
+        Some(Value::Number(n)) => vec![n
+            .as_u64()
+            .filter(|&x| x <= MAX_INDICATOR_PERIOD as u64)
+            .ok_or_else(bad)? as usize],
         _ => return Err(bad()),
     };
     if out.is_empty() {
@@ -640,6 +657,15 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
     use std::time::Duration;
+
+    /// An absurd period must be a clean JOB.BAD_PARAMS, not a process abort from a
+    /// failed `VecDeque::with_capacity(4e9)` allocation.
+    #[test]
+    fn an_absurd_period_is_rejected_not_aborted() {
+        assert!(make_sma(1, 4_000_000_000).is_err(), "huge slow period");
+        assert!(make_sma(1, MAX_INDICATOR_PERIOD + 1).is_err(), "just over the cap");
+        assert!(make_sma(2, 50).is_ok(), "a normal pair is fine");
+    }
 
     fn sym() -> Symbol {
         Symbol::new("BTC-USD").unwrap()

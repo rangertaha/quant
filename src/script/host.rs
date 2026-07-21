@@ -252,11 +252,14 @@ impl RhaiBot {
                     .get("kind")
                     .and_then(|v| v.clone().into_string().ok())
                     .unwrap_or_default();
+                // Clamp to a sane maximum: a period backs
+                // `VecDeque::with_capacity(period)`, so an absurd `sma(4000000000)`
+                // in a script would abort the process on a failed allocation.
                 let period = spec
                     .get("period")
                     .and_then(|v| v.as_int().ok())
                     .unwrap_or(0)
-                    .max(1) as usize;
+                    .clamp(1, 100_000) as usize;
                 indicators.insert(key.to_string(), IndicatorSpec { kind, period });
             }
         }

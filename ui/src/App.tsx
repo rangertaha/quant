@@ -332,9 +332,13 @@ export default function App() {
     if (last) prices[symbol] = last.close
     return prices
   }, [quotes, bars.data, symbol])
+  // `alerts` is a fresh object each render, but `evaluate` is a stable callback —
+  // depend on it directly so this runs only when prices change, not every render
+  // (which would repeatedly clobber the alert baseline).
+  const { evaluate: evaluateAlerts } = alerts
   useEffect(() => {
-    alerts.evaluate(alertPrices)
-  }, [alertPrices, alerts])
+    evaluateAlerts(alertPrices)
+  }, [alertPrices, evaluateAlerts])
 
   const addSymbol = (s: string) => {
     setWatch((w) => (w.includes(s) ? w : [...w, s]))
