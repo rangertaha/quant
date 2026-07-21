@@ -72,7 +72,28 @@ What persists, and in which document:
 | Drawing / indicator / chart-style templates | template documents | [templates-settings.md](templates-settings.md) |
 | User settings (`AppConfig` split: theme, locale, feature flags, connection) | user-settings document | [templates-settings.md](templates-settings.md) |
 | Watchlists + groups | user-settings document | [templates-settings.md](templates-settings.md) |
+| Dashboards (09) · per-app settings (10, `storageNs`) · keybindings | dashboard docs · user-settings namespaces | [templates-settings.md](templates-settings.md) |
 | Snapshot images | **none** — not layout state; client PNG export now, `POST /snapshots` deferred | [layouts-api.md](layouts-api.md) §6 |
+
+## Profiles — named personas over all of it
+
+Single-**user** stays the scoping decision (no auth, no `client_id`/`user_id`);
+**profiles** are that one user's named personas — "day-trading", "research",
+"demo" — each a complete, switchable state bundle:
+
+- `Profile = {id, name, icon}` + a `profile` scope on **every document above**
+  (settings, keybindings, layouts, dashboards, watchlists, app namespaces —
+  server files under `<data_dir>/profiles/<id>/…`). Templates and drawings
+  default to **shared across profiles** (they're assets, not preferences),
+  with per-profile overrides possible.
+- Active profile lives outside the bundle (a root pointer); switching tears
+  down to the boot path and rehydrates — same code as layout restore. Detached
+  windows follow the switching main window.
+- Managed in the **Settings app** (10-apps, `SET`): create/clone/rename/
+  delete/export-import a profile (a profile export is one JSON — portable
+  config, the desktop analogue of TV's user-settings export).
+- The paper/live distinction is **not** a profile — arming/kill-switch state
+  never rides profile switching (risk gate stays global, 08 policy).
 
 What's *inside* each document is specified field-by-field: the layout blob
 spec (TV `content` ↔ `LayoutDoc`, round-trip checklist) in

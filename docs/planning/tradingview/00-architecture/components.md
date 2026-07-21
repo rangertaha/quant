@@ -39,13 +39,34 @@ mirror the TV APIs they replace so palette/bots/windows share them.
 | `format` | `custom_formatters` + `ISymbolValueFormatter` — **Decimal-aware** | ⛔ | every price/qty render (02/06/08) |
 | `windows` | `detachPanel/attachPanel` over Tauri `WebviewWindow` (06) | ⛔ | PanelFrame, palette, LayoutStore |
 
+## L1½ · React providers (`ui/src/components/providers/`)
+
+Context seams that scope store state down the tree — components read them with
+hooks and never care where the value comes from. Providers **nest**: window →
+dashboard/layout → panel, innermost wins.
+
+| Provider | Contract | Status | Consumers |
+|---|---|---|---|
+| `<TimeRangeProvider>` + `useTimeRange()` | `{range: {from, to} \| Preset, setRange, asOf?}` — the shared time range for **every graph/table in scope**; a dashboard's range control sets it once, all panels follow; syncs across a link group / detached windows via `appEvents` (`dateRangeSync`); `asOf` carries the workspace replay clock; persisted per scope in `LayoutDoc`/`DashboardDoc` | ⛔ | charts (03), compare (06), every dashboard viz (09), tape/blotters (08), `RangeBar` (writes it) |
+| `<LinkGroupProvider>` + `useLinkGroup()` | `{groupId, symbol, interval}` — Bloomberg-style color-group scope ([pro-features](pro-features.md)); panels follow their group's context | ⛔ | all panels/apps, detached windows |
+| `<CrosshairProvider>` + `useCrosshair()` | **optional** shared crosshair (Grafana shared-tooltip / TV `crosshairSync`): `{pos: {time, price?, sourceId} \| null, setPos}` — opt-in per scope (`sharedCrosshair` flag on a dashboard/group); charts publish on hover (rAF-throttled via `appEvents`, cross-window incl.); every graph in scope renders the time marker (price line too when same symbol+scale); `<DataWindowPanel>`/tooltips read the same value | ⛔ | chart panes (03), dashboard viz (09), Data Window (06), tape/blotter row-highlight (08) |
+| `<ThemeProvider>` / `<ConfigProvider>` | theme tokens · `AppConfig` + feature flags (`useFeature`) | 🟡 formalize existing | everything |
+
+Rule: a graph never owns its time range — it renders `useTimeRange()`; a
+panel never owns its symbol — it renders `useLinkGroup()`. Overrides are
+provider nesting (a pinned panel wraps itself in its own provider), not props.
+
 ## L2 · Registries (`ui/src/lib/*Registry.ts`)
 
 The single generic pattern — `Registry<Def>` (id, label, category, def-specific
 data + pure functions). Existing six ✅: `chartType`, `indicator`, `drawTool`,
 `panel`, `command`, `contextMenu`. To add ⛔: `toolbar` (01), `feature` (01),
 `marks` (02), `tradeOverlay` (08), `viz` (09 — visualization types for custom
-panels). Registries are data — no React in them.
+panels), `app` (10 — workbench apps: Rhai Studio, Entity Viewer, Backtest
+Lab…). Registries are data — no React in them. **All registries accept
+namespaced app contributions** (`app:<id>/<entry>`, added on enable, removed
+on disable — [10-apps](../10-apps/README.md) contribution points), so apps
+extend the shell through the same seam features use.
 
 ## L3 · React primitives (`ui/src/components/lib/`)
 
@@ -63,6 +84,8 @@ panels). Registries are data — no React in them.
 | `<PaletteList>` | filtered command list | ✅ (`CommandPalette`) | palette, symbol search results |
 | `<StatTile>` / `<StatStrip>` | `{label, value, delta?, spark?}` — signed-and-colored per [design refs](design-references.md) | ⛔ | dashboard headers (09), under-chart trade stats (08), Details (06) |
 | `<VizPanel>` | `{config: PanelConfig}` — `vizRegistry` type × `useQuery` binding inside a `<PanelFrame>` | ⛔ | dashboards (09), any dock slot, detached windows |
+| `<CommandBar>` | `<PaletteList>` + `SYMBOL FUNC` shortcode parser over `commandRegistry` + `appRegistry` ([pro-features](pro-features.md)) | ⛔ | shell header, apps launcher (10) |
+| `<AppHost>` | mounts an `AppDef` into any surface (page/panel/cell/window) with providers + error boundary + lazy chunk — generalizes `PanelHost` | ⛔ | tab strip, rail, dashboards, detached windows (10) |
 
 ## L4/L5 · Surfaces & hosts
 

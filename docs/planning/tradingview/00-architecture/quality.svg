@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" role="img" aria-label="Quality contract: performance budgets on the left (60fps chart, sub-8ms overlay, rAF-batched ticks, virtualized tables), resilience on the right (SSE reconnect with resnapshot, health chip, per-panel error boundaries, labeled stale data).">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="420"/>
+  <text class="eyebrow" x="40" y="40">TRADINGVIEW PARITY · 00 ARCHITECTURE · QUALITY</text>
+  <text class="title" x="40" y="66">Budgets and the resilience contract</text>
+  <text class="lead" x="40" y="86">Numeric budgets the components must meet; failure behavior every surface inherits.</text>
+
+  <rect class="store" x="40" y="104" width="450" height="266" rx="6"/>
+  <text class="name" x="56" y="128">Performance budgets</text>
+  <text class="mono" x="56" y="154">chart pan/zoom            60 fps</text>
+  <text class="mono" x="56" y="174">overlay redraw            &lt; 8 ms/frame</text>
+  <text class="mono" x="56" y="194">tick → painted cell       &lt; 100 ms (rAF batch)</text>
+  <text class="mono" x="56" y="214">10k-row table scroll      60 fps (virtual)</text>
+  <text class="mono" x="56" y="234">POST /query               p95 &lt; 500 ms</text>
+  <text class="mono" x="56" y="254">cold boot → first candle  &lt; 1.5 s</text>
+  <text class="mono" x="56" y="274">detached window open      &lt; 500 ms</text>
+  <text class="sub" x="56" y="304">one SSE conn per window, topic-filtered;</text>
+  <text class="sub" x="56" y="320">BroadcastChannel throttled leading+trailing;</text>
+  <text class="sub" x="56" y="336">offscreen cache for static overlay layers;</text>
+  <text class="sub" x="56" y="352">spatial index for hit-tests past ~200 objects</text>
+
+  <rect class="api" x="510" y="104" width="450" height="266" rx="6"/>
+  <text class="name" x="526" y="128">Resilience contract</text>
+  <text class="sub" x="526" y="154">SSE reconnect: backoff + jitter → HTTP re-snapshot → resume</text>
+  <text class="sub" x="526" y="174">(snapshot and stream share shapes by contract)</text>
+  <text class="sub" x="526" y="200">useServerHealth → shell status chip + per-panel stale badges</text>
+  <text class="sub" x="526" y="226">error boundary around every PanelFrame / VizPanel / app —</text>
+  <text class="sub" x="526" y="242">a crashing panel shows a retry card, never kills the shell</text>
+  <text class="sub" x="526" y="268">stale/delayed data is labeled, never silently frozen</text>
+  <text class="sub" x="526" y="294">teardown: unmount unsubscribes everything;</text>
+  <text class="sub" x="526" y="310">meta-test mounts+unmounts every registry entry</text>
+  <rect class="planned" x="526" y="326" width="418" height="32" rx="4"/>
+  <text class="sub" x="538" y="346">asserted in CI: Playwright fps traces · fake-SSE kill test · throw-in-panel test</text>
+
+  <text class="foot" x="40" y="400">Budgets enforced by testing.md suites; SSE topic filtering is a backend-contract item (design with B1).</text>
+</svg>

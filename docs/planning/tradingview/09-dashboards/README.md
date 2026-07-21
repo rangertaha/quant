@@ -19,7 +19,8 @@
 | Query editor | SQL textarea + schema browser (tables the server exposes read-only: bars catalog, runs, orders, fills, jobs) | `<SchemaForm>` + editor |
 | Variables/templating | `$symbol`, `$timeframe`, `$venue` interpolated into `QuerySpec`, bound to the dashboard or inherited from `appEvents` (active symbol) | `appEvents`, `AppConfig` |
 | Edit mode | drag/resize grid, add-panel picker, per-panel `<SchemaForm>` options | grid lib + registries |
-| Time range | dashboard-level range control, panels inherit (Grafana's picker ≈ our `RangeBar` presets) | `TimeFrameItem` config (06) |
+| Time range | dashboard-level range control, panels inherit via `<TimeRangeProvider>` (Grafana's picker ≈ our `RangeBar` presets) | providers ([00-architecture](../00-architecture/components.md)) |
+| Shared crosshair | optional per-dashboard `sharedCrosshair` — hover on one graph marks the time on all in scope | `<CrosshairProvider>` |
 
 **Placement — a panel goes anywhere.** One `PanelConfig`, three placement
 targets, no re-authoring:

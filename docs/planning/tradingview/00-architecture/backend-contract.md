@@ -23,6 +23,12 @@ in [../../tradingview-parity-roadmap.md](../../tradingview-parity-roadmap.md).
 | `SeriesRenderer` `source:'server'` | `/indicators/{kind}` serves only sma/ema; udwf registry needs RSI/MACD/BBands/ATR/VWAP/Stoch to close the client-vs-engine parity gap | **B6** | server-computed studies, bot/chart indicator agreement |
 | `useEventStream(topics[])` | `/events` is a single firehose — no topic filtering/subscription params; every new SSE payload above multiplies fan-out | with **B1** (design once) | efficient multi-window streaming (each detached window opens its own stream) |
 | `useQuery(spec)` (09-dashboards) | no `POST /query` — read-only DataFusion SQL over the per-concern stores (market-data catalog, analysis, orders, runs/jobs), allow-listed tables, row/time limits, Arrow/JSON out | **B7** (new) | Grafana-style custom panels; portfolio/venue/bot dashboards from real data |
+| `useTrades` (tape, 08/pro-features) | no trades SSE topic/route — venue plugins see prints internally, nothing exposed | with **B4** | Time & Sales tape, depth-adjacent viz; later footprint/volume-profile aggregation |
+| Rhai Studio (10-apps) | bot source + hot-reload + Rhai host exist ✅; missing: standalone script library CRUD + ad-hoc eval route | with **F8** | script save/load, eval console |
+| Entity Viewer (10-apps) | entity CRUD beyond symbols/plugins/secrets — full entity store is the [[data-platform]]/SurrealDB backlog | ⏸ ext | full editor; near-term viewer runs on existing routes |
+| Funding/OI Monitor (10-apps, pro-features) | funding-rate + open-interest ingestion from venue plugins → analysis DB (queryable via B7) | ⛔ new (feeds [[arbitrage-support]] too) | funding tables/series, cross-venue funding spread, basis panels |
+| Portfolio Manager (10-apps) | portfolio **entity** (named hierarchy grouping bots/accounts/sleeves — extends M3 sleeves; entity store candidate like Entity Viewer) + computed NAV/PnL series per node → analysis DB | ⛔ new (with/after B5 state) | portfolio tree, NAV/AROR columns, allocation + attribution, construction view |
+| Profiles (07-storage, Settings app) | `profile` scope on the B3 storage routes (`<data_dir>/profiles/<id>/…`) + profile CRUD | with **B3** | named personas: per-profile settings/keybindings/layouts/dashboards/watchlists |
 
 ## Deferred (documented, not scheduled)
 

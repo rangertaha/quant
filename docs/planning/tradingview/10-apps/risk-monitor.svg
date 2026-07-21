@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" role="img" aria-label="Risk Monitor app wireframe: kill-switch and arming state on top, utilization gauges per limit, exposure tree, streaming gate-decision log, and an audited limits editor backed by GET and PUT risk routes.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .up{fill:#2f9e6e}.dn{fill:#c25e5e}.warn{fill:#b58a2a}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#3b6ea5;stroke-width:1.8;fill:none;marker-end:url(#ah)}
+      .gaugebg{fill:none;stroke:#dbe3ec;stroke-width:7}
+      .gauge{fill:none;stroke:#3b6ea5;stroke-width:7;stroke-linecap:round}
+      .gaugew{fill:none;stroke:#b58a2a;stroke-width:7;stroke-linecap:round}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.tag{fill:#d8ab52}.up{fill:#3fbf8a}.dn{fill:#e07a7a}.warn{fill:#d8ab52}
+        .foot{fill:#5a6472}.arrow{stroke:#6ea3d8}.gaugebg{stroke:#232d3a}.gauge{stroke:#6ea3d8}.gaugew{stroke:#d8ab52}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="520"/>
+  <text class="eyebrow" x="40" y="40">TRADINGVIEW PARITY · 10 APPS · RISK MONITOR (RISK)</text>
+  <text class="title" x="40" y="66">Risk made visible — and governable, carefully</text>
+  <text class="lead" x="40" y="86">Read everywhere, mutate in one audited place; the kill switch is one click, loosening requires disarm.</text>
+
+  <!-- app frame -->
+  <rect class="band" x="40" y="100" width="640" height="390" rx="8"/>
+
+  <!-- kill/arm strip -->
+  <rect class="comp" x="52" y="110" width="616" height="42" rx="4"/>
+  <rect class="dn" x="62" y="118" width="110" height="26" rx="4" opacity="0.85"/>
+  <text class="name" x="76" y="136" style="fill:#ffffff">KILL SWITCH</text>
+  <text class="sub" x="190" y="136">one click, no confirm</text>
+  <text class="name up" x="360" y="136">● ARMED (paper)</text>
+  <text class="sub" x="500" y="136">disarm to loosen limits</text>
+
+  <!-- gauges -->
+  <rect class="comp" x="52" y="160" width="616" height="96" rx="4"/>
+  <text class="sub" x="62" y="176">Limit utilization — warn ≥ 80%</text>
+  <path class="gaugebg" d="M90 240 A34 34 0 1 1 158 240"/>
+  <path class="gauge"   d="M90 240 A34 34 0 0 1 100 205"/>
+  <text class="sub" x="102" y="236">max pos 31%</text>
+  <path class="gaugebg" d="M250 240 A34 34 0 1 1 318 240"/>
+  <path class="gaugew"  d="M250 240 A34 34 0 1 1 310 228"/>
+  <text class="warn" x="256" y="236">daily loss 84%</text>
+  <path class="gaugebg" d="M410 240 A34 34 0 1 1 478 240"/>
+  <path class="gauge"   d="M410 240 A34 34 0 0 1 452 202"/>
+  <text class="sub" x="420" y="236">order val 52%</text>
+  <path class="gaugebg" d="M570 240 A34 34 0 1 1 638 240"/>
+  <path class="gauge"   d="M570 240 A34 34 0 0 1 588 200"/>
+  <text class="sub" x="580" y="236">exposure 44%</text>
+
+  <!-- gate log -->
+  <rect class="comp" x="52" y="264" width="616" height="130" rx="4"/>
+  <text class="sub" x="62" y="280">Gate log — every decision, streaming (risk SSE topic)</text>
+  <text class="mono" x="62" y="300">16:21:10  <tspan class="up">ALLOW</tspan>   buy 0.1 BTC-USD  limit 23148.19</text>
+  <text class="mono" x="62" y="318">16:20:41  <tspan class="dn">REJECT</tspan>  buy 2.0 BTC-USD  — max_order_value</text>
+  <text class="mono" x="62" y="336">16:18:03  <tspan class="dn">REJECT</tspan>  sell 1.0 ETH-USD — not_armed</text>
+  <text class="mono" x="62" y="354">16:11:57  <tspan class="up">ALLOW</tspan>   flatten ETH-USD  (kill-switch cmd)</text>
+  <text class="sub" x="62" y="380">the audit trail that makes paper trading trustworthy</text>
+
+  <!-- limits editor -->
+  <rect class="comp" x="52" y="402" width="616" height="78" rx="4"/>
+  <text class="sub" x="62" y="418">Limits — SchemaForm over GET /risk/schema · two-step confirm · audited</text>
+  <text class="mono" x="62" y="438">max_position_size   0.5 BTC     daily_loss_limit   500 USD</text>
+  <text class="mono" x="62" y="456">max_order_value     10k USD     slippage_bound     25 bps</text>
+  <text class="sub" x="62" y="472">old → new restated on save; loosening while armed rejected server-side</text>
+
+  <!-- right rail -->
+  <rect class="planned" x="700" y="110" width="260" height="140" rx="6"/>
+  <text class="tag" x="714" y="128">⛔ BACKEND</text>
+  <text class="name" x="714" y="146">GET /risk (+ utilization)</text>
+  <text class="name" x="714" y="164">PUT /risk (audited)</text>
+  <text class="name" x="714" y="182">GET /risk/schema</text>
+  <text class="name" x="714" y="200">GET /risk/log + SSE</text>
+  <text class="sub" x="714" y="222">kill-switch/arming reuse /commands ✅</text>
+  <text class="sub" x="714" y="238">gate/sizer already compute this (M3)</text>
+
+  <rect class="comp" x="700" y="262" width="260" height="100" rx="6"/>
+  <text class="name" x="714" y="282">Exposure view</text>
+  <text class="sub" x="714" y="300">DataTable tree by symbol/venue/</text>
+  <text class="sub" x="714" y="316">portfolio (Portfolio Manager reuse)</text>
+  <text class="sub" x="714" y="332">concentration · margin (B5)</text>
+  <text class="sub" x="714" y="348">usePositions + useQuery</text>
+
+  <rect class="planned" x="700" y="374" width="260" height="106" rx="6"/>
+  <text class="tag" x="714" y="392">CONTRIBUTIONS</text>
+  <text class="sub" x="714" y="410">risk StatStrip in the shell header</text>
+  <text class="sub" x="714" y="426">≥80% proximity alerts → notifiers (B2)</text>
+  <text class="sub" x="714" y="442">RISK shortcode · palette commands</text>
+  <text class="sub" x="714" y="462">global — never profile-scoped (07)</text>
+
+  <path class="arrow" d="M680 180 L700 180"/>
+  <path class="arrow" d="M680 310 L700 310"/>
+
+  <text class="foot" x="40" y="508">Reference: docs/.imgs Risk Management screenshot. Paper-only policy unchanged — this app governs the gate, it never bypasses it.</text>
+</svg>

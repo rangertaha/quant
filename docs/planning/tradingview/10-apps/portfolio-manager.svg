@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 540" role="img" aria-label="Portfolio Manager app wireframe: stat header, performance time-series panels sharing one time range, portfolio hierarchy tree table with NAV and PnL columns, fed by portfolio entities and NAV series computed into the analysis DB.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .up{fill:#2f9e6e}.dn{fill:#c25e5e}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#3b6ea5;stroke-width:1.8;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.up{fill:#3fbf8a}.dn{fill:#e07a7a}.tag{fill:#d8ab52}
+        .foot{fill:#5a6472}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="540"/>
+  <text class="eyebrow" x="40" y="40">TRADINGVIEW PARITY · 10 APPS · PORTFOLIO MANAGER (PORT)</text>
+  <text class="title" x="40" y="66">Portfolios as entities: hierarchy · NAV · attribution</text>
+  <text class="lead" x="40" y="86">The fund-terminal screenshots rebuilt from real data — every region a catalogue component.</text>
+
+  <!-- app frame -->
+  <rect class="band" x="40" y="100" width="640" height="400" rx="8"/>
+
+  <!-- stat header -->
+  <rect class="comp" x="52" y="110" width="616" height="44" rx="4"/>
+  <text class="sub" x="62" y="126">Net Assets</text><text class="name" x="62" y="144">4,802,363.64 USD</text>
+  <text class="sub" x="220" y="126">Accum. PnL</text><text class="name up" x="220" y="144">+870,314.44</text>
+  <text class="sub" x="370" y="126">MTD</text><text class="name dn" x="370" y="144">-18,903.71</text>
+  <text class="sub" x="490" y="126">Today</text><text class="name up" x="490" y="144">+786.72</text>
+  <text class="sub" x="590" y="126">StatStrip</text><text class="sub" x="590" y="144">+ range ctrl</text>
+
+  <!-- performance panels -->
+  <rect class="comp" x="52" y="162" width="300" height="120" rx="4"/>
+  <text class="sub" x="62" y="178">Daily &amp; Accum PnL — SeriesRenderer</text>
+  <path d="M64 262 v-28 M84 262 v-15 M104 262 v-38 M124 262 v8 M144 262 v-22 M164 262 v12 M184 262 v-30" stroke="#2f9e6e" stroke-width="5"/>
+  <path d="M200 250 L230 235 L260 242 L300 215 L340 222" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+  <rect class="comp" x="362" y="162" width="306" height="120" rx="4"/>
+  <text class="sub" x="372" y="178">PnL % — shared TimeRangeProvider + crosshair</text>
+  <path d="M380 260 L420 240 L450 252 L500 214 L560 230 L620 200 L656 208" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+  <line x1="500" y1="186" x2="500" y2="276" stroke="#c79436" stroke-width="1" stroke-dasharray="3 3"/>
+
+  <!-- hierarchy table -->
+  <rect class="comp" x="52" y="290" width="616" height="200" rx="4"/>
+  <text class="sub" x="62" y="308">Hierarchy — DataTable tree mode · signed+colored · saved views</text>
+  <text class="mono" x="62" y="330">Portfolio            NAV          Accum.PnL    Today      7D AROR</text>
+  <text class="mono" x="62" y="350">▾ MasterFund         4,802,363    <tspan class="up">+870,314</tspan>     <tspan class="up">+786</tspan>       <tspan class="dn">-2.21%</tspan></text>
+  <text class="mono" x="62" y="370">   ▾ FundingARB      1,770,308    <tspan class="up">+191,230</tspan>     <tspan class="up">+356</tspan>       <tspan class="up">+1.92%</tspan></text>
+  <text class="mono" x="62" y="390">      bot: fund-arb-2  503,253    <tspan class="up">+147,145</tspan>     <tspan class="up">+72</tspan>        <tspan class="up">+1.92%</tspan></text>
+  <text class="mono" x="62" y="410">   ▸ LongShort-5       461,286    <tspan class="dn">-38,713</tspan>      <tspan class="up">+37</tspan>        <tspan class="dn">-30.43%</tspan></text>
+  <text class="mono" x="62" y="430">   ▸ DeFiYield              70    <tspan class="up">+72,520</tspan>      <tspan class="dn">-0.37</tspan>      <tspan class="up">+679%</tspan></text>
+  <text class="sub" x="62" y="456">tabs: Hierarchy · Performance · Position detail (grouping chips) · Construction (SchemaForm)</text>
+  <text class="sub" x="62" y="474">rebalance = suggestions only — orders stay on the 08 paper/risk-gate path</text>
+
+  <!-- right: data plumbing -->
+  <rect class="planned" x="700" y="110" width="260" height="108" rx="6"/>
+  <text class="tag" x="714" y="128">⛔ ENTITY</text>
+  <text class="name" x="714" y="146">Portfolio (zod)</text>
+  <text class="mono" x="714" y="164">{id, name, currency,</text>
+  <text class="mono" x="714" y="180"> parentId?, members[]}</text>
+  <text class="sub" x="714" y="200">member: bot·account·sleeve·filter</text>
+
+  <rect class="planned" x="700" y="230" width="260" height="96" rx="6"/>
+  <text class="tag" x="714" y="248">⛔ BACKEND</text>
+  <text class="name" x="714" y="266">/portfolios CRUD</text>
+  <text class="sub" x="714" y="284">alerts.rs JSON pattern → entity store</text>
+  <text class="sub" x="714" y="302">NAV/PnL series job → analysis DB</text>
+
+  <rect class="api" x="700" y="338" width="260" height="76" rx="6"/>
+  <text class="name" x="714" y="358">POST /query (B7)</text>
+  <text class="sub" x="714" y="376">useQuery feeds every view; series</text>
+  <text class="sub" x="714" y="392">also usable in dashboards (09)</text>
+
+  <rect class="store" x="700" y="426" width="260" height="64" rx="6"/>
+  <text class="name" x="714" y="446">Ties</text>
+  <text class="sub" x="714" y="464">M3 sleeves · B5 positions/fills ·</text>
+  <text class="sub" x="714" y="480">Trade Journal attribution · Entity Viewer</text>
+
+  <path class="arrow" d="M680 164 L700 164"/>
+  <path class="arrow" d="M680 278 L700 278"/>
+  <path class="arrow" d="M680 380 L700 376"/>
+
+  <text class="foot" x="40" y="524">Reference: docs/.imgs portfolio-hierarchy / position-detail / Portfolio_construction screenshots. Definitions are shared assets, not profile-scoped.</text>
+</svg>

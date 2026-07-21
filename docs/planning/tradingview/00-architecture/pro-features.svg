@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" role="img" aria-label="Pro-terminal features mapped to sources: Bloomberg command bar and link groups, Bookmap heatmap and tape, TT order chains and hotkeys, desk utilities — each composed from existing catalogue components.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="440"/>
+  <text class="eyebrow" x="40" y="40">TRADINGVIEW PARITY · 00 ARCHITECTURE · PRO FEATURES</text>
+  <text class="title" x="40" y="66">Borrowed from the pro desks, built from our components</text>
+  <text class="lead" x="40" y="86">Nothing here adds machinery — every feature is composition over the catalogue.</text>
+
+  <rect class="api" x="40" y="104" width="450" height="150" rx="6"/>
+  <text class="tag" x="56" y="122">BLOOMBERG</text>
+  <text class="name" x="56" y="142">Command bar + universal link groups</text>
+  <text class="mono" x="56" y="164">BTC-USD DES ⏎  ·  BTC-USD GIP ⏎  ·  RHAI ⏎</text>
+  <text class="sub" x="56" y="186">shortcodes over commandRegistry + appRegistry</text>
+  <text class="sub" x="56" y="204">group A/B/C/D badges on every PanelFrame —</text>
+  <text class="sub" x="56" y="220">click in watchlist retargets the whole group,</text>
+  <text class="sub" x="56" y="236">across detached windows (appEvents · groupId)</text>
+
+  <rect class="planned" x="510" y="104" width="450" height="150" rx="6"/>
+  <text class="tag" x="526" y="122">BOOKMAP · SIERRA · CRYPTO DESKS</text>
+  <text class="name" x="526" y="142">Order-flow &amp; microstructure viz</text>
+  <text class="sub" x="526" y="164">Time &amp; Sales tape (DataTable streaming + useTrades · B4)</text>
+  <text class="sub" x="526" y="182">Depth chart — cumulative book curve (useBook · B4)</text>
+  <text class="sub" x="526" y="200">Book-history heatmap behind price (post-B4 · analysis DB)</text>
+  <text class="sub" x="526" y="218">Volume profile / footprint bars (deferred · server agg)</text>
+  <text class="sub" x="526" y="236">all vizRegistry types → also placeable in dashboards</text>
+
+  <rect class="planned" x="40" y="270" width="450" height="130" rx="6"/>
+  <text class="tag" x="56" y="288">TT · TASTYWORKS (your Order+Chains gif)</text>
+  <text class="name" x="56" y="308">Order chains · OCO · hotkeys — paper-only</text>
+  <text class="sub" x="56" y="330">chain = if-filled→next / cancel-sibling state machine,</text>
+  <text class="sub" x="56" y="346">risk-gated server-side; builder = SchemaForm + mini-DAG</text>
+  <text class="sub" x="56" y="362">hotkey qty presets behind the arming guard</text>
+  <text class="sub" x="56" y="378">audio/squawk on alert fire (notifier plugins · B2)</text>
+
+  <rect class="comp" x="510" y="270" width="450" height="130" rx="6"/>
+  <text class="tag" x="526" y="288">DESK UTILITIES</text>
+  <text class="name" x="526" y="308">Inherited by every table, free everywhere</text>
+  <text class="sub" x="526" y="330">CSV/clipboard export · saved grouping-chip views</text>
+  <text class="sub" x="526" y="346">sub-account aggregate trees (hierarchy mode)</text>
+  <text class="sub" x="526" y="362">quote tile boards (09 viz)</text>
+  <text class="sub" x="526" y="378">workspace-wide replay clock (asOf on the event bus)</text>
+
+  <text class="foot" x="40" y="424">Basket/multi-leg tickets ⏸ until the arbitrage multi-leg work; order chains tie to the DAG-orchestration backlog.</text>
+</svg>

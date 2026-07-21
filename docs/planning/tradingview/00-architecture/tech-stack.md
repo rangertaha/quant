@@ -19,6 +19,7 @@ recorded. No bespoke machinery where a standard exists.
 | Charts | **lightweight-charts v5** + its **custom-series / series-primitives plugin API** | plot blocks (`<SeriesRenderer>`) and simple anchored primitives ride the official plugin seam; `<OverlayCanvas>` stays ours for hit-testing/drag (plugins don't do interaction) | ECharts/uPlot for panels? — no: one chart engine; SciChart stays 3D-only |
 | Dates/timezones | native **Intl** + **date-fns-tz** where Intl falls short | the 134-zone menu is `Intl.supportedValuesOf('timeZone')`; no bundled tz database | Luxon (heavier), moment (deprecated) |
 | Decimal exactness | prices stay **strings** end-to-end; **decimal.js** only where the UI must do arithmetic (format store, position math) | preserves the Decimal128/exactness principle (task #36) — the UI never rounds through `number` | float math (loses exactness), BigInt scaling (awkward for display) |
+| Code editor (apps) | **Monaco** | the VS Code editor — Rhai Studio, query editor (09), config editing; lazy-loaded, never on the critical path | CodeMirror 6 (fine, but Monaco is what users expect from an IDE-grade app) |
 | Component workshop | **Storybook** | primitives developed/reviewed in isolation; stories double as visual-regression fixtures ([testing.md](testing.md)) | Ladle (lighter but less standard) |
 | Multi-window | **Tauri `WebviewWindow`** (native), `window.open` fallback in browser dev | real OS windows, monitor placement (06 detached-windows) | dockview popouts (in-page only) |
 
