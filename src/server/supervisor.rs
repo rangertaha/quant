@@ -6,6 +6,7 @@
 //! concentrate the whole account in one instrument — per-bot limits do not
 //! compose.
 
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
 use crate::core::signal::{SignalDatum, SignalName, SignalValue};
@@ -107,6 +108,11 @@ pub struct Supervisor {
     pub gate: Gate,
     pub sizer: Sizer,
     pub equity: Decimal,
+    /// Equity at the start of the current UTC day — the daily-loss anchor. Fed
+    /// (with `equity`) by `mark_to_market` each bar; without it both were the
+    /// frozen construction value, so the daily-loss halt could never fire live.
+    day_start_equity: Decimal,
+    current_day: Option<chrono::NaiveDate>,
     pub kill_switch: bool,
     /// Every signal the running bots may read or write, with its spec. Built as
     /// bots are added (their `publish` declarations) and as external sources are
@@ -126,6 +132,8 @@ impl Supervisor {
             gate: Gate::new(),
             sizer: Sizer::new(SizerConfig::default()),
             equity,
+            day_start_equity: equity,
+            current_day: None,
             kill_switch: false,
             registry: SignalRegistry::new(),
             book: SignalBook::new(),
@@ -451,7 +459,7 @@ impl Supervisor {
     fn realize(&mut self, proposed: Vec<(String, Order)>, price: Decimal, out: &mut Tick) {
         let mut state = ProvisionalState {
             equity: self.equity,
-            day_start_equity: self.equity,
+            day_start_equity: self.day_start_equity,
             kill_switch: self.kill_switch,
             ..Default::default()
         };
@@ -476,6 +484,20 @@ impl Supervisor {
                 Verdict::Reject(code) => out.rejections.push((name, code)),
             }
         }
+    }
+
+    /// Mark the account to market at `equity` as of `ts`, rolling the daily-loss
+    /// anchor at the UTC-day boundary. The runner calls this each bar from the
+    /// recorded book, so the gate's DailyLoss halt and GlobalConcentration cap
+    /// read the LIVE account rather than a value frozen at construction — without
+    /// it, `day_start_equity == equity` always and the daily-loss halt is inert.
+    pub fn mark_to_market(&mut self, equity: Decimal, ts: DateTime<Utc>) {
+        let day = ts.date_naive();
+        if self.current_day != Some(day) {
+            self.day_start_equity = equity;
+            self.current_day = Some(day);
+        }
+        self.equity = equity;
     }
 
     /// Apply a fill to the originating bot's book.
@@ -576,6 +598,18 @@ mod tests {
         }
     }
 
+    /// Always wants a full long — used to probe whether the gate lets new
+    /// exposure through.
+    struct AlwaysLong;
+    impl Strategy for AlwaysLong {
+        fn name(&self) -> &str {
+            "always-long"
+        }
+        fn on_bar(&mut self, _bar: &Bar) -> Option<f64> {
+            Some(1.0)
+        }
+    }
+
     fn btc_bar(close: f64) -> Bar {
         let p = |v: f64| Price(Decimal::try_from(v).unwrap());
         Bar::new(
@@ -631,5 +665,42 @@ mod tests {
 
         let tick = sup.on_bar(&btc_bar(50_000.0));
         assert!(tick.orders.is_empty(), "no position → no close order");
+    }
+
+    /// The daily-loss halt must fire once the account is marked down past the cap
+    /// — the frozen-equity bug made it inert live (equity == day_start always, so
+    /// loss was always 0). A small sleeve keeps the order under the concentration
+    /// cap, isolating the daily-loss check.
+    #[test]
+    fn the_daily_loss_halt_fires_on_a_marked_drawdown() {
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let t = Utc.timestamp_opt(1_704_117_600, 0).unwrap();
+
+        // Control: no drawdown → the bot's new long is allowed.
+        let mut ok = Supervisor::new(dec!(100000));
+        ok.add(BotHandle::new("a", sym.clone(), Box::new(AlwaysLong)), dec!(0.1))
+            .unwrap();
+        ok.mark_to_market(dec!(100000), t);
+        assert!(
+            !ok.on_bar(&btc_bar(50_000.0)).orders.is_empty(),
+            "with no drawdown the bot can open exposure (proves the order is otherwise allowed)"
+        );
+
+        // Marked down 6% (> the 5% cap), same UTC day → the halt blocks it.
+        let mut halted = Supervisor::new(dec!(100000));
+        halted
+            .add(BotHandle::new("a", sym, Box::new(AlwaysLong)), dec!(0.1))
+            .unwrap();
+        halted.mark_to_market(dec!(100000), t); // anchor day_start
+        halted.mark_to_market(dec!(94000), t); // same day, -6%
+        let tick = halted.on_bar(&btc_bar(50_000.0));
+        assert!(
+            tick.orders.is_empty(),
+            "the daily-loss halt must block new exposure after a 6% drawdown"
+        );
+        assert!(
+            !tick.rejections.is_empty(),
+            "the order should be recorded as a rejection, not silently dropped"
+        );
     }
 }

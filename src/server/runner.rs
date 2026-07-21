@@ -93,6 +93,13 @@ impl LiveRecorder {
         }
     }
 
+    /// The account's mark-to-market equity at `price` — cash plus every held
+    /// position at that mark. Fed to the supervisor each bar so the risk gate
+    /// sees live equity instead of a frozen construction value.
+    fn marked_equity(&self, price: Price) -> Decimal {
+        self.folio.equity(|_| price)
+    }
+
     /// Fold one closed bar into the session and persist the updated artifact.
     ///
     /// `net_target` is the portfolio-level target across bots — the sum of each
@@ -357,6 +364,11 @@ pub async fn run(
         if !sources.is_empty() {
             let price = crate::core::Price(*last_price.lock().expect("price lock"));
             let mut sup = state.lock().expect("supervisor lock");
+            // Same mark-to-market as the bar path, so a signal-driven decision is
+            // gated against live equity too.
+            if let Some(rec) = recorder.as_ref() {
+                sup.mark_to_market(rec.marked_equity(price), clock.now());
+            }
             match drive_signals(
                 &mut sup,
                 &mut router,
@@ -385,6 +397,12 @@ pub async fn run(
             // the recorded decision reflects the state that produced the fills.
             let (outcome, net_target) = {
                 let mut sup = state.lock().expect("supervisor lock");
+                // Mark the account to market BEFORE deciding, so the risk gate's
+                // daily-loss halt and concentration cap see live equity (not a
+                // frozen value). The recorder holds the account book.
+                if let Some(rec) = recorder.as_ref() {
+                    sup.mark_to_market(rec.marked_equity(bar.close), bar.ts_close);
+                }
                 let outcome = drive_bar(&mut sup, &mut router, bar, clock.now(), signals.as_ref());
                 let net_target = sup.bots.iter().filter_map(|b| b.last_target).sum::<f64>();
                 (outcome, net_target)
