@@ -516,6 +516,20 @@ pub async fn run(
             }
         }
         emitted = bars.len();
+
+        // Bound memory and cost. Otherwise `ticks` grows for the entire session
+        // and `aggregate(&ticks, …)` re-runs over the whole history on every
+        // trade — a linear RAM leak and O(n²) CPU that degrades a long-running
+        // live/paper session and eventually OOMs. Once a bar is emitted its
+        // bucket is closed and its ticks are never needed again; only the
+        // still-forming bucket's ticks matter for the next close. Drop everything
+        // before the last closed bar's end and re-base `emitted` — the retained
+        // ticks form no closed bar yet, so aggregation restarts from zero.
+        if let Some(last) = bars.last() {
+            let cutoff = last.ts_close;
+            ticks.retain(|t| t.ts >= cutoff);
+            emitted = 0;
+        }
     }
     let _ = Price(Decimal::ZERO);
     Ok(())
@@ -554,6 +568,64 @@ mod tests {
             p,
             Quantity(Decimal::ONE),
         )
+    }
+
+    /// The live loop prunes `ticks` (retain ts >= last closed bar's end, re-base
+    /// `emitted`) so memory and cost stay bounded instead of leaking + going
+    /// O(n²). That pruning must not change WHICH bars get emitted: feeding a tick
+    /// stream with pruning must yield the exact same bar sequence as never
+    /// pruning. This locks the memory fix to behavior parity.
+    #[test]
+    fn tick_pruning_preserves_the_emitted_bar_sequence() {
+        let tf = Timeframe::H1;
+        let base = 1_704_117_600i64; // hour-aligned (base % 3600 == 0)
+        let tick = |sec: i64, px: f64| Tick {
+            ts: Utc.timestamp_opt(base + sec, 0).unwrap(),
+            symbol: sym(),
+            price: Price(Decimal::try_from(px).unwrap()),
+            size: Quantity(Decimal::ONE),
+        };
+        // Ticks across four hourly buckets; each later bucket's first tick closes
+        // the previous one.
+        let stream = [
+            tick(10, 10.0),
+            tick(1800, 20.0),
+            tick(3500, 15.0), // bucket 0
+            tick(3700, 30.0),
+            tick(5000, 25.0), // bucket 1
+            tick(7300, 40.0),
+            tick(8000, 50.0), // bucket 2
+            tick(10900, 45.0), // bucket 3 (closes bucket 2)
+        ];
+
+        // Replay the emit logic exactly as the live loop, with pruning on/off.
+        let run = |prune: bool| -> Vec<Bar> {
+            let mut ticks: Vec<Tick> = Vec::new();
+            let mut emitted = 0usize;
+            let mut out: Vec<Bar> = Vec::new();
+            for t in &stream {
+                ticks.push(t.clone());
+                let now = t.ts; // wall clock tracks the latest trade
+                let bars = aggregate(&ticks, tf, Venue::Coinbase, now);
+                if bars.len() > emitted {
+                    out.extend_from_slice(&bars[emitted..]);
+                    emitted = bars.len();
+                    if prune {
+                        if let Some(last) = bars.last() {
+                            let cutoff = last.ts_close;
+                            ticks.retain(|x| x.ts >= cutoff);
+                            emitted = 0;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let pruned = run(true);
+        let full = run(false);
+        assert_eq!(pruned, full, "pruning must emit the identical bar sequence");
+        assert_eq!(pruned.len(), 3, "buckets 0,1,2 close and emit; bucket 3 still forming");
     }
 
     fn router_with_sim() -> BrokerRouter {
