@@ -94,12 +94,12 @@ export interface NewAlert {
   message?: string
 }
 
-// --- Plugin configuration contract (PROPOSED / server-side not yet built) ---
+// --- Plugin configuration contract ---
 //
-// The `quant serve` API does not expose plugin config yet (see docs/config.md:
-// config.toml / conf.d plugin drop-ins are documented but unimplemented). This
-// is the contract the app targets; PluginsPanel degrades gracefully until the
-// server ships it: `GET /plugins`, `PUT /plugins/{name}/config`.
+// Served by `quant serve`: `GET /plugins`, `GET /plugins/{name}`,
+// `PUT /plugins/{name}/config` (config.toml / conf.d plugin drop-ins). The list
+// is empty until a plugin drop-in is configured, so PluginsPanel showing "no
+// plugins" is a real empty state, not a missing route.
 
 export type PluginFieldType = 'string' | 'number' | 'boolean' | 'secret' | 'enum'
 

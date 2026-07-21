@@ -47,13 +47,13 @@ export function PluginsPanel({ client }: Props) {
   if (notImplemented || (error && !plugins)) {
     return (
       <div className="plugins-empty">
-        <div className="panel-note">Plugin configuration is not exposed by this server yet.</div>
+        <div className="panel-note">This server doesn&apos;t expose plugin configuration.</div>
         <p className="muted">
-          The app targets <code>GET /plugins</code> and{' '}
-          <code>PUT /plugins/&#123;name&#125;/config</code>: every plugin reports its config fields
-          with defaults from the config file, editable here, with secret-typed fields bound to the
-          Secrets store by name. Once the server implements those routes this panel becomes a full
-          editor with no frontend changes.
+          The panel uses <code>GET /plugins</code> and{' '}
+          <code>PUT /plugins/&#123;name&#125;/config</code> — every plugin reports its config fields
+          (defaults from the config file), editable here, with secret-typed fields bound to the
+          Secrets store by name. A <code>404</code> means the connected server predates those routes;
+          update it and this panel becomes a full editor with no frontend changes.
         </p>
       </div>
     )
