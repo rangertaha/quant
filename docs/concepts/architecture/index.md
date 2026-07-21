@@ -16,6 +16,8 @@
 - [Process — the components](process.md) — bots · allocator · sizer · risk gate · portfolio · supervisor (block zoom, level 2)
 - [Egress — the components](egress.md) — the Broker/Notifier ports, router, brokers, notifiers, alerts (block zoom, level 2)
 - [Stores — the components](stores.md) — Market Data · Analysis (planned) · Orders event store (block zoom, level 2)
+- [UI — the architecture](ui.md) — the registry-driven desktop client: registries, data layer, theming (level 2)
+- [UI — the component catalog](ui-components.md) — every panel and TradingView-style component (level 2)
 - [Core types & crash-only recovery](recovery.md) — data and recovery
 - [Layout](layout.md) — where code lives, and what may import what
 - [DDD naming & layering conventions](ddd-conventions.md) — the current→DDD vocabulary mapping (convention only)

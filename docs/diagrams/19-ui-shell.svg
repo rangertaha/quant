@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 430" role="img" aria-label="UI shell: a TradingView-style workspace over a thin data layer that polls and streams the quant API.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}.band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .frame{fill:#f6f8fb;stroke:#b9c6d8;stroke-width:1.5}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:12px;font-weight:600}
+      .sub{fill:#66707d;font-size:9.5px}
+      .bandlbl{fill:#93a0b2;font-size:9.5px;font-weight:700;letter-spacing:1.3px}
+      .flow{fill:#3b6ea5;font-size:9.5px;font-weight:600}.foot{fill:#98a2b0;font-size:9.5px}.lgd{fill:#66707d;font-size:10px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      .feed{stroke:#7ba7d4;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah2)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.frame{fill:#121a24;stroke:#38455a}.title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}
+        .lead{fill:#93a0b2}.name{fill:#e6eaf0}.sub{fill:#8b95a3}.bandlbl{fill:#5f6b7a}.flow{fill:#6ea3d8}
+        .foot{fill:#5a6472}.lgd{fill:#8b95a3}.arrow{stroke:#6ea3d8}.feed{stroke:#4d7bb0}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+    <marker id="ah2" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#7ba7d4"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="430"/>
+  <text class="eyebrow" x="40" y="42">QUANT ▸ UI ▸ WORKSPACE SHELL</text>
+  <text class="title" x="40" y="70">A workspace over a thin data layer</text>
+  <text class="lead" x="40" y="92">The Tauri "Quant Terminal" is a TradingView-style shell; a small client polls and streams the quant server — no business logic in the UI.</text>
+
+  <rect class="comp" x="726" y="35" width="14" height="12" rx="2"/><text class="lgd" x="746" y="45">component</text>
+  <rect class="api" x="828" y="35" width="14" height="12" rx="2"/><text class="lgd" x="848" y="45">api</text>
+
+  <!-- app shell frame -->
+  <text class="bandlbl" x="40" y="126">APP SHELL (App.tsx)</text>
+  <rect class="frame" x="40" y="134" width="560" height="230" rx="10"/>
+  <rect class="comp" x="52" y="146" width="536" height="30" rx="6"/><text class="name" x="320" y="165" text-anchor="middle">TopToolbar — symbol · timeframe · chart type · indicators</text>
+  <rect class="comp" x="52" y="184" width="66" height="168" rx="6"/><text class="sub" x="85" y="266" text-anchor="middle">Tool</text><text class="sub" x="85" y="280" text-anchor="middle">Rail</text>
+  <rect class="comp" x="126" y="184" width="330" height="168" rx="6"/><text class="name" x="291" y="262" text-anchor="middle">ChartPane</text><text class="sub" x="291" y="280" text-anchor="middle">Chart · legend · overlays · replay</text>
+  <rect class="comp" x="464" y="184" width="124" height="168" rx="6"/><text class="sub" x="526" y="262" text-anchor="middle">RightRail</text><text class="sub" x="526" y="280" text-anchor="middle">panels</text>
+
+  <!-- data layer -->
+  <text class="bandlbl" x="640" y="126">DATA LAYER (ui/src/lib)</text>
+  <rect class="comp" x="640" y="134" width="320" height="52" rx="9"/>
+  <text class="name" x="800" y="156" text-anchor="middle">QuantClient (api.ts)</text>
+  <text class="sub"  x="800" y="174" text-anchor="middle">typed REST · bars · quote · jobs · orders</text>
+
+  <rect class="comp" x="640" y="198" width="320" height="52" rx="9"/>
+  <text class="name" x="800" y="220" text-anchor="middle">Hooks</text>
+  <text class="sub"  x="800" y="238" text-anchor="middle">usePolling · useQuotes · useEventStream (SSE)</text>
+
+  <rect class="api" x="640" y="290" width="320" height="60" rx="9"/>
+  <text class="name" x="800" y="314" text-anchor="middle">quant serve — HTTP API</text>
+  <text class="sub"  x="800" y="332" text-anchor="middle">/bars · /quote · /events · /jobs · /runs</text>
+
+  <!-- arrows -->
+  <line class="arrow" x1="602" y1="160" x2="638" y2="160"/><text class="flow" x="620" y="153" text-anchor="middle">call</text>
+  <line class="arrow" x1="800" y1="188" x2="800" y2="196"/>
+  <line class="arrow" x1="800" y1="252" x2="800" y2="288"/><text class="flow" x="812" y="272" text-anchor="start">GET / SSE</text>
+  <line class="feed"  x1="638" y1="224" x2="602" y2="224"/><text class="flow" x="620" y="217" text-anchor="middle">data</text>
+
+  <text class="foot" x="40" y="402">Zoom of the UI shell · ui/src/App.tsx · components/ · components/tv/ · lib/{api,use*} · docs/concepts/architecture/ui.md</text>
+</svg>

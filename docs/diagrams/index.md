@@ -155,3 +155,18 @@ The egress broker path: a router picks a broker by venue; the client order id is
 logged before dispatch, so a crash mid-flight is recoverable.
 
 ![Broker port](17-broker-port.svg)
+
+### 18 · UI registries — the extensibility core
+
+Each registry is a data table the workspace reads; adding a chart type,
+indicator, tool, panel, or command is one entry. See
+[UI components](../concepts/architecture/ui.md).
+
+![UI registries](18-ui-registries.svg)
+
+### 19 · UI shell — a workspace over a thin data layer
+
+The Tauri "Quant Terminal" is a TradingView-style shell; a small client polls and
+streams the quant server — no business logic in the UI.
+
+![UI shell](19-ui-shell.svg)

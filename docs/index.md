@@ -39,6 +39,7 @@ to its components.
 | **Market Data store** | Parquet catalogue + DataFusion over a pluggable object store | [10](diagrams/10-market-data-db.svg) | **[stores components](concepts/architecture/stores.md)** |
 | **Analysis store** | *(planned)* SurrealDB — entities · relations · news · RAG | [11](diagrams/11-analysis-db.svg) | [stores components](concepts/architecture/stores.md) |
 | **Orders store** | append-only event store (SQLite \| PostgreSQL) → projections | [12](diagrams/12-orders-db.svg) | [stores components](concepts/architecture/stores.md) |
+| **Desktop UI** | a consumer, not a stage — registry-driven TradingView-style client over the API | [18](diagrams/18-ui-registries.svg) · [19](diagrams/19-ui-shell.svg) | [ui architecture](concepts/architecture/ui.md) · [ui components](concepts/architecture/ui-components.md) |
 
 ## Documentation map
 
