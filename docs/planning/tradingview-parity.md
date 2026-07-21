@@ -1,0 +1,135 @@
+# TradingView Charting Library parity — replication plan
+
+**Goal:** replicate the features and components of the [TradingView Charting
+Library](https://www.tradingview.com/charting-library-docs/latest/introduction)
+in React for the Tauri desktop app (`ui/`), building on what already exists.
+
+**Approach:** the app is *not* starting from zero — it already mirrors a large
+part of the TradingView UI with its own registries (`chartTypeRegistry`,
+`indicatorRegistry`, `drawToolRegistry`, `panelRegistry`) over `lightweight-charts`
+(2D) + SciChart (3D), fed by the `quant serve` HTTP API (our "datafeed"). This is
+a **gap analysis**: each TradingView area is tagged ✅ done / 🟡 partial / ⬜
+missing, with the concrete work to close it. Everything must keep the app's
+principle: **query real data, never hardcode** (see the UI real-data audit).
+
+---
+
+## 1. Chart types
+
+| TradingView | Status | Plan |
+|---|---|---|
+| Candles, Hollow candles, Bars, Line, Area, Baseline, Heikin Ashi | ✅ (11 types: + Step, Columns, High-Low, Line-with-markers) | — |
+| Renko, Kagi, Point-and-Figure, Line Break | ⬜ | Add as `chartTypeRegistry` entries. These are **price-derived transforms** (not time-based), so each needs a `toData(bars)` that re-buckets by price/box-size, plus per-type params (box size, reversal, method: ATR/traditional). lightweight-charts renders them as candle/line series over synthesized bars. |
+| Symbol comparison (overlay N symbols, session/tz-normalized) | ⬜ | A "compare" overlay: fetch a second symbol's bars, add a normalized (percent or price) line series on the same pane. Needs multi-series-on-one-pane support + a compare menu (mirrors the indicator menu). |
+| Extended hours / session shading | ⬜ | Backend must expose session metadata per instrument (we have none today — crypto is 24/7). Defer until a session-bearing venue lands. |
+
+## 2. Drawing / annotation tools
+
+Have **35** tools (cursor/crosshair/dot, trend/ray/extended/h-line/h-ray/v-line,
+parallel channel, flat-top/bottom, fib retracement, rect/ellipse/circle,
+arrows, text/price-label/callout/flag, measure, price-range, magnet, lock,
+hide, remove). TradingView ships **110+**. Gaps, by family:
+
+| Family | Status | Plan (add to `drawToolRegistry`) |
+|---|---|---|
+| Fibonacci suite | 🟡 (retracement only) | Fib **extension, fan, arc, time zones, channel, wedge, speed-resistance fan/arc, circles**. Each is a geometry over 2–3 anchor points; reuse the anchor/drag machinery. |
+| Gann | ⬜ | Gann **box, square, fan, fixed**. |
+| Elliott / patterns | ⬜ | Elliott impulse/correction, **XABCD, ABCD, head-and-shoulders, triangle, three-drives, cyclic lines**. Pattern tools = N labelled anchors + a validated shape. |
+| Pitchfork | ⬜ | Andrews, Schiff, modified Schiff, inside pitchfork. |
+| Position / projection | ⬜ | **Long/short position** (entry/stop/target with R:R), **forecast, bars-pattern, ghost-feed**, price/date-and-price range variants. |
+| Brushes / shapes | 🟡 | **Brush/highlighter (freehand), polyline, path, arc, curve**, plus signpost/emoji/sticker annotations. |
+| Object tree + templates | ⬜ | A **drawings/studies tree panel** (see §3) + save/apply **drawing templates** (style presets) and **line-tool templates**. |
+
+Machinery to add once, reused by all: multi-anchor drag, per-tool settings
+dialogs (the `DrawStyleBar` covers line style; patterns need more), snapping,
+and template persistence.
+
+## 3. UI components & panels
+
+| TradingView component | Status | Plan |
+|---|---|---|
+| Top toolbar (symbol, interval, chart type, indicators, compare, layout, settings, screenshot, fullscreen) | ✅ (`TopToolbar`) | Add **compare**, **screenshot/export**, **fullscreen** buttons. |
+| Left drawing toolbar | ✅ (`ToolRail`) | Grow with the new tool families (§2), grouped flyouts. |
+| Legend (OHLC + indicators, per-series show/hide/settings) | ✅ (`ChartLegend`) | Add per-indicator legend rows with eye/settings/delete (currently OHLC + change only). |
+| Data window (values at crosshair) | ✅ (`DataWindowPanel`) | — (already real-bar-derived). |
+| Symbol search / selection | ✅ (`SymbolSearch`) | — (queries `/search`). Add exchange/type facets when the catalogue carries metadata. |
+| Interval/timeframe picker + range bar | ✅ (`RangeBar` + toolbar) | — |
+| Watchlist | 🟡 (`Watchlist`, client-derived quotes) | Real-time quotes when `/quote` is populated (backend gap — see §7); add columns, sorting, groups (flagged colors). |
+| Details / symbol info | 🟡 (`DetailsPanel`, client-side aggregates) | Fundamentals/metadata need a backend route; keep client aggregates until then. |
+| News feed | ⬜ | Needs an external news source (keyed) — **blocked** on a data source; leave as an honest placeholder (already dimmed in `RightRail`). |
+| **Object tree** (studies + drawings hierarchy) | ⬜ | New panel: list active indicators and drawings, reorder/toggle/lock/delete, jump-to. Drives off the existing `IndicatorConfig` + drawings state. |
+| Multi-chart layouts (2/3/4-up) | 🟡 (`LayoutMenu`, `ChartPane`) | Add **crosshair/symbol/interval sync** across panes and a linked-group model. |
+| Replay | ✅ (`ReplayBar`) | — |
+| Command palette | ✅ (`CommandPalette`) | — |
+| Context menu | ✅ (`ChartContextMenu`) | Grow entries as features land. |
+| Settings (chart/appearance/scales/theme) | ✅ (`ChartSettingsModal`, `AppearancePanel`, themes) | Add per-scale (log/percent/regular), session/timezone once backend supports. |
+
+## 4. Technical indicators / studies
+
+Have **27** (SMA/EMA/WMA/HMA, VWAP, BBands, RSI, MACD, Stoch, ATR, Momentum,
+ROC, CCI, WilliamsR, AO, UO, OBV, MFI, CMF, ADX, SuperTrend, PSAR, Keltner,
+Donchian, StdDev). TradingView ships **100+**. High-value gaps:
+
+- **Ichimoku Cloud**, **Volume Profile / VPVR**, **Pivot Points** (standard/
+  Fibonacci/Camarilla/Woodie), **Parabolic**, **DMI**, **TRIX**, **KST**,
+  **Aroon**, **Elder-Ray/Force Index**, **Chaikin Osc**, **Ease of Movement**,
+  **Vortex**, **ZigZag**, **linear regression channel**, **standard-error bands**,
+  **volume-weighted variants**, **moving-average envelopes/ribbons**.
+- **Custom study editor**: TradingView lets users write JS studies. We already
+  have the Rhai script host (server-side indicators). Plan: surface a **custom
+  indicator** path — either compute client-side from a small DSL, or add a
+  `GET /indicators/{kind}` engine study (the route exists) and render it, closing
+  the client-vs-engine parity gap the audit flagged.
+
+Each indicator = one `indicatorRegistry` entry (`compute(bars, params)` +
+pane/overlay + style). Mechanical to add; prioritize by usage.
+
+## 5. Widget / API surface
+
+| Capability | Status | Plan |
+|---|---|---|
+| Theming (dark/light, custom) | ✅ (themes + `AppearancePanel`) | — |
+| Save/load chart layout | 🟡 (drawings + watchlist in localStorage) | A **layout document** (symbol, interval, chart type, indicators, drawings, panes, tools) saved to localStorage now, and to a backend `POST/GET /layouts` for cross-device later. Named layouts + default. |
+| Chart snapshot / export (PNG) | ⬜ | Canvas → PNG export button; lightweight-charts `takeScreenshot()` + compose overlay canvas. |
+| Custom studies | 🟡 | See §4 custom study editor. |
+| Multi-chart layouts | 🟡 | See §3. |
+| Alerts | 🟡 (`AlertsPanel`, client-side crossing eval) | Server-side alert firing when `/quote` is live (backend gap §7); price/indicator/drawing-cross conditions. |
+| Trading terminal / order ticket / DOM / account manager | 🟡 (`TradingPanel` disabled, `AccountPanel`, `OrderPanel`) | Order ticket needs a safe execution path (paper via the risk gate) — a real backend feature, tracked separately; DOM needs L2 quote streaming (we now have keyless L2 books for Coinbase-less venues — wire a DOM panel off `MarketData::Book`). Account manager = positions/fills/balances endpoints (backend gap §7). |
+
+## 6. Datafeed
+
+TradingView requires a custom datafeed implementing `onReady`, `resolveSymbol`,
+`getBars`, `subscribeBars`, `searchSymbols`, etc. Our equivalent is the
+`QuantClient` over `quant serve` (`/bars`, `/symbols`, `/search`, `/indicators`,
+SSE `/events`). ✅ for history + search; 🟡 real-time (`subscribeBars` ≈ polling +
+SSE; a true streaming bars/quote/book channel is the backend gap in §7).
+
+## 7. Backend dependencies (block several UI features)
+
+Several TradingView features need data the server doesn't serve yet — track with
+the UI work, don't fake it:
+
+- **Live L1 quotes** — `/quote` route exists but its cache is unpopulated
+  (returns 404). Populate from the keyless feeds → Watchlist, DOM, alert firing.
+- **L2 depth over HTTP/WS to the UI** — we now stream `MarketData::Book` for
+  Kraken/Binance/Polymarket/Kalshi internally; expose a book endpoint/stream →
+  DOM panel.
+- **Positions / fills / balances** — for the account manager.
+- **Order placement (paper)** — for the order ticket, gated through the risk gate.
+- **Instrument metadata / sessions / news** — for Details, session shading, News.
+
+---
+
+## Roadmap (suggested order, each shippable)
+
+1. **Layout persistence + screenshot export** — pure frontend, high value, no backend.
+2. **Object tree panel** + per-indicator legend rows — organizes what already exists.
+3. **Indicator pack** (Ichimoku, Pivots, ZigZag, Volume Profile, linear-regression) — mechanical registry entries.
+4. **Drawing-tool packs** (Fibonacci suite → Gann → pitchfork → patterns → position tools) — build the multi-anchor + template machinery once.
+5. **Symbol comparison** + multi-chart sync — needs multi-series-on-pane + linked groups.
+6. **Renko / Kagi / P&F / Line-break** chart types — price-derived transforms.
+7. **DOM panel** off the live L2 book (once a book endpoint is exposed).
+8. **Backend-gated** (§7): live quotes → Watchlist/alerts; positions/fills → account manager; paper order ticket. Each is a backend feature tracked on its own.
+
+Custom-study-editor and news feed are deferred (the former overlaps the Rhai host;
+the latter needs a keyed external source).
