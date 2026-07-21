@@ -485,7 +485,10 @@ async fn paper(
     use quant::core::event::{Side, Tick};
     use quant::data::aggregate::aggregate;
     use quant::engine::clock::{Clock, LiveClock};
-    use quant::engine::{Broker, FillConfig, PaperBroker, Portfolio, Sizer, SizerConfig};
+    use quant::engine::{
+        Broker, FillConfig, Gate, GateLimits, PaperBroker, Portfolio, ProvisionalState, Sizer,
+        SizerConfig, Verdict,
+    };
     use quant::server::runs::{
         DecisionPoint, EquityPoint, RunArtifact, RunFill, RunKind, RunStore,
     };
@@ -510,6 +513,16 @@ async fn paper(
     let starting_cash = Decimal::from(10_000);
     let mut portfolio = Portfolio::new(starting_cash);
     let sizer = Sizer::new(SizerConfig::default());
+
+    // THE SAME GATE the backtest and live serve use. Paper is the bridge between
+    // them, so a strategy that trades gated in a backtest and gated live must be
+    // gated here too — otherwise paper results reflect a broker path that neither
+    // of the other two has, and the comparison is meaningless. Single-strategy
+    // limits: one bot, so the concentration cap is relaxed exactly as `quant test`
+    // relaxes it (per-bot caps don't compose only when there are several bots).
+    let gate = Gate::with_limits(GateLimits::single_strategy());
+    let mut day_start_equity = starting_cash;
+    let mut current_day: Option<chrono::NaiveDate> = None;
 
     println!("  {name} · {symbol} {tf} · paper · connecting…");
 
@@ -554,6 +567,15 @@ async fn paper(
         }
 
         for bar in &bars[emitted..] {
+            // Roll the daily-loss anchor at the UTC boundary, exactly as the
+            // backtest and live paths do, so the gate's DailyLoss halt measures
+            // against the day's opening equity.
+            let day = bar.ts_close.date_naive();
+            if current_day != Some(day) {
+                day_start_equity = portfolio.equity(|_| bar.open);
+                current_day = Some(day);
+            }
+
             let position_before = portfolio.position(&bar.symbol).qty;
             if let Some(order) = pending.take() {
                 let fill = broker.submit(&order, bar.open, clock.now())?;
@@ -595,6 +617,37 @@ async fn paper(
                     target,
                 });
                 pending = sizer.plan(bar.venue, &bar.symbol, target, bar.close, &portfolio);
+
+                // Gate the planned order through the same risk checks the backtest
+                // and live serve apply. Reduce resizes; Reject drops the order (and
+                // is surfaced) so paper never reaches the broker by an ungated path.
+                if let Some(mut order) = pending.take() {
+                    let mut state = ProvisionalState {
+                        equity: portfolio.equity(|_| bar.close),
+                        day_start_equity,
+                        exposure: [(
+                            bar.symbol.as_str().to_string(),
+                            portfolio.position(&bar.symbol).qty * bar.close.0,
+                        )]
+                        .into_iter()
+                        .collect(),
+                        ..Default::default()
+                    };
+                    // One strategy per paper session, so the bot's own position is
+                    // the portfolio position for this symbol.
+                    let bot_position = portfolio.position(&bar.symbol).qty;
+                    match gate.evaluate(&[(order.clone(), bar.close.0, bot_position)], &mut state)[0]
+                    {
+                        Verdict::Allow => pending = Some(order),
+                        Verdict::Reduce(q) => {
+                            order.qty = quant::core::Quantity(q);
+                            pending = Some(order);
+                        }
+                        Verdict::Reject(code) => {
+                            println!("    RISK  {code} — order rejected");
+                        }
+                    }
+                }
             }
 
             // Mark-to-market at the close, one point per bar — the curve the
