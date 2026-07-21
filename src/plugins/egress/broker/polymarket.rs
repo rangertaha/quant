@@ -2,8 +2,9 @@
 //!
 //! Mirrors [`super::coinbase::CoinbaseBroker`]: every arming gate must be flipped
 //! deliberately before a single byte reaches the venue, and `submit`
-//! short-circuits to a dry-run otherwise. Credentials are read *by name* (env or
-//! the secrets store) and held as [`Secret`], never hardcoded and never logged.
+//! short-circuits to a dry-run otherwise. Credentials are read *by name* — from
+//! the environment (`from_env`, the `POLYMARKET_*` variables) — and held as
+//! [`Secret`], never hardcoded and never logged.
 //!
 //! **Order placement is intentionally unbuilt.** Polymarket orders are EIP-712
 //! structs signed by the funding wallet's private key; that signing path is a

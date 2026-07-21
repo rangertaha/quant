@@ -501,6 +501,14 @@ fn batch_to_bars(batch: &RecordBatch) -> Result<Vec<Bar>> {
     // the series directory, so a truncated write, an older/newer schema, or a
     // foreign file dropped in must not crash the process — the same stance the
     // event store takes toward a corrupt payload.
+    //
+    // The check is POSITIONAL: it matches the fixed schema `bars_to_batch` writes
+    // (column *i* has the expected type), not column names. That is sufficient
+    // because the catalogue only ever reads files it wrote itself; it does NOT
+    // detect a foreign file that happens to share the column types in a different
+    // order, and non-finite/out-of-range numeric values are coerced (NaN/Inf → 0,
+    // an impossible timestamp → epoch 0) rather than rejected — `check_lossless`
+    // on the write path is what keeps such values out of the catalogue.
     let schema_err = |what: String| {
         Error::Other(anyhow::anyhow!(
             "DATA.SCHEMA_MISMATCH: catalogue parquet has an unexpected schema \
