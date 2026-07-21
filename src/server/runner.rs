@@ -39,7 +39,6 @@ struct LiveRecorder {
     timeframe: String,
     created: chrono::DateTime<chrono::Utc>,
     folio: Portfolio,
-    starting: Decimal,
     equity_curve: Vec<Decimal>,
     equity: Vec<EquityPoint>,
     fills: Vec<RunFill>,
@@ -47,6 +46,10 @@ struct LiveRecorder {
     trades: usize,
     round_trips: usize,
     wins: usize,
+    /// Equity at the entry of each instrument's currently-open round trip, so a
+    /// win is scored against the trip's own entry — matching the backtest —
+    /// rather than the run's starting cash.
+    entry_equity: std::collections::HashMap<Symbol, Decimal>,
     bars_in_market: usize,
     fees: Decimal,
     periods_per_year: f64,
@@ -76,7 +79,6 @@ impl LiveRecorder {
             timeframe: tf.as_str().to_string(),
             created,
             folio: Portfolio::new(starting),
-            starting,
             equity_curve: Vec::new(),
             equity: Vec::new(),
             fills: Vec::new(),
@@ -84,6 +86,7 @@ impl LiveRecorder {
             trades: 0,
             round_trips: 0,
             wins: 0,
+            entry_equity: std::collections::HashMap::new(),
             bars_in_market: 0,
             fees: Decimal::ZERO,
             // Seconds in a Julian year over the bar length — the backtest's
@@ -122,6 +125,46 @@ impl LiveRecorder {
         });
     }
 
+    /// Fold a fill AND update round-trip / win accounting the way the backtest
+    /// does, so live and paper metrics match a replay of the same fills:
+    ///
+    /// - A round trip completes on a return to flat **or a sign flip** (a single
+    ///   fill carrying +2 → −2 closes the long and opens a short); counting only
+    ///   zero-crossings undercounts trips for any short-capable strategy.
+    /// - A win compares the closing equity to the trip's **entry** equity, not
+    ///   the run's starting cash — otherwise a profitable trip taken while the
+    ///   account is underwater is scored a loss.
+    ///
+    /// Equity is marked at `mark` (the fill's execution price), mirroring the
+    /// backtest's use of the fill bar's open. Mirrors `src/backtest/mod.rs`.
+    fn fold_fill_scored(&mut self, fill: &crate::core::event::Fill, mark: Price) {
+        let before = self.folio.position(&fill.symbol).qty;
+        let was_flat = before.is_zero();
+        self.fold_fill(fill);
+        let after = self.folio.position(&fill.symbol).qty;
+
+        let flipped = !was_flat
+            && !after.is_zero()
+            && (after > Decimal::ZERO) != (before > Decimal::ZERO);
+        let closed = !was_flat && after.is_zero();
+        if closed || flipped {
+            self.round_trips += 1;
+            if let Some(entry) = self.entry_equity.remove(&fill.symbol) {
+                if self.folio.equity(|_| mark) > entry {
+                    self.wins += 1;
+                }
+            }
+        }
+        // Anchor entry equity for a newly-opened leg: opening from flat, the new
+        // leg of a flip, or when otherwise unanchored.
+        if !after.is_zero()
+            && (was_flat || flipped || !self.entry_equity.contains_key(&fill.symbol))
+        {
+            self.entry_equity
+                .insert(fill.symbol.clone(), self.folio.equity(|_| mark));
+        }
+    }
+
     /// Fold signal-driven fills into the account book. Signals arrive *between*
     /// bars at the last trade price, so these fills must reach the folio, the
     /// recorded fills list, and the trade/round-trip counters — otherwise the
@@ -135,15 +178,7 @@ impl LiveRecorder {
             return Ok(());
         }
         for fill in &outcome.fills {
-            let before = self.folio.position(&fill.symbol).qty;
-            self.fold_fill(fill);
-            // A round trip completes when this instrument returns to flat.
-            if !before.is_zero() && self.folio.position(&fill.symbol).qty.is_zero() {
-                self.round_trips += 1;
-                if self.folio.equity(|_| price) > self.starting {
-                    self.wins += 1;
-                }
-            }
+            self.fold_fill_scored(fill, price);
         }
         self.persist()
     }
@@ -155,16 +190,10 @@ impl LiveRecorder {
     fn on_bar(&mut self, bar: &Bar, outcome: &BarOutcome, net_target: f64) -> Result<()> {
         use rust_decimal::prelude::ToPrimitive;
 
-        let before = self.folio.position(&bar.symbol).qty;
         for fill in &outcome.fills {
-            self.fold_fill(fill);
-        }
-        // A round trip completes when the position returns to flat.
-        if !before.is_zero() && self.folio.position(&bar.symbol).qty.is_zero() {
-            self.round_trips += 1;
-            if self.folio.equity(|_| bar.close) > self.starting {
-                self.wins += 1;
-            }
+            // Mark round-trip wins at the fill's execution price, as the backtest
+            // marks at the fill bar's open.
+            self.fold_fill_scored(fill, fill.price);
         }
 
         let eq = self.folio.equity(|_| bar.close);
@@ -974,5 +1003,92 @@ mod tests {
             .unwrap();
         assert_eq!(rec.equity.len(), 1, "the bar emits exactly one equity point");
         assert_eq!(rec.fills.len(), 1, "the bar added no new fill");
+    }
+
+    /// **A profitable round trip taken while the account is underwater is a win.**
+    /// The old recorder scored wins against the run's starting cash, so a good
+    /// trip after a drawdown was mislabeled a loss — diverging from the backtest,
+    /// which scores against the trip's own entry equity. This locks in parity.
+    #[test]
+    fn a_winning_trip_below_starting_equity_still_counts() {
+        use crate::core::event::{Fill, Side};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = LiveRecorder::new(
+            RunStore::new(dir.path()),
+            &sym(),
+            Timeframe::H1,
+            dec!(10000),
+            Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
+            None,
+        );
+        let fill = |i, side, qty, px| Fill {
+            ts: bar(100.0, i).ts_close,
+            symbol: sym(),
+            side,
+            qty: Quantity(qty),
+            price: Price(px),
+            fee: Price(dec!(0)),
+        };
+        let bar_with = |i, side, qty, px| {
+            let mut o = BarOutcome::default();
+            o.fills.push(fill(i, side, qty, px));
+            o
+        };
+
+        // Trip 1: buy 10@100, sell 10@90 → a loss, equity 10000 → 9900.
+        rec.on_bar(&bar(100.0, 0), &bar_with(0, Side::Buy, dec!(10), dec!(100)), 1.0)
+            .unwrap();
+        rec.on_bar(&bar(90.0, 1), &bar_with(1, Side::Sell, dec!(10), dec!(90)), 0.0)
+            .unwrap();
+        assert_eq!(rec.round_trips, 1);
+        assert_eq!(rec.wins, 0, "the first trip lost");
+
+        // Trip 2: buy 10@90, sell 10@100 → a gain, equity 9900 → 10000. This trip
+        // is profitable even though closing equity only returns to 10000: scored
+        // against its entry (9900), it is a win. Against starting cash it wouldn't.
+        rec.on_bar(&bar(90.0, 2), &bar_with(2, Side::Buy, dec!(10), dec!(90)), 1.0)
+            .unwrap();
+        rec.on_bar(&bar(100.0, 3), &bar_with(3, Side::Sell, dec!(10), dec!(100)), 0.0)
+            .unwrap();
+        assert_eq!(rec.round_trips, 2);
+        assert_eq!(rec.wins, 1, "a profitable trip while underwater is a win");
+    }
+
+    /// A single fill that flips a position long→short is a completed round trip,
+    /// as the backtest counts it — not skipped for never passing through flat.
+    #[test]
+    fn a_sign_flip_counts_as_a_round_trip() {
+        use crate::core::event::{Fill, Side};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = LiveRecorder::new(
+            RunStore::new(dir.path()),
+            &sym(),
+            Timeframe::H1,
+            dec!(10000),
+            Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
+            None,
+        );
+        let outcome = |i, side, qty, px| {
+            let mut o = BarOutcome::default();
+            o.fills.push(Fill {
+                ts: bar(100.0, i).ts_close,
+                symbol: sym(),
+                side,
+                qty: Quantity(qty),
+                price: Price(px),
+                fee: Price(dec!(0)),
+            });
+            o
+        };
+
+        // Open long 10, then a single sell of 20 flips to short 10.
+        rec.on_bar(&bar(100.0, 0), &outcome(0, Side::Buy, dec!(10), dec!(100)), 1.0)
+            .unwrap();
+        rec.on_bar(&bar(100.0, 1), &outcome(1, Side::Sell, dec!(20), dec!(100)), -1.0)
+            .unwrap();
+        assert_eq!(rec.round_trips, 1, "the flip closes the long and opens a short");
+        assert_eq!(rec.folio.position(&sym()).qty, dec!(-10));
     }
 }

@@ -892,7 +892,7 @@ async fn run_command(
             Action::Resume => apply_states(sup.resume(&selected), "RUNNING"),
             Action::Flatten => {
                 let price = *state.last_price.lock().expect("price lock");
-                let orders = sup.flatten_all(Price(price));
+                let orders = sup.flatten(&selected, Price(price));
                 let flattened: Vec<String> = orders.iter().map(|(n, _)| n.clone()).collect();
                 selected
                     .iter()

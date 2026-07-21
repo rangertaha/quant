@@ -532,11 +532,25 @@ impl Supervisor {
     /// Execution cannot be atomic — a venue may fill one leg and reject
     /// another, and you cannot un-sell the first.
     pub fn flatten_all(&mut self, price: Price) -> Vec<(String, Order)> {
-        let mut orders = Vec::new();
-        let mut names: Vec<usize> = (0..self.bots.len()).collect();
-        names.sort_by_key(|&i| self.bots[i].name.clone());
+        let all: Vec<String> = self.bots.iter().map(|b| b.name.clone()).collect();
+        self.flatten(&all, price)
+    }
 
-        for i in names {
+    /// Close positions for the SELECTED bots only.
+    ///
+    /// A per-bot `flatten` command must touch only the bots the operator named —
+    /// flattening every bot on a scoped request would silently liquidate
+    /// positions the operator meant to leave alone. Names not present are
+    /// ignored. Same exposure-reducing, kill-switch-exempt property as
+    /// [`flatten_all`], which delegates here with every bot selected.
+    pub fn flatten(&mut self, names: &[String], price: Price) -> Vec<(String, Order)> {
+        let mut orders = Vec::new();
+        let mut idx: Vec<usize> = (0..self.bots.len())
+            .filter(|&i| names.contains(&self.bots[i].name))
+            .collect();
+        idx.sort_by_key(|&i| self.bots[i].name.clone());
+
+        for i in idx {
             let bot = &mut self.bots[i];
             if bot.position.is_zero() {
                 bot.state = BotState::Stopped;
@@ -637,6 +651,37 @@ mod tests {
             p(close),
             Quantity(Decimal::ONE),
         )
+    }
+
+    /// A scoped `flatten` must touch ONLY the named bots — flattening every bot
+    /// on a per-bot request would silently liquidate positions the operator meant
+    /// to leave open.
+    #[test]
+    fn a_scoped_flatten_leaves_unselected_bots_alone() {
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.add(BotHandle::new("a", sym.clone(), Box::new(NoOp)), dec!(0.3))
+            .unwrap();
+        sup.add(BotHandle::new("b", sym, Box::new(NoOp)), dec!(0.3))
+            .unwrap();
+        sup.bots[0].position = dec!(2);
+        sup.bots[1].position = dec!(3);
+
+        // Flatten only "a".
+        let orders = sup.flatten(&["a".to_string()], Price(dec!(50000)));
+        assert_eq!(orders.len(), 1, "only one bot's close is emitted: {orders:?}");
+        assert_eq!(orders[0].0, "a");
+        assert!(matches!(sup.bots[0].state, BotState::Flattening));
+        // "b" is untouched — still running, position intact.
+        assert!(
+            matches!(sup.bots[1].state, BotState::Running),
+            "unselected bot must not be flattened"
+        );
+        assert_eq!(sup.bots[1].position, dec!(3));
+
+        // flatten_all still closes everything (delegates to flatten with all names).
+        let all = sup.flatten_all(Price(dec!(50000)));
+        assert!(all.iter().any(|(n, _)| n == "b"), "flatten_all covers b: {all:?}");
     }
 
     /// The `flatten` regression: a flattening bot must actually close its
