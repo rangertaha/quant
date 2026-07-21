@@ -121,20 +121,25 @@ async fn stream_book_at(base: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData
 /// the inner `data` object is unwrapped when present.
 ///
 /// Prices/sizes are strings. Binance already delivers bids best-first
-/// (descending) and asks best-first (ascending), so that order is preserved.
-/// Malformed / zero / non-positive rows are dropped; a one-sided (or empty)
-/// frame yields `None` — a book with no real top is not worth emitting.
+/// (descending) and asks best-first (ascending), but we sort defensively — like
+/// the Polymarket/Kraken adapters — so a mis-ordered frame (venue glitch, a
+/// reordering proxy, an envelope change) can never yield a wrong or crossed top
+/// of book. Malformed / zero / non-positive rows are dropped; a one-sided (or
+/// empty) frame yields `None` — a book with no real top is not worth emitting.
 fn parse_book(v: &serde_json::Value, symbol: &Symbol) -> Option<BookSnapshot> {
     // Combined streams wrap the payload in `{"stream":..,"data":{..}}`; the bare
     // single-stream form has bids/asks at the top level. Unwrap `data` if present.
     let payload = v.get("data").unwrap_or(v);
 
-    let bids = parse_levels(payload.get("bids"));
-    let asks = parse_levels(payload.get("asks"));
+    let mut bids = parse_levels(payload.get("bids"));
+    let mut asks = parse_levels(payload.get("asks"));
     // A one-sided (or empty) book has no quote — drop it.
     if bids.is_empty() || asks.is_empty() {
         return None;
     }
+    // Best-first: highest bid, lowest ask — regardless of the frame's order.
+    bids.sort_by_key(|l| std::cmp::Reverse(l.price.0));
+    asks.sort_by_key(|l| l.price.0);
     Some(BookSnapshot { ts: Utc::now(), symbol: symbol.clone(), bids, asks })
 }
 

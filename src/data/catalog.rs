@@ -496,27 +496,44 @@ fn bars_to_batch(bars: &[Bar]) -> Result<RecordBatch> {
 }
 
 fn batch_to_bars(batch: &RecordBatch) -> Result<Vec<Bar>> {
-    let col_str = |i: usize| -> &StringArray {
-        batch
-            .column(i)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("utf8 column")
+    // Resolve every column to its expected Arrow type UP FRONT, returning a clean
+    // error instead of panicking. `Catalog::read` globs every `.parquet` file in
+    // the series directory, so a truncated write, an older/newer schema, or a
+    // foreign file dropped in must not crash the process — the same stance the
+    // event store takes toward a corrupt payload.
+    let schema_err = |what: String| {
+        Error::Other(anyhow::anyhow!(
+            "DATA.SCHEMA_MISMATCH: catalogue parquet has an unexpected schema \
+             ({what}) — a truncated, foreign, or version-mismatched file may be in \
+             the catalogue directory"
+        ))
     };
-    let col_i64 = |i: usize| -> &Int64Array {
+    let str_col = |i: usize| -> Result<&StringArray> {
         batch
-            .column(i)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("int64 column")
+            .columns()
+            .get(i)
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| schema_err(format!("column {i} is not utf8")))
     };
-    let col_f64 = |i: usize| -> &Float64Array {
+    let i64_col = |i: usize| -> Result<&Int64Array> {
         batch
-            .column(i)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .expect("float64 column")
+            .columns()
+            .get(i)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| schema_err(format!("column {i} is not int64")))
     };
+    let f64_col = |i: usize| -> Result<&Float64Array> {
+        batch
+            .columns()
+            .get(i)
+            .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+            .ok_or_else(|| schema_err(format!("column {i} is not float64")))
+    };
+
+    let (venue, symbol, timeframe) = (str_col(0)?, str_col(1)?, str_col(2)?);
+    let (ts_open, ts_close) = (i64_col(3)?, i64_col(4)?);
+    let (open, high, low, close, volume) =
+        (f64_col(5)?, f64_col(6)?, f64_col(7)?, f64_col(8)?, f64_col(9)?);
 
     let dec = |v: f64| Decimal::from_f64(v).unwrap_or_default();
     let ts = |v: i64| Utc.timestamp_opt(v, 0).single().unwrap_or_default();
@@ -524,16 +541,16 @@ fn batch_to_bars(batch: &RecordBatch) -> Result<Vec<Bar>> {
     let mut out = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
         out.push(Bar {
-            venue: col_str(0).value(i).parse()?,
-            symbol: Symbol::new(col_str(1).value(i))?,
-            timeframe: col_str(2).value(i).parse()?,
-            ts_open: ts(col_i64(3).value(i)),
-            ts_close: ts(col_i64(4).value(i)),
-            open: Price(dec(col_f64(5).value(i))),
-            high: Price(dec(col_f64(6).value(i))),
-            low: Price(dec(col_f64(7).value(i))),
-            close: Price(dec(col_f64(8).value(i))),
-            volume: Quantity(dec(col_f64(9).value(i))),
+            venue: venue.value(i).parse()?,
+            symbol: Symbol::new(symbol.value(i))?,
+            timeframe: timeframe.value(i).parse()?,
+            ts_open: ts(ts_open.value(i)),
+            ts_close: ts(ts_close.value(i)),
+            open: Price(dec(open.value(i))),
+            high: Price(dec(high.value(i))),
+            low: Price(dec(low.value(i))),
+            close: Price(dec(close.value(i))),
+            volume: Quantity(dec(volume.value(i))),
         });
     }
     Ok(out)
@@ -546,6 +563,19 @@ mod tests {
 
     fn sym() -> Symbol {
         Symbol::new("BTC-USD").unwrap()
+    }
+
+    /// A corrupt / foreign / version-mismatched parquet must surface a clean
+    /// DATA.SCHEMA_MISMATCH error, not panic the process (`Catalog::read` globs
+    /// every file in the series dir, so this content is reachable operationally).
+    #[test]
+    fn batch_to_bars_errors_on_a_schema_mismatch_instead_of_panicking() {
+        // A one-column Int64 batch where column 0 should be the Utf8 `venue`.
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1i64]))])
+            .unwrap();
+        let err = batch_to_bars(&batch).unwrap_err();
+        assert!(err.to_string().contains("DATA.SCHEMA_MISMATCH"), "got {err}");
     }
 
     fn bar_at(secs: i64) -> Bar {

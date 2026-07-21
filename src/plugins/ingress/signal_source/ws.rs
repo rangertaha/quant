@@ -161,8 +161,12 @@ impl WsSignalSource {
 /// the feed — and the loop ends cleanly when the receiver is dropped (the engine
 /// is shutting down).
 pub async fn stream_loop(source: WsSignalSource, tx: mpsc::Sender<SignalValue>) {
+    // A connection that stayed up at least this long was healthy, so its later
+    // drop should reconnect promptly rather than inherit escalated delay.
+    const HEALTHY: StdDuration = StdDuration::from_secs(30);
     let mut backoff = 1u64;
     loop {
+        let started = tokio::time::Instant::now();
         match connect_and_stream(&source, &tx).await {
             // The consumer is gone: nothing left to feed, stop cleanly.
             Ok(()) => break,
@@ -170,6 +174,11 @@ pub async fn stream_loop(source: WsSignalSource, tx: mpsc::Sender<SignalValue>) 
                 signal = %source.spec.name,
                 "{}: ws signal source dropped, reconnecting in {backoff}s", e.code()
             ),
+        }
+        // Reset after a healthy session so a flapping-but-recovering feed doesn't
+        // drift to the 60s cap; keep escalating only on fast, repeated failures.
+        if started.elapsed() >= HEALTHY {
+            backoff = 1;
         }
         tokio::time::sleep(StdDuration::from_secs(backoff)).await;
         backoff = (backoff * 2).min(60);

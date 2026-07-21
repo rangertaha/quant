@@ -40,16 +40,17 @@ pub struct AppState {
     pub token: String,
     /// Applied idempotency keys, so a retried flatten is a no-op rather than a
     /// second market sell.
-    pub applied: Mutex<std::collections::BTreeMap<String, CommandResult>>,
+    /// Applied idempotency keys → (request fingerprint, result). The fingerprint
+    /// is the action + selector, so a key reused for a *different* command is
+    /// rejected rather than silently replaying the original's result.
+    pub applied: Mutex<std::collections::BTreeMap<String, (String, CommandResult)>>,
     pub last_price: Arc<Mutex<Decimal>>,
-    /// The latest L1 quote seen per symbol, keyed by the uppercased symbol
-    /// string. `GET /quote/{symbol}` reads this, and server-side alert firing
-    /// evaluates live crossings against it — the "quote stream" the alert
-    /// evaluator was waiting on. Empty until the feed populates it.
     /// Latest L1 quote per (uppercased) symbol, served by `GET /quote/{symbol}`.
     /// **Not yet populated by the running system** — a background task streaming
     /// `coinbase_ws::stream_quotes` into it is the next L1 step (needs a live
-    /// feed to test), so `/quote` returns 404 until then. See
+    /// feed to test), so `/quote` returns 404 and server-side alert firing is not
+    /// wired (the client evaluates crossings meanwhile) until it is. Once
+    /// populated it becomes the quote stream the alert evaluator reads. See
     /// docs/planning/market-data-levels.md.
     pub latest_quotes: Arc<Mutex<std::collections::HashMap<String, crate::core::Quote>>>,
     /// Submitted jobs and their live state.
@@ -821,6 +822,13 @@ async fn command_schema() -> Json<serde_json::Value> {
     Json(crate::server::commands::schema())
 }
 
+/// A stable fingerprint of what a command DOES — its action and selector. Used to
+/// detect an idempotency key reused for a different command. `reason`, `dry_run`,
+/// and the key itself are excluded: they don't change the effect.
+fn command_fingerprint(cmd: &Command) -> String {
+    serde_json::to_string(&(&cmd.action, &cmd.select)).unwrap_or_default()
+}
+
 async fn run_command(
     State(state): State<Shared>,
     Json(cmd): Json<Command>,
@@ -836,11 +844,25 @@ async fn run_command(
     // this one lock, the second retry blocks here and then replays.
     let mut sup = state.supervisor.lock().expect("supervisor lock");
 
+    let fingerprint = command_fingerprint(&cmd);
     if let Some(key) = &cmd.idempotency_key {
-        if let Some(prior) = state.applied.lock().expect("lock").get(key) {
-            // Replay the ORIGINAL status, not a blanket 200: a mixed-outcome
-            // flatten was 207, and downgrading the retry to 200 reads as full
-            // success on a command that only partly applied.
+        if let Some((prior_fp, prior)) = state.applied.lock().expect("lock").get(key) {
+            // A key reused for a DIFFERENT command must NOT replay the original —
+            // that would silently no-op the new command while returning success.
+            // Reject it as a conflict so the caller fixes the key.
+            if *prior_fp != fingerprint {
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "code": "COMMAND.IDEMPOTENCY_KEY_REUSED",
+                        "message": "this idempotency key was already used for a different command"
+                    })),
+                )
+                    .into_response());
+            }
+            // Same command retried: replay the ORIGINAL status, not a blanket 200
+            // — a mixed-outcome flatten was 207, and downgrading the retry to 200
+            // reads as full success on a command that only partly applied.
             let status = if prior.is_mixed() {
                 StatusCode::MULTI_STATUS
             } else {
@@ -935,7 +957,7 @@ async fn run_command(
                 .applied
                 .lock()
                 .expect("lock")
-                .insert(key, result.clone_shallow());
+                .insert(key, (fingerprint.clone(), result.clone_shallow()));
         }
     }
 
@@ -1305,6 +1327,41 @@ mod tests {
     #[test]
     fn a_correct_token_authenticates() {
         assert!(check_auth(&state(), &bearer("test-token")).is_ok());
+    }
+
+    /// An idempotency key reused for a DIFFERENT command is a 409 conflict — it
+    /// must not silently replay the original's result (which would no-op the new
+    /// command while reading as success). The SAME command retried still replays.
+    #[tokio::test]
+    async fn a_reused_idempotency_key_for_a_different_command_conflicts() {
+        use crate::server::commands::Selector;
+        let s = state();
+        let cmd = |action: Action| Command {
+            action,
+            select: Selector::default(),
+            reason: None,
+            idempotency_key: Some("K1".into()),
+            dry_run: false,
+        };
+
+        // First Kill with key K1 records the fingerprint (Kill/Release need no
+        // selector match, so they always record).
+        let r1 = run_command(State(s.clone()), Json(cmd(Action::Kill)))
+            .await
+            .unwrap();
+        assert!(r1.status().is_success());
+
+        // Reuse K1 for Release (a different command) -> 409, and the kill switch
+        // stays engaged (the new command did NOT apply).
+        let r2 = run_command(State(s.clone()), Json(cmd(Action::Release)))
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::CONFLICT);
+        assert!(s.supervisor.lock().unwrap().kill_switch, "release must not have applied");
+
+        // Reuse K1 for the SAME command (Kill) -> replays as success, no conflict.
+        let r3 = run_command(State(s), Json(cmd(Action::Kill))).await.unwrap();
+        assert!(r3.status().is_success());
     }
 
     #[test]

@@ -552,10 +552,13 @@ fn json_err(e: serde_json::Error) -> Error {
 }
 
 /// Write `bytes` to `path` atomically: to a sibling temp file that is fsync'd,
-/// then renamed over `path`. Rename is atomic on the same filesystem, so a
+/// then renamed over `path`, then the parent DIRECTORY is fsync'd so the new
+/// directory entry is durable. Rename is atomic on the same filesystem, so a
 /// reader (and a crash) sees either the old complete file or the new one, never
-/// a torn write. The temp file sits beside the target so the rename stays
-/// within one filesystem.
+/// a torn write; the directory fsync is what makes the body-before-index ordering
+/// survive a power loss (without it the rename may not be durable, re-opening the
+/// "lists but cannot be opened" window the ordering exists to close). The temp
+/// file sits beside the target so the rename stays within one filesystem.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
@@ -565,6 +568,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
+    // Persist the rename itself: fsync the containing directory. Best-effort —
+    // some filesystems don't support directory fsync, and that must not fail a
+    // write whose data is already durable.
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
     Ok(())
 }
 

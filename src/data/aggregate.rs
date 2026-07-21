@@ -18,12 +18,23 @@ use crate::core::{Bar, Price, Quantity, Timeframe, Venue};
 /// containing prices from the future relative to its own decision — the same
 /// lookahead the `ts_open`/`ts_close` split exists to prevent, arriving by a
 /// different door.
+///
+/// **Precondition: `ticks` is a SINGLE instrument.** Every emitted bar is stamped
+/// with the first tick's symbol; a mixed-symbol slice would fold unrelated prices
+/// into one bar's OHLC. A `debug_assert` catches a violating caller in debug
+/// builds. `ts` ties keep arrival order (stable sort), so two trades at the exact
+/// same instant fold in the order received.
 pub fn aggregate(ticks: &[Tick], tf: Timeframe, venue: Venue, now: DateTime<Utc>) -> Vec<Bar> {
     if ticks.is_empty() {
         return Vec::new();
     }
+    debug_assert!(
+        ticks.iter().all(|t| t.symbol == ticks[0].symbol),
+        "aggregate() requires a single-symbol tick slice; got a mixed-symbol one"
+    );
 
     // Venues deliver out of order after a reconnect; sort rather than trust.
+    // Stable so `ts` ties keep arrival order.
     let mut sorted: Vec<&Tick> = ticks.iter().collect();
     sorted.sort_by_key(|t| t.ts);
 
