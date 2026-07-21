@@ -34,5 +34,19 @@ export default defineConfig({
       // src-tauri is a Rust project — Vite has no business watching it.
       ignored: ['**/src-tauri/**'],
     },
+    // Browser-dev proxy to `quant serve`. The server only opens CORS on the
+    // public /events stream (by design — the Tauri build uses native HTTP), so
+    // plain-browser dev points the app's Server URL at THIS origin and vite
+    // forwards the API routes. Override the target with QUANT_SERVE_URL.
+    proxy: Object.fromEntries(
+      [
+        'health', 'bars', 'symbols', 'search', 'quote', 'indicators', 'events',
+        'account', 'bots', 'runs', 'jobs', 'alerts', 'brokers', 'commands',
+        'plugins', 'secrets', 'signals', 'docs', 'openapi.yaml',
+      ].map((p) => [
+        `/${p}`,
+        { target: process.env.QUANT_SERVE_URL ?? 'http://127.0.0.1:8088', changeOrigin: true },
+      ]),
+    ),
   },
 })
