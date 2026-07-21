@@ -412,6 +412,39 @@ mod tests {
         );
     }
 
+    /// Two bots hold offsetting legs each OVER the concentration cap (A +40%,
+    /// B -40%, net 0 — reachable by interleaved builds that keep the net under
+    /// the cap the whole way). Flattening must let BOTH close their own leg, even
+    /// though each self-close un-hedges the net to 40%. A net-keyed concentration
+    /// cap rejects both self-closes and strands the incident flatten; the per-bot
+    /// exemption lets a bot always de-risk itself.
+    #[test]
+    fn offsetting_over_cap_legs_can_both_flatten_past_concentration() {
+        let gate = Gate::new(); // 30% concentration cap, kill switch off
+        let mut s = state(dec!(10000));
+        s.exposure.insert("BTC-USD".into(), Decimal::ZERO); // net flat
+
+        // A closes its +40 (=40% of equity) long; its own position is +40.
+        let a = gate.evaluate(&[(order(Side::Sell, dec!(40)), dec!(100), dec!(40))], &mut s);
+        assert_eq!(a[0], Verdict::Allow, "bot A must close its own over-cap long");
+
+        // B closes its -40 short; A's close moved the net to -4000, but B is
+        // reducing its OWN leg, so concentration must not block it either.
+        let b = gate.evaluate(&[(order(Side::Buy, dec!(40)), dec!(100), dec!(-40))], &mut s);
+        assert_eq!(b[0], Verdict::Allow, "bot B must close its own over-cap short");
+    }
+
+    /// The concentration exemption is per-bot-reduce only: a bot OPENING an
+    /// over-cap position is still rejected, even if the net happens to be flat.
+    #[test]
+    fn concentration_still_blocks_a_bot_opening_over_the_cap() {
+        let gate = Gate::new();
+        let mut s = state(dec!(10000));
+        // Flat net, flat bot: a 40% open is not reducing anyone → capped.
+        let v = gate.evaluate(&[(order(Side::Buy, dec!(40)), dec!(100), Decimal::ZERO)], &mut s);
+        assert_eq!(v[0], Verdict::Reject("RISK.GLOBAL_CONCENTRATION"));
+    }
+
     /// A "flatten" that would flip the position past zero is NOT reducing, and
     /// must not inherit the carve-out. This is the case a name-based exemption
     /// gets wrong.

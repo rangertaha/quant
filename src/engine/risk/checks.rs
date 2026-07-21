@@ -87,6 +87,20 @@ impl RiskCheck for GlobalConcentration {
     fn applies(&self, reducing: bool) -> bool {
         !reducing
     }
+    fn exempt_on_bot_reduce(&self) -> bool {
+        // Key the exemption off the ORIGINATING bot's own position, not the net.
+        //
+        // "De-risking must always be possible." Two bots holding offsetting legs
+        // in one instrument (A long, B short) net to zero, so each bot closing
+        // its OWN leg moves the *net* away from zero — net-keyed, concentration
+        // would reject both self-closes and strand the incident flatten (the
+        // exact state #30 addresses). A self-reducing order only ever shrinks the
+        // originating bot's exposure; the net concentration it may reveal is
+        // another bot's position, which has its own controls. Opening/increasing
+        // orders still carry `bot_reducing = false`, so this cap continues to
+        // block any order that *grows* a bot's exposure past the net limit.
+        true
+    }
     fn check(&self, o: &Order, p: Decimal, s: &ProvisionalState) -> Verdict {
         if s.equity <= Decimal::ZERO {
             return Verdict::Allow;

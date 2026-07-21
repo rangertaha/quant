@@ -96,13 +96,21 @@ impl EventStore for PgEventLog {
         rows.into_iter()
             .map(|row| {
                 let ns: i64 = row.try_get("ts_ns").map_err(db)?;
+                let seq: i64 = row.try_get("seq").map_err(db)?;
                 let payload: String = row.try_get("payload").map_err(db)?;
+                // A corrupt payload is a durability failure — surface it naming the
+                // offending seq, not a silent `Null`.
+                let payload = serde_json::from_str(&payload).map_err(|e| {
+                    Error::Other(anyhow::anyhow!(
+                        "STORE.CORRUPT_PAYLOAD: event seq {seq} has unparseable JSON: {e}"
+                    ))
+                })?;
                 Ok(LoggedEvent {
-                    seq: row.try_get("seq").map_err(db)?,
+                    seq,
                     ts: Utc.timestamp_nanos(ns),
                     bot: row.try_get("bot").map_err(db)?,
                     kind: row.try_get("kind").map_err(db)?,
-                    payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+                    payload,
                 })
             })
             .collect()

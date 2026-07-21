@@ -217,9 +217,21 @@ impl Jobs {
         };
         tokio::spawn(async move {
             record.lock().expect("uncontended").state = JobState::Running;
-            match job.run(params, ctx).await {
-                Ok(outcome) => {
-                    let mut r = record.lock().expect("uncontended");
+
+            // A job runs on a spawned task, so a *panic* inside `run` (not just an
+            // `Err`) would unwind the task and run neither arm below — stranding
+            // the record in `Running` forever, which a poller waits on
+            // indefinitely. Catch the panic and turn it into a terminal `Failed`.
+            use futures_util::FutureExt;
+            let outcome = std::panic::AssertUnwindSafe(job.run(params, ctx))
+                .catch_unwind()
+                .await;
+
+            // Recover the guard even if the panic poisoned the record lock — the
+            // whole point is to always reach a terminal state.
+            let mut r = record.lock().unwrap_or_else(|p| p.into_inner());
+            match outcome {
+                Ok(Ok(outcome)) => {
                     r.state = if outcome.partial {
                         JobState::Partial
                     } else {
@@ -229,10 +241,18 @@ impl Jobs {
                     r.message = "done".into();
                     r.result = Some(outcome.value);
                 }
-                Err(e) => {
-                    let mut r = record.lock().expect("uncontended");
+                Ok(Err(e)) => {
                     r.state = JobState::Failed;
                     r.error = Some(format!("{}: {e}", e.code()));
+                }
+                Err(panic) => {
+                    let msg = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "panicked".into());
+                    r.state = JobState::Failed;
+                    r.error = Some(format!("JOB.PANIC: {msg}"));
                 }
             }
         });
@@ -340,6 +360,32 @@ mod tests {
         let rec = wait_terminal(&jobs, &id).await;
         assert_eq!(rec.state, JobState::Failed);
         assert!(rec.error.unwrap().contains("JOB.BAD_PARAMS"));
+    }
+
+    /// A job that PANICS (not just returns Err) must still reach a terminal
+    /// Failed state — otherwise the record is stranded in Running forever and any
+    /// poller hangs.
+    #[tokio::test]
+    async fn a_panicking_job_fails_terminally_not_forever_running() {
+        struct Panic;
+        #[async_trait]
+        impl Job for Panic {
+            fn kind(&self) -> &str {
+                "panic"
+            }
+            async fn run(&self, _p: Value, _c: JobCtx) -> Result<JobOutcome> {
+                panic!("kaboom in a job");
+            }
+        }
+
+        let jobs = Jobs::new();
+        let id = jobs.submit(Arc::new(Panic), json!({}), "p");
+        let rec = wait_terminal(&jobs, &id).await;
+        assert_eq!(rec.state, JobState::Failed);
+        assert!(
+            rec.error.unwrap().contains("JOB.PANIC"),
+            "the panic is recorded as a terminal failure"
+        );
     }
 
     #[test]

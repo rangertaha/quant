@@ -484,15 +484,24 @@ impl RunStore {
     ///
     /// Overwrites an existing run of the same id — a re-run under a fixed id is
     /// a correction, not a duplicate.
+    ///
+    /// Crash-safe: the **body is written before the index**, and each file is
+    /// written to a temp path then atomically renamed. `list()` reads
+    /// `meta.json` and `get()` reads `run.json`, so a summary must never become
+    /// visible before the body it points at is durable — otherwise a crash
+    /// between the two writes would leave a run that lists but cannot be opened.
+    /// The temp-and-rename also means a correction re-run can never leave a
+    /// half-written `run.json` that `get()` hard-errors on: a reader sees either
+    /// the old complete file or the new one.
     pub fn write(&self, artifact: &RunArtifact) -> Result<()> {
         let dir = self.dir(&artifact.summary.id);
         fs::create_dir_all(&dir)?;
 
-        let meta = serde_json::to_vec_pretty(&artifact.summary).map_err(json_err)?;
-        fs::write(dir.join("meta.json"), meta)?;
-
         let full = serde_json::to_vec_pretty(artifact).map_err(json_err)?;
-        fs::write(dir.join("run.json"), full)?;
+        write_atomic(&dir.join("run.json"), &full)?;
+
+        let meta = serde_json::to_vec_pretty(&artifact.summary).map_err(json_err)?;
+        write_atomic(&dir.join("meta.json"), &meta)?;
         Ok(())
     }
 
@@ -540,6 +549,23 @@ impl RunStore {
 
 fn json_err(e: serde_json::Error) -> Error {
     Error::Other(anyhow::anyhow!("run artifact JSON: {e}"))
+}
+
+/// Write `bytes` to `path` atomically: to a sibling temp file that is fsync'd,
+/// then renamed over `path`. Rename is atomic on the same filesystem, so a
+/// reader (and a crash) sees either the old complete file or the new one, never
+/// a torn write. The temp file sits beside the target so the rename stays
+/// within one filesystem.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -605,6 +631,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = RunStore::new(dir.path());
         assert!(store.get("nope").unwrap().is_none());
+    }
+
+    /// A correction re-run replaces the body atomically and leaves no temp file
+    /// behind — even over a previously-corrupt `run.json` (a body a crash left
+    /// half-written). Before the temp-and-rename fix, an overwrite could itself
+    /// be torn; now `get()` reads either the old or the new complete artifact.
+    #[test]
+    fn a_correction_rerun_atomically_replaces_the_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        store
+            .write(&artifact("bt_x", RunKind::Backtest, 1_000))
+            .unwrap();
+
+        // Simulate a body a crash left truncated.
+        let body = store.root().join("bt_x").join("run.json");
+        fs::write(&body, b"{ truncated").unwrap();
+        assert!(store.get("bt_x").is_err(), "a truncated body is an error");
+
+        // The correction re-run overwrites it cleanly.
+        let fixed = artifact("bt_x", RunKind::Paper, 2_000);
+        store.write(&fixed).unwrap();
+        assert_eq!(store.get("bt_x").unwrap().unwrap(), fixed);
+
+        // No leftover .tmp files from the atomic write.
+        let leftovers = fs::read_dir(store.root().join("bt_x"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.path().extension().is_some_and(|x| x == "tmp"));
+        assert!(!leftovers, "atomic write must not leave a .tmp file");
     }
 
     #[test]

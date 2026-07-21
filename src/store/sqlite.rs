@@ -122,13 +122,22 @@ impl EventStore for EventLog {
         rows.into_iter()
             .map(|row| {
                 let ns: i64 = row.try_get("ts_ns").map_err(db)?;
+                let seq: i64 = row.try_get("seq").map_err(db)?;
                 let payload: String = row.try_get("payload").map_err(db)?;
+                // A corrupt payload is a durability failure — surface it naming the
+                // offending seq, not a silent `Null` that folds into an opaque
+                // "invalid type: null" deserialize error somewhere downstream.
+                let payload = serde_json::from_str(&payload).map_err(|e| {
+                    Error::Other(anyhow::anyhow!(
+                        "STORE.CORRUPT_PAYLOAD: event seq {seq} has unparseable JSON: {e}"
+                    ))
+                })?;
                 Ok(LoggedEvent {
-                    seq: row.try_get("seq").map_err(db)?,
+                    seq,
                     ts: Utc.timestamp_nanos(ns),
                     bot: row.try_get("bot").map_err(db)?,
                     kind: row.try_get("kind").map_err(db)?,
-                    payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+                    payload,
                 })
             })
             .collect()
@@ -200,6 +209,28 @@ mod tests {
         let all = log.read_all().await.unwrap();
         assert_eq!(all.len(), 5);
         assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
+    }
+
+    /// A payload corrupted on disk is a durability failure that must surface —
+    /// naming the seq — not be silently coerced to `Null`, which would hide the
+    /// data loss and later fail as an opaque deserialize error elsewhere.
+    #[tokio::test]
+    async fn a_corrupt_payload_errors_naming_the_seq() {
+        let log = EventLog::in_memory().await.unwrap();
+        log.append(Utc::now(), Some("b"), &submitted("x"))
+            .await
+            .unwrap();
+        // Corrupt the stored JSON directly, as a disk fault would.
+        sqlx::query("UPDATE events SET payload = ?1 WHERE seq = 1")
+            .bind("{ not json")
+            .execute(&log.pool)
+            .await
+            .unwrap();
+
+        let err = log.read_all().await.unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("STORE.CORRUPT_PAYLOAD"), "got {msg}");
+        assert!(msg.contains("seq 1"), "names the offending seq: {msg}");
     }
 
     #[tokio::test]

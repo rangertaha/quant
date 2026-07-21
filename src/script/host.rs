@@ -415,7 +415,17 @@ impl RhaiBot {
     /// the result is clamped to `[-1, 1]`; and an unchanged target emits nothing,
     /// so an idle handler does not churn orders.
     fn finalize_target(&mut self, result: Dynamic) -> Option<f64> {
-        let target = result.as_float().ok()?;
+        // A script literal `1`/`0` is a Rhai int, and `as_float()` fails on it —
+        // so the natural `if fast > slow { 1 } else { 0 }` would be read as "no
+        // change" every bar and the bot would never take a position. Coerce
+        // int->float here, the same way `drain_published` does for signals.
+        let target = if result.is_float() {
+            result.as_float().ok()?
+        } else if result.is_int() {
+            result.as_int().ok()? as f64
+        } else {
+            return None;
+        };
         if !target.is_finite() {
             tracing::warn!(bot = %self.name, "SCRIPT.BAD_TARGET: non-finite target");
             return None;
@@ -550,7 +560,15 @@ impl Strategy for RhaiBot {
                 continue;
             };
             let datum = if value.is_float() {
-                value.as_float().ok().map(SignalDatum::Float)
+                // Refuse a non-finite published value. A NaN/Inf is a finite-typed
+                // FLOAT, so it passes `is_float()`; left through it poisons every
+                // downstream comparison (NaN compares false to everything), the
+                // same reason `finalize_target` refuses non-finite targets.
+                value
+                    .as_float()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(SignalDatum::Float)
             } else if value.is_int() {
                 // A script literal `1` is an int; treat it as a float signal.
                 value.as_int().ok().map(|i| SignalDatum::Float(i as f64))
@@ -589,7 +607,11 @@ impl Strategy for RhaiBot {
         for (key, value) in values {
             ctx.insert(key.as_str().into(), Dynamic::from_float(value?));
         }
-        ctx.insert("close".into(), Dynamic::from_float(close));
+        // Expose the raw close, but do NOT clobber an indicator the script
+        // deliberately named `close` — that would silently feed it the last price
+        // where it believes it is reading its own (e.g. averaged) value.
+        ctx.entry("close".into())
+            .or_insert_with(|| Dynamic::from_float(close));
 
         let mut scope = Scope::new();
         let result: Dynamic = self
@@ -1092,6 +1114,56 @@ mod tests {
         let mut bot = RhaiBot::compile("t", src).unwrap();
         bot.on_bar(&bar(100.0, 0));
         assert_eq!(bot.drain_published()[0].1, SignalDatum::Float(42.0));
+    }
+
+    /// A published non-finite float (NaN/Inf) is refused, not propagated into the
+    /// signal graph where it would poison every downstream comparison.
+    #[test]
+    fn a_published_non_finite_value_is_dropped() {
+        let src = r#"
+            fn config() {
+                #{ indicators: #{ a: sma(1) },
+                   publish: #{ score: #{ kind: "float", staleness: "1h" } } }
+            }
+            fn on_bar(ctx) { ctx.publish("score", 0.0/0.0); 0.0 }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        bot.on_bar(&bar(100.0, 0));
+        assert!(
+            bot.drain_published().is_empty(),
+            "a NaN publish must be dropped, not emitted"
+        );
+    }
+
+    /// An integer target (`1`/`0`, the natural literal) is taken as a position,
+    /// not silently ignored as "no change" — else the bot never trades.
+    #[test]
+    fn an_integer_target_is_taken_as_a_position() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) } } }
+            fn on_bar(ctx) { if ctx.close > 0 { 1 } else { 0 } }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        assert_eq!(bot.on_bar(&bar(100.0, 0)), Some(1.0), "int 1 is a full long");
+    }
+
+    /// An indicator the script named `close` must feed the script ITS value (the
+    /// average), not be silently overwritten by the raw bar close.
+    #[test]
+    fn an_indicator_named_close_shadows_the_raw_close() {
+        let src = r#"
+            fn config() { #{ indicators: #{ close: sma(2) } } }
+            fn on_bar(ctx) { (ctx.close - 150.0) / 100.0 }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        assert_eq!(bot.on_bar(&bar(100.0, 0)), None, "sma(2) still warming");
+        // sma(2) of [100, 200] = 150 -> (150-150)/100 = 0.0. The raw close (200)
+        // would give 0.5, so a non-zero target would prove the clobber.
+        assert_eq!(
+            bot.on_bar(&bar(200.0, 1)),
+            Some(0.0),
+            "reads the sma, not the raw close"
+        );
     }
 
     // -- on_signal ---------------------------------------------------------
