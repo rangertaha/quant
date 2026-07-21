@@ -42,6 +42,11 @@ pub struct AppState {
     /// second market sell.
     pub applied: Mutex<std::collections::BTreeMap<String, CommandResult>>,
     pub last_price: Arc<Mutex<Decimal>>,
+    /// The latest L1 quote seen per symbol, keyed by the uppercased symbol
+    /// string. `GET /quote/{symbol}` reads this, and server-side alert firing
+    /// evaluates live crossings against it — the "quote stream" the alert
+    /// evaluator was waiting on. Empty until the feed populates it.
+    pub latest_quotes: Arc<Mutex<std::collections::HashMap<String, crate::core::Quote>>>,
     /// Submitted jobs and their live state.
     pub jobs: Jobs,
     /// Catalogue root, so a data job knows where to read and write.
@@ -154,6 +159,7 @@ pub fn router(state: Shared) -> Router {
         .route("/runs/{id}", get(get_run))
         .route("/alerts", get(list_alerts))
         .route("/bars", get(get_bars))
+        .route("/quote/{symbol}", get(get_quote))
         .route("/symbols", get(list_symbols))
         .route("/search", get(search_symbols))
         .route("/indicators", get(list_indicators))
@@ -371,6 +377,42 @@ async fn get_bars(
         "venue": venue.as_str(),
         "bars": candles,
     })))
+}
+
+/// `GET /quote/{symbol}` — the latest L1 quote cached for a symbol.
+///
+/// Public, like `/bars`: a top-of-book quote is market data, not a secret. Reads
+/// the in-memory cache the feed populates. Decimals are serialized as strings
+/// (exact, no float rounding), the same convention `/account` uses for money.
+/// A symbol with no cached quote yet is a `404` with a small JSON error — the
+/// feed simply has not seen a tick for it.
+async fn get_quote(State(state): State<Shared>, Path(symbol): Path<String>) -> Response {
+    let symbol = symbol.to_uppercase();
+    let quote = state
+        .latest_quotes
+        .lock()
+        .expect("quotes lock")
+        .get(&symbol)
+        .cloned();
+
+    match quote {
+        Some(q) => Json(json!({
+            "symbol": q.symbol.as_str(),
+            "ts": q.ts.to_rfc3339(),
+            "bid": q.bid.0.to_string(),
+            "ask": q.ask.0.to_string(),
+            "bid_size": q.bid_size.0.to_string(),
+            "ask_size": q.ask_size.0.to_string(),
+            "mid": q.mid().0.to_string(),
+            "spread": q.spread().0.to_string(),
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no quote for {symbol} yet") })),
+        )
+            .into_response(),
+    }
 }
 
 /// Read a symbol's bars for `venue`/`tf`, applying an optional `[from, to)` day
@@ -1202,6 +1244,7 @@ mod tests {
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
+            latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             jobs: Jobs::new(),
             data_dir: std::env::temp_dir(),
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
@@ -1305,6 +1348,7 @@ mod tests {
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
+            latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             jobs: Jobs::new(),
             data_dir: dir.path().to_path_buf(),
             storage: crate::data::Storage::local(dir.path()).unwrap(),
@@ -1383,6 +1427,7 @@ mod tests {
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
+            latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             jobs: Jobs::new(),
             data_dir: std::env::temp_dir(),
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
@@ -1452,6 +1497,7 @@ mod tests {
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
+            latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             jobs: Jobs::new(),
             data_dir: dir.to_path_buf(),
             storage: crate::data::Storage::local(dir).unwrap(),
@@ -1512,6 +1558,48 @@ mod tests {
             bars.is_ok(),
             "bars on an empty catalogue is an empty list, not an error"
         );
+    }
+
+    /// `GET /quote/{symbol}` serves the cached L1 quote (public, decimals as
+    /// strings) and 404s a symbol the feed has not quoted yet.
+    #[tokio::test]
+    async fn quote_serves_the_cached_quote_and_404s_unknown() {
+        use axum::body::to_bytes;
+
+        let s = state();
+        let quote = crate::core::Quote {
+            ts: chrono::TimeZone::timestamp_opt(&chrono::Utc, 1_704_067_200, 0).unwrap(),
+            symbol: crate::core::Symbol::new("BTC-USD").unwrap(),
+            bid: Price(Decimal::from(100)),
+            bid_size: crate::core::Quantity(Decimal::from(2)),
+            ask: Price(Decimal::from(110)),
+            ask_size: crate::core::Quantity(Decimal::from(3)),
+        };
+        s.latest_quotes
+            .lock()
+            .expect("quotes lock")
+            .insert("BTC-USD".into(), quote);
+
+        // A lowercase request is uppercased before the lookup — same quote.
+        let resp = get_quote(State(s.clone()), Path("btc-usd".into())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["symbol"], "BTC-USD");
+        assert_eq!(body["ts"], "2024-01-01T00:00:00+00:00");
+        assert_eq!(body["bid"], "100");
+        assert_eq!(body["ask"], "110");
+        assert_eq!(body["bid_size"], "2");
+        assert_eq!(body["ask_size"], "3");
+        assert_eq!(body["mid"], "105");
+        assert_eq!(body["spread"], "10");
+
+        // A symbol with no cached quote is a 404 with a small JSON error.
+        let miss = get_quote(State(s), Path("ETH-USD".into())).await;
+        assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(miss.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "no quote for ETH-USD yet");
     }
 
     #[test]
@@ -1664,6 +1752,7 @@ mod tests {
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
+            latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             jobs: Jobs::new(),
             data_dir: std::env::temp_dir(),
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),

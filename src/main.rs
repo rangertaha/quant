@@ -932,6 +932,7 @@ async fn serve(
         token,
         applied: Mutex::new(Default::default()),
         last_price: last_price.clone(),
+        latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
         jobs: quant::server::jobs::Jobs::new(),
         data_dir: data_dir.clone(),
         storage,
