@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { viteStaticCopy } from 'vite-plugin-static-copy'
@@ -19,6 +20,12 @@ export default defineConfig({
     }),
   ],
   clearScreen: false,
+  // First suites are pure logic (stores/transforms/indicators) — plain node
+  // environment, no jsdom. DOM-needing layers add their own environment later.
+  test: {
+    environment: 'node',
+    include: ['src/**/*.test.ts'],
+  },
   server: {
     port: 5173,
     strictPort: true,

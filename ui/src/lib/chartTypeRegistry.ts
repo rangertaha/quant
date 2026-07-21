@@ -59,7 +59,7 @@ const ohlcData = (bars: Bar[]) =>
 const valueData = (bars: Bar[]) => bars.map((b) => ({ time: b.time as UTCTimestamp, value: b.close }))
 
 /** Heikin Ashi: averaged candles that smooth trend by folding in prior state. */
-function heikinData(bars: Bar[]) {
+export function heikinData(bars: Bar[]) {
   const out: { time: UTCTimestamp; open: number; high: number; low: number; close: number }[] = []
   let prevOpen = 0
   let prevClose = 0
