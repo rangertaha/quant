@@ -115,6 +115,19 @@ describe('saveLayoutDoc / getLayoutDoc / listLayoutDocs / deleteLayoutDoc', () =
     expect(listLayoutDocs()).toEqual([good])
     expect(getLayoutDoc('bad')).toBeUndefined()
   })
+
+  // Regression: a doc missing updatedAt used to pass the guard and then crash
+  // the recency sort (`b.updatedAt.localeCompare`) — a hand-edited or
+  // partially-written entry would take down boot.
+  it('rejects a doc without updatedAt instead of crashing the recency sort', () => {
+    const good = saveLayoutDoc(docBody('good'))
+    const raw = JSON.parse(localStorage.getItem(DOCS_KEY)!)
+    raw.stale = { ...docBody('stale'), v: 1 } // valid shape, but no updatedAt
+    localStorage.setItem(DOCS_KEY, JSON.stringify(raw))
+    expect(() => listLayoutDocs()).not.toThrow()
+    expect(listLayoutDocs()).toEqual([good])
+    expect(getLayoutDoc('stale')).toBeUndefined()
+  })
 })
 
 describe('bootLayoutDoc precedence', () => {

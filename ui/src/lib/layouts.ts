@@ -98,6 +98,9 @@ function isLayoutDoc(d: unknown): d is LayoutDoc {
     typeof doc === 'object' &&
     typeof doc.id === 'string' &&
     typeof doc.name === 'string' &&
+    // Without this, a doc missing updatedAt passes the guard and the recency
+    // sort's localeCompare throws — the exact crash the guard exists to stop.
+    typeof doc.updatedAt === 'string' &&
     Array.isArray(doc.panes) &&
     doc.panes.length > 0
   )
