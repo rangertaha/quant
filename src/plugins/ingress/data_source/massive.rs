@@ -85,7 +85,7 @@ impl Massive {
         tf: Timeframe,
         from_ms: i64,
         to_ms: i64,
-    ) -> Result<Vec<Bar>> {
+    ) -> Result<(Vec<Bar>, usize)> {
         let (mult, span) = aggregate_span(tf);
         let url = format!(
             "{}/v2/aggs/ticker/{}/range/{}/{}/{}/{}?adjusted=true&sort=asc&limit={}",
@@ -128,7 +128,14 @@ impl Massive {
             .json()
             .await
             .map_err(|e| Error::VenueUnavailable(format!("malformed aggregates JSON: {e}")))?;
-        Ok(parse_aggregates(&body, symbol, tf))
+        // Raw row count drives end-of-data detection (see the Binance adapter):
+        // the parsed count would truncate the backfill after one unparseable row.
+        let raw_len = body
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        Ok((parse_aggregates(&body, symbol, tf), raw_len))
     }
 }
 
@@ -158,17 +165,20 @@ impl DataSource for Massive {
         let mut out: Vec<Bar> = Vec::new();
 
         while cursor <= end_ms {
-            let page = self.fetch_page(symbol, tf, cursor, end_ms).await?;
-            if page.is_empty() {
-                break;
+            let (page, raw_len) = self.fetch_page(symbol, tf, cursor, end_ms).await?;
+            if raw_len == 0 {
+                break; // the venue has no more data in the window
             }
-            let last_open = page.last().expect("non-empty").ts_open.timestamp_millis();
-            let short = page.len() < MAX_LIMIT;
+            let last_open = page.last().map(|b| b.ts_open.timestamp_millis());
+            let short = raw_len < MAX_LIMIT;
             out.extend(page);
             if short {
                 break;
             }
-            let next = last_open + step;
+            let next = match last_open {
+                Some(o) => o + step,
+                None => cursor + step * MAX_LIMIT as i64,
+            };
             if next <= cursor {
                 break;
             }

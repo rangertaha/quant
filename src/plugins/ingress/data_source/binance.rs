@@ -73,7 +73,7 @@ impl Binance {
         tf: Timeframe,
         start_ms: i64,
         end_ms: i64,
-    ) -> Result<Vec<Bar>> {
+    ) -> Result<(Vec<Bar>, usize)> {
         let url = format!(
             "{}/api/v3/klines?symbol={}&interval={}&startTime={}&endTime={}&limit={}",
             self.base,
@@ -107,7 +107,11 @@ impl Binance {
             .json()
             .await
             .map_err(|e| Error::VenueUnavailable(format!("malformed klines JSON: {e}")))?;
-        Ok(parse_klines(&body, symbol, tf))
+        // The RAW row count drives end-of-data detection; the parsed count would
+        // conflate "the venue sent a short page" with "a row in a full page
+        // failed to parse", silently truncating the backfill after one bad row.
+        let raw_len = body.as_array().map(|a| a.len()).unwrap_or(0);
+        Ok((parse_klines(&body, symbol, tf), raw_len))
     }
 }
 
@@ -139,19 +143,24 @@ impl DataSource for Binance {
         let mut out: Vec<Bar> = Vec::new();
 
         while cursor <= end_ms {
-            let page = self.fetch_page(symbol, tf, cursor, end_ms).await?;
-            if page.is_empty() {
-                break;
+            let (page, raw_len) = self.fetch_page(symbol, tf, cursor, end_ms).await?;
+            if raw_len == 0 {
+                break; // the venue has no more data in the window
             }
-            // Advance past the last bar we got. If the page was short, the venue
-            // has no more data in the window, so stop.
-            let last_open = page.last().expect("non-empty").ts_open.timestamp_millis();
-            let short = page.len() < MAX_LIMIT;
+            // A full RAW page means there may be more, even if a row or two
+            // failed to parse. Advance past the last parsed bar; if the whole
+            // page failed to parse, step forward by the page span to make
+            // progress rather than refetch or truncate.
+            let last_open = page.last().map(|b| b.ts_open.timestamp_millis());
+            let short = raw_len < MAX_LIMIT;
             out.extend(page);
             if short {
                 break;
             }
-            let next = last_open + step;
+            let next = match last_open {
+                Some(o) => o + step,
+                None => cursor + step * MAX_LIMIT as i64,
+            };
             if next <= cursor {
                 break; // no progress — never refetch the same page forever
             }

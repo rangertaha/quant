@@ -26,18 +26,27 @@ use crate::script::RhaiBot;
 /// the relative arithmetic is deterministic and testable — the binary passes
 /// the real clock, a test passes a fixed instant.
 pub fn parse_date_at(s: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    let bad = || Error::Other(anyhow::anyhow!("expected YYYY-MM-DD, 30d or 2y — got {s}"));
+
+    // Relative shorthand, computed with CHECKED arithmetic: an absurd value
+    // (e.g. `200000000000d`) becomes a clean error, not a panic — both
+    // `Duration::days` and `DateTime - Duration` panic when out of range, and the
+    // `n * 365` multiply would silently wrap in the release profile.
+    let relative = |n: i64, days_each: i64| -> Option<DateTime<Utc>> {
+        let days = n.checked_mul(days_each)?;
+        now.checked_sub_signed(Duration::try_days(days)?)
+    };
     if let Some(rest) = s.strip_suffix('y') {
         if let Ok(n) = rest.parse::<i64>() {
-            return Ok(now - Duration::days(n * 365));
+            return relative(n, 365).ok_or_else(bad);
         }
     }
     if let Some(rest) = s.strip_suffix('d') {
         if let Ok(n) = rest.parse::<i64>() {
-            return Ok(now - Duration::days(n));
+            return relative(n, 1).ok_or_else(bad);
         }
     }
-    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|_| Error::Other(anyhow::anyhow!("expected YYYY-MM-DD, 30d or 2y — got {s}")))?;
+    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| bad())?;
     Ok(Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).expect("midnight is valid")))
 }
 
@@ -262,6 +271,20 @@ mod tests {
         // "abcd" strips to "abc", fails the int parse, then fails the date parse.
         let err = parse_date_at("abcd", at(2026, 1, 1)).unwrap_err();
         assert!(err.to_string().contains("expected YYYY-MM-DD"));
+    }
+
+    /// An out-of-range relative value must be a clean error, never a panic
+    /// (Duration::days / DateTime arithmetic panic out of range) or a silent
+    /// wrap (the `n * 365` multiply in the release profile).
+    #[test]
+    fn an_absurd_relative_date_errors_rather_than_panicking() {
+        let now = at(2026, 1, 1);
+        assert!(parse_date_at("200000000000d", now).is_err(), "days out of range");
+        assert!(parse_date_at("300000y", now).is_err(), "year underflows the calendar");
+        assert!(
+            parse_date_at("90000000000000000y", now).is_err(),
+            "n * 365 overflows i64"
+        );
     }
 
     #[test]
