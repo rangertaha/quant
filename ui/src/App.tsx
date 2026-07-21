@@ -56,6 +56,7 @@ import {
   type PaneState,
 } from './lib/layouts'
 import type { Timeframe, Venue } from './types'
+import { emit as emitAppEvent } from './lib/appEvents'
 
 const WATCH_KEY = 'quant.watchlist'
 const DEFAULT_WATCH = ['BTC-USD', 'ETH-USD', 'SOL-USD']
@@ -143,6 +144,14 @@ export default function App() {
   const [rightTab, setRightTab] = useState('watch')
   // Recompute the lower bound only when the range changes (stamps "now" then).
   const from = useMemo(() => rangeToFrom(range), [range])
+
+  // Foundation emissions on the app event bus (lib/appEvents). Consumers —
+  // link groups, detached windows — arrive with their milestones; this seeds
+  // the seam and the cross-window transport. Broadcast-flagged types also
+  // reach other windows over the BroadcastChannel.
+  useEffect(() => emitAppEvent('symbol-changed', { symbol }), [symbol])
+  useEffect(() => emitAppEvent('interval-changed', { timeframe }), [timeframe])
+  useEffect(() => emitAppEvent('layout-changed', { docId: layoutDoc.id }), [layoutDoc.id])
   const [bottomOpen, setBottomOpen] = useState(true)
   // Bar replay: a cursor into the loaded bars. null = off. When on, the chart
   // and legend see only bars up to `i`, and `playing` advances it on a timer.
