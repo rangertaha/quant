@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" role="img" aria-label="DataSource port: one factory, one trait, five adapters, three access modes.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}.band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .actor{fill:#ffffff;stroke:#3b6ea5;stroke-width:1.5}
+      .port{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13px;font-weight:600}
+      .sub{fill:#66707d;font-size:10px}.mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .bandlbl{fill:#93a0b2;font-size:9.5px;font-weight:700;letter-spacing:1.3px}
+      .flow{fill:#3b6ea5;font-size:9.5px;font-weight:600}.foot{fill:#98a2b0;font-size:9.5px}.lgd{fill:#66707d;font-size:10px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      .feed{stroke:#7ba7d4;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah2)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .actor{fill:#0e1319;stroke:#6ea3d8}.port{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}.sub{fill:#8b95a3}
+        .mono{fill:#9fb0c4}.tag{fill:#d8ab52}.bandlbl{fill:#5f6b7a}.flow{fill:#6ea3d8}
+        .foot{fill:#5a6472}.lgd{fill:#8b95a3}.arrow{stroke:#6ea3d8}.feed{stroke:#4d7bb0}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+    <marker id="ah2" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#7ba7d4"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="440"/>
+  <text class="eyebrow" x="40" y="42">QUANT ▸ INGRESS ▸ DATASOURCE PORT</text>
+  <text class="title" x="40" y="70">One trait every venue fills</text>
+  <text class="lead" x="40" y="92">A factory maps a Venue to a boxed adapter; callers hold only the trait. Two venues disagreeing is what keeps the port honest.</text>
+
+  <rect class="comp" x="640" y="35" width="14" height="12" rx="2"/><text class="lgd" x="660" y="45">component</text>
+  <rect class="port" x="742" y="35" width="14" height="12" rx="2"/><text class="lgd" x="762" y="45">port</text>
+  <rect class="planned" x="830" y="35" width="14" height="12" rx="2"/><text class="lgd" x="850" y="45">planned</text>
+
+  <!-- factory -->
+  <rect class="comp" x="40" y="150" width="150" height="96" rx="10"/>
+  <text class="name" x="115" y="180" text-anchor="middle">for_venue</text>
+  <text class="sub"  x="115" y="200" text-anchor="middle">Venue → Result&lt;</text>
+  <text class="sub"  x="115" y="215" text-anchor="middle">Box&lt;dyn DataSource&gt;&gt;</text>
+  <text class="sub"  x="115" y="230" text-anchor="middle">unbuilt → clear error</text>
+
+  <!-- the trait -->
+  <rect class="port" x="250" y="130" width="240" height="180" rx="10"/>
+  <text class="name" x="370" y="156" text-anchor="middle">trait DataSource</text>
+  <text class="mono" x="270" y="182">venue()</text>
+  <text class="mono" x="270" y="200">supported_timeframes()</text>
+  <text class="mono" x="270" y="218">supported_levels()</text>
+  <text class="mono" x="270" y="236">candles(sym, tf, range)</text>
+  <text class="mono" x="270" y="254">ensure_supported()  ·  default</text>
+  <text class="sub"  x="370" y="284" text-anchor="middle">bars oldest-first, deduped,</text>
+  <text class="sub"  x="370" y="299" text-anchor="middle">malformed dropped at the edge</text>
+
+  <!-- implementors -->
+  <text class="bandlbl" x="250" y="332">IMPLEMENTORS</text>
+  <rect class="comp" x="250" y="340" width="72" height="40" rx="8"/><text class="sub" x="286" y="364" text-anchor="middle">Coinbase</text>
+  <rect class="comp" x="330" y="340" width="66" height="40" rx="8"/><text class="sub" x="363" y="364" text-anchor="middle">Kraken</text>
+  <rect class="comp" x="404" y="340" width="70" height="40" rx="8"/><text class="sub" x="439" y="364" text-anchor="middle">Binance</text>
+  <rect class="comp" x="482" y="340" width="70" height="40" rx="8"/><text class="sub" x="517" y="364" text-anchor="middle">Massive</text>
+  <rect class="comp" x="560" y="340" width="60" height="40" rx="8"/><text class="sub" x="590" y="364" text-anchor="middle">Kalshi</text>
+
+  <!-- access modes -->
+  <text class="bandlbl" x="700" y="126">ACCESS MODES</text>
+  <rect class="comp" x="700" y="134" width="260" height="52" rx="9"/>
+  <text class="name" x="830" y="156" text-anchor="middle">Backfill — candles()</text>
+  <text class="sub"  x="830" y="174" text-anchor="middle">REST · paginated · → Bars</text>
+
+  <rect class="comp" x="700" y="196" width="260" height="52" rx="9"/>
+  <text class="name" x="830" y="218" text-anchor="middle">Live trades / quotes</text>
+  <text class="sub"  x="830" y="236" text-anchor="middle">stream_trades · stream_quotes (mpsc)</text>
+
+  <rect class="comp" x="700" y="258" width="260" height="52" rx="9"/>
+  <text class="name" x="830" y="280" text-anchor="middle">Live order book (L2)</text>
+  <text class="sub"  x="830" y="298" text-anchor="middle">stream_book → MarketData</text>
+
+  <!-- arrows -->
+  <line class="arrow" x1="192" y1="198" x2="248" y2="198"/><text class="flow" x="220" y="191" text-anchor="middle">build</text>
+  <line class="arrow" x1="386" y1="338" x2="386" y2="312"/><text class="flow" x="400" y="328" text-anchor="start">impl</text>
+  <line class="arrow" x1="492" y1="160" x2="698" y2="160"/><text class="flow" x="595" y="153" text-anchor="middle">candles</text>
+  <line class="arrow" x1="492" y1="222" x2="698" y2="222"/>
+  <line class="arrow" x1="492" y1="284" x2="698" y2="284"/>
+
+  <text class="foot" x="40" y="420">Zoom of DataSource (ingress) · docs/concepts/architecture/ingress.md · source.rs · see 08-ingress.svg</text>
+</svg>

@@ -12,6 +12,7 @@
 - [The pipeline: target → order](pipeline.md) — how a bar becomes an order
 - [Backtest / paper / live parity](parity.md) — one core, three modes
 - [Plugin ports](ports.md) — the edges: brokers, data sources, registration
+- [Ingress — the components](ingress.md) — the DataSource/SignalSource ports, venue adapters, live feeds, the Kalshi book (block zoom, level 2)
 - [Core types & crash-only recovery](recovery.md) — data and recovery
 - [Layout](layout.md) — where code lives, and what may import what
 - [DDD naming & layering conventions](ddd-conventions.md) — the current→DDD vocabulary mapping (convention only)

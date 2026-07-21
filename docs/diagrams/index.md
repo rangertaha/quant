@@ -114,3 +114,29 @@ Every order/fill logged before it acts; state is a projection folded from the
 log, re-verified from genesis on recovery. Backend is SQLite or PostgreSQL.
 
 ![Orders store](12-orders-db.svg)
+
+## Component zooms — inside a block (level 3)
+
+The deepest level: individual components. Ingress is done as the template — see
+[Ingress — the components](../concepts/architecture/ingress.md).
+
+### 13 · DataSource port — one trait every venue fills
+
+The factory, the trait contract, its implementors, and the three access modes
+(backfill · live trades/quotes · live book).
+
+![DataSource port](13-datasource-port.svg)
+
+### 14 · Kalshi book — yes/no cents → probability
+
+How the prediction-market book is normalized: a `yes` at `c`¢ is a bid at
+`c/100`, a `no` at `c`¢ is an ask at `(100−c)/100` — one worked example.
+
+![Kalshi book normalization](14-kalshi-book.svg)
+
+### 15 · Live feeds — connect, parse, hand off
+
+The websocket path: dispatch by venue → connect/(auth)/subscribe/parse → an
+`mpsc` channel → the consumer that aggregates or maintains the book.
+
+![Live websocket feeds](15-ws-feeds.svg)

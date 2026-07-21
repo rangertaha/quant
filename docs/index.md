@@ -32,7 +32,7 @@ to its components.
 | Block | What it does | Zoom | Reference |
 |---|---|---|---|
 | **API** | one façade over every stage — REST · Sockets · NATS | [00](diagrams/00-architecture.svg) | [interfaces/api](interfaces/api/) |
-| **Ingress** | feeds in — `DataSource` / `SignalSource` adapters → bars, quotes, books, signals | [08](diagrams/08-ingress.svg) | [market-data-levels](planning/market-data-levels.md) · [prediction-markets](planning/prediction-markets.md) |
+| **Ingress** | feeds in — `DataSource` / `SignalSource` adapters → bars, quotes, books, signals | [08](diagrams/08-ingress.svg) | **[ingress components](concepts/architecture/ingress.md)** · [market-data-levels](planning/market-data-levels.md) |
 | **Process** | the decision pipeline — bots → allocator → sizer → risk | [02](diagrams/02-decision-flow.svg) | [concepts/architecture](concepts/architecture/index.md) |
 | **Egress** | orders/alerts out — `Broker` / `Notifier` ports; fills return | [09](diagrams/09-egress.svg) | [concepts/architecture](concepts/architecture/index.md) |
 | **Secrets** | shared `SecretStore` — names in config, values `0600`/keyring | — | [operate/config](operate/config.md) |
