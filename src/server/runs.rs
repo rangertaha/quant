@@ -479,6 +479,26 @@ impl RunStore {
     fn dir(&self, id: &str) -> PathBuf {
         self.root.join(id)
     }
+}
+
+/// Whether `id` is a single, safe path component — the guard against directory
+/// traversal.
+///
+/// A run id arrives straight off the wire on the **public** `GET /runs/{id}`
+/// route, and axum percent-decodes the captured segment *after* routing, so a
+/// request like `/runs/..%2F..%2Fetc` would otherwise reach `root.join("../../etc")`
+/// and escape the runs directory. An id is safe iff it is exactly one `Normal`
+/// path component (no `/` or `\`, not `.`/`..`, non-empty) — anything else is
+/// treated as unknown, never opened.
+fn is_safe_id(id: &str) -> bool {
+    let mut comps = std::path::Path::new(id).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(c)), None) if c == std::ffi::OsStr::new(id)
+    )
+}
+
+impl RunStore {
 
     /// Write a run artifact, both its summary and its full body.
     ///
@@ -494,7 +514,13 @@ impl RunStore {
     /// half-written `run.json` that `get()` hard-errors on: a reader sees either
     /// the old complete file or the new one.
     pub fn write(&self, artifact: &RunArtifact) -> Result<()> {
-        let dir = self.dir(&artifact.summary.id);
+        let id = &artifact.summary.id;
+        if !is_safe_id(id) {
+            return Err(Error::Other(anyhow::anyhow!(
+                "refusing to write run with unsafe id {id:?} (must be one path component)"
+            )));
+        }
+        let dir = self.dir(id);
         fs::create_dir_all(&dir)?;
 
         let full = serde_json::to_vec_pretty(artifact).map_err(json_err)?;
@@ -536,6 +562,11 @@ impl RunStore {
 
     /// The full artifact for a run, or `None` if the id is unknown.
     pub fn get(&self, id: &str) -> Result<Option<RunArtifact>> {
+        // An unsafe id (path separators, `..`) is treated as unknown — never
+        // joined into a path that could escape the runs root.
+        if !is_safe_id(id) {
+            return Ok(None);
+        }
         let path = self.dir(id).join("run.json");
         let bytes = match fs::read(&path) {
             Ok(b) => b,
@@ -642,6 +673,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = RunStore::new(dir.path());
         assert!(store.get("nope").unwrap().is_none());
+    }
+
+    /// A traversal id off the public `GET /runs/{id}` route must never escape the
+    /// runs root. `get()` treats an unsafe id as unknown, and `write()` refuses
+    /// it — so a planted `run.json` outside `runs/` stays unreachable.
+    #[test]
+    fn a_traversal_id_cannot_escape_the_runs_root() {
+        let dir = tempfile::tempdir().unwrap();
+        // Plant a valid run.json one level ABOVE the runs root (a sibling app dir).
+        let outside = dir.path().join("secret");
+        fs::create_dir_all(&outside).unwrap();
+        let planted = artifact("planted", RunKind::Backtest, 1);
+        fs::write(
+            outside.join("run.json"),
+            serde_json::to_vec(&planted).unwrap(),
+        )
+        .unwrap();
+
+        let store = RunStore::new(dir.path()); // root = <dir>/runs
+        // `<dir>/runs/../secret/run.json` would resolve to the planted file.
+        for evil in ["../secret", "..", "../../etc", "a/b", ".", ""] {
+            assert!(
+                store.get(evil).unwrap().is_none(),
+                "traversal id {evil:?} must read as unknown, not escape the root"
+            );
+        }
+
+        // write() refuses an unsafe id outright.
+        let bad = artifact("../escape", RunKind::Backtest, 2);
+        assert!(store.write(&bad).is_err(), "writing an unsafe id is refused");
+
+        // A normal id still round-trips.
+        assert!(is_safe_id("bt_2024-01-02T03:04:05Z_ab12"));
+        assert!(!is_safe_id("../x"));
+        assert!(!is_safe_id("a/b"));
     }
 
     /// A correction re-run replaces the body atomically and leaves no temp file
