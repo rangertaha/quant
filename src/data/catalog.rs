@@ -253,14 +253,25 @@ impl Catalog {
         tf: Timeframe,
         want: TimeRange,
     ) -> Result<Vec<TimeRange>> {
-        let have = self.read_range(venue, symbol, tf, want).await?;
+        // Read from the START of the bucket that contains `want.start`, not from
+        // `want.start` itself. A bar is keyed by its bucket start (`ts_open`), and
+        // `read_range` keeps bars with `ts_open >= range.start`; if `want.start`
+        // falls mid-bucket, the bar covering it has `ts_open < want.start` and
+        // would be dropped — so `missing_ranges` would report that already-stored
+        // first bucket as missing and backfill would re-fetch it forever. `cursor`
+        // starts at the same bucket boundary, so gaps are reported at bucket
+        // granularity (what a bucket-keyed venue fetch actually needs).
+        let scan_start = tf.bucket_start(want.start);
+        let have = self
+            .read_range(venue, symbol, tf, TimeRange::new(scan_start, want.end)?)
+            .await?;
         if have.is_empty() {
             return Ok(vec![want]);
         }
 
         let step = chrono::Duration::seconds(tf.seconds());
         let mut missing = Vec::new();
-        let mut cursor = tf.bucket_start(want.start);
+        let mut cursor = scan_start;
 
         for bar in &have {
             if bar.ts_open > cursor {
@@ -405,7 +416,43 @@ fn schema() -> SchemaRef {
     ]))
 }
 
+/// Reject any OHLCV value that cannot survive the Decimal→f64→Decimal round-trip
+/// the Float64 catalogue schema imposes.
+///
+/// rust_decimal's `from_f64` is shortest-round-trip, so values needing ≤15
+/// significant digits (every realistic market price) are exact. Loss begins only
+/// past ~16 digits — e.g. an 18-decimal DEX token amount. Storing such a value
+/// would silently corrupt a price, so we fail loud instead. The real fix is a
+/// Decimal128 schema (see the `parquet-decimal128-migration` backlog); until then
+/// this guard turns silent corruption into an actionable error.
+fn check_lossless(bars: &[Bar]) -> Result<()> {
+    let roundtrips = |d: Decimal| -> bool {
+        d.to_f64()
+            .and_then(Decimal::from_f64)
+            .is_some_and(|r| r == d)
+    };
+    for b in bars {
+        for (field, v) in [
+            ("open", b.open.0),
+            ("high", b.high.0),
+            ("low", b.low.0),
+            ("close", b.close.0),
+            ("volume", b.volume.0),
+        ] {
+            if !roundtrips(v) {
+                return Err(Error::Other(anyhow::anyhow!(
+                    "DATA.PRECISION_LOSS: {field}={v} needs more than f64's ~15 \
+                     significant digits and cannot be stored losslessly in the \
+                     Float64 catalogue schema (a Decimal128 schema is required)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn bars_to_batch(bars: &[Bar]) -> Result<RecordBatch> {
+    check_lossless(bars)?;
     let f = |g: fn(&Bar) -> Decimal| -> ArrayRef {
         Arc::new(Float64Array::from(
             bars.iter()
@@ -622,6 +669,64 @@ mod tests {
             )
             .await.unwrap();
         assert!(missing.is_empty(), "nothing to fetch, got {missing:?}");
+    }
+
+    /// A value needing more precision than f64 can hold is rejected on write
+    /// rather than silently corrupted — a realistic market price (≤15 sig digits)
+    /// round-trips exactly and stores fine.
+    #[tokio::test]
+    async fn a_value_beyond_f64_precision_is_rejected_not_silently_truncated() {
+        use rust_decimal::prelude::FromStr;
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::new(dir.path());
+
+        // A realistic price stores fine.
+        let ok = Bar::new(
+            Venue::Coinbase,
+            sym(),
+            Timeframe::H1,
+            Utc.timestamp_opt(T0, 0).unwrap(),
+            Price(dec!(43210.12345678)),
+            Price(dec!(43211.0)),
+            Price(dec!(43209.5)),
+            Price(dec!(43210.99)),
+            Quantity(dec!(1.23456789)),
+        );
+        assert!(cat.write(&[ok]).await.is_ok());
+
+        // An 18-decimal DEX-scale amount cannot round-trip through f64.
+        let mut lossy = bar_at(T0 + H);
+        lossy.volume = Quantity(Decimal::from_str("1.234567890123456789").unwrap());
+        let err = cat.write(&[lossy]).await.unwrap_err();
+        assert!(
+            err.to_string().contains("DATA.PRECISION_LOSS"),
+            "expected a precision-loss error, got: {err}"
+        );
+    }
+
+    /// A `want.start` that falls MID-bucket must not report the already-stored
+    /// bucket it lands in as missing. The bar covering `want.start` is keyed by
+    /// its bucket start (< want.start), so a naive read would drop it and the
+    /// first bucket would look perpetually missing — backfill re-fetching forever.
+    #[tokio::test]
+    async fn a_mid_bucket_start_does_not_refetch_the_bucket_it_lands_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::new(dir.path());
+        // Bars 0..5 all present and contiguous.
+        cat.write(&(0..5).map(|i| bar_at(T0 + i * H)).collect::<Vec<_>>())
+            .await
+            .unwrap();
+
+        // Want a range whose start is 30 min into bar 0's bucket.
+        let want = range(T0 + H / 2, T0 + 5 * H);
+        let missing = cat
+            .missing_ranges(Venue::Coinbase, &sym(), Timeframe::H1, want)
+            .await
+            .unwrap();
+        assert!(
+            missing.is_empty(),
+            "a fully-stored range starting mid-bucket has nothing missing, got {missing:?}"
+        );
     }
 
     #[tokio::test]
