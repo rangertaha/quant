@@ -634,7 +634,13 @@ impl Supervisor {
         names
             .iter()
             .map(|n| match self.bots.iter_mut().find(|b| &b.name == n) {
-                Some(b) if b.state != BotState::Failed => {
+                // A Failed bot can't be transitioned, and a **Flattening** bot must
+                // not be pulled out of its in-progress close by pause/resume: doing
+                // so strands its open position (it then matches neither the Running
+                // nor the Flattening bar filter in `on_bar`, so its close is never
+                // emitted). Refuse the transition (report `false`) and let the
+                // flatten finish; `apply_fill` marks it Stopped once flat.
+                Some(b) if b.state != BotState::Failed && b.state != BotState::Flattening => {
                     b.state = to;
                     (n.clone(), true)
                 }
@@ -815,6 +821,28 @@ mod tests {
     }
 
     /// A scoped `flatten` must touch ONLY the named bots — flattening every bot
+    /// pause/resume must not pull a bot out of an in-progress flatten — that would
+    /// strand its open position (it then matches neither the Running nor the
+    /// Flattening bar filter and its close is never emitted). The transition is
+    /// refused and the bot stays Flattening so the close still fires.
+    #[test]
+    fn pause_or_resume_cannot_abandon_an_in_progress_flatten() {
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.add(BotHandle::new("m", sym, Box::new(NoOp)), dec!(0.3)).unwrap();
+        sup.bots[0].position = dec!(2);
+
+        sup.flatten(&["m".to_string()], Price(dec!(50000)));
+        assert!(matches!(sup.bots[0].state, BotState::Flattening));
+
+        // A pause of a flattening bot is refused and leaves the state untouched.
+        assert_eq!(sup.pause(&["m".to_string()]), vec![("m".to_string(), false)]);
+        assert!(matches!(sup.bots[0].state, BotState::Flattening), "still flattening");
+        // ...and so is a resume (which would otherwise cancel the flatten).
+        assert_eq!(sup.resume(&["m".to_string()]), vec![("m".to_string(), false)]);
+        assert!(matches!(sup.bots[0].state, BotState::Flattening));
+    }
+
     /// A second bot sharing a name must be REFUSED — otherwise both size against
     /// the one surviving sleeve (double exposure), fills land on only the first
     /// (find-by-name), and the second's book diverges. The collision is invisible
