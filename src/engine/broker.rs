@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
 use crate::core::event::{Fill, Side};
-use crate::core::{Bar, Price, Quantity, Result, Symbol, Venue};
+use crate::core::{Price, Quantity, Result, Symbol, Venue};
 
 /// An order the sizer produced and risk approved.
 ///
@@ -103,11 +103,6 @@ impl Broker for SimulatedBroker {
         self.fills.push(fill.clone());
         Ok(fill)
     }
-}
-
-/// The reference price an order fills against: the next bar's open.
-pub fn next_open(bars: &[Bar], i: usize) -> Option<Price> {
-    bars.get(i + 1).map(|b| b.open)
 }
 
 #[cfg(test)]

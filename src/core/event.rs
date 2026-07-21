@@ -76,11 +76,34 @@ impl Event {
             Event::Signal(_) => 2,
         }
     }
+
+    /// Final tiebreak for two events sharing a timestamp AND a rank — the
+    /// instrument symbol (bar/fill) or signal name. Two H1 bars for BTC-USD and
+    /// ETH-USD both close at 15:00:00 with rank 1; without a tiebreak their order
+    /// would fall to the input `Vec`'s arrival order, so live ingestion and a
+    /// replay that built the `Vec` differently would process them in different
+    /// sequences — the exact non-determinism `sort_events` claims to remove.
+    /// There is one bar per symbol per bucket, so this is a genuine total order
+    /// for the realistic stream.
+    fn tiebreak(&self) -> &str {
+        match self {
+            Event::Bar(b) => b.symbol.as_str(),
+            Event::Order(f) => f.symbol.as_str(),
+            Event::Signal(s) => s.name.as_str(),
+        }
+    }
 }
 
-/// Sort a mixed event stream into its canonical total order.
+/// Sort a mixed event stream into its canonical total order: by event time, then
+/// by rank (fill < bar < signal), then by symbol/name so co-timestamped
+/// same-rank events (e.g. two symbols' bars at one instant) order deterministically
+/// regardless of the input's arrival order.
 pub fn sort_events(events: &mut [Event]) {
-    events.sort_by_key(|e| (e.ts(), e.rank()));
+    events.sort_by(|a, b| {
+        (a.ts(), a.rank())
+            .cmp(&(b.ts(), b.rank()))
+            .then_with(|| a.tiebreak().cmp(b.tiebreak()))
+    });
 }
 
 /// A single trade print from a venue.
@@ -209,5 +232,33 @@ mod tests {
             e
         };
         assert_eq!(canonical, reversed);
+    }
+
+    /// Two instruments' bars closing at the SAME instant (same ts, same rank)
+    /// must order deterministically by symbol, not by the input Vec's order —
+    /// otherwise live and replay could process them in different sequences.
+    #[test]
+    fn co_timestamped_same_rank_events_order_by_symbol_not_arrival() {
+        let btc = |secs: i64| bar_closing_at(secs); // BTC-USD
+        let eth = |secs: i64| {
+            Event::Bar(Bar::new(
+                Venue::Coinbase,
+                Symbol::new("ETH-USD").unwrap(),
+                Timeframe::H1,
+                t(secs - 3_600),
+                Price(dec!(100)),
+                Price(dec!(100)),
+                Price(dec!(100)),
+                Price(dec!(100)),
+                Quantity(dec!(1)),
+            ))
+        };
+        let order_of = |mut e: Vec<Event>| {
+            sort_events(&mut e);
+            e.iter().map(|ev| ev.tiebreak().to_string()).collect::<Vec<_>>()
+        };
+        // Both input orders must yield the same canonical (BTC before ETH) order.
+        assert_eq!(order_of(vec![btc(3_600), eth(3_600)]), vec!["BTC-USD", "ETH-USD"]);
+        assert_eq!(order_of(vec![eth(3_600), btc(3_600)]), vec!["BTC-USD", "ETH-USD"]);
     }
 }

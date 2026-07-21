@@ -72,10 +72,13 @@ impl Symbol {
     }
 
     /// The quote side of a `BASE-QUOTE` symbol — the text after the first `-`
-    /// (`USD` in `BTC-USD`). This is the settlement / cash currency for crypto
-    /// spot, which the money path uses to key per-currency cash and to value a
-    /// position for FX conversion. `Symbol::new` guarantees a non-empty quote, so
-    /// this never returns an empty string.
+    /// (`USD` in `BTC-USD`). For a **single-dash spot pair** (the money path
+    /// today) this is the settlement / cash currency, used to key per-currency
+    /// cash and to value a position for FX. For a multi-dash symbol (a
+    /// prediction-market ticker like `INXD-23DEC29-B5000`, not yet on the money
+    /// path) it returns the rest of the string, which is not a currency —
+    /// `Portfolio` falls back to the base currency in that case. `Symbol::new`
+    /// guarantees a non-empty quote, so this never returns an empty string.
     pub fn quote_str(&self) -> &str {
         self.0.split_once('-').map(|(_, q)| q).unwrap_or(&self.0)
     }

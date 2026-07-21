@@ -33,6 +33,13 @@ impl FxRates {
     /// Record `1 from = rate to` (and the inverse `1 to = 1/rate from`). A
     /// zero or negative rate is meaningless as a price and is ignored — a bad
     /// tick must not poison the table with a rate that would zero out equity.
+    ///
+    /// The stored inverse is `1/rate` rounded to `Decimal`'s precision, so for a
+    /// rate whose reciprocal does not terminate in base-10 (e.g. `3`) a
+    /// round-trip is not exactly identity (`3 → 0.333… → 0.999…`). This is
+    /// inherent to fixed-point division and sub-1e-27 in magnitude — immaterial to
+    /// equity reporting; treat converted equity as accurate to that tolerance, not
+    /// bit-exact across a round-trip.
     pub fn set(&mut self, from: Currency, to: Currency, rate: Decimal) {
         if rate <= Decimal::ZERO {
             return;
