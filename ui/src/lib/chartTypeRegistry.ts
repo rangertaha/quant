@@ -18,7 +18,7 @@ import {
 } from 'lightweight-charts'
 import type { Bar } from '../types'
 import type { Palette } from './themes'
-import { columnsData, highLowData } from './chartTransforms'
+import { columnsData, highLowData, lineBreakData, renkoData } from './chartTransforms'
 
 export type ChartType =
   | 'candles'
@@ -26,6 +26,8 @@ export type ChartType =
   | 'heikin'
   | 'bars'
   | 'highlow'
+  | 'renko'
+  | 'linebreak'
   | 'line'
   | 'step'
   | 'area'
@@ -174,6 +176,45 @@ export const CHART_TYPES: ChartTypeDef[] = [
       ),
   },
   {
+    id: 'renko',
+    glyph: '▞',
+    title: 'Renko',
+    order: 24,
+    // Fixed-height bricks re-bucketed from closes; box = ATR(14) of the loaded
+    // bars (1%-of-last-close fallback). Up bricks have open<close, so the
+    // series-level up/down colors apply without per-point tinting. Bricks are
+    // wickless, hence the transparent wick colors. Time caveat: bricks that
+    // share a completing bar are nudged +1s apiece to keep the time scale
+    // strictly ascending — see renkoData for the honest details.
+    toData: (bars) => renkoData(bars),
+    addTo: (chart, p) =>
+      chart.addSeries(CandlestickSeries, {
+        upColor: p['--up'],
+        downColor: p['--down'],
+        borderVisible: false,
+        wickUpColor: 'rgba(0,0,0,0)',
+        wickDownColor: 'rgba(0,0,0,0)',
+      }),
+  },
+  {
+    id: 'linebreak',
+    glyph: '▥',
+    title: 'Line break',
+    order: 26,
+    // 3-line break: a new line only when the close clears the extreme of the
+    // prior 3 lines. At most one line per source bar, so line times are a
+    // strictly-ascending subset of bar times (no Renko-style +1s nudging).
+    toData: (bars) => lineBreakData(bars),
+    addTo: (chart, p) =>
+      chart.addSeries(CandlestickSeries, {
+        upColor: p['--up'],
+        downColor: p['--down'],
+        borderVisible: false,
+        wickUpColor: 'rgba(0,0,0,0)',
+        wickDownColor: 'rgba(0,0,0,0)',
+      }),
+  },
+  {
     id: 'line',
     glyph: '╱',
     title: 'Line',
@@ -247,22 +288,24 @@ export const CHART_TYPES: ChartTypeDef[] = [
   },
 ]
 
-// Deferred: Renko, Line Break, Kagi, Point & Figure.
+// Price-driven types — Renko and Line Break ship above; Kagi and Point &
+// Figure stay deferred.
 // ---------------------------------------------------------------------------
-// These four are *price-driven*, not time-driven: a new brick/line/box is
-// emitted only when price moves by a threshold, so consecutive columns collapse
-// or skip wall-clock time entirely. lightweight-charts' built-in series all plot
-// against a monotonic time scale — feeding them re-timed, aggregated points would
-// misplace every other series (volume, indicators, drawings) that shares the axis,
-// and would still not reproduce Renko's fixed-height bricks, Kagi's variable line
-// thickness, or P&F's stacked X/O columns. Doing them correctly needs either:
-//   • a custom ISeriesPrimitive / ICustomSeriesPaneView that owns its own layout
-//     and renderer (v5 supports custom series via addCustomSeries), or
-//   • a synthetic horizontal scale built from brick/box indices instead of time,
-//     kept on a dedicated pane so it doesn't corrupt the shared time axis.
-// Rather than fake them with mis-timed candles, they're left out until one of
-// those paths is built. The transforms (bar stream → brick/line/box stream) would
-// live in chartTransforms.ts; only the rendering is the missing piece.
+// These are *price-driven*, not time-driven: a new brick/line/box is emitted
+// only when price moves by a threshold, so they don't own real clock times.
+// Renko and Line Break map cleanly onto CandlestickSeries, with the time axis
+// caveat documented in chartTransforms.ts: each brick/line carries the time of
+// the source bar that completed it, and Renko bricks that share a completing
+// bar are nudged +1s apiece to keep lightweight-charts' monotonic time scale
+// happy. That means the x-axis under those types is brick/line *order*, not
+// wall-clock time — other axis-sharing series (volume, indicators) are keyed
+// to real bar times and will not line up under them; a proper synthetic
+// (index-based) horizontal scale is the eventual fix.
+// Kagi (variable line thickness) and P&F (stacked X/O glyph columns) can't be
+// faked with built-in series at all — they need a custom
+// ISeriesPrimitive / ICustomSeriesPaneView (v5 addCustomSeries) and are left
+// out until that renderer exists. Their transforms would also live in
+// chartTransforms.ts; rendering is the only missing piece.
 
 const BY_ID = new Map(CHART_TYPES.map((c) => [c.id, c]))
 
