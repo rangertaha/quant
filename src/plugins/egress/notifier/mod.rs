@@ -125,27 +125,32 @@ impl Notifier for LogNotifier {
     }
 }
 
-/// Fan a notification out to every notifier that wants it.
+/// Fan a notification out to every notifier that wants it, **concurrently**.
 ///
-/// A failing notifier is logged and skipped, never propagated: an alert about a
-/// failure must not itself fail the thing that raised it. Returns how many
-/// channels accepted it, for the bounded-bus warning and for tests.
+/// Concurrency matters within a batch: a wedged channel (a webhook burning its
+/// full HTTP timeout) must not delay its siblings — serial dispatch made every
+/// other notifier wait behind the slowest one. A failing notifier is logged and
+/// skipped, never propagated: an alert about a failure must not itself fail the
+/// thing that raised it. Returns how many channels accepted it, for the
+/// bounded-bus warning and for tests.
 pub async fn dispatch(notifiers: &[Box<dyn Notifier>], n: &Notification) -> usize {
-    let mut delivered = 0;
-    for notifier in notifiers {
-        if !notifier.wants(n) {
-            continue;
-        }
-        match notifier.send(n).await {
-            Ok(()) => delivered += 1,
-            Err(e) => tracing::warn!(
-                notifier = notifier.name(),
-                code = %n.code,
-                "a notifier failed to send; continuing: {e}"
-            ),
-        }
-    }
-    delivered
+    let sends = notifiers
+        .iter()
+        .filter(|notifier| notifier.wants(n))
+        .map(|notifier| async move {
+            match notifier.send(n).await {
+                Ok(()) => 1usize,
+                Err(e) => {
+                    tracing::warn!(
+                        notifier = notifier.name(),
+                        code = %n.code,
+                        "a notifier failed to send; continuing: {e}"
+                    );
+                    0
+                }
+            }
+        });
+    futures_util::future::join_all(sends).await.into_iter().sum()
 }
 
 /// The non-blocking entry point the event loop uses.
