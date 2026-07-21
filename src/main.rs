@@ -554,10 +554,10 @@ async fn paper(
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Tick>(4096);
     let feed_symbol = symbol.clone();
+    // Reconnect on a dropped socket: a routine venue reset must not end the whole
+    // paper session. An unsupported venue returns immediately (no feed to retry).
     tokio::spawn(async move {
-        if let Err(e) = quant::plugins::ingress::data_source::stream_trades(venue, &feed_symbol, tx).await {
-            tracing::error!("VENUE.UNAVAILABLE: {e}");
-        }
+        quant::plugins::ingress::data_source::stream_trades_resilient(venue, &feed_symbol, tx).await;
     });
 
     let mut ticks: Vec<Tick> = Vec::new();

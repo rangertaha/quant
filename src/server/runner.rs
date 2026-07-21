@@ -415,10 +415,15 @@ pub async fn run(
 
     let (tx, mut rx) = mpsc::channel::<Tick>(4096);
     let feed_symbol = symbol.clone();
+    // Reconnect on a dropped socket: a routine venue reset must not end the whole
+    // live/paper session (a single Err here would drop `tx` and stop the loop).
     tokio::spawn(async move {
-        if let Err(e) = crate::plugins::ingress::data_source::coinbase_ws::stream_trades(&feed_symbol, tx).await {
-            tracing::error!("VENUE.UNAVAILABLE: {e}");
-        }
+        crate::plugins::ingress::data_source::stream_trades_resilient(
+            crate::core::Venue::Coinbase,
+            &feed_symbol,
+            tx,
+        )
+        .await;
     });
 
     let mut ticks: Vec<Tick> = Vec::new();

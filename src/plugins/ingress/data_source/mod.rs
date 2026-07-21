@@ -44,6 +44,54 @@ pub async fn stream_trades(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Tick>
     }
 }
 
+/// Whether a venue has a live trade feed (the venues [`stream_trades`] actually
+/// serves, as opposed to the ones it refuses). The single source of truth for
+/// "is a reconnect worth attempting" — a venue with no feed is a structural
+/// error that retrying can never fix.
+pub fn supports_trades(venue: Venue) -> bool {
+    matches!(venue, Venue::Coinbase | Venue::Binance | Venue::Massive)
+}
+
+/// Stream trades with **reconnect + capped exponential backoff** — the resilience
+/// the live/paper loops need. A routine venue reset makes [`stream_trades`]
+/// return `Err`; without a reconnect loop that single error ends the whole
+/// session (the sender drops, the driving `rx.recv()` gets `None`, the loop
+/// exits). This mirrors [`signal_source::stream_loop`]: retry until the receiver
+/// is gone (a clean shutdown), backing off on repeated failures and resetting
+/// after a healthy session so a flapping-but-recovering feed doesn't drift to the
+/// cap.
+///
+/// Returns (rather than looping forever) when the venue has no trade feed —
+/// reconnecting can't conjure one — or when the consumer has dropped `rx`.
+pub async fn stream_trades_resilient(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Tick>) {
+    use std::time::Duration;
+    if !supports_trades(venue) {
+        tracing::error!("VENUE.UNAVAILABLE: {venue} has no live trade feed — not reconnecting");
+        return;
+    }
+    // A session that streamed at least this long was healthy: its later drop
+    // should reconnect promptly rather than inherit an escalated delay.
+    const HEALTHY: Duration = Duration::from_secs(30);
+    let mut backoff = 1u64;
+    while !tx.is_closed() {
+        let started = tokio::time::Instant::now();
+        match stream_trades(venue, symbol, tx.clone()).await {
+            // Clean stream end (server closed) or the receiver is gone. If the
+            // receiver still wants data, reconnect; the loop guard sorts it out.
+            Ok(()) => {}
+            Err(e) => tracing::error!("VENUE.UNAVAILABLE: {e} — reconnecting in {backoff}s"),
+        }
+        if tx.is_closed() {
+            break; // consumer gone → shutting down, stop cleanly
+        }
+        if started.elapsed() >= HEALTHY {
+            backoff = 1;
+        }
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(60);
+    }
+}
+
 /// Stream a venue's live **L1 quotes** (best bid/ask) into `tx`. The quote
 /// analogue of [`stream_trades`]; a venue must advertise `L1` in
 /// `DataSource::supported_levels`. Only Coinbase is wired today — others refuse
@@ -91,6 +139,45 @@ mod tests {
     }
 
     // -- stream_trades: only Coinbase/Binance/Massive are wired ----------------
+
+    /// `supports_trades` must agree exactly with which venues `stream_trades`
+    /// actually serves vs refuses — the resilient reconnect loop keys on it to
+    /// decide whether a reconnect can ever succeed.
+    #[tokio::test]
+    async fn supports_trades_matches_the_dispatch() {
+        for v in [Venue::Coinbase, Venue::Binance, Venue::Massive] {
+            assert!(supports_trades(v), "{v} has a wired trade feed");
+        }
+        for v in [
+            Venue::Kraken,
+            Venue::Kalshi,
+            Venue::PolymarketUs,
+            Venue::PolymarketIntl,
+        ] {
+            assert!(!supports_trades(v), "{v} has no trade feed");
+            // ...and the dispatch refuses it, so the two never disagree.
+            let (tx, _rx) = mpsc::channel(1);
+            assert!(stream_trades(v, &sym(), tx).await.is_err());
+        }
+    }
+
+    /// The resilient wrapper must NOT spin forever on a venue with no feed —
+    /// reconnecting can't conjure one. It returns promptly instead of looping.
+    #[tokio::test]
+    async fn stream_trades_resilient_returns_at_once_for_an_unsupported_venue() {
+        let (tx, _rx) = mpsc::channel(1);
+        // If this looped it would hang the test (tokio test has no feed to close).
+        stream_trades_resilient(Venue::Kraken, &sym(), tx).await;
+    }
+
+    /// Once the consumer drops the receiver, the resilient loop stops cleanly
+    /// rather than reconnecting to feed no one.
+    #[tokio::test]
+    async fn stream_trades_resilient_stops_when_the_receiver_is_gone() {
+        let (tx, rx) = mpsc::channel::<Tick>(1);
+        drop(rx); // receiver gone before the loop even starts
+        stream_trades_resilient(Venue::Coinbase, &sym(), tx).await;
+    }
 
     /// Kraken is a *named* refusal, not a silent no-feed, and it points the
     /// operator at the venues that do have a live trade feed.
