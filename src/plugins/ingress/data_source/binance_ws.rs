@@ -164,12 +164,16 @@ fn parse_levels(v: Option<&serde_json::Value>) -> Vec<Level> {
 }
 
 /// Binance sends depth prices/sizes as JSON strings (`"42000.50"`). Parse one
-/// into a [`Decimal`], tolerating a numeric JSON value as a fallback.
+/// into a [`Decimal`], tolerating a numeric JSON value as a fallback — via its
+/// exact literal text, never `f64`, so no binary-float rounding reaches the book
+/// (matching `kraken_ws::parse_decimal`).
 fn parse_decimal(v: &serde_json::Value) -> Option<Decimal> {
     if let Some(s) = v.as_str() {
         s.parse().ok()
+    } else if v.is_number() {
+        v.to_string().parse().ok()
     } else {
-        v.as_f64().and_then(|f| Decimal::try_from(f).ok())
+        None
     }
 }
 

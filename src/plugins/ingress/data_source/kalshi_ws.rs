@@ -11,15 +11,17 @@
 //! [`KalshiBook`] maintains the raw cents book from a snapshot + deltas and
 //! produces a normalized [`BookSnapshot`]/[`Quote`]. That normalization is the
 //! whole point of a book-first adapter, and it is fully unit-tested here; the
-//! websocket loop itself is not (like the other `_ws` adapters).
+//! websocket loop is also covered, against an in-process server via the
+//! [`stream_book_at`] URL seam (as with the other `_ws` adapters).
 //!
 //! Wire format (Kalshi trade-api v2 websocket):
 //! - `orderbook_snapshot` → `msg.{market_ticker, yes:[[cents,size]], no:[[…]]}`
 //! - `orderbook_delta`     → `msg.{market_ticker, price, delta, side}`
 //!
-//! **Auth:** Kalshi's websocket requires authentication; wiring the signed
-//! headers is a follow-up (the book/normalization logic below is independent of
-//! it). See docs/planning/prediction-markets.md.
+//! **Auth (wired):** Kalshi's websocket requires authentication; `stream_book`
+//! sends the signed headers (`KalshiCreds::headers`, from
+//! [`kalshi_auth::KalshiCreds::from_env`]) on the upgrade. The signing is
+//! verified by a sign→verify round-trip. See docs/planning/prediction-markets.md.
 
 use std::collections::BTreeMap;
 
@@ -137,8 +139,8 @@ impl KalshiBook {
 /// Connects with the signed auth headers (`creds`), subscribes the
 /// `orderbook_delta` channel, folds each update into a [`KalshiBook`], and emits
 /// the normalized [`BookSnapshot`] (as [`MarketData::Book`]) after every applied
-/// change. The signing/normalization are unit-tested; this socket loop is not
-/// (as with the other `_ws` adapters).
+/// change. Signing, normalization, AND this socket loop are all covered — the
+/// loop against an in-process server via the [`stream_book_at`] seam.
 pub async fn stream_book(
     symbol: &Symbol,
     creds: &KalshiCreds,
