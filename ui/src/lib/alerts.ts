@@ -92,6 +92,14 @@ export interface AlertsApi {
  */
 export function useAlerts(client?: QuantClient): AlertsApi {
   const [alerts, setAlerts] = useState<Alert[]>(load)
+  // Latest alert list in a ref, written every render. `evaluate` (deps `[]`)
+  // reads this instead of the `setAlerts` functional updater: the updater is
+  // DEFERRED (React batches it and only runs it eagerly when the fiber has no
+  // pending work), so collecting crossings inside it and firing notifications
+  // right after silently dropped them whenever a render was already queued.
+  // A ref is always current, so crossing detection + notification are synchronous.
+  const alertsRef = useRef(alerts)
+  alertsRef.current = alerts
   // Previous price per symbol, so we can detect a *crossing* rather than a level.
   const prev = useRef<Record<string, number>>({})
   // Monotonic counter for ids — avoids Date.now()/random collisions on a burst.
@@ -186,42 +194,36 @@ export function useAlerts(client?: QuantClient): AlertsApi {
   }, [api])
 
   const evaluate: AlertsApi['evaluate'] = useCallback((prices) => {
-    // Snapshot the baseline BEFORE scheduling. `setAlerts`'s functional updater
-    // is DEFERRED (React batches it), so the `prev.current` overwrite below runs
-    // first — clobbering the baseline the updater needs, making `before === cur`
-    // so no crossing is ever detected and alerts silently never fire. Reading a
-    // captured snapshot instead makes the crossing test correct regardless of
-    // when the updater runs.
+    // The baseline for the *crossing* test, snapshotted before we overwrite it.
     const before = prev.current
-    // Collect crossings inside the (otherwise pure) updater, deduped against a
-    // double-invoked updater (React StrictMode runs it twice), then fire the
-    // desktop notifications OUTSIDE it. Notifying from within the reducer made a
-    // single crossing produce two notifications in dev.
-    const toNotify: Alert[] = []
-    const seen = new Set<string>()
-    setAlerts((list) => {
-      let changed = false
-      const next = list.map((a) => {
-        if (a.triggered) return a
-        const cur = prices[a.symbol]
-        const b = before[a.symbol]
-        if (cur == null || b == null) return a
-        const crossed =
-          a.condition === 'above'
-            ? b < a.price && cur >= a.price
-            : b > a.price && cur <= a.price
-        if (!crossed) return a
-        changed = true
-        const triggered = { ...a, triggered: true, triggeredAt: Date.now() }
-        if (!seen.has(a.id)) {
-          seen.add(a.id)
-          toNotify.push(triggered)
-        }
-        return triggered
-      })
-      return changed ? next : list
-    })
-    for (const a of toNotify) notify(a, prices[a.symbol])
+    // Detect crossings synchronously against the current alert list (via the
+    // ref — never the deferred updater), collecting the ids that fire. Firing
+    // and marking are then two plain, ordered steps below; nothing depends on
+    // when React runs a functional updater.
+    const list = alertsRef.current
+    const fired = new Set<string>()
+    for (const a of list) {
+      if (a.triggered) continue
+      const cur = prices[a.symbol]
+      const b = before[a.symbol]
+      if (cur == null || b == null) continue
+      const crossed =
+        a.condition === 'above'
+          ? b < a.price && cur >= a.price
+          : b > a.price && cur <= a.price
+      if (crossed) fired.add(a.id)
+    }
+    if (fired.size > 0) {
+      const at = Date.now()
+      // Fire desktop notifications once per crossing (this runs once per
+      // evaluate call, not inside a StrictMode-double-invoked updater)...
+      for (const a of list) if (fired.has(a.id)) notify(a, prices[a.symbol])
+      // ...then mark the fired alerts. The updater is pure and idempotent, so a
+      // double invocation is harmless.
+      setAlerts((cur) =>
+        cur.map((a) => (fired.has(a.id) ? { ...a, triggered: true, triggeredAt: at } : a)),
+      )
+    }
     // Record the latest prices as the baseline for the next crossing check.
     prev.current = { ...prev.current, ...prices }
   }, [])
