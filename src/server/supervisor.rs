@@ -113,6 +113,13 @@ pub struct Supervisor {
     /// frozen construction value, so the daily-loss halt could never fire live.
     day_start_equity: Decimal,
     current_day: Option<chrono::NaiveDate>,
+    /// Orders approved so far in the current one-second window, and which second
+    /// that is (unix seconds). Persisted ACROSS ticks so `OrderRate` is a real
+    /// per-second limit, not a per-batch one — a fresh `ProvisionalState` each
+    /// `realize` reset the count to zero, so nothing ever accumulated. Rolled by
+    /// `mark_to_market` (called before every `realize`) on a second boundary.
+    orders_this_second: u32,
+    rate_second: Option<i64>,
     pub kill_switch: bool,
     /// Every signal the running bots may read or write, with its spec. Built as
     /// bots are added (their `publish` declarations) and as external sources are
@@ -134,6 +141,8 @@ impl Supervisor {
             equity,
             day_start_equity: equity,
             current_day: None,
+            orders_this_second: 0,
+            rate_second: None,
             kill_switch: false,
             registry: SignalRegistry::new(),
             book: SignalBook::new(),
@@ -469,6 +478,9 @@ impl Supervisor {
             equity: self.equity,
             day_start_equity: self.day_start_equity,
             kill_switch: self.kill_switch,
+            // Seed the per-second order count carried across ticks, so the rate
+            // limit sees orders already approved this second (not a fresh 0).
+            orders_this_second: self.orders_this_second,
             ..Default::default()
         };
         for bot in &self.bots {
@@ -495,6 +507,8 @@ impl Supervisor {
             })
             .collect();
         let verdicts = self.gate.evaluate(&batch, &mut state);
+        // Persist the count so the next tick in the same second continues from it.
+        self.orders_this_second = state.orders_this_second;
 
         for ((name, mut order), verdict) in proposed.into_iter().zip(verdicts) {
             match verdict {
@@ -518,6 +532,16 @@ impl Supervisor {
         if self.current_day != Some(day) {
             self.day_start_equity = equity;
             self.current_day = Some(day);
+        }
+        // Roll the order-rate window when the second changes, so the count that
+        // `realize` seeds into the gate spans a real second rather than a single
+        // batch. On the bar path `ts` is the bar close (one window per bar); on
+        // the signal path it is wall-clock, so rapid between-bars signals in one
+        // second accumulate toward the cap.
+        let sec = ts.timestamp();
+        if self.rate_second != Some(sec) {
+            self.orders_this_second = 0;
+            self.rate_second = Some(sec);
         }
         self.equity = equity;
     }
@@ -681,6 +705,55 @@ mod tests {
             p(close),
             Quantity(Decimal::ONE),
         )
+    }
+
+    /// The order-rate limit is now a real PER-SECOND cap that persists across
+    /// ticks — not a per-batch one. 12 bots on distinct instruments each emit in
+    /// the same second; only the first 10 (the default cap) are approved, the
+    /// rest are RATE_LIMIT-rejected, and a new second lets a rejected one through.
+    #[test]
+    fn the_order_rate_limit_persists_across_ticks_within_a_second() {
+        let t = Utc.timestamp_opt(1_704_117_600, 0).unwrap();
+        let mut sup = Supervisor::new(dec!(100000000)); // huge equity: no concentration bite
+        let sym = |i: usize| Symbol::new(format!("SYM{i}-USD")).unwrap();
+        for i in 0..12 {
+            sup.add(BotHandle::new(format!("b{i}"), sym(i), Box::new(AlwaysLong)), dec!(0.05))
+                .unwrap();
+        }
+        let bar_for = |i: usize, ts| {
+            Bar::new(
+                Venue::Coinbase,
+                sym(i),
+                Timeframe::H1,
+                ts,
+                Price(dec!(100)),
+                Price(dec!(100)),
+                Price(dec!(100)),
+                Price(dec!(100)),
+                Quantity(Decimal::ONE),
+            )
+        };
+
+        let (mut approved, mut rate_rejected) = (0usize, 0usize);
+        for i in 0..12 {
+            sup.mark_to_market(dec!(100000000), t); // same second, as the runner re-marks
+            let tick = sup.on_bar(&bar_for(i, t));
+            approved += tick.orders.len();
+            rate_rejected += tick
+                .rejections
+                .iter()
+                .filter(|(_, c)| *c == "RISK.RATE_LIMIT")
+                .count();
+        }
+        assert_eq!(approved, 10, "the per-second cap holds across separate ticks");
+        assert_eq!(rate_rejected, 2, "orders 11 and 12 hit the rate limit");
+
+        // A new second resets the window, so a previously rate-rejected bot (still
+        // flat) now gets through.
+        let t2 = t + chrono::Duration::seconds(1);
+        sup.mark_to_market(dec!(100000000), t2);
+        let tick = sup.on_bar(&bar_for(11, t2));
+        assert_eq!(tick.orders.len(), 1, "the rate window reset on the new second");
     }
 
     /// Gross exposure sums |position|·price across every bot and instrument —

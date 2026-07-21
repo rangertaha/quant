@@ -44,17 +44,6 @@ pub struct ProvisionalState {
 }
 
 impl ProvisionalState {
-    /// Clear the per-second order counter.
-    ///
-    /// Nothing reset this previously, so after N approved orders the rate
-    /// limit rejected permanently. The caller owns the window boundary because
-    /// only it knows the clock.
-    pub fn begin_second(&mut self) {
-        self.orders_this_second = 0;
-    }
-}
-
-impl ProvisionalState {
     pub fn exposure_of(&self, symbol: &str) -> Decimal {
         self.exposure.get(symbol).copied().unwrap_or_default()
     }
