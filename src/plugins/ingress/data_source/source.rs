@@ -97,10 +97,11 @@ pub fn for_venue(venue: Venue) -> Result<Box<dyn DataSource>> {
         // Book-first: Kalshi serves L1/L2 via the websocket book feed, not
         // candles — `candles` on it returns a clear error.
         Venue::Kalshi => Ok(Box::new(super::Kalshi::new())),
-        Venue::PolymarketUs | Venue::PolymarketIntl => Err(Error::VenueUnavailable(format!(
-            "{venue}: prediction-market data adapter is not built yet \
-             (see docs/planning/prediction-markets.md)"
-        ))),
+        // Candle-serving: Polymarket's public CLOB exposes a probability price
+        // series (`prices-history`); one adapter serves both entities.
+        Venue::PolymarketUs | Venue::PolymarketIntl => {
+            Ok(Box::new(super::Polymarket::new(venue)))
+        }
     }
 }
 
@@ -114,19 +115,14 @@ mod tests {
         assert_eq!(for_venue(Venue::Kraken).unwrap().venue(), Venue::Kraken);
     }
 
-    /// Kalshi has a (book-first) adapter; Polymarket does not yet — and an
-    /// unbuilt venue is a clear error, not a fake adapter.
+    /// Both prediction-market venues now have adapters: Kalshi (book-first) and
+    /// Polymarket (candle-serving), the latter for each entity, reporting its own
+    /// venue back.
     #[test]
-    fn kalshi_has_an_adapter_but_polymarket_does_not_yet() {
+    fn kalshi_and_polymarket_both_have_adapters() {
         assert_eq!(for_venue(Venue::Kalshi).unwrap().venue(), Venue::Kalshi);
         for v in [Venue::PolymarketUs, Venue::PolymarketIntl] {
-            match for_venue(v) {
-                Err(e) => {
-                    assert_eq!(e.code(), "VENUE.UNAVAILABLE");
-                    assert!(e.to_string().contains(v.as_str()), "names the venue: {e}");
-                }
-                Ok(_) => panic!("{v} should have no adapter yet"),
-            }
+            assert_eq!(for_venue(v).unwrap().venue(), v, "{v} adapter reports its venue");
         }
     }
 

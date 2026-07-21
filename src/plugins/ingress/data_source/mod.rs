@@ -10,12 +10,14 @@ pub mod kalshi_ws;
 pub mod kraken;
 pub mod massive;
 pub mod massive_ws;
+pub mod polymarket;
 pub mod source;
 pub use binance::Binance;
 pub use coinbase::Coinbase;
 pub use kalshi::Kalshi;
 pub use kraken::Kraken;
 pub use massive::Massive;
+pub use polymarket::Polymarket;
 pub use source::{for_venue, DataSource};
 
 use crate::core::event::Tick;
