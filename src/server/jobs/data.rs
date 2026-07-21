@@ -331,6 +331,13 @@ impl Job for ReconcileJob {
         let catalog = Catalog::new(&self.data_dir);
         let mut stored = catalog.read(venue, &symbol, tf).await?;
         stored.retain(|b| range.contains(b.ts_open));
+        // Capture the closed-bucket cutoff HERE, before the venue fetch — the same
+        // instant `stored` was snapshotted at. Capturing it after the round-trip
+        // would let a fetch that straddles a bucket boundary re-admit a bucket that
+        // closed *during* the fetch: `stored` (read pre-fetch) lacks it, so it
+        // would resurface as a spurious MissingLocal — the very false positive
+        // this guard removes.
+        let now = Utc::now();
 
         ctx.progress(0.4, "re-fetching from venue");
         let mut fresh = crate::plugins::ingress::data_source::for_venue(venue)?
@@ -344,7 +351,6 @@ impl Job for ReconcileJob {
         // spurious `MissingLocal` (a DATA.BAR_MISMATCH) on essentially every run.
         // A bar is closed iff its `ts_close` has passed — mirror the aggregator's
         // rule so both sides compare the identical set of closed buckets.
-        let now = Utc::now();
         fresh.retain(|b| is_reconcilable(b, &range, now));
 
         ctx.progress(0.9, "reconciling");
