@@ -238,13 +238,20 @@ mod tests {
     /// how a bad side and unparseable JSON are already refused.
     #[tokio::test]
     async fn a_corrupt_decimal_is_refused_not_coerced_to_zero() {
-        // Non-numeric, empty, and out-of-Decimal-range values on qty/price/fee.
+        // Non-numeric, empty, and out-of-Decimal-range values on qty/price/fee,
+        // and a corrupt to_qty on the reconciliation record (also fallible).
         let cases = [
             fill("Buy", "not-a-number", "100", "0"),
             fill("Buy", "", "100", "0"),
             fill("Buy", "1e40", "100", "0"), // overflows Decimal's range
             fill("Buy", "1", "xxx", "0"),
             fill("Sell", "1", "100", "garbage"),
+            Record::PositionAdjusted {
+                symbol: "BTC-USD".into(),
+                from_qty: "0".into(),
+                to_qty: "not-a-decimal".into(),
+                reason: "reconcile".into(),
+            },
         ];
         for record in cases {
             let log = log_with(&[record]).await;
