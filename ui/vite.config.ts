@@ -1,10 +1,23 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import { viteStaticCopy } from 'vite-plugin-static-copy'
 
 // Tauri expects a fixed dev-server port and leaves the console for its own logs.
 // https://v2.tauri.app/start/frontend/vite/
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    // SciChart 3D loads its WebAssembly at runtime. Serve the .wasm from the app
+    // root (dev + build) rather than a CDN so the desktop app works offline. As
+    // of SciChart v4 the .data file is embedded in the .wasm, so only the .wasm
+    // (plus the no-simd fallback) needs copying.
+    viteStaticCopy({
+      targets: [
+        { src: 'node_modules/scichart/_wasm/scichart3d.wasm', dest: '' },
+        { src: 'node_modules/scichart/_wasm/scichart3d-nosimd.wasm', dest: '' },
+      ],
+    }),
+  ],
   clearScreen: false,
   server: {
     port: 5173,

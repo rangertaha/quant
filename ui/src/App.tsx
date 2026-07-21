@@ -20,6 +20,7 @@ import {
 } from './lib/chartConfig'
 import type { ToolControlId } from './lib/drawToolRegistry'
 import { Chart } from './components/Chart'
+import { Chart3DView } from './components/Chart3DView'
 import { DrawStyleBar } from './components/tv/DrawStyleBar'
 import { TopToolbar } from './components/tv/TopToolbar'
 import { ToolRail } from './components/tv/ToolRail'
@@ -112,6 +113,8 @@ export default function App() {
   const [timeframe, setTimeframe] = useState<Timeframe>(boot.active.timeframe)
   const [venue, setVenue] = useState<Venue>(boot.active.venue)
   const [chartType, setChartType] = useState<ChartType>(boot.active.chartType)
+  // The active pane can switch to a SciChart 3D view (algorithmic x/y/z graphs).
+  const [chart3d, setChart3d] = useState(false)
   const [indicators, setIndicators] = useState<IndicatorConfig>(boot.active.indicators)
   const [tool, setTool] = useState<DrawTool>('cursor')
   const [selectedDrawing, setSelectedDrawing] = useState<string | null>(null)
@@ -464,7 +467,17 @@ export default function App() {
                     data={shownData}
                     hover={hover}
                   />
+                  <button
+                    className="chart-dim-toggle"
+                    onClick={() => setChart3d((v) => !v)}
+                    title={chart3d ? 'Switch to the 2D chart' : 'Switch to 3D algorithm graphs'}
+                  >
+                    {chart3d ? '2D' : '3D'}
+                  </button>
                   {bars.error && <div className="chart-err-banner">{bars.error.message}</div>}
+                  {chart3d ? (
+                    <Chart3DView bars={shownBars} />
+                  ) : (
                   <Chart
                     bars={shownBars}
                     chartType={chartType}
@@ -487,7 +500,8 @@ export default function App() {
                     goToTime={goToTime}
                     seriesKey={`${venue}:${symbol}:${timeframe}`}
                   />
-                  {selDrawing && (
+                  )}
+                  {selDrawing && !chart3d && (
                     <DrawStyleBar
                       drawing={selDrawing}
                       onChange={patchDrawing}
