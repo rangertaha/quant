@@ -80,6 +80,12 @@ pub struct PlotPoint {
 /// yet, so this bounds memory for a bot that plots and never drains.
 const MAX_PLOT_POINTS: usize = 50_000;
 
+/// Cap on the number of indicators one bot may declare. Each backs a
+/// `VecDeque::with_capacity(period)`, so the count — not just each period — must
+/// be bounded to keep total eager allocation sane. Generous: real strategies use
+/// a handful.
+const MAX_INDICATORS: usize = 64;
+
 /// A Rhai numeric argument as a finite `f64`: a float, or an int (a script
 /// literal `1` is a Rhai int), rejecting NaN/Inf.
 fn as_finite(d: &Dynamic) -> Option<f64> {
@@ -322,6 +328,17 @@ impl RhaiBot {
             .get("indicators")
             .and_then(|v| v.clone().try_cast::<Map>())
         {
+            // Bound the COUNT, not just each period. Each indicator backs a
+            // `VecDeque::with_capacity(period)`; the per-period clamp caps one at
+            // MAX_INDICATOR_PERIOD, but without a count cap a script could declare
+            // ~max_map_size (1024) indicators at the cap and force ~hundreds of MB
+            // of eager allocation. No real strategy needs more than a handful.
+            if decl.len() > MAX_INDICATORS {
+                return Err(Error::Other(anyhow::anyhow!(
+                    "VALIDATION.BAD_CONFIG: too many indicators ({}, max {MAX_INDICATORS})",
+                    decl.len()
+                )));
+            }
             for (key, value) in decl {
                 let spec: Map = value.try_cast().ok_or_else(|| {
                     Error::Other(anyhow::anyhow!(
@@ -332,14 +349,15 @@ impl RhaiBot {
                     .get("kind")
                     .and_then(|v| v.clone().into_string().ok())
                     .unwrap_or_default();
-                // Clamp to a sane maximum: a period backs
+                // Clamp the period to the shared cap: it backs
                 // `VecDeque::with_capacity(period)`, so an absurd `sma(4000000000)`
                 // in a script would abort the process on a failed allocation.
                 let period = spec
                     .get("period")
                     .and_then(|v| v.as_int().ok())
                     .unwrap_or(0)
-                    .clamp(1, 100_000) as usize;
+                    .clamp(1, crate::data::indicators::MAX_INDICATOR_PERIOD as i64)
+                    as usize;
                 indicators.insert(key.to_string(), IndicatorSpec { kind, period });
             }
         }
@@ -968,6 +986,35 @@ mod tests {
             fn on_bar(ctx) { 0.0 }
         "#;
         assert!(RhaiBot::compile("t", bad).is_err());
+    }
+
+    /// The indicator COUNT is capped, not just each period — otherwise a script
+    /// could declare ~max_map_size indicators at the period cap and force hundreds
+    /// of MB of eager `VecDeque::with_capacity` allocation. Exactly the cap
+    /// compiles; one over is rejected before any allocation.
+    #[test]
+    fn too_many_indicators_are_rejected_at_compile() {
+        let script = |n: usize| {
+            let entries = (0..n)
+                .map(|i| format!("i{i}: sma(2)"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "fn config() {{ #{{ instrument: \"BTC-USD\", timeframe: \"1h\", \
+                 indicators: #{{ {entries} }} }} }}\n fn on_bar(ctx) {{ 0.0 }}"
+            )
+        };
+        assert!(
+            RhaiBot::compile("t", &script(MAX_INDICATORS)).is_ok(),
+            "exactly the cap compiles"
+        );
+        match RhaiBot::compile("t", &script(MAX_INDICATORS + 1)) {
+            Err(e) => assert!(
+                e.to_string().contains("too many indicators"),
+                "names the limit: {e}"
+            ),
+            Ok(_) => panic!("one over the cap must be rejected"),
+        }
     }
 
     #[test]
