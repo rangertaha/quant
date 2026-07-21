@@ -29,7 +29,19 @@ pub async fn stream_trades(symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()
         ))
     })?;
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(WS_URL)
+    stream_trades_at(WS_URL, &key, symbol, tx).await
+}
+
+/// [`stream_trades`] against an explicit URL and key — the seam a test points at
+/// an in-process server, without touching the process environment. The public
+/// entry reads `MASSIVE_API_KEY` and passes the hardcoded [`WS_URL`].
+async fn stream_trades_at(
+    url: &str,
+    key: &str,
+    symbol: &Symbol,
+    tx: mpsc::Sender<Tick>,
+) -> Result<()> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(url)
         .await
         .map_err(|e| Error::VenueUnavailable(format!("websocket connect: {e}")))?;
 
@@ -162,5 +174,158 @@ mod tests {
         let tick = parse_xt(&v, &sym()).unwrap();
         assert_eq!(tick.symbol, sym());
         assert_eq!(tick.ts.timestamp_millis(), 1_704_067_200_500);
+    }
+
+    // -- live socket: stream_trades_at ----------------------------------------
+    //
+    // A throwaway in-process server exercises the streaming loop the pure
+    // `parse_xt` tests cannot reach: the auth + subscribe handshake, walking each
+    // array frame for `XT` events into `tx`, and the two ways a connection ends —
+    // receiver-gone (clean stop) vs stream-closed (reconnect-worthy Err).
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc as test_mpsc;
+    use tokio_tungstenite::accept_async;
+
+    /// The loop sends `auth` with the key then `subscribe` to `XT.<ticker>`,
+    /// walks an array frame (a status event is skipped, an `XT` event becomes a
+    /// tick on `tx`), and ends with `Ok(())` on a clean close.
+    #[tokio::test]
+    async fn stream_trades_at_auths_subscribes_and_delivers_a_tick() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (frames_tx, frames_rx) = tokio::sync::oneshot::channel::<(String, String)>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let auth = match ws.next().await {
+                Some(Ok(Message::Text(t))) => t.to_string(),
+                other => panic!("expected auth text frame, got {other:?}"),
+            };
+            let sub = match ws.next().await {
+                Some(Ok(Message::Text(t))) => t.to_string(),
+                other => panic!("expected subscribe text frame, got {other:?}"),
+            };
+            let _ = frames_tx.send((auth, sub));
+            // One array frame carrying a status event (ignored) and a trade.
+            ws.send(Message::Text(
+                r#"[{"ev":"status","status":"auth_success"},
+                    {"ev":"XT","pair":"X:BTCUSD","p":42000.5,"s":0.01,"t":1704067200000,"x":1}]"#
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .ok();
+            ws.close(None).await.ok();
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let result = stream_trades_at(&format!("ws://{addr}"), "test-key", &sym(), tx).await;
+
+        let (auth, sub) = frames_rx.await.unwrap();
+        let auth: serde_json::Value = serde_json::from_str(&auth).unwrap();
+        assert_eq!(auth["action"], "auth");
+        assert_eq!(auth["params"], "test-key");
+        let sub: serde_json::Value = serde_json::from_str(&sub).unwrap();
+        assert_eq!(sub["action"], "subscribe");
+        assert_eq!(sub["params"], format!("XT.{}", to_massive_ticker(&sym())));
+
+        let tick = rx.recv().await.expect("one tick made it through");
+        assert_eq!(tick.price, Price(dec!(42000.5)));
+        assert_eq!(tick.size, Quantity(dec!(0.01)));
+        assert!(result.is_ok(), "a clean close ends the loop with Ok(())");
+    }
+
+    /// A connection reset without a close handshake surfaces as a named
+    /// `VenueUnavailable` stream error — the reconnect-worthy path.
+    #[tokio::test]
+    async fn stream_trades_at_reports_a_reset_as_a_stream_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // auth
+            let _ = ws.next().await; // subscribe
+            ws.send(Message::Text(
+                r#"[{"ev":"XT","p":1,"s":1,"t":1704067200000}]"#.to_string().into(),
+            ))
+            .await
+            .ok();
+            drop(ws); // no close handshake → the client sees a reset
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let result = stream_trades_at(&format!("ws://{addr}"), "k", &sym(), tx).await;
+        rx.recv().await.expect("the tick before the reset arrives");
+        match result {
+            Err(Error::VenueUnavailable(msg)) => {
+                assert!(msg.contains("stream"), "names the stream stage: {msg}")
+            }
+            other => panic!("expected a stream error, got {other:?}"),
+        }
+    }
+
+    /// A failed send (receiver dropped) stops the loop cleanly with `Ok(())`
+    /// rather than reconnecting forever — the shutdown path.
+    #[tokio::test]
+    async fn stream_trades_at_stops_cleanly_when_the_receiver_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // auth
+            let _ = ws.next().await; // subscribe
+            ws.send(Message::Text(
+                r#"[{"ev":"XT","p":1,"s":1,"t":1704067200000}]"#.to_string().into(),
+            ))
+            .await
+            .ok();
+            let _ = ws.next().await;
+        });
+
+        let (tx, rx) = test_mpsc::channel(4);
+        drop(rx);
+        let result = stream_trades_at(&format!("ws://{addr}"), "k", &sym(), tx).await;
+        assert!(result.is_ok(), "a dropped receiver is a clean stop, not an error");
+    }
+
+    /// A non-array frame (and a binary frame) on the socket is skipped rather
+    /// than crashing the loop; the loop keeps draining and still ends on close.
+    #[tokio::test]
+    async fn stream_trades_at_skips_non_array_and_binary_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // auth
+            let _ = ws.next().await; // subscribe
+            ws.send(Message::Binary(vec![1, 2].into())).await.ok();
+            // Polygon sometimes sends a bare object on connect, not an array.
+            ws.send(Message::Text(
+                r#"{"status":"connected"}"#.to_string().into(),
+            ))
+            .await
+            .ok();
+            ws.close(None).await.ok();
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let result = stream_trades_at(&format!("ws://{addr}"), "k", &sym(), tx).await;
+        assert!(rx.try_recv().is_err(), "no tick from control frames");
+        assert!(result.is_ok(), "a clean close ends the loop with Ok(())");
+    }
+
+    /// A connection that cannot be established is a named `VenueUnavailable`.
+    #[tokio::test]
+    async fn stream_trades_at_reports_a_connect_failure() {
+        let (tx, _rx) = test_mpsc::channel::<Tick>(1);
+        match stream_trades_at("ws://127.0.0.1:1", "k", &sym(), tx).await {
+            Err(Error::VenueUnavailable(msg)) => {
+                assert!(msg.contains("connect"), "names the connect stage: {msg}")
+            }
+            other => panic!("expected a connect failure, got {other:?}"),
+        }
     }
 }

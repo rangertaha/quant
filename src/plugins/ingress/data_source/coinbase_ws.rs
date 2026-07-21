@@ -21,7 +21,13 @@ const WS_URL: &str = "wss://ws-feed.exchange.coinbase.com";
 /// messages for slow receivers, and drop-on-lag is scheduler-dependent —
 /// nondeterminism upstream of a core whose whole value is determinism.
 pub async fn stream_trades(symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(WS_URL)
+    stream_trades_at(WS_URL, symbol, tx).await
+}
+
+/// [`stream_trades`] against an explicit URL — the seam a test points at an
+/// in-process server. The public entry passes the hardcoded [`WS_URL`].
+async fn stream_trades_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(url)
         .await
         .map_err(|e| Error::VenueUnavailable(format!("websocket connect: {e}")))?;
 
@@ -54,7 +60,13 @@ pub async fn stream_trades(symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()
 /// Subscribe to the L1 quote feed (the `ticker` channel), forwarding best
 /// bid/ask into `tx`. Same `mpsc`/determinism rationale as [`stream_trades`].
 pub async fn stream_quotes(symbol: &Symbol, tx: mpsc::Sender<Quote>) -> Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(WS_URL)
+    stream_quotes_at(WS_URL, symbol, tx).await
+}
+
+/// [`stream_quotes`] against an explicit URL — the seam a test points at an
+/// in-process server. The public entry passes the hardcoded [`WS_URL`].
+async fn stream_quotes_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<Quote>) -> Result<()> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(url)
         .await
         .map_err(|e| Error::VenueUnavailable(format!("websocket connect: {e}")))?;
 
@@ -316,5 +328,178 @@ mod tests {
         .unwrap();
         let tick = parse_match(&v, &sym()).unwrap();
         assert_eq!(tick.symbol, sym());
+    }
+
+    // -- live socket: stream_trades_at / stream_quotes_at ---------------------
+    //
+    // A throwaway in-process websocket server exercises the streaming loops the
+    // pure parser tests cannot reach: connecting, sending the documented
+    // subscribe frame, draining frames into `tx`, and the two ways a connection
+    // ends — receiver-gone (clean stop) vs stream-closed (reconnect-worthy Err).
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc as test_mpsc;
+    use tokio_tungstenite::accept_async;
+
+    /// The trade loop: the subscribe frame names the `matches` channel and the
+    /// product, a `match` frame becomes a tick on `tx`, and a clean server close
+    /// ends the loop with `Ok(())`.
+    #[tokio::test]
+    async fn stream_trades_at_subscribes_and_delivers_a_tick() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(t))) = ws.next().await {
+                let _ = got_tx.send(t.to_string());
+            }
+            // A binary frame is not a trade — it must be skipped, not parsed.
+            ws.send(Message::Binary(vec![1, 2, 3].into())).await.ok();
+            ws.send(
+                Message::Text(
+                    r#"{"type":"match","price":"42000.50","size":"0.01",
+                        "time":"2024-01-01T14:00:00Z","product_id":"BTC-USD"}"#
+                        .to_string()
+                        .into(),
+                ),
+            )
+            .await
+            .ok();
+            ws.close(None).await.ok();
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let result = stream_trades_at(&format!("ws://{addr}"), &sym(), tx).await;
+
+        let frame: serde_json::Value = serde_json::from_str(&got_rx.await.unwrap()).unwrap();
+        assert_eq!(frame["type"], "subscribe");
+        assert_eq!(frame["product_ids"][0], "BTC-USD");
+        assert_eq!(frame["channels"][0], "matches");
+
+        let tick = rx.recv().await.expect("one tick made it through");
+        assert_eq!(tick.price, Price(dec!(42000.50)));
+        assert_eq!(tick.size, Quantity(dec!(0.01)));
+        assert!(result.is_ok(), "a clean close ends the loop with Ok(())");
+    }
+
+    /// A connection reset without a close handshake surfaces as a named
+    /// `VenueUnavailable` stream error — the reconnect-worthy path the caller
+    /// retries on.
+    #[tokio::test]
+    async fn stream_trades_at_reports_a_reset_as_a_stream_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // subscribe
+            ws.send(Message::Text(
+                r#"{"type":"match","price":"1","size":"1","time":"2024-01-01T00:00:00Z"}"#
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .ok();
+            // Drop the socket without a close handshake → the client sees a reset.
+            drop(ws);
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let result = stream_trades_at(&format!("ws://{addr}"), &sym(), tx).await;
+        rx.recv().await.expect("the tick before the reset arrives");
+        match result {
+            Err(Error::VenueUnavailable(msg)) => {
+                assert!(msg.contains("stream"), "names the stream stage: {msg}")
+            }
+            other => panic!("expected a stream error, got {other:?}"),
+        }
+    }
+
+    /// The quote loop: the subscribe frame names the `ticker` channel and a
+    /// `ticker` frame becomes an L1 quote on `tx`. A subscription-ack frame on
+    /// the same socket is ignored rather than parsed into a bogus quote.
+    #[tokio::test]
+    async fn stream_quotes_at_subscribes_and_delivers_a_quote() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(t))) = ws.next().await {
+                let _ = got_tx.send(t.to_string());
+            }
+            // A subscription ack is control chatter — dropped, not turned into a quote.
+            ws.send(Message::Text(
+                r#"{"type":"subscriptions","channels":[]}"#.to_string().into(),
+            ))
+            .await
+            .ok();
+            ws.send(
+                Message::Text(
+                    r#"{"type":"ticker","product_id":"BTC-USD",
+                        "best_bid":"42000.10","best_bid_size":"1.25",
+                        "best_ask":"42000.90","best_ask_size":"0.80",
+                        "time":"2024-01-01T14:00:00Z"}"#
+                        .to_string()
+                        .into(),
+                ),
+            )
+            .await
+            .ok();
+            ws.close(None).await.ok();
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let _ = stream_quotes_at(&format!("ws://{addr}"), &sym(), tx).await;
+
+        let frame: serde_json::Value = serde_json::from_str(&got_rx.await.unwrap()).unwrap();
+        assert_eq!(frame["type"], "subscribe");
+        assert_eq!(frame["channels"][0], "ticker");
+
+        let q = rx.recv().await.expect("one quote made it through");
+        assert_eq!(q.bid, Price(dec!(42000.10)));
+        assert_eq!(q.ask, Price(dec!(42000.90)));
+        assert_eq!(q.mid(), Price(dec!(42000.50)));
+    }
+
+    /// A failed send (receiver dropped) stops the trade loop cleanly with
+    /// `Ok(())` rather than reconnecting forever — the shutdown path.
+    #[tokio::test]
+    async fn stream_trades_at_stops_cleanly_when_the_receiver_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // subscribe frame
+            ws.send(Message::Text(
+                r#"{"type":"match","price":"1","size":"1","time":"2024-01-01T00:00:00Z"}"#
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .ok();
+            // Keep the socket open; the client should stop on its own.
+            let _ = ws.next().await;
+        });
+
+        let (tx, rx) = test_mpsc::channel(4);
+        drop(rx); // receiver gone before the tick arrives
+        let result = stream_trades_at(&format!("ws://{addr}"), &sym(), tx).await;
+        assert!(result.is_ok(), "a dropped receiver is a clean stop, not an error");
+    }
+
+    /// A connection that cannot be established is a named `VenueUnavailable`.
+    #[tokio::test]
+    async fn stream_trades_at_reports_a_connect_failure() {
+        let (tx, _rx) = test_mpsc::channel::<Tick>(1);
+        match stream_trades_at("ws://127.0.0.1:1", &sym(), tx).await {
+            Err(Error::VenueUnavailable(msg)) => {
+                assert!(msg.contains("connect"), "names the connect stage: {msg}")
+            }
+            other => panic!("expected a connect failure, got {other:?}"),
+        }
     }
 }
