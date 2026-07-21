@@ -1,0 +1,278 @@
+//! Kalshi live order book: maintain and normalize the yes/no book.
+//!
+//! Kalshi quotes a binary contract as two sides in **cents** (1..99):
+//! - a **`yes`** resting order at `c`¢ is a bid to buy YES at probability
+//!   `c/100`;
+//! - a **`no`** resting order at `c`¢ is a bid to buy NO at `c/100` — which is
+//!   the same as an **offer to sell YES at `(100−c)/100`**.
+//!
+//! So the natural, venue-neutral view is a single YES book in probability space:
+//! `yes` levels become **bids**, `no` levels become **asks** at `1 − price`.
+//! [`KalshiBook`] maintains the raw cents book from a snapshot + deltas and
+//! produces a normalized [`BookSnapshot`]/[`Quote`]. That normalization is the
+//! whole point of a book-first adapter, and it is fully unit-tested here; the
+//! websocket loop itself is not (like the other `_ws` adapters).
+//!
+//! Wire format (Kalshi trade-api v2 websocket):
+//! - `orderbook_snapshot` → `msg.{market_ticker, yes:[[cents,size]], no:[[…]]}`
+//! - `orderbook_delta`     → `msg.{market_ticker, price, delta, side}`
+//!
+//! **Auth:** Kalshi's websocket requires authentication; wiring the signed
+//! headers is a follow-up (the book/normalization logic below is independent of
+//! it). See docs/planning/prediction-markets.md.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+
+use crate::core::{BookSnapshot, Level, Price, Quantity, Quote, Symbol};
+
+/// A maintained Kalshi order book for one market, in raw cents.
+///
+/// `yes`/`no` map a price in cents (1..99) to the total resting size there. The
+/// book is folded from an `orderbook_snapshot` then `orderbook_delta`s.
+#[derive(Debug, Clone)]
+pub struct KalshiBook {
+    symbol: Symbol,
+    yes: BTreeMap<u8, Decimal>,
+    no: BTreeMap<u8, Decimal>,
+    ts: DateTime<Utc>,
+}
+
+/// Which side a Kalshi level/delta is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KalshiSide {
+    Yes,
+    No,
+}
+
+fn cents_to_prob(cents: u8) -> Price {
+    // 60¢ -> 0.60. Cents are 1..99, so this is always a valid probability.
+    Price(Decimal::new(cents as i64, 2))
+}
+
+impl KalshiBook {
+    pub fn new(symbol: Symbol) -> Self {
+        KalshiBook {
+            symbol,
+            yes: BTreeMap::new(),
+            no: BTreeMap::new(),
+            ts: DateTime::<Utc>::MIN_UTC,
+        }
+    }
+
+    /// Replace the book from a snapshot's `(cents, size)` levels.
+    pub fn apply_snapshot(
+        &mut self,
+        yes: &[(u8, Decimal)],
+        no: &[(u8, Decimal)],
+        ts: DateTime<Utc>,
+    ) {
+        self.yes = yes.iter().copied().filter(|(_, s)| *s > Decimal::ZERO).collect();
+        self.no = no.iter().copied().filter(|(_, s)| *s > Decimal::ZERO).collect();
+        self.ts = ts;
+    }
+
+    fn apply_delta(&mut self, side: KalshiSide, cents: u8, delta: Decimal, ts: DateTime<Utc>) {
+        let book = match side {
+            KalshiSide::Yes => &mut self.yes,
+            KalshiSide::No => &mut self.no,
+        };
+        let entry = book.entry(cents).or_insert(Decimal::ZERO);
+        *entry += delta;
+        // A level that reaches zero (or below, defensively) leaves the book.
+        if *entry <= Decimal::ZERO {
+            book.remove(&cents);
+        }
+        self.ts = ts;
+    }
+
+    /// The normalized YES book: `yes` levels as bids, `no` levels as asks at
+    /// `1 − price`, each side best-first.
+    pub fn snapshot(&self) -> BookSnapshot {
+        // Bids: highest yes cents first.
+        let bids: Vec<Level> = self
+            .yes
+            .iter()
+            .rev()
+            .map(|(&c, &sz)| Level { price: cents_to_prob(c), size: Quantity(sz) })
+            .collect();
+        // Asks: a no at c¢ is an ask at (100−c)¢. Highest no cents = lowest ask
+        // = best ask, so iterate no high-to-low to get asks ascending.
+        let asks: Vec<Level> = self
+            .no
+            .iter()
+            .rev()
+            .map(|(&c, &sz)| Level { price: cents_to_prob(100 - c), size: Quantity(sz) })
+            .collect();
+        BookSnapshot { ts: self.ts, symbol: self.symbol.clone(), bids, asks }
+    }
+
+    /// Top of book as an L1 [`Quote`], or `None` if either side is empty.
+    pub fn quote(&self) -> Option<Quote> {
+        self.snapshot().to_quote()
+    }
+}
+
+/// Parse an `orderbook_snapshot`/`orderbook_delta` message into the book,
+/// returning `true` if it applied (matched the type and this market). Unknown
+/// or malformed messages are ignored.
+pub fn apply_message(book: &mut KalshiBook, v: &serde_json::Value, ts: DateTime<Utc>) -> bool {
+    let Some(kind) = v.get("type").and_then(|t| t.as_str()) else {
+        return false;
+    };
+    let Some(msg) = v.get("msg") else { return false };
+
+    match kind {
+        "orderbook_snapshot" => {
+            let yes = parse_levels(msg.get("yes"));
+            let no = parse_levels(msg.get("no"));
+            book.apply_snapshot(&yes, &no, ts);
+            true
+        }
+        "orderbook_delta" => {
+            let (Some(cents), Some(delta), Some(side)) = (
+                msg.get("price").and_then(|p| p.as_u64()),
+                msg.get("delta").and_then(|d| d.as_i64()),
+                msg.get("side").and_then(|s| s.as_str()),
+            ) else {
+                return false;
+            };
+            let side = match side {
+                "yes" => KalshiSide::Yes,
+                "no" => KalshiSide::No,
+                _ => return false,
+            };
+            if !(1..=99).contains(&cents) {
+                return false;
+            }
+            book.apply_delta(side, cents as u8, Decimal::from(delta), ts);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Parse a `[[cents, size], …]` array into `(u8, Decimal)` levels, dropping any
+/// malformed entry.
+fn parse_levels(v: Option<&serde_json::Value>) -> Vec<(u8, Decimal)> {
+    let Some(arr) = v.and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|lvl| {
+            let pair = lvl.as_array()?;
+            let cents = pair.first()?.as_u64()?;
+            let size = pair.get(1)?.as_i64()?;
+            if !(1..=99).contains(&cents) {
+                return None;
+            }
+            Some((cents as u8, Decimal::from(size)))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn ticker() -> Symbol {
+        Symbol::new("INXD-23DEC29-B5000").unwrap()
+    }
+    fn ts() -> DateTime<Utc> {
+        Utc.timestamp_opt(1_704_117_600, 0).unwrap()
+    }
+    use chrono::TimeZone;
+
+    #[test]
+    fn yes_becomes_bids_and_no_becomes_asks_at_one_minus_price() {
+        let mut b = KalshiBook::new(ticker());
+        // yes buyers at 60¢ (100) and 59¢ (50); no buyers at 30¢ (80) and 25¢ (40).
+        b.apply_snapshot(
+            &[(60, dec!(100)), (59, dec!(50))],
+            &[(30, dec!(80)), (25, dec!(40))],
+            ts(),
+        );
+        let s = b.snapshot();
+        // Bids best-first: 0.60 then 0.59.
+        assert_eq!(s.bids[0].price, Price(dec!(0.60)));
+        assert_eq!(s.bids[0].size, Quantity(dec!(100)));
+        assert_eq!(s.bids[1].price, Price(dec!(0.59)));
+        // Asks best-first: no 30¢ -> ask 0.70, no 25¢ -> ask 0.75.
+        assert_eq!(s.asks[0].price, Price(dec!(0.70)));
+        assert_eq!(s.asks[0].size, Quantity(dec!(80)));
+        assert_eq!(s.asks[1].price, Price(dec!(0.75)));
+    }
+
+    #[test]
+    fn top_of_book_quote_is_probability_space() {
+        let mut b = KalshiBook::new(ticker());
+        b.apply_snapshot(&[(60, dec!(100))], &[(30, dec!(80))], ts());
+        let q = b.quote().unwrap();
+        assert_eq!(q.bid, Price(dec!(0.60)));
+        assert_eq!(q.ask, Price(dec!(0.70)));
+        assert_eq!(q.mid(), Price(dec!(0.65)));
+        assert_eq!(q.spread(), Price(dec!(0.10)));
+        assert!(!q.is_crossed());
+    }
+
+    #[test]
+    fn a_delta_adds_changes_and_removes_a_level() {
+        let mut b = KalshiBook::new(ticker());
+        b.apply_snapshot(&[(60, dec!(100))], &[(30, dec!(80))], ts());
+        // Add size at a new yes level.
+        b.apply_delta(KalshiSide::Yes, 61, dec!(20), ts());
+        assert_eq!(b.snapshot().bids[0].price, Price(dec!(0.61)));
+        // Reduce the 60¢ level partially.
+        b.apply_delta(KalshiSide::Yes, 60, dec!(-30), ts());
+        let sixty = b.snapshot().bids.iter().find(|l| l.price == Price(dec!(0.60))).cloned();
+        assert_eq!(sixty.unwrap().size, Quantity(dec!(70)));
+        // Remove it entirely (delta drives it to zero).
+        b.apply_delta(KalshiSide::Yes, 60, dec!(-70), ts());
+        assert!(b.snapshot().bids.iter().all(|l| l.price != Price(dec!(0.60))));
+    }
+
+    #[test]
+    fn parses_a_snapshot_then_a_delta_from_json() {
+        let mut b = KalshiBook::new(ticker());
+        let snap: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,
+                "msg":{"market_ticker":"INXD-23DEC29-B5000",
+                       "yes":[[60,100],[59,50]],"no":[[30,80]]}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &snap, ts()));
+        assert_eq!(b.quote().unwrap().bid, Price(dec!(0.60)));
+
+        let delta: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","price":61,"delta":25,"side":"yes"}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &delta, ts()));
+        assert_eq!(b.quote().unwrap().bid, Price(dec!(0.61)), "new best bid");
+    }
+
+    #[test]
+    fn unknown_and_malformed_messages_are_ignored() {
+        let mut b = KalshiBook::new(ticker());
+        for text in [
+            r#"{"type":"subscribed","msg":{}}"#,
+            r#"{"type":"orderbook_delta","msg":{"price":60,"delta":1}}"#, // no side
+            r#"{"type":"orderbook_delta","msg":{"price":150,"delta":1,"side":"yes"}}"#, // out of range
+            r#"{"nonsense":true}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert!(!apply_message(&mut b, &v, ts()), "should ignore: {text}");
+        }
+    }
+
+    #[test]
+    fn a_one_sided_book_has_no_quote() {
+        let mut b = KalshiBook::new(ticker());
+        b.apply_snapshot(&[(60, dec!(100))], &[], ts());
+        assert!(b.quote().is_none(), "no asks -> no quote");
+    }
+}

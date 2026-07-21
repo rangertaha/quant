@@ -53,11 +53,14 @@ to add prediction markets is the event/outcome book, not another candle source.
 1. **Vocabulary (built)** — `Venue` variants + parsing + `is_prediction_market`;
    `AssetClass::PredictionMarket`; `for_venue` returns a clear error until an
    adapter exists. Additive, behavior-preserving.
-2. **First adapter (Kalshi, recommended)** — cleanest public REST/WS API; a
-   read-only `DataSource`/market-data adapter (books/trades), symbology
-   translation, 0..1 pricing. Kalshi first because it is centralized and
-   key-authenticated (no wallet/chain), so it isolates the prediction-market
-   modelling from on-chain concerns.
+2. **Kalshi book engine (built) — book-first.** `Kalshi` `DataSource`
+   (`data_source/kalshi.rs`) advertises L1/L2 and refuses candles.
+   `KalshiBook` (`data_source/kalshi_ws.rs`) folds an `orderbook_snapshot` +
+   `orderbook_delta`s and **normalizes** Kalshi's cents `yes`/`no` book into a
+   venue-neutral YES book in probability space — `yes` → bids, `no` → asks at
+   `1 − price` — emitting `BookSnapshot`/`Quote`. Fully unit-tested.
+   **Pending:** the live websocket loop (Kalshi's WS needs signed auth — the
+   book/normalization logic is independent of it), and candle history.
 3. **Polymarket US + International** — the CLOB adapters; on-chain settlement,
    USDC, wallet signing (shares infra with the [DEX backlog]).
 4. **Execution** — a `Broker` per venue (place/cancel), net position + risk for

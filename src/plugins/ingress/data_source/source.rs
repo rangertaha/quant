@@ -94,12 +94,13 @@ pub fn for_venue(venue: Venue) -> Result<Box<dyn DataSource>> {
         Venue::Kraken => Ok(Box::new(super::Kraken::new())),
         Venue::Binance => Ok(Box::new(super::Binance::new())),
         Venue::Massive => Ok(Box::new(super::Massive::new())),
-        Venue::Kalshi | Venue::PolymarketUs | Venue::PolymarketIntl => {
-            Err(Error::VenueUnavailable(format!(
-                "{venue}: prediction-market data adapter is not built yet \
-                 (see docs/planning/prediction-markets.md)"
-            )))
-        }
+        // Book-first: Kalshi serves L1/L2 via the websocket book feed, not
+        // candles — `candles` on it returns a clear error.
+        Venue::Kalshi => Ok(Box::new(super::Kalshi::new())),
+        Venue::PolymarketUs | Venue::PolymarketIntl => Err(Error::VenueUnavailable(format!(
+            "{venue}: prediction-market data adapter is not built yet \
+             (see docs/planning/prediction-markets.md)"
+        ))),
     }
 }
 
@@ -113,10 +114,12 @@ mod tests {
         assert_eq!(for_venue(Venue::Kraken).unwrap().venue(), Venue::Kraken);
     }
 
-    /// A named-but-unbuilt venue is a clear error, not a fake adapter.
+    /// Kalshi has a (book-first) adapter; Polymarket does not yet — and an
+    /// unbuilt venue is a clear error, not a fake adapter.
     #[test]
-    fn a_prediction_market_venue_has_no_adapter_yet() {
-        for v in [Venue::Kalshi, Venue::PolymarketUs, Venue::PolymarketIntl] {
+    fn kalshi_has_an_adapter_but_polymarket_does_not_yet() {
+        assert_eq!(for_venue(Venue::Kalshi).unwrap().venue(), Venue::Kalshi);
+        for v in [Venue::PolymarketUs, Venue::PolymarketIntl] {
             match for_venue(v) {
                 Err(e) => {
                     assert_eq!(e.code(), "VENUE.UNAVAILABLE");
