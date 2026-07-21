@@ -1,8 +1,9 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { QuantClient } from './lib/api'
-import { loadConnection, saveConnection, type Connection } from './lib/settings'
+import type { Connection } from './lib/settings'
 import { toggleFullscreen } from './lib/fullscreen'
+import { useAuth } from './components/providers/AuthProvider'
 import { usePolling } from './lib/usePolling'
 import { useQuotes } from './lib/useQuotes'
 import { useEventStream } from './lib/useEventStream'
@@ -96,7 +97,8 @@ function bootLayout(): { doc: LayoutDoc; active: PaneState } {
 
 export default function App() {
   const boot = bootLayout()
-  const [connection, setConnection] = useState<Connection>(loadConnection)
+  const auth = useAuth()
+  const { connection } = auth
   const [modal, setModal] = useState<
     'settings' | 'search' | 'indicators' | 'command' | 'chartSettings' | null
   >(null)
@@ -360,8 +362,7 @@ export default function App() {
   }, [])
 
   const saveConn = (c: Connection) => {
-    saveConnection(c)
-    setConnection(loadConnection())
+    void auth.login(c)
   }
 
   const bars = usePolling(() => client.bars(symbol, timeframe, venue, from), 15_000, [
@@ -660,6 +661,10 @@ export default function App() {
           onSave={saveConn}
           theme={theme}
           onClose={() => setModal(null)}
+          authStatus={auth.status}
+          authError={auth.error}
+          onLogout={auth.logout}
+          onReset={auth.reset}
         />
       )}
       {modal === 'command' && <CommandPalette ctx={cmdCtx} onClose={() => setModal(null)} />}

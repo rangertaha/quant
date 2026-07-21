@@ -11,11 +11,27 @@ interface Props {
   onSave: (c: Connection) => void
   theme: ThemeControls
   onClose: () => void
+  /** Verified auth state from the AuthProvider, shown beside the form. */
+  authStatus: 'unauthenticated' | 'checking' | 'authenticated' | 'error'
+  authError: string | null
+  /** Drop the token (public-data mode). */
+  onLogout: () => void
+  /** Reset the connection to defaults. */
+  onReset: () => void
 }
 
 type Tab = 'connection' | 'appearance' | 'plugins' | 'secrets'
 
-export function SettingsModal({ connection, onSave, theme, onClose }: Props) {
+export function SettingsModal({
+  connection,
+  onSave,
+  theme,
+  onClose,
+  authStatus,
+  authError,
+  onLogout,
+  onReset,
+}: Props) {
   const [tab, setTab] = useState<Tab>('connection')
   const [draft, setDraft] = useState<Connection>(connection)
   const [testMsg, setTestMsg] = useState<string>()
@@ -81,9 +97,42 @@ export function SettingsModal({ connection, onSave, theme, onClose }: Props) {
                   onChange={(e) => setDraft({ ...draft, token: e.target.value })}
                 />
               </label>
+              <div className="conn-auth-status">
+                {authStatus === 'authenticated' && <span className="auth-ok">● Signed in — token verified</span>}
+                {authStatus === 'checking' && <span className="auth-checking">● Verifying token…</span>}
+                {authStatus === 'unauthenticated' && (
+                  <span className="auth-none">○ No token — public market data only</span>
+                )}
+                {authStatus === 'error' && (
+                  <span className="auth-err" title={authError ?? undefined}>
+                    ● Token rejected{authError ? ` — ${authError}` : ''}
+                  </span>
+                )}
+              </div>
               <div className="conn-actions">
                 <button className="btn" onClick={test}>
                   Test connection
+                </button>
+                <button
+                  className="btn"
+                  disabled={!connection.token}
+                  title="Drop the token and continue with public data"
+                  onClick={() => {
+                    onLogout()
+                    setDraft((d) => ({ ...d, token: '' }))
+                  }}
+                >
+                  Log out
+                </button>
+                <button
+                  className="btn"
+                  title="Reset server URL and token to defaults"
+                  onClick={() => {
+                    onReset()
+                    onClose()
+                  }}
+                >
+                  Reset
                 </button>
                 <button
                   className="btn primary"
@@ -92,7 +141,7 @@ export function SettingsModal({ connection, onSave, theme, onClose }: Props) {
                     onClose()
                   }}
                 >
-                  Save
+                  Save &amp; sign in
                 </button>
               </div>
               {testMsg && <div className="test-msg">{testMsg}</div>}
