@@ -40,8 +40,6 @@ use crate::core::{BookSnapshot, Error, Level, MarketData, Price, Quantity, Quote
 /// host has changed across Kalshi API generations — an operator can point it at
 /// the current one without a rebuild).
 const WS_URL: &str = "wss://api.elections.kalshi.com/trade-api/ws/v2";
-/// The path signed for the websocket upgrade (must match the URL's path).
-const WS_PATH: &str = "/trade-api/ws/v2";
 
 /// A maintained Kalshi order book for one market, in raw cents.
 ///
@@ -164,9 +162,14 @@ async fn stream_book_at(
     let mut request = url
         .into_client_request()
         .map_err(|e| Error::VenueUnavailable(format!("kalshi ws request: {e}")))?;
+    // Sign the path the handshake ACTUALLY uses, derived from the (possibly
+    // `KALSHI_WS_URL`-overridden) URL — signing a hardcoded path would produce a
+    // signature over the wrong path and a rejected upgrade if the override's path
+    // differs. For the default endpoint this is `/trade-api/ws/v2`, unchanged.
+    let signed_path = request.uri().path().to_string();
     {
         let headers = request.headers_mut();
-        for (name, value) in creds.headers(ts, "GET", WS_PATH)? {
+        for (name, value) in creds.headers(ts, "GET", &signed_path)? {
             let value = HeaderValue::from_str(&value)
                 .map_err(|e| Error::Other(anyhow::anyhow!("kalshi auth header: {e}")))?;
             headers.insert(name, value);
