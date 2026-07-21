@@ -153,7 +153,7 @@ mod tests {
     fn a_zero_target_while_long_sells_everything() {
         let mut p = Portfolio::new(dec!(0));
         p.seed_position(sym(), dec!(100), dec!(100));
-        p.cash = dec!(0);
+        p.set_cash(dec!(0));
 
         let order = sizer()
             .plan(Venue::Coinbase, &sym(), 0.0, Price(dec!(100)), &p)
@@ -166,7 +166,7 @@ mod tests {
     fn already_at_target_produces_no_order() {
         let mut p = Portfolio::new(dec!(0));
         p.seed_position(sym(), dec!(100), dec!(0));
-        p.cash = dec!(0);
+        p.set_cash(dec!(0));
         assert!(sizer()
             .plan(Venue::Coinbase, &sym(), 1.0, Price(dec!(100)), &p)
             .is_none());
@@ -177,7 +177,7 @@ mod tests {
     fn a_delta_inside_the_deadband_is_dropped() {
         let mut p = Portfolio::new(dec!(0));
         p.seed_position(sym(), dec!(99.9), dec!(0)); // 0.1% away from a full target
-        p.cash = dec!(10);
+        p.set_cash(dec!(10));
         assert!(
             sizer()
                 .plan(Venue::Coinbase, &sym(), 1.0, Price(dec!(100)), &p)
@@ -224,7 +224,7 @@ mod tests {
     fn an_exit_is_possible_even_with_negative_equity() {
         let mut p = Portfolio::new(dec!(0));
         p.seed_position(sym(), dec!(-100), dec!(100));
-        p.cash = dec!(20000);
+        p.set_cash(dec!(20000));
         // At 250 the short is worth -25,000 against 20,000 cash: equity -5,000.
         assert!(p.equity(|_| Price(dec!(250))) < Decimal::ZERO);
 
@@ -268,7 +268,7 @@ mod tests {
         });
         let mut p = Portfolio::new(dec!(0));
         p.seed_position(sym(), dec!(99.95), dec!(0));
-        p.cash = dec!(5);
+        p.set_cash(dec!(5));
         assert!(s
             .plan(Venue::Coinbase, &sym(), 1.0, Price(dec!(100)), &p)
             .is_none());

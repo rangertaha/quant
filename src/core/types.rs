@@ -71,6 +71,15 @@ impl Symbol {
         &self.0
     }
 
+    /// The quote side of a `BASE-QUOTE` symbol — the text after the first `-`
+    /// (`USD` in `BTC-USD`). This is the settlement / cash currency for crypto
+    /// spot, which the money path uses to key per-currency cash and to value a
+    /// position for FX conversion. `Symbol::new` guarantees a non-empty quote, so
+    /// this never returns an empty string.
+    pub fn quote_str(&self) -> &str {
+        self.0.split_once('-').map(|(_, q)| q).unwrap_or(&self.0)
+    }
+
     /// The instrument's asset class. Today the catalogue is entirely crypto
     /// spot, so this returns `Crypto`; per-class symbology parsing (option OCC
     /// symbols, futures expiries, …) lands with each phase — see

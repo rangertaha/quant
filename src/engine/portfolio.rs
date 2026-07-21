@@ -91,38 +91,100 @@ impl Position {
 
 /// Cash plus a position per instrument.
 ///
-/// M1 was single-instrument; the book now holds a `Position` per [`Symbol`], so
-/// one account can carry several instruments at once (the account view, and the
-/// substrate for sleeves/shadow books). Cash is a **single balance** in the
-/// account's currency — per-currency balances arrive with the FX ingress source
-/// (see docs/planning/multi-asset.md); until then every instrument shares the
-/// one quote currency and valuation is unchanged.
-#[derive(Debug, Clone, Default)]
+/// The book holds a `Position` per [`Symbol`] and a **cash balance per
+/// currency**: a fill in `BTC-USD` moves USD cash, one in `ETH-EUR` moves EUR
+/// cash, keyed on the symbol's quote currency. A single account can therefore
+/// carry instruments settled in different currencies at once.
+///
+/// [`equity`](Self::equity) still returns one number for the single-currency
+/// case (all cash + positions in the account's currency), unchanged. Valuing a
+/// *mixed-currency* book in one reporting currency needs FX rates —
+/// [`equity_in`](Self::equity_in) does that, returning `None` when a rate is
+/// missing rather than misreporting at an assumed 1.
+#[derive(Debug, Clone)]
 pub struct Portfolio {
-    pub cash: Decimal,
+    /// Balance per currency. Single-currency books have one entry.
+    cash: HashMap<Currency, Decimal>,
+    /// The account's reporting currency — where `starting_cash` sits and what
+    /// `equity_in` converts to.
+    base: Currency,
     pub starting_cash: Decimal,
     positions: HashMap<Symbol, Position>,
 }
 
+impl Default for Portfolio {
+    fn default() -> Self {
+        Self::new(Decimal::ZERO)
+    }
+}
+
+/// The default reporting currency when none is given (every instrument is
+/// `*-USD` today).
+fn usd() -> Currency {
+    Currency::new("USD").expect("USD is a valid currency")
+}
+
+/// The quote currency a symbol settles in — its cash currency. Falls back to the
+/// base for a symbol whose quote segment is not a valid currency (e.g. a
+/// prediction-market token), which cannot occur on the crypto-spot path.
+fn quote_currency(symbol: &Symbol, base: &Currency) -> Currency {
+    Currency::new(symbol.quote_str()).unwrap_or_else(|_| base.clone())
+}
+
 impl Portfolio {
+    /// A USD-reporting account with `starting_cash` USD.
     pub fn new(starting_cash: Decimal) -> Self {
+        Self::new_in(starting_cash, usd())
+    }
+
+    /// An account reporting in `base`, holding `starting_cash` of it.
+    pub fn new_in(starting_cash: Decimal, base: Currency) -> Self {
+        let mut cash = HashMap::new();
+        cash.insert(base.clone(), starting_cash);
         Portfolio {
-            cash: starting_cash,
+            cash,
+            base,
             starting_cash,
             positions: HashMap::new(),
         }
     }
 
-    /// Apply a fill to the position for `fill.symbol`, moving cash by the same
-    /// amount. The instrument is taken from the fill, so a single book routes
-    /// each fill to the right position with no caller plumbing.
+    /// Apply a fill to the position for `fill.symbol`, moving cash in that
+    /// symbol's quote currency by the same amount. The instrument is taken from
+    /// the fill, so a single book routes each fill to the right position and the
+    /// right cash currency with no caller plumbing.
     pub fn apply(&mut self, fill: &Fill) {
         let delta = self
             .positions
             .entry(fill.symbol.clone())
             .or_default()
             .apply(fill);
-        self.cash += delta;
+        let cur = quote_currency(&fill.symbol, &self.base);
+        *self.cash.entry(cur).or_default() += delta;
+    }
+
+    /// The account's reporting currency.
+    pub fn base_currency(&self) -> &Currency {
+        &self.base
+    }
+
+    /// Cash in one currency (zero if none held there).
+    pub fn cash_in(&self, currency: &Currency) -> Decimal {
+        self.cash.get(currency).copied().unwrap_or_default()
+    }
+
+    /// Total cash summed across currencies. Meaningful as a single figure only
+    /// for a single-currency book (where it is that book's balance); a
+    /// mixed-currency total needs FX — see [`equity_in`](Self::equity_in).
+    pub fn cash(&self) -> Decimal {
+        self.cash.values().copied().sum()
+    }
+
+    /// Set the base-currency cash balance, clearing any other currency. A
+    /// seed/reset helper (tests, book reconstruction).
+    pub fn set_cash(&mut self, amount: Decimal) {
+        self.cash.clear();
+        self.cash.insert(self.base.clone(), amount);
     }
 
     /// The position for `symbol` — a zeroed position if the book has never
@@ -158,7 +220,7 @@ impl Portfolio {
     /// marks at that price, so this equals `cash + qty * price` exactly as before.
     /// A multi-instrument book passes a real per-symbol lookup.
     pub fn equity(&self, mark: impl Fn(&Symbol) -> Price) -> Decimal {
-        self.cash
+        self.cash()
             + self
                 .positions
                 .iter()
@@ -166,23 +228,29 @@ impl Portfolio {
                 .sum::<Decimal>()
     }
 
-    /// Equity converted into a reporting `base` currency, given that every
-    /// position is quoted in `quote`.
+    /// Equity valued in the account's base currency, converting each cash
+    /// balance and each position's value (in ITS quote currency) via `fx`.
     ///
-    /// When `quote == base` — every instrument today is `*-USD` with a USD
-    /// account — this is exactly [`equity`](Self::equity) and no rate is
-    /// consulted, so the single-currency money path is unchanged. Otherwise it
-    /// converts via `fx`, returning `None` when the rate is unknown rather than
-    /// misreporting at an assumed 1. Per-position quote currencies (a mixed-quote
-    /// book) arrive with the FX ingress source.
-    pub fn equity_in(
-        &self,
-        mark: impl Fn(&Symbol) -> Price,
-        quote: &Currency,
-        base: &Currency,
-        fx: &FxRates,
-    ) -> Option<Decimal> {
-        fx.convert(self.equity(mark), quote, base)
+    /// Correct for a mixed-currency book: USD cash + a BTC-USD position stay in
+    /// USD, while EUR cash + an ETH-EUR position convert from EUR. Returns `None`
+    /// if any needed rate is missing — the caller decides how to treat that,
+    /// rather than silently assuming 1 across currencies and misreporting equity.
+    /// For a single-currency book (everything in `base`) no rate is consulted and
+    /// this equals [`equity`](Self::equity).
+    pub fn equity_in(&self, mark: impl Fn(&Symbol) -> Price, fx: &FxRates) -> Option<Decimal> {
+        let mut total = Decimal::ZERO;
+        for (currency, amount) in &self.cash {
+            total += fx.convert(*amount, currency, &self.base)?;
+        }
+        for (symbol, pos) in &self.positions {
+            let value = pos.qty * mark(symbol).0;
+            if value.is_zero() {
+                continue;
+            }
+            let quote = quote_currency(symbol, &self.base);
+            total += fx.convert(value, &quote, &self.base)?;
+        }
+        Some(total)
     }
 
     /// Realized P&L summed across all positions.
@@ -231,7 +299,7 @@ mod tests {
         let pos = p.position(&btc());
         assert_eq!(pos.qty, dec!(1));
         assert_eq!(pos.avg_price, dec!(100));
-        assert_eq!(p.cash, dec!(9899.4)); // 10000 - 100 - 0.6
+        assert_eq!(p.cash(), dec!(9899.4)); // 10000 - 100 - 0.6
         assert_eq!(pos.fees_paid, dec!(0.6));
     }
 
@@ -254,7 +322,7 @@ mod tests {
 
         assert_eq!(p.position(&btc()).qty, dec!(0));
         assert_eq!(p.position(&btc()).realized, dec!(10));
-        assert_eq!(p.cash, dec!(10010));
+        assert_eq!(p.cash(), dec!(10010));
         assert_eq!(p.equity(at(dec!(110))), dec!(10010));
     }
 
@@ -300,7 +368,7 @@ mod tests {
         assert_eq!(pos.qty, dec!(0));
         assert_eq!(pos.avg_price, dec!(0));
         assert_eq!(pos.realized, dec!(10));
-        assert_eq!(p.cash, dec!(10010));
+        assert_eq!(p.cash(), dec!(10010));
     }
 
     /// A flip past flat closes the old position and OPENS the new one at the
@@ -337,9 +405,9 @@ mod tests {
     fn a_short_round_trip_leaves_cash_correct() {
         let mut p = Portfolio::new(dec!(10000));
         p.apply(&fill(Side::Sell, dec!(2), dec!(100), dec!(0)));
-        assert_eq!(p.cash, dec!(10200));
+        assert_eq!(p.cash(), dec!(10200));
         p.apply(&fill(Side::Buy, dec!(2), dec!(90), dec!(0)));
-        assert_eq!(p.cash, dec!(10020), "+20 profit on 2 units");
+        assert_eq!(p.cash(), dec!(10020), "+20 profit on 2 units");
         assert_eq!(p.equity(at(dec!(90))), dec!(10020));
     }
 
@@ -367,7 +435,7 @@ mod tests {
             fee: Price(dec!(0)),
         });
         // cash: 10000 - 100 - 100 = 9800; positions independent.
-        assert_eq!(p.cash, dec!(9800));
+        assert_eq!(p.cash(), dec!(9800));
         assert_eq!(p.position(&btc()).qty, dec!(1));
         assert_eq!(p.position(&eth).qty, dec!(2));
         // Mark BTC at 120, ETH at 60: 9800 + 1*120 + 2*60 = 10040.
@@ -386,39 +454,81 @@ mod tests {
         assert_eq!(p.equity(at(dec!(100))), dec!(5300));
     }
 
+    fn ccy(s: &str) -> Currency {
+        Currency::new(s).unwrap()
+    }
+
+    /// A fill in an arbitrary symbol (not the BTC-USD default).
+    fn fill_sym(symbol: Symbol, side: Side, qty: Decimal, price: Decimal) -> Fill {
+        Fill {
+            ts: Utc.timestamp_opt(0, 0).unwrap(),
+            symbol,
+            side,
+            qty: Quantity(qty),
+            price: Price(price),
+            fee: Price(Decimal::ZERO),
+        }
+    }
+
     #[test]
-    fn equity_in_matches_equity_when_quote_is_the_base() {
+    fn cash_is_tracked_per_quote_currency() {
+        let mut p = Portfolio::new(dec!(10000)); // 10000 USD
+        p.apply(&fill(Side::Buy, dec!(1), dec!(100), dec!(0))); // BTC-USD: -100 USD
+        p.apply(&fill_sym(
+            Symbol::new("ETH-EUR").unwrap(),
+            Side::Buy,
+            dec!(2),
+            dec!(50),
+        )); // ETH-EUR: -100 EUR
+        assert_eq!(p.cash_in(&ccy("USD")), dec!(9900));
+        assert_eq!(p.cash_in(&ccy("EUR")), dec!(-100));
+        assert_eq!(p.base_currency(), &ccy("USD"));
+    }
+
+    #[test]
+    fn equity_in_matches_equity_for_a_single_currency_book() {
         // The crypto-spot case today: BTC-USD, USD account. Identity, no rate.
         let mut p = Portfolio::new(dec!(10000));
         p.apply(&fill(Side::Buy, dec!(2), dec!(100), dec!(0)));
-        let usd = Currency::new("USD").unwrap();
         let fx = FxRates::new();
         assert_eq!(
-            p.equity_in(at(dec!(110)), &usd, &usd, &fx),
+            p.equity_in(at(dec!(110)), &fx),
             Some(p.equity(at(dec!(110)))),
         );
     }
 
     #[test]
-    fn equity_in_converts_a_foreign_quote_to_the_base() {
-        // A EUR-quoted instrument reported into a USD account at 1 EUR = 1.10 USD.
-        let mut p = Portfolio::new(dec!(10000));
-        p.apply(&fill(Side::Buy, dec!(2), dec!(100), dec!(0)));
-        let (eur, usd) = (Currency::new("EUR").unwrap(), Currency::new("USD").unwrap());
+    fn equity_in_converts_a_mixed_currency_book_to_base() {
+        // USD account. Buy 2 ETH-EUR @ 100 EUR: EUR cash -200, position qty 2.
+        let mut p = Portfolio::new(dec!(10000)); // 10000 USD
+        let eth = Symbol::new("ETH-EUR").unwrap();
+        p.apply(&fill_sym(eth.clone(), Side::Buy, dec!(2), dec!(100)));
         let mut fx = FxRates::new();
-        fx.set(eur.clone(), usd.clone(), dec!(1.10));
-        let quote_equity = p.equity(at(dec!(110))); // total in EUR
-        assert_eq!(
-            p.equity_in(at(dec!(110)), &eur, &usd, &fx),
-            Some(quote_equity * dec!(1.10)),
-        );
+        fx.set(ccy("EUR"), ccy("USD"), dec!(1.10)); // 1 EUR = 1.10 USD
+
+        // Mark ETH-EUR at 110 EUR -> position value 220 EUR. EUR side nets
+        // (-200 + 220) = 20 EUR = 22 USD; plus the untouched 10000 USD = 10022.
+        let mark = |s: &Symbol| {
+            if s.as_str() == "ETH-EUR" {
+                Price(dec!(110))
+            } else {
+                Price(dec!(0))
+            }
+        };
+        assert_eq!(p.equity_in(mark, &fx), Some(dec!(10022.00)));
     }
 
     #[test]
-    fn equity_in_is_none_when_the_rate_is_missing() {
-        let p = Portfolio::new(dec!(10000));
-        let (eur, usd) = (Currency::new("EUR").unwrap(), Currency::new("USD").unwrap());
+    fn equity_in_is_none_when_a_needed_rate_is_missing() {
+        // A EUR-quoted fill puts cash + a position in EUR, but no EUR->USD rate.
+        let mut p = Portfolio::new(dec!(10000));
+        p.apply(&fill_sym(
+            Symbol::new("ETH-EUR").unwrap(),
+            Side::Buy,
+            dec!(1),
+            dec!(100),
+        ));
         let fx = FxRates::new();
-        assert_eq!(p.equity_in(at(dec!(110)), &eur, &usd, &fx), None);
+        assert_eq!(p.equity_in(|_| Price(dec!(100)), &fx), None);
     }
 }
