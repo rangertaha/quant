@@ -211,7 +211,8 @@ fn apply_price_change(
         ) else {
             continue;
         };
-        if price <= Decimal::ZERO {
+        // Prices are probabilities in (0, 1]; anything outside is a bad tick.
+        if price <= Decimal::ZERO || price > Decimal::ONE {
             continue;
         }
         book.apply_change(side, price, size, ts);
@@ -258,7 +259,8 @@ fn parse_levels(v: Option<&serde_json::Value>) -> Vec<Level> {
         .filter_map(|lvl| {
             let price = parse_decimal(lvl.get("price")?)?;
             let size = parse_decimal(lvl.get("size")?)?;
-            if price <= Decimal::ZERO || size <= Decimal::ZERO {
+            // Prices are probabilities in (0, 1]; drop an out-of-range bad tick.
+            if price <= Decimal::ZERO || price > Decimal::ONE || size <= Decimal::ZERO {
                 return None;
             }
             Some(Level { price: Price(price), size: Quantity(size) })
@@ -338,6 +340,21 @@ mod tests {
         assert_eq!(snap.asks[1].price, Price(dec!(0.56)));
         // The frame's millisecond timestamp is honoured.
         assert_eq!(snap.ts.timestamp(), 1_704_117_600);
+    }
+
+    #[test]
+    fn parse_book_drops_an_out_of_range_probability_level() {
+        // A price > 1 is not a valid probability; the level is dropped, leaving
+        // the well-formed levels behind.
+        let v = serde_json::json!({
+            "event_type": "book",
+            "asset_id": TOKEN,
+            "bids": [ { "price": "0.52", "size": "100" }, { "price": "1.5", "size": "9" } ],
+            "asks": [ { "price": "0.55", "size": "80" } ],
+        });
+        let snap = parse_book(&v, &sym()).unwrap();
+        assert_eq!(snap.bids.len(), 1, "the >1 bid level is dropped");
+        assert_eq!(snap.bids[0].price, Price(dec!(0.52)));
     }
 
     #[test]

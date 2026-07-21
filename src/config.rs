@@ -1,8 +1,10 @@
 //! Top-level configuration: `config.toml`.
 //!
-//! One file drives the configurable surfaces the process needs before it can do
-//! anything — where data lives and which storage backend holds it. It is
-//! deliberately small today (data dir + storage backend); the plugin `conf.d`
+//! One file for the process-level surfaces. **Consumed today:** `[storage]` (the
+//! object-store backend) and `[observability]` (logging + metrics). `[data].dir`,
+//! `[state]`, and `[account]` are parsed and validated but **not yet wired** —
+//! reserved for their phases (the data dir is currently resolved from the
+//! `--data-dir` flag / `QUANT_DATA_DIR`, not this file). The plugin `conf.d`
 //! drop-ins (`server/plugins.rs`) stay as they are. See
 //! `docs/planning/data-platform.md` and `docs/operate/config.md`.
 //!
@@ -29,17 +31,19 @@ pub struct Config {
     pub observability: ObservabilityConfig,
 }
 
-/// Metrics + logging, off by default so a plain run stays quiet and zero-cost.
+/// Metrics + logging, off by default so a plain run stays quiet.
 ///
-/// `log_level` drives the tracing filter (precedence: this > `QUANT_LOG` env >
-/// the CLI `-v` default). `metrics` installs the engine's money-path counters
-/// (orders proposed/approved/rejected-by-code, fills); when false the counters
-/// are never touched.
+/// `log_level` drives the tracing filter (precedence: this > the `QUANT_LOG`
+/// environment variable > the built-in `quant=info` default). `metrics` enables
+/// the engine's money-path counters (orders proposed/approved/rejected-by-code,
+/// fills); when false the counters are never touched. Note there is no metrics
+/// *exporter* installed yet, so enabling `metrics` increments the counters but a
+/// backend cannot scrape them until an exporter is wired — a follow-up.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ObservabilityConfig {
     /// A `tracing_subscriber::EnvFilter` directive, e.g. `"quant=debug,info"`.
-    /// `None` falls back to the env / CLI default.
+    /// `None` falls back to `QUANT_LOG`, then the default.
     pub log_level: Option<String>,
     /// Enable the engine metrics counters.
     pub metrics: bool,
@@ -87,7 +91,9 @@ impl Default for AccountConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DataConfig {
-    /// Overrides the platform data dir. `None` = use the resolved default.
+    /// Intended override for the platform data dir. **Not yet consumed** — the
+    /// data dir is resolved from `--data-dir` / `QUANT_DATA_DIR` today; wiring
+    /// this in (below the flag/env in precedence) is a follow-up.
     pub dir: Option<PathBuf>,
 }
 

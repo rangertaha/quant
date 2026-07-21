@@ -435,11 +435,16 @@ pub async fn run(
         if !sources.is_empty() {
             let price = crate::core::Price(*last_price.lock().expect("price lock"));
             let mut sup = state.lock().expect("supervisor lock");
-            // Same mark-to-market as the bar path, so a signal-driven decision is
-            // gated against live equity too.
-            if let Some(rec) = recorder.as_ref() {
-                sup.mark_to_market(rec.marked_equity(price), clock.now());
-            }
+            // Mark to market unconditionally so the day-anchor and per-second
+            // order-rate window roll on time even without a recorder — gating
+            // this on the recorder wedged the rate limit for a `runs = None` run
+            // (the counter never reset). Use the recorder's marked equity when it
+            // exists, else the supervisor's current equity (equity unchanged).
+            let equity = recorder
+                .as_ref()
+                .map(|rec| rec.marked_equity(price))
+                .unwrap_or(sup.equity);
+            sup.mark_to_market(equity, clock.now());
             let outcome = drive_signals(
                 &mut sup,
                 &mut router,
@@ -481,10 +486,13 @@ pub async fn run(
                 let mut sup = state.lock().expect("supervisor lock");
                 // Mark the account to market BEFORE deciding, so the risk gate's
                 // daily-loss halt and concentration cap see live equity (not a
-                // frozen value). The recorder holds the account book.
-                if let Some(rec) = recorder.as_ref() {
-                    sup.mark_to_market(rec.marked_equity(bar.close), bar.ts_close);
-                }
+                // frozen value), AND so the day-anchor / order-rate window roll on
+                // time regardless of the recorder (see the signal path above).
+                let equity = recorder
+                    .as_ref()
+                    .map(|rec| rec.marked_equity(bar.close))
+                    .unwrap_or(sup.equity);
+                sup.mark_to_market(equity, bar.ts_close);
                 let outcome = drive_bar(&mut sup, &mut router, bar, clock.now(), signals.as_ref());
                 let net_target = sup.bots.iter().filter_map(|b| b.last_target).sum::<f64>();
                 (outcome, net_target)

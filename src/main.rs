@@ -341,12 +341,17 @@ async fn main() {
     let cli = Cli::parse();
 
     // Load [observability] early so it can drive the log filter and metrics
-    // BEFORE tracing is initialized. Best-effort: a missing/invalid config falls
-    // back to defaults here — the paths that truly need config re-load and
-    // surface a real error later.
-    let obs = quant::config::Config::load(None, &resolve_data_dir(cli.data_dir.clone()))
-        .map(|c| c.observability)
-        .unwrap_or_default();
+    // BEFORE tracing is initialized. A parse error is reported to stderr for
+    // EVERY command (not just `serve`, which re-loads with `?`) then defaults
+    // are used — so a config typo is never silently dropped, whichever
+    // subcommand is run.
+    let obs = match quant::config::Config::load(None, &resolve_data_dir(cli.data_dir.clone())) {
+        Ok(cfg) => cfg.observability,
+        Err(e) => {
+            eprintln!("⚠ config: {e} — using defaults");
+            Default::default()
+        }
+    };
 
     // Precedence: [observability].log_level > QUANT_LOG env > the built-in default.
     let filter = obs
@@ -363,7 +368,10 @@ async fn main() {
 
     if obs.metrics {
         quant::observability::set_enabled(true);
-        tracing::info!("observability: engine metrics enabled");
+        // The counters are incremented but no exporter is installed yet, so
+        // nothing is scraped until one lands — say so rather than imply metrics
+        // are being collected.
+        tracing::info!("observability: engine metrics counters enabled (no exporter installed yet)");
     }
 
     if let Err(e) = run(cli).await {

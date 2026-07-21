@@ -219,6 +219,13 @@ impl Portfolio {
     /// A single-instrument book passes `|_| price` — every position (there is one)
     /// marks at that price, so this equals `cash + qty * price` exactly as before.
     /// A multi-instrument book passes a real per-symbol lookup.
+    ///
+    /// **Single-currency only.** This adds cash balances and position values
+    /// with no FX, so it is correct only when everything is in the account's base
+    /// currency — the crypto-spot reality today (all `*-USD`). A book with cash
+    /// or positions in another currency must use [`equity_in`](Self::equity_in),
+    /// which converts via `FxRates`; `equity` would otherwise sum currencies at an
+    /// implicit 1:1. Wiring `equity_in` into the reporting path is the follow-up.
     pub fn equity(&self, mark: impl Fn(&Symbol) -> Price) -> Decimal {
         self.cash()
             + self

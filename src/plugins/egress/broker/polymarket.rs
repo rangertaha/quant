@@ -82,9 +82,11 @@ impl PolymarketBroker {
         self
     }
 
-    /// Load credentials from the environment (`POLYMARKET_API_KEY`, `_SECRET`,
-    /// `_PASSPHRASE`, `_WALLET_ADDRESS`). Missing/empty → no credentials, so the
-    /// broker stays disarmed. Values are never read from source or written back.
+    /// Load credentials from the environment — all four of `POLYMARKET_API_KEY`,
+    /// `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`, and
+    /// `POLYMARKET_WALLET_ADDRESS` (see `polymarket.env.example`). Any missing or
+    /// empty → no credentials, so the broker stays disarmed. Values are never
+    /// read from source or written back.
     pub fn from_env(venue: Venue) -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).map(Secret::new);
         let credentials = match (
@@ -167,6 +169,9 @@ impl PolymarketBroker {
         match resp.status().as_u16() {
             200..=299 => Ok(true),
             401 | 403 => Ok(false),
+            // A rate-limited probe is retryable — surface it as such, matching the
+            // candle adapter, so backoff logic that keys on VenueRateLimited works.
+            429 => Err(Error::VenueRateLimited),
             other => Err(Error::VenueRejected {
                 status: other,
                 body: resp.text().await.unwrap_or_default(),
@@ -351,6 +356,22 @@ mod tests {
             .with_base(server.uri())
             .with_credentials(creds());
         assert!(!b.test_credentials().await.unwrap(), "401 -> Ok(false), a clear no");
+    }
+
+    #[tokio::test]
+    async fn test_credentials_maps_429_to_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        let b = PolymarketBroker::new(Venue::PolymarketUs)
+            .with_base(server.uri())
+            .with_credentials(creds());
+        assert!(
+            matches!(b.test_credentials().await.unwrap_err(), Error::VenueRateLimited),
+            "429 -> retryable rate-limit error"
+        );
     }
 
     #[tokio::test]

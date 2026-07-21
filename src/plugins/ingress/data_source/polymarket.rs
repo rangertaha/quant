@@ -182,9 +182,14 @@ fn history_to_bars(venue: Venue, symbol: &Symbol, tf: Timeframe, rows: &[HistPoi
 }
 
 /// Convert one `{t, p}` point into a degenerate single-price [`Bar`], or `None`
-/// if malformed (a non-positive `p` fails [`Bar::is_well_formed`] and is dropped).
+/// if malformed. A Polymarket price is a probability in `(0, 1]`; a value `> 1`
+/// (or `<= 0`, caught by `Bar::is_well_formed`'s `low > 0`) is a venue glitch or
+/// a mis-parsed field and is dropped, not marked at an impossible probability.
 fn point_to_bar(venue: Venue, symbol: &Symbol, tf: Timeframe, pt: &HistPoint) -> Option<Bar> {
     let ts_open = Utc.timestamp_opt(pt.t, 0).single()?;
+    if pt.p > 1.0 {
+        return None;
+    }
     // A probability series has no spread: one price is open = high = low = close,
     // and there is no traded volume in a price snapshot.
     let price = Price(Decimal::from_f64(pt.p)?);
@@ -299,6 +304,19 @@ mod tests {
         assert_eq!(bars[0].ts_open.timestamp(), t0, "oldest first");
         assert_eq!(bars[1].ts_open.timestamp(), t0 + step);
         assert_eq!(bars[0].venue, Venue::PolymarketIntl);
+    }
+
+    #[test]
+    fn a_probability_above_one_is_dropped() {
+        // Prices are probabilities in (0, 1]; a p > 1 (venue glitch) must not be
+        // marked at an impossible probability.
+        let rows = vec![
+            HistPoint { t: 1_704_117_600, p: 0.5 },
+            HistPoint { t: 1_704_121_200, p: 1.5 }, // out of range
+        ];
+        let bars = history_to_bars(Venue::PolymarketUs, &sym(), Timeframe::H1, &rows);
+        assert_eq!(bars.len(), 1, "the p>1 point is dropped");
+        assert_eq!(bars[0].close, Price(Decimal::from_f64(0.5).unwrap()));
     }
 
     // -- ensure_supported ----------------------------------------------------

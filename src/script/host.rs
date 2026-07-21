@@ -63,11 +63,11 @@ pub struct BotConfig {
     pub publishes: Vec<SignalSpec>,
 }
 
-/// A compiled bot.
 /// A point a script emitted with `ctx.plot(series, x, y)` or `ctx.plot(series,
 /// x, y, z)` — one vertex of a named line / point-graph. `z` is 0 for the 2-arg
-/// (2D line) form. The desktop app renders these as a line (2D) or as x/y/z
-/// points on the SciChart 3D surface.
+/// (2D line) form. Collected in the bot's plot sink and read via
+/// [`RhaiBot::drain_plots`]; wiring these through to the desktop app's charts is
+/// a follow-up (there is no consumer yet).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlotPoint {
     pub series: String,
@@ -75,6 +75,10 @@ pub struct PlotPoint {
     pub y: f64,
     pub z: f64,
 }
+
+/// Cap on points held in a bot's `ctx.plot` sink. There is no built-in consumer
+/// yet, so this bounds memory for a bot that plots and never drains.
+const MAX_PLOT_POINTS: usize = 50_000;
 
 /// A Rhai numeric argument as a finite `f64`: a float, or an int (a script
 /// literal `1` is a Rhai int), rejecting NaN/Inf.
@@ -197,23 +201,30 @@ impl RhaiBot {
         );
 
         // `ctx.plot("curve", x, y)` (2D line) or `ctx.plot("curve", x, y, z)`
-        // (3D). A script builds a named x/y/(z) graph by pushing vertices; the
-        // host drains them and the desktop app renders the series. Coordinates
-        // are coerced int->float (a literal `1` is a Rhai int) and non-finite
-        // vertices are dropped — a NaN would break rendering, the same guard the
-        // target and publish paths use.
+        // (3D). A script builds a named x/y/(z) graph by pushing vertices,
+        // collected here and read via `drain_plots`. Coordinates are coerced
+        // int->float (a literal `1` is a Rhai int) and non-finite vertices are
+        // dropped — a NaN would break any consumer, the same guard the target and
+        // publish paths use.
+        //
+        // The sink is CAPPED: a caller that never drains (there is no built-in
+        // consumer yet — see `drain_plots`) must not grow it without bound over a
+        // long run. Points past the cap are dropped.
         let plots: Shared<Vec<PlotPoint>> = Arc::new(Mutex::new(Vec::new()));
         let plot2 = plots.clone();
         engine.register_fn(
             "plot",
             move |_ctx: &mut Map, series: &str, x: Dynamic, y: Dynamic| {
                 if let (Some(x), Some(y)) = (as_finite(&x), as_finite(&y)) {
-                    plot2.lock().expect("uncontended").push(PlotPoint {
-                        series: series.to_string(),
-                        x,
-                        y,
-                        z: 0.0,
-                    });
+                    let mut v = plot2.lock().expect("uncontended");
+                    if v.len() < MAX_PLOT_POINTS {
+                        v.push(PlotPoint {
+                            series: series.to_string(),
+                            x,
+                            y,
+                            z: 0.0,
+                        });
+                    }
                 }
             },
         );
@@ -222,7 +233,11 @@ impl RhaiBot {
             "plot",
             move |_ctx: &mut Map, series: &str, x: Dynamic, y: Dynamic, z: Dynamic| {
                 if let (Some(x), Some(y), Some(z)) = (as_finite(&x), as_finite(&y), as_finite(&z)) {
-                    plot3.lock().expect("uncontended").push(PlotPoint {
+                    let mut v = plot3.lock().expect("uncontended");
+                    if v.len() >= MAX_PLOT_POINTS {
+                        return;
+                    }
+                    v.push(PlotPoint {
                         series: series.to_string(),
                         x,
                         y,
@@ -537,10 +552,11 @@ fn bad_duration(s: &str) -> Error {
 }
 
 impl RhaiBot {
-    /// Take every point the script emitted with `ctx.plot(...)`. The host/API
-    /// exposes these to the desktop app to render as line / x-y-z graphs. This is
-    /// RhaiBot-specific (only scripts plot), so it lives outside the `Strategy`
-    /// trait.
+    /// Take (and clear) every point the script emitted with `ctx.plot(...)`.
+    /// The intended consumer is a host/API path that surfaces them to the desktop
+    /// charts, which is not wired yet — until it is, callers that plot should
+    /// drain periodically so the (capped) sink does not stay full. RhaiBot-specific
+    /// (only scripts plot), so it lives outside the `Strategy` trait.
     pub fn drain_plots(&mut self) -> Vec<PlotPoint> {
         std::mem::take(&mut *self.plots.lock().expect("uncontended"))
     }

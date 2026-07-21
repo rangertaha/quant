@@ -1,9 +1,11 @@
 //! Engine metrics — the money-path counters, gated by config.
 //!
-//! Off by default and genuinely zero-cost when off: every helper early-returns
-//! on the `ENABLED` flag, and even when enabled `metrics::counter!` is a no-op
-//! unless a recorder is installed. `main` flips the flag (and, in a follow-up,
-//! installs an exporter) only when `[observability].metrics = true`.
+//! Off by default and near-zero-cost when off: every helper early-returns after
+//! a single relaxed `AtomicBool` load (a cheap, inlined branch), and even when
+//! enabled `metrics::counter!` is a no-op unless a recorder is installed. `main`
+//! flips the flag when `[observability].metrics = true`; **no exporter is
+//! installed yet**, so the counters increment but nothing scrapes them until an
+//! exporter is wired — a deliberate follow-up.
 //!
 //! Counters (all monotonic):
 //! - `quant.orders.proposed` — orders entering the risk gate
