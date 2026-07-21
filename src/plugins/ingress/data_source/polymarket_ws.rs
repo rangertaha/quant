@@ -138,6 +138,7 @@ async fn stream_book_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData>
         .map_err(|e| Error::VenueUnavailable(format!("polymarket subscribe: {e}")))?;
 
     let mut book = PolymarketBook::new(symbol.clone());
+    let mut ready = false;
     while let Some(msg) = ws.next().await {
         let msg = msg.map_err(|e| Error::VenueUnavailable(format!("polymarket stream: {e}")))?;
         let Message::Text(text) = msg else { continue };
@@ -145,8 +146,11 @@ async fn stream_book_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData>
             continue;
         };
         if apply_message(&mut book, &v, Utc::now()) {
-            // Only emit once both sides exist (a book with a real top).
-            if book.quote().is_some() && tx.send(MarketData::Book(book.snapshot())).await.is_err() {
+            // Suppress the half-built book during warmup, but once a complete book
+            // has been seen, emit EVERY applied change — including one that empties
+            // a side — so a consumer never keeps a stale top for a removed level.
+            ready |= book.quote().is_some();
+            if ready && tx.send(MarketData::Book(book.snapshot())).await.is_err() {
                 break; // consumer gone
             }
         }

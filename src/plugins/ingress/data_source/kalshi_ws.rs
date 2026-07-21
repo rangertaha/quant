@@ -185,6 +185,7 @@ async fn stream_book_at(
         .map_err(|e| Error::VenueUnavailable(format!("kalshi subscribe: {e}")))?;
 
     let mut book = KalshiBook::new(symbol.clone());
+    let mut ready = false;
     while let Some(msg) = ws.next().await {
         let msg = msg.map_err(|e| Error::VenueUnavailable(format!("kalshi stream: {e}")))?;
         let Message::Text(text) = msg else { continue };
@@ -192,8 +193,11 @@ async fn stream_book_at(
             continue;
         };
         if apply_message(&mut book, &v, Utc::now()) {
-            // Only emit once both sides exist (a book with a real top).
-            if book.quote().is_some() && tx.send(MarketData::Book(book.snapshot())).await.is_err() {
+            // Suppress the half-built book during warmup, but once a complete book
+            // has been seen, emit EVERY applied change — including one that empties
+            // a side — so a consumer never keeps a stale top for a removed level.
+            ready |= book.quote().is_some();
+            if ready && tx.send(MarketData::Book(book.snapshot())).await.is_err() {
                 break; // consumer gone
             }
         }

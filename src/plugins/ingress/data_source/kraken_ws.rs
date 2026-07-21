@@ -171,6 +171,7 @@ async fn stream_book_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData>
         .map_err(|e| Error::VenueUnavailable(format!("kraken subscribe: {e}")))?;
 
     let mut book = KrakenBook::new(symbol.clone());
+    let mut ready = false;
     while let Some(msg) = ws.next().await {
         let msg = msg.map_err(|e| Error::VenueUnavailable(format!("kraken stream: {e}")))?;
         let Message::Text(text) = msg else { continue };
@@ -178,8 +179,12 @@ async fn stream_book_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData>
             continue;
         };
         if apply_message(&mut book, &v, Utc::now()) {
-            // Only emit once both sides exist (a book with a real top).
-            if book.quote().is_some() && tx.send(MarketData::Book(book.snapshot())).await.is_err() {
+            // Suppress the half-built book during warmup (wait for a real top on
+            // both sides), but once a complete book has been seen, emit EVERY
+            // applied change — including one that empties a side — so a consumer
+            // never keeps a stale top for a level the venue just removed.
+            ready |= book.quote().is_some();
+            if ready && tx.send(MarketData::Book(book.snapshot())).await.is_err() {
                 break; // consumer gone
             }
         }
@@ -560,6 +565,54 @@ mod tests {
         assert_eq!(sub["params"]["symbol"][0], "XBT/USD", "subscribe names the mapped pair");
         assert_eq!(sub["params"]["depth"], 25);
         assert!(handle.await.unwrap().is_ok(), "a clean close ends the loop Ok");
+    }
+
+    /// Emptying a side after a complete book has been emitted must PROPAGATE, not
+    /// be swallowed by the `quote().is_some()` warmup gate — otherwise a consumer
+    /// keeps a stale top for a level the venue removed. A snapshot (both sides)
+    /// then an update clearing every ask must emit a second book whose ask side is
+    /// empty.
+    #[tokio::test]
+    async fn emptying_a_side_after_the_first_book_still_emits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let snap = snapshot_frame().to_string();
+        // Clear both ask levels (qty 0 removes a level).
+        let clear_asks = serde_json::json!({
+            "channel": "book",
+            "type": "update",
+            "data": [{ "symbol": PAIR, "bids": [], "asks": [
+                { "price": 50001.0, "qty": 0.0 },
+                { "price": 50002.0, "qty": 0.0 },
+            ] }],
+        })
+        .to_string();
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // subscribe
+            ws.send(Message::Text(snap.into())).await.ok();
+            ws.send(Message::Text(clear_asks.into())).await.ok();
+            ws.flush().await.ok();
+            ws.close(None).await.ok();
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let url = format!("ws://{addr}");
+        tokio::spawn(async move { stream_book_at(&url, &sym(), tx).await });
+
+        // First book: both sides present.
+        let first = rx.recv().await.expect("the initial complete book");
+        let MarketData::Book(b1) = first else { panic!("expected a Book") };
+        assert!(b1.best_ask().is_some(), "initial book has an ask");
+
+        // Second book: the ask side is now empty — and it was EMITTED (pre-fix it
+        // was silently dropped because quote() became None).
+        let second = rx.recv().await.expect("the side-empty update must be emitted");
+        let MarketData::Book(b2) = second else { panic!("expected a Book") };
+        assert!(b2.best_ask().is_none(), "the cleared ask side is empty");
+        assert!(b2.best_bid().is_some(), "the bid side is untouched");
     }
 
     /// A mid-stream reset (server drops without a close handshake) surfaces as a
