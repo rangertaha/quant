@@ -1297,19 +1297,9 @@ async fn backtest(
     let tf: Timeframe = tf.parse()?;
 
     let mut bars = catalog.read(Venue::Coinbase, &symbol, tf).await?;
-    // Apply the window when EITHER bound is given. Keying only off `from` meant a
-    // `--to` without `--from` was silently ignored and the backtest ran over the
-    // whole catalogue, reporting metrics for a different period than requested.
-    if from.is_some() || to.is_some() {
-        let start = match from {
-            Some(f) => parse_date(f)?,
-            None => chrono::DateTime::<Utc>::MIN_UTC,
-        };
-        let end = match to {
-            Some(t) => parse_date(t)?,
-            None => Utc::now(),
-        };
-        let range = TimeRange::new(start, end)?;
+    // Apply the `--from`/`--to` window (tested in cli::resolve_window). None means
+    // no window; the resolver handles a `--to` without `--from` correctly.
+    if let Some(range) = quant::cli::resolve_window(from, to, Utc::now())? {
         bars.retain(|b| range.contains(b.ts_open));
     }
 

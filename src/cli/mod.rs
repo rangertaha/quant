@@ -56,6 +56,32 @@ pub fn parse_date(s: &str) -> Result<DateTime<Utc>> {
     parse_date_at(s, Utc::now())
 }
 
+/// The optional catalogue window for a `--from`/`--to` pair.
+///
+/// `None` means "no window" — both bounds absent, use the whole catalogue.
+/// Otherwise the window is applied when EITHER bound is present: an absent
+/// `--from` opens at the epoch, an absent `--to` closes at `now`. Keying only off
+/// `--from` was the bug that made a `--to`-only invocation silently run over the
+/// whole catalogue. Errors if the parsed range is empty (`to <= from`).
+pub fn resolve_window(
+    from: Option<&str>,
+    to: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<crate::core::TimeRange>> {
+    if from.is_none() && to.is_none() {
+        return Ok(None);
+    }
+    let start = match from {
+        Some(f) => parse_date_at(f, now)?,
+        None => DateTime::<Utc>::MIN_UTC,
+    };
+    let end = match to {
+        Some(t) => parse_date_at(t, now)?,
+        None => now,
+    };
+    Ok(Some(crate::core::TimeRange::new(start, end)?))
+}
+
 // -- bot specs ---------------------------------------------------------------
 
 /// One `--bot name=script.rhai:sleeve` argument, parsed.
@@ -252,6 +278,46 @@ mod tests {
             parse_date_at("2023-06-15", at(2030, 1, 1)).unwrap(),
             at(2023, 6, 15)
         );
+    }
+
+    // -- from/to window ------------------------------------------------------
+
+    #[test]
+    fn resolve_window_is_none_when_no_bounds_given() {
+        assert_eq!(resolve_window(None, None, at(2026, 1, 1)).unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_window_to_only_opens_at_the_epoch() {
+        // The bug this guards: a `--to` without `--from` used to be ignored.
+        let now = at(2026, 1, 1);
+        let w = resolve_window(None, Some("2023-06-01"), now).unwrap().unwrap();
+        assert_eq!(w.start, DateTime::<Utc>::MIN_UTC);
+        assert_eq!(w.end, at(2023, 6, 1));
+    }
+
+    #[test]
+    fn resolve_window_from_only_closes_at_now() {
+        let now = at(2026, 1, 1);
+        let w = resolve_window(Some("2023-01-01"), None, now).unwrap().unwrap();
+        assert_eq!(w.start, at(2023, 1, 1));
+        assert_eq!(w.end, now);
+    }
+
+    #[test]
+    fn resolve_window_both_bounds() {
+        let now = at(2026, 1, 1);
+        let w = resolve_window(Some("2023-01-01"), Some("2023-06-01"), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(w.start, at(2023, 1, 1));
+        assert_eq!(w.end, at(2023, 6, 1));
+    }
+
+    #[test]
+    fn resolve_window_rejects_an_empty_range() {
+        let now = at(2026, 1, 1);
+        assert!(resolve_window(Some("2023-06-01"), Some("2023-01-01"), now).is_err());
     }
 
     #[test]
