@@ -29,6 +29,9 @@ interface Props {
   onDeleteLayoutDoc: (id: string) => void
   /** Export the active chart (with drawings) as a PNG. */
   onSnapshot: () => void
+  /** False while the pane shows the 3D view — the 2D snapshot source is
+   * unmounted then, so the button disables instead of silently no-oping. */
+  snapshotEnabled: boolean
   /** Toggle app fullscreen (Tauri window / browser document). */
   onFullscreen: () => void
 }
@@ -58,6 +61,7 @@ export function TopToolbar(props: Props) {
     onRenameLayout,
     onDeleteLayoutDoc,
     onSnapshot,
+    snapshotEnabled,
     onFullscreen,
   } = props
 
@@ -145,7 +149,16 @@ export function TopToolbar(props: Props) {
         onDeleteDoc={onDeleteLayoutDoc}
       />
 
-      <button className="tb-icon" onClick={onSnapshot} title="Snapshot — export chart + drawings as PNG">
+      <button
+        className="tb-icon"
+        onClick={onSnapshot}
+        disabled={!snapshotEnabled}
+        title={
+          snapshotEnabled
+            ? 'Snapshot — export chart + drawings as PNG'
+            : 'Snapshot is available on the 2D chart (switch back from 3D)'
+        }
+      >
         📷
       </button>
 

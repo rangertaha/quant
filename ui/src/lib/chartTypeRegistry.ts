@@ -92,6 +92,12 @@ export interface ChartTypeDef {
   toData: (bars: Bar[]) => unknown[]
   /** Optional post-setData tuning (e.g. baseline needs its level from the data). */
   onData?: (series: MainSeries, bars: Bar[]) => void
+  /** Price-derived types whose x-axis points are NOT the raw bar times
+   * (Renko's nudged brick times, Line Break's sparse subset). While such a
+   * type is active the chart suppresses bar-time-anchored overlays — volume,
+   * indicators, drawings — because they'd land at wrong x-positions and
+   * distort the shared axis. Lifts when the synthetic index axis lands (F6). */
+  syntheticTime?: boolean
 }
 
 export const CHART_TYPES: ChartTypeDef[] = [
@@ -180,6 +186,7 @@ export const CHART_TYPES: ChartTypeDef[] = [
     glyph: '▞',
     title: 'Renko',
     order: 24,
+    syntheticTime: true,
     // Fixed-height bricks re-bucketed from closes; box = ATR(14) of the loaded
     // bars (1%-of-last-close fallback). Up bricks have open<close, so the
     // series-level up/down colors apply without per-point tinting. Bricks are
@@ -201,6 +208,7 @@ export const CHART_TYPES: ChartTypeDef[] = [
     glyph: '▥',
     title: 'Line break',
     order: 26,
+    syntheticTime: true,
     // 3-line break: a new line only when the close clears the extreme of the
     // prior 3 lines. At most one line per source bar, so line times are a
     // strictly-ascending subset of bar times (no Renko-style +1s nudging).

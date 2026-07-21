@@ -2486,3 +2486,19 @@
 .ot-btn:hover {
   color: var(--text);
 }
+
+/* Hint chip shown while a synthetic-time chart type (Renko/Line Break) is
+   active and bar-anchored overlays are suppressed. */
+.synthetic-hint {
+  position: absolute;
+  top: 8px;
+  right: 76px;
+  z-index: 5;
+  padding: 3px 8px;
+  font-size: 10.5px;
+  color: var(--text-dim);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  pointer-events: none;
+}

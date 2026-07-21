@@ -563,6 +563,7 @@ export default function App() {
         onRenameLayout={renameLayout}
         onDeleteLayoutDoc={removeLayoutDoc}
         onSnapshot={takeSnapshot}
+        snapshotEnabled={!chart3d}
         onFullscreen={() => void toggleFullscreen()}
       />
 
@@ -657,7 +658,7 @@ export default function App() {
                   toggles={toggles}
                   settings={chartSettings}
                   drawings={drawings[p.symbol] ?? []}
-                  onDrawings={(d) => setDrawings((m) => ({ ...m, [p.symbol]: d }))}
+                  onDrawings={(d) => commitDrawings({ ...drawingsRef.current, [p.symbol]: d })}
                   onActivate={() => activatePane(k)}
                   onOpenChartSettings={() => setModal('chartSettings')}
                   onCreateAlert={(price, condition) => {
