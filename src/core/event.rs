@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::core::signal::SignalValue;
-use crate::core::types::{Bar, Price, Quantity, Symbol};
+use crate::core::types::{Bar, Price, Quantity, Symbol, Venue};
 
 /// A fill returned by a broker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,32 +77,38 @@ impl Event {
         }
     }
 
-    /// Final tiebreak for two events sharing a timestamp AND a rank — the
-    /// instrument symbol (bar/fill) or signal name. Two H1 bars for BTC-USD and
-    /// ETH-USD both close at 15:00:00 with rank 1; without a tiebreak their order
-    /// would fall to the input `Vec`'s arrival order, so live ingestion and a
-    /// replay that built the `Vec` differently would process them in different
-    /// sequences — the exact non-determinism `sort_events` claims to remove.
-    /// There is one bar per symbol per bucket, so this is a genuine total order
-    /// for the realistic stream.
-    fn tiebreak(&self) -> &str {
+    /// Final tiebreak for two events sharing a timestamp AND a rank.
+    ///
+    /// Primarily the instrument symbol (bar/fill) or signal name: two H1 bars for
+    /// BTC-USD and ETH-USD both close at 15:00:00 with rank 1, and without a
+    /// tiebreak their order would fall to the input `Vec`'s arrival order — the
+    /// exact non-determinism `sort_events` removes. But one symbol is *not* one
+    /// bar per instant: a bot on M15 **and** H1 gets both bars closing at the top
+    /// of the hour, and the same symbol streamed from two venues collides too. So
+    /// bars extend the key with `(timeframe, venue)`; there is exactly one bar per
+    /// `(symbol, timeframe, venue)` per bucket, which makes this a genuine total
+    /// order for the realistic stream. Non-bar events carry no timeframe/venue and
+    /// default those components — a fill and a signal are already separated from a
+    /// bar by `rank`, and two same-name/same-ts signals are inherently ambiguous.
+    fn tiebreak(&self) -> (&str, i64, Venue) {
         match self {
-            Event::Bar(b) => b.symbol.as_str(),
-            Event::Order(f) => f.symbol.as_str(),
-            Event::Signal(s) => s.name.as_str(),
+            Event::Bar(b) => (b.symbol.as_str(), b.timeframe.seconds(), b.venue),
+            Event::Order(f) => (f.symbol.as_str(), 0, Venue::Coinbase),
+            Event::Signal(s) => (s.name.as_str(), 0, Venue::Coinbase),
         }
     }
 }
 
 /// Sort a mixed event stream into its canonical total order: by event time, then
-/// by rank (fill < bar < signal), then by symbol/name so co-timestamped
-/// same-rank events (e.g. two symbols' bars at one instant) order deterministically
+/// by rank (fill < bar < signal), then by symbol/name (and, for bars,
+/// timeframe + venue) so co-timestamped same-rank events — two symbols' bars, or
+/// one symbol's M15 and H1 bars, at one instant — order deterministically
 /// regardless of the input's arrival order.
 pub fn sort_events(events: &mut [Event]) {
     events.sort_by(|a, b| {
         (a.ts(), a.rank())
             .cmp(&(b.ts(), b.rank()))
-            .then_with(|| a.tiebreak().cmp(b.tiebreak()))
+            .then_with(|| a.tiebreak().cmp(&b.tiebreak()))
     });
 }
 
@@ -255,10 +261,70 @@ mod tests {
         };
         let order_of = |mut e: Vec<Event>| {
             sort_events(&mut e);
-            e.iter().map(|ev| ev.tiebreak().to_string()).collect::<Vec<_>>()
+            e.iter().map(|ev| ev.tiebreak().0.to_string()).collect::<Vec<_>>()
         };
         // Both input orders must yield the same canonical (BTC before ETH) order.
         assert_eq!(order_of(vec![btc(3_600), eth(3_600)]), vec!["BTC-USD", "ETH-USD"]);
         assert_eq!(order_of(vec![eth(3_600), btc(3_600)]), vec!["BTC-USD", "ETH-USD"]);
+    }
+
+    /// One symbol on two timeframes closes at the same instant (top of the hour:
+    /// an M15 bucket and an H1 bucket both end). Same ts, same rank, same symbol —
+    /// only `(timeframe, venue)` separates them, so the order must be deterministic
+    /// regardless of arrival order. Without the timeframe in the key this fell
+    /// back to the input Vec's order and live vs. replay could diverge.
+    #[test]
+    fn one_symbols_bars_on_two_timeframes_at_one_instant_order_deterministically() {
+        // Both close at t(3_600): H1 opened at 02:00-prev, M15 opened 15m before.
+        let h1 = bar_closing_at(3_600); // Timeframe::H1
+        let m15 = Event::Bar(Bar::new(
+            Venue::Coinbase,
+            sym(),
+            Timeframe::M15,
+            t(3_600 - 900),
+            Price(dec!(100)),
+            Price(dec!(100)),
+            Price(dec!(100)),
+            Price(dec!(100)),
+            Quantity(dec!(1)),
+        ));
+        assert_eq!(h1.ts(), m15.ts(), "both bars close at the same instant");
+
+        let tfs = |mut e: Vec<Event>| {
+            sort_events(&mut e);
+            e.iter().map(|ev| ev.tiebreak().1).collect::<Vec<_>>()
+        };
+        // M15 (900s) sorts before H1 (3600s); the two arrival orders agree.
+        assert_eq!(tfs(vec![h1.clone(), m15.clone()]), vec![900, 3_600]);
+        assert_eq!(tfs(vec![m15, h1]), vec![900, 3_600]);
+    }
+
+    /// The same symbol+timeframe streamed from two venues at one instant is
+    /// separated by the venue component of the key.
+    #[test]
+    fn one_symbol_from_two_venues_at_one_instant_orders_by_venue() {
+        let mk = |venue: Venue| {
+            Event::Bar(Bar::new(
+                venue,
+                sym(),
+                Timeframe::H1,
+                t(0),
+                Price(dec!(100)),
+                Price(dec!(100)),
+                Price(dec!(100)),
+                Price(dec!(100)),
+                Quantity(dec!(1)),
+            ))
+        };
+        // Venue derives Ord by declaration order; whatever it is, it must be stable.
+        let venues = |mut e: Vec<Event>| {
+            sort_events(&mut e);
+            e.iter()
+                .map(|ev| ev.tiebreak().2)
+                .collect::<Vec<_>>()
+        };
+        let a = venues(vec![mk(Venue::Coinbase), mk(Venue::Kraken)]);
+        let b = venues(vec![mk(Venue::Kraken), mk(Venue::Coinbase)]);
+        assert_eq!(a, b, "venue tiebreak is arrival-order independent");
     }
 }
