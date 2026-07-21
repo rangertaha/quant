@@ -131,23 +131,14 @@ impl DataSource for Coinbase {
     /// Fetch every bar in `range`, paginating as needed.
     ///
     /// Coinbase caps a response at 300 candles, so a multi-year backfill is
-    /// many requests. Pagination walks forward from `range.start`; each window
-    /// is clamped so the final request cannot overshoot `range.end`.
+    /// many requests. See [`candle_pages`] for the window arithmetic.
     async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>> {
         self.ensure_supported(tf)?;
 
-        let window = chrono::Duration::seconds(tf.seconds() * MAX_CANDLES_PER_REQUEST);
         let mut out: Vec<Bar> = Vec::new();
-        let mut cursor = tf.bucket_start(range.start);
-
-        while cursor < range.end {
-            let chunk_end = std::cmp::min(cursor + window, range.end);
-            let mut chunk = self.fetch_window(symbol, tf, cursor, chunk_end).await?;
+        for (start, end) in candle_pages(range, tf) {
+            let mut chunk = self.fetch_window(symbol, tf, start, end).await?;
             out.append(&mut chunk);
-
-            // Always advance, even on an empty response — a venue with no data
-            // for a window would otherwise loop forever.
-            cursor = chunk_end;
         }
 
         // Oldest-first, de-duplicated, clamped: overlapping windows and venue
@@ -157,6 +148,32 @@ impl DataSource for Coinbase {
         out.retain(|b| range.contains(b.ts_open));
         Ok(out)
     }
+}
+
+/// The `[start, end]` request windows that cover `range`, each spanning at most
+/// `MAX_CANDLES_PER_REQUEST` candles.
+///
+/// Coinbase's candles endpoint treats `[start, end]` **inclusively** and rejects
+/// (HTTP 400) any request spanning more than 300 candles. A naive `300 * step`
+/// window asks for 301 bucket boundaries (`cursor` … `cursor + 300*step`
+/// inclusive) and 400s, aborting the whole backfill — so each window spans
+/// `299` steps (= 300 candles). Windows are contiguous and non-overlapping: the
+/// next starts one step past the previous window's inclusive end. The final
+/// window is clamped to `range.end`.
+fn candle_pages(range: TimeRange, tf: Timeframe) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let step = chrono::Duration::seconds(tf.seconds());
+    let span = chrono::Duration::seconds(tf.seconds() * (MAX_CANDLES_PER_REQUEST - 1));
+    let mut pages = Vec::new();
+    let mut cursor = tf.bucket_start(range.start);
+    while cursor < range.end {
+        let end = std::cmp::min(cursor + span, range.end);
+        pages.push((cursor, end));
+        // Advance one step past the inclusive end so the next window neither
+        // repeats the last bucket nor skips one. Always advances (step > 0), so
+        // an empty venue response cannot loop forever.
+        cursor = end + step;
+    }
+    pages
 }
 
 /// Convert one Coinbase row into a [`Bar`], or `None` if malformed.
@@ -227,5 +244,72 @@ mod tests {
     fn nan_rows_are_dropped() {
         let row = [1_704_117_600.0, f64::NAN, 110.0, 100.0, 105.0, 1.0];
         assert!(row_to_bar(&sym(), Timeframe::H1, &row).is_none());
+    }
+
+    fn range(from: i64, to: i64) -> TimeRange {
+        TimeRange::new(
+            Utc.timestamp_opt(from, 0).unwrap(),
+            Utc.timestamp_opt(to, 0).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Coinbase caps a request at 300 candles over an INCLUSIVE [start,end]. Each
+    /// page must therefore span at most 299 steps (= 300 buckets); a 300-step
+    /// span asks for 301 and the venue 400s the whole backfill.
+    #[test]
+    fn candle_pages_never_exceed_the_300_candle_cap() {
+        let step = Timeframe::H1.seconds(); // 3600
+        // Two full pages plus a bit: 700 hourly buckets.
+        let start = 1_704_117_600;
+        let r = range(start, start + 700 * step);
+        let pages = candle_pages(r, Timeframe::H1);
+
+        for (s, e) in &pages {
+            let candles = (e.timestamp() - s.timestamp()) / step + 1; // inclusive
+            assert!(
+                candles <= MAX_CANDLES_PER_REQUEST,
+                "page {s}..{e} spans {candles} candles, over the 300 cap"
+            );
+        }
+        assert!(pages.len() >= 3, "700 buckets need at least 3 pages of 300");
+    }
+
+    /// Pages are contiguous and gap-free: the next window starts exactly one step
+    /// after the previous window's inclusive end, so no bucket is skipped or
+    /// double-counted (before dedup).
+    #[test]
+    fn candle_pages_are_contiguous_and_gap_free() {
+        let step = Timeframe::H1.seconds();
+        let start = 1_704_117_600;
+        let r = range(start, start + 700 * step);
+        let pages = candle_pages(r, Timeframe::H1);
+
+        // First page starts at the bucket containing range.start.
+        assert_eq!(pages[0].0.timestamp(), start);
+        // Each subsequent page starts one step after the prior page's end.
+        for w in pages.windows(2) {
+            assert_eq!(
+                w[1].0.timestamp(),
+                w[0].1.timestamp() + step,
+                "windows must be contiguous with no gap or overlap"
+            );
+        }
+        // The last page is clamped to range.end.
+        assert_eq!(pages.last().unwrap().1.timestamp(), start + 700 * step);
+    }
+
+    /// A range smaller than one page yields a single clamped window.
+    #[test]
+    fn a_sub_page_range_is_one_window() {
+        let step = Timeframe::H1.seconds();
+        let start = 1_704_117_600;
+        let r = range(start, start + 5 * step);
+        let pages = candle_pages(r, Timeframe::H1);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0], (
+            Utc.timestamp_opt(start, 0).unwrap(),
+            Utc.timestamp_opt(start + 5 * step, 0).unwrap(),
+        ));
     }
 }

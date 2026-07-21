@@ -548,6 +548,9 @@ async fn paper(
     let (mut trades, mut round_trips, mut wins, mut bars_in_market) =
         (0usize, 0usize, 0usize, 0usize);
     let mut fees = Decimal::ZERO;
+    // Equity at the currently-open trip's entry, so a win is scored against the
+    // trip's own entry — as the backtest does — not the fixed session start.
+    let mut entry_equity: Option<Decimal> = None;
 
     while let Some(tick) = rx.recv().await {
         if seen == 0 {
@@ -579,17 +582,31 @@ async fn paper(
             let position_before = portfolio.position(&bar.symbol).qty;
             if let Some(order) = pending.take() {
                 let fill = broker.submit(&order, bar.open, clock.now())?;
+                let was_flat = position_before.is_zero();
                 portfolio.apply(&fill);
                 trades += 1;
                 fees += fill.fee.0;
-                // A round trip completes when a position returns to flat; count
-                // it a win if equity rose over the trip — the same shape the
-                // backtest metrics use.
-                if !position_before.is_zero() && portfolio.position(&bar.symbol).qty.is_zero() {
+                let after = portfolio.position(&bar.symbol).qty;
+                // A round trip completes on a return to flat OR a sign flip, and a
+                // win is scored against the trip's ENTRY equity — the same shape
+                // the backtest metrics use (src/backtest/mod.rs). Scoring against
+                // the fixed session start mislabels a profitable trip taken while
+                // the account is underwater, and flat-only detection undercounts
+                // trips for short-capable strategies.
+                let flipped = !was_flat
+                    && !after.is_zero()
+                    && (after > Decimal::ZERO) != (position_before > Decimal::ZERO);
+                let closed = !was_flat && after.is_zero();
+                if closed || flipped {
                     round_trips += 1;
-                    if portfolio.equity(|_| bar.open) > starting_cash {
-                        wins += 1;
+                    if let Some(entry) = entry_equity.take() {
+                        if portfolio.equity(|_| bar.open) > entry {
+                            wins += 1;
+                        }
                     }
+                }
+                if !after.is_zero() && (was_flat || flipped || entry_equity.is_none()) {
+                    entry_equity = Some(portfolio.equity(|_| bar.open));
                 }
                 fills.push(RunFill {
                     ts: fill.ts,
@@ -1280,14 +1297,19 @@ async fn backtest(
     let tf: Timeframe = tf.parse()?;
 
     let mut bars = catalog.read(Venue::Coinbase, &symbol, tf).await?;
-    if let (Some(f), t) = (from, to) {
-        let range = TimeRange::new(
-            parse_date(f)?,
-            match t {
-                Some(t) => parse_date(t)?,
-                None => Utc::now(),
-            },
-        )?;
+    // Apply the window when EITHER bound is given. Keying only off `from` meant a
+    // `--to` without `--from` was silently ignored and the backtest ran over the
+    // whole catalogue, reporting metrics for a different period than requested.
+    if from.is_some() || to.is_some() {
+        let start = match from {
+            Some(f) => parse_date(f)?,
+            None => chrono::DateTime::<Utc>::MIN_UTC,
+        };
+        let end = match to {
+            Some(t) => parse_date(t)?,
+            None => Utc::now(),
+        };
+        let range = TimeRange::new(start, end)?;
         bars.retain(|b| range.contains(b.ts_open));
     }
 
