@@ -95,19 +95,29 @@ pub struct BotSpec {
 /// Parse a `name=script.rhai:sleeve` deploy spec.
 ///
 /// The `name=` prefix is required. The `:sleeve` suffix is optional and defaults
-/// to `0.1`; an unparseable sleeve also falls back to `0.1` rather than failing,
-/// matching the binary's forgiving behaviour. The path is not touched here —
-/// reading and compiling it is I/O the caller owns.
+/// to `0.1` when **omitted**. But a suffix that is PRESENT and unparseable is a
+/// typo, and this sizes real capital — silently falling back to 0.1 would deploy
+/// `name=script.rhai:0.5x` at 10% instead of the intended 50%. So a present-but-
+/// unparseable sleeve is a named error, not a silent default. The path is not
+/// touched here — reading and compiling it is I/O the caller owns.
 pub fn parse_bot_spec(spec: &str) -> Result<BotSpec> {
     let (name, rest) = spec.split_once('=').ok_or_else(|| {
         Error::Other(anyhow::anyhow!(
             "expected name=script.rhai:sleeve, got {spec}"
         ))
     })?;
-    let (path, sleeve) = rest.rsplit_once(':').unwrap_or((rest, "0.1"));
-    let sleeve: Decimal = sleeve
-        .parse()
-        .unwrap_or_else(|_| Decimal::try_from(0.1).expect("0.1 is representable"));
+    let (path, sleeve) = match rest.rsplit_once(':') {
+        Some((path, s)) => {
+            let sleeve = s.parse::<Decimal>().map_err(|_| {
+                Error::Other(anyhow::anyhow!(
+                    "bot {name}: sleeve {s:?} is not a number (e.g. {name}={path}:0.5)"
+                ))
+            })?;
+            (path, sleeve)
+        }
+        // Suffix omitted: the documented default.
+        None => (rest, Decimal::try_from(0.1).expect("0.1 is representable")),
+    };
     Ok(BotSpec {
         name: name.to_string(),
         path: path.to_string(),
@@ -381,10 +391,15 @@ mod tests {
         assert_eq!(s.sleeve, dec!(0.1));
     }
 
+    /// A sleeve that is PRESENT but unparseable is a typo that would otherwise
+    /// silently deploy the wrong capital (`:0.5x` → 10% not 50%), so it is a named
+    /// error — while an OMITTED sleeve still defaults to 0.1 (test above).
     #[test]
-    fn an_unparseable_sleeve_falls_back_rather_than_failing() {
-        let s = parse_bot_spec("btc=btc.rhai:huge").unwrap();
-        assert_eq!(s.sleeve, dec!(0.1));
+    fn a_present_but_unparseable_sleeve_is_a_named_error() {
+        for spec in ["btc=btc.rhai:huge", "btc=btc.rhai:0.5x", "btc=btc.rhai:"] {
+            let err = parse_bot_spec(spec).unwrap_err();
+            assert!(err.to_string().contains("sleeve"), "names the sleeve: {err}");
+        }
     }
 
     #[test]
