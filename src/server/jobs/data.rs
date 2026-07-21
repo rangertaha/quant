@@ -276,6 +276,18 @@ pub struct ReconcileJob {
     pub data_dir: PathBuf,
 }
 
+/// Whether a venue candle should be compared against the catalogue.
+///
+/// Two conditions, both needed to keep the comparison symmetric with the
+/// range-filtered stored side: the bar's bucket start is inside the requested
+/// window, AND its bucket has already closed (`ts_close <= now`). The catalogue
+/// only ever holds CLOSED bars, so including the venue's still-forming candle —
+/// which it returns for the bucket containing "now" — would flag a spurious
+/// `MissingLocal` on every open-ended reconcile.
+fn is_reconcilable(bar: &crate::core::Bar, range: &TimeRange, now: chrono::DateTime<Utc>) -> bool {
+    range.contains(bar.ts_open) && bar.ts_close <= now
+}
+
 #[async_trait]
 impl Job for ReconcileJob {
     fn kind(&self) -> &str {
@@ -321,9 +333,19 @@ impl Job for ReconcileJob {
         stored.retain(|b| range.contains(b.ts_open));
 
         ctx.progress(0.4, "re-fetching from venue");
-        let fresh = crate::plugins::ingress::data_source::for_venue(venue)?
+        let mut fresh = crate::plugins::ingress::data_source::for_venue(venue)?
             .candles(&symbol, tf, range)
             .await?;
+        // Filter `fresh` the SAME way as `stored` (same range window) and drop the
+        // still-forming bucket. The catalogue only ever stores CLOSED bars, but a
+        // venue's `candles` returns the in-progress candle for the bucket
+        // containing "now"; with the default open-ended `to = now`, that bucket
+        // exists only on the venue side and `reconcile` would flag it as a
+        // spurious `MissingLocal` (a DATA.BAR_MISMATCH) on essentially every run.
+        // A bar is closed iff its `ts_close` has passed — mirror the aggregator's
+        // rule so both sides compare the identical set of closed buckets.
+        let now = Utc::now();
+        fresh.retain(|b| is_reconcilable(b, &range, now));
 
         ctx.progress(0.9, "reconciling");
         // Stored is the local side, the freshly-fetched candle the official one:
@@ -435,6 +457,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The still-forming bucket the venue returns for "now" must be excluded from
+    /// a reconcile, or it flags a spurious `MissingLocal` on every open-ended run
+    /// (the catalogue only stores CLOSED bars). Also excludes out-of-range bars,
+    /// keeping the venue side symmetric with the range-filtered stored side.
+    #[test]
+    fn is_reconcilable_excludes_the_forming_bucket_and_out_of_range_bars() {
+        let base = 1_704_117_600i64; // hour-aligned
+        let from = Utc.timestamp_opt(base, 0).unwrap();
+        // "now" is 90 minutes into bucket 3, so buckets 0,1,2 are closed.
+        let now = Utc.timestamp_opt(base + 3 * 3600 + 1800, 0).unwrap();
+        let range = TimeRange::new(from, now).unwrap();
+
+        for i in 0..3 {
+            assert!(
+                is_reconcilable(&bar_at(base + i * 3600), &range, now),
+                "closed, in-range bucket {i} is reconcilable"
+            );
+        }
+        // Bucket 3: ts_open is in range and before now, but ts_close is in the
+        // future — the in-progress candle the venue returns. Excluded.
+        assert!(
+            !is_reconcilable(&bar_at(base + 3 * 3600), &range, now),
+            "the still-forming bucket is excluded"
+        );
+        // A bar before the window start is excluded.
+        assert!(
+            !is_reconcilable(&bar_at(base - 3600), &range, now),
+            "a bar before the range is excluded"
+        );
     }
 
     /// The reconcile job's result rows carry the mismatch kind and, for a
