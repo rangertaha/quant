@@ -529,15 +529,34 @@ mod tests {
         assert_eq!(v[0], Verdict::Allow);
     }
 
+    /// The rate cap is runaway-loop protection, but a risk-REDUCING order is
+    /// exempt — the same "de-risking must always be possible" stance as
+    /// GlobalConcentration. Otherwise an operator's flatten loses to the new
+    /// entries that filled the per-second budget (`on_bar` batches Running-bot
+    /// opens before Flattening-bot closes, and the gate walks front-to-back). A
+    /// reduce can't run away: it is bounded by the position, and the moment it
+    /// crosses flat a further order OPENS a position and is no longer reducing, so
+    /// it is caught by the cap again.
     #[test]
-    fn the_rate_limit_applies_to_reducing_orders_too() {
-        // A runaway loop emitting sells is still a runaway loop.
+    fn the_rate_limit_exempts_reducing_orders_but_still_caps_openers() {
         let gate = Gate::new();
+
+        // A reducing sell (long 100 @ 100, sell 1) at the cap is EXEMPT -> allowed.
         let mut s = state(dec!(1000000));
         s.orders_this_second = 10;
         s.exposure.insert("BTC-USD".into(), dec!(10000));
-        let v = ev(&gate, order(Side::Sell, dec!(1)), dec!(100), &mut s);
-        assert_eq!(v[0], Verdict::Reject("RISK.RATE_LIMIT"));
+        let reduce = ev(&gate, order(Side::Sell, dec!(1)), dec!(100), &mut s);
+        assert_eq!(reduce[0], Verdict::Allow, "a de-risking exit is not rate-capped");
+
+        // An OPENING buy from flat at the cap is still rejected (runaway guard).
+        let mut s = state(dec!(1000000));
+        s.orders_this_second = 10;
+        let open = ev(&gate, order(Side::Buy, dec!(1)), dec!(100), &mut s);
+        assert_eq!(
+            open[0],
+            Verdict::Reject("RISK.RATE_LIMIT"),
+            "new risk is still capped"
+        );
     }
 
     /// Limits are configurable; membership is not. No configuration can

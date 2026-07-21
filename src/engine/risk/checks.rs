@@ -129,7 +129,22 @@ impl RiskCheck for OrderRate {
     fn name(&self) -> &'static str {
         "RISK.RATE_LIMIT"
     }
-    fn applies(&self, _reducing: bool) -> bool {
+    fn applies(&self, reducing: bool) -> bool {
+        // De-risking must always be possible. Without this exemption, exits lose
+        // to entries in a rate-limited tick: `on_bar` batches every Running bot's
+        // (possibly opening) order before the Flattening bots' closes, and the
+        // gate walks the batch front-to-back incrementing `orders_this_second`, so
+        // ten new entries could exhaust the cap and leave an operator-intended
+        // flatten `Reject`ed with RISK.RATE_LIMIT — new risk admitted while
+        // risk-reducing exits are refused. A reducing order can't run away (it only
+        // shrinks toward flat), so it is exempt from the runaway-loop cap, exactly
+        // like GlobalConcentration.
+        !reducing
+    }
+    fn exempt_on_bot_reduce(&self) -> bool {
+        // Key off the ORIGINATING bot's own position (a per-bot flatten/reduce),
+        // not the net — an incident flatten of two offsetting legs must not be
+        // throttled. Same rationale as GlobalConcentration::exempt_on_bot_reduce.
         true
     }
     fn check(&self, _o: &Order, _p: Decimal, s: &ProvisionalState) -> Verdict {
