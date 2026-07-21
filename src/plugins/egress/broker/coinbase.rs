@@ -204,36 +204,88 @@ impl CoinbaseBroker {
     ///
     /// On spot a resting stop holds the base balance, so an unknown open order
     /// makes both `flatten` and position reconciliation wrong.
+    ///
+    /// Two ways that invariant used to break silently, both fixed here:
+    ///
+    /// - **A non-success response must be an error, never an empty book.** The
+    ///   old code parsed the body without checking the status, so a 401/403/5xx
+    ///   (an error object, not an array) at best surfaced as a parse error and at
+    ///   worst as an empty list — reconciliation would then believe nothing is
+    ///   resting. `balances()` already guards this way; `open_orders` now does too.
+    /// - **The Exchange API cursor-paginates.** `/orders` returns at most one
+    ///   page and a `cb-after` header pointing at the next; reading only the first
+    ///   page hides every resting order beyond it. We follow the cursor to the end.
     pub async fn open_orders(&self) -> Result<Vec<String>> {
         let creds = self
             .credentials
             .as_ref()
             .ok_or_else(|| Error::Other(anyhow::anyhow!("LIVE.NO_CREDENTIALS")))?;
 
-        let path = "/orders?status=open";
-        let ts = Utc::now().timestamp().to_string();
-        let sign = Self::sign(creds.secret.expose(), &ts, "GET", path, "")?;
+        let mut ids = Vec::new();
+        let mut after: Option<String> = None;
+        // Backstop against a venue that never stops handing back a cursor: a real
+        // resting-order set is tiny, so 1000 pages (100k orders) can only be a bug.
+        for _ in 0..1000 {
+            let path = match &after {
+                Some(cursor) => format!("/orders?status=open&limit=100&after={cursor}"),
+                None => "/orders?status=open&limit=100".to_string(),
+            };
+            let ts = Utc::now().timestamp().to_string();
+            let sign = Self::sign(creds.secret.expose(), &ts, "GET", &path, "")?;
 
-        let resp = self
-            .http
-            .get(format!("{}{}", self.base, path))
-            .header("CB-ACCESS-KEY", creds.key.expose())
-            .header("CB-ACCESS-SIGN", sign)
-            .header("CB-ACCESS-TIMESTAMP", ts)
-            .header("CB-ACCESS-PASSPHRASE", creds.passphrase.expose())
-            .send()
-            .await
-            .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
+            let resp = self
+                .http
+                .get(format!("{}{}", self.base, path))
+                .header("CB-ACCESS-KEY", creds.key.expose())
+                .header("CB-ACCESS-SIGN", sign)
+                .header("CB-ACCESS-TIMESTAMP", ts)
+                .header("CB-ACCESS-PASSPHRASE", creds.passphrase.expose())
+                .send()
+                .await
+                .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
 
-        let rows: Vec<serde_json::Value> = resp
-            .json()
-            .await
-            .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
+            // Fail loud on a non-success status — an empty book here is dangerous.
+            if !resp.status().is_success() {
+                return Err(Error::VenueRejected {
+                    status: resp.status().as_u16(),
+                    body: resp.text().await.unwrap_or_default(),
+                });
+            }
 
-        Ok(rows
-            .iter()
+            // The next-page cursor is a response header, read before the body is
+            // consumed by `.json()`.
+            let next = resp
+                .headers()
+                .get("cb-after")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+
+            let rows: Vec<serde_json::Value> = resp
+                .json()
+                .await
+                .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
+            let page_len = rows.len();
+            ids.extend(Self::order_ids(&rows));
+
+            // Stop when the venue offers no further cursor, the cursor stops
+            // advancing, or the page came back empty.
+            match next {
+                Some(cursor) if page_len > 0 && Some(&cursor) != after.as_ref() => {
+                    after = Some(cursor)
+                }
+                _ => break,
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Extract order ids from an Exchange `/orders` page. Split out so the
+    /// id-shape handling (skip rows without a string `id`) is unit-testable
+    /// without a live venue.
+    fn order_ids(rows: &[serde_json::Value]) -> Vec<String> {
+        rows.iter()
             .filter_map(|r| Some(r.get("id")?.as_str()?.to_string()))
-            .collect())
+            .collect()
     }
 
     /// Probe the credentials without placing anything.
@@ -491,5 +543,21 @@ mod tests {
         let broker = CoinbaseBroker::new();
         assert!(broker.balances().await.is_err());
         assert!(broker.open_orders().await.is_err());
+    }
+
+    /// Order-id extraction pulls every string `id` and skips malformed rows,
+    /// across pages — the pure part of the paginated `open_orders` walk.
+    #[test]
+    fn order_ids_collects_string_ids_and_skips_malformed_rows() {
+        let page = serde_json::json!([
+            { "id": "a1", "status": "open" },
+            { "status": "open" },              // no id → skipped
+            { "id": 42 },                       // non-string id → skipped
+            { "id": "b2" },
+        ]);
+        let rows = page.as_array().unwrap();
+        assert_eq!(CoinbaseBroker::order_ids(rows), vec!["a1", "b2"]);
+        // An empty page yields no ids (the pagination loop's stop condition).
+        assert!(CoinbaseBroker::order_ids(&[]).is_empty());
     }
 }
