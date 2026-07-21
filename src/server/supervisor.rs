@@ -613,6 +613,17 @@ impl Supervisor {
             .map(|b| b.position * price.0)
             .sum()
     }
+
+    /// Gross notional exposure across EVERY bot's position, marked at `price`.
+    ///
+    /// The account view's "Exposure" figure — the sum of |position|·price over all
+    /// instruments, not one hardcoded symbol. The server tracks a single live mark
+    /// (`last_price`), so all instruments use it: exact for a single-symbol
+    /// deployment, an approximation for a multi-symbol one until per-symbol marks
+    /// are tracked.
+    pub fn gross_exposure(&self, price: Price) -> Decimal {
+        self.bots.iter().map(|b| (b.position * price.0).abs()).sum()
+    }
 }
 
 #[cfg(test)]
@@ -670,6 +681,31 @@ mod tests {
             p(close),
             Quantity(Decimal::ONE),
         )
+    }
+
+    /// Gross exposure sums |position|·price across every bot and instrument —
+    /// the account view's figure, not one hardcoded symbol. Longs and shorts add
+    /// (gross), and a second instrument is included.
+    #[test]
+    fn gross_exposure_covers_every_bot_and_instrument() {
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.add(
+            BotHandle::new("a", Symbol::new("BTC-USD").unwrap(), Box::new(NoOp)),
+            dec!(0.3),
+        )
+        .unwrap();
+        sup.add(
+            BotHandle::new("b", Symbol::new("ETH-USD").unwrap(), Box::new(NoOp)),
+            dec!(0.3),
+        )
+        .unwrap();
+        sup.bots[0].position = dec!(2); // long BTC
+        sup.bots[1].position = dec!(-3); // short ETH
+
+        // |2|·100 + |-3|·100 = 500 — both instruments, shorts count gross.
+        assert_eq!(sup.gross_exposure(Price(dec!(100))), dec!(500));
+        // The old single-symbol helper still reports just BTC's net.
+        assert_eq!(sup.exposure("BTC-USD", Price(dec!(100))), dec!(200));
     }
 
     /// A bot returning a non-finite target must not have its live position

@@ -667,7 +667,8 @@ async fn account(
         "equity": sup.equity.to_string(),
         "kill_switch": sup.kill_switch,
         "allocated": sup.allocator.total_allocated().to_string(),
-        "exposure": sup.exposure("BTC-USD", Price(price)).to_string(),
+        // Gross exposure across every bot's real position — not a hardcoded symbol.
+        "exposure": sup.gross_exposure(Price(price)).to_string(),
     })))
 }
 
