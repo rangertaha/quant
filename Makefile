@@ -209,7 +209,9 @@ app-build: ## Build the desktop app bundle (release)
 	cargo tauri build
 
 .PHONY: app-check
-app-check: ## Typecheck + build the frontend and check the Tauri backend
+app-check: ## Lint, test, typecheck + build the frontend and check the Tauri backend
+	npm --prefix ui run lint
+	npm --prefix ui test
 	npm --prefix ui run build
 	cd src-tauri && $(CARGO) check
 
