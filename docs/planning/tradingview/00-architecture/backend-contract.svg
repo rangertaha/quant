@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" role="img" aria-label="Backend contract map: React hooks on the left, their missing quant serve routes and SSE topics on the right, tagged with B-milestones; B1 quotes is the deepest unblock.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#3b6ea5;stroke-width:1.6;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.tag{fill:#d8ab52}.foot{fill:#5a6472}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="520"/>
+  <text class="eyebrow" x="40" y="40">TRADINGVIEW PARITY · 00 ARCHITECTURE · BACKEND CONTRACT</text>
+  <text class="title" x="40" y="66">What quant serve owes the hooks</text>
+  <text class="lead" x="40" y="86">Left: the React L0/L1 contracts. Right: the missing routes + SSE topics, tagged by B-milestone.</text>
+
+  <!-- hooks column -->
+  <rect class="store" x="50" y="110" width="240" height="360" rx="6"/>
+  <text class="name" x="66" y="134">React contracts</text>
+  <text class="mono" x="66" y="160">useQuotes</text>
+  <text class="mono" x="66" y="192">useBars (live tick)</text>
+  <text class="mono" x="66" y="224">useBook</text>
+  <text class="mono" x="66" y="256">LayoutStore (server tier)</text>
+  <text class="mono" x="66" y="288">useOrders/Positions/Fills</text>
+  <text class="mono" x="66" y="320">alerts (server firing)</text>
+  <text class="mono" x="66" y="352">useMarks</text>
+  <text class="mono" x="66" y="384">SymbolSearch / Details</text>
+  <text class="mono" x="66" y="416">SeriesRenderer 'server'</text>
+  <text class="mono" x="66" y="448">useEventStream(topics)</text>
+
+  <!-- backend column -->
+  <rect class="planned" x="420" y="110" width="530" height="360" rx="6"/>
+  <text class="tag" x="436" y="128">ALL ⛔ / 🟡 SERVER WORK</text>
+  <text class="sub" x="436" y="160"><tspan class="tag">B1 </tspan>populate latest_quotes + SSE quote topic — deepest unblock</text>
+  <text class="sub" x="436" y="192"><tspan class="tag">B6 </tspan>bar-tick stream; /bars countBack + noData paging</text>
+  <text class="sub" x="436" y="224"><tspan class="tag">B4 </tspan>GET /book/{sym} + stream; fix BookSnapshot.bids ordering</text>
+  <text class="sub" x="436" y="256"><tspan class="tag">B3 </tspan>/layouts · /drawings · /templates · /settings CRUD</text>
+  <text class="sub" x="436" y="288"><tspan class="tag">B5 </tspan>/positions /fills /balances · paper POST /orders + /preview · SSE</text>
+  <text class="sub" x="436" y="320"><tspan class="tag">B2 </tspan>evaluator over B1 quotes · fire history · SSE alert topic</text>
+  <text class="sub" x="436" y="352">events store → GET /marks (splits/divs/earnings/halts)</text>
+  <text class="sub" x="436" y="384">/search fields (type/exchange/logos) · GET /symbol/{sym}/meta · symbology</text>
+  <text class="sub" x="436" y="416"><tspan class="tag">B6 </tspan>udwf expansion: RSI/MACD/BBands/ATR/VWAP/Stoch</text>
+  <text class="sub" x="436" y="448">topic-filtered /events subscription (design with B1)</text>
+
+  <path class="arrow" d="M290 156 L420 156"/>
+  <path class="arrow" d="M290 188 L420 188"/>
+  <path class="arrow" d="M290 220 L420 220"/>
+  <path class="arrow" d="M290 252 L420 252"/>
+  <path class="arrow" d="M290 284 L420 284"/>
+  <path class="arrow" d="M290 316 L420 316"/>
+  <path class="arrow" d="M290 348 L420 348"/>
+  <path class="arrow" d="M290 380 L420 380"/>
+  <path class="arrow" d="M290 412 L420 412"/>
+  <path class="arrow" d="M290 444 L420 444"/>
+
+  <text class="foot" x="40" y="500">Hooks hydrate from HTTP and stay live from SSE with identical payload shapes. Deferred: interval aggregation, computed symbols, sessions/corporate actions, news, snapshot links.</text>
+</svg>

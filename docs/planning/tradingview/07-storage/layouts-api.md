@@ -50,6 +50,10 @@ interface LayoutDoc {
   // drawings deliberately NOT here — they live in the per-symbol drawings
   //   document (§4), TV's "save drawings separately" model
   panels: { right: string[]; bottom: string[] }  // visible panel ids
+  windows: WindowState[]        // detached OS windows (06-shell
+                                //   detached-windows.md): {kind:
+                                //   'panel'|'chart', id, bounds, monitor,
+                                //   pinnedSymbol?} — reopened on restore
   config: AppConfig             // embedded 01-widget config snapshot
   updated_at: string            // RFC 3339, echoed by the server
 }

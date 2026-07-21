@@ -130,13 +130,28 @@ on its own.
 - Done when: pack tools appear in rail flyouts + palette + object tree; each
   supports move/edit/style/template like existing tools.
 
-**F5. Compare + multi-chart sync** *(medium)*
+**F5. Compare + multi-chart sync + detached windows** *(medium)*
 - **Compare overlay**: fetch a second symbol's bars, render normalized (% or
-  price) series on the main pane; compare menu mirroring the indicator menu.
+  price) series on the main pane; per TV's model, implemented as an
+  `IndicatorDef` overlay (Compare is internally a study).
 - **Linked groups**: crosshair / symbol / interval sync across `ChartPane`s
   (color-group model like TradingView).
+- **Detached windows** (beyond-TV, Tauri): any panel or chart pane as its own
+  OS window — `PanelHost` route + `BroadcastChannel` event transport +
+  follow/pin context + `LayoutDoc.windows[]` persistence
+  (see `tradingview/06-shell/detached-windows.md`). Detach-and-follow ships
+  before sync; detached chart panes join link groups when sync lands.
 - Done when: 2+ symbols overlay correctly across timeframes; panes in a group
-  follow symbol/interval changes; crosshair tracks across panes.
+  follow symbol/interval changes; crosshair tracks across panes; a detached
+  panel survives restart and a detached chart pane syncs with its group.
+
+**F7. Custom dashboards (Grafana model — beyond-TV)** *(medium; after F1 + the
+component core)*
+- `vizRegistry` + `<VizPanel>`/`<StatTile>` + `useQuery`; hardcoded
+  `DashboardDoc` first (rebuild the Runs panel as one), then the drag-grid
+  editor + `$variables`; panels placeable in grid / dock slot / detached
+  window. Ships the default Portfolio / Venue-health / Bot-fleet dashboards.
+- Pairs with **B7** below. Full plan: `tradingview/09-dashboards/README.md`.
 
 **F6. Price-derived chart types** *(medium)*
 - **Renko, Kagi, Point & Figure, Line Break, Range** as `chartTypeRegistry`
@@ -189,6 +204,11 @@ on its own.
 - Done when: a paper order round-trips broker-plugin → fill → position →
   panel, with the kill-switch honored.
 
+**B7. Query route (dashboards)** *(small, independent)*
+- Read-only `POST /query`: DataFusion SQL over the per-concern stores
+  (market-data catalog, analysis, orders, runs/jobs), allow-listed tables,
+  row/time limits, Arrow/JSON out. The datasource behind F7's panels.
+
 **B6. Streaming datafeed** *(quality-of-life, after B1)*
 - True `subscribeBars` semantics: live bar updates over SSE/WS replacing the
   15s poll; `GET /indicators/{kind}` expansion (RSI/MACD/BBands/ATR/VWAP/Stoch
@@ -212,7 +232,13 @@ on its own.
 
 ## Suggested order
 
-Tracks interleave; frontend never blocks on backend.
+Tracks interleave; frontend never blocks on backend. **Component-first:**
+every F-milestone builds its shared components once per the catalogue in
+`tradingview/00-architecture/components.md` (build order there: `appEvents` +
+`AppConfig` → `<SchemaForm>` → `<DataTable>` + `format` → `<OverlayCanvas>`
+layers + selection → `<SeriesRenderer>` blocks → `<PanelFrame>` + `windows` →
+`commandStack`) — features then land as registry entries. F7/B7 (dashboards +
+query route) slot in any time after `<DataTable>`/`<SeriesRenderer>` exist.
 
 | Step | Milestone | Why now |
 |---|---|---|

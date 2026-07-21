@@ -19,6 +19,7 @@ everything here goes through [07-storage](../07-storage/README.md).
 | [top-toolbar.md](top-toolbar.md) | every toolbar control: symbol-search dialog (facets, spreads, `SearchSymbolResultItem` → `GET /search` schema, `symbol_search_complete` hook), interval/chart-type/indicator favorites, `time_frames`/`TimeFrameItem` range-bar config, `custom_formatters` + `ISymbolValueFormatter` formatting seams, snapshot variants, undo/redo, save/load, custom buttons, shortcuts | 🟡 core ✅; favorites / compare / snapshot / fullscreen / undo-redo / custom buttons ⛔; range-bar presets + formatting hardcoded |
 | [watchlist-details-news.md](watchlist-details-news.md) | widget-bar panels + TV `WidgetBarParams`/`WatchlistSettings` shape: full `IWatchListApi` (12 methods + 5 events → `lib/watchGroups.ts` store parity), sections/columns/import-export, quote contract, details fields, `NewsItem`/`GetNewsResponse` news contract + refresh model, data window | 🟡 watchlist + details client-side; data window ✅; news ⛔️ext |
 | [multi-chart-layouts.md](multi-chart-layouts.md) | TV's ten `LayoutType` grid codes, widget-level API (pane addressing, `setLayout`, five `IWatchedValue<boolean>` sync flags), per-chart vs layout-global persistence, four sync dimensions as per-group toggles | 🟡 grid exists; no sync, no per-pane symbol |
+| [detached-windows.md](detached-windows.md) | **beyond-TV**: panels/chart panes as real OS windows (Tauri `WebviewWindow` + `PanelHost` route), `BroadcastChannel` event transport, follow/pin context, `LayoutDoc.windows[]` persistence | ⛔ single window today; lands with F5 |
 
 ## Our state (summary)
 
@@ -41,7 +42,8 @@ everything here goes through [07-storage](../07-storage/README.md).
 
 - **F1** — snapshot export + fullscreen (two toolbar buttons).
 - **F4** — the command/undo stack; the toolbar's undo/redo buttons ride on it.
-- **F5** — compare overlay + linked multi-chart groups.
+- **F5** — compare overlay + linked multi-chart groups + detached windows
+  (they share the broadcast/sync layer; detach-and-follow is shippable first).
 - **B1** — quote pipeline; turns the watchlist and details panels live.
 - **B3** — charts storage; server persistence for watchlists and layouts.
 

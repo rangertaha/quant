@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 460" role="img" aria-label="Composition matrix heat view: shared components as rows, plan areas as columns, dots where an area composes from a component; appEvents, format, SchemaForm, DataTable and OverlayCanvas are the fullest rows.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:12px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .dot{fill:#3b6ea5}
+      .dotp{fill:none;stroke:#c79436;stroke-width:1.5}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .grid{stroke:#e3e9f0;stroke-width:1}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.dot{fill:#6ea3d8}.dotp{stroke:#d8ab52}.foot{fill:#5a6472}.grid{stroke:#232d3a}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="460"/>
+  <text class="eyebrow" x="40" y="40">TRADINGVIEW PARITY · 00 ARCHITECTURE · COMPOSITION MAP</text>
+  <text class="title" x="40" y="66">Reuse at a glance</text>
+  <text class="lead" x="40" y="86">● area composes from the component — the fullest rows are the build-first components.</text>
+
+  <!-- column headers -->
+  <text class="sub" x="330" y="118">01</text><text class="sub" x="390" y="118">02</text>
+  <text class="sub" x="450" y="118">03</text><text class="sub" x="510" y="118">04</text>
+  <text class="sub" x="570" y="118">05</text><text class="sub" x="630" y="118">06</text>
+  <text class="sub" x="690" y="118">07</text><text class="sub" x="750" y="118">08</text>
+  <text class="sub" x="800" y="118">Bots/Win</text>
+
+  <!-- rows -->
+  <rect class="band" x="40" y="128" width="920" height="30" rx="4"/>
+  <text class="name" x="52" y="148">appEvents (+broadcast)</text>
+  <circle class="dot" cx="336" cy="143" r="5"/><circle class="dot" cx="456" cy="143" r="5"/><circle class="dot" cx="516" cy="143" r="5"/><circle class="dot" cx="576" cy="143" r="5"/><circle class="dot" cx="636" cy="143" r="5"/><circle class="dot" cx="696" cy="143" r="5"/><circle class="dot" cx="756" cy="143" r="5"/><circle class="dot" cx="822" cy="143" r="5"/>
+
+  <text class="name" x="52" y="180">format (Decimal-aware)</text>
+  <circle class="dot" cx="396" cy="175" r="5"/><circle class="dot" cx="456" cy="175" r="5"/><circle class="dot" cx="516" cy="175" r="5"/><circle class="dot" cx="576" cy="175" r="5"/><circle class="dot" cx="636" cy="175" r="5"/><circle class="dot" cx="756" cy="175" r="5"/>
+
+  <rect class="band" x="40" y="192" width="920" height="30" rx="4"/>
+  <text class="name" x="52" y="212">&lt;SchemaForm/&gt;</text>
+  <circle class="dot" cx="336" cy="207" r="5"/><circle class="dot" cx="456" cy="207" r="5"/><circle class="dot" cx="516" cy="207" r="5"/><circle class="dot" cx="576" cy="207" r="5"/><circle class="dot" cx="756" cy="207" r="5"/>
+
+  <text class="name" x="52" y="244">&lt;DataTable/&gt;</text>
+  <circle class="dot" cx="576" cy="239" r="5"/><circle class="dot" cx="636" cy="239" r="5"/><circle class="dot" cx="756" cy="239" r="5"/><circle class="dotp" cx="822" cy="239" r="5"/>
+
+  <rect class="band" x="40" y="256" width="920" height="30" rx="4"/>
+  <text class="name" x="52" y="276">&lt;OverlayCanvas/&gt; layers</text>
+  <circle class="dot" cx="396" cy="271" r="5"/><circle class="dot" cx="456" cy="271" r="5"/><circle class="dot" cx="576" cy="271" r="5"/><circle class="dot" cx="756" cy="271" r="5"/>
+
+  <text class="name" x="52" y="308">&lt;SeriesRenderer/&gt; blocks</text>
+  <circle class="dot" cx="456" cy="303" r="5"/><circle class="dot" cx="516" cy="303" r="5"/><circle class="dot" cx="636" cy="303" r="5"/><circle class="dotp" cx="822" cy="303" r="5"/>
+
+  <rect class="band" x="40" y="320" width="920" height="30" rx="4"/>
+  <text class="name" x="52" y="340">&lt;TabbedDialog/&gt;</text>
+  <circle class="dot" cx="336" cy="335" r="5"/><circle class="dot" cx="456" cy="335" r="5"/><circle class="dot" cx="516" cy="335" r="5"/><circle class="dot" cx="696" cy="335" r="5"/><circle class="dot" cx="756" cy="335" r="5"/>
+
+  <text class="name" x="52" y="372">&lt;PanelFrame/&gt;</text>
+  <circle class="dot" cx="576" cy="367" r="5"/><circle class="dot" cx="636" cy="367" r="5"/><circle class="dot" cx="756" cy="367" r="5"/><circle class="dot" cx="822" cy="367" r="5"/>
+
+  <rect class="band" x="40" y="384" width="920" height="30" rx="4"/>
+  <text class="name" x="52" y="404">LayoutStore</text>
+  <circle class="dot" cx="456" cy="399" r="5"/><circle class="dot" cx="516" cy="399" r="5"/><circle class="dot" cx="636" cy="399" r="5"/><circle class="dot" cx="696" cy="399" r="5"/><circle class="dot" cx="822" cy="399" r="5"/>
+
+  <text class="foot" x="40" y="440">Full row/column detail incl. hooks and remaining stores: composition-map.md · hollow ○ = later consumer (screener, signal plots).</text>
+</svg>

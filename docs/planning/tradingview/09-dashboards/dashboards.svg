@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 540" role="img" aria-label="Grafana-style dashboard builder: a grid of VizPanels — stat tiles, time-series, tree table, quote tiles — each bound to a QuerySpec resolved by hooks or the DataFusion /query route; edit mode adds panels from the vizRegistry.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .up{fill:#2f9e6e}.dn{fill:#c25e5e}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#3b6ea5;stroke-width:1.8;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.tag{fill:#d8ab52}.up{fill:#3fbf8a}.dn{fill:#e07a7a}
+        .foot{fill:#5a6472}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="540"/>
+  <text class="eyebrow" x="40" y="40">TRADINGVIEW PARITY · 09 DASHBOARDS</text>
+  <text class="title" x="40" y="66">Custom panels, Grafana-style</text>
+  <text class="lead" x="40" y="86">Every panel = visualization (vizRegistry) × query (QuerySpec) in a drag grid; saved as a DashboardDoc.</text>
+
+  <!-- dashboard frame -->
+  <rect class="band" x="40" y="100" width="620" height="360" rx="8"/>
+  <rect class="api" x="52" y="110" width="596" height="26" rx="4"/>
+  <text class="sub" x="60" y="127">Portfolio dashboard · range: 30D · $symbol=BTC-USD · ✎ edit · ⇱ detach</text>
+
+  <!-- stat tiles row -->
+  <rect class="comp" x="52" y="144" width="140" height="52" rx="4"/>
+  <text class="sub" x="60" y="160">Net Assets</text><text class="name" x="60" y="180">4,802,363.64</text>
+  <rect class="comp" x="200" y="144" width="140" height="52" rx="4"/>
+  <text class="sub" x="208" y="160">Accum. PnL</text><text class="name up" x="208" y="180">+870,314.44</text>
+  <rect class="comp" x="348" y="144" width="140" height="52" rx="4"/>
+  <text class="sub" x="356" y="160">MTD PnL</text><text class="name dn" x="356" y="180">-18,903.71</text>
+  <rect class="comp" x="496" y="144" width="152" height="52" rx="4"/>
+  <text class="sub" x="504" y="160">Today</text><text class="name up" x="504" y="180">+786.72</text>
+
+  <!-- timeseries panels -->
+  <rect class="comp" x="52" y="204" width="290" height="120" rx="4"/>
+  <text class="sub" x="60" y="220">Accum. PnL % — viz: timeseries</text>
+  <path d="M64 300 L100 280 L130 290 L170 250 L210 262 L250 235 L300 240 L330 226" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+  <text class="mono" x="60" y="316">sql: SELECT t, pnl FROM runs…</text>
+  <rect class="comp" x="352" y="204" width="296" height="120" rx="4"/>
+  <text class="sub" x="360" y="220">Daily PnL — viz: timeseries(bars)</text>
+  <path d="M370 290 v-30 M390 290 v-18 M410 290 v-42 M430 290 v10 M450 290 v-25 M470 290 v14 M490 290 v-33 M510 290 v-8 M530 290 v-20 M550 290 v18 M570 290 v-28 M590 290 v-12 M610 290 v-38" stroke="#2f9e6e" stroke-width="6"/>
+  <text class="mono" x="360" y="316">stream: account.pnl (SSE)</text>
+
+  <!-- tree table -->
+  <rect class="comp" x="52" y="332" width="596" height="116" rx="4"/>
+  <text class="sub" x="60" y="348">Portfolios — viz: tree-table (DataTable hierarchy mode)</text>
+  <text class="mono" x="60" y="368">▾ MasterFund      4,802,363   +870,314   -2.21%</text>
+  <text class="mono" x="60" y="386">   FundingARB-2     503,253   +147,145   +1.92%</text>
+  <text class="mono" x="60" y="404">   HFT-2            204,475   +137,498   +9.55%</text>
+  <text class="mono" x="60" y="422">   DeFiYield-1           70    +72,520  +12.14%</text>
+  <text class="mono" x="60" y="440">sql: SELECT … FROM positions GROUP BY portfolio</text>
+
+  <!-- right: machinery -->
+  <rect class="planned" x="690" y="100" width="260" height="96" rx="6"/>
+  <text class="tag" x="704" y="118">⛔ NEW</text>
+  <text class="name" x="704" y="136">vizRegistry + &lt;VizPanel/&gt;</text>
+  <text class="sub" x="704" y="154">timeseries · stat · table · tree-table</text>
+  <text class="sub" x="704" y="170">quote-tiles · heatmap · gauge · ladder</text>
+  <text class="sub" x="704" y="186">options via &lt;SchemaForm/&gt;</text>
+
+  <rect class="planned" x="690" y="208" width="260" height="88" rx="6"/>
+  <text class="tag" x="704" y="226">⛔ NEW (BACKEND)</text>
+  <text class="name" x="704" y="244">POST /query — DataFusion SQL</text>
+  <text class="sub" x="704" y="262">read-only · allow-listed tables · limits</text>
+  <text class="sub" x="704" y="278">bars · runs · orders · fills · jobs</text>
+
+  <rect class="store" x="690" y="308" width="260" height="80" rx="6"/>
+  <text class="name" x="704" y="328">DashboardDoc (07-storage)</text>
+  <text class="sub" x="704" y="346">grid cells → PanelConfig {viz, query,</text>
+  <text class="sub" x="704" y="362">options, $vars} · /dashboards CRUD</text>
+
+  <rect class="api" x="690" y="400" width="260" height="60" rx="6"/>
+  <text class="name" x="704" y="420">Reused as-is</text>
+  <text class="sub" x="704" y="438">SeriesRenderer · DataTable · PanelFrame</text>
+  <text class="sub" x="704" y="452">hooks · appEvents($symbol) · windows</text>
+
+  <path class="arrow" d="M660 250 L690 250"/>
+  <path class="arrow" d="M660 390 L690 348"/>
+
+  <text class="foot" x="40" y="510">Default Runs/Bots/Account panels become stock DashboardDocs; dashboards register as panels and detach to their own windows. Reference look: docs/.imgs fund dashboards.</text>
+</svg>
