@@ -21,7 +21,12 @@ import {
   type ReactNode,
 } from 'react'
 import { QuantClient } from '../../lib/api'
-import { loadConnection, saveConnection, type Connection } from '../../lib/settings'
+import {
+  clearConnection,
+  loadConnection,
+  saveConnection,
+  type Connection,
+} from '../../lib/settings'
 
 export type AuthStatus = 'unauthenticated' | 'checking' | 'authenticated' | 'error'
 
@@ -98,7 +103,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const reset = useCallback(() => {
     attemptRef.current++
-    localStorage.removeItem('quant.connection')
+    clearConnection()
     setConnection(loadConnection())
     setStatus('unauthenticated')
     setError(null)

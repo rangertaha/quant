@@ -159,7 +159,12 @@ export const PANELS: PanelDef[] = [
     render: (c) => (
       <div className="stacked">
         <AccountPanel account={c.account.data} bots={c.bots.data} error={c.account.error} />
-        <OrderPanel client={c.client} bots={c.bots.data} onDone={c.refreshAll} />
+        <OrderPanel
+          client={c.client}
+          bots={c.bots.data}
+          botsError={c.bots.error}
+          onDone={c.refreshAll}
+        />
       </div>
     ),
   },
@@ -182,7 +187,7 @@ export const PANELS: PanelDef[] = [
     slot: 'bottom',
     label: 'Rhai',
     order: 30,
-    render: (c) => <RhaiPanel client={c.client} bots={c.bots.data} />,
+    render: (c) => <RhaiPanel client={c.client} bots={c.bots.data} botsError={c.bots.error} />,
   },
 ]
 

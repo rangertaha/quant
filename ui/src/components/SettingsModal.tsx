@@ -45,11 +45,24 @@ export function SettingsModal({
     [draft.baseUrl, draft.token],
   )
 
+  // Test both layers: server reachability (public /health) and — when a token
+  // is entered — token validity against the cheapest authed route. A green
+  // "Connected" from /health alone was misleading next to a token field: a
+  // wrong token still tested green.
   const test = async () => {
     setTestMsg('Testing…')
     try {
       const ok = await client.health()
-      setTestMsg(`Connected: ${ok}`)
+      if (!draft.token) {
+        setTestMsg(`Server ok: ${ok} — no token entered (public data only)`)
+        return
+      }
+      try {
+        await client.account()
+        setTestMsg(`Server ok: ${ok} — token accepted`)
+      } catch (e) {
+        setTestMsg(`Server ok: ${ok} — token REJECTED: ${String(e)}`)
+      }
     } catch (e) {
       setTestMsg(String(e))
     }
