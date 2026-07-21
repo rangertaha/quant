@@ -120,19 +120,34 @@ pub fn run(
         // An order decided on the previous bar fills at this bar's open.
         if let Some(order) = pending.take() {
             let fill = broker.submit(&order, bar.open, clock.now())?;
-            let was_flat = portfolio.position(&bar.symbol).qty.is_zero();
+            let before = portfolio.position(&bar.symbol).qty;
+            let was_flat = before.is_zero();
             portfolio.apply(&fill);
             fills += 1;
+            let after = portfolio.position(&bar.symbol).qty;
 
-            if portfolio.position(&bar.symbol).qty.is_zero() && !was_flat {
+            // A round trip completes when a non-flat position returns to flat OR
+            // FLIPS sign. A flip (e.g. target +1 → -1) closes the old position and
+            // opens the opposite one in a single fill, so it never passes through
+            // exactly zero — counting only zero-crossings would undercount trips
+            // and leave the next entry anchored to the old leg for any
+            // short-capable strategy.
+            let flipped = !was_flat
+                && !after.is_zero()
+                && (after > Decimal::ZERO) != (before > Decimal::ZERO);
+            let closed = !was_flat && after.is_zero();
+
+            if closed || flipped {
                 round_trips += 1;
                 if let Some(entry) = entry_equity.take() {
                     if portfolio.equity(|_| bar.open) > entry {
                         wins += 1;
                     }
                 }
-            } else if was_flat || entry_equity.is_none() {
-                // Opening, or re-opening after a flip: this is the new entry.
+            }
+            // Anchor the entry equity for a newly-opened position: opening from
+            // flat, the new leg of a flip, or when otherwise unanchored.
+            if !after.is_zero() && (was_flat || flipped || entry_equity.is_none()) {
                 entry_equity = Some(portfolio.equity(|_| bar.open));
             }
         }
@@ -261,6 +276,43 @@ mod tests {
         let r = run(&bars, &mut s, &zero_cost()).unwrap();
         assert_eq!(r.metrics.trades, 0);
         assert_eq!(r.metrics.ending_equity, 10_000.0);
+    }
+
+    /// Emits a preset sequence of targets, one per bar — enough to force a flip.
+    struct Scripted {
+        targets: Vec<f64>,
+        i: usize,
+    }
+    impl crate::plugins::process::strategy::Strategy for Scripted {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn on_bar(&mut self, _bar: &Bar) -> Option<f64> {
+            let t = self.targets.get(self.i).copied();
+            self.i += 1;
+            t
+        }
+    }
+
+    /// A flip (long → short in one fill) closes one cycle and opens another, so
+    /// it must count as a completed round trip even though the position never
+    /// passes through exactly zero. Sequence +1 → -1 → 0 = two round trips (the
+    /// pre-fix counter, keyed only on reaching flat, reported one).
+    #[test]
+    fn a_position_flip_counts_a_completed_round_trip() {
+        // Targets decided on bars 0/1/2 fill on bars 1/2/3.
+        let bars = bars_from(&[100.0; 6]);
+        let mut cfg = zero_cost();
+        cfg.enforce_risk = false; // isolate counting from the risk gate
+        let mut s = Scripted {
+            targets: vec![1.0, -1.0, 0.0],
+            i: 0,
+        };
+        let r = run(&bars, &mut s, &cfg).unwrap();
+        assert_eq!(
+            r.metrics.round_trips, 2,
+            "the long cycle (open → flip) and the short cycle (flip → flat) are both round trips"
+        );
     }
 
     /// The parity property: identical input must produce identical output.
