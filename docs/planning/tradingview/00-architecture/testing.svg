@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" role="img" aria-label="Testing pyramid per layer: registry meta-tests and store unit tests at the base, hook integration and primitive visual tests in the middle, thin e2e smoke at the top; golden vectors and property suites on the side.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="440"/>
+  <text class="eyebrow" x="40" y="40">TRADINGVIEW PARITY · 00 ARCHITECTURE · TESTING</text>
+  <text class="title" x="40" y="66">One dominant test kind per layer</text>
+  <text class="lead" x="40" y="86">Registries make completeness checkable: an entry without its artifacts fails CI, not code review.</text>
+
+  <!-- pyramid -->
+  <rect class="api" x="330" y="104" width="240" height="44" rx="5"/>
+  <text class="name" x="344" y="122">e2e smoke (Playwright)</text>
+  <text class="sub" x="344" y="138">seeded quant serve · tauri-driver window path</text>
+
+  <rect class="comp" x="250" y="156" width="400" height="52" rx="5"/>
+  <text class="name" x="264" y="176">L3 primitives — RTL + Storybook + visual diff</text>
+  <text class="sub" x="264" y="194">stories are the screenshot corpus · light AND dark</text>
+
+  <rect class="comp" x="170" y="216" width="560" height="52" rx="5"/>
+  <text class="name" x="184" y="236">L0 hooks — integration vs msw + fake SSE</text>
+  <text class="sub" x="184" y="254">hydrate-HTTP → live-SSE same shape · reconnect resnapshots</text>
+
+  <rect class="store" x="90" y="276" width="720" height="60" rx="5"/>
+  <text class="name" x="104" y="296">L1 stores (zustand unit) + L2 registry META-TESTS</text>
+  <text class="sub" x="104" y="314">unique ids · every drawTool has render+hitTest · every indicator has compute+golden vector</text>
+  <text class="sub" x="104" y="330">every chartType transform monotonic · every viz renders its sample · zod parses every Def</text>
+
+  <!-- side suites -->
+  <rect class="planned" x="700" y="104" width="250" height="104" rx="6"/>
+  <text class="name" x="714" y="124">Domain suites</text>
+  <text class="sub" x="714" y="142">indicator golden vectors (TA-Lib fixtures)</text>
+  <text class="sub" x="714" y="158">drawing geometry properties (fast-check)</text>
+  <text class="sub" x="714" y="174">LayoutDoc migration frozen fixtures</text>
+  <text class="sub" x="714" y="190">datafeed 10-rule conformance vs real server</text>
+
+  <rect class="band" x="90" y="352" width="860" height="0"/>
+  <rect class="store" x="90" y="352" width="860" height="46" rx="6"/>
+  <text class="name" x="104" y="372">CI gates</text>
+  <text class="sub" x="104" y="388">tsc · oxlint · vitest · meta-tests · visual diff (PR-blocking on primitives) · e2e on merge — registry entry without artifacts = red</text>
+
+  <text class="foot" x="40" y="424">Closes the ui-no-test-harness backlog; tooling per tech-stack.md (vitest, testing-library, msw, Playwright, Storybook, fast-check).</text>
+</svg>
