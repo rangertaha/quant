@@ -105,6 +105,8 @@ is reference you reach for when you need it.
 | [planning/multi-asset.md](planning/multi-asset.md) | Multi-asset domain model — Crypto/Forex/Futures/Options; phased | ○ |
 | [planning/market-data-levels.md](planning/market-data-levels.md) | L1/L2/L3 market data — model built, Coinbase L1 live; phased | ◐ |
 | [planning/prediction-markets.md](planning/prediction-markets.md) | Kalshi + Polymarket (US/Intl) venues — Kalshi book engine built; phased | ◐ |
+| [planning/arbitrage.md](planning/arbitrage.md) | Arbitrage strategies — cross-venue/triangular/basis; synchronized feeds + multi-leg execution; phased | ○ |
+| [planning/decentralized-exchanges.md](planning/decentralized-exchanges.md) | DEX support — AMM pools + on-chain CLOBs; on-chain settlement/signing; phased | ○ |
 
 ● built — describes code that exists.
 ◐ mixed — partly built; the document flags which parts are not.
