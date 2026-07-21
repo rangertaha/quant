@@ -1,5 +1,13 @@
 # quant — documentation
 
+![Top-level architecture: one API over ingress, process and egress; a shared secret store; one database per concern.](diagrams/00-architecture.svg)
+
+*The system at a glance — start here, then drill into any block. One API fronts
+**ingress** (feeds in), **process** (the decision pipeline), and **egress**
+(orders/alerts out); secrets are shared; each stage is backed by its own store
+(market data · analysis · orders). Every block below has its own diagram and
+description.*
+
 > **Status: M0–M5 built, M6 in dry-run, M7 partial.** These documents began as a
 > specification written before the code. Much of it now exists; some of it
 > still does not. **Every document is marked below with which it is** — read
