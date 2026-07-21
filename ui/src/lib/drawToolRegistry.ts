@@ -93,14 +93,21 @@ export const TOOL_GROUPS: { group: ToolGroup; title: string }[] = [
   { group: 'tools', title: 'Measure & tools' },
 ]
 
-/** Sticky, chart-wide toggles/actions rendered below the tool groups. */
-export type ToolControlId = 'magnet' | 'keepDrawing' | 'lock' | 'hide' | 'remove'
+/**
+ * Sticky, chart-wide toggles/actions rendered below the tool groups.
+ *
+ * The toggle ids MUST match the `DrawToggles` keys exactly — `App.onToggle`
+ * writes `toggles[id]` and the Chart reads `toggles.locked` / `toggles.hidden`.
+ * Using `'lock'`/`'hide'` here (while the state keys are `locked`/`hidden`) wrote
+ * phantom properties and left Lock/Hide dead while still appearing toggled.
+ */
+export type ToolControlId = 'magnet' | 'keepDrawing' | 'locked' | 'hidden' | 'remove'
 
 export const TOOL_CONTROLS: { id: ToolControlId; glyph: string; title: string }[] = [
   { id: 'magnet', glyph: '🧲', title: 'Magnet — snap to OHLC' },
   { id: 'keepDrawing', glyph: '✎', title: 'Keep drawing mode' },
-  { id: 'lock', glyph: '🔒', title: 'Lock all drawings' },
-  { id: 'hide', glyph: '🚫', title: 'Hide all drawings' },
+  { id: 'locked', glyph: '🔒', title: 'Lock all drawings' },
+  { id: 'hidden', glyph: '🚫', title: 'Hide all drawings' },
   { id: 'remove', glyph: '🗑', title: 'Remove all drawings' },
 ]
 

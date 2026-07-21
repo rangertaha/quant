@@ -133,7 +133,19 @@ export function IndicatorMenu({ indicators, onChange, onClose }: Props) {
                     max={p.max}
                     style={{ width: 60 }}
                     value={item.params[p.key] ?? p.default}
-                    onChange={(e) => setParam(item.instanceId, p.key, Number(e.target.value))}
+                    onChange={(e) => {
+                      // Clamp to the param's declared range before storing. The
+                      // HTML `min` is NOT enforced on typed/cleared input and
+                      // `Number('') === 0`, so an unclamped 0/negative period
+                      // reaches `compute`, where composite indicators (bollinger,
+                      // stochastic, donchian, …) index `bars[-1]` and throw —
+                      // with no error boundary that blanks the whole terminal.
+                      const raw = Number(e.target.value)
+                      const lo = p.min ?? 1
+                      const hi = p.max ?? Number.POSITIVE_INFINITY
+                      const safe = Number.isFinite(raw) ? Math.min(Math.max(raw, lo), hi) : lo
+                      setParam(item.instanceId, p.key, safe)
+                    }}
                   />
                 ))}
                 <span className="ai-pane">{def.pane === 'lower' ? 'pane' : 'overlay'}</span>
