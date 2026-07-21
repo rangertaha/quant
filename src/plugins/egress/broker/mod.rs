@@ -3,5 +3,7 @@
 //! venue — see docs/architecture/layout.md#the-dependency-rule. Only the
 //! concrete impls live here.
 pub mod coinbase;
+pub mod polymarket;
 
 pub use coinbase::CoinbaseBroker;
+pub use polymarket::PolymarketBroker;
