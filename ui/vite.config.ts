@@ -37,14 +37,17 @@ export default defineConfig({
     // Browser-dev proxy to `quant serve`. The server only opens CORS on the
     // public /events stream (by design — the Tauri build uses native HTTP), so
     // plain-browser dev points the app's Server URL at THIS origin and vite
-    // forwards the API routes. Override the target with QUANT_SERVE_URL.
+    // forwards the API routes. Override the target with QUANT_SERVE_URL —
+    // read once at config load, so changing it requires a dev-server restart.
+    // Keys are anchored regexes (exact segment, then /, ? or end) — a bare
+    // string key is a prefix match, which would also hijack e.g. /barsomething.
     proxy: Object.fromEntries(
       [
         'health', 'bars', 'symbols', 'search', 'quote', 'indicators', 'events',
         'account', 'bots', 'runs', 'jobs', 'alerts', 'brokers', 'commands',
-        'plugins', 'secrets', 'signals', 'docs', 'openapi.yaml',
+        'plugins', 'secrets', 'signals', 'docs', 'openapi\\.yaml',
       ].map((p) => [
-        `/${p}`,
+        `^/${p}(/|\\?|$)`,
         { target: process.env.QUANT_SERVE_URL ?? 'http://127.0.0.1:8088', changeOrigin: true },
       ]),
     ),
