@@ -26,7 +26,9 @@ use chrono::{TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use crate::core::{Bar, Error, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue};
+use crate::core::{
+    Bar, Error, MarketDataLevel, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue,
+};
 use crate::plugins::ingress::data_source::source::DataSource;
 
 // Binance's public **market-data** host, not the trading API. It serves klines
@@ -132,6 +134,12 @@ impl DataSource for Binance {
             Timeframe::H6,
             Timeframe::D1,
         ]
+    }
+
+    /// Binance streams a keyless L2 book — the `@depth20@100ms` partial-book depth
+    /// feed wired in [`super::binance_ws::stream_book`].
+    fn supported_levels(&self) -> &'static [MarketDataLevel] {
+        &[MarketDataLevel::L2]
     }
 
     async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>> {

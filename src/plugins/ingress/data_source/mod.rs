@@ -58,8 +58,8 @@ pub async fn stream_quotes(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Quote
 
 /// Stream a venue's live **order book** (L2) as [`MarketData::Book`] snapshots.
 /// Kalshi is wired (authenticated — credentials come from the environment, see
-/// [`kalshi_auth::KalshiCreds::from_env`]); Polymarket is wired keyless (its CLOB
-/// market websocket is public); other venues refuse.
+/// [`kalshi_auth::KalshiCreds::from_env`]); Polymarket and Binance are wired
+/// keyless (public depth websockets); other venues refuse.
 pub async fn stream_book(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Result<()> {
     match venue {
         Venue::Kalshi => {
@@ -69,6 +69,7 @@ pub async fn stream_book(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<MarketD
         Venue::PolymarketUs | Venue::PolymarketIntl => {
             polymarket_ws::stream_book(symbol, tx).await
         }
+        Venue::Binance => binance_ws::stream_book(symbol, tx).await,
         other => Err(Error::VenueUnavailable(format!(
             "{other} has no live order-book feed"
         ))),
@@ -151,15 +152,15 @@ mod tests {
 
     // -- stream_book: Kalshi and Polymarket are wired -------------------------
 
-    /// Every venue except the wired book feeds (Kalshi, Polymarket) refuses the
-    /// order-book feed, naming itself. Polymarket is excluded here because its
-    /// keyless book feed is now wired — proven by `polymarket_ws`'s own tests.
+    /// Every venue except the wired book feeds (Kalshi, Polymarket, Binance)
+    /// refuses the order-book feed, naming itself. Polymarket and Binance are
+    /// excluded here because their keyless book feeds are now wired — proven by
+    /// those adapters' own tests.
     #[tokio::test]
     async fn stream_book_refuses_every_unwired_venue() {
         for v in [
             Venue::Coinbase,
             Venue::Kraken,
-            Venue::Binance,
             Venue::Massive,
         ] {
             let (tx, _rx) = mpsc::channel(1);
