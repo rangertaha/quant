@@ -120,8 +120,11 @@ impl Projection {
 
     /// Restore from the newest snapshot, then replay only what followed.
     ///
-    /// Recovery time is then bounded by the snapshot interval rather than by
-    /// the age of the account.
+    /// Recovery time is then bounded by the snapshot interval rather than by the
+    /// age of the account — **but only via this method directly.**
+    /// `restore_verified` folds from genesis as well (to prove the snapshot), so
+    /// under verification the snapshot buys no time; the snapshot optimization
+    /// pays off only once you trust snapshots enough to skip the genesis re-derive.
     ///
     /// A snapshot is a CACHE of a fold. `restore_verified` re-derives from
     /// genesis and refuses a mismatch — see its docs for why trusting one

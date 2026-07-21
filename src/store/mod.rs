@@ -3,6 +3,15 @@
 //! The store is a **port** ([`EventStore`]) with the backend chosen at runtime
 //! from `[state]` config — [`sqlite::EventLog`] by default, or
 //! [`postgres::PgEventLog`] behind the `postgres` feature.
+//!
+//! **Status: built and tested, NOT yet wired into the live path.** The
+//! `serve`/`paper` runner persists via `server::runs::RunStore` (a whole-artifact
+//! JSON rewrite per bar), and nothing on startup calls [`Projection::restore`] to
+//! reconstruct state from the log. So the "append-only log = source of truth /
+//! crash-only recovery / replay reconstructs state" guarantees below hold of this
+//! subsystem *in isolation* but are not yet the running system's recovery story —
+//! wiring the live executor to `append` before the broker and to restore on boot
+//! is a tracked follow-up.
 
 pub mod event_store;
 #[cfg(feature = "postgres")]
