@@ -33,9 +33,25 @@ pub type Snapshot = Projection;
 
 impl Projection {
     /// Apply one record. The only place state changes.
-    pub fn apply(&mut self, seq: i64, record: &Record) {
+    ///
+    /// Fallible: a numeric field that does not parse as a `Decimal` is a corrupt
+    /// log record, surfaced as `STORE.CORRUPT_PAYLOAD` (naming the seq and field)
+    /// rather than silently coerced to zero. Coercing `qty`/`price`/`fee` to 0
+    /// would replay "a fill happened" that moved neither the book nor cash — a
+    /// permanent, uncaught divergence that `restore_verified` cannot catch
+    /// (snapshot- and genesis-folds coerce identically, so they agree while both
+    /// are wrong). This matches how a bad `side` and unparseable JSON are already
+    /// refused loudly in this subsystem.
+    pub fn apply(&mut self, seq: i64, record: &Record) -> Result<()> {
         self.seq = seq;
-        let dec = |s: &str| s.parse::<Decimal>().unwrap_or_default();
+        let dec = |field: &str, s: &str| -> Result<Decimal> {
+            s.parse::<Decimal>().map_err(|e| {
+                Error::Other(anyhow::anyhow!(
+                    "STORE.CORRUPT_PAYLOAD: event seq {seq} field {field:?} is not a valid \
+                     decimal ({s:?}): {e}"
+                ))
+            })
+        };
 
         match record {
             Record::OrderSubmitted { .. } => self.orders_submitted += 1,
@@ -48,28 +64,31 @@ impl Projection {
                 fee,
                 ..
             } => {
-                self.orders_filled += 1;
-                let (qty, price, fee) = (dec(qty), dec(price), dec(fee));
-                let notional = qty * price;
-                // An `if side == "Buy" { .. } else { SELL }` treats every
+                // Validate the side FIRST, before touching any state. An
+                // `if side == "Buy" { .. } else { SELL }` treats every
                 // unrecognized value as a sell — so a venue casing change or a
-                // schema drift silently INVERTS the book on replay, with no
-                // error anywhere. Parse explicitly and refuse the unknown.
-                let entry = self.positions.entry(symbol.clone()).or_default();
-                match side.as_str() {
-                    "Buy" => {
-                        *entry += qty;
-                        self.cash -= notional;
-                    }
-                    "Sell" => {
-                        *entry -= qty;
-                        self.cash += notional;
-                    }
+                // schema drift silently INVERTS the book on replay. Parsing
+                // explicitly, and doing it before `positions.entry(..).or_default()`,
+                // means an unknown side neither mutates the book nor leaves a
+                // phantom zero-qty position entry.
+                let buy = match side.as_str() {
+                    "Buy" => true,
+                    "Sell" => false,
                     other => {
                         tracing::error!(side = other, "unknown fill side in log; skipping");
-                        self.orders_filled -= 1;
-                        return;
+                        return Ok(());
                     }
+                };
+                let (qty, price, fee) = (dec("qty", qty)?, dec("price", price)?, dec("fee", fee)?);
+                let notional = qty * price;
+                self.orders_filled += 1;
+                let entry = self.positions.entry(symbol.clone()).or_default();
+                if buy {
+                    *entry += qty;
+                    self.cash -= notional;
+                } else {
+                    *entry -= qty;
+                    self.cash += notional;
                 }
                 self.cash -= fee;
                 self.fees_paid += fee;
@@ -80,11 +99,12 @@ impl Projection {
             // Reconciliation is recorded, so replaying the log reproduces the
             // post-reconciliation truth rather than diverging from it.
             Record::PositionAdjusted { symbol, to_qty, .. } => {
-                self.positions.insert(symbol.clone(), dec(to_qty));
+                self.positions.insert(symbol.clone(), dec("to_qty", to_qty)?);
             }
 
             Record::CommandApplied { .. } => {}
         }
+        Ok(())
     }
 
     /// Fold the whole log from genesis.
@@ -93,7 +113,7 @@ impl Projection {
         for event in log.read_all().await? {
             let record: Record = serde_json::from_value(event.payload.clone())
                 .map_err(|e| Error::Other(e.into()))?;
-            p.apply(event.seq, &record);
+            p.apply(event.seq, &record)?;
         }
         Ok(p)
     }
@@ -114,7 +134,7 @@ impl Projection {
         for event in log.read_from(p.seq).await? {
             let record: Record = serde_json::from_value(event.payload.clone())
                 .map_err(|e| Error::Other(e.into()))?;
-            p.apply(event.seq, &record);
+            p.apply(event.seq, &record)?;
         }
         Ok(p)
     }
@@ -206,6 +226,32 @@ mod tests {
             );
             assert_eq!(p.cash, dec!(0));
             assert_eq!(p.orders_filled, 0);
+        }
+    }
+
+    /// A numeric field that doesn't parse as a Decimal is a corrupt record —
+    /// replay must FAIL loudly (STORE.CORRUPT_PAYLOAD), not silently coerce it to
+    /// zero and report a fill that moved neither the book nor cash. This matches
+    /// how a bad side and unparseable JSON are already refused.
+    #[tokio::test]
+    async fn a_corrupt_decimal_is_refused_not_coerced_to_zero() {
+        // Non-numeric, empty, and out-of-Decimal-range values on qty/price/fee.
+        let cases = [
+            fill("Buy", "not-a-number", "100", "0"),
+            fill("Buy", "", "100", "0"),
+            fill("Buy", "1e40", "100", "0"), // overflows Decimal's range
+            fill("Buy", "1", "xxx", "0"),
+            fill("Sell", "1", "100", "garbage"),
+        ];
+        for record in cases {
+            let log = log_with(&[record]).await;
+            let err = Projection::replay(&log)
+                .await
+                .expect_err("a corrupt decimal must fail replay");
+            assert!(
+                err.to_string().contains("STORE.CORRUPT_PAYLOAD"),
+                "got {err}"
+            );
         }
     }
 
