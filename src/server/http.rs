@@ -826,6 +826,15 @@ async fn run_command(
 ) -> std::result::Result<Response, ApiError> {
     // A timeout leaves you unsure whether a flatten applied. With a key the
     // retry is safe; without one, retrying risks a second market sell.
+    //
+    // Hold the supervisor lock — the command serializer — across the idempotency
+    // check, the apply, AND the record. Otherwise the check and the record are
+    // separate lock acquisitions bracketing the mutation, and two CONCURRENT
+    // identical retries (the common case behind a timeout) both find the key
+    // absent, both apply, and flatten sells twice. With the check+record under
+    // this one lock, the second retry blocks here and then replays.
+    let mut sup = state.supervisor.lock().expect("supervisor lock");
+
     if let Some(key) = &cmd.idempotency_key {
         if let Some(prior) = state.applied.lock().expect("lock").get(key) {
             // Replay the ORIGINAL status, not a blanket 200: a mixed-outcome
@@ -839,8 +848,20 @@ async fn run_command(
             return Ok((status, Json(prior.clone())).into_response());
         }
     }
+    // `tags`/`status` are advertised in the schema but `resolve` doesn't honor
+    // them yet. Refuse rather than silently ignore — a dropped narrowing filter
+    // over-selects (e.g. flattens a paused bot).
+    if cmd.select.uses_unsupported() {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "code": "COMMAND.UNSUPPORTED_SELECTOR",
+                "message": "selector `tags`/`status` are not implemented yet — select by `bots` or `all`"
+            })),
+        )
+            .into_response());
+    }
 
-    let mut sup = state.supervisor.lock().expect("supervisor lock");
     let names: Vec<String> = sup.bots.iter().map(|b| b.name.clone()).collect();
     let selected = cmd.select.resolve(&names);
 
@@ -904,12 +925,17 @@ async fn run_command(
         dry_run: cmd.dry_run,
     };
 
-    if let Some(key) = cmd.idempotency_key.clone() {
-        state
-            .applied
-            .lock()
-            .expect("lock")
-            .insert(key, result.clone_shallow());
+    // Recorded while STILL holding the supervisor lock (above), so a concurrent
+    // retry — which blocks on that lock — sees the key. A dry run must NOT burn a
+    // key a later real apply needs, so it records nothing.
+    if !cmd.dry_run {
+        if let Some(key) = cmd.idempotency_key.clone() {
+            state
+                .applied
+                .lock()
+                .expect("lock")
+                .insert(key, result.clone_shallow());
+        }
     }
 
     // 207 when outcomes are mixed. A blanket 200 hiding a failed flatten is

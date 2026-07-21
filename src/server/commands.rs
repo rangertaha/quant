@@ -51,6 +51,14 @@ impl Selector {
     pub fn is_empty(&self) -> bool {
         !self.all && self.bots.is_empty() && self.tags.is_empty() && self.status.is_none()
     }
+
+    /// Selector dimensions parsed but NOT yet implemented by `resolve`. A command
+    /// that sets one must be refused rather than silently ignoring it: dropping a
+    /// `status: "running"` narrowing would OVER-select — flattening a paused bot
+    /// the operator meant to exclude — on the most safety-critical endpoint.
+    pub fn uses_unsupported(&self) -> bool {
+        !self.tags.is_empty() || self.status.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -191,6 +199,25 @@ impl CommandResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tags`/`status` are parsed and advertised but not honored by `resolve`, so
+    /// a command that sets one must be refused (else the narrowing is dropped and
+    /// a flatten over-selects). This flags them so the handler can reject.
+    #[test]
+    fn unsupported_selector_dimensions_are_detected() {
+        assert!(Selector {
+            status: Some("running".into()),
+            ..Default::default()
+        }
+        .uses_unsupported());
+        assert!(Selector {
+            tags: vec!["x".into()],
+            ..Default::default()
+        }
+        .uses_unsupported());
+        assert!(!Selector::all().uses_unsupported());
+        assert!(!Selector::bots(&["a", "b"]).uses_unsupported());
+    }
 
     /// The command schema is form-ready: five actions with scope/destructive
     /// metadata, a selector with a bot list, and the common options.
