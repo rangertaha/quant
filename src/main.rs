@@ -338,16 +338,35 @@ enum Backfill {
 
 #[tokio::main]
 async fn main() {
+    let cli = Cli::parse();
+
+    // Load [observability] early so it can drive the log filter and metrics
+    // BEFORE tracing is initialized. Best-effort: a missing/invalid config falls
+    // back to defaults here — the paths that truly need config re-load and
+    // surface a real error later.
+    let obs = quant::config::Config::load(None, &resolve_data_dir(cli.data_dir.clone()))
+        .map(|c| c.observability)
+        .unwrap_or_default();
+
+    // Precedence: [observability].log_level > QUANT_LOG env > the built-in default.
+    let filter = obs
+        .log_level
+        .as_deref()
+        .and_then(|s| tracing_subscriber::EnvFilter::try_new(s).ok())
+        .or_else(|| tracing_subscriber::EnvFilter::try_from_env("QUANT_LOG").ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("quant=info"));
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("QUANT_LOG")
-                .unwrap_or_else(|_| "quant=info".into()),
-        )
+        .with_env_filter(filter)
         .with_target(false)
         .without_time()
         .init();
 
-    if let Err(e) = run().await {
+    if obs.metrics {
+        quant::observability::set_enabled(true);
+        tracing::info!("observability: engine metrics enabled");
+    }
+
+    if let Err(e) = run(cli).await {
         eprintln!("\n✗ {}\n  {e}", e.code());
         if e.retryable() {
             eprintln!("  (retryable)");
@@ -356,8 +375,7 @@ async fn main() {
     }
 }
 
-async fn run() -> Result<()> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<()> {
     let catalog = Catalog::new(resolve_data_dir(cli.data_dir));
 
     match cli.command {

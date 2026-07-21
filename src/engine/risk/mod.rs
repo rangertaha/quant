@@ -227,6 +227,7 @@ impl Gate {
         state: &mut ProvisionalState,
     ) -> Vec<Verdict> {
         let mut out = Vec::with_capacity(orders.len());
+        crate::observability::orders_proposed(orders.len() as u64);
         for (order, price, bot_position) in orders {
             let net_reducing = state.is_reducing(order, *price);
             let bot_reducing = reduces_position(*bot_position, order);
@@ -259,14 +260,16 @@ impl Gate {
                 Verdict::Allow => {
                     state.apply(order, *price);
                     state.orders_this_second += 1;
+                    crate::observability::order_approved();
                 }
                 Verdict::Reduce(new_qty) => {
                     let mut resized = order.clone();
                     resized.qty = Quantity(*new_qty);
                     state.apply(&resized, *price);
                     state.orders_this_second += 1;
+                    crate::observability::order_approved();
                 }
-                Verdict::Reject(_) => {}
+                Verdict::Reject(code) => crate::observability::order_rejected(code),
             }
             out.push(verdict);
         }

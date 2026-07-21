@@ -9,6 +9,7 @@ pub mod config;
 pub mod core;
 pub mod data;
 pub mod engine;
+pub mod observability;
 pub mod plugins;
 pub mod script;
 pub mod server;

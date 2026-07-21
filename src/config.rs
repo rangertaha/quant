@@ -26,6 +26,23 @@ pub struct Config {
     pub storage: StorageConfig,
     pub state: StateConfig,
     pub account: AccountConfig,
+    pub observability: ObservabilityConfig,
+}
+
+/// Metrics + logging, off by default so a plain run stays quiet and zero-cost.
+///
+/// `log_level` drives the tracing filter (precedence: this > `QUANT_LOG` env >
+/// the CLI `-v` default). `metrics` installs the engine's money-path counters
+/// (orders proposed/approved/rejected-by-code, fills); when false the counters
+/// are never touched.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ObservabilityConfig {
+    /// A `tracing_subscriber::EnvFilter` directive, e.g. `"quant=debug,info"`.
+    /// `None` falls back to the env / CLI default.
+    pub log_level: Option<String>,
+    /// Enable the engine metrics counters.
+    pub metrics: bool,
 }
 
 /// The backend for the durable event store (`state.db`). `sqlite` is the default
@@ -205,6 +222,32 @@ mod tests {
             StateConfig::Postgres { url } => assert_eq!(url, "postgres://quant@db/quant"),
             other => panic!("expected Postgres, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn observability_defaults_to_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load(None, dir.path()).unwrap();
+        assert!(cfg.observability.log_level.is_none());
+        assert!(!cfg.observability.metrics);
+    }
+
+    #[test]
+    fn parses_observability_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("config.toml");
+        std::fs::write(
+            &f,
+            r#"
+            [observability]
+            log_level = "quant=debug"
+            metrics = true
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&f), dir.path()).unwrap();
+        assert_eq!(cfg.observability.log_level.as_deref(), Some("quant=debug"));
+        assert!(cfg.observability.metrics);
     }
 
     #[test]

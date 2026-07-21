@@ -47,6 +47,10 @@ clap_complete = "4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6"
+# A lightweight metrics facade — counters are no-ops unless a recorder is
+# installed (only when [observability].metrics is enabled), so it is zero-cost
+# when off. No exporter is pulled in; that is a config-gated follow-up.
+metrics = "0.24"
 
 # --- embedded scripting: sandboxed by default, operation limits built in ---
 rhai = { version = "1", features = ["sync", "no_custom_syntax"] }
@@ -83,6 +87,9 @@ postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring"]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = "3"
 rust_decimal_macros = "1"
+# A thread-local debugging recorder to assert the observability counters in tests
+# (the shipped binary installs no recorder — the exporter is a config follow-up).
+metrics-util = "0.19"
 # Mock HTTP server for testing venue adapters against API-doc-shaped fixtures
 # (request assertions, pagination, rate-limit / rejection / malformed paths)
 # without touching a live venue.

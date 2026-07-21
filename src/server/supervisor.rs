@@ -550,6 +550,7 @@ impl Supervisor {
     pub fn apply_fill(&mut self, bot: &str, signed_qty: Decimal) {
         if let Some(b) = self.bots.iter_mut().find(|b| b.name == bot) {
             b.position += signed_qty;
+            crate::observability::fill();
             // A flattening bot that has returned to flat has finished flattening.
             if b.state == BotState::Flattening && b.position.is_zero() {
                 b.state = BotState::Stopped;
