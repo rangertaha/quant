@@ -8,6 +8,7 @@ pub mod kalshi;
 pub mod kalshi_auth;
 pub mod kalshi_ws;
 pub mod kraken;
+pub mod kraken_ws;
 pub mod massive;
 pub mod massive_ws;
 pub mod polymarket;
@@ -58,8 +59,8 @@ pub async fn stream_quotes(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Quote
 
 /// Stream a venue's live **order book** (L2) as [`MarketData::Book`] snapshots.
 /// Kalshi is wired (authenticated — credentials come from the environment, see
-/// [`kalshi_auth::KalshiCreds::from_env`]); Polymarket and Binance are wired
-/// keyless (public depth websockets); other venues refuse.
+/// [`kalshi_auth::KalshiCreds::from_env`]); Polymarket, Binance, and Kraken are
+/// wired keyless (public depth websockets); other venues refuse.
 pub async fn stream_book(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Result<()> {
     match venue {
         Venue::Kalshi => {
@@ -70,6 +71,7 @@ pub async fn stream_book(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<MarketD
             polymarket_ws::stream_book(symbol, tx).await
         }
         Venue::Binance => binance_ws::stream_book(symbol, tx).await,
+        Venue::Kraken => kraken_ws::stream_book(symbol, tx).await,
         other => Err(Error::VenueUnavailable(format!(
             "{other} has no live order-book feed"
         ))),
@@ -150,19 +152,14 @@ mod tests {
         }
     }
 
-    // -- stream_book: Kalshi and Polymarket are wired -------------------------
+    // -- stream_book: Kalshi, Kraken, Binance, and Polymarket are wired -------
 
-    /// Every venue except the wired book feeds (Kalshi, Polymarket, Binance)
-    /// refuses the order-book feed, naming itself. Polymarket and Binance are
-    /// excluded here because their keyless book feeds are now wired — proven by
-    /// those adapters' own tests.
+    /// Every venue except the wired book feeds (Kalshi, Kraken, Binance,
+    /// Polymarket) refuses the order-book feed, naming itself — their keyless
+    /// book feeds are wired and proven by those adapters' own tests.
     #[tokio::test]
     async fn stream_book_refuses_every_unwired_venue() {
-        for v in [
-            Venue::Coinbase,
-            Venue::Kraken,
-            Venue::Massive,
-        ] {
+        for v in [Venue::Coinbase, Venue::Massive] {
             let (tx, _rx) = mpsc::channel(1);
             let err = stream_book(v, &sym(), tx).await.unwrap_err();
             match err {

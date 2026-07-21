@@ -188,11 +188,20 @@ fn interval_minutes(tf: Timeframe) -> Option<i64> {
 fn to_kraken_pair(symbol: &Symbol) -> String {
     let s = symbol.as_str();
     let (base, quote) = s.split_once('-').unwrap_or((s, ""));
-    let base = match base {
+    format!("{}{quote}", kraken_base(base))
+}
+
+/// Map the engine's base-asset ticker onto Kraken's vocabulary.
+///
+/// The one divergence is Bitcoin: Kraken predates the `BTC` ticker and never
+/// switched, so `BTC` becomes `XBT`; every other base passes through. Shared with
+/// the live websocket adapter ([`super::kraken_ws`]) so the REST and streaming
+/// paths translate the base leg identically instead of each keeping its own copy.
+pub(crate) fn kraken_base(base: &str) -> &str {
+    match base {
         "BTC" => "XBT",
         other => other,
-    };
-    format!("{base}{quote}")
+    }
 }
 
 /// Parse a Kraken OHLC response body.
