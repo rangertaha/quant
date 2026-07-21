@@ -118,7 +118,13 @@ export function useAlerts(client?: QuantClient): AlertsApi {
         if (cancelled) return
         setAlerts((local) => {
           const byId = new Map(local.map((a) => [a.id, a]))
-          return defs.map((d) => fromServer(d, byId.get(d.id)))
+          const serverIds = new Set(defs.map((d) => d.id))
+          const hydrated = defs.map((d) => fromServer(d, byId.get(d.id)))
+          // Keep local-only alerts the server does not know about — one created
+          // while the server was unreachable, or an optimistic add still in
+          // flight — so hydration never silently drops a user's alert.
+          const localOnly = local.filter((a) => !serverIds.has(a.id))
+          return [...hydrated, ...localOnly]
         })
       })
       .catch(() => {

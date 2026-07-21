@@ -485,6 +485,7 @@ export default function App() {
                       setRightTab('alerts')
                     }}
                     goToTime={goToTime}
+                    seriesKey={`${venue}:${symbol}:${timeframe}`}
                   />
                   {selDrawing && (
                     <DrawStyleBar
@@ -522,8 +523,8 @@ export default function App() {
                   onDrawings={(d) => setDrawings((m) => ({ ...m, [p.symbol]: d }))}
                   onActivate={() => activatePane(k)}
                   onOpenChartSettings={() => setModal('chartSettings')}
-                  onCreateAlert={(price) => {
-                    alerts.add(p.symbol, price, 'above')
+                  onCreateAlert={(price, condition) => {
+                    alerts.add(p.symbol, price, condition)
                     setRightTab('alerts')
                   }}
                 />

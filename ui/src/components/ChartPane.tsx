@@ -21,7 +21,7 @@ interface Props {
   onDrawings: (d: Drawing[]) => void
   onActivate: () => void
   onOpenChartSettings: () => void
-  onCreateAlert: (price: number) => void
+  onCreateAlert: (price: number, condition: 'above' | 'below') => void
 }
 
 // One chart pane in a multi-chart layout: it polls its own bars from its own
@@ -75,7 +75,13 @@ export function ChartPane({
         palette={palette}
         onCrosshair={setHover}
         onOpenChartSettings={onOpenChartSettings}
-        onCreateAlert={onCreateAlert}
+        onCreateAlert={(price) => {
+          // Pick above/below from this pane's own last price, like the active
+          // pane does — a non-active pane must not always label the alert 'above'.
+          const last = bars.data?.bars.at(-1)?.close
+          onCreateAlert(price, last != null && price < last ? 'below' : 'above')
+        }}
+        seriesKey={`${pane.venue}:${pane.symbol}:${pane.timeframe}`}
       />
     </div>
   )

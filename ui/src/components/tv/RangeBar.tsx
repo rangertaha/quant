@@ -69,5 +69,10 @@ export function rangeToFrom(range: Range, now: Date = new Date()): string | unde
     case 'All':
       return undefined
   }
-  return d.toISOString().slice(0, 10)
+  // Format from LOCAL date parts, matching how the range was subtracted (local)
+  // and the YTD case above. `toISOString()` is UTC, so for users west of UTC in
+  // the evening it shifted the `from` bound a day off.
+  const mm = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  return `${d.getFullYear()}-${mm}-${dd}`
 }

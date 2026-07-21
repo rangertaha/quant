@@ -21,15 +21,18 @@ function fmt(n?: number): string {
 export function ChartLegend({ symbol, timeframe, venue, data, hover }: Props) {
   const bars = data?.bars ?? []
   const last = bars[bars.length - 1]
-  const prev = bars[bars.length - 2]
   const bar = hover ?? last
   if (!bar) return null
 
   // Direction colours the OHLC block: green when close ≥ open.
   const up = (bar.close ?? 0) >= (bar.open ?? 0)
-  // Session change: latest close vs the previous bar's close.
-  const refClose = hover?.close ?? last?.close
-  const base = prev?.close
+  // Change of the DISPLAYED bar vs the bar immediately before it — the hovered
+  // bar while the crosshair is active, otherwise the latest bar. Keying `base`
+  // to the fixed second-to-last bar measured a hovered bar's change against the
+  // wrong reference.
+  const barIdx = hover ? bars.findIndex((b) => b.time === hover.time) : bars.length - 1
+  const refClose = bar.close
+  const base = barIdx > 0 ? bars[barIdx - 1]?.close : undefined
   const changeAbs = refClose != null && base != null ? refClose - base : undefined
   const changePct = changeAbs != null && base ? (changeAbs / base) * 100 : undefined
   const chgUp = (changeAbs ?? 0) >= 0

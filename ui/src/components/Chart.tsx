@@ -64,6 +64,9 @@ interface Props {
   onCreateAlert: (price: number) => void
   /** When set, scroll the chart to center this time (unix seconds). */
   goToTime?: number | null
+  /** Identity of the current series (venue:symbol:timeframe). The view is
+   * auto-fit only when this changes — not on every data refresh. */
+  seriesKey: string
 }
 
 // A hex color with an alpha suffix, for translucent fills/volume bars.
@@ -85,8 +88,13 @@ export function Chart({
   onOpenChartSettings,
   onCreateAlert,
   goToTime,
+  seriesKey,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
+  // The series this chart last auto-fit to. The view is fit only when the series
+  // changes (symbol/timeframe/venue), so a live data refresh does not snap the
+  // user's pan/zoom back to "show all".
+  const fittedSeriesRef = useRef<string | null>(null)
   const overlayRef = useRef<HTMLCanvasElement | null>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const mainRef = useRef<ISeriesApi<'Candlestick' | 'Line' | 'Area' | 'Bar' | 'Baseline'> | null>(
@@ -706,7 +714,7 @@ export function Chart({
   useEffect(() => {
     syncData()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bars, indicators])
+  }, [bars, indicators, seriesKey])
 
   // Repaint drawings when the drawing set or toggles change.
   useEffect(() => {
@@ -797,7 +805,13 @@ export function Chart({
       })
     }
 
-    if (bars.length) chart.timeScale().fitContent()
+    // Auto-fit only on a genuinely new series — not on every poll, which would
+    // discard a pan/zoom the user set. A live append to the same series keeps
+    // the current view; `resetView` (and switching symbol/timeframe) re-fits.
+    if (bars.length && fittedSeriesRef.current !== seriesKey) {
+      chart.timeScale().fitContent()
+      fittedSeriesRef.current = seriesKey
+    }
     redraw()
   }
 
