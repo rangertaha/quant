@@ -32,6 +32,19 @@ export interface NamedSeries {
 // taken of another series (MACD's signal line is an EMA of the MACD line). Each
 // returns an array the same length as its input, `null` until enough data.
 
+/**
+ * Clamp a user-supplied period to a safe integer >= 1.
+ *
+ * A period of 0, negative, or non-finite makes the composite loops below start at
+ * `for (i = period-1; …)` with i < 0, so `bars[i]` reads `bars[-1]` (undefined)
+ * and `.time`/`.close` throws — which, without an error boundary, blanks the whole
+ * terminal. The IndicatorMenu clamps the input too; this is defense-in-depth for a
+ * persisted or programmatic bad value that bypasses the input.
+ */
+function safePeriod(period: number): number {
+  return Math.max(1, Math.floor(Number.isFinite(period) ? period : 1))
+}
+
 /** EMA over a value array, seeded with the SMA of the first `period` values. */
 function emaArr(vals: number[], period: number): (number | null)[] {
   const out: (number | null)[] = new Array(vals.length).fill(null)
@@ -89,6 +102,7 @@ function atrArr(bars: Bar[], period: number): (number | null)[] {
 
 /** Bollinger Bands: SMA middle band ± `mult` standard deviations. */
 export function bollinger(bars: Bar[], period: number, mult: number): NamedSeries[] {
+  period = safePeriod(period)
   const upper: LinePoint[] = []
   const middle: LinePoint[] = []
   const lower: LinePoint[] = []
@@ -148,6 +162,8 @@ export function macd(bars: Bar[], fast: number, slow: number, signalPeriod: numb
 
 /** Stochastic oscillator: %K over `kPeriod`, %D = SMA(%K, `dPeriod`). */
 export function stochastic(bars: Bar[], kPeriod: number, dPeriod: number): NamedSeries[] {
+  kPeriod = safePeriod(kPeriod)
+  dPeriod = safePeriod(dPeriod)
   const kRaw: LinePoint[] = []
   for (let i = kPeriod - 1; i < bars.length; i++) {
     let hi = -Infinity
@@ -322,6 +338,7 @@ export function roc(bars: Bar[], period: number): LinePoint[] {
 
 /** Commodity Channel Index: typical price's deviation from its SMA, scaled by mean deviation. */
 export function cci(bars: Bar[], period: number): LinePoint[] {
+  period = safePeriod(period)
   const out: LinePoint[] = []
   const tp = bars.map((b) => (b.high + b.low + b.close) / 3)
   for (let i = period - 1; i < bars.length; i++) {
@@ -338,6 +355,7 @@ export function cci(bars: Bar[], period: number): LinePoint[] {
 
 /** Williams %R: where close sits within the period's high-low range (−100..0). */
 export function williamsR(bars: Bar[], period: number): LinePoint[] {
+  period = safePeriod(period)
   const out: LinePoint[] = []
   for (let i = period - 1; i < bars.length; i++) {
     let hi = -Infinity
@@ -639,6 +657,7 @@ export function keltner(bars: Bar[], period: number, mult: number): NamedSeries[
 
 /** Donchian Channels: highest high / lowest low over `period`, and their midline. */
 export function donchian(bars: Bar[], period: number): NamedSeries[] {
+  period = safePeriod(period)
   const upper: LinePoint[] = []
   const middle: LinePoint[] = []
   const lower: LinePoint[] = []
@@ -663,6 +682,7 @@ export function donchian(bars: Bar[], period: number): NamedSeries[] {
 
 /** Rolling standard deviation of close over `period` (population form, matching Bollinger). */
 export function stdev(bars: Bar[], period: number): LinePoint[] {
+  period = safePeriod(period)
   const out: LinePoint[] = []
   for (let i = period - 1; i < bars.length; i++) {
     let sum = 0
