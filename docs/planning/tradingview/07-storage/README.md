@@ -23,6 +23,22 @@ path, `quant serve` as the source of truth on disk — the same split
 | Autosave | `auto_save_delay` + `onAutoSaveNeeded` — debounced background save |
 | Restore last chart | `saved_data` / `load_last_chart` at construction |
 | Templates | Chart templates, drawing templates, indicator (study) templates |
+| Snapshot storage (`snapshot_url`) | Widget option, not save/load: library POSTs the chart image to your server, gets back a link (Copy link / Open in tab / Tweet) |
+
+The three integration modes, precisely:
+
+| Mode | Contract | Covers |
+|---|---|---|
+| REST charts storage | 4 endpoint families — `charts`, `study_templates`, `drawing_templates`, `drawings` (v1.1) — under `{charts_storage_url}/{version}/…?client={client_id}&user={user_id}` | layouts, study + drawing templates, separate drawings; **not** chart templates |
+| API handlers (`save_load_adapter`) | `IExternalSaveLoadAdapter` — 18 methods: 4 charts, 4 study-, 4 drawing-, 4 chart-template, 2 line-tools (the pair only with separate-drawings storage) | everything |
+| Low-level API | `widget.save()`/`load()`, `createStudyTemplate()`/`applyStudyTemplate()` | layouts + study templates only |
+
+We mirror the REST shape server-side (`/layouts`, `/drawings`, `/templates`,
+`/settings` — minus multi-tenancy) and the adapter shape client-side
+(`lib/layouts.ts` / `lib/templates.ts` stores are our "adapter"); the
+low-level mode is free since our stores are plain functions. TV's separate
+`settings_adapter` (3-member `ISettingsAdapter`) maps to the user-settings
+document ([templates-settings.md](templates-settings.md)).
 
 ## Our state
 
@@ -41,8 +57,8 @@ path, `quant serve` as the source of truth on disk — the same split
 
 - **Tier 1 — localStorage cache**: every store writes through to localStorage
   synchronously; boot renders from it instantly, offline works fully.
-- **Tier 2 — `quant serve` source of truth**: `GET/PUT /layouts` (+ templates,
-  user settings) persisting JSON under `<data_dir>/layouts/`, following the
+- **Tier 2 — `quant serve` source of truth**: `GET/PUT /layouts` (+ drawings,
+  templates, user settings) persisting JSON under `<data_dir>/layouts/`, following the
   `alerts.rs` / `RunStore` pattern (write file on mutate, reload on read).
   Server wins on conflict shape; last-write-wins on content (see
   [layouts-api.md](layouts-api.md)).
@@ -51,17 +67,47 @@ What persists, and in which document:
 
 | Data | Document | Doc |
 |---|---|---|
-| Named layouts (panes, grid, per-pane symbol/interval/type, indicators, drawings, panels) | layout document | [layouts-api.md](layouts-api.md) |
+| Named layouts (panes, grid, per-pane symbol/interval/type, indicators, panels) | layout document | [layouts-api.md](layouts-api.md) |
+| Drawings — per-symbol, shared across layouts (TV "save drawings separately") | drawings document | [layouts-api.md](layouts-api.md) |
 | Drawing / indicator / chart-style templates | template documents | [templates-settings.md](templates-settings.md) |
 | User settings (`AppConfig` split: theme, locale, feature flags, connection) | user-settings document | [templates-settings.md](templates-settings.md) |
 | Watchlists + groups | user-settings document | [templates-settings.md](templates-settings.md) |
+| Snapshot images | **none** — not layout state; client PNG export now, `POST /snapshots` deferred | [layouts-api.md](layouts-api.md) §6 |
+
+What's *inside* each document is specified field-by-field: the layout blob
+spec (TV `content` ↔ `LayoutDoc`, round-trip checklist) in
+[layouts-api.md](layouts-api.md) §2, and per-type template content shapes in
+[templates-settings.md](templates-settings.md) §1.
+
+## Versioning & migration (TV's lesson)
+
+TV never publishes its saved-content schema. Instead, every persisted object
+embeds its own `version` field and the library **migrates on load** — the
+compatibility promise is one-directional ("everything from previous versions
+should be compatible with the new version; always test after updating") and
+old library builds cannot load newer saves. We keep the mechanism but drop
+the opacity:
+
+- Every document carries `v` (`LayoutDoc`, all three template types, the
+  user-settings doc) and loaders migrate old `v` forward **in memory**; disk
+  is rewritten only on the next save, so a pure load never mutates storage.
+- Never down-migrate; the server stores bodies verbatim (opaque past the
+  envelope), so an older `quant serve` never blocks a newer client.
+- Migrations live next to the schema in `lib/layouts.ts` / `lib/templates.ts`
+  as pure `(old) → new` steps, chained `v1→v2→…`, unit-tested with a frozen
+  fixture per historical version — the test TV tells its integrators to do
+  by hand ("test your saved charts after upgrade") becomes CI.
+
+**Done when:** bumping a schema adds one migration step + one frozen fixture,
+and loading any historical fixture yields a document deep-equal to a
+freshly-saved current one.
 
 ## Plan
 
 1. **F1 (frontend)** — define the layout document schema in `lib/layouts.ts`,
    unify the scattered keys into it, add save/load/rename UI in `LayoutMenu`,
    autosave debounce off the event bus (`layout-changed`).
-2. **B3 (backend)** — `/layouts` CRUD routes persisting to
+2. **B3 (backend)** — `/layouts` CRUD + `/drawings` routes persisting to
    `<data_dir>/layouts/*.json` in the `alerts.rs` pattern; client sync layer
    mirroring `lib/alerts.ts` (server first, localStorage fallback).
 3. **Templates + user settings** — separate small stores, same tiering

@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 480" role="img" aria-label="Product tiers: Lightweight Charts renderer at the base, Advanced Charts feature layer above it, Trading Platform additions on top; our column maps each layer to plan folders.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="480"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 01 WIDGET · PRODUCT TIERS</text>
+  <text class="title" x="40" y="70">Three tiers, one stack — we build the top one</text>
+  <text class="lead" x="40" y="92">TV's ladder: Lightweight Charts → Advanced Charts → Trading Platform. Ours: same ladder, folders instead of licenses.</text>
+
+  <!-- TV column -->
+  <rect class="band" x="40" y="112" width="440" height="320" rx="8"/>
+  <text class="eyebrow" x="56" y="134">TRADINGVIEW (LICENSED TIERS)</text>
+
+  <rect class="api" x="56" y="146" width="408" height="88" rx="6"/>
+  <text class="name" x="72" y="168">Trading Platform (900 KB, broker license)</text>
+  <text class="sub" x="72" y="186">+ trading: orders/positions on chart · order ticket · DOM · brackets</text>
+  <text class="sub" x="72" y="202">+ widget bar: watchlist · details · news (RSS/API)</text>
+  <text class="sub" x="72" y="218">+ multi-chart layouts w/ cursor/symbol/interval/time/drawings sync</text>
+
+  <rect class="comp" x="56" y="244" width="408" height="88" rx="6"/>
+  <text class="name" x="72" y="266">Advanced Charts (670 KB, free w/ agreement)</text>
+  <text class="sub" x="72" y="284">15 chart types · 100+ indicators · 110+ drawings · 8 price scales</text>
+  <text class="sub" x="72" y="300">toolbars · dialogs · themes · locales · save/load · datafeed pull</text>
+  <text class="sub" x="72" y="316">marks · countdown · go-to-date · seconds intervals</text>
+
+  <rect class="store" x="56" y="342" width="408" height="72" rx="6"/>
+  <text class="name" x="72" y="364">Lightweight Charts (35 KB, Apache-2.0)</text>
+  <text class="sub" x="72" y="382">series renderer only: candles/bars/line/area/baseline/columns</text>
+  <text class="sub" x="72" y="398">no indicators, no toolbars — data pushed in</text>
+
+  <!-- arrows -->
+  <path class="arrow" d="M480 190 L560 190"/>
+  <path class="arrow" d="M480 288 L560 288"/>
+  <path class="arrow" d="M480 378 L560 378"/>
+
+  <!-- Our column -->
+  <rect class="band" x="560" y="112" width="400" height="320" rx="8"/>
+  <text class="eyebrow" x="576" y="134">US (REGISTRY-DRIVEN, NO LICENSE)</text>
+
+  <rect class="planned" x="576" y="146" width="368" height="88" rx="6"/>
+  <text class="tag" x="592" y="164">PLANNED</text>
+  <text class="name" x="592" y="182">Trading-tier folders</text>
+  <text class="sub" x="592" y="200">08-trading (broker UI) · 06-shell (widget bar, layouts+sync)</text>
+  <text class="sub" x="592" y="216">gated by flags: trading · widget-bar · multi-chart</text>
+
+  <rect class="comp" x="576" y="244" width="368" height="88" rx="6"/>
+  <text class="name" x="592" y="266">Charts-tier folders — 🟡 in progress</text>
+  <text class="sub" x="592" y="284">03-chart types/scales · 04-indicators (25/107)</text>
+  <text class="sub" x="592" y="300">05-drawings (24/97) · 02-datafeed · 07-storage</text>
+  <text class="sub" x="592" y="316">01-widget: shell · AppConfig · themes · shortcuts</text>
+
+  <rect class="store" x="576" y="342" width="368" height="72" rx="6"/>
+  <text class="name" x="592" y="364">lightweight-charts + overlay canvas ✅</text>
+  <text class="sub" x="592" y="382">our renderer base (+ SciChart 3D); Japanese types,</text>
+  <text class="sub" x="592" y="398">8 scales, marks = overlay/transform work above it</text>
+
+  <text class="foot" x="40" y="456">Rows and tier boundaries from tradingview.com/free-charting-libraries matrix; Us column tracked in product-tiers.md. See 01-widget/README.md.</text>
+</svg>

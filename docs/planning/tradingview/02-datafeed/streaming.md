@@ -12,6 +12,34 @@
 | Quote streaming (`subscribeQuotes`) | L1 last/bid/ask driving watchlist, details, order ticket |
 | `subscribeDepth` | L2 book stream driving the DOM ladder |
 
+### Quote payload — `DatafeedQuoteValues` → our `/quote` design
+
+TV's per-symbol quote value object, field by field, with the widgets that
+consume each and where our B1 payload sources it. Our raw `Quote`
+(`src/core/marketdata.rs`) is `{ts, symbol, bid, bid_size, ask, ask_size}` —
+the rest is derived or joined at serve time, never invented.
+
+| TV field | TV consumers | Our source (B1 `/quote` + SSE `quote` event) |
+|---|---|---|
+| `lp` (last price) | **Required** by order ticket, DOM, buy/sell buttons, details, watchlist | Venue ticker last-trade price (`coinbase_ws` ticker carries it); until a venue supplies it, `Quote::mid()` is **not** a substitute — omit and let the widget show blank |
+| `bid` / `ask` | Order ticket, buy/sell buttons, DOM | `Quote.bid` / `Quote.ask` directly |
+| `spread` | Order ticket | `Quote::spread()` (`ask − bid`) |
+| `ch` / `chp` | Legend, watchlist, details (change vs. prev close) | Derived: `lp − prev_close` / percent, from the daily bar join below |
+| `open_price` / `high_price` / `low_price` | Details widget | Today's daily bar from the catalogue (`/bars tf=1d` last row) |
+| `prev_close_price` | Legend/watchlist change base | Prior daily bar close |
+| `volume` | Details widget | Today's daily bar volume |
+| `short_name` | Watchlist, details, news titles | Catalogue `symbol` |
+| `exchange` | Details widget | Catalogue `venue` display name |
+| `description` | Details, watchlist tooltip | Catalogue `description` (symbology enrichment) |
+| `original_name` | Internal symbol aliasing | — N/A, our keys are canonical |
+| `rtc` / `rtc_time` / `rch` / `rchp` | Pre/post-market price line + details | — N/A until session-bearing venues exist (24/7 crypto has no extended session) |
+| *(custom `[valueName: string]`)* | Custom account-manager columns | ⏸ open map if a panel ever needs venue-specific extras |
+
+Wrapper on the wire stays TV-shaped where it costs nothing:
+`GET /quote/{symbol}` → the value object above; the SSE event is
+`{"quote": {"symbol": ..., ...values}}`. Bad symbol → real 404 (TV's
+`s:'error'` analogue), never a zeroed payload.
+
 ## Our state
 
 | Piece | Status | Where |
@@ -43,8 +71,17 @@
      the 15s `usePolling` drops to a slow reconcile/backstop, matching TV's
      `subscribeBars` semantics.
 3. **B4 — book stream → DOM** *(independent)*
+   - TV's `subscribeDepth` contract, which the `/book` payload mirrors:
+     `DOMData = {snapshot: boolean, asks: DOMLevel[], bids: DOMLevel[]}`,
+     `DOMLevel = {price, volume}`; **both sides sorted by price ascending**;
+     `snapshot: true` = full book, `snapshot: false` = only the changed
+     levels (delta). `subscribeDepth` returns a `subscriberUID` string that
+     `unsubscribeDepth` takes back.
    - Expose the internal `MarketData::Book` snapshots: `GET /book/{symbol}`
-     (JSON snapshot) + a stream (SSE topic or WS) for deltas.
+     (JSON snapshot) + a stream (SSE topic or WS) for deltas. Note the
+     transform: our `BookSnapshot.bids` are best-first (descending price,
+     venue order, `src/core/marketdata.rs`) — the endpoint re-sorts both
+     sides ascending to match the DOM contract.
    - New `DOMPanel` as a `panelRegistry` entry rendering the ladder — live
      depth from a keyless venue (Kraken/Binance) end to end.
 4. **Shared plumbing** — one typed event envelope on `/events`

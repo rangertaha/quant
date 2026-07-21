@@ -16,9 +16,9 @@ everything here goes through [07-storage](../07-storage/README.md).
 
 | File | Covers | Status |
 |---|---|---|
-| [top-toolbar.md](top-toolbar.md) | every toolbar control, shortcuts, palette equivalence | 🟡 core ✅; compare / snapshot / fullscreen / custom buttons ⛔ |
-| [watchlist-details-news.md](watchlist-details-news.md) | widget-bar panels | 🟡 watchlist + details client-side; news ⛔️ext |
-| [multi-chart-layouts.md](multi-chart-layouts.md) | grid presets, linked groups, per-pane state | 🟡 grid exists; no sync, no per-pane symbol |
+| [top-toolbar.md](top-toolbar.md) | every toolbar control: symbol-search dialog (facets, spreads, `SearchSymbolResultItem` → `GET /search` schema, `symbol_search_complete` hook), interval/chart-type/indicator favorites, `time_frames`/`TimeFrameItem` range-bar config, `custom_formatters` + `ISymbolValueFormatter` formatting seams, snapshot variants, undo/redo, save/load, custom buttons, shortcuts | 🟡 core ✅; favorites / compare / snapshot / fullscreen / undo-redo / custom buttons ⛔; range-bar presets + formatting hardcoded |
+| [watchlist-details-news.md](watchlist-details-news.md) | widget-bar panels + TV `WidgetBarParams`/`WatchlistSettings` shape: full `IWatchListApi` (12 methods + 5 events → `lib/watchGroups.ts` store parity), sections/columns/import-export, quote contract, details fields, `NewsItem`/`GetNewsResponse` news contract + refresh model, data window | 🟡 watchlist + details client-side; data window ✅; news ⛔️ext |
+| [multi-chart-layouts.md](multi-chart-layouts.md) | TV's ten `LayoutType` grid codes, widget-level API (pane addressing, `setLayout`, five `IWatchedValue<boolean>` sync flags), per-chart vs layout-global persistence, four sync dimensions as per-group toggles | 🟡 grid exists; no sync, no per-pane symbol |
 
 ## Our state (summary)
 
@@ -26,18 +26,21 @@ everything here goes through [07-storage](../07-storage/README.md).
 |---|---|---|
 | TopToolbar (symbol · interval · chart type · indicators · layout · settings) | ✅ | `ui/src/components/tv/TopToolbar.tsx` |
 | SymbolSearch (queries `GET /search`) | ✅ | `tv/SymbolSearch.tsx` |
-| RangeBar · ReplayBar · bottom Tabs | ✅ | `tv/RangeBar.tsx` · `tv/ReplayBar.tsx` · `tv/Tabs.tsx` |
+| RangeBar · ReplayBar · bottom Tabs | 🟡 work; RangeBar presets hardcoded, not `TimeFrameItem` config | `tv/RangeBar.tsx` · `tv/ReplayBar.tsx` · `tv/Tabs.tsx` |
 | CommandPalette (⌘K, built from the other registries) | ✅ | `tv/CommandPalette.tsx` |
 | ChartContextMenu (registry-driven) | ✅ | `tv/ChartContextMenu.tsx` |
 | LayoutMenu + multi-pane grid | 🟡 no cross-pane sync | `tv/LayoutMenu.tsx` · `ChartPane.tsx` |
 | Watchlist | 🟡 client-derived quotes | `Watchlist.tsx` · `lib/watchGroups.ts` |
 | DetailsPanel | 🟡 client-side aggregates | `tv/DetailsPanel.tsx` |
+| DataWindowPanel (TV's `datawindow` widget) | ✅ | `tv/DataWindowPanel.tsx` |
 | News | ⛔️ext dimmed placeholder | `tv/RightRail.tsx` |
-| Compare · snapshot · fullscreen · custom toolbar buttons | ⛔ | see [top-toolbar.md](top-toolbar.md) |
+| Compare · snapshot · fullscreen · undo/redo · custom toolbar buttons | ⛔ | see [top-toolbar.md](top-toolbar.md) |
+| Formatting module (TV `custom_formatters` seam; decimal-aware prices) | ⛔ ad-hoc `toFixed` per component | plan in [top-toolbar.md](top-toolbar.md) |
 
 ## Milestones touching this area
 
 - **F1** — snapshot export + fullscreen (two toolbar buttons).
+- **F4** — the command/undo stack; the toolbar's undo/redo buttons ride on it.
 - **F5** — compare overlay + linked multi-chart groups.
 - **B1** — quote pipeline; turns the watchlist and details panels live.
 - **B3** — charts storage; server persistence for watchlists and layouts.
@@ -47,7 +50,13 @@ everything here goes through [07-storage](../07-storage/README.md).
 Work the three files below in the order listed: toolbar gaps first (small,
 F1-sized), widget-bar panels as B1 lands, linked layouts with F5. Everything
 lands as registry entries (`toolbarRegistry`, `panelRegistry`,
-`commandRegistry`) — no new hardcoded shell wiring.
+`commandRegistry`) — no new hardcoded shell wiring. Each file now carries the
+TV **type tables** behind its surface (`IWatchListApi`, `TimeFrameItem`,
+`CustomFormatters`/`ISymbolValueFormatter`, `SearchSymbolResultItem`, the
+widget-level layout/sync API) mapped onto our stores — those tables are the
+API contracts the stores (`lib/watchGroups.ts`, `lib/layouts.ts`,
+`lib/format.ts`) implement, so palette commands and bots get the same
+programmatic reach TV's embedder API gives.
 
 **Done when:** each file below reads ✅ on its own done-when line and the
 summary table above has no ⛔ rows left except News (⛔️ext by policy).

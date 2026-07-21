@@ -1,7 +1,10 @@
 # Alerts — definitions, firing, delivery
 
-> Mirrors TV docs: **Trading Platform → Alerts** (alert dialog, condition
-> types, triggers, notifications) — plus the chart-side alert primitives.
+> Mirrors TV's **alerts feature** (alert dialog, condition types, triggers,
+> notifications) plus the chart-side alert primitives. Note: alerts are a
+> tradingview.com product feature — the Charting Library docs do not cover
+> them as part of the Broker API — so this file specs the product behavior,
+> not a library interface.
 
 Alerts already have a durable half: `src/server/alerts.rs` is the definition
 store (`GET`/`POST`/`DELETE /alerts`, persisted to

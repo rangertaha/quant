@@ -15,14 +15,18 @@ the app's registry architecture and its **real-data-only** rule.
 
 | Area | Mirrors TV docs section | Contents |
 |---|---|---|
-| [`01-widget/`](01-widget/README.md) | Get Started, Configuration, Customization | app shell, config surface, theming/CSS, localization |
-| [`02-datafeed/`](02-datafeed/README.md) | Connecting Data | Datafeed API mapping, symbology/sessions, streaming, marks |
-| [`03-chart/`](03-chart/README.md) | UI Elements → Chart Area | chart types, price/time scales, legend, context menu, marks |
-| [`04-indicators/`](04-indicators/README.md) | UI Elements → Indicators, Custom Indicators | built-in catalogue (~100), settings dialog, custom studies |
-| [`05-drawings/`](05-drawings/README.md) | UI Elements → Drawings | tool machinery, 110+ tool catalogue, object tree |
-| [`06-shell/`](06-shell/README.md) | UI Elements → Toolbars & Widget Bar | top toolbar, watchlist/details/news, multi-chart layouts |
-| [`07-storage/`](07-storage/README.md) | Saving and Loading Charts | layout documents, REST API, templates, user settings |
-| [`08-trading/`](08-trading/README.md) | Trading Platform | Broker API, account manager, order ticket, DOM, alerts |
+| [`01-widget/`](01-widget/README.md) | Get Started, Configuration, Customization | app shell, AppConfig, ~188-flag featureset catalogue, 56-option/82-method/40-event API surface, product tiers, overrides model, CSS vars, shortcuts, theming, localization |
+| [`02-datafeed/`](02-datafeed/README.md) | Connecting Data | 16 datafeed methods field-level, ~50-field symbology, 17-field quotes, DOM contract, 10 datafeed contract rules, UDF ↔ routes, streaming (B1/B4/B6), marks |
+| [`03-chart/`](03-chart/README.md) | UI Elements → Chart Area | 15 chart types w/ per-style params, price/time/pane APIs (✅native vs wrapper), nested [`chart-api/action-ids`](03-chart/chart-api/action-ids.md) (174 ActionIds), coordinate converters, legend, context menu |
+| [`04-indicators/`](04-indicators/README.md) | UI Elements → Indicators, Custom Indicators | official 107-study catalogue (25 shipped), settings dialog, PineJS contract → renderer gaps |
+| [`05-drawings/`](05-drawings/README.md) | UI Elements → Drawings | machinery, 97 verified `SupportedLineTools` names (24 shipped), Drawings API, groups, object tree |
+| [`06-shell/`](06-shell/README.md) | UI Elements → Toolbars & Widget Bar | toolbar detail (facets/favorites/snapshots/undo-redo), watchlist/details/news contracts, 10 layout codes + sync |
+| [`07-storage/`](07-storage/README.md) | Saving and Loading Charts | layout document, TV REST + 18-method adapter contract, separate drawings, templates, settings |
+| [`08-trading/`](08-trading/README.md) | Trading Platform | full `IBrokerTerminal` + host callbacks, BrokerCaps, account manager, order ticket/DOM, on-chart trading, alerts |
+
+Catalogue-style files stay single files while readable (≤ ~250 lines); a
+component splits into its own nested sub-folder (same md + SVG pairing) once it
+outgrows that.
 
 Not applicable: **Mobile App Development** (we ship a Tauri desktop app) and
 **framework tutorials** (we *are* the React implementation).

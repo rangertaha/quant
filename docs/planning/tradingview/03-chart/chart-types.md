@@ -8,10 +8,80 @@
 
 - **Time-bucketed styles**: Bars, Candles, Hollow candles, Line, Line with
   markers, Step line, Area, HLC area, Baseline, Columns, High-low, Heikin Ashi.
+  (TV also ships **Volume candles** and **HLC bars**; both are outside our
+  15-type target — optional later registry entries, no new machinery.)
 - **Price-derived styles** (x-axis advances on *price movement*, not clock
   time): **Renko, Kagi, Point & Figure, Line Break, Range** — each with params
   (box size, reversal amount, ATR vs. traditional sizing, number of lines).
-- Per-style settings tab in the chart settings dialog.
+- Per-style settings tab in the chart settings dialog; every style has an
+  override group under `mainSeriesProperties.<style>Style` (`candleStyle`,
+  `hollowCandleStyle`, `haStyle`, `barStyle`, `lineStyle`, `steplineStyle`,
+  `lineWithMarkersStyle`, `areaStyle`, `hlcAreaStyle`, `baselineStyle`,
+  `columnStyle`, `hiloStyle`, `renkoStyle`, `pbStyle` (Line Break),
+  `kagiStyle`, `pnfStyle`) — colors plus the `inputs.*` params below.
+- **Session breaks** — vertical dashed lines at session boundaries on
+  intraday charts (`ChartSessionBreaksToggleVisibility` action, session
+  metadata from the symbol).
+
+### Per-style parameters (TV names and defaults)
+
+**Renko** (`mainSeriesProperties.renkoStyle.inputs`)
+
+| Param | Values | Default | Notes |
+|---|---|---|---|
+| Box size assignment method (`style`) | `ATR` · `Traditional` · `Percentage (LTP)` | `ATR` | how brick height is chosen |
+| ATR length (`atrLength`) | int | 14 | look-back for the ATR method |
+| Box size (`boxSize`) | number | — | absolute brick height (Traditional) |
+| Percentage | % of last traded price | 1% | LTP method |
+| Source (`sources`) | `Close` · `OHLC` | `Close` | prices that form/complete bricks |
+| Wicks (`wicks`) | bool | on | show intra-brick excursion wicks |
+
+Brick rules: a new brick forms only when price moves ≥ one box beyond the last
+brick; corners touch; one brick per vertical column; a reversal needs 2×box.
+TV also styles *projection* (in-progress) bricks separately — our replay bar
+gives the same "un-forming brick" behavior for free.
+
+**Kagi** (`mainSeriesProperties.kagiStyle.inputs`)
+
+| Param | Values | Default | Notes |
+|---|---|---|---|
+| Line calculation method (`style`) | `ATR` · `Traditional` · `Percentage (LTP)` | `ATR` | how reversal size is chosen |
+| ATR length (`atrLength`) | int | 14 | |
+| Reversal amount (`reversalAmount`) | number | — | move needed to draw an opposite line (Traditional) |
+| Percentage | % of last close | 1% | LTP method |
+
+Line rules: thick **yang** line once price exceeds the previous shoulder
+(high), thin **yin** once it drops below the previous waist (low) — the
+transform emits segments tagged yang/yin so the renderer can vary width.
+
+**Point & Figure** (`mainSeriesProperties.pnfStyle.inputs`)
+
+| Param | Values | Default | Notes |
+|---|---|---|---|
+| Box size assignment method (`style`) | `ATR` · `Traditional` · `Percentage (LTP)` | `ATR` | |
+| ATR length (`atrLength`) | int | 14 | |
+| Box size (`boxSize`) | number | 1 | height of one X/O |
+| Reversal amount (`reversalAmount`) | int (boxes) | 3 | boxes of counter-move to start a new column |
+| Source (`sources`) | `Close` · `High/Low` | `Close` | |
+| One step back building (`oneStepBackBuilding`) | bool | off | 1-box reversals may share a column |
+
+Column rules: a column is all-X (up) or all-O (down); X and O columns strictly
+alternate.
+
+**Line Break** (`mainSeriesProperties.pbStyle.inputs`)
+
+| Param | Values | Default | Notes |
+|---|---|---|---|
+| Number of line (`lb`) | int | 3 | new opposite line only when close breaks the extreme of the last *N* lines |
+| Source | `Close` | `Close` | |
+
+**Range** (Trading-Platform-only style in TV; we ship it anyway)
+
+| Param | Values | Default | Notes |
+|---|---|---|---|
+| Range | int (ticks) | 10 | price span each bar covers |
+| Phantom bars | bool | off | fill price gaps with synthetic bars |
+| Thin bars | bool | on | render style |
 
 ## Our state
 
@@ -45,12 +115,12 @@ transforms don't have: **re-bucketing** (N input bars → M output boxes, M ≠ 
    ```
 
 2. **Transforms** in `chartTransforms.ts`, one pure function each, unit-tested
-   against known fixtures:
-   - `renkoData(bars, { box, method: 'traditional' | 'atr', atrLength })`
-   - `kagiData(bars, { reversal, method })` — yang/yin segments
-   - `pnfData(bars, { box, reversal })` — X/O columns
+   against known fixtures, taking the TV param set from the tables above:
+   - `renkoData(bars, { method: 'atr' | 'traditional' | 'percent', atrLength, box, percent, source, wicks })`
+   - `kagiData(bars, { method, atrLength, reversal, percent })` — yang/yin segments
+   - `pnfData(bars, { method, atrLength, box, reversal, source, oneStepBack })` — X/O columns
    - `lineBreakData(bars, { lines })` — default 3-line break
-   - `rangeData(bars, { range })`
+   - `rangeData(bars, { range, phantomBars })`
 
 3. **Rendering** — reuse series where possible: Renko / Line Break / Range map
    onto `CandlestickSeries` (wickless bricks); Kagi is two `LineSeries` (thick
@@ -74,10 +144,20 @@ transforms don't have: **re-bucketing** (N input bars → M output boxes, M ≠ 
    - Crosshair/legend show the completing bar's OHLC (the data window already
      reads from the hovered point).
 
-6. **Later (not F6)**: server-side aggregation of these transforms in
+6. **Session breaks** *(deferred, ⛔ext)* — TV draws dashed verticals at
+   session boundaries (`ChartSessionBreaksToggleVisibility`). Our venues are
+   24/7 crypto, so there is no session boundary to draw; when a session-bearing
+   venue lands (02-datafeed symbology), this becomes a cheap overlay-canvas
+   pass keyed on session metadata, with a toggle in `ChartSettingsModal`.
+
+7. **Later (not F6)**: server-side aggregation of these transforms in
    `src/server` for very long histories — an optimization, not a blocker; the
-   client transforms are the reference implementation.
+   client transforms are the reference implementation. Volume candles and HLC
+   bars, TV's two extra time-bucketed styles, are optional registry entries
+   after the 15.
 
 **Done when:** all five types are single registry entries rendering from real
-`/bars` data with a working params dialog, RangeBar and replay behave sanely on
-the non-time axis, and switching among all 15 types never touches `Chart.tsx`.
+`/bars` data, each params dialog exposes exactly the TV parameter set tabled
+above (methods, defaults, sources, toggles), RangeBar and replay behave sanely
+on the non-time axis, and switching among all 15 types never touches
+`Chart.tsx`.

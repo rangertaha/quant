@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" role="img" aria-label="Wireframe: chart with order line, position line and execution arrows drawn by the orderLineRegistry overlay, fed by /events SSE; every interaction goes back through the risk-gated paper pipeline.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="520"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 08 TRADING</text>
+  <text class="title" x="40" y="70">Chart trading — order / position / execution lines</text>
+  <text class="lead" x="40" y="92">orderLineRegistry overlay in the drawings layer, fed by /events SSE. Paper only; every interaction re-enters the risk gate.</text>
+
+  <rect class="band" x="40" y="110" width="920" height="350" rx="8"/>
+
+  <!-- chart area -->
+  <rect class="comp" x="60" y="126" width="580" height="318" rx="6"/>
+  <text class="name" x="74" y="148">BTC-USD · 1h</text>
+  <rect class="planned" x="200" y="134" width="120" height="22" rx="4"/>
+  <text class="sub" x="210" y="149">Sell 64,128 · Buy 64,131</text>
+  <text class="sub" x="330" y="149">← legend Buy/Sell (Alt+Shift+B)</text>
+
+  <!-- fake candles -->
+  <path d="M90 330 L110 300 L130 315 L150 275 L170 290 L190 250 L210 262 L230 232 L250 246 L270 215 L290 232 L310 205 L330 220 L350 196 L370 240 L390 260 L410 236 L430 276 L450 256 L470 300" fill="none" stroke="#7ba7d4" stroke-width="1.6"/>
+
+  <!-- order line -->
+  <path d="M74 190 L626 190" fill="none" stroke="#c79436" stroke-width="1.6" stroke-dasharray="5 4"/>
+  <rect class="planned" x="440" y="180" width="186" height="20" rx="4"/>
+  <text class="sub" x="448" y="194">Limit Buy 0.25 @ 63,900 ✎ ✕</text>
+  <text class="tag" x="74" y="185">ORDER LINE · DRAG = CANCEL + RE-POST</text>
+
+  <!-- position line -->
+  <path d="M74 260 L626 260" fill="none" stroke="#c79436" stroke-width="1.6"/>
+  <rect class="planned" x="410" y="250" width="216" height="20" rx="4"/>
+  <text class="sub" x="418" y="264">Long 0.25 @ 64,410 · +52 · Close ⇄</text>
+  <text class="tag" x="74" y="255">POSITION LINE · LIVE P/L</text>
+
+  <!-- execution arrows -->
+  <polygon points="250,352 244,364 256,364" fill="#7ba7d4"/>
+  <text class="sub" x="262" y="362">buy fill 0.25 @ 64,410</text>
+  <polygon points="370,150 364,138 376,138" fill="#c79436"/>
+  <text class="sub" x="382" y="146">sell fill (execution arrow)</text>
+
+  <!-- context menu -->
+  <rect class="planned" x="480" y="300" width="146" height="66" rx="5"/>
+  <text class="tag" x="490" y="316">CONTEXT MENU</text>
+  <text class="sub" x="490" y="332">Buy limit at 63,760</text>
+  <text class="sub" x="490" y="346">Sell limit at 63,760</text>
+  <text class="sub" x="490" y="360">Add alert at 63,760</text>
+
+  <text class="sub" x="74" y="430">object tree → Trading group: order line · position line · executions</text>
+
+  <!-- right column: data flow -->
+  <rect class="planned" x="680" y="134" width="260" height="88" rx="5"/>
+  <text class="tag" x="694" y="150">PLANNED · B5 STEP 3</text>
+  <text class="name" x="694" y="168">orderLineRegistry overlay</text>
+  <text class="sub" x="694" y="184">orderLine · positionLine · executionMark</text>
+  <text class="sub" x="694" y="198">setter API shared with alert lines</text>
+  <text class="sub" x="694" y="212">listed in object tree (05-drawings)</text>
+
+  <rect class="comp" x="680" y="238" width="260" height="64" rx="5"/>
+  <text class="name" x="694" y="260">/events SSE (B5)</text>
+  <text class="sub" x="694" y="276">order · fill · position events</text>
+  <text class="sub" x="694" y="290">P/L recomputed from last price</text>
+
+  <rect class="api" x="680" y="318" width="260" height="86" rx="5"/>
+  <text class="name" x="694" y="340">Paper pipeline (only path)</text>
+  <text class="sub" x="694" y="356">drag / close / quick-trade →</text>
+  <text class="sub" x="694" y="370">POST·DELETE /orders → risk gate</text>
+  <text class="sub" x="694" y="384">→ kill-switch → paper broker</text>
+  <text class="sub" x="694" y="398">tripped switch disables all buttons</text>
+
+  <!-- arrows -->
+  <path d="M680 270 L640 240 M680 178 L640 200" fill="none" stroke="#7ba7d4" stroke-width="1.6"/>
+  <polygon points="640,200 649,197 647,204" fill="#7ba7d4"/>
+  <polygon points="640,240 649,238 646,245" fill="#7ba7d4"/>
+  <path d="M680 264 L680 222" fill="none" stroke="#7ba7d4" stroke-width="1.6" transform="translate(130,0)"/>
+  <polygon points="810,222 806,231 814,231" fill="#7ba7d4"/>
+  <path d="M640 300 L680 350" fill="none" stroke="#c79436" stroke-width="1.6" stroke-dasharray="5 4"/>
+  <polygon points="680,350 671,348 674,341" fill="#c79436"/>
+  <path d="M810 318 L810 302" fill="none" stroke="#7ba7d4" stroke-width="1.6"/>
+  <polygon points="810,302 806,311 814,311" fill="#7ba7d4"/>
+
+  <text class="foot" x="40" y="492">Lines are drawn from SSE state, never optimistic: an order exists on the chart only after the risk-gated paper broker accepted it. Live brokers (all caps false) never create a line. See chart-trading.md.</text>
+</svg>

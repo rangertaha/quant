@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 460" role="img" aria-label="Indicator coverage per category: shipped versus remaining built-ins. Moving Averages 4 of 14, Oscillators 9 of 25, Trend 3 of 16, Volatility 5 of 12, Volume 4 of 13, Breadth 0 of 4, total 25 of 84.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 490" role="img" aria-label="Indicator coverage per category: shipped versus remaining built-ins. Moving Averages 4 of 22, Oscillators 9 of 27, Trend 3 of 17, Volatility 5 of 18, Volume 4 of 13, Price and statistical 0 of 4, Breadth and multi-symbol 0 of 6, total 25 of 107.">
   <defs>
     <style>
       text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
@@ -24,58 +24,63 @@
     </style>
   </defs>
 
-  <rect class="bg" x="0" y="0" width="1000" height="460"/>
+  <rect class="bg" x="0" y="0" width="1000" height="490"/>
   <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 04 INDICATORS</text>
   <text class="title" x="40" y="70">Built-in coverage by category</text>
-  <text class="lead" x="40" y="92">One bar unit = one IndicatorDef; dashed = not yet written (milestone F3).</text>
+  <text class="lead" x="40" y="92">One bar unit = one IndicatorDef; dashed = not yet written (milestone F3). Rows use TV's official Indicators List (107 studies).</text>
 
-  <rect class="band" x="40" y="110" width="920" height="280" rx="8"/>
+  <rect class="band" x="40" y="110" width="920" height="316" rx="8"/>
 
   <!-- legend -->
   <rect class="api" x="640" y="124" width="16" height="12" rx="3"/>
   <text class="sub" x="662" y="134">shipped (25)</text>
   <rect class="planned" x="760" y="124" width="16" height="12" rx="3"/>
-  <text class="sub" x="782" y="134">remaining (59) · PLANNED</text>
+  <text class="sub" x="782" y="134">remaining (82) · PLANNED</text>
 
-  <!-- Moving Averages 4/14 -->
+  <!-- Moving Averages 4/22 -->
   <text class="name" x="56" y="163">Moving Averages</text>
-  <rect class="api" x="240" y="148" width="96" height="22" rx="4"/>
-  <rect class="planned" x="338" y="148" width="240" height="22" rx="4"/>
-  <text class="sub" x="588" y="163">4 / 14</text>
+  <rect class="api" x="240" y="148" width="88" height="22" rx="4"/>
+  <rect class="planned" x="330" y="148" width="396" height="22" rx="4"/>
+  <text class="sub" x="736" y="163">4 / 22</text>
 
-  <!-- Oscillators 9/25 -->
+  <!-- Oscillators 9/27 -->
   <text class="name" x="56" y="199">Oscillators</text>
-  <rect class="api" x="240" y="184" width="216" height="22" rx="4"/>
-  <rect class="planned" x="458" y="184" width="384" height="22" rx="4"/>
-  <text class="sub" x="852" y="199">9 / 25</text>
+  <rect class="api" x="240" y="184" width="198" height="22" rx="4"/>
+  <rect class="planned" x="440" y="184" width="396" height="22" rx="4"/>
+  <text class="sub" x="846" y="199">9 / 27</text>
 
-  <!-- Trend 3/16 -->
+  <!-- Trend 3/17 -->
   <text class="name" x="56" y="235">Trend</text>
-  <rect class="api" x="240" y="220" width="72" height="22" rx="4"/>
-  <rect class="planned" x="314" y="220" width="312" height="22" rx="4"/>
-  <text class="sub" x="636" y="235">3 / 16</text>
+  <rect class="api" x="240" y="220" width="66" height="22" rx="4"/>
+  <rect class="planned" x="308" y="220" width="308" height="22" rx="4"/>
+  <text class="sub" x="626" y="235">3 / 17</text>
 
-  <!-- Volatility 5/12 -->
+  <!-- Volatility 5/18 -->
   <text class="name" x="56" y="271">Volatility</text>
-  <rect class="api" x="240" y="256" width="120" height="22" rx="4"/>
-  <rect class="planned" x="362" y="256" width="168" height="22" rx="4"/>
-  <text class="sub" x="540" y="271">5 / 12</text>
+  <rect class="api" x="240" y="256" width="110" height="22" rx="4"/>
+  <rect class="planned" x="352" y="256" width="286" height="22" rx="4"/>
+  <text class="sub" x="648" y="271">5 / 18</text>
 
   <!-- Volume 4/13 -->
   <text class="name" x="56" y="307">Volume</text>
-  <rect class="api" x="240" y="292" width="96" height="22" rx="4"/>
-  <rect class="planned" x="338" y="292" width="216" height="22" rx="4"/>
-  <text class="sub" x="564" y="307">4 / 13</text>
+  <rect class="api" x="240" y="292" width="88" height="22" rx="4"/>
+  <rect class="planned" x="330" y="292" width="198" height="22" rx="4"/>
+  <text class="sub" x="538" y="307">4 / 13</text>
 
-  <!-- Breadth & statistical 0/4 -->
-  <text class="name" x="56" y="343">Breadth &amp; stats</text>
-  <rect class="planned" x="240" y="328" width="96" height="22" rx="4"/>
-  <text class="sub" x="346" y="343">0 / 4 (blocked on multi-symbol feed)</text>
+  <!-- Price & statistical 0/4 -->
+  <text class="name" x="56" y="343">Price &amp; stats</text>
+  <rect class="planned" x="240" y="328" width="88" height="22" rx="4"/>
+  <text class="sub" x="338" y="343">0 / 4</text>
+
+  <!-- Breadth & multi-symbol 0/6 -->
+  <text class="name" x="56" y="379">Breadth &amp; multi-sym</text>
+  <rect class="planned" x="240" y="364" width="132" height="22" rx="4"/>
+  <text class="sub" x="382" y="379">0 / 6 (blocked on multi-symbol feed)</text>
 
   <!-- total -->
-  <text class="name" x="56" y="372">Total: 25 / 84 shipped</text>
-  <text class="sub" x="240" y="366">priority next 15 first: Ichimoku · Pivot Points · ZigZag · Volume Profile · LinReg Channel · Aroon · Vortex · TRIX</text>
-  <text class="sub" x="240" y="380">· KST · Elder Force · Chaikin Osc · Ease of Movement · MA Envelopes · MA Ribbon · Standard Error Bands</text>
+  <text class="name" x="56" y="408">Total: 25 / 107 shipped</text>
+  <text class="sub" x="240" y="402">priority next 15 first: Ichimoku · Pivot Points Standard · Zig Zag · Volume Profile VR · LinReg Curve · Aroon · Vortex</text>
+  <text class="sub" x="240" y="416">· TRIX · Know Sure Thing · Elder's Force · Chaikin Osc · Ease of Movement · Envelopes · MA Multiple · Std Error Bands</text>
 
-  <text class="foot" x="40" y="428">Counts match the checklists in builtins-catalogue.md; TradingView's "~100" adds pattern studies and variants of these rows. See 04-indicators/README.md.</text>
+  <text class="foot" x="40" y="458">Counts match the checklists in builtins-catalogue.md; the 107 rows are TV's docs "Indicators List" page verbatim, deduplicated into our menu categories. See 04-indicators/README.md.</text>
 </svg>

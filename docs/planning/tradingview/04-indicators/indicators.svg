@@ -46,8 +46,8 @@
   <text class="sub" x="68" y="284">Volume</text>
   <rect class="planned" x="64" y="296" width="134" height="52" rx="4"/>
   <text class="tag" x="72" y="310">PLANNED</text>
-  <text class="sub" x="72" y="324">Breadth · Custom</text>
-  <text class="sub" x="72" y="338">(Rhai) · Templates</text>
+  <text class="sub" x="72" y="324">Price stats · Breadth ·</text>
+  <text class="sub" x="72" y="338">Custom (Rhai) · Templates</text>
 
   <!-- indicator list -->
   <rect class="comp" x="216" y="184" width="258" height="240" rx="5"/>
@@ -55,11 +55,11 @@
   <text class="sub" x="228" y="224">MACD — Moving avg convergence</text>
   <text class="sub" x="228" y="244">Bollinger Bands — MA ± stdev</text>
   <text class="sub" x="228" y="264">SuperTrend — ATR trailing stop</text>
-  <text class="sub" x="228" y="284">25 of ~100 built-ins today…</text>
+  <text class="sub" x="228" y="284">25 of 107 built-ins today…</text>
   <rect class="planned" x="228" y="296" width="234" height="52" rx="4"/>
   <text class="tag" x="236" y="310">PLANNED · F3</text>
   <text class="sub" x="236" y="324">Ichimoku · Pivots · ZigZag ·</text>
-  <text class="sub" x="236" y="338">Volume Profile · Aroon · +54 more</text>
+  <text class="sub" x="236" y="338">Volume Profile · Aroon · +77 more</text>
 
   <text class="sub" x="56" y="446">One IndicatorDef per row → menu, palette, chart, data window</text>
 
@@ -82,7 +82,7 @@
   <text class="sub" x="546" y="232">Period: 14 (min 1 · max 500)</text>
   <rect class="store" x="538" y="244" width="240" height="20" rx="4"/>
   <text class="sub" x="546" y="258">StdDev mult: 2 (min 1 · max 5)</text>
-  <text class="sub" x="538" y="286">Numeric specs render generically; no per-indicator UI code</text>
+  <text class="sub" x="538" y="286">Numeric only today; TV adds bool · text · source · symbol types (F3)</text>
 
   <!-- style body -->
   <rect class="planned" x="526" y="308" width="412" height="66" rx="5"/>

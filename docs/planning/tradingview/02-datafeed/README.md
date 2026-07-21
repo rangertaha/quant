@@ -20,7 +20,7 @@ surface *is* our UDF, and `QuantClient` is the adapter.
 | UDF adapter | Ready-made REST protocol (`/config`, `/symbols`, `/history`, …) + a datafeed class wrapping it |
 | Symbology (`LibrarySymbolInfo`) | Per-symbol metadata contract: description, session, pricescale, resolutions ([symbology.md](symbology.md)) |
 | Streaming | `subscribeBars` / `subscribeQuotes` / `subscribeDepth` push updates into the chart ([streaming.md](streaming.md)) |
-| Marks | Event badges on bars / the time axis (`getMarks`, `getTimescaleMarks`) |
+| Marks | Event badges on bars / the time axis (`getMarks`, `getTimescaleMarks`, [marks.md](marks.md)) |
 
 ## Our state
 
@@ -31,13 +31,14 @@ surface *is* our UDF, and `QuantClient` is the adapter.
 | L1 quotes | 🔷 | `GET /quote/{symbol}` exists but 404s: `AppState.latest_quotes` never populated (`src/server/http.rs:48-55`) — milestone **B1** |
 | Live bars | 🟡 | 15s `usePolling` re-fetch + `/events` SSE pings; no true `subscribeBars` — milestone **B6** |
 | L2 depth | 🟡 | internal `MarketData::Book` streams (Kraken/Binance/Polymarket/Kalshi), no HTTP endpoint — milestone **B4** |
-| Marks | ⛔ | no event-marker source yet |
+| Marks | ⛔ | no event-marker source yet — contract + plan in [marks.md](marks.md) |
 
 ## Contents
 
-- [datafeed-api.md](datafeed-api.md) — method-by-method mapping, TV datafeed → our routes
-- [symbology.md](symbology.md) — symbol-info model vs. our catalogue; metadata enrichment plan
+- [datafeed-api.md](datafeed-api.md) — exact method signatures + callback contracts; the 10 data-integrity rules our datafeed must honor; UDF endpoint ↔ `quant serve` route table
+- [symbology.md](symbology.md) — full `LibrarySymbolInfo` field map vs. our catalogue; resolution grammar + session-string spec
 - [streaming.md](streaming.md) — the realtime plan: B1 quotes, B6 bar stream, B4 book → DOM
+- [marks.md](marks.md) — `Mark`/`TimescaleMark` shapes; events store + `GET /marks` + `marksRegistry` plan
 
 ## Plan
 
@@ -50,8 +51,12 @@ surface *is* our UDF, and `QuantClient` is the adapter.
 3. **B6 true `subscribeBars`** — live bar ticks over SSE replacing the 15s poll.
 4. **B4 book endpoint** — expose `MarketData::Book` as `/book/{symbol}` for a
    DOM panel.
-5. **Marks** — an events source (crypto halts/listings now; splits/dividends/
-   earnings ⛔️ext on equity data) surfaced as bar/timescale markers.
+5. **Marks** ([marks.md](marks.md)) — an events source (crypto halts/listings
+   now; splits/dividends/earnings ⛔️ext on equity data) surfaced as
+   bar/timescale markers via a `marksRegistry` over `GET /marks`.
+6. **`/bars` paging contract** — `countback` + `no_data`/`next_time` envelope
+   (UDF `/history` semantics) so deep scroll works across gaps
+   ([datafeed-api.md](datafeed-api.md)).
 
 **Done when:** every TV datafeed method in [datafeed-api.md](datafeed-api.md)
 has a live `quant serve` equivalent or an explicit deferred entry, all consumed

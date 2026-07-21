@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 400" role="img" aria-label="Customization: theme tokens flow into chart, drawings and panels; toolbarRegistry and contextMenuRegistry are the extension points; t() wraps strings.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 480" role="img" aria-label="Customization: theme tokens flow into chart, drawings and panels; toolbarRegistry, contextMenuRegistry and commandRegistry bindings are the extension points; t() wraps strings.">
   <defs>
     <style>
       text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
@@ -25,18 +25,20 @@
     <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
   </defs>
 
-  <rect class="bg" x="0" y="0" width="1000" height="400"/>
+  <rect class="bg" x="0" y="0" width="1000" height="480"/>
   <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 01 WIDGET · CUSTOMIZATION</text>
   <text class="title" x="40" y="70">Theme tokens + registries as extension points</text>
-  <text class="lead" x="40" y="92">TV custom CSS / createButton / locale become: theme tokens, toolbarRegistry, contextMenuRegistry, t().</text>
+  <text class="lead" x="40" y="92">TV ~30 --tv-color-* vars / ~200-key overrides / createButton / onShortcut / 21 locales become: theme tokens, registries, bindings, t().</text>
 
-  <rect class="store" x="60" y="120" width="220" height="140" rx="6"/>
+  <rect class="store" x="60" y="120" width="220" height="216" rx="6"/>
   <text class="name" x="76" y="146">Theme (lib/themes.ts)</text>
   <text class="sub" x="76" y="168">tokens: bg · grid · candleUp/Down</text>
   <text class="sub" x="76" y="186">wick · scale text · accent · panel</text>
-  <rect class="planned" x="76" y="200" width="188" height="44" rx="4"/>
-  <text class="tag" x="84" y="216">PLANNED</text>
-  <text class="sub" x="84" y="232">user theme editor (clone + edit)</text>
+  <text class="sub" x="76" y="204">audit vs ~30 --tv-color-* vars +</text>
+  <text class="sub" x="76" y="220">overrides family coverage map</text>
+  <rect class="planned" x="76" y="234" width="188" height="44" rx="4"/>
+  <text class="tag" x="84" y="250">PLANNED</text>
+  <text class="sub" x="84" y="266">user theme editor (clone + edit)</text>
 
   <rect class="comp" x="360" y="120" width="180" height="42" rx="6"/>
   <text class="name" x="374" y="138">Chart + drawings</text>
@@ -64,7 +66,12 @@
   <rect class="planned" x="620" y="264" width="320" height="60" rx="6"/>
   <text class="tag" x="636" y="282">DEFERRED</text>
   <text class="name" x="636" y="300">t() localization wrapper</text>
-  <text class="sub" x="636" y="316">en catalogue now; locales mechanical later</text>
+  <text class="sub" x="636" y="316">en catalogue now; TV's 21 locales mechanical later</text>
 
-  <text class="foot" x="40" y="374">Everything user-visible restyles from theme tokens; extension happens through registries, never by editing shell components.</text>
+  <rect class="planned" x="620" y="336" width="320" height="60" rx="6"/>
+  <text class="tag" x="636" y="354">PLANNED</text>
+  <text class="name" x="636" y="372">commandRegistry shortcut bindings</text>
+  <text class="sub" x="636" y="388">binding[] per command; seed from TV default table</text>
+
+  <text class="foot" x="40" y="452">Everything user-visible restyles from theme tokens; extension happens through registries, never by editing shell components.</text>
 </svg>
