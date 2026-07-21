@@ -21,6 +21,12 @@ interface Props {
   onToggleReplay: () => void
   layout: LayoutId
   onLayout: (id: LayoutId) => void
+  layoutDocId: string
+  layoutDocName: string
+  onOpenLayoutDoc: (id: string) => void
+  onSaveLayoutAs: (name: string) => void
+  onRenameLayout: (name: string) => void
+  onDeleteLayoutDoc: (id: string) => void
 }
 
 export function TopToolbar(props: Props) {
@@ -41,6 +47,12 @@ export function TopToolbar(props: Props) {
     onToggleReplay,
     layout,
     onLayout,
+    layoutDocId,
+    layoutDocName,
+    onOpenLayoutDoc,
+    onSaveLayoutAs,
+    onRenameLayout,
+    onDeleteLayoutDoc,
   } = props
 
   return (
@@ -116,7 +128,16 @@ export function TopToolbar(props: Props) {
 
       <div className="tb-spacer" />
 
-      <LayoutMenu layout={layout} onLayout={onLayout} />
+      <LayoutMenu
+        layout={layout}
+        onLayout={onLayout}
+        docId={layoutDocId}
+        docName={layoutDocName}
+        onOpenDoc={onOpenLayoutDoc}
+        onSaveAs={onSaveLayoutAs}
+        onRenameDoc={onRenameLayout}
+        onDeleteDoc={onDeleteLayoutDoc}
+      />
 
       <button className="tb-icon" onClick={onRefresh} title="Refresh">
         ⟳

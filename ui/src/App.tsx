@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { QuantClient } from './lib/api'
 import { loadConnection, saveConnection, type Connection } from './lib/settings'
@@ -20,7 +20,11 @@ import {
 } from './lib/chartConfig'
 import type { ToolControlId } from './lib/drawToolRegistry'
 import { Chart } from './components/Chart'
-import { Chart3DView } from './components/Chart3DView'
+// SciChart (3D) is a multi-MB module + WASM — lazy-loaded so the 2D terminal
+// boots without it; the chunk is fetched only when a pane switches to 3D.
+const Chart3DView = lazy(() =>
+  import('./components/Chart3DView').then((m) => ({ default: m.Chart3DView })),
+)
 import { DrawStyleBar } from './components/tv/DrawStyleBar'
 import { TopToolbar } from './components/tv/TopToolbar'
 import { ToolRail } from './components/tv/ToolRail'
@@ -39,9 +43,13 @@ import { panelsForSlot, type PanelContext } from './lib/panelRegistry'
 import { defaultParams, indicatorById } from './lib/indicatorRegistry'
 import type { CommandContext } from './lib/commandRegistry'
 import {
+  bootLayoutDoc,
+  deleteLayoutDoc,
   fitPanes,
+  getLayoutDoc,
   layoutById,
-  makePane,
+  saveLayoutDoc,
+  type LayoutDoc,
   type LayoutId,
   type PaneState,
 } from './lib/layouts'
@@ -76,23 +84,13 @@ function loadDrawings(): Record<string, Drawing[]> {
   }
 }
 
-const LAYOUT_KEY = 'quant.layout'
-
-// Restore the saved multi-chart arrangement (grid + panes + active slot). The
-// active pane's editable state also seeds the App-level chart vars below, so a
-// reload comes back to the same charts.
-function bootLayout(): { layout: LayoutId; activeIndex: number; panes: PaneState[]; active: PaneState } {
-  try {
-    const raw = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? 'null')
-    if (raw && Array.isArray(raw.panes) && raw.panes.length) {
-      const ai = raw.activeIndex >= 0 && raw.activeIndex < raw.panes.length ? raw.activeIndex : 0
-      return { layout: raw.layout, activeIndex: ai, panes: raw.panes, active: raw.panes[ai] }
-    }
-  } catch {
-    /* fall through to defaults */
-  }
-  const p = makePane(loadWatch()[0] ?? 'BTC-USD', 'coinbase')
-  return { layout: '1', activeIndex: 0, panes: [p], active: p }
+// Restore the last-used layout document (grid + panes + active slot; named,
+// versioned — see lib/layouts.ts). The active pane's editable state also seeds
+// the App-level chart vars below, so a reload comes back to the same charts.
+function bootLayout(): { doc: LayoutDoc; active: PaneState } {
+  const doc = bootLayoutDoc(loadWatch()[0] ?? 'BTC-USD', 'coinbase')
+  const ai = doc.activeIndex >= 0 && doc.activeIndex < doc.panes.length ? doc.activeIndex : 0
+  return { doc: { ...doc, activeIndex: ai }, active: doc.panes[ai] }
 }
 
 export default function App() {
@@ -106,9 +104,14 @@ export default function App() {
   // The App-level chart vars ARE the active pane's editable state; secondary
   // panes live in `panes` and are rendered by ChartPane. On activating another
   // pane, these swap (see activatePane).
-  const [layout, setLayout] = useState<LayoutId>(boot.layout)
-  const [panes, setPanes] = useState<PaneState[]>(boot.panes)
-  const [activeIndex, setActiveIndex] = useState(boot.activeIndex)
+  const [layout, setLayout] = useState<LayoutId>(boot.doc.grid)
+  const [panes, setPanes] = useState<PaneState[]>(boot.doc.panes)
+  const [activeIndex, setActiveIndex] = useState(boot.doc.activeIndex)
+  // Which named layout document the workspace is (auto)saving into.
+  const [layoutDoc, setLayoutDoc] = useState<{ id: string; name: string }>({
+    id: boot.doc.id,
+    name: boot.doc.name,
+  })
   const [symbol, setSymbol] = useState(boot.active.symbol)
   const [timeframe, setTimeframe] = useState<Timeframe>(boot.active.timeframe)
   const [venue, setVenue] = useState<Venue>(boot.active.venue)
@@ -197,16 +200,56 @@ export default function App() {
     localStorage.setItem('quant.chartSettings', JSON.stringify(chartSettings))
   }, [chartSettings])
 
-  // Persist the whole workspace (grid + panes, with the active pane's live vars
-  // folded in) so a reload restores the same charts.
+  // Autosave the workspace into its named layout document (grid + panes, with
+  // the active pane's live vars folded in) so a reload restores the same
+  // charts. Debounced (TV's auto_save_delay): rapid interactions coalesce into
+  // one serialize+write instead of hitting localStorage on every state change.
   useEffect(() => {
-    const snap = panes.map((p, i) =>
-      i === activeIndex
-        ? { ...p, symbol, timeframe, venue, chartType, indicators, range }
-        : p,
-    )
-    localStorage.setItem(LAYOUT_KEY, JSON.stringify({ layout, activeIndex, panes: snap }))
-  }, [layout, activeIndex, panes, symbol, timeframe, venue, chartType, indicators, range])
+    const t = setTimeout(() => {
+      const snap = panes.map((p, i) =>
+        i === activeIndex
+          ? { ...p, symbol, timeframe, venue, chartType, indicators, range }
+          : p,
+      )
+      saveLayoutDoc({
+        id: layoutDoc.id,
+        name: layoutDoc.name,
+        grid: layout,
+        activeIndex,
+        panes: snap,
+      })
+    }, 500)
+    return () => clearTimeout(t)
+  }, [layoutDoc, layout, activeIndex, panes, symbol, timeframe, venue, chartType, indicators, range])
+
+  // Open a saved layout document: swap the whole workspace to it.
+  const openLayoutDoc = (id: string) => {
+    if (id === layoutDoc.id) return
+    const doc = getLayoutDoc(id)
+    if (!doc) return
+    const ai = doc.activeIndex >= 0 && doc.activeIndex < doc.panes.length ? doc.activeIndex : 0
+    setLayout(doc.grid)
+    setPanes(doc.panes)
+    setActiveIndex(ai)
+    loadPane(doc.panes[ai])
+    setLayoutDoc({ id: doc.id, name: doc.name })
+    setReplay(null)
+  }
+  // Save the current workspace as a new named document (and switch into it).
+  const saveLayoutAs = (name: string) => {
+    const trimmed = name.trim()
+    if (!trimmed) return
+    setLayoutDoc({ id: crypto.randomUUID(), name: trimmed })
+  }
+  // Rename the current document in place (the autosave effect persists it).
+  const renameLayout = (name: string) => {
+    const trimmed = name.trim()
+    if (trimmed) setLayoutDoc((d) => ({ ...d, name: trimmed }))
+  }
+  // Delete a saved document (the menu disables deleting the open one).
+  const removeLayoutDoc = (id: string) => {
+    if (id !== layoutDoc.id) deleteLayoutDoc(id)
+  }
 
   // Undo/redo history for drawings — snapshots of the whole per-symbol map.
   // Kept in refs so undo/redo are stable and don't re-subscribe the hotkey.
@@ -444,6 +487,12 @@ export default function App() {
         onToggleReplay={toggleReplay}
         layout={layout}
         onLayout={changeLayout}
+        layoutDocId={layoutDoc.id}
+        layoutDocName={layoutDoc.name}
+        onOpenLayoutDoc={openLayoutDoc}
+        onSaveLayoutAs={saveLayoutAs}
+        onRenameLayout={renameLayout}
+        onDeleteLayoutDoc={removeLayoutDoc}
       />
 
       <div className="tv-body">
@@ -476,7 +525,9 @@ export default function App() {
                   </button>
                   {bars.error && <div className="chart-err-banner">{bars.error.message}</div>}
                   {chart3d ? (
-                    <Chart3DView bars={shownBars} />
+                    <Suspense fallback={<div className="chart-3d-loading">Loading 3D engine…</div>}>
+                      <Chart3DView bars={shownBars} />
+                    </Suspense>
                   ) : (
                   <Chart
                     bars={shownBars}

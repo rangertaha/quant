@@ -33,6 +33,7 @@ strip, and each gains windows/shortcodes/palette presence for free.
 |---|---|---|---|
 | **Rhai Studio** — script editor (Monaco), script library, run/eval console, attach-to-bot with hot-reload, saved snippets | `RHAI` | Monaco + `<DataTable>` (library) + console pane | ✅ exists: bot source/hot-reload, Rhai host; add script CRUD route |
 | **Entity Viewer/Editor** — browse/edit the platform's entities: instruments, venues, portfolios/accounts, plugins config, secrets (masked) | `ENT` | `<DataTable>` tree + `<SchemaForm>` detail pane (schema from entity type) | 🟡 today: symbols/plugins/secrets routes; full entity CRUD lands with the [[data-platform]]/SurrealDB store |
+| **Bot Console** — fleet table, common + custom (schema-declared) actions, live logs, per-bot detail — **full plan: [bot-console.md](bot-console.md)** | `BOT` | `<DataTable>` + `<SchemaForm>` + SSE | logs route = observability #40 (backend-contract) |
 | **Backtest Lab** — runs browser, sweep compare, equity overlays, tearsheets | `BT` | `<DataTable>` + `<SeriesRenderer>` + `useQuery` | ✅ runs/jobs routes |
 | **Jobs Runner** — submit/watch backfill/verify/sweep jobs | `JOB` | `<SchemaForm>` (from `/jobs/schema`!) + `<DataTable>` | ✅ routes exist; wire `submitJob` |
 | **Dashboard Editor** | `DASH` | 09's edit mode *is* an app | B7 |

@@ -2190,12 +2190,103 @@
   right: 0;
   z-index: 40;
   display: flex;
-  gap: 4px;
+  flex-direction: column;
+  gap: 6px;
   padding: 6px;
+  min-width: 200px;
   background: var(--bg-3, var(--bg-2));
   border: 1px solid var(--border);
   border-radius: 8px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+.layout-grid-row {
+  display: flex;
+  gap: 4px;
+}
+/* Named layout documents section under the grid picker. */
+.layout-docs {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.layout-docs-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  opacity: 0.55;
+  padding: 0 4px 2px;
+}
+.layout-doc {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.layout-doc-name {
+  flex: 1;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  padding: 4px 6px;
+  font-size: 12px;
+  color: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.layout-doc-name:hover {
+  background: var(--border);
+}
+.layout-doc.active .layout-doc-name {
+  color: var(--accent);
+}
+.layout-doc-del {
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  padding: 2px 6px;
+  color: inherit;
+  opacity: 0.5;
+  cursor: pointer;
+}
+.layout-doc-del:hover {
+  opacity: 1;
+  background: var(--border);
+}
+.layout-doc-new {
+  display: flex;
+  gap: 4px;
+  padding-top: 4px;
+}
+.layout-doc-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-2, transparent);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 6px;
+  font-size: 12px;
+  color: inherit;
+}
+.layout-doc-act {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-size: 11px;
+  color: inherit;
+  cursor: pointer;
+}
+.layout-doc-act:hover:not(:disabled) {
+  background: var(--border);
+}
+.layout-doc-act:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 .layout-opt {
   background: transparent;
