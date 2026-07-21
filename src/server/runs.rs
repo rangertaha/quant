@@ -522,6 +522,11 @@ impl RunStore {
         }
         let dir = self.dir(id);
         fs::create_dir_all(&dir)?;
+        // Persist the new run directory's own entry in `root`. write_atomic fsyncs
+        // each file's parent (this dir), but not `root`, so without this a power
+        // loss right after the file writes could lose the whole dir even though the
+        // files inside were durable.
+        fsync_dir(&self.root);
 
         let full = serde_json::to_vec_pretty(artifact).map_err(json_err)?;
         write_atomic(&dir.join("run.json"), &full)?;
@@ -599,15 +604,22 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
-    // Persist the rename itself: fsync the containing directory. Best-effort —
-    // some filesystems don't support directory fsync, and that must not fail a
-    // write whose data is already durable.
+    // Persist the rename itself: fsync the containing directory.
     if let Some(dir) = path.parent() {
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        fsync_dir(dir);
     }
     Ok(())
+}
+
+/// Best-effort fsync of a directory so a newly-created entry inside it (a renamed
+/// file, or a freshly-made subdirectory) is durable across a power loss.
+///
+/// Best-effort by design: some filesystems don't support directory fsync, and a
+/// failure here must never fail a write whose file data is already durable.
+fn fsync_dir(dir: &Path) {
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
 }
 
 #[cfg(test)]
