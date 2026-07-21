@@ -53,10 +53,15 @@ pub struct Symbol(String);
 impl Symbol {
     pub fn new(s: impl Into<String>) -> Result<Self> {
         let s = s.into().to_uppercase();
-        // Instruments always contain a '-'. The CLI relies on this to tell an
-        // instrument from a reserved subcommand word (`quant backfill status`
-        // vs `quant backfill BTC-USD`) — see docs/cli/index.md.
-        if !s.contains('-') || s.len() < 3 {
+        // Instruments are `BASE-QUOTE`: a '-' with non-empty text on BOTH sides,
+        // so `-USD` / `AB-` (an empty base or quote) are rejected rather than
+        // persisted as a structurally-invalid identifier. The '-' also lets the
+        // CLI tell an instrument from a reserved subcommand word (`quant backfill
+        // status` vs `quant backfill BTC-USD`) — see docs/cli/index.md.
+        let paired = s
+            .split_once('-')
+            .is_some_and(|(base, quote)| !base.is_empty() && !quote.is_empty());
+        if !paired || s.len() < 3 {
             return Err(Error::InvalidSymbol(s));
         }
         Ok(Symbol(s))
@@ -353,7 +358,14 @@ impl Bar {
     /// Venues do return malformed bars. Finding that during a backtest is
     /// confusing; finding it in `quant backfill verify` takes seconds.
     pub fn is_well_formed(&self) -> bool {
-        self.high >= self.low
+        // Prices must be POSITIVE. Ordering alone lets an all-zero (or all-
+        // negative) bar pass — and since this is the ingress accept/reject
+        // filter, such a bar reaches the catalogue and later marks a position at
+        // 0, a silent catastrophic mark. `low > 0` forces all four prices
+        // positive given the ordering below. (Every catalogued instrument is
+        // crypto spot; a future class allowing negatives would gate this.)
+        self.low.0 > Decimal::ZERO
+            && self.high >= self.low
             && self.high >= self.open
             && self.high >= self.close
             && self.low <= self.open
@@ -379,6 +391,12 @@ mod tests {
         assert_eq!(Symbol::new("btc-usd").unwrap().as_str(), "BTC-USD");
         assert!(Symbol::new("BTC").is_err(), "no separator");
         assert!(Symbol::new("status").is_err(), "reserved CLI word");
+        assert!(Symbol::new("-USD").is_err(), "empty base side");
+        assert!(Symbol::new("AB-").is_err(), "empty quote side");
+        assert!(
+            Symbol::new("INXD-23DEC29-B5000").is_ok(),
+            "a multi-dash prediction-market ticker still has non-empty sides"
+        );
     }
 
     #[test]
@@ -500,6 +518,16 @@ mod tests {
         assert!(
             !mk(dec!(100), dec!(101), dec!(90), dec!(105)).is_well_formed(),
             "close above high"
+        );
+        // Prices must be POSITIVE — an all-zero (or well-ordered negative) bar
+        // satisfies every ordering clause but would mark a position at 0.
+        assert!(
+            !mk(dec!(0), dec!(0), dec!(0), dec!(0)).is_well_formed(),
+            "a zero-price bar is malformed"
+        );
+        assert!(
+            !mk(dec!(-100), dec!(-90), dec!(-110), dec!(-95)).is_well_formed(),
+            "negative prices are malformed for a spot instrument"
         );
     }
 

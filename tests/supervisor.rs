@@ -205,16 +205,26 @@ fn flatten_works_while_the_kill_switch_is_engaged() {
     let orders = s.flatten_all(Price(dec!(100)));
     assert_eq!(orders.len(), 1);
 
-    // And new exposure is still refused.
-    let mut allowed = Vec::new();
+    // `on_bar` now EXECUTES the flatten: alpha's reducing close is emitted (and
+    // re-emitted each bar until it fills, since this test never applies the fill),
+    // permitted even under the kill switch — reducing orders are exempt, which is
+    // exactly why flatten works during an incident. What must NEVER appear is a
+    // NEW long (a Buy): the kill switch still blocks opening exposure.
+    let mut emitted = Vec::new();
     for i in 0..4 {
-        allowed.extend(s.on_bar(&bar(100.0, i)).orders);
+        emitted.extend(s.on_bar(&bar(100.0, i)).orders);
     }
     assert!(
-        allowed.is_empty(),
-        "the kill switch must still block new exposure, got {:?}",
-        allowed.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        !emitted.is_empty(),
+        "the flatten close must execute even with the kill switch engaged"
     );
+    for (name, order) in &emitted {
+        assert_eq!(
+            order.side,
+            quant::core::event::Side::Sell,
+            "{name} opened new (long) exposure under the kill switch"
+        );
+    }
 }
 
 #[test]
