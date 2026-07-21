@@ -799,11 +799,17 @@ async fn serve(
 
     // The bootstrap token comes from the environment or a file — never from
     // the API itself, which would be a circular dependency that locks you out.
-    let token = std::env::var("QUANT_TOKEN").unwrap_or_else(|_| {
-        let generated = uuid::Uuid::new_v4().to_string();
-        println!("  no QUANT_TOKEN set — generated for this session:\n    {generated}\n");
-        generated
-    });
+    // An *empty* QUANT_TOKEN (a common shell mistake: `QUANT_TOKEN= quant serve`)
+    // must NOT disable auth — treat empty as absent and generate one, so the
+    // control plane is never silently open.
+    let token = std::env::var("QUANT_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| {
+            let generated = uuid::Uuid::new_v4().to_string();
+            println!("  no QUANT_TOKEN set — generated for this session:\n    {generated}\n");
+            generated
+        });
 
     let mut sup = Supervisor::new(Decimal::try_from(equity).unwrap_or(Decimal::from(100_000)));
     for spec in bots {

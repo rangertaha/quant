@@ -127,6 +127,13 @@ impl EventStore for PgEventLog {
         .execute(&self.pool)
         .await
         .map_err(db)?;
+        // Only the newest snapshot is ever read; drop older rows so the table
+        // does not grow unbounded (mirrors the SQLite backend).
+        sqlx::query("DELETE FROM snapshots WHERE seq < $1")
+            .bind(seq)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
         Ok(())
     }
 

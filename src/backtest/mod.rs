@@ -153,7 +153,7 @@ pub fn run(
             // broker by a second path, and "exactly one path, and it passes
             // risk" is false for the results you actually make decisions on.
             if config.enforce_risk {
-                if let Some(order) = pending.take() {
+                if let Some(mut order) = pending.take() {
                     let mut state = ProvisionalState {
                         equity: portfolio.equity(|_| bar.close),
                         day_start_equity,
@@ -166,7 +166,11 @@ pub fn run(
                         ..Default::default()
                     };
                     match gate.evaluate(&[(order.clone(), bar.close.0)], &mut state)[0] {
-                        Verdict::Allow | Verdict::Reduce(_) => pending = Some(order),
+                        Verdict::Allow => pending = Some(order),
+                        Verdict::Reduce(q) => {
+                            order.qty = crate::core::Quantity(q);
+                            pending = Some(order);
+                        }
                         Verdict::Reject(code) => rejections.push((bar.ts_close, code)),
                     }
                 }

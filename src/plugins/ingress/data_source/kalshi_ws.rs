@@ -82,8 +82,12 @@ impl KalshiBook {
         no: &[(u8, Decimal)],
         ts: DateTime<Utc>,
     ) {
-        self.yes = yes.iter().copied().filter(|(_, s)| *s > Decimal::ZERO).collect();
-        self.no = no.iter().copied().filter(|(_, s)| *s > Decimal::ZERO).collect();
+        // Keep only valid cents (1..=99) with positive size. A cent outside the
+        // range would later underflow `snapshot()`'s `100 - c` (u8) into a panic
+        // or a nonsense probability, so it is rejected here at the boundary.
+        let valid = |(c, s): &(u8, Decimal)| (1..=99).contains(c) && *s > Decimal::ZERO;
+        self.yes = yes.iter().copied().filter(valid).collect();
+        self.no = no.iter().copied().filter(valid).collect();
         self.ts = ts;
     }
 
@@ -193,6 +197,13 @@ pub fn apply_message(book: &mut KalshiBook, v: &serde_json::Value, ts: DateTime<
         return false;
     };
     let Some(msg) = v.get("msg") else { return false };
+
+    // Only fold messages for THIS book's market. A multiplexed connection or a
+    // replay of mixed markets must not corrupt the book with another market's
+    // levels — the field is required, so a message without it is ignored.
+    if msg.get("market_ticker").and_then(|t| t.as_str()) != Some(book.symbol.as_str()) {
+        return false;
+    }
 
     match kind {
         "orderbook_snapshot" => {
@@ -344,5 +355,41 @@ mod tests {
         let mut b = KalshiBook::new(ticker());
         b.apply_snapshot(&[(60, dec!(100))], &[], ts());
         assert!(b.quote().is_none(), "no asks -> no quote");
+    }
+
+    #[test]
+    fn apply_snapshot_drops_out_of_range_cents_without_panicking() {
+        let mut b = KalshiBook::new(ticker());
+        // 200¢ and 0¢ are outside the valid 1..=99 range. On the `no` side they
+        // would reach `snapshot()`'s `100 - c` u8 subtraction and panic on
+        // underflow; they must be filtered at the boundary instead.
+        b.apply_snapshot(
+            &[(60, dec!(100)), (200, dec!(10)), (0, dec!(10))],
+            &[(30, dec!(80)), (200, dec!(10)), (0, dec!(10))],
+            ts(),
+        );
+        // snapshot() must not panic, and only the valid levels survive.
+        let s = b.snapshot();
+        assert_eq!(s.bids.len(), 1);
+        assert_eq!(s.bids[0].price, Price(dec!(0.60)));
+        assert_eq!(s.asks.len(), 1);
+        assert_eq!(s.asks[0].price, Price(dec!(0.70)));
+    }
+
+    #[test]
+    fn a_snapshot_for_a_different_market_is_ignored() {
+        let mut b = KalshiBook::new(ticker());
+        let snap: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,
+                "msg":{"market_ticker":"OTHER-MARKET-99",
+                       "yes":[[60,100]],"no":[[30,80]]}}"#,
+        )
+        .unwrap();
+        assert!(!apply_message(&mut b, &snap, ts()), "wrong market must not apply");
+        let s = b.snapshot();
+        assert!(
+            s.bids.is_empty() && s.asks.is_empty(),
+            "the book must be untouched by another market's snapshot"
+        );
     }
 }

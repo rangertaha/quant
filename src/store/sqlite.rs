@@ -41,13 +41,19 @@ impl EventLog {
         Self::init(pool).await
     }
 
-    /// An ephemeral in-memory log — for tests. A single pooled connection keeps
-    /// the in-memory database alive for the store's lifetime (a `:memory:`
-    /// database is bound to its connection).
+    /// An ephemeral in-memory log — for tests. A `:memory:` database lives and
+    /// dies with its connection, so the pool must hold exactly one connection
+    /// and never reap it — otherwise sqlx's idle/lifetime reaper would silently
+    /// drop the connection (and the whole database with it), and the next call
+    /// would transparently open a fresh, empty `:memory:` db. `idle_timeout` /
+    /// `max_lifetime` are pinned to `None` and `min_connections(1)` keeps it up.
     pub async fn in_memory() -> Result<Self> {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:").map_err(db)?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect_with(opts)
             .await
             .map_err(db)?;
@@ -144,6 +150,14 @@ impl EventStore for EventLog {
             .execute(&self.pool)
             .await
             .map_err(db)?;
+        // A snapshot *replaces* any prior one (only the newest is ever read), so
+        // drop older rows — otherwise the table grows unbounded as a long-running
+        // process snapshots at ever-higher seqs.
+        sqlx::query("DELETE FROM snapshots WHERE seq < ?1")
+            .bind(seq)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
         Ok(())
     }
 
@@ -217,6 +231,24 @@ mod tests {
         let (seq, state) = log.latest_snapshot().await.unwrap().unwrap();
         assert_eq!(seq, 20);
         assert!(state.contains("\"a\":2"));
+    }
+
+    /// The older snapshot row is deleted, not merely shadowed: after two saves
+    /// the table holds exactly one row, so it cannot grow unbounded.
+    #[tokio::test]
+    async fn save_snapshot_prunes_older_rows() {
+        let log = EventLog::in_memory().await.unwrap();
+        log.save_snapshot(10, Utc::now(), "{\"a\":1}").await.unwrap();
+        log.save_snapshot(20, Utc::now(), "{\"a\":2}").await.unwrap();
+
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM snapshots")
+            .fetch_one(&log.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "only the newest snapshot row is kept");
+
+        let (seq, _) = log.latest_snapshot().await.unwrap().unwrap();
+        assert_eq!(seq, 20);
     }
 
     /// The log survives the process. This is the property the whole

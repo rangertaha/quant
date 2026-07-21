@@ -46,6 +46,11 @@ pub struct AppState {
     /// string. `GET /quote/{symbol}` reads this, and server-side alert firing
     /// evaluates live crossings against it — the "quote stream" the alert
     /// evaluator was waiting on. Empty until the feed populates it.
+    /// Latest L1 quote per (uppercased) symbol, served by `GET /quote/{symbol}`.
+    /// **Not yet populated by the running system** — a background task streaming
+    /// `coinbase_ws::stream_quotes` into it is the next L1 step (needs a live
+    /// feed to test), so `/quote` returns 404 until then. See
+    /// docs/planning/market-data-levels.md.
     pub latest_quotes: Arc<Mutex<std::collections::HashMap<String, crate::core::Quote>>>,
     /// Submitted jobs and their live state.
     pub jobs: Jobs,
@@ -99,6 +104,12 @@ fn unauthorized() -> ApiError {
 }
 
 fn check_auth(state: &Shared, headers: &HeaderMap) -> std::result::Result<(), ApiError> {
+    // Defense in depth: an empty configured token can never authorize anyone —
+    // otherwise a missing header (also empty) would compare equal and pass.
+    if state.token.is_empty() {
+        return Err(unauthorized());
+    }
+
     let presented = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -1238,10 +1249,14 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     fn state() -> Shared {
+        state_with_token("test-token")
+    }
+
+    fn state_with_token(token: &str) -> Shared {
         Arc::new(AppState {
             supervisor: Arc::new(Mutex::new(Supervisor::new(Decimal::from(100_000)))),
             secrets: Mutex::new(SecretStore::new()),
-            token: "test-token".into(),
+            token: token.into(),
             applied: Mutex::new(Default::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -1278,6 +1293,17 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("authorization", "test-token".parse().unwrap());
         assert!(check_auth(&state(), &h).is_err());
+    }
+
+    /// An empty configured token must NEVER authorize — otherwise a request with
+    /// no header (also empty) would compare equal and pass, silently opening the
+    /// control plane. Guards against the empty-`QUANT_TOKEN` misconfiguration.
+    #[test]
+    fn an_empty_token_authorizes_no_one() {
+        let s = state_with_token("");
+        assert!(check_auth(&s, &HeaderMap::new()).is_err(), "no header");
+        assert!(check_auth(&s, &bearer("")).is_err(), "empty bearer");
+        assert!(check_auth(&s, &bearer("anything")).is_err(), "any bearer");
     }
 
     /// Secrets over plain HTTP are plaintext on the wire. This is the one

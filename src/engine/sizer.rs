@@ -46,6 +46,13 @@ impl Sizer {
     ///
     /// Returns `None` when no order should be sent: already at target, inside
     /// the deadband, or below the venue's minimum.
+    ///
+    /// **Precondition: `portfolio` is a single-instrument book (the sleeve book
+    /// for `symbol`).** Equity is marked with `equity(|_| price)` — every held
+    /// position at `price` — so a book holding *other* instruments would mark
+    /// them at the wrong price and size against a wrong equity. Every caller
+    /// (backtest/paper loops, and the supervisor's per-bot sleeve) satisfies
+    /// this; a genuinely multi-instrument book needs a per-symbol mark oracle.
     pub fn plan(
         &self,
         venue: Venue,

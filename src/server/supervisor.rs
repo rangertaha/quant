@@ -435,9 +435,13 @@ impl Supervisor {
             proposed.iter().map(|(_, o)| (o.clone(), price)).collect();
         let verdicts = self.gate.evaluate(&batch, &mut state);
 
-        for ((name, order), verdict) in proposed.into_iter().zip(verdicts) {
+        for ((name, mut order), verdict) in proposed.into_iter().zip(verdicts) {
             match verdict {
-                Verdict::Allow | Verdict::Reduce(_) => out.orders.push((name, order)),
+                Verdict::Allow => out.orders.push((name, order)),
+                Verdict::Reduce(q) => {
+                    order.qty = crate::core::Quantity(q);
+                    out.orders.push((name, order));
+                }
                 Verdict::Reject(code) => out.rejections.push((name, code)),
             }
         }

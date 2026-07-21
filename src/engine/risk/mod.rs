@@ -20,6 +20,7 @@ pub use checks::{DailyLoss, GlobalConcentration, KillSwitch, OrderRate, SleeveCa
 use rust_decimal::Decimal;
 
 use crate::core::event::Side;
+use crate::core::Quantity;
 use crate::engine::broker::Order;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,9 +212,23 @@ impl Gate {
                 }
             }
 
-            if verdict == Verdict::Allow {
-                state.apply(order, *price);
-                state.orders_this_second += 1;
+            // Both an allowed and a *reduced* order execute, so both must be
+            // applied to the provisional state (and count toward the rate) before
+            // the next order is weighed — otherwise a later order is measured
+            // against stale exposure and can stack past a shared cap. A reduced
+            // order is applied at its reduced size; only a reject applies nothing.
+            match &verdict {
+                Verdict::Allow => {
+                    state.apply(order, *price);
+                    state.orders_this_second += 1;
+                }
+                Verdict::Reduce(new_qty) => {
+                    let mut resized = order.clone();
+                    resized.qty = Quantity(*new_qty);
+                    state.apply(&resized, *price);
+                    state.orders_this_second += 1;
+                }
+                Verdict::Reject(_) => {}
             }
             out.push(verdict);
         }
@@ -422,5 +437,38 @@ mod tests {
         let mut s = state(dec!(10000));
         gate.evaluate(&[(order(Side::Buy, dec!(40)), dec!(100))], &mut s);
         assert_eq!(s.exposure_of("BTC-USD"), Decimal::ZERO);
+    }
+
+    /// A check that resizes an order down. The gate must execute the order at
+    /// the REDUCED size — applying it to the provisional state and counting it
+    /// toward the rate — not skip it as if rejected.
+    struct ForceReduce(Decimal);
+    impl RiskCheck for ForceReduce {
+        fn name(&self) -> &'static str {
+            "TEST.FORCE_REDUCE"
+        }
+        fn applies(&self, _reducing: bool) -> bool {
+            true
+        }
+        fn check(&self, _order: &Order, _price: Decimal, _state: &ProvisionalState) -> Verdict {
+            Verdict::Reduce(self.0)
+        }
+    }
+
+    #[test]
+    fn a_reduced_order_is_applied_at_its_reduced_size() {
+        // Half the order's qty. Equity is large so the mandatory checks pass and
+        // the plugin's Reduce is the deciding verdict.
+        let gate = Gate::new().with_check(Box::new(ForceReduce(dec!(5))));
+        let mut s = state(dec!(1000000));
+
+        let v = gate.evaluate(&[(order(Side::Buy, dec!(10)), dec!(100))], &mut s);
+
+        assert_eq!(v[0], Verdict::Reduce(dec!(5)));
+        // The reduced order still executes: exposure reflects 5 @ 100 = 500,
+        // not the full 10 @ 100 = 1000 — proving `state.apply` ran at the
+        // reduced qty rather than being skipped.
+        assert_eq!(s.exposure_of("BTC-USD"), dec!(500));
+        assert_eq!(s.orders_this_second, 1, "a reduced order counts toward the rate");
     }
 }
