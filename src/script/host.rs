@@ -64,6 +64,31 @@ pub struct BotConfig {
 }
 
 /// A compiled bot.
+/// A point a script emitted with `ctx.plot(series, x, y)` or `ctx.plot(series,
+/// x, y, z)` — one vertex of a named line / point-graph. `z` is 0 for the 2-arg
+/// (2D line) form. The desktop app renders these as a line (2D) or as x/y/z
+/// points on the SciChart 3D surface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlotPoint {
+    pub series: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// A Rhai numeric argument as a finite `f64`: a float, or an int (a script
+/// literal `1` is a Rhai int), rejecting NaN/Inf.
+fn as_finite(d: &Dynamic) -> Option<f64> {
+    let v = if d.is_float() {
+        d.as_float().ok()?
+    } else if d.is_int() {
+        d.as_int().ok()? as f64
+    } else {
+        return None;
+    };
+    v.is_finite().then_some(v)
+}
+
 pub struct RhaiBot {
     name: String,
     engine: Engine,
@@ -81,6 +106,9 @@ pub struct RhaiBot {
     current_signals: Shared<BTreeMap<String, Dynamic>>,
     /// Values the script published this bar, drained by the host afterwards.
     published: Shared<Vec<(String, Dynamic)>>,
+    /// Points the script emitted with `ctx.plot(...)`, drained by the host. A
+    /// script builds an x/y/(z) line or point-graph by pushing vertices.
+    plots: Shared<Vec<PlotPoint>>,
     /// The original source, retained so the desktop app can show and re-edit it.
     /// Compiling drops nothing a `PUT` would need to reconstruct.
     source: String,
@@ -168,6 +196,42 @@ impl RhaiBot {
             },
         );
 
+        // `ctx.plot("curve", x, y)` (2D line) or `ctx.plot("curve", x, y, z)`
+        // (3D). A script builds a named x/y/(z) graph by pushing vertices; the
+        // host drains them and the desktop app renders the series. Coordinates
+        // are coerced int->float (a literal `1` is a Rhai int) and non-finite
+        // vertices are dropped — a NaN would break rendering, the same guard the
+        // target and publish paths use.
+        let plots: Shared<Vec<PlotPoint>> = Arc::new(Mutex::new(Vec::new()));
+        let plot2 = plots.clone();
+        engine.register_fn(
+            "plot",
+            move |_ctx: &mut Map, series: &str, x: Dynamic, y: Dynamic| {
+                if let (Some(x), Some(y)) = (as_finite(&x), as_finite(&y)) {
+                    plot2.lock().expect("uncontended").push(PlotPoint {
+                        series: series.to_string(),
+                        x,
+                        y,
+                        z: 0.0,
+                    });
+                }
+            },
+        );
+        let plot3 = plots.clone();
+        engine.register_fn(
+            "plot",
+            move |_ctx: &mut Map, series: &str, x: Dynamic, y: Dynamic, z: Dynamic| {
+                if let (Some(x), Some(y), Some(z)) = (as_finite(&x), as_finite(&y), as_finite(&z)) {
+                    plot3.lock().expect("uncontended").push(PlotPoint {
+                        series: series.to_string(),
+                        x,
+                        y,
+                        z,
+                    });
+                }
+            },
+        );
+
         let ast = engine
             .compile(source)
             .map_err(|e| Error::Other(anyhow::anyhow!("VALIDATION.SCRIPT_COMPILE_ERROR: {e}")))?;
@@ -214,6 +278,7 @@ impl RhaiBot {
             has_on_signal,
             current_signals,
             published,
+            plots,
             source: source.to_string(),
             actions,
         })
@@ -401,6 +466,7 @@ impl RhaiBot {
         self.has_on_signal = fresh.has_on_signal;
         self.current_signals = fresh.current_signals;
         self.published = fresh.published;
+        self.plots = fresh.plots;
         self.source = fresh.source;
         self.actions = fresh.actions;
         self.last_target = None;
@@ -468,6 +534,16 @@ fn bad_duration(s: &str) -> Error {
     Error::Other(anyhow::anyhow!(
         "VALIDATION.BAD_CONFIG: '{s}' is not a duration (use e.g. 30s, 5m, 2h, 1d)"
     ))
+}
+
+impl RhaiBot {
+    /// Take every point the script emitted with `ctx.plot(...)`. The host/API
+    /// exposes these to the desktop app to render as line / x-y-z graphs. This is
+    /// RhaiBot-specific (only scripts plot), so it lives outside the `Strategy`
+    /// trait.
+    pub fn drain_plots(&mut self) -> Vec<PlotPoint> {
+        std::mem::take(&mut *self.plots.lock().expect("uncontended"))
+    }
 }
 
 impl Strategy for RhaiBot {
@@ -1133,6 +1209,37 @@ mod tests {
             bot.drain_published().is_empty(),
             "a NaN publish must be dropped, not emitted"
         );
+    }
+
+    /// A script builds a line/point graph with `ctx.plot(...)` — the 2-arg (2D)
+    /// and 3-arg (3D) forms both work, int coords are coerced, and a non-finite
+    /// vertex is dropped.
+    #[test]
+    fn a_script_plots_points_for_a_graph() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) } } }
+            fn on_bar(ctx) {
+                for i in 0..3 {
+                    ctx.plot("line", i, i * i);          // 2D, int coords
+                }
+                ctx.plot("cloud", 1.5, 2.5, 3.5);        // 3D
+                ctx.plot("bad", 0.0/0.0, 1.0);           // non-finite -> dropped
+                0.0
+            }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        bot.on_bar(&bar(100.0, 0));
+        let pts = bot.drain_plots();
+        // 3 line points + 1 cloud point; the non-finite one is dropped.
+        assert_eq!(pts.len(), 4, "got {pts:?}");
+        let line: Vec<_> = pts.iter().filter(|p| p.series == "line").collect();
+        assert_eq!(line.len(), 3);
+        assert_eq!((line[2].x, line[2].y, line[2].z), (2.0, 4.0, 0.0));
+        let cloud = pts.iter().find(|p| p.series == "cloud").unwrap();
+        assert_eq!((cloud.x, cloud.y, cloud.z), (1.5, 2.5, 3.5));
+        assert!(pts.iter().all(|p| p.series != "bad"), "non-finite dropped");
+        // Draining empties the sink.
+        assert!(bot.drain_plots().is_empty());
     }
 
     /// An integer target (`1`/`0`, the natural literal) is taken as a position,
