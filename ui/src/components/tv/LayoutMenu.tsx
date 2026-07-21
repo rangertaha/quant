@@ -35,10 +35,16 @@ export function LayoutMenu(props: Props) {
   // Saved docs are read fresh each time the menu opens — the store is the truth.
   const [docs, setDocs] = useState<LayoutDoc[]>([])
   const [name, setName] = useState('')
+  // Non-null while the active doc's row is an inline rename editor.
+  const [renaming, setRenaming] = useState<string | null>(null)
+  const nameTaken = docs.some(
+    (d) => d.name === name.trim() || (d.id === docId && docName === name.trim()),
+  )
   const toggle = () => {
     if (!open) {
       setDocs(listLayoutDocs())
       setName('')
+      setRenaming(null)
     }
     setOpen((v) => !v)
   }
@@ -66,40 +72,76 @@ export function LayoutMenu(props: Props) {
           </div>
           <div className="layout-docs">
             <div className="layout-docs-title">Layouts</div>
-            {docs.map((d) => (
-              <div key={d.id} className={`layout-doc ${d.id === docId ? 'active' : ''}`}>
-                <button
-                  className="layout-doc-name"
-                  title={new Date(d.updatedAt).toLocaleString()}
-                  onClick={() => {
-                    onOpenDoc(d.id)
-                    setOpen(false)
-                  }}
-                >
-                  {d.id === docId ? `● ${docName}` : d.name}
-                </button>
-                {d.id !== docId && (
+            {docs.map((d) => {
+              const isActive = d.id === docId
+              if (isActive && renaming !== null) {
+                // Inline rename of the open doc — prefilled with its current
+                // name, committed on Enter, abandoned on Escape/blur. A
+                // separate flow from Save-as so text typed for one action can
+                // never be applied by the other.
+                return (
+                  <div key={d.id} className="layout-doc active">
+                    <input
+                      className="layout-doc-input"
+                      value={renaming}
+                      autoFocus
+                      onChange={(e) => setRenaming(e.target.value)}
+                      onBlur={() => setRenaming(null)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') setRenaming(null)
+                        if (e.key === 'Enter' && renaming.trim()) {
+                          onRenameDoc(renaming)
+                          setRenaming(null)
+                          setOpen(false)
+                        }
+                      }}
+                    />
+                  </div>
+                )
+              }
+              return (
+                <div key={d.id} className={`layout-doc ${isActive ? 'active' : ''}`}>
                   <button
-                    className="layout-doc-del"
-                    title={`Delete "${d.name}"`}
+                    className="layout-doc-name"
+                    title={new Date(d.updatedAt).toLocaleString()}
                     onClick={() => {
-                      onDeleteDoc(d.id)
-                      setDocs(listLayoutDocs().filter((x) => x.id !== d.id))
+                      onOpenDoc(d.id)
+                      setOpen(false)
                     }}
                   >
-                    ×
+                    {isActive ? `● ${docName}` : d.name}
                   </button>
-                )}
-              </div>
-            ))}
+                  {isActive ? (
+                    <button
+                      className="layout-doc-del"
+                      title="Rename this layout"
+                      onClick={() => setRenaming(docName)}
+                    >
+                      ✎
+                    </button>
+                  ) : (
+                    <button
+                      className="layout-doc-del"
+                      title={`Delete "${d.name}"`}
+                      onClick={() => {
+                        onDeleteDoc(d.id)
+                        setDocs(listLayoutDocs().filter((x) => x.id !== d.id))
+                      }}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              )
+            })}
             <div className="layout-doc-new">
               <input
                 className="layout-doc-input"
-                placeholder="Layout name…"
+                placeholder="New layout name…"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && name.trim()) {
+                  if (e.key === 'Enter' && name.trim() && !nameTaken) {
                     onSaveAs(name)
                     setOpen(false)
                   }
@@ -107,25 +149,18 @@ export function LayoutMenu(props: Props) {
               />
               <button
                 className="layout-doc-act"
-                disabled={!name.trim()}
-                title="Save the current workspace as a new layout"
+                disabled={!name.trim() || nameTaken}
+                title={
+                  nameTaken
+                    ? `A layout named "${name.trim()}" already exists`
+                    : 'Save the current workspace as a new layout'
+                }
                 onClick={() => {
                   onSaveAs(name)
                   setOpen(false)
                 }}
               >
                 Save as
-              </button>
-              <button
-                className="layout-doc-act"
-                disabled={!name.trim()}
-                title="Rename the open layout"
-                onClick={() => {
-                  onRenameDoc(name)
-                  setOpen(false)
-                }}
-              >
-                Rename
               </button>
             </div>
           </div>

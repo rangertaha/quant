@@ -89,10 +89,15 @@ function loadDrawings(): Record<string, Drawing[]> {
 // Restore the last-used layout document (grid + panes + active slot; named,
 // versioned — see lib/layouts.ts). The active pane's editable state also seeds
 // the App-level chart vars below, so a reload comes back to the same charts.
+// The grid id is resolved through the registry (unknown ids fall back) and the
+// pane list is fit to the resolved grid's cell count, so a legacy/hand-edited
+// doc can't render N panes into an M-cell template.
 function bootLayout(): { doc: LayoutDoc; active: PaneState } {
-  const doc = bootLayoutDoc(loadWatch()[0] ?? 'BTC-USD', 'coinbase')
-  const ai = doc.activeIndex >= 0 && doc.activeIndex < doc.panes.length ? doc.activeIndex : 0
-  return { doc: { ...doc, activeIndex: ai }, active: doc.panes[ai] }
+  const raw = bootLayoutDoc(loadWatch()[0] ?? 'BTC-USD', 'coinbase')
+  const grid = layoutById(raw.grid)
+  const panes = fitPanes(raw.panes, grid.cells)
+  const ai = raw.activeIndex >= 0 && raw.activeIndex < panes.length ? raw.activeIndex : 0
+  return { doc: { ...raw, grid: grid.id, panes, activeIndex: ai }, active: panes[ai] }
 }
 
 export default function App() {
@@ -220,46 +225,76 @@ export default function App() {
     localStorage.setItem('quant.chartSettings', JSON.stringify(chartSettings))
   }, [chartSettings])
 
+  // The current workspace folded into a persistable snapshot.
+  const workspaceSnap = () =>
+    panes.map((p, i) =>
+      i === activeIndex
+        ? { ...p, symbol, timeframe, venue, chartType, indicators, range }
+        : p,
+    )
+
   // Autosave the workspace into its named layout document (grid + panes, with
   // the active pane's live vars folded in) so a reload restores the same
   // charts. Debounced (TV's auto_save_delay): rapid interactions coalesce into
   // one serialize+write instead of hitting localStorage on every state change.
+  // The first run after mount is skipped: booting must not write storage —
+  // otherwise every app open re-stamps updatedAt (turning the recency order
+  // into "recently opened") and persists an unsolicited migration/default doc
+  // before the user has touched anything.
+  const bootedRef = useRef(false)
   useEffect(() => {
+    if (!bootedRef.current) {
+      bootedRef.current = true
+      return
+    }
     const t = setTimeout(() => {
-      const snap = panes.map((p, i) =>
-        i === activeIndex
-          ? { ...p, symbol, timeframe, venue, chartType, indicators, range }
-          : p,
-      )
       saveLayoutDoc({
         id: layoutDoc.id,
         name: layoutDoc.name,
         grid: layout,
         activeIndex,
-        panes: snap,
+        panes: workspaceSnap(),
       })
     }, 500)
     return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layoutDoc, layout, activeIndex, panes, symbol, timeframe, venue, chartType, indicators, range])
 
-  // Open a saved layout document: swap the whole workspace to it.
+  // Open a saved layout document: flush the outgoing workspace first (the
+  // debounced autosave's pending tail would otherwise be cancelled — up to
+  // 500ms of edits silently lost), then swap to the target.
   const openLayoutDoc = (id: string) => {
     if (id === layoutDoc.id) return
     const doc = getLayoutDoc(id)
     if (!doc) return
-    const ai = doc.activeIndex >= 0 && doc.activeIndex < doc.panes.length ? doc.activeIndex : 0
-    setLayout(doc.grid)
-    setPanes(doc.panes)
+    if (bootedRef.current) {
+      saveLayoutDoc({
+        id: layoutDoc.id,
+        name: layoutDoc.name,
+        grid: layout,
+        activeIndex,
+        panes: workspaceSnap(),
+      })
+    }
+    const grid = layoutById(doc.grid)
+    const fitted = fitPanes(doc.panes, grid.cells)
+    const ai = doc.activeIndex >= 0 && doc.activeIndex < fitted.length ? doc.activeIndex : 0
+    setLayout(grid.id)
+    setPanes(fitted)
     setActiveIndex(ai)
-    loadPane(doc.panes[ai])
+    loadPane(fitted[ai])
     setLayoutDoc({ id: doc.id, name: doc.name })
     setReplay(null)
   }
   // Save the current workspace as a new named document (and switch into it).
+  // Written immediately — not left to the debounce — so the new doc exists in
+  // the store the moment the menu closes.
   const saveLayoutAs = (name: string) => {
     const trimmed = name.trim()
     if (!trimmed) return
-    setLayoutDoc({ id: crypto.randomUUID(), name: trimmed })
+    const id = crypto.randomUUID()
+    saveLayoutDoc({ id, name: trimmed, grid: layout, activeIndex, panes: workspaceSnap() })
+    setLayoutDoc({ id, name: trimmed })
   }
   // Rename the current document in place (the autosave effect persists it).
   const renameLayout = (name: string) => {

@@ -90,6 +90,23 @@ const LAST_KEY = 'quant.layouts.last'
 /** Pre-document single-workspace key — migrated into a doc on first boot. */
 const LEGACY_KEY = 'quant.layout'
 
+/** One pane is usable if the fields every consumer dereferences are present —
+ * otherwise boot seeds `symbol: undefined` and the app fetches
+ * `/bars?symbol=undefined` without ever crashing (silently broken). */
+function isPane(p: unknown): p is PaneState {
+  const pane = p as PaneState
+  return (
+    !!pane &&
+    typeof pane === 'object' &&
+    typeof pane.symbol === 'string' &&
+    typeof pane.timeframe === 'string' &&
+    typeof pane.venue === 'string' &&
+    typeof pane.chartType === 'string' &&
+    !!pane.indicators &&
+    typeof pane.indicators === 'object'
+  )
+}
+
 /** Minimal shape guard: enough to keep a hand-edited value from crashing boot. */
 function isLayoutDoc(d: unknown): d is LayoutDoc {
   const doc = d as LayoutDoc
@@ -102,7 +119,8 @@ function isLayoutDoc(d: unknown): d is LayoutDoc {
     // sort's localeCompare throws — the exact crash the guard exists to stop.
     typeof doc.updatedAt === 'string' &&
     Array.isArray(doc.panes) &&
-    doc.panes.length > 0
+    doc.panes.length > 0 &&
+    doc.panes.every(isPane)
   )
 }
 

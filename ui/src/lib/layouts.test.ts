@@ -116,6 +116,31 @@ describe('saveLayoutDoc / getLayoutDoc / listLayoutDocs / deleteLayoutDoc', () =
     expect(getLayoutDoc('bad')).toBeUndefined()
   })
 
+  // Regression: a doc whose panes lack the fields every consumer dereferences
+  // (symbol/timeframe/venue/chartType/indicators) used to pass the guard —
+  // boot then seeded `symbol: undefined` and the app silently fetched
+  // /bars?symbol=undefined. Such docs are now filtered like any malformed one.
+  it('rejects a doc whose panes are missing required fields', () => {
+    const good = saveLayoutDoc(docBody('good'))
+    const raw = JSON.parse(localStorage.getItem(DOCS_KEY)!)
+    raw.broken = {
+      ...docBody('broken'),
+      v: 1,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      panes: [{}], // empty pane object — no symbol/timeframe/venue/type
+    }
+    raw.halfPane = {
+      ...docBody('half'),
+      v: 1,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      panes: [{ symbol: 'BTC-USD' }], // symbol alone is not a usable pane
+    }
+    localStorage.setItem(DOCS_KEY, JSON.stringify(raw))
+    expect(listLayoutDocs()).toEqual([good])
+    expect(getLayoutDoc('broken')).toBeUndefined()
+    expect(getLayoutDoc('halfPane')).toBeUndefined()
+  })
+
   // Regression: a doc missing updatedAt used to pass the guard and then crash
   // the recency sort (`b.updatedAt.localeCompare`) — a hand-edited or
   // partially-written entry would take down boot.
