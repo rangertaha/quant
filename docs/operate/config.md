@@ -119,9 +119,10 @@ Rules for the generated file:
   can read is a config you can change without searching docs.
 - **Directories created with correct modes** — `0700` for config and state,
   `0600` for `secrets.toml`.
-- **Nothing secret in `config.toml`.** Credentials live in the `SecretStore`
-  (separate file, `0600`, or keyring). This keeps `config.toml` safe to paste
-  into an issue.
+- **Nothing secret in `config.toml`.** Credentials never belong here — keeping
+  them out keeps `config.toml` safe to paste into an issue. (Note: file-based
+  secret loading is not yet wired — provide broker keys via environment variables
+  today; see [security.md](security.md#api-keys-and-credentials).)
 - **Live trading off.** `kill_switch = true`, `live.enabled = false`,
   `dry_run = true` — a freshly generated config cannot trade.
 

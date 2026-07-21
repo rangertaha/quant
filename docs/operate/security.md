@@ -10,8 +10,19 @@ losing money through its own bugs. The second is the larger risk.
 
 ## API keys and credentials
 
-`SecretStore` is a concrete store over an in-memory map, loaded from a file
-(mode 0600). Additional backends — keyring, age, Vault — are not implemented.
+`SecretStore` is a concrete store over an in-memory map, with a `load_file`
+reader (mode 0600). Additional backends — keyring, age, Vault — are not
+implemented.
+
+> **Not yet wired (roadmap M9).** `quant serve` today constructs an **empty**
+> `SecretStore` and never calls `load_file`, and there is no save path — so
+> `secrets.toml` is NOT read on startup, and secrets set via `POST /secrets`
+> live in process memory only and are **lost on restart**. Until file/keyring
+> persistence lands, provide broker credentials via **environment variables**
+> (`KALSHI_API_KEY_ID` / `KALSHI_PRIVATE_KEY`, `POLYMARKET_API_KEY` / `_SECRET`
+> / `_PASSPHRASE`, `MASSIVE_API_KEY`) — what the adapters actually read. The
+> `secrets.toml`/deployment examples below describe the intended end state, not
+> current behavior.
 
 ```rust
 pub struct Secret(String);   // redacts on Debug, Display, Serialize
