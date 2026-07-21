@@ -81,3 +81,6 @@ perf.data.old
 Thumbs.db
 desktop.ini
 .claude/worktrees/
+
+# Filled-in Polymarket credentials (from polymarket.env.example) — never commit.
+polymarket.env
