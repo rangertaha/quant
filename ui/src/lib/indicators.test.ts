@@ -3,7 +3,7 @@
 // chosen to be exact binary fractions wherever possible so toEqual is exact.
 
 import { describe, expect, it } from 'vitest'
-import { atr, ema, rsi, sma, wma, type LinePoint } from './indicators'
+import { atr, dpo, ema, rsi, sma, wma, type LinePoint } from './indicators'
 import type { Bar } from '../types'
 
 /** Build close-only bars (H/L/O don't matter for close-based helpers). */
@@ -163,5 +163,28 @@ describe('atr', () => {
 
   it('returns [] without more bars than the period', () => {
     expect(atr(BARS.slice(0, 3), 3)).toEqual([])
+  })
+})
+
+describe('dpo', () => {
+  // Regression: the shift was applied to the close instead of the SMA,
+  // silently implementing StockCharts' displaced-plot variant instead of the
+  // documented TradingView non-centered form close[i] − SMA(n)[i − (n/2+1)].
+  //
+  // Hand computation, length=4 → shift = floor(4/2)+1 = 3,
+  // closes = [10,12,14,16,18,20,22,24]:
+  //   SMA(4)[3] = (10+12+14+16)/4 = 13     SMA(4)[4] = 15
+  //   DPO[6] = close[6] − SMA[6−3] = 22 − 13 = 9
+  //   DPO[7] = close[7] − SMA[7−3] = 24 − 15 = 9
+  it('subtracts the shifted SMA from the current close (TV non-centered)', () => {
+    const pts = dpo(closeBars([10, 12, 14, 16, 18, 20, 22, 24]), 4)
+    expect(pts.map((p) => p.value)).toEqual([9, 9])
+    // First emittable index: needs SMA at i−3 → i ≥ 6 (SMA(4) starts at 3).
+    expect(pts[0].time).toBe(closeBars([10, 12, 14, 16, 18, 20, 22, 24])[6].time)
+    expectAscendingNoNaN(pts)
+  })
+
+  it('emits nothing on data too short for the shifted SMA', () => {
+    expect(dpo(closeBars([10, 12, 14, 16, 18, 20]), 4)).toEqual([])
   })
 })

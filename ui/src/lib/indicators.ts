@@ -491,8 +491,11 @@ export function trix(bars: Bar[], length: number): LinePoint[] {
 }
 
 /**
- * Detrended Price Oscillator (non-centered, TradingView's default): the close
- * from `length/2 + 1` bars back minus the current `length`-bar SMA.
+ * Detrended Price Oscillator (non-centered, TradingView's default): the
+ * current close minus the `length`-bar SMA from `length/2 + 1` bars back —
+ * `close[i] − SMA(n)[i − (n/2+1)]`. (The mirrored variant, shifting the close
+ * instead of the SMA, is StockCharts' displaced-plot convention — not what
+ * this docstring or the F3 plan specify.)
  */
 export function dpo(bars: Bar[], length: number): LinePoint[] {
   const out: LinePoint[] = []
@@ -500,8 +503,8 @@ export function dpo(bars: Bar[], length: number): LinePoint[] {
   const shift = Math.floor(length / 2) + 1
   const s = smaArr(closes(bars), length)
   for (let i = 0; i < bars.length; i++) {
-    if (s[i] == null || i < shift) continue
-    out.push({ time: bars[i].time, value: bars[i - shift].close - s[i]! })
+    if (i < shift || s[i - shift] == null) continue
+    out.push({ time: bars[i].time, value: bars[i].close - s[i - shift]! })
   }
   return out
 }
