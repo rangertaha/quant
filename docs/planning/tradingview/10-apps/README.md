@@ -37,11 +37,14 @@ strip, and each gains windows/shortcodes/palette presence for free.
 | **Jobs Runner** — submit/watch backfill/verify/sweep jobs | `JOB` | `<SchemaForm>` (from `/jobs/schema`!) + `<DataTable>` | ✅ routes exist; wire `submitJob` |
 | **Dashboard Editor** | `DASH` | 09's edit mode *is* an app | B7 |
 | **Trade Journal** — execution analytics: slippage vs `seen_price`, fill quality by venue/hour, per-bot attribution ([pro-features](../00-architecture/pro-features.md)) | `TJ` | `useQuery` (fills × bars) + `<DataTable>` + viz | B7 only |
-| **Risk Monitor** — live exposure/concentration/margin, kill-switch front-and-center (your Risk screenshot) | `RISK` | `usePositions` + risk-gate config + gauges | B5 state |
+| **Risk Monitor** — risk management UI: gauges, gate log, audited limits editor — **full plan: [risk-monitor.md](risk-monitor.md)** | `RISK` | gauges + `<DataTable>` + `<SchemaForm>` | `/risk` routes (backend-contract) |
 | **Data Browser** — explore the per-concern stores: table list, schema, ad-hoc SQL (Monaco), result grid → save as dashboard panel | `DATA` | Monaco + `<DataTable>` + `useQuery` | B7 |
 | **Funding/OI Monitor** — cross-venue funding + open interest | `FUND` | `<DataTable>` + viz | funding ingestion (backend-contract) |
 | **Portfolio Manager** — portfolio hierarchies, NAV/attribution, construction — **full plan: [portfolio-manager.md](portfolio-manager.md)** | `PORT` | `<DataTable>` hierarchy + `<StatStrip>` + viz + `<SchemaForm>` | portfolio entity + NAV series (backend-contract) |
+| **News Center** — headlines panel + manage RSS/Atom sources/feeds/word-filters — **full plan: [news-center.md](news-center.md)** | `NEWS` | `<DataTable>` + `<SchemaForm>` + `useNews` | news CRUD + fetcher + SSE (backend-contract) |
+| **Alerts Center** — Grafana-style alerting framework: right-click any graphic → rule; states, policies, history — **full plan: [alerts-center.md](alerts-center.md)** | `AL` | `<SchemaForm>` + `<DataTable>` + contributions | extends B2 + B7 (backend-contract) |
 | **Settings** — settings pages auto-generated from zod schemas (core + per-app `storageNs`), keybinding editor, **profile management** (create/clone/switch/export — [07-storage](../07-storage/README.md) §Profiles) | `SET` | `<SchemaForm>` + `<DataTable>` | ✅ /settings (B3) |
+| **Notification Center** — one inbox unifying the four event streams: alert fires (`AL`), job completions, gate rejections (`RISK`), news `alert` filters; toasts + history + per-stream mute; header bell badge (contribution) | `NOTIF` | `<DataTable>` + `appEvents` + SSE topics | reuses existing topics |
 | **Screener** (later) | `SCR` | `<DataTable>` + `useQuery` | B7 + metadata |
 
 `/jobs/schema` and `/commands/schema` already exist server-side — apps built

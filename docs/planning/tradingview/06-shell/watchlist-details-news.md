@@ -122,17 +122,19 @@ when an event occurs") — cadence is the embedder's job.
 
 ### News
 
-⛔️ext — deliberately deferred. TV's contract (RSS map or `news_provider`
-callback) is the shape we would implement — an RSS-fed provider needs no API
-key and is the likely first source — but it is blocked on choosing real feeds
-and on the data-platform / SurrealDB work (entities + news + RAG) for anything
-richer. Until a real source exists the panel stays a dimmed placeholder that
-says so — per the real-data-only rule we never render sample headlines. When
-it lands, the route returns TV's exact response shape —
-`GetNewsResponse { title?, newsItems: NewsItem[] }` with the field table
-above (honoring the `link` XOR `fullDescription` rendering rule) — and the
-refresh model is TV's too: re-pull on symbol change plus an `/events`-driven
-`refresh()`, no timer polling.
+🟡 **un-blocked** — the "needs a keyed source" assumption dissolved:
+**user-managed RSS/Atom feeds** need no API key, and source/feed/word-filter
+management is now a full app — see
+[10-apps/news-center.md](../10-apps/news-center.md) (the framework:
+`NewsSource`/`NewsFeed`/`WordFilter` entities, server fetcher, `/news` +
+SSE). This panel is the compact headline view of that store: it renders TV's
+exact response shape — `GetNewsResponse { title?, newsItems: NewsItem[] }`
+with the field table above (honoring the `link` XOR `fullDescription`
+rendering rule) — follows the link group's symbol, and keeps TV's refresh
+model (re-pull on symbol change plus event-driven `refresh()`, no timer
+polling). Until the user adds a first source, the panel shows a real
+"no sources configured — open News Center" state, never sample headlines.
+Richer processing (entity linking, RAG) still rides the data-platform work.
 
 **Done when:** the watchlist ticks live off B1 without polling `/bars`;
 columns sort and persist; sections, multiple named lists, flags, and

@@ -49,6 +49,22 @@ everything here goes through [07-storage](../07-storage/README.md).
 
 ## Plan
 
+**Focus & panel navigation** (pro-terminal feel): Ctrl+Tab / Ctrl+Shift+Tab
+cycles panels in visual order with a visible focus ring; the focused panel
+owns keystrokes and shows it (header accent); Escape returns focus to the
+chart. Bindings live on `commandRegistry`; the focus ring is a theme token.
+
+**Resizable & collapsible regions**: every shell split — rail ↔ chart ↔
+right rail, chart ↔ bottom strip, panel ↔ panel within a slot, and dashboard
+grid rows — gets a **drag handle** (via `react-resizable-panels`,
+[tech-stack](../00-architecture/tech-stack.md)); every panel gets a
+**collapse** control (chevron + double-click on the handle) that folds it to
+an edge tab, IDE-tool-window style, restorable by click or its shortcut.
+Sizes and collapsed states persist in the layout document
+(`panels` state, 07-storage) and per detached window in `windows[]`; min-size
+constraints come from each `PanelDef`/`AppDef` so a drag can never crush a
+panel below usability.
+
 Work the three files below in the order listed: toolbar gaps first (small,
 F1-sized), widget-bar panels as B1 lands, linked layouts with F5. Everything
 lands as registry entries (`toolbarRegistry`, `panelRegistry`,

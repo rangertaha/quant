@@ -67,9 +67,11 @@ targets, no re-authoring:
    layout/tab system + detachable.
 4. **Edit mode**: drag/resize grid, add-panel picker, `<SchemaForm>` panel
    options, `$variables`.
-5. **Ship defaults**: Portfolio (stat header + PnL series + positions tree),
-   Venue health (quote tiles + spreads), Bot fleet (per-bot equity + tables) —
-   the screenshots, from real data.
+5. **Ship defaults as a template gallery**: "New dashboard" opens a picker —
+   Portfolio (stat header + PnL series + positions tree), Venue health (quote
+   tiles + spreads), Bot fleet (per-bot equity + tables), or blank — each
+   template a stock `DashboardDoc` cloned on selection (the screenshots, from
+   real data; never a bare empty grid as the only path).
 
 **Done when:** a user builds, saves, detaches, and restores a custom dashboard
 querying live data with zero code; the default dashboards are themselves

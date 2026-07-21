@@ -29,6 +29,9 @@ in [../../tradingview-parity-roadmap.md](../../tradingview-parity-roadmap.md).
 | Funding/OI Monitor (10-apps, pro-features) | funding-rate + open-interest ingestion from venue plugins → analysis DB (queryable via B7) | ⛔ new (feeds [[arbitrage-support]] too) | funding tables/series, cross-venue funding spread, basis panels |
 | Portfolio Manager (10-apps) | portfolio **entity** (named hierarchy grouping bots/accounts/sleeves — extends M3 sleeves; entity store candidate like Entity Viewer) + computed NAV/PnL series per node → analysis DB | ⛔ new (with/after B5 state) | portfolio tree, NAV/AROR columns, allocation + attribution, construction view |
 | Profiles (07-storage, Settings app) | `profile` scope on the B3 storage routes (`<data_dir>/profiles/<id>/…`) + profile CRUD | with **B3** | named personas: per-profile settings/keybindings/layouts/dashboards/watchlists |
+| News Center (10-apps) | `/news/sources` `/news/feeds` `/news/filters` CRUD + RSS/Atom fetcher task (ETag, dedupe, server-side word filters) + `GET /news` + `news` SSE topic | ⛔ new (keyless — un-blocks the 06 news panel) | headlines panel, source/feed/filter management, filter-driven alerts |
+| Risk Monitor (10-apps) | `GET /risk` (config + live utilization) · audited `PUT /risk` (loosening-while-armed rejected server-side) · `GET /risk/schema` · `GET /risk/log` + `risk` SSE (gate decisions) | ⛔ new (gate/sizer already compute it — expose it) | risk UI: gauges, gate log, limits editor; kill-switch reuses `/commands` ✅ |
+| Alerts framework (10-apps) | `alerts.rs` rule-model upgrade (price/series/drawing/**query** sources, ok→pending→firing states) + scheduled query-rule evaluator over B7 + `GET /alerts/history` + `alert` SSE + notifier routing w/ cooldown | extends **B2** (+B7 for query rules) | right-click-anywhere alerts, dashboard-panel alerts, Alerts Center |
 
 ## Deferred (documented, not scheduled)
 

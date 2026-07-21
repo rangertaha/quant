@@ -153,6 +153,16 @@ component core)*
   window. Ships the default Portfolio / Venue-health / Bot-fleet dashboards.
 - Pairs with **B7** below. Full plan: `tradingview/09-dashboards/README.md`.
 
+**F8. App framework + pro-terminal features** *(medium; parallel after F1)*
+- `appRegistry` + `AppHost`; retrofit existing tabs as apps; `<CommandBar>`
+  shortcodes; **Rhai Studio** (Monaco) and **Jobs Runner** (schema-driven via
+  `/jobs/schema`) first, then Entity Viewer and Backtest Lab.
+- Pro features ride their host milestones: universal link groups +
+  shared-crosshair/time-range providers (F5), tape/depth viz (B4), order
+  chains + hotkeys + squawk (B5/B2, paper-only), CSV export + saved views
+  (`<DataTable>` core). Catalogue: `tradingview/00-architecture/pro-features.md`;
+  framework: `tradingview/10-apps/README.md`.
+
 **F6. Price-derived chart types** *(medium)*
 - **Renko, Kagi, Point & Figure, Line Break, Range** as `chartTypeRegistry`
   entries with client-side `toData(bars)` re-bucketing transforms + per-type

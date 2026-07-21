@@ -64,6 +64,14 @@ covers the shell itself, its configuration surface, and its customization
 5. **Keyboard shortcuts** — bindings live on `commandRegistry` entries (TV's
    `onShortcut`); accessibility keyboard-nav + ARIA descriptions deferred but
    tracked in [featuresets.md](featuresets.md).
+6. **First-run experience** — a guided empty state instead of an empty
+   terminal: connect server → pick a symbol → add a feed/alert, each step a
+   real action (palette command), dismissed forever once done (an `AppConfig`
+   flag). Honors the real-data rule — guidance, never sample data.
+7. **Density + type scale** — `AppConfig.density: 'compact' | 'comfortable'`
+   and a UI font-scale token; both are theme-level CSS custom properties so
+   every component inherits ([customization.md](customization.md), design-refs
+   rule 3).
 
 Details: [configuration.md](configuration.md) ·
 [customization.md](customization.md) · [featuresets.md](featuresets.md) ·
