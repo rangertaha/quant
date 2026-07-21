@@ -19,6 +19,10 @@ fn db<E: std::error::Error + Send + Sync + 'static>(e: E) -> Error {
     Error::Other(e.into())
 }
 
+/// A fixed key for the append advisory lock. Any constant works; it only has to
+/// be the same for every appender against this log.
+const APPEND_LOCK: i64 = 0x0071_7561_6e74_016c; // "quant\x01l"
+
 /// A PostgreSQL-backed [`EventStore`].
 pub struct PgEventLog {
     pool: PgPool,
@@ -72,6 +76,24 @@ impl EventStore for PgEventLog {
         record: &Record,
     ) -> Result<i64> {
         let payload = serde_json::to_string(record).map_err(|e| Error::Other(e.into()))?;
+
+        // Serialize appends so BIGSERIAL commit order matches seq order.
+        //
+        // `seq` is drawn from a sequence at INSERT time, but Postgres does not
+        // guarantee that a lower `seq` becomes *visible* before a higher one: two
+        // concurrent appenders can commit out of seq order. A tailing projection
+        // reading `WHERE seq > $last` between those commits would see the higher
+        // seq, advance past it, and never observe the lower-seq event that
+        // committed a moment later — permanently dropping it (e.g. a lost
+        // OrderSubmitted). A transaction-scoped advisory lock makes the whole
+        // draw-and-commit atomic across appenders; it is uncontended in the
+        // single-writer case (SQLite gets the same guarantee for free via WAL).
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(APPEND_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
         let row = sqlx::query(
             "INSERT INTO events (ts_ns, bot, kind, payload) VALUES ($1, $2, $3, $4) RETURNING seq",
         )
@@ -79,10 +101,12 @@ impl EventStore for PgEventLog {
         .bind(bot)
         .bind(record.kind())
         .bind(payload)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
-        row.try_get("seq").map_err(db)
+        let seq = row.try_get("seq").map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(seq)
     }
 
     async fn read_from(&self, after: i64) -> Result<Vec<LoggedEvent>> {
