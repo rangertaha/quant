@@ -27,6 +27,10 @@ interface Props {
   onSaveLayoutAs: (name: string) => void
   onRenameLayout: (name: string) => void
   onDeleteLayoutDoc: (id: string) => void
+  /** Export the active chart (with drawings) as a PNG. */
+  onSnapshot: () => void
+  /** Toggle app fullscreen (Tauri window / browser document). */
+  onFullscreen: () => void
 }
 
 export function TopToolbar(props: Props) {
@@ -53,6 +57,8 @@ export function TopToolbar(props: Props) {
     onSaveLayoutAs,
     onRenameLayout,
     onDeleteLayoutDoc,
+    onSnapshot,
+    onFullscreen,
   } = props
 
   return (
@@ -139,6 +145,10 @@ export function TopToolbar(props: Props) {
         onDeleteDoc={onDeleteLayoutDoc}
       />
 
+      <button className="tb-icon" onClick={onSnapshot} title="Snapshot — export chart + drawings as PNG">
+        📷
+      </button>
+
       <button className="tb-icon" onClick={onRefresh} title="Refresh">
         ⟳
       </button>
@@ -148,11 +158,8 @@ export function TopToolbar(props: Props) {
       />
       <button
         className="tb-icon"
-        onClick={() => {
-          if (document.fullscreenElement) void document.exitFullscreen()
-          else void document.documentElement.requestFullscreen()
-        }}
-        title="Fullscreen"
+        onClick={onFullscreen}
+        title="Fullscreen (Tauri window / browser)"
       >
         ⛶
       </button>

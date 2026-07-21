@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { QuantClient } from './lib/api'
 import { loadConnection, saveConnection, type Connection } from './lib/settings'
+import { toggleFullscreen } from './lib/fullscreen'
 import { usePolling } from './lib/usePolling'
 import { useQuotes } from './lib/useQuotes'
 import { useEventStream } from './lib/useEventStream'
@@ -142,6 +143,23 @@ export default function App() {
   // Go-to-date target (unix seconds); the chart scrolls to it when it changes.
   const [goToTime, setGoToTime] = useState<number | null>(null)
   const goToDate = (d: string) => setGoToTime(Math.floor(new Date(`${d}T00:00:00Z`).getTime() / 1000))
+
+  // Snapshot (F1): the Chart fills this with a chart+overlay composite fn.
+  const screenshotRef = useRef<(() => HTMLCanvasElement | null) | null>(null)
+  const takeSnapshot = () => {
+    const canvas = screenshotRef.current?.()
+    if (!canvas) return
+    canvas.toBlob((blob) => {
+      if (!blob) return
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      const stamp = new Date().toISOString().slice(0, 19).replaceAll(':', '-')
+      a.download = `${symbol}-${timeframe}-${stamp}.png`
+      a.click()
+      URL.revokeObjectURL(url)
+    }, 'image/png')
+  }
 
   // The active pane's editable state, packed from the App-level chart vars.
   const activePane = (): PaneState => ({
@@ -493,6 +511,8 @@ export default function App() {
         onSaveLayoutAs={saveLayoutAs}
         onRenameLayout={renameLayout}
         onDeleteLayoutDoc={removeLayoutDoc}
+        onSnapshot={takeSnapshot}
+        onFullscreen={() => void toggleFullscreen()}
       />
 
       <div className="tv-body">
@@ -550,6 +570,7 @@ export default function App() {
                     }}
                     goToTime={goToTime}
                     seriesKey={`${venue}:${symbol}:${timeframe}`}
+                    screenshotRef={screenshotRef}
                   />
                   )}
                   {selDrawing && !chart3d && (

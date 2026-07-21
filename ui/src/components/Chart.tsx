@@ -67,6 +67,9 @@ interface Props {
   /** Identity of the current series (venue:symbol:timeframe). The view is
    * auto-fit only when this changes — not on every data refresh. */
   seriesKey: string
+  /** Filled with a snapshot function compositing the chart + drawings overlay
+   * into one canvas (F1 screenshot export). Null while unmounted. */
+  screenshotRef?: React.MutableRefObject<(() => HTMLCanvasElement | null) | null>
 }
 
 // A hex color with an alpha suffix, for translucent fills/volume bars.
@@ -89,6 +92,7 @@ export function Chart({
   onCreateAlert,
   goToTime,
   seriesKey,
+  screenshotRef,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   // The series this chart last auto-fit to. The view is fit only when the series
@@ -688,6 +692,31 @@ export function Chart({
       )
     }
   }, [settings, chartType])
+
+  // Snapshot: expose a composite of the chart render + the drawings overlay.
+  // Both canvases are device-pixel sized against the same container, so the
+  // overlay maps onto the screenshot 1:1 (stretched defensively to its dims).
+  useEffect(() => {
+    if (!screenshotRef) return
+    screenshotRef.current = () => {
+      const chart = chartRef.current
+      if (!chart) return null
+      const shot = chart.takeScreenshot()
+      const overlay = overlayRef.current
+      if (!overlay || overlay.width === 0) return shot
+      const out = document.createElement('canvas')
+      out.width = shot.width
+      out.height = shot.height
+      const ctx = out.getContext('2d')
+      if (!ctx) return shot
+      ctx.drawImage(shot, 0, 0)
+      ctx.drawImage(overlay, 0, 0, out.width, out.height)
+      return out
+    }
+    return () => {
+      screenshotRef.current = null
+    }
+  }, [screenshotRef])
 
   // Go-to-date: center the chart on the bar nearest the requested time.
   useEffect(() => {
