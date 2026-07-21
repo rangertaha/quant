@@ -85,9 +85,9 @@ pub trait DataSource: Send + Sync {
 /// here and nowhere else; every caller takes a `Box<dyn DataSource>` and never
 /// learns which one it holds.
 ///
-/// Fallible: a venue that is *named* but has no data adapter yet (the
-/// prediction-market venues, until their adapters land) returns a clear error
-/// rather than forcing a fake adapter into the match.
+/// Fallible: every venue now has a data adapter, but the `Result` is kept so
+/// adding a *named-but-unbuilt* venue in future is a clear error at the boundary
+/// rather than a fake adapter forced into the match.
 pub fn for_venue(venue: Venue) -> Result<Box<dyn DataSource>> {
     match venue {
         Venue::Coinbase => Ok(Box::new(super::Coinbase::new())),
@@ -145,12 +145,17 @@ mod tests {
 
     #[test]
     fn a_venue_only_advertises_market_data_levels_it_serves() {
-        // Coinbase streams L1 quotes (ticker); Kraken has no live feed at all.
+        // Coinbase streams L1 quotes (ticker); Kraken streams an L1/L2 book;
+        // Massive advertises nothing live (backfill only).
         assert!(for_venue(Venue::Coinbase)
             .unwrap()
             .supported_levels()
             .contains(&MarketDataLevel::L1));
-        assert!(for_venue(Venue::Kraken).unwrap().supported_levels().is_empty());
+        assert!(for_venue(Venue::Kraken)
+            .unwrap()
+            .supported_levels()
+            .contains(&MarketDataLevel::L2));
+        assert!(for_venue(Venue::Massive).unwrap().supported_levels().is_empty());
     }
 
     #[test]

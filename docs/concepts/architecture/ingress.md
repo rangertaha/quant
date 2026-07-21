@@ -35,20 +35,26 @@ the port — so they are compared here rather than drawn one by one:
 | Adapter | Class | Backfill (candles) | Live | Levels | Auth |
 |---|---|---|---|---|---|
 | `coinbase.rs` / `coinbase_ws.rs` | crypto | ✅ REST, 6h candle | trades + **L1 quotes** (`ticker`) | L1 | none (public) |
-| `binance.rs` / `binance_ws.rs` | crypto | ✅ klines | trades (`@trade`) | — | none (public) |
-| `kraken.rs` | crypto | ✅ OHLC | — (no live feed) | — | none |
+| `binance.rs` / `binance_ws.rs` | crypto | ✅ klines | trades (`@trade`) + **L2 book** (`@depth20`) | L2 | none (public) |
+| `kraken.rs` / `kraken_ws.rs` | crypto | ✅ OHLC | **L2 book** (v2 `book`) | L1·L2 | none (public) |
 | `massive.rs` / `massive_ws.rs` | crypto | ✅ aggregates (Polygon) | trades (`XT`) | — | `MASSIVE_API_KEY` |
 | `kalshi.rs` / `kalshi_ws.rs` | prediction | ✗ book-first | **L2 book** (`orderbook_delta`) | L1·L2 | RSA-PSS signed |
+| `polymarket.rs` / `polymarket_ws.rs` | prediction | ✅ `prices-history` | **L2 book** (CLOB `market`) | L1·L2 | none (public) |
 
 - **`coinbase`** — the reference adapter and the only live broker today; offers
   the full timeframe menu including the 6-hour candle Kraken lacks.
-- **`kraken`** — backfill only, and it disagrees with Coinbase in three ways the
-  port must absorb (symbology `XBTUSD`, no 6h candle, errors as HTTP-200 bodies).
-- **`binance`** — klines backfill + a public trade socket.
+- **`kraken`** — OHLC backfill + a keyless L2 book (`kraken_ws`, v2 `book`); it
+  disagrees with Coinbase in three ways the port must absorb (symbology `XBTUSD`,
+  no 6h candle, errors as HTTP-200 bodies).
+- **`binance`** — klines backfill + public trade + keyless L2 depth sockets.
 - **`massive`** — Polygon-backed; three access modes (flat-file, REST, WS), the
   authenticated one keyed by `MASSIVE_API_KEY`.
-- **`kalshi`** — the prediction-market adapter; **book-first** (no candles), see
+- **`kalshi`** — a prediction-market adapter; **book-first** (no candles), see
   below.
+- **`polymarket`** — a prediction-market adapter, all keyless: CLOB
+  `prices-history` candles (probability series → single-price bars) + an L2 book
+  websocket (probabilities used directly as price). Its egress broker is disarmed
+  (L2-auth reads only; order placement unbuilt).
 
 ## Live websocket feeds
 

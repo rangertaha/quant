@@ -22,7 +22,9 @@ use chrono::{TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use crate::core::{Bar, Error, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue};
+use crate::core::{
+    Bar, Error, MarketDataLevel, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue,
+};
 use crate::plugins::ingress::data_source::source::DataSource;
 
 const BASE: &str = "https://api.kraken.com";
@@ -121,6 +123,12 @@ impl DataSource for Kraken {
             Timeframe::H1,
             Timeframe::D1,
         ]
+    }
+
+    /// L1 + L2 via the websocket book feed (`kraken_ws::stream_book`) — a full
+    /// depth book serves both the top of book and the aggregated depth.
+    fn supported_levels(&self) -> &'static [MarketDataLevel] {
+        &[MarketDataLevel::L1, MarketDataLevel::L2]
     }
 
     /// Fetch every bar in `range`, walking Kraken's `since` cursor.

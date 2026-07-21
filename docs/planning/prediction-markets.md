@@ -1,11 +1,14 @@
 # Prediction-market venues: Kalshi & Polymarket
 
-> **Status: ○ design, phase 1 built.** The venues are **named** and wired into
-> the type system (`Venue::{Kalshi, PolymarketUs, PolymarketIntl}`,
-> `AssetClass::PredictionMarket`), and asking for a data source for one returns a
-> clear "adapter not built yet" error rather than a fake. No live data or order
-> placement yet. This document is the plan. Composes with
-> [multi-asset.md](multi-asset.md) and [market-data-levels.md](market-data-levels.md).
+> **Status: ● adapters built.** Both venues are wired end-to-end.
+> **Kalshi**: L1/L2 book via the signed websocket (`kalshi_ws`). **Polymarket**:
+> a keyless CLOB candle adapter (`polymarket.rs`, `prices-history` → bars), a
+> keyless L2 book websocket (`polymarket_ws.rs`), and a **disarmed** L2-auth
+> egress broker (`egress/broker/polymarket.rs`) — credentials read by name, order
+> placement (EIP-712) deliberately unbuilt, no live trade. `for_venue` returns a
+> real adapter for every venue now. This document remains the design reference.
+> Composes with [multi-asset.md](multi-asset.md) and
+> [market-data-levels.md](market-data-levels.md).
 
 ## The venues
 
@@ -51,8 +54,8 @@ to add prediction markets is the event/outcome book, not another candle source.
 ## Phased build order
 
 1. **Vocabulary (built)** — `Venue` variants + parsing + `is_prediction_market`;
-   `AssetClass::PredictionMarket`; `for_venue` returns a clear error until an
-   adapter exists. Additive, behavior-preserving.
+   `AssetClass::PredictionMarket`. Additive, behavior-preserving. (`for_venue`
+   now returns a real adapter for every venue.)
 2. **Kalshi book engine (built) — book-first.** `Kalshi` `DataSource`
    (`data_source/kalshi.rs`) advertises L1/L2 and refuses candles.
    `KalshiBook` (`data_source/kalshi_ws.rs`) folds an `orderbook_snapshot` +
@@ -65,10 +68,17 @@ to add prediction markets is the event/outcome book, not another candle source.
    emits `MarketData::Book`; `data_source::stream_book(venue,…)` dispatches it.
    The socket loop is not integration-tested (no live creds here); the signing is
    verified by a sign→verify round-trip. **Pending:** candle history.
-3. **Polymarket US + International** — the CLOB adapters; on-chain settlement,
-   USDC, wallet signing (shares infra with the [DEX backlog]).
-4. **Execution** — a `Broker` per venue (place/cancel), net position + risk for
-   bounded-payout instruments.
+3. **Polymarket US + International (built) — keyless CLOB.** `Polymarket`
+   `DataSource` (`data_source/polymarket.rs`) serves candles from the public
+   `prices-history` (probability series → degenerate single-price bars,
+   `PM-<token_id>` symbols); `polymarket_ws.rs` streams the L2 book (probabilities
+   used directly, no cents). Both keyless. One adapter serves both entities.
+4. **Execution (partial) — disarmed.** `egress/broker/polymarket.rs`: a
+   Coinbase-style disarmed broker with CLOB L2 HMAC auth (`test_credentials` does
+   an authenticated read), credentials read by name (env / secrets store, never
+   hardcoded). `submit` is gated: dry-run when disarmed, `LIVE.NOT_IMPLEMENTED`
+   when armed — order placement needs EIP-712 wallet signing (shares infra with
+   the [DEX backlog]), a deliberate follow-up; no live trade is ever placed.
 
 ## Non-goals (for now)
 
