@@ -322,4 +322,213 @@ mod tests {
         let body: Value = serde_json::json!({ "code": -1121, "msg": "Invalid symbol." });
         assert!(parse_klines(&body, &sym(), Timeframe::H1).is_empty());
     }
+
+    /// Every enum timeframe is on Binance's menu, so `ensure_supported` accepts
+    /// them all — the guard exists for venues with a narrower menu (Kraken).
+    #[test]
+    fn ensure_supported_accepts_every_offered_timeframe() {
+        let b = Binance::new();
+        for &tf in b.supported_timeframes() {
+            assert!(b.ensure_supported(tf).is_ok());
+        }
+    }
+
+    // --- networked paths, against an API-doc-shaped mock (wiremock) ------------
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn range(from: i64, to: i64) -> TimeRange {
+        TimeRange::new(
+            Utc.timestamp_opt(from, 0).unwrap(),
+            Utc.timestamp_opt(to, 0).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A documented kline row: `[openTime, o, h, l, c, v, closeTime, ...]`, with
+    /// millisecond times and string OHLCV. Well-formed so it survives the filter.
+    fn kline(open_ms: i64) -> Value {
+        serde_json::json!([
+            open_ms, "100.0", "110.0", "90.0", "105.0", "1.0",
+            open_ms + 3_599_999i64, "0", 1, "0", "0", "0"
+        ])
+    }
+
+    /// The documented `/api/v3/klines` response is a JSON array of positional
+    /// rows. `candles` must parse it, order oldest-first, and derive `ts_close`
+    /// one interval past the millisecond `openTime`.
+    #[tokio::test]
+    async fn candles_parses_a_documented_klines_page_oldest_first() {
+        let server = MockServer::start().await;
+        let step_ms = tf_millis(Timeframe::H1);
+        let t0_ms = 1_704_067_200_000i64;
+        let body = serde_json::json!([kline(t0_ms), kline(t0_ms + step_ms)]);
+        Mock::given(method("GET"))
+            .and(path("/api/v3/klines"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .and(query_param("interval", "1h"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let b = Binance::new().with_base(server.uri());
+        let t0 = t0_ms / 1000;
+        let step = step_ms / 1000;
+        let bars = b
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 2 * step))
+            .await
+            .unwrap();
+
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].ts_open.timestamp(), t0, "oldest first");
+        assert_eq!(bars[1].ts_open.timestamp(), t0 + step);
+        assert_eq!(bars[0].open, Price(dec!(100.0)));
+        assert_eq!(bars[0].close, Price(dec!(105.0)));
+        assert_eq!(
+            bars[0].ts_close.timestamp(),
+            t0 + step,
+            "ts_close is one interval past the bucket start"
+        );
+    }
+
+    /// A full (`limit`-sized) page means "there may be more": the loop advances
+    /// the cursor to the last bar's open + one step and fetches again, stopping
+    /// on the first short page. This pins the page-cursor arithmetic end-to-end.
+    #[tokio::test]
+    async fn candles_paginates_across_a_full_page_then_stops_on_a_short_page() {
+        let server = MockServer::start().await;
+        let step_ms = tf_millis(Timeframe::H1);
+        let t0_ms = 1_704_067_200_000i64;
+
+        let page1: Vec<Value> = (0..MAX_LIMIT as i64)
+            .map(|i| kline(t0_ms + i * step_ms))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/api/v3/klines"))
+            .and(query_param("startTime", t0_ms.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(Value::Array(page1)))
+            .mount(&server)
+            .await;
+
+        // last_open of page 1 is t0 + 999*step, so the next request starts at
+        // t0 + 1000*step. Page 2 is short → the walk stops.
+        let next_ms = t0_ms + (MAX_LIMIT as i64) * step_ms;
+        let page2 = serde_json::json!([kline(next_ms), kline(next_ms + step_ms)]);
+        Mock::given(method("GET"))
+            .and(path("/api/v3/klines"))
+            .and(query_param("startTime", next_ms.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&page2))
+            .mount(&server)
+            .await;
+
+        let b = Binance::new().with_base(server.uri());
+        let t0 = t0_ms / 1000;
+        let step = step_ms / 1000;
+        let end = t0 + (MAX_LIMIT as i64 + 2) * step;
+        let bars = b.candles(&sym(), Timeframe::H1, range(t0, end)).await.unwrap();
+
+        assert_eq!(bars.len(), MAX_LIMIT + 2);
+        assert_eq!(bars[0].ts_open.timestamp(), t0, "oldest first");
+        assert_eq!(
+            bars.last().unwrap().ts_open.timestamp(),
+            t0 + (MAX_LIMIT as i64 + 1) * step
+        );
+    }
+
+    /// An empty array is a valid "no data in this window" page — the walk stops
+    /// cleanly and returns no bars, not an error.
+    #[tokio::test]
+    async fn candles_treats_an_empty_page_as_no_data() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        let b = Binance::new().with_base(server.uri());
+        let t0 = 1_704_067_200;
+        let bars = b
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap();
+        assert!(bars.is_empty());
+    }
+
+    /// HTTP 429 maps to the retryable rate-limit error, keying backoff.
+    #[tokio::test]
+    async fn candles_maps_429_to_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        let b = Binance::new().with_base(server.uri());
+        let t0 = 1_704_067_200;
+        let err = b
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::VenueRateLimited), "got {err:?}");
+    }
+
+    /// Binance signals an IP ban with HTTP 418 ("I'm a teapot") — like 429, it is
+    /// a rate-limit condition, not a generic rejection.
+    #[tokio::test]
+    async fn candles_maps_418_ban_to_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(418))
+            .mount(&server)
+            .await;
+        let b = Binance::new().with_base(server.uri());
+        let t0 = 1_704_067_200;
+        let err = b
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::VenueRateLimited), "got {err:?}");
+    }
+
+    /// A bad symbol is HTTP 400 with a `{code,msg}` body; it surfaces as a
+    /// rejection carrying the venue's status and body.
+    #[tokio::test]
+    async fn candles_maps_400_to_a_rejection_with_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string(r#"{"code":-1121,"msg":"Invalid symbol."}"#),
+            )
+            .mount(&server)
+            .await;
+        let b = Binance::new().with_base(server.uri());
+        let t0 = 1_704_067_200;
+        let err = b
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        match err {
+            Error::VenueRejected { status, body } => {
+                assert_eq!(status, 400);
+                assert!(body.contains("Invalid symbol"), "body carried: {body}");
+            }
+            other => panic!("expected VenueRejected, got {other:?}"),
+        }
+    }
+
+    /// Unparseable JSON is surfaced as an error, never silently treated as an
+    /// empty backfill.
+    #[tokio::test]
+    async fn candles_rejects_malformed_json() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("this is not json"))
+            .mount(&server)
+            .await;
+        let b = Binance::new().with_base(server.uri());
+        let t0 = 1_704_067_200;
+        assert!(b
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .is_err());
+    }
 }

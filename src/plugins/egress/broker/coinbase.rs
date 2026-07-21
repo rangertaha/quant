@@ -560,4 +560,218 @@ mod tests {
         // An empty page yields no ids (the pagination loop's stop condition).
         assert!(CoinbaseBroker::order_ids(&[]).is_empty());
     }
+
+    // -- networked reconciliation paths, against an API-doc-shaped mock --------
+    //
+    // These exercise `balances`, `open_orders`, and `test_credentials` against a
+    // wiremock server standing in for api.exchange.coinbase.com, following the
+    // same pattern as the ingress Coinbase adapter's tests.
+    use wiremock::matchers::{
+        header, header_exists, method, path, query_param, query_param_is_missing,
+    };
+    use wiremock::{Mock, MockBuilder, MockServer, ResponseTemplate};
+
+    /// Every authenticated request carries the four CB-ACCESS-* headers: the key
+    /// and passphrase verbatim, and a signature and timestamp that are present
+    /// (their exact values are time-dependent, so only presence is asserted).
+    fn signed_request(m: MockBuilder) -> MockBuilder {
+        m.and(header("CB-ACCESS-KEY", "test-key"))
+            .and(header("CB-ACCESS-PASSPHRASE", "test-pass"))
+            .and(header_exists("CB-ACCESS-SIGN"))
+            .and(header_exists("CB-ACCESS-TIMESTAMP"))
+    }
+
+    /// `balances` parses the documented `/accounts` array of
+    /// `{"currency","balance",...}` rows into `(currency, Decimal)` pairs, and
+    /// signs the request with the four CB-ACCESS-* headers.
+    #[tokio::test]
+    async fn balances_parses_documented_accounts_and_signs_the_request() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!([
+            { "currency": "BTC", "balance": "1.5", "available": "1.5", "hold": "0" },
+            { "currency": "USD", "balance": "1000.00", "available": "1000.00", "hold": "0" },
+        ]);
+        signed_request(Mock::given(method("GET")).and(path("/accounts")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        let bal = broker.balances().await.unwrap();
+
+        assert_eq!(bal.len(), 2);
+        assert!(bal.contains(&("BTC".to_string(), dec!(1.5))));
+        assert!(bal.contains(&("USD".to_string(), dec!(1000.00))));
+    }
+
+    /// A non-success `/accounts` status is a rejection carrying the venue body,
+    /// never a silently-empty balance set (which would look like a flat account).
+    #[tokio::test]
+    async fn balances_maps_non_success_to_a_rejection_with_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("upstream boom"))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        match broker.balances().await.unwrap_err() {
+            Error::VenueRejected { status, body } => {
+                assert_eq!(status, 500);
+                assert!(body.contains("boom"), "body carried: {body}");
+            }
+            other => panic!("expected VenueRejected, got {other:?}"),
+        }
+    }
+
+    /// `open_orders` parses a documented `/orders` page of `{"id","status",...}`
+    /// rows into the resting order ids.
+    #[tokio::test]
+    async fn open_orders_parses_a_single_page() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!([
+            { "id": "o1", "status": "open" },
+            { "id": "o2", "status": "open" },
+        ]);
+        signed_request(Mock::given(method("GET")).and(path("/orders")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        assert_eq!(broker.open_orders().await.unwrap(), vec!["o1", "o2"]);
+    }
+
+    /// **The cursor walk.** `/orders` cursor-paginates: the first page returns a
+    /// `cb-after` response header pointing at the next page, and the follow-up
+    /// request must carry that cursor as `after=`. Reading only page one would
+    /// hide every resting order beyond it — so BOTH pages' ids must be collected.
+    #[tokio::test]
+    async fn open_orders_follows_the_cb_after_cursor_across_pages() {
+        let server = MockServer::start().await;
+
+        // Page 1: no `after` query param, hands back a cb-after cursor.
+        signed_request(
+            Mock::given(method("GET"))
+                .and(path("/orders"))
+                .and(query_param("status", "open"))
+                .and(query_param_is_missing("after")),
+        )
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("cb-after", "cursor123")
+                .set_body_json(serde_json::json!([{ "id": "page1", "status": "open" }])),
+        )
+        .mount(&server)
+        .await;
+
+        // Page 2: carries `after=cursor123`, and returns NO cb-after → walk ends.
+        signed_request(
+            Mock::given(method("GET"))
+                .and(path("/orders"))
+                .and(query_param("after", "cursor123")),
+        )
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([{ "id": "page2", "status": "open" }])),
+        )
+        .mount(&server)
+        .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        assert_eq!(
+            broker.open_orders().await.unwrap(),
+            vec!["page1", "page2"],
+            "both pages' ids must be collected across the cursor"
+        );
+    }
+
+    /// **The critical invariant.** A 401/403 on `/orders` must be an ERROR, never
+    /// an empty book — an empty book would tell reconciliation nothing is resting.
+    #[tokio::test]
+    async fn open_orders_on_auth_failure_errors_rather_than_returning_empty() {
+        for status in [401u16, 403] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/orders"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_string("{\"message\":\"Unauthorized\"}"),
+                )
+                .mount(&server)
+                .await;
+
+            let broker = CoinbaseBroker::new()
+                .with_base(server.uri())
+                .with_credentials(creds());
+            match broker.open_orders().await {
+                Err(Error::VenueRejected { status: s, .. }) => assert_eq!(s, status),
+                other => panic!("a {status} must be an error, got {other:?}"),
+            }
+        }
+    }
+
+    /// `test_credentials` maps a working `/accounts` read to `Ok(true)`.
+    #[tokio::test]
+    async fn test_credentials_true_on_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        assert!(broker.test_credentials().await.unwrap());
+    }
+
+    /// `test_credentials` maps 401/403 to `Ok(false)` — a wrong key is a clean
+    /// negative, not a hard error, so arming can report it plainly.
+    #[tokio::test]
+    async fn test_credentials_false_on_401_or_403() {
+        for status in [401u16, 403] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/accounts"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("nope"))
+                .mount(&server)
+                .await;
+
+            let broker = CoinbaseBroker::new()
+                .with_base(server.uri())
+                .with_credentials(creds());
+            assert!(
+                !broker.test_credentials().await.unwrap(),
+                "a {status} means bad credentials, not a crash"
+            );
+        }
+    }
+
+    /// A non-auth failure (e.g. 500) surfaces from `test_credentials` as an error,
+    /// distinct from the `Ok(false)` a bad key produces.
+    #[tokio::test]
+    async fn test_credentials_propagates_non_auth_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        assert!(broker.test_credentials().await.is_err());
+    }
 }

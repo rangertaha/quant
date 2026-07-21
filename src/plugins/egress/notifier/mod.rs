@@ -338,4 +338,48 @@ mod tests {
             "second is dropped, not blocked on"
         );
     }
+
+    /// A notify after the worker (and its receiver) is gone is dropped, not an
+    /// error the caller must handle — the alert is advisory, and the loop is
+    /// already tearing down.
+    #[test]
+    fn notify_after_the_worker_is_gone_drops_the_alert() {
+        let (rec, _seen) = recorder("rec", Severity::Info);
+        let (bus, worker) = NotificationBus::new(vec![rec], 8);
+        // Dropping the worker future drops the receiver, closing the channel.
+        drop(worker);
+        assert!(
+            !bus.notify(Notification::new("A.B", "gone", "", now())),
+            "a closed queue drops rather than surfacing an error"
+        );
+    }
+
+    // -- LogNotifier: the always-present channel -------------------------------
+
+    /// The log notifier defaults to `Info` (records everything) and `new`
+    /// overrides the threshold; it always reports the name `log`.
+    #[test]
+    fn log_notifier_threshold_and_name() {
+        assert_eq!(LogNotifier::default().threshold(), Severity::Info);
+        assert_eq!(LogNotifier::new(Severity::Error).threshold(), Severity::Error);
+        assert_eq!(LogNotifier::default().name(), "log");
+    }
+
+    /// `send` maps every severity to a log line at the matching level and always
+    /// succeeds — the log is the one channel that cannot itself fail or time out.
+    /// Codes are chosen to hit each `severity` match arm: Info, Warn, Error, and
+    /// Critical (the Error|Critical arm is exercised by both of the last two).
+    #[tokio::test]
+    async fn log_notifier_sends_at_every_severity() {
+        let log = LogNotifier::default();
+        for code in [
+            "COMMAND.DUPLICATE",    // Info
+            "VENUE.UNAVAILABLE",    // Warn
+            "RISK.POSITION_LIMIT",  // Error (RISK family default)
+            "RISK.DAILY_LOSS_HALT", // Critical
+        ] {
+            let n = Notification::new(code, "t", "b", now());
+            log.send(&n).await.expect("the log channel never fails");
+        }
+    }
 }

@@ -98,4 +98,58 @@ mod tests {
             assert!(parse_trade(&v, &sym()).is_none(), "should ignore: {text}");
         }
     }
+
+    #[test]
+    fn a_trade_missing_the_event_field_is_ignored() {
+        // Without `e` there is no way to know the frame is a trade — drop it.
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"p":"1","q":"1","T":1704067200000}"#).unwrap();
+        assert!(parse_trade(&v, &sym()).is_none());
+    }
+
+    #[test]
+    fn a_trade_with_a_bad_quantity_is_ignored() {
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"e":"trade","p":"1","q":"NaN","T":1704067200000}"#).unwrap();
+        assert!(parse_trade(&v, &sym()).is_none());
+    }
+
+    #[test]
+    fn a_trade_with_numeric_price_and_qty_not_strings_is_ignored() {
+        // Binance sends p/q as strings; JSON numbers fail as_str() and are dropped
+        // rather than silently mis-parsed.
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"e":"trade","p":42000.5,"q":0.01,"T":1704067200000}"#).unwrap();
+        assert!(parse_trade(&v, &sym()).is_none());
+    }
+
+    #[test]
+    fn a_trade_with_a_string_timestamp_is_ignored() {
+        // T is documented as epoch millis (a number); a stringified number is not
+        // accepted by as_i64().
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"e":"trade","p":"1","q":"1","T":"1704067200000"}"#).unwrap();
+        assert!(parse_trade(&v, &sym()).is_none());
+    }
+
+    #[test]
+    fn a_trade_stamps_the_requested_symbol() {
+        // The frame's `s` (BTCUSDT) is ignored; the caller's Symbol is stamped.
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"e":"trade","s":"BTCUSDT","p":"1","q":"1","T":1704067200000}"#)
+                .unwrap();
+        let tick = parse_trade(&v, &sym()).unwrap();
+        assert_eq!(tick.symbol, sym());
+    }
+
+    #[test]
+    fn a_trade_time_uses_trade_time_millis_not_event_time() {
+        // Only the trade time `T` is read; the event time `E` must not leak in.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"e":"trade","E":1704067200999,"p":"1","q":"1","T":1704067200000}"#,
+        )
+        .unwrap();
+        let tick = parse_trade(&v, &sym()).unwrap();
+        assert_eq!(tick.ts.timestamp_millis(), 1_704_067_200_000);
+    }
 }

@@ -339,4 +339,137 @@ mod tests {
         let numeric = json!({ "regime": 5 });
         assert_eq!(extract(&numeric, "regime", SignalKind::Text), None);
     }
+
+    // -- networked fetch, against a mock endpoint (wiremock) ---------------
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Build a source pointed at a mock URL, extracting `value_path`.
+    fn source_at(url: String, value_path: &str) -> HttpSignalSource {
+        let mut c = cfg();
+        c.url = url;
+        c.value_path = value_path.into();
+        HttpSignalSource::from_config(&c).unwrap()
+    }
+
+    /// The happy path: GET the URL, walk the dot path into the JSON body, and
+    /// return the extracted value stamped under the source's declared name.
+    #[tokio::test]
+    async fn fetch_extracts_the_value_at_the_configured_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/funding"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "data": { "rate": 0.0125 } })),
+            )
+            .mount(&server)
+            .await;
+
+        let src = source_at(format!("{}/funding", server.uri()), "data.rate");
+        let v = src.fetch().await.unwrap();
+        assert_eq!(v.value, SignalDatum::Float(0.0125));
+        assert_eq!(v.name.as_str(), "funding_rate");
+    }
+
+    /// A numeric string in the body is still read as a float for a `float` source
+    /// — the extractor's coercion, exercised over the wire.
+    #[tokio::test]
+    async fn fetch_reads_a_numeric_string_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": { "rate": "0.02" } })))
+            .mount(&server)
+            .await;
+
+        let src = source_at(format!("{}/funding", server.uri()), "data.rate");
+        assert_eq!(src.fetch().await.unwrap().value, SignalDatum::Float(0.02));
+    }
+
+    /// HTTP 429 maps to the dedicated rate-limit error, not a generic failure —
+    /// the poll loop's backoff keys off it.
+    #[tokio::test]
+    async fn fetch_maps_429_to_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+
+        let src = source_at(server.uri(), "data.rate");
+        assert!(matches!(src.fetch().await.unwrap_err(), Error::VenueRateLimited));
+    }
+
+    /// A non-success, non-429 status is a rejection carrying the venue's body.
+    #[tokio::test]
+    async fn fetch_maps_5xx_to_a_rejection_with_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("upstream down"))
+            .mount(&server)
+            .await;
+
+        let src = source_at(server.uri(), "data.rate");
+        match src.fetch().await.unwrap_err() {
+            Error::VenueRejected { status, body } => {
+                assert_eq!(status, 503);
+                assert!(body.contains("upstream down"), "body carried: {body}");
+            }
+            other => panic!("expected VenueRejected, got {other:?}"),
+        }
+    }
+
+    /// A 200 whose body is not JSON is surfaced as an error, never a silent empty
+    /// read.
+    #[tokio::test]
+    async fn fetch_rejects_a_malformed_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("this is not json"))
+            .mount(&server)
+            .await;
+
+        let src = source_at(server.uri(), "data.rate");
+        match src.fetch().await.unwrap_err() {
+            Error::VenueUnavailable(msg) => assert!(msg.contains("malformed"), "{msg}"),
+            other => panic!("expected VenueUnavailable, got {other:?}"),
+        }
+    }
+
+    /// A well-formed body that simply lacks the configured value is a named
+    /// `BadSignalValue` — a bot must not act on a silently-missing figure.
+    #[tokio::test]
+    async fn fetch_reports_a_missing_value_as_bad_signal() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {} })))
+            .mount(&server)
+            .await;
+
+        let src = source_at(format!("{}/funding", server.uri()), "data.rate");
+        match src.fetch().await.unwrap_err() {
+            Error::BadSignalValue { name, reason } => {
+                assert_eq!(name, "funding_rate");
+                assert!(reason.contains("data.rate"), "reason names the path: {reason}");
+            }
+            other => panic!("expected BadSignalValue, got {other:?}"),
+        }
+    }
+
+    /// The poll loop fetches immediately and forwards the value onto the channel —
+    /// the seam that keeps async I/O off the sync decision path.
+    #[tokio::test]
+    async fn poll_loop_delivers_a_fetched_value() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": { "rate": 0.0125 } })))
+            .mount(&server)
+            .await;
+
+        let src = source_at(format!("{}/funding", server.uri()), "data.rate");
+        let (tx, mut rx) = mpsc::channel(4);
+        tokio::spawn(poll_loop(src, tx));
+
+        let v = rx.recv().await.expect("the loop delivers the first fetched value");
+        assert_eq!(v.value, SignalDatum::Float(0.0125));
+    }
 }

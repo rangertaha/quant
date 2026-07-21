@@ -422,4 +422,185 @@ mod tests {
         ];
         assert!(row_to_bar(&sym(), Timeframe::H1, &row).is_none());
     }
+
+    // --- networked paths, against an API-doc-shaped mock (wiremock) ------------
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn range(from: i64, to: i64) -> TimeRange {
+        TimeRange::new(
+            Utc.timestamp_opt(from, 0).unwrap(),
+            Utc.timestamp_opt(to, 0).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// The documented `/0/public/OHLC` body is `{"error":[],"result":{"<pair>":
+    /// [[time,o,h,l,c,vwap,volume,count],...],"last":...}}`. `candles` must parse
+    /// it under the canonical result key, order oldest-first, and clamp to range.
+    #[tokio::test]
+    async fn candles_parses_a_documented_ohlc_response_oldest_first() {
+        let server = MockServer::start().await;
+        let t0 = 1_704_117_600i64;
+        let step = Timeframe::H1.seconds();
+        let body = json!({
+            "error": [],
+            "result": {
+                "XXBTZUSD": [
+                    [t0, "100", "110", "90", "105", "100", "1.0", 5],
+                    [t0 + step, "105", "115", "95", "110", "105", "2.0", 7],
+                ],
+                // `last` at/after the requested end stops the walk after one page.
+                "last": t0 + 2 * step
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path("/0/public/OHLC"))
+            .and(query_param("pair", "XBTUSD"))
+            .and(query_param("interval", "60"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let k = Kraken::new().with_base(server.uri());
+        let bars = k
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 2 * step))
+            .await
+            .unwrap();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].ts_open.timestamp(), t0, "oldest first");
+        assert_eq!(bars[1].ts_open.timestamp(), t0 + step);
+        assert_eq!(bars[0].close, Price(dec!(105)));
+        assert_eq!(bars[0].volume, Quantity(dec!(1.0)));
+    }
+
+    /// Kraken paginates by an opaque `since` cursor: each page returns a `last`
+    /// to feed the next request. The walk advances until `last` fails to move.
+    #[tokio::test]
+    async fn candles_walks_the_since_cursor_across_pages() {
+        let server = MockServer::start().await;
+        let t0 = 1_704_117_600i64;
+        let step = Timeframe::H1.seconds();
+        let s2 = t0 + 2 * step;
+
+        // Page 1: since=t0 → two bars, cursor advances to s2 (still before end).
+        Mock::given(method("GET"))
+            .and(path("/0/public/OHLC"))
+            .and(query_param("since", t0.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": [],
+                "result": {
+                    "XXBTZUSD": [
+                        [t0, "100", "110", "90", "105", "100", "1.0", 5],
+                        [t0 + step, "105", "115", "95", "110", "105", "2.0", 7],
+                    ],
+                    "last": s2
+                }
+            })))
+            .mount(&server)
+            .await;
+        // Page 2: since=s2 → one bar, and `last` does NOT advance, ending the walk.
+        Mock::given(method("GET"))
+            .and(path("/0/public/OHLC"))
+            .and(query_param("since", s2.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": [],
+                "result": {
+                    "XXBTZUSD": [
+                        [s2, "110", "120", "100", "115", "110", "3.0", 9],
+                    ],
+                    "last": s2
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let k = Kraken::new().with_base(server.uri());
+        let bars = k
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 4 * step))
+            .await
+            .unwrap();
+        assert_eq!(bars.len(), 3, "both pages, de-duplicated");
+        assert_eq!(bars[0].ts_open.timestamp(), t0);
+        assert_eq!(bars[2].ts_open.timestamp(), s2);
+    }
+
+    /// THE Kraken quirk end-to-end: a populated `error` array is a failure even
+    /// though the HTTP status is 200. A status-only port would read it as empty.
+    #[tokio::test]
+    async fn candles_surfaces_an_http_200_error_envelope() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": ["EQuery:Unknown asset pair"],
+                "result": {}
+            })))
+            .mount(&server)
+            .await;
+        let k = Kraken::new().with_base(server.uri());
+        let t0 = 1_704_117_600i64;
+        let err = k
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "VENUE.REJECTED");
+        assert!(err.to_string().contains("Unknown asset pair"), "{err}");
+    }
+
+    /// A transport/gateway 429 still arrives as an HTTP status; it maps to the
+    /// retryable rate-limit error.
+    #[tokio::test]
+    async fn candles_maps_a_429_status_to_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        let k = Kraken::new().with_base(server.uri());
+        let t0 = 1_704_117_600i64;
+        let err = k
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::VenueRateLimited), "got {err:?}");
+    }
+
+    /// A non-2xx transport status carries the venue's body as a rejection.
+    #[tokio::test]
+    async fn candles_maps_a_5xx_status_to_a_rejection_with_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("bad gateway"))
+            .mount(&server)
+            .await;
+        let k = Kraken::new().with_base(server.uri());
+        let t0 = 1_704_117_600i64;
+        let err = k
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        match err {
+            Error::VenueRejected { status, body } => {
+                assert_eq!(status, 502);
+                assert!(body.contains("bad gateway"), "body carried: {body}");
+            }
+            other => panic!("expected VenueRejected, got {other:?}"),
+        }
+    }
+
+    /// Unparseable JSON is an error, never a silent empty page.
+    #[tokio::test]
+    async fn candles_rejects_malformed_json() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>"))
+            .mount(&server)
+            .await;
+        let k = Kraken::new().with_base(server.uri());
+        let t0 = 1_704_117_600i64;
+        assert!(k
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .is_err());
+    }
 }

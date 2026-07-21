@@ -125,4 +125,83 @@ mod tests {
         assert!(!hook.wants(&warn), "a warning is below a phone's threshold");
         assert!(hook.wants(&crit));
     }
+
+    // -- the delivered POST, against a mock endpoint (wiremock) ----------------
+    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A qualifying notification is POSTed as JSON to the configured URL, and the
+    /// endpoint's 2xx makes `send` succeed. The mock also pins the wire contract:
+    /// the body carries `code`, `severity` (as a string), `title`, and `body`.
+    #[tokio::test]
+    async fn a_notification_is_posted_as_json_and_a_2xx_succeeds() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .and(header("content-type", "application/json"))
+            .and(body_partial_json(serde_json::json!({
+                "code": "RISK.DAILY_LOSS_HALT",
+                "severity": "critical",
+                "title": "HALT",
+                "body": "down 5%",
+            })))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let hook = WebhookNotifier::new(
+            "phone",
+            format!("{}/hook", server.uri()),
+            Severity::Info,
+        );
+        let n = Notification::new("RISK.DAILY_LOSS_HALT", "HALT", "down 5%", now());
+        hook.send(&n).await.expect("a 2xx endpoint must accept the POST");
+        // `.expect(1)` verifies the single POST fired when the server drops.
+    }
+
+    /// A non-2xx from the endpoint is a real delivery failure: `send` returns
+    /// `VenueRejected` carrying the status and body, so the bus logs it — while
+    /// still returning (not panicking) so it cannot stall the drain loop.
+    #[tokio::test]
+    async fn a_non_2xx_from_the_endpoint_is_a_rejection_with_status_and_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("channel down"))
+            .mount(&server)
+            .await;
+
+        let hook = WebhookNotifier::new("phone", format!("{}/hook", server.uri()), Severity::Info);
+        let n = Notification::new("VENUE.UNAVAILABLE", "blip", "retrying", now());
+        match hook.send(&n).await.unwrap_err() {
+            Error::VenueRejected { status, body } => {
+                assert_eq!(status, 503);
+                assert!(body.contains("channel down"), "body carried: {body}");
+            }
+            other => panic!("expected VenueRejected, got {other:?}"),
+        }
+    }
+
+    /// An unreachable endpoint is a transport failure, surfaced as
+    /// `VenueUnavailable` rather than a rejection — the connection never landed.
+    #[tokio::test]
+    async fn an_unreachable_endpoint_is_venue_unavailable() {
+        // Port 1 on loopback has nothing listening: the POST cannot connect.
+        let hook = WebhookNotifier::new("phone", "http://127.0.0.1:1/hook", Severity::Info);
+        let n = Notification::new("VENUE.UNAVAILABLE", "blip", "", now());
+        match hook.send(&n).await.unwrap_err() {
+            Error::VenueUnavailable(msg) => assert!(msg.contains("webhook POST failed")),
+            other => panic!("expected VenueUnavailable, got {other:?}"),
+        }
+    }
+
+    /// `name` and `threshold` round-trip the constructor arguments — the bus
+    /// routes on `threshold`, and logs and `quant status` key off `name`.
+    #[test]
+    fn name_and_threshold_are_exposed() {
+        let hook = WebhookNotifier::new("phone", "http://localhost/hook", Severity::Error);
+        assert_eq!(hook.name(), "phone");
+        assert_eq!(hook.threshold(), Severity::Error);
+    }
 }

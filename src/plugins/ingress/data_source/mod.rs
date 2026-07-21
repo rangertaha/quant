@@ -67,3 +67,103 @@ pub async fn stream_book(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<MarketD
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! These cover the venue→feed dispatch in this module: every *refusal* branch
+    //! is exercised without a socket. The wired branches (Coinbase/Binance/Massive
+    //! trades, Coinbase quotes, Kalshi book) open a real connection and are proven
+    //! by their own adapters' tests, not here.
+    use super::*;
+
+    fn sym() -> Symbol {
+        Symbol::new("BTC-USD").unwrap()
+    }
+
+    // -- stream_trades: only Coinbase/Binance/Massive are wired ----------------
+
+    /// Kraken is a *named* refusal, not a silent no-feed, and it points the
+    /// operator at the venues that do have a live trade feed.
+    #[tokio::test]
+    async fn stream_trades_refuses_kraken_by_name() {
+        let (tx, _rx) = mpsc::channel(1);
+        let err = stream_trades(Venue::Kraken, &sym(), tx).await.unwrap_err();
+        match err {
+            Error::VenueUnavailable(msg) => {
+                assert!(msg.contains("kraken"), "message names the venue: {msg}");
+                assert!(
+                    msg.contains("coinbase") && msg.contains("binance") && msg.contains("massive"),
+                    "message points at the wired alternatives: {msg}"
+                );
+            }
+            other => panic!("expected VenueUnavailable, got {other:?}"),
+        }
+    }
+
+    /// Any other unwired venue (a prediction market here) is refused generically.
+    #[tokio::test]
+    async fn stream_trades_refuses_other_venues_generically() {
+        for v in [Venue::Kalshi, Venue::PolymarketUs, Venue::PolymarketIntl] {
+            let (tx, _rx) = mpsc::channel(1);
+            let err = stream_trades(v, &sym(), tx).await.unwrap_err();
+            match err {
+                Error::VenueUnavailable(msg) => assert!(
+                    msg.contains(v.as_str()) && msg.contains("no live trade feed"),
+                    "message names {v} and the reason: {msg}"
+                ),
+                other => panic!("expected VenueUnavailable for {v}, got {other:?}"),
+            }
+        }
+    }
+
+    // -- stream_quotes: only Coinbase is wired --------------------------------
+
+    /// Every venue except Coinbase refuses L1 quotes, naming itself and pointing
+    /// at the one wired feed.
+    #[tokio::test]
+    async fn stream_quotes_refuses_every_venue_but_coinbase() {
+        for v in [
+            Venue::Kraken,
+            Venue::Binance,
+            Venue::Massive,
+            Venue::Kalshi,
+            Venue::PolymarketUs,
+            Venue::PolymarketIntl,
+        ] {
+            let (tx, _rx) = mpsc::channel(1);
+            let err = stream_quotes(v, &sym(), tx).await.unwrap_err();
+            match err {
+                Error::VenueUnavailable(msg) => assert!(
+                    msg.contains(v.as_str()) && msg.contains("coinbase"),
+                    "message names {v} and the wired alternative: {msg}"
+                ),
+                other => panic!("expected VenueUnavailable for {v}, got {other:?}"),
+            }
+        }
+    }
+
+    // -- stream_book: only Kalshi is wired ------------------------------------
+
+    /// Every venue except Kalshi refuses the order-book feed, naming itself.
+    #[tokio::test]
+    async fn stream_book_refuses_every_venue_but_kalshi() {
+        for v in [
+            Venue::Coinbase,
+            Venue::Kraken,
+            Venue::Binance,
+            Venue::Massive,
+            Venue::PolymarketUs,
+            Venue::PolymarketIntl,
+        ] {
+            let (tx, _rx) = mpsc::channel(1);
+            let err = stream_book(v, &sym(), tx).await.unwrap_err();
+            match err {
+                Error::VenueUnavailable(msg) => assert!(
+                    msg.contains(v.as_str()) && msg.contains("no live order-book feed"),
+                    "message names {v} and the reason: {msg}"
+                ),
+                other => panic!("expected VenueUnavailable for {v}, got {other:?}"),
+            }
+        }
+    }
+}

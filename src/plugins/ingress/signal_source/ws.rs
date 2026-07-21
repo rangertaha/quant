@@ -353,4 +353,132 @@ mod tests {
     fn it_reports_its_declared_name() {
         assert_eq!(source().name().as_str(), "mark_price");
     }
+
+    // -- live socket: connect_and_stream / stream_loop --------------------------
+    //
+    // A throwaway in-process websocket server (tokio + tokio-tungstenite) exercises
+    // the one part the pure `extract_value` tests cannot: connecting, sending the
+    // subscribe frame, draining frames, and the two ways a connection ends —
+    // receiver-gone (stop) vs stream-closed (reconnect).
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    fn src_at(url: String, value_path: &str, subscribe: Option<String>) -> WsSignalSource {
+        let mut c = cfg();
+        c.url = url;
+        c.value_path = value_path.into();
+        c.subscribe = subscribe;
+        WsSignalSource::from_config(&c).unwrap()
+    }
+
+    /// The happy path plus the close path: a non-text frame is skipped, a text
+    /// frame becomes a value, and the server closing the stream surfaces as an
+    /// `Err` so the caller reconnects.
+    #[tokio::test]
+    async fn connect_and_stream_delivers_a_value_then_reports_the_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            // A binary frame is not a signal — it must be skipped, not parsed.
+            ws.send(Message::Binary(vec![1, 2, 3].into())).await.ok();
+            ws.send(Message::Text(r#"{"data":{"p":41999.5}}"#.to_string().into()))
+                .await
+                .ok();
+            ws.close(None).await.ok();
+        });
+
+        let src = src_at(format!("ws://{addr}"), "data.p", None);
+        let (tx, mut rx) = mpsc::channel(4);
+        let result = connect_and_stream(&src, &tx).await;
+
+        let v = rx.recv().await.expect("one value made it through");
+        assert_eq!(v.value, SignalDatum::Float(41999.5));
+        assert!(result.is_err(), "a closed stream is a reconnect-worthy Err");
+    }
+
+    /// The subscribe frame is sent verbatim on connect — the server captures the
+    /// first frame it receives and it must equal what config declared.
+    #[tokio::test]
+    async fn connect_and_stream_sends_the_subscribe_frame_verbatim() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(t))) = ws.next().await {
+                let _ = got_tx.send(t.to_string());
+            }
+            ws.close(None).await.ok();
+        });
+
+        let frame = r#"{"method":"SUBSCRIBE","params":["btcusdt@markPrice"],"id":1}"#;
+        let src = src_at(format!("ws://{addr}"), "data.p", Some(frame.to_string()));
+        let (tx, _rx) = mpsc::channel(4);
+        let _ = connect_and_stream(&src, &tx).await;
+
+        assert_eq!(got_rx.await.unwrap(), frame, "subscribe passed through verbatim");
+    }
+
+    /// When the receiver is gone, a successful frame's failed send stops the
+    /// connection cleanly (`Ok(())`) rather than reconnecting forever.
+    #[tokio::test]
+    async fn connect_and_stream_stops_when_the_receiver_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::Text(r#"{"data":{"p":1.0}}"#.to_string().into()))
+                .await
+                .ok();
+            // Keep the socket open; the client should stop on its own.
+            let _ = ws.next().await;
+        });
+
+        let src = src_at(format!("ws://{addr}"), "data.p", None);
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx); // receiver gone before the value arrives
+        let result = connect_and_stream(&src, &tx).await;
+        assert!(result.is_ok(), "a dropped receiver is a clean stop, not an error");
+    }
+
+    /// A connection that cannot be established is a named `VenueUnavailable`.
+    #[tokio::test]
+    async fn connect_and_stream_reports_a_connect_failure() {
+        // Port 1 is privileged and not listening — connect is refused.
+        let src = src_at("ws://127.0.0.1:1".into(), "data.p", None);
+        let (tx, _rx) = mpsc::channel(1);
+        match connect_and_stream(&src, &tx).await {
+            Err(Error::VenueUnavailable(msg)) => {
+                assert!(msg.contains("ws connect"), "names the connect stage: {msg}")
+            }
+            other => panic!("expected a connect failure, got {other:?}"),
+        }
+    }
+
+    /// `stream_loop` returns (rather than reconnecting forever) once a connection
+    /// ends with the receiver gone — the shutdown path.
+    #[tokio::test]
+    async fn stream_loop_returns_once_the_receiver_is_gone() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::Text(r#"{"data":{"p":1.0}}"#.to_string().into()))
+                .await
+                .ok();
+            let _ = ws.next().await;
+        });
+
+        let src = src_at(format!("ws://{addr}"), "data.p", None);
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+        tokio::time::timeout(StdDuration::from_secs(5), stream_loop(src, tx))
+            .await
+            .expect("stream_loop must return promptly when the receiver is gone");
+    }
 }

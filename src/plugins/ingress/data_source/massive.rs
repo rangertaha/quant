@@ -421,4 +421,223 @@ mod tests {
         let csv = "window_start,open,high,low,close\n1704067200000000000,1,1,1,1\n"; // no volume
         assert!(bars_from_flat_gz(gz(csv).as_slice(), &sym(), Timeframe::H1).is_err());
     }
+
+    /// A flat file with only a header row is valid and simply yields no bars.
+    #[test]
+    fn a_flat_file_with_only_a_header_yields_no_bars() {
+        let csv = "window_start,open,high,low,close,volume\n";
+        let bars = bars_from_flat_gz(gz(csv).as_slice(), &sym(), Timeframe::H1).unwrap();
+        assert!(bars.is_empty());
+    }
+
+    /// A completely empty file (no header) is an error, not an empty result.
+    #[test]
+    fn an_empty_flat_file_is_an_error() {
+        assert!(bars_from_flat_gz(gz("").as_slice(), &sym(), Timeframe::H1).is_err());
+    }
+
+    /// A corrupt gzip stream fails at decompression, surfaced as an error.
+    #[test]
+    fn a_corrupt_gzip_stream_is_an_error() {
+        let bogus: &[u8] = b"this is not a gzip stream";
+        assert!(bars_from_flat_gz(bogus, &sym(), Timeframe::H1).is_err());
+    }
+
+    // -- networked REST paths, against an API-doc-shaped mock (wiremock) --------
+    use chrono::{TimeZone, Utc};
+    use wiremock::matchers::{header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn range(from: i64, to: i64) -> TimeRange {
+        TimeRange::new(
+            Utc.timestamp_opt(from, 0).unwrap(),
+            Utc.timestamp_opt(to, 0).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A Massive struct pointed at a mock server, with a key so the request path
+    /// (which requires one) can be exercised.
+    fn massive_at(uri: String) -> Massive {
+        Massive {
+            http: reqwest::Client::new(),
+            base: uri,
+            key: Some("test-key".into()),
+        }
+    }
+
+    /// The documented aggregates body is `{"results":[{"t":ms,"o","h","l","c",
+    /// "v"},...]}` with JSON numbers and a millisecond `t`. `candles` parses it
+    /// oldest-first and derives `ts_close` one interval past `t`.
+    #[tokio::test]
+    async fn candles_parses_documented_aggregates_oldest_first() {
+        let server = MockServer::start().await;
+        let step_ms = tf_millis(Timeframe::H1);
+        let t0_ms = 1_704_067_200_000i64;
+        let body = serde_json::json!({
+            "status": "OK",
+            "resultsCount": 2,
+            "results": [
+                {"t": t0_ms, "o": 42000.0, "h": 42100.5, "l": 41950.0, "c": 42080.0, "v": 12.5},
+                {"t": t0_ms + step_ms, "o": 42080.0, "h": 42200.0, "l": 42050.0, "c": 42150.0, "v": 9.1}
+            ]
+        });
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let m = massive_at(server.uri());
+        let t0 = t0_ms / 1000;
+        let step = step_ms / 1000;
+        let bars = m
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 2 * step))
+            .await
+            .unwrap();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].venue, Venue::Massive);
+        assert_eq!(bars[0].ts_open.timestamp(), t0, "oldest first");
+        assert_eq!(bars[0].high, Price(dec!(42100.5)));
+        assert_eq!(bars[1].close, Price(dec!(42150.0)));
+        assert_eq!(bars[0].ts_close.timestamp(), t0 + step);
+    }
+
+    /// The API key is sent as an HTTP Bearer token — the mock only responds when
+    /// the `Authorization: Bearer <key>` header is present.
+    #[tokio::test]
+    async fn candles_sends_the_api_key_as_a_bearer_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header("authorization", "Bearer test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "OK",
+                "results": [
+                    {"t": 1_704_067_200_000i64, "o": 1.0, "h": 2.0, "l": 0.5, "c": 1.5, "v": 3.0}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let m = massive_at(server.uri());
+        let t0 = 1_704_067_200;
+        let bars = m
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap();
+        assert_eq!(bars.len(), 1);
+    }
+
+    /// An empty `results` array is a valid "no data" page — no bars, no error.
+    #[tokio::test]
+    async fn candles_treats_empty_results_as_no_data() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "OK", "resultsCount": 0, "results": []
+            })))
+            .mount(&server)
+            .await;
+        let m = massive_at(server.uri());
+        let t0 = 1_704_067_200;
+        let bars = m
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap();
+        assert!(bars.is_empty());
+    }
+
+    /// HTTP 429 maps to the retryable rate-limit error.
+    #[tokio::test]
+    async fn candles_maps_429_to_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        let m = massive_at(server.uri());
+        let t0 = 1_704_067_200;
+        let err = m
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::VenueRateLimited), "got {err:?}");
+    }
+
+    /// A rejected key (HTTP 401/403) is a named auth failure, not a generic
+    /// rejection — the caller must fix credentials, not retry.
+    #[tokio::test]
+    async fn candles_maps_401_and_403_to_a_named_auth_failure() {
+        for code in [401u16, 403u16] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(code))
+                .mount(&server)
+                .await;
+            let m = massive_at(server.uri());
+            let t0 = 1_704_067_200;
+            let err = m
+                .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("AUTH_FAILED"),
+                "status {code} → {err}"
+            );
+        }
+    }
+
+    /// Any other non-2xx status is a rejection carrying the venue's body.
+    #[tokio::test]
+    async fn candles_maps_other_non_2xx_to_a_rejection_with_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("internal error"))
+            .mount(&server)
+            .await;
+        let m = massive_at(server.uri());
+        let t0 = 1_704_067_200;
+        let err = m
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        match err {
+            Error::VenueRejected { status, body } => {
+                assert_eq!(status, 500);
+                assert!(body.contains("internal error"), "body carried: {body}");
+            }
+            other => panic!("expected VenueRejected, got {other:?}"),
+        }
+    }
+
+    /// Unparseable JSON is an error, never a silent empty backfill.
+    #[tokio::test]
+    async fn candles_rejects_malformed_json() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json at all"))
+            .mount(&server)
+            .await;
+        let m = massive_at(server.uri());
+        let t0 = 1_704_067_200;
+        assert!(m
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .is_err());
+    }
+
+    /// A missing API key fails on the request path with the named auth error,
+    /// before any network call is made.
+    #[tokio::test]
+    async fn candles_without_a_key_fails_named_before_any_request() {
+        let m = Massive {
+            http: reqwest::Client::new(),
+            base: "http://127.0.0.1:0".into(),
+            key: None,
+        };
+        let t0 = 1_704_067_200;
+        let err = m
+            .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("MASSIVE_API_KEY"), "{err}");
+    }
 }

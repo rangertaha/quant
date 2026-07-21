@@ -113,4 +113,54 @@ mod tests {
             assert!(parse_xt(&v, &sym()).is_none(), "ignore: {text}");
         }
     }
+
+    #[test]
+    fn an_xt_missing_the_ev_field_is_ignored() {
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"pair":"BTC-USD","p":1,"s":1,"t":1704067200000}"#).unwrap();
+        assert!(parse_xt(&v, &sym()).is_none());
+    }
+
+    #[test]
+    fn an_xt_missing_price_or_size_or_time_is_ignored() {
+        for text in [
+            r#"{"ev":"XT","s":1,"t":1704067200000}"#, // no price
+            r#"{"ev":"XT","p":1,"t":1704067200000}"#, // no size
+            r#"{"ev":"XT","p":1,"s":1}"#,             // no time
+        ] {
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert!(parse_xt(&v, &sym()).is_none(), "ignore: {text}");
+        }
+    }
+
+    #[test]
+    fn an_xt_with_a_size_that_is_not_a_number_is_ignored() {
+        // s is documented as a JSON number; a string fails as_f64().
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"ev":"XT","p":1,"s":"0.01","t":1704067200000}"#).unwrap();
+        assert!(parse_xt(&v, &sym()).is_none());
+    }
+
+    #[test]
+    fn an_xt_with_integer_valued_price_and_size_parses() {
+        // p and s arrive as JSON numbers; integers are valid numbers too.
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"ev":"XT","pair":"BTC-USD","p":42000,"s":2,"t":1704067200000}"#)
+                .unwrap();
+        let tick = parse_xt(&v, &sym()).unwrap();
+        assert_eq!(tick.price, Price(dec!(42000)));
+        assert_eq!(tick.size, Quantity(dec!(2)));
+    }
+
+    #[test]
+    fn an_xt_stamps_the_requested_symbol_and_millis_time() {
+        // pair in the frame is ignored; the caller's Symbol is stamped, and `t`
+        // is read as epoch millis.
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"ev":"XT","pair":"ETH-USD","p":1,"s":1,"t":1704067200500}"#)
+                .unwrap();
+        let tick = parse_xt(&v, &sym()).unwrap();
+        assert_eq!(tick.symbol, sym());
+        assert_eq!(tick.ts.timestamp_millis(), 1_704_067_200_500);
+    }
 }

@@ -228,4 +228,93 @@ mod tests {
         .unwrap();
         assert!(parse_ticker(&v, &sym()).is_none(), "no ask -> no quote");
     }
+
+    #[test]
+    fn a_ticker_without_sizes_defaults_them_to_zero() {
+        // The `ticker` channel always carries sizes, but a variant/snapshot that
+        // omits them must still yield a valid quote with zero size, not a drop.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"ticker","best_bid":"100.5","best_ask":"101.5",
+                "time":"2024-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let q = parse_ticker(&v, &sym()).unwrap();
+        assert_eq!(q.bid, Price(dec!(100.5)));
+        assert_eq!(q.ask, Price(dec!(101.5)));
+        assert_eq!(q.bid_size, Quantity(Decimal::ZERO));
+        assert_eq!(q.ask_size, Quantity(Decimal::ZERO));
+    }
+
+    #[test]
+    fn a_ticker_with_unparseable_sizes_falls_back_to_zero() {
+        // A garbage size field must not sink an otherwise-priced quote.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"ticker","best_bid":"1","best_ask":"2",
+                "best_bid_size":"oops","best_ask_size":"",
+                "time":"2024-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let q = parse_ticker(&v, &sym()).unwrap();
+        assert_eq!(q.bid_size, Quantity(Decimal::ZERO));
+        assert_eq!(q.ask_size, Quantity(Decimal::ZERO));
+    }
+
+    #[test]
+    fn a_ticker_with_a_bad_price_or_time_is_dropped() {
+        for text in [
+            // unparseable bid
+            r#"{"type":"ticker","best_bid":"nan","best_ask":"2","time":"2024-01-01T00:00:00Z"}"#,
+            // unparseable ask
+            r#"{"type":"ticker","best_bid":"1","best_ask":"x","time":"2024-01-01T00:00:00Z"}"#,
+            // unparseable time
+            r#"{"type":"ticker","best_bid":"1","best_ask":"2","time":"tomorrow"}"#,
+            // missing time entirely
+            r#"{"type":"ticker","best_bid":"1","best_ask":"2"}"#,
+            // prices as numbers, not the documented strings -> as_str() fails
+            r#"{"type":"ticker","best_bid":1,"best_ask":2,"time":"2024-01-01T00:00:00Z"}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert!(parse_ticker(&v, &sym()).is_none(), "should drop: {text}");
+        }
+    }
+
+    #[test]
+    fn a_ticker_without_a_type_is_dropped() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"best_bid":"1","best_ask":"2","time":"2024-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(parse_ticker(&v, &sym()).is_none());
+    }
+
+    #[test]
+    fn a_match_without_a_type_is_dropped() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"price":"1","size":"1","time":"2024-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(parse_match(&v, &sym()).is_none());
+    }
+
+    #[test]
+    fn a_match_with_numeric_price_is_dropped() {
+        // Coinbase sends price/size as strings; a numeric JSON value fails as_str.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"match","price":42000,"size":1,"time":"2024-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(parse_match(&v, &sym()).is_none());
+    }
+
+    #[test]
+    fn a_match_stamps_the_requested_symbol_not_the_frames() {
+        // The parser stamps the caller's symbol; product_id in the frame is ignored.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"match","price":"1","size":"1","time":"2024-01-01T00:00:00Z",
+                "product_id":"ETH-USD"}"#,
+        )
+        .unwrap();
+        let tick = parse_match(&v, &sym()).unwrap();
+        assert_eq!(tick.symbol, sym());
+    }
 }

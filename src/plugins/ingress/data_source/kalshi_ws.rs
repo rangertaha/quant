@@ -392,4 +392,210 @@ mod tests {
             "the book must be untouched by another market's snapshot"
         );
     }
+
+    #[test]
+    fn cents_to_prob_covers_the_valid_range() {
+        assert_eq!(cents_to_prob(1), Price(dec!(0.01)));
+        assert_eq!(cents_to_prob(50), Price(dec!(0.50)));
+        assert_eq!(cents_to_prob(99), Price(dec!(0.99)));
+    }
+
+    #[test]
+    fn a_no_delta_creates_and_moves_the_best_ask() {
+        // A `no` resting order at c¢ is an ask at (100-c)/100. Adding a bigger
+        // no cents = a lower (better) ask.
+        let mut b = KalshiBook::new(ticker());
+        b.apply_snapshot(&[(60, dec!(100))], &[(30, dec!(80))], ts());
+        assert_eq!(b.snapshot().asks[0].price, Price(dec!(0.70)));
+        // A new no level at 35¢ -> ask 0.65, a better (lower) ask than 0.70.
+        b.apply_delta(KalshiSide::No, 35, dec!(50), ts());
+        let asks = b.snapshot().asks;
+        assert_eq!(asks[0].price, Price(dec!(0.65)));
+        assert_eq!(asks[0].size, Quantity(dec!(50)));
+        assert_eq!(asks[1].price, Price(dec!(0.70)));
+    }
+
+    #[test]
+    fn extreme_no_cents_stay_valid_asks() {
+        // no @ 99¢ -> ask (100-99)/100 = 0.01; no @ 1¢ -> ask 0.99. The 100-c
+        // arithmetic stays in range for the whole 1..=99 band.
+        let mut b = KalshiBook::new(ticker());
+        b.apply_snapshot(&[(50, dec!(10))], &[(99, dec!(10)), (1, dec!(10))], ts());
+        let asks = b.snapshot().asks;
+        // Best ask first: highest no cents (99) -> lowest ask (0.01).
+        assert_eq!(asks[0].price, Price(dec!(0.01)));
+        assert_eq!(asks[1].price, Price(dec!(0.99)));
+    }
+
+    #[test]
+    fn a_delta_driving_a_level_negative_removes_it() {
+        // Defensive: an oversized negative delta drives the level <= 0 and it
+        // leaves the book rather than resting at a negative size.
+        let mut b = KalshiBook::new(ticker());
+        b.apply_snapshot(&[(60, dec!(100))], &[(30, dec!(80))], ts());
+        b.apply_delta(KalshiSide::Yes, 60, dec!(-500), ts());
+        assert!(b.snapshot().bids.iter().all(|l| l.price != Price(dec!(0.60))));
+    }
+
+    #[test]
+    fn apply_snapshot_drops_non_positive_sizes() {
+        // A zero- or negative-size level is not a resting order and must be
+        // filtered at the boundary.
+        let mut b = KalshiBook::new(ticker());
+        b.apply_snapshot(
+            &[(60, dec!(100)), (55, dec!(0)), (50, dec!(-5))],
+            &[(30, dec!(80)), (25, Decimal::ZERO)],
+            ts(),
+        );
+        let s = b.snapshot();
+        assert_eq!(s.bids.len(), 1);
+        assert_eq!(s.bids[0].price, Price(dec!(0.60)));
+        assert_eq!(s.asks.len(), 1);
+        assert_eq!(s.asks[0].price, Price(dec!(0.70)));
+    }
+
+    #[test]
+    fn a_snapshot_replaces_rather_than_merges() {
+        // apply_snapshot is a full replace: prior levels not in the new snapshot
+        // must be gone.
+        let mut b = KalshiBook::new(ticker());
+        b.apply_snapshot(&[(60, dec!(100))], &[(30, dec!(80))], ts());
+        b.apply_snapshot(&[(40, dec!(20))], &[(45, dec!(20))], ts());
+        let s = b.snapshot();
+        assert_eq!(s.bids.len(), 1);
+        assert_eq!(s.bids[0].price, Price(dec!(0.40)));
+        assert_eq!(s.asks[0].price, Price(dec!(0.55)));
+    }
+
+    #[test]
+    fn a_no_side_delta_from_json_applies() {
+        let mut b = KalshiBook::new(ticker());
+        b.apply_snapshot(&[(60, dec!(100))], &[(30, dec!(80))], ts());
+        let delta: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta",
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","price":35,"delta":40,"side":"no"}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &delta, ts()));
+        // no @ 35¢ -> ask 0.65, now the best ask.
+        assert_eq!(b.snapshot().asks[0].price, Price(dec!(0.65)));
+    }
+
+    #[test]
+    fn a_delta_for_a_different_market_is_ignored() {
+        let mut b = KalshiBook::new(ticker());
+        b.apply_snapshot(&[(60, dec!(100))], &[(30, dec!(80))], ts());
+        let delta: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta",
+                "msg":{"market_ticker":"OTHER-MARKET-99","price":61,"delta":25,"side":"yes"}}"#,
+        )
+        .unwrap();
+        assert!(!apply_message(&mut b, &delta, ts()), "wrong market must not apply");
+        // The book's best bid is unchanged.
+        assert_eq!(b.snapshot().bids[0].price, Price(dec!(0.60)));
+    }
+
+    #[test]
+    fn a_delta_without_a_market_ticker_is_ignored() {
+        // market_ticker is required; a delta lacking it cannot be attributed and
+        // must not corrupt the book.
+        let mut b = KalshiBook::new(ticker());
+        let delta: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta","msg":{"price":61,"delta":25,"side":"yes"}}"#,
+        )
+        .unwrap();
+        assert!(!apply_message(&mut b, &delta, ts()));
+    }
+
+    #[test]
+    fn a_message_without_type_or_msg_is_ignored() {
+        let mut b = KalshiBook::new(ticker());
+        // No `type`.
+        let no_type: serde_json::Value =
+            serde_json::from_str(r#"{"msg":{"market_ticker":"INXD-23DEC29-B5000"}}"#).unwrap();
+        assert!(!apply_message(&mut b, &no_type, ts()));
+        // Has `type` but no `msg`.
+        let no_msg: serde_json::Value =
+            serde_json::from_str(r#"{"type":"orderbook_snapshot"}"#).unwrap();
+        assert!(!apply_message(&mut b, &no_msg, ts()));
+    }
+
+    #[test]
+    fn a_delta_with_an_unknown_side_is_ignored() {
+        let mut b = KalshiBook::new(ticker());
+        let delta: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta",
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","price":60,"delta":1,"side":"maybe"}}"#,
+        )
+        .unwrap();
+        assert!(!apply_message(&mut b, &delta, ts()));
+    }
+
+    #[test]
+    fn a_delta_at_the_range_boundaries_is_accepted_but_zero_is_not() {
+        let mut b = KalshiBook::new(ticker());
+        // 0¢ is out of range -> ignored.
+        let zero: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta",
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","price":0,"delta":1,"side":"yes"}}"#,
+        )
+        .unwrap();
+        assert!(!apply_message(&mut b, &zero, ts()));
+        // 1¢ and 99¢ are the inclusive bounds -> accepted.
+        let lo: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta",
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","price":1,"delta":5,"side":"yes"}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &lo, ts()));
+        let hi: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta",
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","price":99,"delta":5,"side":"yes"}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &hi, ts()));
+        let bids = b.snapshot().bids;
+        assert_eq!(bids[0].price, Price(dec!(0.99)));
+        assert_eq!(bids[bids.len() - 1].price, Price(dec!(0.01)));
+    }
+
+    #[test]
+    fn snapshot_parsing_drops_malformed_levels_but_keeps_the_good_ones() {
+        // parse_levels must skip non-array entries, short pairs, out-of-range
+        // cents, and non-integer sizes, keeping every well-formed level.
+        let mut b = KalshiBook::new(ticker());
+        let snap: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_snapshot",
+                "msg":{"market_ticker":"INXD-23DEC29-B5000",
+                       "yes":[[60,100],"bad",[59],[200,5],[58,50]],
+                       "no":[[30,80],[0,10],[25,40]]}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &snap, ts()));
+        let s = b.snapshot();
+        // Good yes levels: 60 and 58 (59 is a short pair, 200 out of range, "bad"
+        // not an array).
+        let bid_prices: Vec<_> = s.bids.iter().map(|l| l.price).collect();
+        assert_eq!(bid_prices, vec![Price(dec!(0.60)), Price(dec!(0.58))]);
+        // Good no levels: 30 and 25 (0 is out of range).
+        let ask_prices: Vec<_> = s.asks.iter().map(|l| l.price).collect();
+        assert_eq!(ask_prices, vec![Price(dec!(0.70)), Price(dec!(0.75))]);
+    }
+
+    #[test]
+    fn missing_yes_or_no_arrays_yield_an_empty_side() {
+        // A snapshot may omit a side entirely; parse_levels returns empty, not a
+        // panic, and the book simply has no levels there.
+        let mut b = KalshiBook::new(ticker());
+        let snap: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_snapshot",
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","yes":[[60,100]]}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &snap, ts()));
+        let s = b.snapshot();
+        assert_eq!(s.bids.len(), 1);
+        assert!(s.asks.is_empty());
+        assert!(b.quote().is_none(), "one-sided book has no quote");
+    }
 }
