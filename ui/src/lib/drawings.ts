@@ -287,7 +287,7 @@ export function renderDrawing(
       break
     }
     case 'fib':
-      renderFib(ctx, d, P)
+      renderFib(ctx, d, P, vp)
       break
     case 'text':
       renderText(ctx, d, P[0])
@@ -335,7 +335,12 @@ function priceTag(ctx: CanvasRenderingContext2D, xRight: number, y: number, pric
   ctx.restore()
 }
 
-function renderFib(ctx: CanvasRenderingContext2D, d: Drawing, P: { x: number; y: number }[]) {
+function renderFib(
+  ctx: CanvasRenderingContext2D,
+  d: Drawing,
+  P: { x: number; y: number }[],
+  vp: Viewport,
+) {
   const [a, b] = [d.anchors[0], d.anchors[1]]
   const xL = Math.min(P[0].x, P[1].x)
   const xR = Math.max(P[0].x, P[1].x)
@@ -345,7 +350,10 @@ function renderFib(ctx: CanvasRenderingContext2D, d: Drawing, P: { x: number; y:
   ctx.textBaseline = 'middle'
   for (const lvl of FIB_LEVELS) {
     const price = top + (bottom - top) * lvl
-    const y = P[0].y + (P[1].y - P[0].y) * lvl
+    // Map the level's PRICE through the viewport so it sits at the right height
+    // on log / percent scales — pixel interpolation is only correct on a linear
+    // axis, and would put the line at a different place than its own price label.
+    const y = vp.priceToY(price) ?? P[0].y + (P[1].y - P[0].y) * lvl
     ctx.globalAlpha = 0.85
     ctx.beginPath()
     ctx.moveTo(xL, y)
@@ -626,7 +634,13 @@ function hits(d: Drawing, vp: Viewport, x: number, y: number): boolean {
       const xL = Math.min(p[0].x, p[1].x)
       const xR = Math.max(p[0].x, p[1].x)
       if (x < xL - t || x > xR + t) return false
-      return FIB_LEVELS.some((lvl) => Math.abs(y - (p[0].y + (p[1].y - p[0].y) * lvl)) <= t)
+      // Match the scale-aware render: hit-test each level at its price's height.
+      const top = d.anchors[0].price
+      const bottom = d.anchors[1].price
+      return FIB_LEVELS.some((lvl) => {
+        const ly = vp.priceToY(top + (bottom - top) * lvl) ?? p[0].y + (p[1].y - p[0].y) * lvl
+        return Math.abs(y - ly) <= t
+      })
     }
     case 'text':
       return x >= p[0].x - t && x <= p[0].x + 80 && Math.abs(y - p[0].y - 6) <= 12

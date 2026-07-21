@@ -193,6 +193,12 @@ export function useAlerts(client?: QuantClient): AlertsApi {
     // captured snapshot instead makes the crossing test correct regardless of
     // when the updater runs.
     const before = prev.current
+    // Collect crossings inside the (otherwise pure) updater, deduped against a
+    // double-invoked updater (React StrictMode runs it twice), then fire the
+    // desktop notifications OUTSIDE it. Notifying from within the reducer made a
+    // single crossing produce two notifications in dev.
+    const toNotify: Alert[] = []
+    const seen = new Set<string>()
     setAlerts((list) => {
       let changed = false
       const next = list.map((a) => {
@@ -206,11 +212,16 @@ export function useAlerts(client?: QuantClient): AlertsApi {
             : b > a.price && cur <= a.price
         if (!crossed) return a
         changed = true
-        notify(a, cur)
-        return { ...a, triggered: true, triggeredAt: Date.now() }
+        const triggered = { ...a, triggered: true, triggeredAt: Date.now() }
+        if (!seen.has(a.id)) {
+          seen.add(a.id)
+          toNotify.push(triggered)
+        }
+        return triggered
       })
       return changed ? next : list
     })
+    for (const a of toNotify) notify(a, prices[a.symbol])
     // Record the latest prices as the baseline for the next crossing check.
     prev.current = { ...prev.current, ...prices }
   }, [])

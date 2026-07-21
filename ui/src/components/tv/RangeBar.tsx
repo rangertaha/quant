@@ -42,6 +42,15 @@ export function RangeBar({ range, onRange, onGoToDate }: Props) {
 /** Lower bound (YYYY-MM-DD) for a range, relative to today; `undefined` = all. */
 export function rangeToFrom(range: Range, now: Date = new Date()): string | undefined {
   const d = new Date(now)
+  // Subtract whole months with day-clamping, so month-end (and Feb-29) don't
+  // overflow: naive `setMonth(-1)` on Mar 31 yields "Feb 31" → Mar 3.
+  const back = (months: number) => {
+    const day = d.getDate()
+    d.setDate(1)
+    d.setMonth(d.getMonth() - months)
+    const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()
+    d.setDate(Math.min(day, lastDay))
+  }
   switch (range) {
     case '1D':
       d.setDate(d.getDate() - 1)
@@ -50,21 +59,21 @@ export function rangeToFrom(range: Range, now: Date = new Date()): string | unde
       d.setDate(d.getDate() - 5)
       break
     case '1M':
-      d.setMonth(d.getMonth() - 1)
+      back(1)
       break
     case '3M':
-      d.setMonth(d.getMonth() - 3)
+      back(3)
       break
     case '6M':
-      d.setMonth(d.getMonth() - 6)
+      back(6)
       break
     case 'YTD':
       return `${now.getFullYear()}-01-01`
     case '1Y':
-      d.setFullYear(d.getFullYear() - 1)
+      back(12)
       break
     case '5Y':
-      d.setFullYear(d.getFullYear() - 5)
+      back(60)
       break
     case 'All':
       return undefined
