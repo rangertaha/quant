@@ -377,19 +377,26 @@ export default function App() {
   const patchDrawing = (patch: Partial<Drawing>) =>
     setSymDrawings(symDrawings.map((d) => (d.id === selectedDrawing ? { ...d, ...patch } : d)))
   // Continuous edits (the native color picker fires onChange per drag step):
-  // push ONE undo snapshot at gesture start, then patch without committing —
-  // otherwise a single drag flooded the 100-entry history and evicted the
-  // real drawing history.
+  // ONE undo snapshot per gesture, pushed lazily on the FIRST live change —
+  // not on pointerdown, which would add a no-op history entry every time the
+  // picker is opened and dismissed unchanged. Without the single-snapshot
+  // model a drag flooded the 100-entry history and evicted real history.
+  const gestureArmedRef = useRef(false)
   const beginDrawingEdit = () => {
-    pastRef.current.push(drawingsRef.current)
-    if (pastRef.current.length > 100) pastRef.current.shift()
-    futureRef.current = []
+    gestureArmedRef.current = true
   }
-  const patchDrawingLive = (patch: Partial<Drawing>) =>
+  const patchDrawingLive = (patch: Partial<Drawing>) => {
+    if (gestureArmedRef.current) {
+      gestureArmedRef.current = false
+      pastRef.current.push(drawingsRef.current)
+      if (pastRef.current.length > 100) pastRef.current.shift()
+      futureRef.current = []
+    }
     setDrawings((m) => ({
       ...m,
       [symbol]: (m[symbol] ?? []).map((d) => (d.id === selectedDrawing ? { ...d, ...patch } : d)),
     }))
+  }
   // Selection belongs to one symbol's drawing set — switching symbols must
   // drop it, or returning to the old symbol resurrects a stale style bar.
   useEffect(() => setSelectedDrawing(null), [symbol])

@@ -230,6 +230,10 @@ export function useAlerts(client?: QuantClient): AlertsApi {
     // the whole drift as a single fresh crossing and fired a phantom alert.
     // With replacement, a symbol re-entering observation seeds its baseline
     // on the first tick (no fire) and evaluates real crossings from the next.
+    // Accepted tradeoff: a crossing that happens exactly across a one-tick
+    // quote blip (symbol missing from one update) is missed rather than
+    // phantom-fired — the safer of the two failure modes. Server-side firing
+    // (milestone B2) evaluates continuously and closes this gap for real.
     prev.current = { ...prices }
   }, [])
 
