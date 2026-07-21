@@ -947,6 +947,27 @@ async fn serve(
         events: events_tx.clone(),
     });
 
+    // `serve` drives ONE live feed today. A fleet spanning multiple instruments
+    // would silently mis-serve — only the first instrument gets a feed, and an
+    // immediate signal reaction would size a bot on another instrument at the
+    // feed symbol's price. Reject that loudly rather than mislead; a
+    // single-instrument fleet (many bots, one instrument) is fine. Multi-feed is
+    // tracked separately.
+    {
+        let sup = state.supervisor.lock().expect("supervisor lock");
+        let mut instruments: Vec<&str> = sup.bots.iter().map(|b| b.instrument.as_str()).collect();
+        instruments.sort();
+        instruments.dedup();
+        if instruments.len() > 1 {
+            return Err(Error::Other(anyhow::anyhow!(
+                "serve drives a single feed, but the fleet spans {} instruments ({}). \
+                 Deploy bots on one instrument per `serve` until multi-feed lands.",
+                instruments.len(),
+                instruments.join(", ")
+            )));
+        }
+    }
+
     // Drive the bots from a live feed, if any of them named an instrument.
     let feed_instrument = state
         .supervisor
