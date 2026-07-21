@@ -29,6 +29,13 @@ standardizes.
 | **Logs** | `$XDG_STATE_HOME/quant/logs` | `/var/log/quant` |
 | **Runtime** (socket, pid) | `$XDG_RUNTIME_DIR/quant` | `/run/quant` |
 
+> **Migration note.** `config.toml` (and the `conf.d/` drop-ins) load from the
+> **Config** dir above. An earlier build mistakenly read them from the **Data**
+> dir; if you placed `config.toml` under `~/.local/share/quant`, move it to
+> `~/.config/quant` (or point `$QUANT_CONFIG` at it). A config file that isn't
+> found is not an error — defaults are used — so a misplaced file is silently
+> ignored rather than reported.
+
 ### macOS
 
 | | User | System |
