@@ -62,6 +62,9 @@ axum = "0.8"
 sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
+# Kalshi API request signing (RSA-PSS over SHA-256).
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 crossterm = "0.29.0"
 

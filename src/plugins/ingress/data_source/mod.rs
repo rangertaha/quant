@@ -5,6 +5,7 @@ pub mod binance_ws;
 pub mod coinbase;
 pub mod coinbase_ws;
 pub mod kalshi;
+pub mod kalshi_auth;
 pub mod kalshi_ws;
 pub mod kraken;
 pub mod massive;
@@ -18,7 +19,7 @@ pub use massive::Massive;
 pub use source::{for_venue, DataSource};
 
 use crate::core::event::Tick;
-use crate::core::{Error, Quote, Result, Symbol, Venue};
+use crate::core::{Error, MarketData, Quote, Result, Symbol, Venue};
 use tokio::sync::mpsc;
 
 /// Stream a venue's live trades into `tx` — the one place a `Venue` maps to its
@@ -48,6 +49,21 @@ pub async fn stream_quotes(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Quote
         Venue::Coinbase => coinbase_ws::stream_quotes(symbol, tx).await,
         other => Err(Error::VenueUnavailable(format!(
             "{other} has no live L1 quote feed yet — only coinbase"
+        ))),
+    }
+}
+
+/// Stream a venue's live **order book** (L2) as [`MarketData::Book`] snapshots.
+/// Kalshi is wired (authenticated — credentials come from the environment, see
+/// [`kalshi_auth::KalshiCreds::from_env`]); other venues refuse.
+pub async fn stream_book(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Result<()> {
+    match venue {
+        Venue::Kalshi => {
+            let creds = kalshi_auth::KalshiCreds::from_env()?;
+            kalshi_ws::stream_book(symbol, &creds, tx).await
+        }
+        other => Err(Error::VenueUnavailable(format!(
+            "{other} has no live order-book feed"
         ))),
     }
 }

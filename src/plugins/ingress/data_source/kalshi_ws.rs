@@ -24,9 +24,22 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
 
-use crate::core::{BookSnapshot, Level, Price, Quantity, Quote, Symbol};
+use super::kalshi_auth::KalshiCreds;
+use crate::core::{BookSnapshot, Error, Level, MarketData, Price, Quantity, Quote, Result, Symbol};
+
+/// Default production websocket endpoint. Overridable with `KALSHI_WS_URL` (the
+/// host has changed across Kalshi API generations — an operator can point it at
+/// the current one without a rebuild).
+const WS_URL: &str = "wss://api.elections.kalshi.com/trade-api/ws/v2";
+/// The path signed for the websocket upgrade (must match the URL's path).
+const WS_PATH: &str = "/trade-api/ws/v2";
 
 /// A maintained Kalshi order book for one market, in raw cents.
 ///
@@ -113,6 +126,63 @@ impl KalshiBook {
     pub fn quote(&self) -> Option<Quote> {
         self.snapshot().to_quote()
     }
+}
+
+/// Stream one Kalshi market's live order book over `tx`.
+///
+/// Connects with the signed auth headers (`creds`), subscribes the
+/// `orderbook_delta` channel, folds each update into a [`KalshiBook`], and emits
+/// the normalized [`BookSnapshot`] (as [`MarketData::Book`]) after every applied
+/// change. The signing/normalization are unit-tested; this socket loop is not
+/// (as with the other `_ws` adapters).
+pub async fn stream_book(
+    symbol: &Symbol,
+    creds: &KalshiCreds,
+    tx: mpsc::Sender<MarketData>,
+) -> Result<()> {
+    let url = std::env::var("KALSHI_WS_URL").unwrap_or_else(|_| WS_URL.to_string());
+    let ts = Utc::now().timestamp_millis();
+
+    let mut request = url
+        .into_client_request()
+        .map_err(|e| Error::VenueUnavailable(format!("kalshi ws request: {e}")))?;
+    {
+        let headers = request.headers_mut();
+        for (name, value) in creds.headers(ts, "GET", WS_PATH)? {
+            let value = HeaderValue::from_str(&value)
+                .map_err(|e| Error::Other(anyhow::anyhow!("kalshi auth header: {e}")))?;
+            headers.insert(name, value);
+        }
+    }
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|e| Error::VenueUnavailable(format!("kalshi connect: {e}")))?;
+
+    let subscribe = serde_json::json!({
+        "id": 1,
+        "cmd": "subscribe",
+        "params": { "channels": ["orderbook_delta"], "market_tickers": [symbol.as_str()] },
+    });
+    ws.send(Message::Text(subscribe.to_string().into()))
+        .await
+        .map_err(|e| Error::VenueUnavailable(format!("kalshi subscribe: {e}")))?;
+
+    let mut book = KalshiBook::new(symbol.clone());
+    while let Some(msg) = ws.next().await {
+        let msg = msg.map_err(|e| Error::VenueUnavailable(format!("kalshi stream: {e}")))?;
+        let Message::Text(text) = msg else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if apply_message(&mut book, &v, Utc::now()) {
+            // Only emit once both sides exist (a book with a real top).
+            if book.quote().is_some() && tx.send(MarketData::Book(book.snapshot())).await.is_err() {
+                break; // consumer gone
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parse an `orderbook_snapshot`/`orderbook_delta` message into the book,

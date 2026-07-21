@@ -59,8 +59,12 @@ to add prediction markets is the event/outcome book, not another candle source.
    `orderbook_delta`s and **normalizes** Kalshi's cents `yes`/`no` book into a
    venue-neutral YES book in probability space — `yes` → bids, `no` → asks at
    `1 − price` — emitting `BookSnapshot`/`Quote`. Fully unit-tested.
-   **Pending:** the live websocket loop (Kalshi's WS needs signed auth — the
-   book/normalization logic is independent of it), and candle history.
+   **Live feed (built):** `kalshi_ws::stream_book` connects with signed auth
+   (`kalshi_auth`, RSA-PSS/SHA-256 over `ts+method+path`; creds from
+   `KALSHI_API_KEY_ID` / `KALSHI_PRIVATE_KEY`), subscribes `orderbook_delta`, and
+   emits `MarketData::Book`; `data_source::stream_book(venue,…)` dispatches it.
+   The socket loop is not integration-tested (no live creds here); the signing is
+   verified by a sign→verify round-trip. **Pending:** candle history.
 3. **Polymarket US + International** — the CLOB adapters; on-chain settlement,
    USDC, wallet signing (shares infra with the [DEX backlog]).
 4. **Execution** — a `Broker` per venue (place/cancel), net position + risk for
