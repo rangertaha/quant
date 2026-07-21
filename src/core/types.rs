@@ -89,6 +89,15 @@ pub enum Venue {
     Kraken,
     Binance,
     Massive,
+    /// Kalshi — US-regulated event-contract exchange (prediction markets).
+    Kalshi,
+    /// Polymarket US — the US entity (distinct from International: different
+    /// regulatory/registration and, in general, endpoints/settlement).
+    #[serde(rename = "polymarket_us")]
+    PolymarketUs,
+    /// Polymarket International — the non-US entity.
+    #[serde(rename = "polymarket_intl")]
+    PolymarketIntl,
 }
 
 impl Venue {
@@ -98,7 +107,19 @@ impl Venue {
             Venue::Kraken => "kraken",
             Venue::Binance => "binance",
             Venue::Massive => "massive",
+            Venue::Kalshi => "kalshi",
+            Venue::PolymarketUs => "polymarket_us",
+            Venue::PolymarketIntl => "polymarket_intl",
         }
+    }
+
+    /// Whether this venue is a prediction / event-contract market — the seam a
+    /// class-aware adapter (and `AssetClass::PredictionMarket`) keys on.
+    pub fn is_prediction_market(&self) -> bool {
+        matches!(
+            self,
+            Venue::Kalshi | Venue::PolymarketUs | Venue::PolymarketIntl
+        )
     }
 }
 
@@ -116,6 +137,9 @@ impl std::str::FromStr for Venue {
             "kraken" => Ok(Venue::Kraken),
             "binance" => Ok(Venue::Binance),
             "massive" => Ok(Venue::Massive),
+            "kalshi" => Ok(Venue::Kalshi),
+            "polymarket_us" => Ok(Venue::PolymarketUs),
+            "polymarket_intl" => Ok(Venue::PolymarketIntl),
             other => Err(Error::UnknownVenue(other.to_string())),
         }
     }
@@ -362,6 +386,26 @@ mod tests {
         assert_eq!(AssetClass::default(), AssetClass::Crypto);
         // Every catalogued instrument is crypto spot today.
         assert_eq!(Symbol::new("BTC-USD").unwrap().asset_class(), AssetClass::Crypto);
+    }
+
+    #[test]
+    fn venue_str_serde_and_predicate_agree() {
+        use std::str::FromStr;
+        for (v, s, pm) in [
+            (Venue::Coinbase, "coinbase", false),
+            (Venue::Kalshi, "kalshi", true),
+            (Venue::PolymarketUs, "polymarket_us", true),
+            (Venue::PolymarketIntl, "polymarket_intl", true),
+        ] {
+            // as_str, FromStr, and serde all agree on the wire name — so the
+            // catalogue path (as_str) and the API (serde) never disagree.
+            assert_eq!(v.as_str(), s);
+            assert_eq!(Venue::from_str(s).unwrap(), v);
+            assert_eq!(serde_json::to_string(&v).unwrap(), format!("\"{s}\""));
+            assert_eq!(serde_json::from_str::<Venue>(&format!("\"{s}\"")).unwrap(), v);
+            assert_eq!(v.is_prediction_market(), pm);
+        }
+        assert!(Venue::from_str("nope").is_err());
     }
 
     #[test]

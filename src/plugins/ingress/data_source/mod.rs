@@ -30,6 +30,9 @@ pub async fn stream_trades(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Tick>
         Venue::Kraken => Err(Error::VenueUnavailable(
             "kraken has no live trade feed — use --venue coinbase, binance, or massive".into(),
         )),
+        other => Err(Error::VenueUnavailable(format!(
+            "{other} has no live trade feed"
+        ))),
     }
 }
 

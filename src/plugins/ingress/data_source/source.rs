@@ -84,12 +84,22 @@ pub trait DataSource: Send + Sync {
 /// The one place that maps a `Venue` to its adapter. A new venue is wired in
 /// here and nowhere else; every caller takes a `Box<dyn DataSource>` and never
 /// learns which one it holds.
-pub fn for_venue(venue: Venue) -> Box<dyn DataSource> {
+///
+/// Fallible: a venue that is *named* but has no data adapter yet (the
+/// prediction-market venues, until their adapters land) returns a clear error
+/// rather than forcing a fake adapter into the match.
+pub fn for_venue(venue: Venue) -> Result<Box<dyn DataSource>> {
     match venue {
-        Venue::Coinbase => Box::new(super::Coinbase::new()),
-        Venue::Kraken => Box::new(super::Kraken::new()),
-        Venue::Binance => Box::new(super::Binance::new()),
-        Venue::Massive => Box::new(super::Massive::new()),
+        Venue::Coinbase => Ok(Box::new(super::Coinbase::new())),
+        Venue::Kraken => Ok(Box::new(super::Kraken::new())),
+        Venue::Binance => Ok(Box::new(super::Binance::new())),
+        Venue::Massive => Ok(Box::new(super::Massive::new())),
+        Venue::Kalshi | Venue::PolymarketUs | Venue::PolymarketIntl => {
+            Err(Error::VenueUnavailable(format!(
+                "{venue}: prediction-market data adapter is not built yet \
+                 (see docs/planning/prediction-markets.md)"
+            )))
+        }
     }
 }
 
@@ -99,16 +109,30 @@ mod tests {
 
     #[test]
     fn the_factory_returns_a_source_for_each_venue() {
-        assert_eq!(for_venue(Venue::Coinbase).venue(), Venue::Coinbase);
-        assert_eq!(for_venue(Venue::Kraken).venue(), Venue::Kraken);
+        assert_eq!(for_venue(Venue::Coinbase).unwrap().venue(), Venue::Coinbase);
+        assert_eq!(for_venue(Venue::Kraken).unwrap().venue(), Venue::Kraken);
+    }
+
+    /// A named-but-unbuilt venue is a clear error, not a fake adapter.
+    #[test]
+    fn a_prediction_market_venue_has_no_adapter_yet() {
+        for v in [Venue::Kalshi, Venue::PolymarketUs, Venue::PolymarketIntl] {
+            match for_venue(v) {
+                Err(e) => {
+                    assert_eq!(e.code(), "VENUE.UNAVAILABLE");
+                    assert!(e.to_string().contains(v.as_str()), "names the venue: {e}");
+                }
+                Ok(_) => panic!("{v} should have no adapter yet"),
+            }
+        }
     }
 
     /// The two venues genuinely disagree on their menus — the property that
     /// makes `supported_timeframes` a method rather than a shared constant.
     #[test]
     fn the_two_venues_offer_different_timeframes() {
-        let coinbase = for_venue(Venue::Coinbase);
-        let kraken = for_venue(Venue::Kraken);
+        let coinbase = for_venue(Venue::Coinbase).unwrap();
+        let kraken = for_venue(Venue::Kraken).unwrap();
 
         assert!(
             coinbase.supported_timeframes().contains(&Timeframe::H6),
@@ -124,14 +148,15 @@ mod tests {
     fn a_venue_only_advertises_market_data_levels_it_serves() {
         // Coinbase streams L1 quotes (ticker); Kraken has no live feed at all.
         assert!(for_venue(Venue::Coinbase)
+            .unwrap()
             .supported_levels()
             .contains(&MarketDataLevel::L1));
-        assert!(for_venue(Venue::Kraken).supported_levels().is_empty());
+        assert!(for_venue(Venue::Kraken).unwrap().supported_levels().is_empty());
     }
 
     #[test]
     fn ensure_supported_rejects_a_timeframe_the_venue_lacks() {
-        let kraken = for_venue(Venue::Kraken);
+        let kraken = for_venue(Venue::Kraken).unwrap();
         let err = kraken
             .ensure_supported(Timeframe::H6)
             .expect_err("unsupported");

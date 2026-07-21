@@ -723,7 +723,7 @@ async fn reconcile_session(
 
     let start = local.first().expect("non-empty").ts_open;
     let end = local.last().expect("non-empty").ts_close;
-    let official = quant::plugins::ingress::data_source::for_venue(venue)
+    let official = quant::plugins::ingress::data_source::for_venue(venue)?
         .candles(symbol, tf, TimeRange::new(start, end)?)
         .await?;
 
@@ -1375,7 +1375,7 @@ async fn backfill(
 
     // The one place a venue becomes a concrete adapter. Everything below treats
     // it as a `DataSource` and never learns which venue it is.
-    let source = quant::plugins::ingress::data_source::for_venue(venue);
+    let source = quant::plugins::ingress::data_source::for_venue(venue)?;
     let mut written = 0usize;
     for r in missing {
         let bars = source.candles(&symbol, tf, r).await?;
