@@ -100,6 +100,54 @@ impl LiveRecorder {
         self.folio.equity(|_| price)
     }
 
+    /// Fold a single fill into the account book and the recorded fills list —
+    /// the accounting shared by the bar path ([`on_bar`]) and the between-bars
+    /// signal path ([`on_signal_fills`]). Round-trip/win detection is the
+    /// caller's job, since it marks against a different price (bar close vs last
+    /// trade).
+    fn fold_fill(&mut self, fill: &crate::core::event::Fill) {
+        use rust_decimal::prelude::ToPrimitive;
+        self.folio.apply(fill);
+        self.trades += 1;
+        self.fees += fill.fee.0;
+        self.fills.push(RunFill {
+            ts: fill.ts,
+            side: match fill.side {
+                crate::core::event::Side::Buy => "buy".into(),
+                crate::core::event::Side::Sell => "sell".into(),
+            },
+            qty: fill.qty.0.to_f64().unwrap_or(0.0),
+            price: fill.price.0.to_f64().unwrap_or(0.0),
+            fee: fill.fee.0.to_f64().unwrap_or(0.0),
+        });
+    }
+
+    /// Fold signal-driven fills into the account book. Signals arrive *between*
+    /// bars at the last trade price, so these fills must reach the folio, the
+    /// recorded fills list, and the trade/round-trip counters — otherwise the
+    /// recorded run diverges from a replay and `marked_equity` (fed to the risk
+    /// gate) omits the signal-driven position. No equity/decision point is
+    /// emitted: those track *closed bars*, and the next `on_bar` marks the now
+    /// signal-inclusive folio to the bar close. Persists so a dashboard sees the
+    /// fill immediately.
+    fn on_signal_fills(&mut self, outcome: &BarOutcome, price: Price) -> Result<()> {
+        if outcome.fills.is_empty() {
+            return Ok(());
+        }
+        for fill in &outcome.fills {
+            let before = self.folio.position(&fill.symbol).qty;
+            self.fold_fill(fill);
+            // A round trip completes when this instrument returns to flat.
+            if !before.is_zero() && self.folio.position(&fill.symbol).qty.is_zero() {
+                self.round_trips += 1;
+                if self.folio.equity(|_| price) > self.starting {
+                    self.wins += 1;
+                }
+            }
+        }
+        self.persist()
+    }
+
     /// Fold one closed bar into the session and persist the updated artifact.
     ///
     /// `net_target` is the portfolio-level target across bots — the sum of each
@@ -109,19 +157,7 @@ impl LiveRecorder {
 
         let before = self.folio.position(&bar.symbol).qty;
         for fill in &outcome.fills {
-            self.folio.apply(fill);
-            self.trades += 1;
-            self.fees += fill.fee.0;
-            self.fills.push(RunFill {
-                ts: fill.ts,
-                side: match fill.side {
-                    crate::core::event::Side::Buy => "buy".into(),
-                    crate::core::event::Side::Sell => "sell".into(),
-                },
-                qty: fill.qty.0.to_f64().unwrap_or(0.0),
-                price: fill.price.0.to_f64().unwrap_or(0.0),
-                fee: fill.fee.0.to_f64().unwrap_or(0.0),
-            });
+            self.fold_fill(fill);
         }
         // A round trip completes when the position returns to flat.
         if !before.is_zero() && self.folio.position(&bar.symbol).qty.is_zero() {
@@ -145,6 +181,12 @@ impl LiveRecorder {
             target: net_target,
         });
 
+        self.persist()
+    }
+
+    /// Recompute metrics from the current session state and write the artifact,
+    /// then ping any dashboards. Shared by every path that mutates the session.
+    fn persist(&mut self) -> Result<()> {
         let metrics = Metrics::compute(
             &self.equity_curve,
             self.trades,
@@ -369,17 +411,28 @@ pub async fn run(
             if let Some(rec) = recorder.as_ref() {
                 sup.mark_to_market(rec.marked_equity(price), clock.now());
             }
-            match drive_signals(
+            let outcome = drive_signals(
                 &mut sup,
                 &mut router,
                 &mut sources,
                 price,
                 signals.as_ref(),
                 clock.now(),
-            ) {
+            );
+            // The recorder holds the account book, so fold signal-driven fills in
+            // while the supervisor is still locked — before the bar path reads
+            // `marked_equity` — so its equity, fills, and metrics stay in step
+            // with what actually executed (and a replay reproduces this run).
+            drop(sup);
+            match outcome {
                 Ok(outcome) => {
                     for (bot, qty) in &outcome.filled {
                         tracing::info!(bot = %bot, qty = %qty, "signal fill");
+                    }
+                    if let Some(rec) = recorder.as_mut() {
+                        if let Err(e) = rec.on_signal_fills(&outcome, price) {
+                            tracing::warn!("could not record signal fills: {e}");
+                        }
                     }
                 }
                 Err(e) => tracing::error!("signal drive failed: {e}"),
@@ -866,5 +919,60 @@ mod tests {
         let ping = rx.try_recv().expect("a ping was emitted");
         assert!(ping.contains(&listed[0].id), "ping names the run: {ping}");
         assert!(ping.contains("\"kind\":\"live\""));
+    }
+
+    /// **A signal-driven fill (between bars) reaches the recorder.** Without
+    /// folding it in, the recorded run and its marked equity omit positions that
+    /// actually executed, so a replay of the run diverges. The fill must land in
+    /// the account book, the fills list, and the next bar's marked equity.
+    #[test]
+    fn a_signal_driven_fill_is_recorded_and_marks_equity() {
+        use crate::core::event::{Fill, Side};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        let mut rec = LiveRecorder::new(
+            store,
+            &sym(),
+            Timeframe::H1,
+            dec!(10000),
+            Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
+            None,
+        );
+
+        // A signal arrives between bars and fills a buy at the last trade price.
+        let mut sig = BarOutcome::default();
+        sig.fills.push(Fill {
+            ts: bar(100.0, 0).ts_close,
+            symbol: sym(),
+            side: Side::Buy,
+            qty: Quantity(dec!(10)),
+            price: Price(dec!(100)),
+            fee: Price(dec!(1)),
+        });
+        rec.on_signal_fills(&sig, Price(dec!(100))).unwrap();
+
+        // The fill is in the book and the recorded fills list...
+        assert_eq!(rec.fills.len(), 1, "the signal fill was recorded");
+        assert_eq!(rec.trades, 1);
+        assert_eq!(rec.folio.position(&sym()).qty, dec!(10));
+        // ...and marked equity now includes the signal-driven position: at 110 the
+        // 10-unit long is worth 100 more than cost (minus the 1 fee already paid).
+        assert!(
+            rec.marked_equity(Price(dec!(110))) > dec!(10000),
+            "marked equity reflects the signal-driven long"
+        );
+
+        // No bar-aligned equity/decision point is emitted for a between-bars fill.
+        assert!(
+            rec.equity.is_empty(),
+            "signal fills do not push a bar-aligned equity point"
+        );
+
+        // A following bar close marks the now signal-inclusive folio.
+        rec.on_bar(&bar(110.0, 1), &BarOutcome::default(), 1.0)
+            .unwrap();
+        assert_eq!(rec.equity.len(), 1, "the bar emits exactly one equity point");
+        assert_eq!(rec.fills.len(), 1, "the bar added no new fill");
     }
 }
