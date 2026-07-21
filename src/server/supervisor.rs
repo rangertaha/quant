@@ -434,6 +434,14 @@ impl Supervisor {
         symbol: &Symbol,
         price: Price,
     ) -> Option<Order> {
+        // A non-finite target is a bot bug, not an instruction to flatten.
+        // `Decimal::try_from(NaN)` is an error, and `unwrap_or_default()` would
+        // coerce it to 0 — which the sizer reads as "close the position",
+        // silently liquidating a live book. The sizer rejects non-finite targets
+        // itself (returns None); mirror that here before the lossy conversion.
+        if !target.is_finite() {
+            return None;
+        }
         let bot = &self.bots[i];
         let sleeve = self.allocator.sleeve(&bot.name);
         let scaled = Decimal::try_from(target).unwrap_or_default() * sleeve;
@@ -626,6 +634,17 @@ mod tests {
         }
     }
 
+    /// Emits a non-finite target — a bot bug that must not be read as a flatten.
+    struct NanTarget;
+    impl Strategy for NanTarget {
+        fn name(&self) -> &str {
+            "nan"
+        }
+        fn on_bar(&mut self, _bar: &Bar) -> Option<f64> {
+            Some(f64::NAN)
+        }
+    }
+
     /// Always wants a full long — used to probe whether the gate lets new
     /// exposure through.
     struct AlwaysLong;
@@ -651,6 +670,25 @@ mod tests {
             p(close),
             Quantity(Decimal::ONE),
         )
+    }
+
+    /// A bot returning a non-finite target must not have its live position
+    /// silently flattened — the invalid value is dropped, not coerced to 0.
+    #[test]
+    fn a_non_finite_target_does_not_flatten_the_position() {
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.add(BotHandle::new("nan", sym, Box::new(NanTarget)), dec!(0.5))
+            .unwrap();
+        sup.bots[0].position = dec!(2); // a live long
+
+        let tick = sup.on_bar(&btc_bar(50_000.0));
+        assert!(
+            tick.orders.is_empty(),
+            "a NaN target must produce no order, got {:?}",
+            tick.orders
+        );
+        assert_eq!(sup.bots[0].position, dec!(2), "position is untouched");
     }
 
     /// A scoped `flatten` must touch ONLY the named bots — flattening every bot
