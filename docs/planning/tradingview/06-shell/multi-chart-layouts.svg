@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" role="img" aria-label="Multi-chart layout wireframe: 2x2 grid of panes with colored link-group badges, synced crosshair across group A, and a grid-preset strip.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="520"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 06 SHELL</text>
+  <text class="title" x="40" y="70">Multi-chart layouts — grid + link groups</text>
+  <text class="lead" x="40" y="92">Grid renders today (ChartPane); per-pane symbol, link groups and crosshair sync are milestone F5 (dashed).</text>
+
+  <!-- preset strip -->
+  <rect class="store" x="40" y="108" width="500" height="30" rx="5"/>
+  <text class="name" x="52" y="128">Presets</text>
+  <text class="sub" x="126" y="128">1 · 2 · 3 · 4 · 6 · 8-up — LayoutMenu entries (data, not components)</text>
+  <rect class="planned" x="556" y="108" width="404" height="30" rx="5"/>
+  <text class="tag" x="566" y="120">PLANNED · F5</text>
+  <text class="sub" x="566" y="131">sync toggles per group: symbol · interval · crosshair</text>
+
+  <!-- grid band -->
+  <rect class="band" x="40" y="150" width="920" height="300" rx="8"/>
+
+  <!-- pane 1 (group A) -->
+  <rect class="comp" x="52" y="162" width="448" height="136" rx="5"/>
+  <text class="name" x="64" y="182">BTC-USD · 1h</text>
+  <circle cx="478" cy="178" r="8" fill="#d8544f"/>
+  <text class="sub" x="474" y="182" fill="#ffffff">A</text>
+  <path d="M64 280 L120 240 L170 262 L240 214 L310 244 L380 204 L488 232" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+  <path d="M310 168 L310 292" fill="none" stroke="#c79436" stroke-width="1.5" stroke-dasharray="4 3"/>
+
+  <!-- pane 2 (group B) -->
+  <rect class="comp" x="512" y="162" width="436" height="136" rx="5"/>
+  <text class="name" x="524" y="182">ETH-USD · 15m</text>
+  <circle cx="926" cy="178" r="8" fill="#3b6ea5"/>
+  <text class="sub" x="922" y="182" fill="#ffffff">B</text>
+  <path d="M524 276 L580 250 L640 268 L700 226 L770 252 L840 214 L936 240" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+
+  <!-- pane 3 (group A) -->
+  <rect class="comp" x="52" y="306" width="448" height="132" rx="5"/>
+  <text class="name" x="64" y="326">BTC-USD · 4h</text>
+  <circle cx="478" cy="322" r="8" fill="#d8544f"/>
+  <text class="sub" x="474" y="326" fill="#ffffff">A</text>
+  <path d="M64 420 L130 388 L190 404 L260 362 L330 392 L400 352 L488 378" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+  <path d="M310 312 L310 432" fill="none" stroke="#c79436" stroke-width="1.5" stroke-dasharray="4 3"/>
+
+  <!-- pane 4 (unlinked) -->
+  <rect class="comp" x="512" y="306" width="436" height="132" rx="5"/>
+  <text class="name" x="524" y="326">SOL-USD · 1D</text>
+  <circle cx="926" cy="322" r="8" fill="none" stroke="#98a2b0" stroke-width="1.5"/>
+  <text class="sub" x="900" y="326">none</text>
+  <path d="M524 416 L590 396 L650 408 L720 372 L790 398 L860 362 L936 384" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+
+  <!-- crosshair-sync callout -->
+  <rect class="planned" x="200" y="222" width="220" height="34" rx="4"/>
+  <text class="tag" x="208" y="236">PLANNED · F5</text>
+  <text class="sub" x="208" y="249">crosshair synced across group A panes</text>
+
+  <text class="foot" x="40" y="490">Badges = link groups (A red, B blue, hollow = unlinked). Preset + panes[] + groups persist in the F1 layout document, server via 07-storage (B3).</text>
+</svg>

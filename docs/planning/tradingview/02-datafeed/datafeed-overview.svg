@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 480" role="img" aria-label="Datafeed overview: TradingView's datafeed contract mapped onto QuantClient over the quant serve HTTP and SSE surface.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.tag{fill:#d8ab52}.foot{fill:#5a6472}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="480"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 02 DATAFEED</text>
+  <text class="title" x="40" y="70">The datafeed seam</text>
+  <text class="lead" x="40" y="92">TV's datafeed object becomes QuantClient over quant serve; the REST surface is our UDF.</text>
+
+  <!-- TV contract -->
+  <rect class="comp" x="60" y="120" width="260" height="256" rx="6"/>
+  <text class="name" x="76" y="146">TV datafeed contract</text>
+  <text class="sub" x="76" y="164">what the chart asks its host for</text>
+  <text class="mono" x="76" y="190">onReady · getServerTime</text>
+  <text class="mono" x="76" y="208">searchSymbols · resolveSymbol</text>
+  <text class="mono" x="76" y="226">getBars</text>
+  <text class="mono" x="76" y="244">subscribeBars / unsubscribeBars</text>
+  <text class="mono" x="76" y="262">getQuotes / subscribeQuotes</text>
+  <text class="mono" x="76" y="280">subscribeDepth</text>
+  <text class="mono" x="76" y="298">getMarks / getTimescaleMarks</text>
+  <text class="sub" x="76" y="332">UDF adapter = the same contract</text>
+  <text class="sub" x="76" y="348">as a ready-made REST protocol</text>
+
+  <!-- QuantClient -->
+  <rect class="api" x="400" y="120" width="220" height="256" rx="6"/>
+  <text class="name" x="416" y="146">QuantClient</text>
+  <text class="sub" x="416" y="164">ui/src/lib/api.ts</text>
+  <text class="mono" x="416" y="190">bars() · symbols()</text>
+  <text class="mono" x="416" y="208">search() · indicator()</text>
+  <text class="mono" x="416" y="226">alerts() · brokers() …</text>
+  <rect class="store" x="416" y="244" width="188" height="72" rx="4"/>
+  <text class="sub" x="426" y="264">hooks</text>
+  <text class="mono" x="426" y="282">usePolling (15s bars)</text>
+  <text class="mono" x="426" y="300">useEventStream · useQuotes</text>
+  <text class="sub" x="416" y="340">Tauri HTTP plugin, or fetch in</text>
+  <text class="sub" x="416" y="356">plain-browser dev</text>
+
+  <!-- quant serve -->
+  <rect class="api" x="700" y="120" width="240" height="188" rx="6"/>
+  <text class="name" x="716" y="146">quant serve</text>
+  <text class="sub" x="716" y="164">src/server/http.rs</text>
+  <text class="mono" x="716" y="190">GET /bars · /symbols · /search</text>
+  <text class="mono" x="716" y="208">GET /quote/{symbol} (404 today)</text>
+  <text class="mono" x="716" y="226">GET /indicators/{kind}</text>
+  <text class="mono" x="716" y="244">GET /events (SSE broadcast)</text>
+  <text class="sub" x="716" y="276">reads the real on-disk catalogue —</text>
+  <text class="sub" x="716" y="292">nothing hardcoded, nothing faked</text>
+
+  <rect class="planned" x="700" y="320" width="240" height="56" rx="6"/>
+  <text class="tag" x="716" y="338">PLANNED</text>
+  <text class="sub" x="716" y="354">B1 quote pipeline · B4 /book/{symbol}</text>
+  <text class="sub" x="716" y="368">B6 live bar stream (replaces 15s poll)</text>
+
+  <path class="arrow" d="M320 220 L400 220"/>
+  <text class="sub" x="330" y="210">same seam</text>
+  <path class="arrow" d="M620 200 L700 200"/>
+  <text class="sub" x="632" y="190">HTTP</text>
+  <path class="arrow" d="M700 252 L620 280"/>
+  <text class="sub" x="638" y="250">SSE</text>
+
+  <text class="foot" x="40" y="452">TV's UDF adapter concept maps 1:1: quant serve's REST surface is the protocol, QuantClient is the adapter class. See datafeed-api.md.</text>
+</svg>

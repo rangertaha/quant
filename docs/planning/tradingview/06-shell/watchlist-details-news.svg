@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" role="img" aria-label="Widget bar wireframe: watchlist with color-group flags and live-quote plan, details panel with metadata route plan, news panel deferred as an external-data placeholder.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="520"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 06 SHELL</text>
+  <text class="title" x="40" y="70">Widget bar — watchlist · details · news</text>
+  <text class="lead" x="40" y="92">Three panels stacked in RightRail (shown side by side). Solid = built today, dashed = planned.</text>
+
+  <rect class="band" x="40" y="110" width="920" height="356" rx="8"/>
+
+  <!-- Watchlist panel -->
+  <rect class="comp" x="56" y="126" width="284" height="324" rx="5"/>
+  <text class="name" x="68" y="148">Watchlist 🟡</text>
+  <rect class="store" x="68" y="158" width="260" height="18" rx="4"/>
+  <text class="sub" x="74" y="171">Symbol · Last · Chg · Chg% · Vol</text>
+  <circle cx="78" cy="192" r="4" fill="#d8544f"/>
+  <text class="sub" x="90" y="196">BTC-USD   67 812   +1.2%</text>
+  <circle cx="78" cy="212" r="4" fill="#d8544f"/>
+  <text class="sub" x="90" y="216">ETH-USD    3 511   −0.4%</text>
+  <circle cx="78" cy="232" r="4" fill="#3b6ea5"/>
+  <text class="sub" x="90" y="236">SOL-USD      182   +3.1%</text>
+  <text class="sub" x="68" y="258">flag color groups — lib/watchGroups.ts</text>
+  <rect class="planned" x="68" y="272" width="260" height="76" rx="4"/>
+  <text class="tag" x="76" y="288">PLANNED · B1</text>
+  <text class="sub" x="76" y="304">live quotes: GET /quote + /events SSE</text>
+  <text class="sub" x="76" y="318">(today: bar-derived, /quote → 404)</text>
+  <text class="sub" x="76" y="332">columns · click-to-sort · flag menu</text>
+  <rect class="planned" x="68" y="358" width="260" height="42" rx="4"/>
+  <text class="tag" x="76" y="374">PLANNED · B3</text>
+  <text class="sub" x="76" y="390">server persistence via 07-storage</text>
+
+  <!-- Details panel -->
+  <rect class="comp" x="358" y="126" width="284" height="324" rx="5"/>
+  <text class="name" x="370" y="148">Details 🟡</text>
+  <rect class="store" x="370" y="158" width="260" height="70" rx="4"/>
+  <text class="sub" x="378" y="176">Last 67 812 · Chg +1.2%</text>
+  <text class="sub" x="378" y="192">O 66 990 · H 68 104 · L 66 511</text>
+  <text class="sub" x="378" y="208">client aggregates from /bars</text>
+  <rect class="planned" x="370" y="240" width="260" height="108" rx="4"/>
+  <text class="tag" x="378" y="256">PLANNED</text>
+  <text class="sub" x="378" y="272">GET /symbol/{sym}/meta</text>
+  <text class="sub" x="378" y="288">venue · session · 52-week range</text>
+  <text class="sub" x="378" y="304">sector / fundamentals where the</text>
+  <text class="sub" x="378" y="320">venue has them — absent fields</text>
+  <text class="sub" x="378" y="336">are omitted, never invented</text>
+
+  <!-- News panel -->
+  <rect class="planned" x="660" y="126" width="284" height="324" rx="5"/>
+  <text class="tag" x="672" y="144">PLANNED · EXT</text>
+  <text class="name" x="672" y="164">News ⛔️ext</text>
+  <rect class="store" x="672" y="180" width="260" height="16" rx="4" opacity="0.45"/>
+  <rect class="store" x="672" y="204" width="260" height="16" rx="4" opacity="0.45"/>
+  <rect class="store" x="672" y="228" width="196" height="16" rx="4" opacity="0.45"/>
+  <text class="sub" x="672" y="268">Dimmed placeholder in RightRail —</text>
+  <text class="sub" x="672" y="284">blocked on an external keyed source.</text>
+  <text class="sub" x="672" y="300">Candidate consumer of the future</text>
+  <text class="sub" x="672" y="316">data-platform / SurrealDB work.</text>
+  <text class="sub" x="672" y="340">Real-data-only rule: no sample</text>
+  <text class="sub" x="672" y="356">headlines, ever.</text>
+
+  <text class="foot" x="40" y="494">Panels are panelRegistry entries stacked in RightRail. Quotes unblock with milestone B1; persistence with B3 (07-storage). See watchlist-details-news.md.</text>
+</svg>

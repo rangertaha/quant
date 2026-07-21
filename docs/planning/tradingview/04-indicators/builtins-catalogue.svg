@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 460" role="img" aria-label="Indicator coverage per category: shipped versus remaining built-ins. Moving Averages 4 of 14, Oscillators 9 of 25, Trend 3 of 16, Volatility 5 of 12, Volume 4 of 13, Breadth 0 of 4, total 25 of 84.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="460"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 04 INDICATORS</text>
+  <text class="title" x="40" y="70">Built-in coverage by category</text>
+  <text class="lead" x="40" y="92">One bar unit = one IndicatorDef; dashed = not yet written (milestone F3).</text>
+
+  <rect class="band" x="40" y="110" width="920" height="280" rx="8"/>
+
+  <!-- legend -->
+  <rect class="api" x="640" y="124" width="16" height="12" rx="3"/>
+  <text class="sub" x="662" y="134">shipped (25)</text>
+  <rect class="planned" x="760" y="124" width="16" height="12" rx="3"/>
+  <text class="sub" x="782" y="134">remaining (59) · PLANNED</text>
+
+  <!-- Moving Averages 4/14 -->
+  <text class="name" x="56" y="163">Moving Averages</text>
+  <rect class="api" x="240" y="148" width="96" height="22" rx="4"/>
+  <rect class="planned" x="338" y="148" width="240" height="22" rx="4"/>
+  <text class="sub" x="588" y="163">4 / 14</text>
+
+  <!-- Oscillators 9/25 -->
+  <text class="name" x="56" y="199">Oscillators</text>
+  <rect class="api" x="240" y="184" width="216" height="22" rx="4"/>
+  <rect class="planned" x="458" y="184" width="384" height="22" rx="4"/>
+  <text class="sub" x="852" y="199">9 / 25</text>
+
+  <!-- Trend 3/16 -->
+  <text class="name" x="56" y="235">Trend</text>
+  <rect class="api" x="240" y="220" width="72" height="22" rx="4"/>
+  <rect class="planned" x="314" y="220" width="312" height="22" rx="4"/>
+  <text class="sub" x="636" y="235">3 / 16</text>
+
+  <!-- Volatility 5/12 -->
+  <text class="name" x="56" y="271">Volatility</text>
+  <rect class="api" x="240" y="256" width="120" height="22" rx="4"/>
+  <rect class="planned" x="362" y="256" width="168" height="22" rx="4"/>
+  <text class="sub" x="540" y="271">5 / 12</text>
+
+  <!-- Volume 4/13 -->
+  <text class="name" x="56" y="307">Volume</text>
+  <rect class="api" x="240" y="292" width="96" height="22" rx="4"/>
+  <rect class="planned" x="338" y="292" width="216" height="22" rx="4"/>
+  <text class="sub" x="564" y="307">4 / 13</text>
+
+  <!-- Breadth & statistical 0/4 -->
+  <text class="name" x="56" y="343">Breadth &amp; stats</text>
+  <rect class="planned" x="240" y="328" width="96" height="22" rx="4"/>
+  <text class="sub" x="346" y="343">0 / 4 (blocked on multi-symbol feed)</text>
+
+  <!-- total -->
+  <text class="name" x="56" y="372">Total: 25 / 84 shipped</text>
+  <text class="sub" x="240" y="366">priority next 15 first: Ichimoku · Pivot Points · ZigZag · Volume Profile · LinReg Channel · Aroon · Vortex · TRIX</text>
+  <text class="sub" x="240" y="380">· KST · Elder Force · Chaikin Osc · Ease of Movement · MA Envelopes · MA Ribbon · Standard Error Bands</text>
+
+  <text class="foot" x="40" y="428">Counts match the checklists in builtins-catalogue.md; TradingView's "~100" adds pattern studies and variants of these rows. See 04-indicators/README.md.</text>
+</svg>

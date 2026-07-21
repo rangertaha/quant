@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" role="img" aria-label="Streaming pipeline sequence: venue websocket feeds into quant serve caches, out over SSE and HTTP to the UI hooks and panels, with planned B1, B4 and B6 stages.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.tag{fill:#d8ab52}.foot{fill:#5a6472}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="520"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 02 DATAFEED · STREAMING</text>
+  <text class="title" x="40" y="70">Feeds → caches → SSE → hooks</text>
+  <text class="lead" x="40" y="92">B1 wires quotes into the cache and the bus; B6 makes bars tick; B4 exposes the book.</text>
+
+  <!-- lane: venue feeds -->
+  <rect class="comp" x="60" y="118" width="215" height="290" rx="6"/>
+  <text class="name" x="76" y="144">Venue feeds (WS)</text>
+  <text class="sub" x="76" y="162">src/plugins/ingress/data_source/</text>
+  <rect class="store" x="76" y="176" width="183" height="52" rx="4"/>
+  <text class="mono" x="86" y="196">coinbase_ws::stream_quotes</text>
+  <text class="sub" x="86" y="214">L1 quotes — exists, unwired</text>
+  <rect class="store" x="76" y="240" width="183" height="66" rx="4"/>
+  <text class="mono" x="86" y="260">*_ws.rs → MarketData::Book</text>
+  <text class="sub" x="86" y="278">Kraken · Binance · Polymarket</text>
+  <text class="sub" x="86" y="292">· Kalshi — internal only</text>
+  <rect class="store" x="76" y="318" width="183" height="52" rx="4"/>
+  <text class="name" x="86" y="340">Parquet catalogue</text>
+  <text class="sub" x="86" y="358">backfilled OHLCV history</text>
+
+  <!-- lane: quant serve -->
+  <rect class="comp" x="345" y="118" width="240" height="290" rx="6"/>
+  <text class="name" x="361" y="144">quant serve (src/server)</text>
+  <rect class="planned" x="361" y="158" width="208" height="56" rx="4"/>
+  <text class="tag" x="371" y="174">PLANNED · B1</text>
+  <text class="sub" x="371" y="190">background task feeds</text>
+  <text class="mono" x="371" y="206">AppState.latest_quotes</text>
+  <rect class="planned" x="361" y="224" width="208" height="48" rx="4"/>
+  <text class="tag" x="371" y="240">PLANNED · B6</text>
+  <text class="sub" x="371" y="258">forming-bar aggregator per (sym, tf)</text>
+  <rect class="planned" x="361" y="282" width="208" height="48" rx="4"/>
+  <text class="tag" x="371" y="298">PLANNED · B4</text>
+  <text class="sub" x="371" y="316">book snapshot + delta publisher</text>
+  <rect class="store" x="361" y="340" width="208" height="52" rx="4"/>
+  <text class="name" x="371" y="360">events broadcast (✅ today)</text>
+  <text class="sub" x="371" y="378">run pings → + quote · bar · book</text>
+
+  <!-- lane: transport -->
+  <rect class="api" x="655" y="118" width="130" height="290" rx="6"/>
+  <text class="name" x="669" y="144">Transport</text>
+  <text class="mono" x="669" y="170">GET /events</text>
+  <text class="sub" x="669" y="186">SSE, one envelope</text>
+  <text class="mono" x="669" y="216">GET /quote/{s}</text>
+  <text class="sub" x="669" y="232">seed / fallback</text>
+  <text class="mono" x="669" y="262">GET /bars</text>
+  <text class="sub" x="669" y="278">history + backstop</text>
+  <text class="mono" x="669" y="308">GET /book/{s}</text>
+  <text class="sub" x="669" y="324">B4, planned</text>
+
+  <!-- lane: UI -->
+  <rect class="comp" x="855" y="118" width="105" height="290" rx="6"/>
+  <text class="name" x="869" y="144">UI hooks</text>
+  <text class="sub" x="869" y="170">useEventStream</text>
+  <text class="sub" x="869" y="188">useQuotes</text>
+  <text class="sub" x="869" y="206">usePolling 15s</text>
+  <text class="sub" x="869" y="236">Chart</text>
+  <text class="sub" x="869" y="254">Watchlist</text>
+  <text class="sub" x="869" y="272">DetailsPanel</text>
+  <text class="sub" x="869" y="290">AlertsPanel</text>
+  <text class="sub" x="869" y="320">DOMPanel</text>
+  <text class="tag" x="869" y="334">PLANNED · B4</text>
+
+  <path class="arrow" d="M259 200 L361 186"/>
+  <path class="arrow" d="M259 272 L361 306"/>
+  <path class="arrow" d="M167 408 C 200 452, 590 452, 650 290"/>
+  <path class="arrow" d="M569 366 L655 366"/>
+  <path class="arrow" d="M785 200 L855 200"/>
+  <path class="arrow" d="M785 366 L855 300"/>
+
+  <text class="foot" x="40" y="490">Sequence: venue WS → server task → cache → /events SSE → hook → panel; /bars polling becomes the backstop once B6 lands. See streaming.md.</text>
+</svg>

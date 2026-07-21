@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" role="img" aria-label="Chart area anatomy: main pane with legend and context menu, indicator sub-pane, price and time scales, range and replay bars, planned marks, market status, go-to-date and timezone.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="560"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 03 CHART</text>
+  <text class="title" x="40" y="70">Chart area anatomy</text>
+  <text class="lead" x="40" y="92">Main pane + sub-panes, scales, legend, context menu — and the planned marks, market status, go-to-date, timezone.</text>
+
+  <!-- chart region frame -->
+  <rect class="band" x="40" y="110" width="920" height="400" rx="8"/>
+
+  <!-- main pane -->
+  <rect class="comp" x="52" y="122" width="760" height="226" rx="5"/>
+  <text class="name" x="64" y="144">Main pane — Chart.tsx (lightweight-charts + drawings overlay)</text>
+
+  <!-- legend -->
+  <rect class="store" x="64" y="154" width="290" height="22" rx="4"/>
+  <text class="sub" x="72" y="169">ChartLegend · BTC-USD · O H L C · +1.24%</text>
+
+  <!-- market status (planned) -->
+  <rect class="planned" x="364" y="154" width="150" height="22" rx="4"/>
+  <text class="tag" x="372" y="168">PLANNED</text>
+  <text class="sub" x="420" y="168">market status</text>
+
+  <!-- price path -->
+  <path d="M70 320 L130 285 L190 305 L250 250 L310 275 L370 225 L430 255 L490 205 L560 235 L630 190 L700 215 L780 175" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+
+  <!-- marks on bars (planned) -->
+  <circle cx="250" cy="250" r="7" fill="none" stroke="#c79436" stroke-width="1.5" stroke-dasharray="3 2"/>
+  <circle cx="490" cy="205" r="7" fill="none" stroke="#c79436" stroke-width="1.5" stroke-dasharray="3 2"/>
+  <rect class="planned" x="64" y="312" width="220" height="24" rx="4"/>
+  <text class="tag" x="72" y="327">PLANNED</text>
+  <text class="sub" x="120" y="327">marks on bars (02-datafeed)</text>
+
+  <!-- context menu -->
+  <rect class="comp" x="596" y="186" width="200" height="118" rx="5"/>
+  <text class="name" x="608" y="206">ChartContextMenu</text>
+  <text class="sub" x="608" y="224">Reset view · Add alert…</text>
+  <text class="sub" x="608" y="240">Chart type · Indicators</text>
+  <text class="sub" x="608" y="256">Drawings · Settings…</text>
+  <text class="sub" x="608" y="278">contextMenuRegistry-driven</text>
+  <text class="sub" x="608" y="294">right-click on pane / scales</text>
+
+  <!-- indicator sub-pane -->
+  <rect class="comp" x="52" y="356" width="760" height="58" rx="5"/>
+  <text class="name" x="64" y="376">Indicator sub-pane (RSI · MACD) — multi-pane via ChartPane.tsx</text>
+  <path d="M70 402 L180 392 L290 400 L400 388 L510 398 L620 390 L730 400 L790 393" fill="none" stroke="#7ba7d4" stroke-width="1.5"/>
+
+  <!-- price scale -->
+  <rect class="store" x="820" y="122" width="44" height="292" rx="4"/>
+  <text class="sub" x="842" y="330" transform="rotate(-90 842 330)">price scale · auto · log · % · idx</text>
+
+  <!-- time scale -->
+  <rect class="store" x="52" y="422" width="812" height="20" rx="4"/>
+  <text class="sub" x="60" y="436">time scale · 09:00 · 12:00 · Jul 21 · UTC</text>
+
+  <!-- bottom controls -->
+  <rect class="comp" x="52" y="452" width="270" height="30" rx="5"/>
+  <text class="sub" x="62" y="471">RangeBar · 1D 5D 1M 3M 6M YTD 1Y All</text>
+  <rect class="comp" x="332" y="452" width="140" height="30" rx="5"/>
+  <text class="sub" x="342" y="471">ReplayBar</text>
+  <rect class="planned" x="482" y="452" width="180" height="30" rx="5"/>
+  <text class="tag" x="492" y="465">PLANNED</text>
+  <text class="sub" x="492" y="477">Go to date… (Alt+G)</text>
+  <rect class="planned" x="672" y="452" width="192" height="30" rx="5"/>
+  <text class="tag" x="682" y="465">PLANNED</text>
+  <text class="sub" x="682" y="477">Timezone menu · UTC ▾</text>
+
+  <text class="foot" x="40" y="534">Solid = shipped (Chart.tsx, ChartPane, ChartLegend, ChartContextMenu, RangeBar, ReplayBar); dashed = planned (marks, market status, go-to-date, timezone). See 03-chart/README.md.</text>
+</svg>

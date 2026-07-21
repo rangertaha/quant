@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 430" role="img" aria-label="Configuration surface: one AppConfig document feeding feature flags, panels, theme, and boot state.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.foot{fill:#5a6472}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="430"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 01 WIDGET · CONFIGURATION</text>
+  <text class="title" x="40" y="70">One AppConfig document</text>
+  <text class="lead" x="40" y="92">TV's widget-constructor options and featuresets become a single typed document that boots the shell.</text>
+
+  <!-- AppConfig doc -->
+  <rect class="store" x="60" y="120" width="280" height="240" rx="6"/>
+  <text class="name" x="76" y="146">AppConfig (lib/settings.ts)</text>
+  <text class="mono" x="76" y="172">symbol · interval · chartType</text>
+  <text class="mono" x="76" y="190">theme · timezone · locale</text>
+  <text class="mono" x="76" y="208">features: {FeatureId: bool}</text>
+  <text class="mono" x="76" y="226">panels: {right[], bottom[]}</text>
+  <text class="mono" x="76" y="244">autoSaveDelaySec</text>
+  <text class="mono" x="76" y="262">loadLastLayout</text>
+  <text class="mono" x="76" y="280">v (schema version)</text>
+  <text class="sub" x="76" y="318">persisted: localStorage now,</text>
+  <text class="sub" x="76" y="334">layout store later (07-storage)</text>
+
+  <!-- consumers -->
+  <rect class="comp" x="430" y="120" width="240" height="52" rx="6"/>
+  <text class="name" x="446" y="142">featureRegistry</text>
+  <text class="sub" x="446" y="160">useFeature(id) — show/hide shell regions</text>
+
+  <rect class="comp" x="430" y="188" width="240" height="52" rx="6"/>
+  <text class="name" x="446" y="210">Themes + AppearancePanel</text>
+  <text class="sub" x="446" y="228">theme fully determines chart style</text>
+
+  <rect class="comp" x="430" y="256" width="240" height="52" rx="6"/>
+  <text class="name" x="446" y="278">panelRegistry</text>
+  <text class="sub" x="446" y="296">which panels render, in which slot</text>
+
+  <rect class="api" x="740" y="120" width="200" height="188" rx="6"/>
+  <text class="name" x="756" y="146">Shell (App.tsx)</text>
+  <text class="sub" x="756" y="168">TopToolbar</text>
+  <text class="sub" x="756" y="186">ToolRail</text>
+  <text class="sub" x="756" y="204">Chart</text>
+  <text class="sub" x="756" y="222">RightRail</text>
+  <text class="sub" x="756" y="240">Bottom tabs</text>
+  <text class="sub" x="756" y="272">boots from AppConfig,</text>
+  <text class="sub" x="756" y="288">reacts to event bus</text>
+
+  <path class="arrow" d="M340 146 L430 146"/>
+  <path class="arrow" d="M340 214 L430 214"/>
+  <path class="arrow" d="M340 282 L430 282"/>
+  <path class="arrow" d="M670 146 L740 160"/>
+  <path class="arrow" d="M670 214 L740 214"/>
+  <path class="arrow" d="M670 282 L740 268"/>
+
+  <text class="foot" x="40" y="404">Replaces scattered localStorage keys with one versioned document; TV overrides map to theme fields, not dot-paths.</text>
+</svg>

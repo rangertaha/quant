@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" role="img" aria-label="Top toolbar wireframe: existing controls solid, planned compare, snapshot, fullscreen and custom-button slot dashed; command palette mirrors every control.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="420"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 06 SHELL</text>
+  <text class="title" x="40" y="70">Top toolbar — control by control</text>
+  <text class="lead" x="40" y="92">Solid = shipped in TopToolbar.tsx; dashed = planned (F1 snapshot/fullscreen, F5 compare, toolbarRegistry custom slots).</text>
+
+  <!-- toolbar band -->
+  <rect class="band" x="40" y="112" width="920" height="88" rx="8"/>
+  <rect class="api" x="52" y="124" width="896" height="64" rx="5"/>
+
+  <!-- existing controls -->
+  <rect class="comp" x="60" y="134" width="96" height="44" rx="4"/>
+  <text class="name" x="70" y="153">Symbol</text>
+  <text class="sub" x="70" y="169">GET /search</text>
+  <rect class="comp" x="162" y="134" width="78" height="44" rx="4"/>
+  <text class="name" x="172" y="153">Interval</text>
+  <text class="sub" x="172" y="169">1m…1D</text>
+  <rect class="comp" x="246" y="134" width="78" height="44" rx="4"/>
+  <text class="name" x="256" y="153">Type</text>
+  <text class="sub" x="256" y="169">10 kinds</text>
+  <rect class="comp" x="330" y="134" width="94" height="44" rx="4"/>
+  <text class="name" x="340" y="153">Indicators</text>
+  <text class="sub" x="340" y="169">registry menu</text>
+
+  <!-- planned: compare -->
+  <rect class="planned" x="430" y="134" width="90" height="44" rx="4"/>
+  <text class="tag" x="438" y="146">PLANNED · F5</text>
+  <text class="name" x="438" y="162">Compare</text>
+  <text class="sub" x="438" y="174">+ symbol</text>
+
+  <rect class="comp" x="526" y="134" width="78" height="44" rx="4"/>
+  <text class="name" x="536" y="153">Layout</text>
+  <text class="sub" x="536" y="169">grid menu</text>
+  <rect class="comp" x="610" y="134" width="82" height="44" rx="4"/>
+  <text class="name" x="620" y="153">Settings</text>
+  <text class="sub" x="620" y="169">modal</text>
+
+  <!-- planned: snapshot / fullscreen / custom -->
+  <rect class="planned" x="698" y="134" width="86" height="44" rx="4"/>
+  <text class="tag" x="706" y="146">PLANNED · F1</text>
+  <text class="name" x="706" y="162">Snapshot</text>
+  <text class="sub" x="706" y="174">PNG · ⌥S</text>
+  <rect class="planned" x="790" y="134" width="72" height="44" rx="4"/>
+  <text class="tag" x="798" y="146">PLANNED · F1</text>
+  <text class="name" x="798" y="162">Fullscr</text>
+  <text class="sub" x="798" y="174">F11</text>
+  <rect class="planned" x="868" y="134" width="72" height="44" rx="4"/>
+  <text class="tag" x="876" y="146">PLANNED</text>
+  <text class="name" x="876" y="162">Custom</text>
+  <text class="sub" x="876" y="174">slot</text>
+
+  <!-- callouts -->
+  <rect class="store" x="52" y="240" width="380" height="64" rx="5"/>
+  <text class="name" x="64" y="262">CommandPalette (⌘K)</text>
+  <text class="sub" x="64" y="280">Every toolbar control has a commandRegistry twin —</text>
+  <text class="sub" x="64" y="294">palette parity is the acceptance test for new buttons.</text>
+  <path d="M240 240 L240 206" fill="none" stroke="#7ba7d4" stroke-width="1.5"/>
+  <path d="M240 206 L235 214 M240 206 L245 214" fill="none" stroke="#7ba7d4" stroke-width="1.5"/>
+
+  <rect class="planned" x="560" y="240" width="388" height="64" rx="5"/>
+  <text class="tag" x="572" y="256">PLANNED</text>
+  <text class="name" x="572" y="272">toolbarRegistry — named slots (left · right)</text>
+  <text class="sub" x="572" y="290">Panels / bots / plugins register buttons; TopToolbar.tsx untouched.</text>
+  <path d="M904 240 L904 206" fill="none" stroke="#c79436" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <path d="M904 206 L899 214 M904 206 L909 214" fill="none" stroke="#c79436" stroke-width="1.5"/>
+
+  <text class="foot" x="40" y="394">Alert button lives with 08-trading (B2); indicator templates with 04-indicators (F2); save/load with 07-storage. See top-toolbar.md.</text>
+</svg>

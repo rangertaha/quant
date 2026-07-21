@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 500" role="img" aria-label="Three template types and the user-settings document, with apply flows into the chart and persistence into the templates and settings JSON stores.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#7ba7d4;stroke-width:1.5;fill:none}
+      .ah{fill:#7ba7d4}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+        .arrow{stroke:#3a5878}.ah{fill:#3a5878}
+      }
+    </style>
+    <marker id="arr3" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path class="ah" d="M0 0 L8 4 L0 8 z"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="500"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 07 STORAGE · TEMPLATES + SETTINGS</text>
+  <text class="title" x="40" y="70">Presets outside the layout: three template types + one settings doc</text>
+  <text class="lead" x="40" y="92">Templates apply into any chart; user settings follow the user, not the workspace.</text>
+
+  <!-- templates band -->
+  <rect class="band" x="40" y="116" width="450" height="330" rx="8"/>
+  <text class="name" x="56" y="140">lib/templates.ts (planned · F2)</text>
+
+  <rect class="planned" x="56" y="152" width="418" height="80" rx="5"/>
+  <text class="tag" x="66" y="168">PLANNED</text>
+  <text class="name" x="66" y="186">Drawing templates</text>
+  <text class="sub" x="66" y="202">per-tool style presets: {tool, style} — color · width · font</text>
+  <text class="sub" x="66" y="218">apply: DrawStyleBar picker · on-create default per tool</text>
+
+  <rect class="planned" x="56" y="240" width="418" height="80" rx="5"/>
+  <text class="tag" x="66" y="256">PLANNED</text>
+  <text class="name" x="66" y="274">Indicator templates</text>
+  <text class="sub" x="66" y="290">named IndicatorConfig sets (TV "study templates")</text>
+  <text class="sub" x="66" y="306">apply: indicators menu entry · command palette</text>
+
+  <rect class="planned" x="56" y="328" width="418" height="80" rx="5"/>
+  <text class="tag" x="66" y="344">PLANNED</text>
+  <text class="name" x="66" y="362">Chart-style templates</text>
+  <text class="sub" x="66" y="378">ChartSettingsModal fields: candle colors · background · scales</text>
+  <text class="sub" x="66" y="394">apply: "Save as… / Apply" in ChartSettingsModal</text>
+
+  <!-- chart -->
+  <rect class="comp" x="560" y="140" width="180" height="130" rx="8"/>
+  <text class="name" x="576" y="164">Chart pane</text>
+  <path d="M580 246 L610 214 L634 232 L662 192 L690 210 L720 178" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+  <text class="sub" x="576" y="184">applied styles bake into</text>
+  <text class="sub" x="576" y="198">the layout doc (by value)</text>
+
+  <!-- settings doc -->
+  <rect class="planned" x="560" y="296" width="180" height="150" rx="8"/>
+  <text class="tag" x="576" y="314">PLANNED</text>
+  <text class="name" x="576" y="332">User-settings doc</text>
+  <text class="sub" x="576" y="352">theme · locale · timezone</text>
+  <text class="sub" x="576" y="368">feature flags · autosave</text>
+  <text class="sub" x="576" y="384">watchlists + groups</text>
+  <text class="sub" x="576" y="400">favorites (tools/intervals)</text>
+  <text class="sub" x="576" y="424">= AppConfig split (01-widget)</text>
+
+  <!-- server stores -->
+  <rect class="planned" x="800" y="140" width="160" height="130" rx="8"/>
+  <text class="tag" x="816" y="158">PLANNED · B3</text>
+  <text class="name" x="816" y="178">GET/PUT /templates</text>
+  <text class="sub" x="816" y="198">&lt;data_dir&gt;/layouts/</text>
+  <text class="sub" x="816" y="212">templates.json</text>
+  <text class="sub" x="816" y="234">one doc, three lists</text>
+  <text class="sub" x="816" y="248">alerts.rs pattern</text>
+
+  <rect class="planned" x="800" y="296" width="160" height="150" rx="8"/>
+  <text class="tag" x="816" y="314">PLANNED · B3</text>
+  <text class="name" x="816" y="334">GET/PUT /settings</text>
+  <text class="sub" x="816" y="354">&lt;data_dir&gt;/layouts/</text>
+  <text class="sub" x="816" y="368">settings.json</text>
+  <text class="sub" x="816" y="390">localStorage cache:</text>
+  <text class="sub" x="816" y="404">quant.theme · quant.watchlist</text>
+  <text class="sub" x="816" y="418">(connection stays local-only)</text>
+
+  <!-- arrows -->
+  <path class="arrow" d="M490 205 L556 205" marker-end="url(#arr3)"/>
+  <text class="sub" x="500" y="197">apply</text>
+  <path class="arrow" d="M740 205 L796 205" marker-end="url(#arr3)"/>
+  <path class="arrow" d="M796 232 L740 232" marker-end="url(#arr3)"/>
+  <text class="sub" x="748" y="197">sync</text>
+  <path class="arrow" d="M740 371 L796 371" marker-end="url(#arr3)"/>
+  <path class="arrow" d="M796 398 L740 398" marker-end="url(#arr3)"/>
+  <text class="sub" x="748" y="363">sync</text>
+  <path class="arrow" d="M650 296 L650 274" marker-end="url(#arr3)"/>
+  <text class="sub" x="660" y="290">theme/flags style the shell + chart</text>
+
+  <text class="foot" x="40" y="478">Templates are referenced by layouts, never embedded; settings persist apart so loading a layout never clobbers user prefs. See 07-storage/templates-settings.md.</text>
+</svg>

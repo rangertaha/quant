@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" role="img" aria-label="Drawing tool coverage by family: shipped vs remaining bar per family, 24 of 96 tools total.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="560"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 05 DRAWINGS · CATALOGUE</text>
+  <text class="title" x="40" y="70">Tool coverage by family — 24 of 96</text>
+  <text class="lead" x="40" y="92">Solid = shipped registry entries; dashed = missing tools, built as packs 1–6 after the F4 machinery.</text>
+
+  <rect class="band" x="40" y="110" width="920" height="360" rx="8"/>
+  <!-- legend -->
+  <rect class="api" x="60" y="124" width="16" height="12"/>
+  <text class="sub" x="82" y="134">shipped</text>
+  <rect class="planned" x="146" y="124" width="16" height="12"/>
+  <text class="sub" x="168" y="134">remaining (pack #)</text>
+
+  <!-- rows: x=270 origin, 47 px per tool -->
+  <text class="name" x="60" y="164">Cursors &amp; modes</text>
+  <rect class="api" x="270" y="152" width="141" height="16"/>
+  <rect class="planned" x="411" y="152" width="47" height="16"/>
+  <text class="sub" x="466" y="164">3/4 · top-up</text>
+
+  <text class="name" x="60" y="194">Lines &amp; channels</text>
+  <rect class="api" x="270" y="182" width="376" height="16"/>
+  <rect class="planned" x="646" y="182" width="235" height="16"/>
+  <text class="sub" x="889" y="194">8/13 · top-up</text>
+
+  <text class="name" x="60" y="224">Fibonacci</text>
+  <rect class="api" x="270" y="212" width="47" height="16"/>
+  <rect class="planned" x="317" y="212" width="517" height="16"/>
+  <text class="sub" x="842" y="224">1/12 · pack 1</text>
+
+  <text class="name" x="60" y="254">Pitchforks</text>
+  <rect class="planned" x="270" y="242" width="235" height="16"/>
+  <text class="sub" x="513" y="254">0/5 · pack 2</text>
+
+  <text class="name" x="60" y="284">Gann</text>
+  <rect class="planned" x="270" y="272" width="188" height="16"/>
+  <text class="sub" x="466" y="284">0/4 · pack 3</text>
+
+  <text class="name" x="60" y="314">Patterns &amp; Elliott</text>
+  <rect class="planned" x="270" y="302" width="658" height="16"/>
+  <text class="sub" x="845" y="314">0/14 · pack 4</text>
+
+  <text class="name" x="60" y="344">Position &amp; measurement</text>
+  <rect class="api" x="270" y="332" width="94" height="16"/>
+  <rect class="planned" x="364" y="332" width="517" height="16"/>
+  <text class="sub" x="889" y="344">2/13 · pack 5</text>
+
+  <text class="name" x="60" y="374">Shapes &amp; brushes</text>
+  <rect class="api" x="270" y="362" width="141" height="16"/>
+  <rect class="planned" x="411" y="362" width="423" height="16"/>
+  <text class="sub" x="842" y="374">3/12 · pack 6</text>
+
+  <text class="name" x="60" y="404">Arrows</text>
+  <rect class="api" x="270" y="392" width="141" height="16"/>
+  <rect class="planned" x="411" y="392" width="141" height="16"/>
+  <text class="sub" x="560" y="404">3/6 · pack 6</text>
+
+  <text class="name" x="60" y="434">Annotation &amp; notes</text>
+  <rect class="api" x="270" y="422" width="188" height="16"/>
+  <rect class="planned" x="458" y="422" width="376" height="16"/>
+  <text class="sub" x="842" y="434">4/12 · pack 6</text>
+
+  <!-- total strip -->
+  <rect class="store" x="60" y="446" width="880" height="16" rx="4"/>
+  <text class="sub" x="66" y="458">Total: 24 shipped / 96 enumerated (TV counts its icon &amp; sticker sets toward "110+"; we collapse them into two rows)</text>
+
+  <text class="foot" x="40" y="500">One bar unit = one tool (registry entry + render case + hit-test case). Full tables with anchors and priorities: 05-drawings/catalogue.md.</text>
+</svg>

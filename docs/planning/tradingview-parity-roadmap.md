@@ -1,12 +1,16 @@
-# TradingView Parity Roadmap
+# TradingView Parity — Execution Plan
 
-The complete feature plan for making the Quant desktop app (`ui/` + `src-tauri/`)
-match TradingView Advanced Charts, plus our own trading/automation features.
+The sequenced work plan for closing the gap between the Quant desktop app
+(`ui/` + `src-tauri/`) and the [TradingView Charting Library](https://www.tradingview.com/charting-library-docs/latest/introduction).
 
-Derived from a live analysis of `tradingview.com/chart` (DOM, network capture,
-UI walkthrough) — the raw findings live in
-[`desktop-app-plan.md`](desktop-app-plan.md) (§TradingView reverse-engineering
-and §TradingView feature catalog). This file is the **forward plan**.
+Companion docs:
+- [`tradingview-parity.md`](tradingview-parity.md) — the per-area **gap analysis**
+  (what TradingView has vs. what we have, feature by feature).
+- [`desktop-app-plan.md`](desktop-app-plan.md) — raw reverse-engineering findings
+  from live TradingView captures.
+
+This file is the **forward plan**: milestones, dependencies, and done-when
+criteria. Statuses below were re-verified against the code on 2026-07-21.
 
 ## Architecture principle (non-negotiable)
 
@@ -16,184 +20,220 @@ registry**, and the components render it with no code changes.
 
 | Registry | Owns | Add a feature by |
 |---|---|---|
-| `lib/chartTypeRegistry.ts` | chart types + their bar→series transform | one `ChartTypeDef` |
+| `lib/chartTypeRegistry.ts` | chart types + bar→series transform | one `ChartTypeDef` |
 | `lib/indicatorRegistry.ts` | indicators (`compute → NamedSeries[]`) | one `IndicatorDef` |
 | `lib/drawToolRegistry.ts` + `lib/drawings.ts` | drawing tools + render/hit-test | one tool entry + one render case |
 | `lib/panelRegistry.tsx` | right/bottom panels | one `PanelDef` |
+| `lib/commandRegistry.ts` / `lib/contextMenuRegistry.ts` | palette + context menu | entries derived from the other registries |
 | `server` (Rust) | datafeed, jobs, plugins, indicators (udwf) | hand-written registry entry |
 
-New areas (alerts engine, layouts, screener) each get their **own registry** in
-the same shape. No god-components, no hardcoded lists.
-
-Status: ✅ done · 🟡 partial · 🔷 frontend-ready / backend missing · ⛔ backend greenfield
+New areas (object tree, templates, DOM) each get their **own registry** in the
+same shape. No god-components, no hardcoded lists.
 
 ---
 
-## 1. Chart core
-| Feature | Status | Notes |
-|---|---|---|
-| Candles / Bars / Line / Area | ✅ | registry |
-| Hollow candles / Heikin Ashi / Baseline | ✅ | Phase 1 |
-| Renko / Line Break / Kagi / Point&Figure / Range | ⛔ | need bar-transform + backend agg; registry-ready |
-| Columns / High-low / Step line | ✅ | client transforms (`chartTransforms.ts`) — 10 chart types total |
-| Timeframes 1m–1d | ✅ | aligned to server (Phase 1) |
-| Custom intervals / seconds / ticks / ranges | 🔷 | needs server tf support |
-| Multi-pane (indicator sub-panes) | ✅ | lower-pane indicators |
-| Log / % / indexed price scale | 🔷 | lightweight-charts options |
-| Price-scale adjustments (splits/dividends) | ⛔ | backend `adj` |
-| Currency / unit conversion | ⛔ | backend |
-| Crosshair modes, magnet | ✅ | Phase 2 |
-| On-chart OHLC legend | ✅ | ChartLegend |
-| Bottom range bar (1D…All) + go-to-date + timezone | 🟡 | range ✅; go-to-date/timezone TODO |
+## Verified current state (2026-07-21)
 
-## 2. Data & datafeed  *(the architectural backbone — see capture)*
-| Feature | Status | Notes |
-|---|---|---|
-| History bars | ✅ | `GET /bars` (poll) |
-| **Datafeed adapter** (resolve/getBars/subscribeBars) | ⛔ | the seam TradingView is built on |
-| Realtime bar/quote stream | ⛔ | TV uses WS; replace 15s poll (WS or SSE) |
-| Symbol catalogue `GET /symbols` | ⛔ | no route today |
-| Symbol search / autocomplete `GET /search` | ⛔ | scanner-style |
-| Symbol metadata (52w, sector, perf) | ⛔ | scanner `/symbol` → Details panel |
-| Compare / add symbol overlay | 🔷 | multi-series |
-| Watchlists (server-persisted + colors) | 🟡 | localStorage now |
+**Frontend (`ui/src`)**
+- **Chart types:** 10 registry entries (candles, hollow, heikin, bars, high-low,
+  line, step, area, baseline, columns). Missing: Renko, Kagi, P&F, Line Break, Range.
+- **Indicators:** 25 built-ins in `indicatorRegistry` (MA family, VWAP, BBands,
+  RSI, MACD, Stoch, ATR, Momentum, ROC, CCI, Williams %R, AO, UO, OBV, MFI, CMF,
+  ADX, SuperTrend, PSAR, Keltner, Donchian, StdDev). TradingView ships ~100.
+- **Drawing tools:** 29 rail entries (~21 drawing tools + cursor/magnet/lock/hide/
+  remove modes), with drag-move, endpoint edit, and the `DrawStyleBar` floating
+  toolbar. TradingView ships 110+.
+- **Shell:** `TopToolbar`, `ToolRail`, `ChartLegend`, `SymbolSearch`, `RangeBar`,
+  `ReplayBar`, `CommandPalette`, `ChartContextMenu`, `ChartSettingsModal`,
+  `LayoutMenu`/`ChartPane` (multi-pane), `DataWindowPanel`, `Watchlist`,
+  `DetailsPanel`, `AlertsPanel` (client-side eval), themes + `AppearancePanel`,
+  `lib/layouts.ts` (localStorage).
+- **Our differentiators (done):** bots, runs + SSE, jobs (read-only), plugins,
+  secrets, Rhai console, account/kill-switch, 3D charts (SciChart).
 
-## 3. Indicators
-| Feature | Status | Notes |
-|---|---|---|
-| SMA/EMA/VWAP/Bollinger/RSI/MACD/Stoch/ATR | ✅ | Phase 1 |
-| Built-in library — **25 shipped**, categorized (MA, Oscillators, Trend, Volatility, Volume): +WMA, HMA, Momentum, ROC, CCI, Williams %R, Awesome Osc, Ultimate Osc, OBV, MFI, CMF, ADX/DMI, Supertrend, PSAR, Keltner, Donchian, StdDev | 🟡 | one `IndicatorDef` each; toward the full ~100 (Aroon, Ichimoku, Vortex, …) |
-| Server-computed indicators (udwf parity) | 🟡 | `/indicators/{kind}` exists (sma/ema), chart doesn't consume; expand + wire |
-| Indicator settings dialog (inputs/style/visibility) | 🟡 | params ✅; style/visibility TODO |
-| Indicator templates (save sets) | ⛔ | needs persistence |
-| Strategies / Pine editor | ⛔ | our analogue = Rhai/bots |
-
-## 4. Drawing tools
-| Feature | Status | Notes |
-|---|---|---|
-| Lines/rays/hline/vline, rect, fib, text, measure | ✅ | Phase 2 |
-| **21 tools** now: +parallel/flat channels, ellipse/circle, arrow/arrow-up/arrow-down, price label, callout, flag, price range | ✅ | grouped rail (cursors/lines/fib/shapes/annotation/tools) |
-| Full taxonomy (~70: pitchforks, gann, patterns, elliott, more shapes, long/short position, volume profile, notes…) | 🔷 | registry + render case each (task #5) |
-| Drag-move + endpoint edit | ✅ | move whole drawing or drag an anchor handle (`Chart.tsx`) |
-| Per-drawing floating style toolbar | ✅ | `DrawStyleBar` — color swatch, line width, delete on the selected drawing |
-| Persist drawings (per layout/symbol) | 🟡 | localStorage now → backend charts-storage |
-| Object tree (list/select/toggle drawings) | ⛔ | right panel |
-
-## 5. Alerts
-| Feature | Status | Notes |
-|---|---|---|
-| Client price alerts | 🟡 | `useAlerts` (browser only) |
-| Chart-anchored "Create alert" (price/indicator/drawing crossing) | ⛔ | needs alerts engine + backend route |
-| Alert log / notifications / fire history | ⛔ | backend |
-
-## 6. Workspace shell
-| Feature | Status | Notes |
-|---|---|---|
-| Multi-chart grid layouts (1/2/3/4…) | ⛔ | Phase 3 |
-| Save / load / manage layouts | ⛔ | backend charts-storage |
-| Quick search / command palette (Cmd+K) | ✅ | `commandRegistry` + `CommandPalette` — list built from the other registries (symbols/intervals/chart types/indicators/tools) |
-| Fullscreen | ⛔ | Tauri/browser API |
-| Snapshot / image export | ⛔ | canvas export (TV uses chart-token) |
-| Undo / redo | ⛔ | drawing+state history |
-
-## 7. Right-side panels
-| Feature | Status | Notes |
-|---|---|---|
-| Watchlist / Details | ✅ | panels |
-| Data Window (values under crosshair) | ✅ | `DataWindowPanel` (registered, right slot) — OHLCV + every active indicator's value at the crosshair |
-| Object tree | ⛔ | drawings + studies |
-| Screener | ⛔ | backend scanner analogue |
-| Calendar (economic/earnings) | ⛔ | backend |
-| News (per-symbol) | ⛔ | backend news feed |
-| Alerts panel | 🟡 | client-side |
-
-## 8. Bar Replay
-| Feature | Status | Notes |
-|---|---|---|
-| Interactive bar-by-bar replay (play/pause/step/speed) | ⛔ | client cursor over loaded bars first; backend replay stream later |
-| (We already have batch backtest *runs*) | ✅ | RunsPanel |
-
-## 9. Trading (on-chart)
-| Feature | Status | Notes |
-|---|---|---|
-| **Broker / account selection** (Trading Panel dropdown) | 🔷 | backend has `PluginKind::Broker` + `coinbase_broker.rs`; no UI selection or `GET /brokers` route. NB: top-toolbar venue = *data source*, not broker |
-| Trading Panel (bottom) — connect broker, account, balances | ⛔ | new panel |
-| Buy/Sell buttons + DOM | 🟡 | OrderPanel exists; fleet-command only |
-| Place/modify/cancel orders, positions, fills | ⛔ | backend order API |
-
-## 10. Our differentiators (keep + surface)
-| Feature | Status | Notes |
-|---|---|---|
-| Bots (list/source/hot-reload/actions) | ✅ | panels + API |
-| Runs / backtest artifacts + live SSE | ✅ | RunsPanel |
-| Jobs (verify/reconcile/backfill/backtest/sweep) | 🟡 | read-only; **wire submitJob** to launch from UI |
-| Plugins config + Secrets | ✅ | panels + API |
-| Rhai console | ✅ | panel |
-| Account / kill-switch / fleet commands | ✅ | AccountPanel |
+**Backend (`src/server`)**
+- **Routes that exist:** `/bars`, `/symbols`, `/search`, `/quote/{symbol}`,
+  `/indicators`, `/indicators/{kind}` (sma/ema), `/alerts` (definition store),
+  `/brokers`, `/bots`, `/runs`, `/jobs`, `/plugins`, `/secrets`, `/commands`,
+  `/signals`, `/events` (SSE), `/account`, `/health`, `/docs`.
+- **Known holes:**
+  - `latest_quotes` cache is **never populated** → `/quote` returns 404
+    (`http.rs` documents this; see `market-data-levels.md`). Blocks live
+    watchlist quotes, server-side alert firing, DOM.
+  - Alert **firing** is client-side only; `alerts.rs` is definitions-only by design
+    until the quote stream exists.
+  - No `/layouts` (charts-storage) routes — drawings/layouts/watchlists persist in
+    localStorage only.
+  - No L2 **book endpoint** — `MarketData::Book` streams internally
+    (Kraken/Binance/Polymarket/Kalshi) but isn't exposed to the UI.
+  - No positions/fills/balances or order-placement routes.
+  - No symbol fundamentals/session metadata; no news source.
+  - Real-time bars = 15s polling + SSE events; no true `subscribeBars`-style
+    bar/quote stream.
 
 ---
 
-## Phased delivery plan
+## Milestones
 
-**✅ Phase 1 — Chart data & indicators parity** *(done)*
-Timeframe fix; +Hollow/Heikin/Baseline; +VWAP/Bollinger/MACD/Stoch/ATR; multi-series engine.
+Two independent tracks. Frontend milestones (F*) need no backend work; backend
+milestones (B*) unblock the remaining 🔷 features. Each milestone is shippable
+on its own.
 
-**✅ Phase 2 — Drawing engine core** *(done)*
-Canvas overlay, 10 tools, flyout groups, magnet/keep/lock/hide, per-symbol persistence.
+### Track F — frontend
 
-**🟡 Phase 3 — Workspace shell** *(in progress, mostly frontend)*
-Done: **quick-search / command palette (Cmd+K)** (`commandRegistry` + `CommandPalette`);
-**Data Window panel** (`DataWindowPanel`). Remaining: multi-chart layouts + save/load;
-symbol compare; fullscreen; snapshot export; timezone menu + go-to-date; undo/redo.
+**F1. Layout document + export** *(small)*
+- Unify per-symbol drawings, indicator sets, chart type, interval, panes, and
+  panels into one named **layout document** in `lib/layouts.ts` (localStorage
+  now; schema designed to round-trip through the future `PUT /layouts`).
+- Named layouts + default layout + layout switcher in `LayoutMenu`.
+- **Screenshot export**: lightweight-charts `takeScreenshot()` composited with
+  the drawings overlay canvas → PNG download; toolbar button + palette command.
+- **Fullscreen** toggle (Tauri window API / browser fullscreen).
+- Done when: rename/save/load/delete named layouts survives restart; PNG export
+  includes drawings; layout schema documented for B3.
 
-**Phase 4 — Backend datafeed (backbone)**
-`GET /symbols` + `/search`; datafeed adapter contract; realtime stream (WS/SSE) to
-replace polling; expand server indicator registry (udwf) + wire chart to it;
-charts-storage-style persistence (drawings + layouts + templates); symbol-metadata
-route; wire `submitJob` into the UI.
+**F2. Object tree + templates** *(small-medium)*
+- **Object tree panel** (`panelRegistry` entry): hierarchical list of active
+  indicators and drawings — select, toggle visibility, lock, delete, reorder,
+  jump-to. Drives off existing `IndicatorConfig` + drawings state.
+- Per-indicator **legend rows** in `ChartLegend` (eye / settings / delete).
+- **Drawing templates**: save a tool's style as a named preset; apply on create.
+- **Indicator templates**: save/apply named indicator sets (persist in the F1
+  layout document).
+- Done when: every on-chart object is listed, togglable, and deletable from the
+  tree; templates round-trip.
 
-**🟡 Phase 5 — Drawing tools completion** *(task #5, in progress)*
-Done: **drag-move + endpoint edit** (whole-drawing translate or per-anchor drag);
-**floating style toolbar** (`DrawStyleBar` — color/width/delete); +11 tools (channels,
-shapes, arrows, annotation) for **21 total**. Remaining: pitchforks, gann, patterns,
-elliott, more shapes, positions, volume profile, notes; object tree panel.
+**F3. Indicator pack** *(mechanical; batch by family)*
+- Priority adds toward ~100: **Ichimoku Cloud, Pivot Points (std/Fib/Camarilla/
+  Woodie), ZigZag, Volume Profile/VPVR, linear-regression channel, Aroon,
+  Vortex, TRIX, KST, Elder Force Index, Chaikin Oscillator, Ease of Movement,
+  MA envelopes/ribbons, standard-error bands**.
+- Indicator settings dialog: add **style + visibility** tabs (inputs tab exists).
+- Done when: each is one `IndicatorDef`; visible in menu categories, palette,
+  data window, and object tree with zero component changes.
 
-**🟡 Phase 6 — Indicators completion** *(in progress)*
-**25 built-ins** shipped and categorized (MA/Oscillators/Trend/Volatility/Volume).
-Remaining: fill toward the full ~100; indicator settings (style/visibility); templates.
+**F4. Drawing machinery + tool packs** *(the big one — task #5)*
+- Build shared machinery **once**: N-anchor tools (3+ points), labelled anchors,
+  per-tool settings dialogs beyond `DrawStyleBar`, geometry snapping, template
+  hooks (from F2).
+- Then add packs in order, each a batch of registry entries + render cases:
+  1. **Fibonacci suite** — extension, fan, arc, time zones, channel, wedge,
+     speed-resistance fan/arc, circles.
+  2. **Pitchforks** — Andrews, Schiff, modified Schiff, inside.
+  3. **Gann** — box, square, fan, fixed.
+  4. **Patterns/Elliott** — XABCD, ABCD, head-and-shoulders, triangle,
+     three-drives, cyclic lines, Elliott impulse/correction.
+  5. **Position/projection** — long/short position (entry/stop/target, R:R),
+     forecast, bars-pattern, price/date-range variants.
+  6. **Brushes/shapes** — freehand brush, highlighter, polyline, path, arc,
+     curve, signpost.
+- Done when: pack tools appear in rail flyouts + palette + object tree; each
+  supports move/edit/style/template like existing tools.
 
-**Phase 7 — Alerts engine**
-Chart-anchored create-alert (price/indicator/drawing crossing); backend alert routes;
-fire log + notifications.
+**F5. Compare + multi-chart sync** *(medium)*
+- **Compare overlay**: fetch a second symbol's bars, render normalized (% or
+  price) series on the main pane; compare menu mirroring the indicator menu.
+- **Linked groups**: crosshair / symbol / interval sync across `ChartPane`s
+  (color-group model like TradingView).
+- Done when: 2+ symbols overlay correctly across timeframes; panes in a group
+  follow symbol/interval changes; crosshair tracks across panes.
 
-**Phase 8 — Replay & trading**
-Interactive bar replay; **broker / account selection + a bottom Trading Panel**
-(surfacing the existing Rust `PluginKind::Broker` / `coinbase_broker.rs`); on-chart
-order placement/positions (backend order API); screener / calendar / news panels.
+**F6. Price-derived chart types** *(medium)*
+- **Renko, Kagi, Point & Figure, Line Break, Range** as `chartTypeRegistry`
+  entries with client-side `toData(bars)` re-bucketing transforms + per-type
+  params (box size, reversal, ATR/traditional).
+- Server-side aggregation is a later optimization, not a blocker.
+- Done when: each renders from real bars with a params dialog; interval/range
+  bar behaves sanely for non-time axes.
 
-## Backend endpoint checklist (new work)
-- `GET /symbols`, `GET /search?query=` — catalogue + autocomplete
-- `GET /symbol/{sym}/meta` — 52w hi/lo, sector, perf (Details panel)
-- datafeed: `GET /history` semantics + `GET /events`-style **quote/bar stream**
-- `GET /indicators` expansion (RSI/MACD/BBands/ATR/VWAP/Stoch) via udwf
-- `charts-storage`: `GET/PUT /layouts`, `/layouts/{id}/sources` (drawings+studies), templates
-- `POST /alerts`, `GET /alerts`, alert fire stream
-- `GET /brokers` — connectable brokers/accounts (backend `PluginKind::Broker`), for the Trading Panel's broker selection
-- order API: `POST /orders`, `GET /positions`, `GET /fills`
-- replay: `GET /replay` bar stream (post-MVP)
-- expose existing `POST /jobs` in the UI (backfill/backtest/sweep launcher)
+### Track B — backend
+
+**B1. Quote pipeline** *(unblocks the most)*
+- Background task streaming L1 quotes (`coinbase_ws::stream_quotes` + keyless
+  feeds) into `AppState::latest_quotes`; `/quote/{symbol}` starts answering.
+- Push quotes over `/events` SSE (or a `/quotes/stream`) for the UI.
+- Wire `Watchlist` + `DetailsPanel` to live quotes.
+- Done when: `/quote/{symbol}` returns live top-of-book for subscribed symbols;
+  watchlist updates without polling `/bars`.
+
+**B2. Alert firing** *(depends: B1)*
+- Server-side evaluator: quotes vs. `alerts.rs` definitions → fire events on
+  `/events`, a fire-history log, and notifier plugins (already exist) for
+  delivery.
+- Extend conditions beyond price: indicator crossings, drawing-line crossings
+  (client computes the line's price-at-time, registers as a price alert).
+- Full alert dialog (condition/trigger/expiration/message/notifications) +
+  Alt+A quick-add from the context menu.
+- Done when: an alert fires with the app closed and shows in fire history on
+  reopen.
+
+**B3. Charts storage** *(depends: F1 schema)*
+- `GET/PUT /layouts`, `/layouts/{id}` persisting the F1 layout document
+  (drawings + studies + templates + watchlist groups), same disk-persistence
+  pattern as `alerts.rs`/`RunStore`.
+- Client sync: localStorage as offline cache, server as source of truth.
+- Done when: layouts survive across machines pointing at the same server.
+
+**B4. Book endpoint + DOM** *(independent)*
+- Expose the internal `MarketData::Book` stream over HTTP/SSE (or WS):
+  `GET /book/{symbol}` snapshot + stream.
+- **DOM panel** (`panelRegistry` entry) rendering the ladder off it.
+- Done when: DOM shows live depth for a keyless venue (Kraken/Binance).
+
+**B5. Trading surface** *(the risk-gated one — do last)*
+- `GET /brokers` exists; add **positions / fills / balances** routes, then
+  **paper order placement** (`POST /orders`) through the risk gate only.
+- UI: enable `TradingPanel` (broker/account selection, balances), order ticket
+  on-chart (Alt+Shift+B quick buy/sell), positions/fills in the account manager.
+- Live submission stays deliberately unbuilt (M6 policy in the roadmap).
+- Done when: a paper order round-trips broker-plugin → fill → position →
+  panel, with the kill-switch honored.
+
+**B6. Streaming datafeed** *(quality-of-life, after B1)*
+- True `subscribeBars` semantics: live bar updates over SSE/WS replacing the
+  15s poll; `GET /indicators/{kind}` expansion (RSI/MACD/BBands/ATR/VWAP/Stoch
+  via udwf) and wiring the chart to optionally consume server-computed series
+  (closes the client-vs-engine parity gap).
+- Done when: the current bar ticks live; a chart indicator can be flipped to
+  "server" mode and match the client computation.
+
+### Deferred (tracked, not scheduled)
+
+- **News panel** — blocked on an external keyed news source (candidate for the
+  SurrealDB/data-platform work).
+- **Sessions / extended hours shading, splits/dividends adjust, currency
+  conversion** — need a session-bearing venue / equity data.
+- **Custom study editor** — overlaps the Rhai host; revisit after B6's
+  server-indicator wiring.
+- **Custom seconds/tick/range intervals** — UI menus exist in plan; needs
+  backend aggregation support.
 
 ---
 
-## Newly discovered (deep-dive 2026-07-20)
-Full details in [`desktop-app-plan.md`](desktop-app-plan.md) §Deep-dive discovery log.
-Net-new UI to build, by phase:
-- **Phase 3:** chart **right-click context menu** (`contextMenuRegistry`); **Chart
-  Settings dialog** (tabs: Symbol/Status line/Scales/Canvas/Trading/Alerts/Events)
-  + style **templates**; symbol-search **data-type filter** (Stocks/Crypto/Forex/…);
-  interval menu **Ticks/Seconds/Ranges/custom** (UI now, backend agg later).
-- **Phase 7:** alert dialog = Condition(+compound)/Trigger/Expiration/Message/
-  Notifications; quick "Add alert" (Alt+A) from context menu.
-- **Phase 8:** **Screener** panel (presets + sector/earnings filters + column sets);
-  **Calendar** panel (Economic/Earnings/Dividends); on-chart quick **Buy/Sell/Add
-  order** (Alt+Shift+B / Shift+T); **Events markers** (splits/divs/earnings on chart).
+## Suggested order
+
+Tracks interleave; frontend never blocks on backend.
+
+| Step | Milestone | Why now |
+|---|---|---|
+| 1 | **F1** layout document + export | Small, high-value; defines the schema B3 needs |
+| 2 | **B1** quote pipeline | Deepest unblock chain (B2, watchlist, DOM ladder data) |
+| 3 | **F2** object tree + templates | Organizes what exists before F3/F4 triple the object count |
+| 4 | **F3** indicator pack | Mechanical; parallelizable with anything |
+| 5 | **B2** alert firing | Completes the alerts story end-to-end |
+| 6 | **F4** drawing machinery + packs | Largest frontend block; machinery first, then batch packs |
+| 7 | **B3** charts storage | F1 schema is proven by now |
+| 8 | **F5** compare + sync | Multi-series groundwork also helps F6 |
+| 9 | **B4** book + DOM | Independent; showcases the keyless L2 work |
+| 10 | **F6** Renko/Kagi/P&F/Line Break | Nice-to-have chart types |
+| 11 | **B6** streaming datafeed | Replace polling once quotes are proven |
+| 12 | **B5** trading surface | Risk-gated; deliberately last |
+
+## Done-means-done checklist (applies to every milestone)
+
+- Feature is a registry entry (or a new registry in the same shape), reachable
+  from the command palette and (where sensible) the context menu.
+- Renders only real data from `quant serve` — no hardcoded/sample values.
+- Persists via the layout document (F1) or a server store (B3) — no ad-hoc keys.
+- Listed in the object tree if it puts an object on the chart (post-F2).
+- Gap-analysis row in `tradingview-parity.md` flipped to ✅.

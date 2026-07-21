@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" role="img" aria-label="Method-by-method mapping from TradingView datafeed methods to quant serve routes, with planned rows for quotes, depth, and marks.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.tag{fill:#d8ab52}.foot{fill:#5a6472}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="560"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 02 DATAFEED · API MAPPING</text>
+  <text class="title" x="40" y="70">TV method → quant serve route</text>
+  <text class="lead" x="40" y="92">Left: what the TV chart calls. Right: the route / hook that answers it today, or the milestone that will.</text>
+
+  <!-- row 1: onReady -->
+  <rect class="comp" x="60" y="116" width="250" height="40" rx="5"/>
+  <text class="mono" x="74" y="140">onReady</text>
+  <rect class="store" x="520" y="116" width="420" height="40" rx="5"/>
+  <text class="sub" x="534" y="140">client static config — lib/chartConfig.ts + /symbols timeframes</text>
+  <path class="arrow" d="M310 136 L520 136"/>
+
+  <!-- row 2: searchSymbols -->
+  <rect class="comp" x="60" y="166" width="250" height="40" rx="5"/>
+  <text class="mono" x="74" y="190">searchSymbols</text>
+  <rect class="api" x="520" y="166" width="420" height="40" rx="5"/>
+  <text class="mono" x="534" y="190">GET /search?query=&amp;venue=</text>
+  <text class="sub" x="770" y="190">prefix-ranked, cap 50</text>
+  <path class="arrow" d="M310 186 L520 186"/>
+
+  <!-- row 3: resolveSymbol -->
+  <rect class="comp" x="60" y="216" width="250" height="40" rx="5"/>
+  <text class="mono" x="74" y="240">resolveSymbol</text>
+  <rect class="api" x="520" y="216" width="420" height="40" rx="5"/>
+  <text class="mono" x="534" y="240">GET /symbols</text>
+  <text class="sub" x="660" y="240">thin SymbolEntry — enrich (symbology.md)</text>
+  <path class="arrow" d="M310 236 L520 236"/>
+
+  <!-- row 4: getBars -->
+  <rect class="comp" x="60" y="266" width="250" height="40" rx="5"/>
+  <text class="mono" x="74" y="290">getBars</text>
+  <rect class="api" x="520" y="266" width="420" height="40" rx="5"/>
+  <text class="mono" x="534" y="290">GET /bars?symbol&amp;tf&amp;venue&amp;from&amp;to</text>
+  <path class="arrow" d="M310 286 L520 286"/>
+
+  <!-- row 5: subscribeBars -->
+  <rect class="comp" x="60" y="316" width="250" height="40" rx="5"/>
+  <text class="mono" x="74" y="340">subscribeBars / unsubscribeBars</text>
+  <rect class="api" x="520" y="316" width="200" height="40" rx="5"/>
+  <text class="sub" x="534" y="334">15s usePolling /bars</text>
+  <text class="sub" x="534" y="348">+ /events SSE pings</text>
+  <rect class="planned" x="732" y="316" width="208" height="40" rx="5"/>
+  <text class="tag" x="744" y="330">PLANNED · B6</text>
+  <text class="sub" x="744" y="348">true live bar stream</text>
+  <path class="arrow" d="M310 336 L520 336"/>
+
+  <!-- row 6: getQuotes -->
+  <rect class="comp" x="60" y="366" width="250" height="40" rx="5"/>
+  <text class="mono" x="74" y="390">getQuotes / subscribeQuotes</text>
+  <rect class="planned" x="520" y="366" width="420" height="40" rx="5"/>
+  <text class="tag" x="534" y="380">PLANNED · B1</text>
+  <text class="sub" x="534" y="396">GET /quote/{symbol} 404s — latest_quotes never fed (http.rs:48-55)</text>
+  <path class="arrow" d="M310 386 L520 386"/>
+
+  <!-- row 7: subscribeDepth -->
+  <rect class="comp" x="60" y="416" width="250" height="40" rx="5"/>
+  <text class="mono" x="74" y="440">subscribeDepth</text>
+  <rect class="planned" x="520" y="416" width="420" height="40" rx="5"/>
+  <text class="tag" x="534" y="430">PLANNED · B4</text>
+  <text class="sub" x="534" y="446">MarketData::Book streams exist (Kraken/Binance/Polymarket/Kalshi) — no route</text>
+  <path class="arrow" d="M310 436 L520 436"/>
+
+  <!-- row 8: marks / server time -->
+  <rect class="comp" x="60" y="466" width="250" height="40" rx="5"/>
+  <text class="mono" x="74" y="490">getMarks / getServerTime</text>
+  <rect class="planned" x="520" y="466" width="420" height="40" rx="5"/>
+  <text class="tag" x="534" y="480">PLANNED</text>
+  <text class="sub" x="534" y="496">events markers (halts/listings; corporate actions ext-blocked) · server clock</text>
+  <path class="arrow" d="M310 486 L520 486"/>
+
+  <text class="foot" x="40" y="534">Solid = answered today by quant serve (src/server/http.rs) via QuantClient; dashed = milestone-tagged gap. UDF analogue: this REST surface.</text>
+</svg>

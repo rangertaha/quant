@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" role="img" aria-label="Scales anatomy: chart pane with price scale mode toggles (log and percent shipped, indexed and adjustment planned), time scale with planned go-to-date dialog and timezone menu, and planned session shading.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="520"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 03 CHART · SCALES</text>
+  <text class="title" x="40" y="70">Price scale, time scale, time zones</text>
+  <text class="lead" x="40" y="92">Log/percent already ship via ChartSettings → PriceScaleMode; indexed mode, scale menu, go-to-date and timezone are the gap.</text>
+
+  <!-- frame -->
+  <rect class="band" x="40" y="110" width="920" height="360" rx="8"/>
+
+  <!-- chart pane -->
+  <rect class="comp" x="52" y="122" width="600" height="230" rx="5"/>
+  <text class="name" x="64" y="144">Chart.tsx — main pane</text>
+  <path d="M70 320 L140 280 L210 300 L280 245 L350 270 L420 220 L490 250 L560 200 L640 225" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+  <!-- session shading (planned) -->
+  <rect class="planned" x="440" y="156" width="90" height="186" rx="4"/>
+  <text class="tag" x="448" y="170">PLANNED</text>
+  <text class="sub" x="463" y="250" transform="rotate(-90 463 250)">session shading ⛔ext</text>
+
+  <!-- price scale strip -->
+  <rect class="store" x="660" y="122" width="46" height="230" rx="4"/>
+  <text class="sub" x="683" y="290" transform="rotate(-90 683 290)">price scale · right-click ▸</text>
+
+  <!-- mode toggles -->
+  <text class="name" x="730" y="140">Scale modes</text>
+  <rect class="store" x="730" y="150" width="216" height="26" rx="4"/>
+  <text class="sub" x="740" y="167">Normal ✅ · default</text>
+  <rect class="store" x="730" y="182" width="216" height="26" rx="4"/>
+  <text class="sub" x="740" y="199">Log ✅ · PriceScaleMode.Logarithmic</text>
+  <rect class="store" x="730" y="214" width="216" height="26" rx="4"/>
+  <text class="sub" x="740" y="231">Percent ✅ · PriceScaleMode.Percentage</text>
+  <rect class="planned" x="730" y="246" width="216" height="26" rx="4"/>
+  <text class="tag" x="740" y="257">PLANNED</text>
+  <text class="sub" x="740" y="268">Indexed-to-100 · one union arm</text>
+  <rect class="planned" x="730" y="278" width="216" height="34" rx="4"/>
+  <text class="tag" x="740" y="290">PLANNED</text>
+  <text class="sub" x="740" y="301">adj: splits / dividends — backend</text>
+  <text class="sub" x="740" y="311">adj= param on GET /bars</text>
+  <rect class="comp" x="730" y="318" width="216" height="34" rx="4"/>
+  <text class="sub" x="740" y="332">ChartSettingsModal ✅ + planned</text>
+  <text class="sub" x="740" y="344">price-scale context-menu section</text>
+  <path d="M730 163 L710 163" stroke="#7ba7d4" stroke-width="1.5"/><polygon points="710,158 700,163 710,168" fill="#7ba7d4"/>
+
+  <!-- time scale -->
+  <rect class="store" x="52" y="360" width="654" height="22" rx="4"/>
+  <text class="sub" x="60" y="375">time scale · 09:00 · 12:00 · Jul 21 · rendered in AppConfig.timezone</text>
+
+  <!-- go-to-date dialog (planned) -->
+  <rect class="planned" x="52" y="398" width="300" height="60" rx="5"/>
+  <text class="tag" x="64" y="414">PLANNED</text>
+  <text class="name" x="64" y="432">Go to date… (Alt+G)</text>
+  <text class="sub" x="64" y="448">GoToDateDialog → timeScale().setVisibleRange()</text>
+  <path d="M200 398 L200 386" stroke="#c79436" stroke-width="1.5" stroke-dasharray="5 4"/><polygon points="195,386 200,378 205,386" fill="#c79436"/>
+
+  <!-- timezone menu (planned) -->
+  <rect class="planned" x="372" y="398" width="300" height="60" rx="5"/>
+  <text class="tag" x="384" y="414">PLANNED</text>
+  <text class="name" x="384" y="432">Timezone menu · UTC ▾</text>
+  <text class="sub" x="384" y="448">TimezoneMenu + lib/timezones.ts → Intl formatters</text>
+  <path d="M520 398 L520 386" stroke="#c79436" stroke-width="1.5" stroke-dasharray="5 4"/><polygon points="515,386 520,378 525,386" fill="#c79436"/>
+
+  <!-- settings store -->
+  <rect class="store" x="692" y="398" width="254" height="60" rx="5"/>
+  <text class="name" x="704" y="420">ChartSettings / AppConfig</text>
+  <text class="sub" x="704" y="438">scaleMode · precision · grid ✅</text>
+  <text class="sub" x="704" y="452">timezone (planned, 01-widget)</text>
+
+  <text class="foot" x="40" y="496">Solid = shipped (Normal/Log/Percent via ChartSettingsModal → Chart.tsx); dashed = planned (indexed mode, scale menu, go-to-date, timezone, adj, sessions). See 03-chart/scales.md.</text>
+</svg>

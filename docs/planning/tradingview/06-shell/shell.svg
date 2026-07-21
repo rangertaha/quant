@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" role="img" aria-label="Shell wireframe: top toolbar, multi-pane chart grid, right widget bar with watchlist, details and news, bottom strip.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="560"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 06 SHELL</text>
+  <text class="title" x="40" y="70">Toolbars, widget bar, multi-chart layouts</text>
+  <text class="lead" x="40" y="92">The chrome around the chart: top toolbar, right widget bar, bottom strip, and the linked multi-pane grid.</text>
+
+  <!-- window frame -->
+  <rect class="band" x="40" y="110" width="920" height="400" rx="8"/>
+
+  <!-- top toolbar -->
+  <rect class="api" x="52" y="122" width="896" height="36" rx="5"/>
+  <text class="name" x="64" y="145">TopToolbar</text>
+  <text class="sub" x="164" y="145">symbol · interval · chart type · indicators · layout · settings</text>
+  <rect class="planned" x="560" y="128" width="290" height="24" rx="4"/>
+  <text class="tag" x="568" y="139">PLANNED</text>
+  <text class="sub" x="568" y="149">compare · snapshot · fullscreen · custom buttons</text>
+  <text class="sub" x="862" y="145">⌘K palette</text>
+
+  <!-- multi-pane chart grid (2x2) -->
+  <rect class="comp" x="52" y="166" width="342" height="140" rx="5"/>
+  <text class="name" x="64" y="186">Pane · BTC-USD 1h</text>
+  <path d="M64 290 L110 250 L150 270 L210 225 L270 250 L330 210 L382 235" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+  <rect class="comp" x="402" y="166" width="342" height="140" rx="5"/>
+  <text class="name" x="414" y="186">Pane · ETH-USD 1h</text>
+  <path d="M414 285 L470 245 L520 268 L580 220 L640 248 L700 208 L732 228" fill="none" stroke="#7ba7d4" stroke-width="2"/>
+  <rect class="comp" x="52" y="314" width="342" height="142" rx="5"/>
+  <text class="name" x="64" y="334">Pane · BTC-USD 4h</text>
+  <rect class="comp" x="402" y="314" width="342" height="142" rx="5"/>
+  <text class="name" x="414" y="334">Pane · SOL-USD 15m</text>
+  <rect class="planned" x="452" y="404" width="240" height="40" rx="4"/>
+  <text class="tag" x="460" y="418">PLANNED · F5</text>
+  <text class="sub" x="460" y="432">linked groups: crosshair · symbol · interval</text>
+
+  <!-- right widget bar -->
+  <rect class="comp" x="752" y="166" width="196" height="290" rx="5"/>
+  <text class="name" x="764" y="186">RightRail (widget bar)</text>
+  <rect class="store" x="764" y="198" width="172" height="76" rx="4"/>
+  <text class="name" x="772" y="216">Watchlist</text>
+  <text class="sub" x="772" y="232">client quotes → B1 live</text>
+  <text class="sub" x="772" y="246">flags · columns · sort</text>
+  <rect class="store" x="764" y="282" width="172" height="72" rx="4"/>
+  <text class="name" x="772" y="300">Details</text>
+  <text class="sub" x="772" y="316">bar aggregates → /symbol/{sym}/meta</text>
+  <rect class="planned" x="764" y="362" width="172" height="52" rx="4"/>
+  <text class="tag" x="772" y="376">PLANNED · EXT</text>
+  <text class="sub" x="772" y="390">News — dimmed placeholder,</text>
+  <text class="sub" x="772" y="404">blocked on keyed source</text>
+
+  <!-- bottom strip -->
+  <rect class="comp" x="52" y="464" width="896" height="36" rx="5"/>
+  <text class="name" x="64" y="487">Bottom</text>
+  <text class="sub" x="130" y="487">Tabs (Bots · Runs · Jobs · Rhai · Trading) · RangeBar (1D…All) · ReplayBar</text>
+
+  <text class="foot" x="40" y="534">Shell chrome around the chart canvas; solid = built, dashed = planned. Details per file in 06-shell/. Persistence via 07-storage.</text>
+</svg>

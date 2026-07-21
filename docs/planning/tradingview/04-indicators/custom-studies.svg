@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 440" role="img" aria-label="Compute paths flow: bars from quant serve feed client compute, server udwf engine, or Rhai custom studies; all emit NamedSeries rendered by the chart.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.tag{fill:#d8ab52}.foot{fill:#5a6472}
+      }
+      .flow{stroke:#7ba7d4;stroke-width:2;fill:none}
+      .flowhead{fill:#7ba7d4}
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="440"/>
+  <text class="eyebrow" x="40" y="42">TRADINGVIEW PARITY · 04 INDICATORS</text>
+  <text class="title" x="40" y="70">Three compute paths, one series shape</text>
+  <text class="lead" x="40" y="92">IndicatorDef.source picks the path; everything downstream of NamedSeries[] is identical.</text>
+
+  <rect class="band" x="40" y="110" width="920" height="270" rx="8"/>
+
+  <!-- bars source -->
+  <rect class="store" x="60" y="206" width="180" height="78" rx="5"/>
+  <text class="name" x="74" y="230">Bars</text>
+  <text class="sub" x="74" y="248">GET /bars · quant serve</text>
+  <text class="sub" x="74" y="264">real OHLCV only</text>
+
+  <!-- fan-out arrows -->
+  <path class="flow" d="M240 245 C290 245 290 166 332 166"/>
+  <polygon class="flowhead" points="332,161 342,166 332,171"/>
+  <path class="flow" d="M240 245 L332 245"/>
+  <polygon class="flowhead" points="332,240 342,245 332,250"/>
+  <path class="flow" d="M240 245 C290 245 290 324 332 324"/>
+  <polygon class="flowhead" points="332,319 342,324 332,329"/>
+
+  <!-- client compute -->
+  <rect class="comp" x="344" y="134" width="300" height="64" rx="5"/>
+  <text class="name" x="358" y="156">Client compute ✅</text>
+  <text class="sub" x="358" y="172">indicatorRegistry compute(bars, params)</text>
+  <text class="sub" x="358" y="186">25 built-ins · display-only today</text>
+
+  <!-- server engine -->
+  <rect class="api" x="344" y="213" width="300" height="64" rx="5"/>
+  <text class="name" x="358" y="235">Server engine 🟡</text>
+  <text class="sub" x="358" y="251">GET /indicators/{kind} · DataFusion udwf</text>
+  <text class="sub" x="358" y="265">sma/ema now · +RSI MACD BB ATR VWAP Stoch</text>
+  <text class="tag" x="586" y="235">EXPAND · B6</text>
+
+  <!-- rhai -->
+  <rect class="planned" x="344" y="292" width="300" height="64" rx="5"/>
+  <text class="tag" x="358" y="308">PLANNED · AFTER B6</text>
+  <text class="name" x="358" y="326">Rhai custom studies</text>
+  <text class="sub" x="358" y="342">indicator_meta() + sandboxed eval → same route shape</text>
+
+  <!-- fan-in arrows -->
+  <path class="flow" d="M644 166 C690 166 690 232 706 232"/>
+  <polygon class="flowhead" points="706,227 716,232 706,237"/>
+  <path class="flow" d="M644 245 L706 245"/>
+  <polygon class="flowhead" points="706,240 716,245 706,250"/>
+  <path class="flow" d="M644 324 C690 324 690 258 706 258"/>
+  <polygon class="flowhead" points="706,253 716,258 706,263"/>
+
+  <!-- named series -->
+  <rect class="store" x="718" y="206" width="120" height="78" rx="5"/>
+  <text class="name" x="730" y="230">NamedSeries[]</text>
+  <text class="sub" x="730" y="248">keyed lines,</text>
+  <text class="sub" x="730" y="262">bar-aligned</text>
+
+  <!-- to chart -->
+  <path class="flow" d="M838 245 L868 245"/>
+  <polygon class="flowhead" points="868,240 878,245 868,250"/>
+  <rect class="comp" x="880" y="206" width="68" height="78" rx="5"/>
+  <text class="name" x="890" y="230">Chart</text>
+  <text class="sub" x="890" y="248">overlay |</text>
+  <text class="sub" x="890" y="262">lower</text>
+
+  <text class="sub" x="60" y="368">Parity toggle (dev): render client + server for one def, report max deviation — bots already trade on the engine's values.</text>
+
+  <text class="foot" x="40" y="416">source: 'client' | 'server' on IndicatorDef selects the path; Rhai studies arrive as generated defs with source:'server'. See custom-studies.md.</text>
+</svg>
