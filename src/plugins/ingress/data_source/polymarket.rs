@@ -98,9 +98,10 @@ impl DataSource for Polymarket {
         &[Timeframe::M1, Timeframe::H1, Timeframe::D1]
     }
 
-    /// None yet: live book streaming (websocket) is a later step.
+    /// L1 + L2: the public CLOB market websocket streams a live order book (see
+    /// [`super::polymarket_ws`]), from which top-of-book (L1) collapses.
     fn supported_levels(&self) -> &'static [MarketDataLevel] {
-        &[]
+        &[MarketDataLevel::L1, MarketDataLevel::L2]
     }
 
     /// Fetch the probability series for `symbol` over `range`.
@@ -158,7 +159,7 @@ impl DataSource for Polymarket {
 /// The token_id is everything after the first `-` (token_ids are long decimal
 /// strings and never contain a `-`). A symbol with no `-` or an empty token part
 /// is [`Error::VenueUnavailable`], naming the expected form.
-fn token_id(symbol: &Symbol) -> Result<&str> {
+pub(super) fn token_id(symbol: &Symbol) -> Result<&str> {
     match symbol.as_str().split_once('-') {
         Some((_, token)) if !token.is_empty() => Ok(token),
         _ => Err(Error::VenueUnavailable(format!(

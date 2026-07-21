@@ -11,6 +11,7 @@ pub mod kraken;
 pub mod massive;
 pub mod massive_ws;
 pub mod polymarket;
+pub mod polymarket_ws;
 pub mod source;
 pub use binance::Binance;
 pub use coinbase::Coinbase;
@@ -57,12 +58,16 @@ pub async fn stream_quotes(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Quote
 
 /// Stream a venue's live **order book** (L2) as [`MarketData::Book`] snapshots.
 /// Kalshi is wired (authenticated — credentials come from the environment, see
-/// [`kalshi_auth::KalshiCreds::from_env`]); other venues refuse.
+/// [`kalshi_auth::KalshiCreds::from_env`]); Polymarket is wired keyless (its CLOB
+/// market websocket is public); other venues refuse.
 pub async fn stream_book(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Result<()> {
     match venue {
         Venue::Kalshi => {
             let creds = kalshi_auth::KalshiCreds::from_env()?;
             kalshi_ws::stream_book(symbol, &creds, tx).await
+        }
+        Venue::PolymarketUs | Venue::PolymarketIntl => {
+            polymarket_ws::stream_book(symbol, tx).await
         }
         other => Err(Error::VenueUnavailable(format!(
             "{other} has no live order-book feed"
@@ -144,18 +149,18 @@ mod tests {
         }
     }
 
-    // -- stream_book: only Kalshi is wired ------------------------------------
+    // -- stream_book: Kalshi and Polymarket are wired -------------------------
 
-    /// Every venue except Kalshi refuses the order-book feed, naming itself.
+    /// Every venue except the wired book feeds (Kalshi, Polymarket) refuses the
+    /// order-book feed, naming itself. Polymarket is excluded here because its
+    /// keyless book feed is now wired — proven by `polymarket_ws`'s own tests.
     #[tokio::test]
-    async fn stream_book_refuses_every_venue_but_kalshi() {
+    async fn stream_book_refuses_every_unwired_venue() {
         for v in [
             Venue::Coinbase,
             Venue::Kraken,
             Venue::Binance,
             Venue::Massive,
-            Venue::PolymarketUs,
-            Venue::PolymarketIntl,
         ] {
             let (tx, _rx) = mpsc::channel(1);
             let err = stream_book(v, &sym(), tx).await.unwrap_err();
