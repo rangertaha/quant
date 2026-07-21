@@ -1,12 +1,14 @@
 //! Top-level configuration: `config.toml`.
 //!
 //! One file for the process-level surfaces. **Consumed today:** `[storage]` (the
-//! object-store backend) — **but only by `quant serve`**; the CLI catalogue
-//! commands (`backfill`, `test`, `paper`, `bars`) still read and write the LOCAL
-//! data dir regardless of `[storage]` (`Catalog::new` is hard-wired to
-//! `LocalFileSystem`). So a cloud backend configured for `serve` while `backfill`
-//! writes local is split-brained — routing the CLI through `Catalog::with_storage`
-//! is a tracked follow-up. Also consumed: `[observability]` (logging + metrics).
+//! object-store backend) — **but only by `serve`'s HTTP read/query path**
+//! (`Catalog::with_storage`). Every catalogue *write* still goes to the LOCAL
+//! data dir via `Catalog::new` (hard-wired `LocalFileSystem`): the CLI commands
+//! (`backfill`/`test`/`paper`/`bars`) AND `serve`'s own background jobs
+//! (`backfill`/`verify`/`reconcile` in `server/jobs/data.rs`). So a cloud backend
+//! is split-brained — writes land local while serve's reads look at the cloud
+//! store (empty). Routing all catalogue access through `Catalog::with_storage` is
+//! a tracked follow-up. Also consumed: `[observability]` (logging + metrics).
 //! `[data].dir`, `[state]`, and `[account]` are parsed and validated but **not yet wired** —
 //! reserved for their phases (the data dir is currently resolved from the
 //! `--data-dir` flag / `QUANT_DATA_DIR`, not this file). The plugin `conf.d`

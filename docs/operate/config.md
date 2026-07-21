@@ -161,10 +161,11 @@ backend = "sqlite"         # "sqlite" | "postgres"
 
 [storage]
 # Where the Parquet catalogue and plugin blobs live. Default: local, rooted at
-# the data dir. NOTE: honored by `quant serve` only — the CLI catalogue commands
-# (backfill / test / paper / bars) currently read+write the LOCAL data dir
-# regardless of this setting, so a cloud backend + CLI backfill is split-brained
-# (routing the CLI through the configured backend is a tracked follow-up).
+# the data dir. NOTE: honored by `serve`'s HTTP read/query path ONLY. Every
+# catalogue WRITE goes to the local data dir regardless of this setting — the CLI
+# commands (backfill/test/paper/bars) AND serve's own backfill/verify/reconcile
+# jobs. So a cloud backend is split-brained: writes land local, serve's reads look
+# at the cloud store (routing all writes through the backend is a tracked follow-up).
 backend = "local"          # "local" | "s3" | "gcs"
 # path = "/var/lib/quant"  # local only; defaults to the data dir
 
