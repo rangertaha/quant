@@ -319,6 +319,7 @@ export function hma(bars: Bar[], period: number): LinePoint[] {
 
 /** Momentum: close minus the close `period` bars ago. */
 export function momentum(bars: Bar[], period: number): LinePoint[] {
+  period = safePeriod(period)
   const out: LinePoint[] = []
   for (let i = period; i < bars.length; i++) {
     out.push({ time: bars[i].time, value: bars[i].close - bars[i - period].close })
@@ -328,6 +329,7 @@ export function momentum(bars: Bar[], period: number): LinePoint[] {
 
 /** Rate of change: percentage change of close over `period` bars. */
 export function roc(bars: Bar[], period: number): LinePoint[] {
+  period = safePeriod(period)
   const out: LinePoint[] = []
   for (let i = period; i < bars.length; i++) {
     const base = bars[i - period].close

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 
-import { bollinger, stochastic, cci, williamsR, donchian, stdev } from './indicators'
+import { bollinger, stochastic, cci, williamsR, donchian, stdev, momentum, roc } from './indicators'
 import type { Bar } from '../types'
 
 const bars: Bar[] = Array.from({ length: 30 }, (_, i) => ({
@@ -31,6 +31,12 @@ describe('indicators tolerate an invalid period without throwing', () => {
       expect(() => williamsR(bars, p)).not.toThrow()
       expect(() => stdev(bars, p)).not.toThrow()
       expect(() => donchian(bars, p)).not.toThrow()
+    }
+  })
+  it('momentum / roc (a NEGATIVE period indexes bars[i-period] out of range)', () => {
+    for (const p of bad) {
+      expect(() => momentum(bars, p)).not.toThrow()
+      expect(() => roc(bars, p)).not.toThrow()
     }
   })
 
