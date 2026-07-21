@@ -183,4 +183,54 @@ mod tests {
             assert!(q.sql(&sql).await.is_ok(), "{expr} should be callable");
         }
     }
+
+    /// A period literal from user SQL must never reach `VecDeque::with_capacity`
+    /// unbounded: a huge value would abort the process via a failed allocation,
+    /// and a negative one would wrap past `usize::MAX.max(1)` into a
+    /// `capacity overflow` panic. `partition_evaluator` rejects anything outside
+    /// `1..=MAX_INDICATOR_PERIOD` as a clean plan error instead.
+    #[tokio::test]
+    async fn an_out_of_range_sql_period_is_a_clean_error_not_a_panic() {
+        use crate::data::indicators::MAX_INDICATOR_PERIOD;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::new(dir.path());
+        cat.write(&bars(50)).await.unwrap();
+        let q = Query::open(
+            &cat,
+            Venue::Coinbase,
+            &Symbol::new("BTC-USD").unwrap(),
+            Timeframe::H1,
+        )
+        .await
+        .unwrap();
+
+        let run = |period: String| {
+            let q = &q;
+            async move {
+                let sql = format!(
+                    "SELECT sma(close, {period}) OVER (ORDER BY ts_open) AS s FROM bars"
+                );
+                match q.sql(&sql).await {
+                    Ok(df) => df.collect().await.map(|_| ()).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+
+        // Just over the cap and absurdly large: both must error, not abort.
+        assert!(
+            run(format!("{}", MAX_INDICATOR_PERIOD + 1)).await.is_err(),
+            "one past the cap must be rejected"
+        );
+        assert!(run("5000000000".into()).await.is_err(), "a giant period must be rejected");
+        // At the cap is still allowed.
+        assert!(
+            run(format!("{MAX_INDICATOR_PERIOD}")).await.is_ok(),
+            "exactly the cap is allowed"
+        );
+        // A negative literal must not panic (it either errors or folds to the
+        // default, but never wraps into a capacity-overflow abort).
+        let _ = run("-1".into()).await;
+    }
 }

@@ -92,10 +92,10 @@ fn build_config(params: &Value) -> BacktestConfig {
 
 /// Construct the built-in strategy, refusing the periods it would panic on.
 ///
-/// Upper bound for any user-supplied indicator period. A period backs a
-/// `VecDeque::with_capacity(period)`, so an unbounded value is a process-abort
-/// via failed allocation. No real strategy needs a 100k-bar window.
-const MAX_INDICATOR_PERIOD: usize = 100_000;
+/// The shared upper bound for any user-supplied indicator period — see
+/// [`crate::data::indicators::MAX_INDICATOR_PERIOD`]. The same clamp guards the
+/// HTTP `/indicators` route and the SQL UDWFs.
+use crate::data::indicators::MAX_INDICATOR_PERIOD;
 
 /// `SmaCross::new` asserts `fast < slow`. A job runs on a spawned task, so an
 /// assertion there is an un-catchable panic that would strand the record in

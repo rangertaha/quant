@@ -131,6 +131,7 @@ hand-coded at each call site. Adding a code means declaring its policy once.
 | `VALIDATION.UNKNOWN_INSTRUMENT` | Instrument not offered by the venue |
 | `VALIDATION.UNSUPPORTED_TIMEFRAME` | Venue capability mismatch |
 | `VALIDATION.UNKNOWN_INDICATOR` | `GET /indicators/{kind}` named an indicator the engine has no builder for |
+| `VALIDATION.INVALID_PERIOD` | Indicator period out of range (`1 ..= 100000`); an unbounded value would abort the process via a giant allocation |
 | `VALIDATION.UNKNOWN_SIGNAL` | Subscribed signal not registered |
 | `VALIDATION.INSUFFICIENT_HISTORY` | Not enough data to backtest |
 | `VALIDATION.CYCLE_DETECTED` | Publish/subscribe graph is cyclic |

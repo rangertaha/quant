@@ -17,7 +17,7 @@ use datafusion::common::Result as DFResult;
 use datafusion::logical_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion::logical_expr::{PartitionEvaluator, Signature, Volatility, WindowUDFImpl};
 
-use crate::data::indicators::Indicator;
+use crate::data::indicators::{Indicator, MAX_INDICATOR_PERIOD};
 
 /// Wraps any [`Indicator`] as a DataFusion window function.
 ///
@@ -84,19 +84,34 @@ impl WindowUDFImpl for IncrementalUdwf {
         &self,
         args: PartitionEvaluatorArgs,
     ) -> DFResult<Box<dyn PartitionEvaluator>> {
-        // The period arrives as a literal in the second argument.
-        let period = args
+        // The period arrives as a signed Int64 literal in the second argument; a
+        // missing/non-int literal falls back to the default 14.
+        let raw = args
             .input_exprs()
             .get(1)
             .and_then(|e| e.downcast_ref::<datafusion::physical_expr::expressions::Literal>())
             .and_then(|lit| match lit.value() {
-                datafusion::common::ScalarValue::Int64(Some(n)) => Some(*n as usize),
+                datafusion::common::ScalarValue::Int64(Some(n)) => Some(*n),
                 _ => None,
-            })
-            .unwrap_or(14);
+            });
+
+        // Validate BEFORE the `as usize` cast. A negative literal (`sma(close, -1)`)
+        // would wrap to `usize::MAX` and a huge positive would ask for a giant
+        // `VecDeque::with_capacity` — both a `capacity overflow` panic / allocation
+        // abort. Reject anything outside `[1, MAX_INDICATOR_PERIOD]` as a clean SQL
+        // plan error instead. (Same bound as the HTTP route and backtest job.)
+        let period = match raw {
+            None => 14,
+            Some(n) if (1..=MAX_INDICATOR_PERIOD as i64).contains(&n) => n as usize,
+            Some(n) => {
+                return Err(datafusion::common::DataFusionError::Plan(format!(
+                    "indicator period must be between 1 and {MAX_INDICATOR_PERIOD} (got {n})"
+                )));
+            }
+        };
 
         Ok(Box::new(IncrementalEvaluator {
-            indicator: (self.build)(period.max(1)),
+            indicator: (self.build)(period),
         }))
     }
 

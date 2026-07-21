@@ -14,6 +14,17 @@ pub trait Indicator: Send {
     fn is_converged(&self) -> bool;
 }
 
+/// Upper bound for any user-supplied indicator period.
+///
+/// A period backs a `VecDeque::with_capacity(period)` in the constructors below,
+/// so an unbounded value asks for a giant allocation up front — a `slow: 4e9`
+/// requests ~32 GB, and an allocation failure is a hard `abort()` (uncatchable)
+/// that takes the whole process down. Every entry point that turns
+/// caller-controlled input into a period MUST clamp/reject against this bound
+/// (the HTTP `/indicators` route, the SQL UDWFs, and the backtest job all do).
+/// No real strategy needs a 100k-bar window.
+pub const MAX_INDICATOR_PERIOD: usize = 100_000;
+
 /// Simple moving average.
 #[derive(Debug, Clone)]
 pub struct Sma {

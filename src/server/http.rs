@@ -557,6 +557,21 @@ async fn compute_indicator(
     let symbol = crate::core::Symbol::new(&q.symbol).map_err(bad_request)?;
     let tf: crate::core::Timeframe = q.tf.parse().map_err(bad_request)?;
     let venue: crate::core::Venue = q.venue.parse().map_err(bad_request)?;
+    // Bound the period BEFORE it reaches `VecDeque::with_capacity(period)`: this
+    // route is a public read, so an unbounded `?period=4000000000` would ask for
+    // a ~32 GB allocation whose failure is an uncatchable `abort()` — an
+    // unauthenticated remote DoS. Same clamp as the backtest job and the UDWFs.
+    if q.period > crate::data::indicators::MAX_INDICATOR_PERIOD {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            code: "VALIDATION.INVALID_PERIOD",
+            message: format!(
+                "period must be <= {} (got {})",
+                crate::data::indicators::MAX_INDICATOR_PERIOD,
+                q.period
+            ),
+        });
+    }
     let period = q.period.max(1);
 
     // Resolve the builder from the shared registry; an unknown kind is a 404.
@@ -2175,6 +2190,30 @@ mod tests {
         .expect_err("unknown kind");
         assert_eq!(err.status, StatusCode::NOT_FOUND);
         assert_eq!(err.code, "VALIDATION.UNKNOWN_INDICATOR");
+    }
+
+    /// A period past the cap is a clean 400, not a giant `VecDeque::with_capacity`
+    /// allocation-abort. This route is a public read, so the bound must be checked
+    /// before the period reaches any indicator constructor.
+    #[tokio::test]
+    async fn an_out_of_range_indicator_period_is_400_not_an_allocation_abort() {
+        let err = compute_indicator(
+            State(state()),
+            Path("sma".into()),
+            Query(IndicatorQuery {
+                symbol: "BTC-USD".into(),
+                tf: "1h".into(),
+                venue: "coinbase".into(),
+                period: crate::data::indicators::MAX_INDICATOR_PERIOD + 1,
+                from: None,
+                to: None,
+                limit: None,
+            }),
+        )
+        .await
+        .expect_err("period past the cap");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "VALIDATION.INVALID_PERIOD");
     }
 
     #[tokio::test]
