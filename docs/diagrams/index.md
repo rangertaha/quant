@@ -140,3 +140,18 @@ The websocket path: dispatch by venue → connect/(auth)/subscribe/parse → an
 `mpsc` channel → the consumer that aggregates or maintains the book.
 
 ![Live websocket feeds](15-ws-feeds.svg)
+
+### 16 · Process pipeline — a bar becomes an order
+
+The decision components: bots emit a target, the allocator scales it to a
+sleeve, the sizer converts it, and one risk gate decides — the only path to a
+broker. Portfolio, clock, and supervisor are the state it reads.
+
+![Process pipeline](16-process-pipeline.svg)
+
+### 17 · Broker port — one router, many brokers
+
+The egress broker path: a router picks a broker by venue; the client order id is
+logged before dispatch, so a crash mid-flight is recoverable.
+
+![Broker port](17-broker-port.svg)

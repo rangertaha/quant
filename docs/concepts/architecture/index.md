@@ -13,6 +13,9 @@
 - [Backtest / paper / live parity](parity.md) — one core, three modes
 - [Plugin ports](ports.md) — the edges: brokers, data sources, registration
 - [Ingress — the components](ingress.md) — the DataSource/SignalSource ports, venue adapters, live feeds, the Kalshi book (block zoom, level 2)
+- [Process — the components](process.md) — bots · allocator · sizer · risk gate · portfolio · supervisor (block zoom, level 2)
+- [Egress — the components](egress.md) — the Broker/Notifier ports, router, brokers, notifiers, alerts (block zoom, level 2)
+- [Stores — the components](stores.md) — Market Data · Analysis (planned) · Orders event store (block zoom, level 2)
 - [Core types & crash-only recovery](recovery.md) — data and recovery
 - [Layout](layout.md) — where code lives, and what may import what
 - [DDD naming & layering conventions](ddd-conventions.md) — the current→DDD vocabulary mapping (convention only)

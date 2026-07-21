@@ -33,12 +33,12 @@ to its components.
 |---|---|---|---|
 | **API** | one façade over every stage — REST · Sockets · NATS | [00](diagrams/00-architecture.svg) | [interfaces/api](interfaces/api/) |
 | **Ingress** | feeds in — `DataSource` / `SignalSource` adapters → bars, quotes, books, signals | [08](diagrams/08-ingress.svg) | **[ingress components](concepts/architecture/ingress.md)** · [market-data-levels](planning/market-data-levels.md) |
-| **Process** | the decision pipeline — bots → allocator → sizer → risk | [02](diagrams/02-decision-flow.svg) | [concepts/architecture](concepts/architecture/index.md) |
-| **Egress** | orders/alerts out — `Broker` / `Notifier` ports; fills return | [09](diagrams/09-egress.svg) | [concepts/architecture](concepts/architecture/index.md) |
+| **Process** | the decision pipeline — bots → allocator → sizer → risk | [16](diagrams/16-process-pipeline.svg) | **[process components](concepts/architecture/process.md)** |
+| **Egress** | orders/alerts out — `Broker` / `Notifier` ports; fills return | [17](diagrams/17-broker-port.svg) | **[egress components](concepts/architecture/egress.md)** |
 | **Secrets** | shared `SecretStore` — names in config, values `0600`/keyring | — | [operate/config](operate/config.md) |
-| **Market Data store** | Parquet catalogue + DataFusion over a pluggable object store | [10](diagrams/10-market-data-db.svg) | [concepts/data/storage](concepts/data/storage.md) |
-| **Analysis store** | *(planned)* SurrealDB — entities · relations · news · RAG | [11](diagrams/11-analysis-db.svg) | [planning/data-platform](planning/data-platform.md) |
-| **Orders store** | append-only event store (SQLite \| PostgreSQL) → projections | [12](diagrams/12-orders-db.svg) | [concepts/data/storage](concepts/data/storage.md) |
+| **Market Data store** | Parquet catalogue + DataFusion over a pluggable object store | [10](diagrams/10-market-data-db.svg) | **[stores components](concepts/architecture/stores.md)** |
+| **Analysis store** | *(planned)* SurrealDB — entities · relations · news · RAG | [11](diagrams/11-analysis-db.svg) | [stores components](concepts/architecture/stores.md) |
+| **Orders store** | append-only event store (SQLite \| PostgreSQL) → projections | [12](diagrams/12-orders-db.svg) | [stores components](concepts/architecture/stores.md) |
 
 ## Documentation map
 

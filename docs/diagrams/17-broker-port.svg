@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 400" role="img" aria-label="Broker port: a router picks a broker by venue; the order id logged before dispatch makes recovery possible.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}.band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .actor{fill:#ffffff;stroke:#3b6ea5;stroke-width:1.5}
+      .port{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:12.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10px}
+      .bandlbl{fill:#93a0b2;font-size:9.5px;font-weight:700;letter-spacing:1.3px}
+      .flow{fill:#3b6ea5;font-size:9.5px;font-weight:600}.foot{fill:#98a2b0;font-size:9.5px}.lgd{fill:#66707d;font-size:10px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      .feed{stroke:#7ba7d4;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah2)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .actor{fill:#0e1319;stroke:#6ea3d8}.port{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}.sub{fill:#8b95a3}
+        .bandlbl{fill:#5f6b7a}.flow{fill:#6ea3d8}.foot{fill:#5a6472}.lgd{fill:#8b95a3}.arrow{stroke:#6ea3d8}.feed{stroke:#4d7bb0}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+    <marker id="ah2" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#7ba7d4"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="400"/>
+  <text class="eyebrow" x="40" y="42">QUANT ▸ EGRESS ▸ BROKER PORT</text>
+  <text class="title" x="40" y="70">One router, many brokers</text>
+  <text class="lead" x="40" y="92">A router picks a broker by venue; the client order id is logged before dispatch, so a crash mid-flight is recoverable, not a lost order.</text>
+
+  <rect class="comp" x="640" y="35" width="14" height="12" rx="2"/><text class="lgd" x="660" y="45">component</text>
+  <rect class="port" x="742" y="35" width="14" height="12" rx="2"/><text class="lgd" x="762" y="45">port</text>
+  <rect class="planned" x="830" y="35" width="14" height="12" rx="2"/><text class="lgd" x="850" y="45">planned</text>
+
+  <!-- risk-approved order in -->
+  <rect class="comp" x="40" y="150" width="140" height="96" rx="10"/>
+  <text class="name" x="110" y="188" text-anchor="middle">Approved order</text>
+  <text class="sub"  x="110" y="208" text-anchor="middle">from risk gate</text>
+
+  <!-- router -->
+  <rect class="port" x="220" y="150" width="170" height="96" rx="10"/>
+  <text class="name" x="305" y="180" text-anchor="middle">BrokerRouter</text>
+  <text class="sub"  x="305" y="200" text-anchor="middle">register(venue, broker)</text>
+  <text class="sub"  x="305" y="215" text-anchor="middle">route by venue</text>
+  <text class="sub"  x="305" y="230" text-anchor="middle">trait Broker</text>
+
+  <!-- brokers -->
+  <rect class="comp" x="430" y="142" width="160" height="52" rx="9"/>
+  <text class="name" x="510" y="164" text-anchor="middle">Simulated · Paper</text>
+  <text class="sub"  x="510" y="182" text-anchor="middle">backtest · dry-run</text>
+  <rect class="comp" x="430" y="202" width="160" height="52" rx="9"/>
+  <text class="name" x="510" y="224" text-anchor="middle">Coinbase (live)</text>
+  <text class="sub"  x="510" y="242" text-anchor="middle">signed REST</text>
+
+  <!-- venue -->
+  <rect class="actor" x="630" y="150" width="150" height="96" rx="10"/>
+  <text class="name" x="705" y="188" text-anchor="middle">Venue</text>
+  <text class="sub"  x="705" y="208" text-anchor="middle">exchange</text>
+
+  <!-- orders db -->
+  <rect class="store" x="820" y="150" width="140" height="96" rx="10"/>
+  <text class="name" x="890" y="180" text-anchor="middle">Orders DB</text>
+  <text class="sub"  x="890" y="200" text-anchor="middle">log before</text>
+  <text class="sub"  x="890" y="215" text-anchor="middle">dispatch</text>
+  <text class="sub"  x="890" y="230" text-anchor="middle">fills re-enter</text>
+
+  <!-- flow -->
+  <line class="arrow" x1="182" y1="198" x2="218" y2="198"/>
+  <line class="arrow" x1="392" y1="168" x2="428" y2="168"/><text class="flow" x="410" y="161" text-anchor="middle">route</text>
+  <line class="arrow" x1="592" y1="198" x2="628" y2="198"/><text class="flow" x="610" y="191" text-anchor="middle">submit</text>
+  <line class="feed"  x1="782" y1="198" x2="818" y2="198"/><text class="flow" x="800" y="191" text-anchor="middle">fill</text>
+  <line class="feed"  x1="890" y1="248" x2="890" y2="300"/>
+  <text class="flow"  x="500" y="304" text-anchor="middle">client_order_id logged before the call — the recovery anchor</text>
+
+  <text class="foot" x="40" y="380">Zoom of the Egress broker path · engine/broker.rs · plugins/egress/broker/coinbase.rs · docs/concepts/architecture/egress.md</text>
+</svg>
