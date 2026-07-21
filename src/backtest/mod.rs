@@ -180,7 +180,11 @@ pub fn run(
                         .collect(),
                         ..Default::default()
                     };
-                    match gate.evaluate(&[(order.clone(), bar.close.0)], &mut state)[0] {
+                    // Single strategy per backtest, so the bot's own position is
+                    // the portfolio position for this symbol.
+                    let bot_position = portfolio.position(&bar.symbol).qty;
+                    match gate.evaluate(&[(order.clone(), bar.close.0, bot_position)], &mut state)[0]
+                    {
                         Verdict::Allow => pending = Some(order),
                         Verdict::Reduce(q) => {
                             order.qty = crate::core::Quantity(q);

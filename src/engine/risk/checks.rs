@@ -16,6 +16,9 @@ impl RiskCheck for KillSwitch {
     fn applies(&self, reducing: bool) -> bool {
         !reducing
     }
+    fn exempt_on_bot_reduce(&self) -> bool {
+        true // a bot closing its own leg is always de-risking, even if it offsets another
+    }
     fn check(&self, _o: &Order, _p: Decimal, s: &ProvisionalState) -> Verdict {
         if s.kill_switch {
             Verdict::Reject("RISK.KILL_SWITCH")
@@ -44,6 +47,9 @@ impl RiskCheck for DailyLoss {
     }
     fn applies(&self, reducing: bool) -> bool {
         !reducing
+    }
+    fn exempt_on_bot_reduce(&self) -> bool {
+        true // a bot de-risking itself must not be blocked by the daily-loss halt
     }
     fn check(&self, _o: &Order, _p: Decimal, s: &ProvisionalState) -> Verdict {
         if s.day_start_equity <= Decimal::ZERO {
@@ -133,6 +139,9 @@ impl RiskCheck for SleeveCap {
     }
     fn applies(&self, reducing: bool) -> bool {
         !reducing
+    }
+    fn exempt_on_bot_reduce(&self) -> bool {
+        true // per-bot cap: a bot closing its own leg is exempt
     }
     fn check(&self, o: &Order, p: Decimal, _s: &ProvisionalState) -> Verdict {
         if (o.qty.0 * p).abs() > self.max_notional {

@@ -93,11 +93,49 @@ impl ProvisionalState {
     }
 }
 
+/// Does `order` reduce the magnitude of `position` — the ORIGINATING bot's own
+/// current quantity for the order's instrument?
+///
+/// The per-bot analogue of [`ProvisionalState::is_reducing`], on a scalar
+/// signed quantity instead of net notional. A bot closing its own leg is
+/// de-risking *itself* even when that leg offsets another bot's, so the net is
+/// unchanged and `is_reducing` would say "not reducing". Safety and per-bot
+/// checks (kill switch, daily-loss halt, sleeve cap) must still let that close
+/// through — see [`RiskCheck::exempt_on_bot_reduce`].
+fn reduces_position(position: Decimal, order: &Order) -> bool {
+    let delta = match order.side {
+        Side::Buy => order.qty.0,
+        Side::Sell => -order.qty.0,
+    };
+    let after = position + delta;
+    // Same zero-crossing logic as `is_reducing`: a close to exactly flat counts
+    // as reducing, but flipping through zero to the other side does not.
+    after.abs() < position.abs()
+        && (position.is_zero()
+            || after.is_zero()
+            || (after > Decimal::ZERO) == (position > Decimal::ZERO))
+}
+
 pub trait RiskCheck: Send + Sync {
     fn name(&self) -> &'static str;
     /// Whether this check applies to exposure-reducing orders.
     fn applies(&self, reducing: bool) -> bool;
     fn check(&self, order: &Order, price: Decimal, state: &ProvisionalState) -> Verdict;
+
+    /// Whether this check's reducing-exemption keys off the ORIGINATING BOT's own
+    /// position (a bot de-risking itself) rather than the NET account exposure.
+    ///
+    /// Safety and per-bot checks (kill switch, daily-loss halt, sleeve cap) must
+    /// exempt a bot closing its OWN leg even when that leg offsets another bot's —
+    /// otherwise a flatten during an incident is rejected because the net didn't
+    /// move toward zero (two bots long+short in one symbol each cancel the other's
+    /// close from the net's view), stranding positions in exactly the incident the
+    /// exemption exists for. Net-exposure caps (concentration) keep using net
+    /// reducing, since they genuinely limit the account's net position. Default is
+    /// net (the conservative choice for a new plugin check).
+    fn exempt_on_bot_reduce(&self) -> bool {
+        false
+    }
 }
 
 /// Tunable thresholds for the mandatory checks.
@@ -189,17 +227,28 @@ impl Gate {
 
     /// Evaluate a batch, applying each approved order to `state` before the
     /// next is considered.
+    ///
+    /// Each entry is `(order, price, bot_position)` — the originating bot's own
+    /// current position for the order's instrument. Safety/per-bot checks exempt
+    /// an order that reduces the *bot's own* leg; net-exposure checks exempt only
+    /// an order that reduces the *net*.
     pub fn evaluate(
         &self,
-        orders: &[(Order, Decimal)],
+        orders: &[(Order, Decimal, Decimal)],
         state: &mut ProvisionalState,
     ) -> Vec<Verdict> {
         let mut out = Vec::with_capacity(orders.len());
-        for (order, price) in orders {
-            let reducing = state.is_reducing(order, *price);
+        for (order, price, bot_position) in orders {
+            let net_reducing = state.is_reducing(order, *price);
+            let bot_reducing = reduces_position(*bot_position, order);
             let mut verdict = Verdict::Allow;
 
             for check in self.mandatory.iter().chain(self.plugins.iter()) {
+                let reducing = if check.exempt_on_bot_reduce() {
+                    bot_reducing
+                } else {
+                    net_reducing
+                };
                 if !check.applies(reducing) {
                     continue;
                 }
@@ -263,6 +312,19 @@ mod tests {
         }
     }
 
+    /// Single-bot convenience: with one bot the bot's own position equals the
+    /// net exposure, so derive `bot_position` from the provisional state. Keeps
+    /// these single-order tests exercising the same behaviour after `evaluate`
+    /// grew a per-bot-position argument.
+    fn ev(gate: &Gate, o: Order, price: Decimal, s: &mut ProvisionalState) -> Vec<Verdict> {
+        let bot_position = if price.is_zero() {
+            Decimal::ZERO
+        } else {
+            s.exposure_of(o.symbol.as_str()) / price
+        };
+        gate.evaluate(&[(o, price, bot_position)], s)
+    }
+
     /// An empty check list returning Allow is not a gate. The prelude is
     /// compiled in and there is no API to remove it.
     #[test]
@@ -272,7 +334,7 @@ mod tests {
 
         let mut s = state(dec!(10000));
         s.kill_switch = true;
-        let v = gate.evaluate(&[(order(Side::Buy, dec!(1)), dec!(100))], &mut s);
+        let v = ev(&gate, order(Side::Buy, dec!(1)), dec!(100), &mut s);
         assert_eq!(v[0], Verdict::Reject("RISK.KILL_SWITCH"));
     }
 
@@ -287,15 +349,67 @@ mod tests {
         s.kill_switch = true;
         s.exposure.insert("BTC-USD".into(), dec!(1000));
 
-        let sell = gate.evaluate(&[(order(Side::Sell, dec!(5)), dec!(100))], &mut s);
+        let sell = ev(&gate, order(Side::Sell, dec!(5)), dec!(100), &mut s);
         assert_eq!(
             sell[0],
             Verdict::Allow,
             "de-risking must always be possible"
         );
 
-        let buy = gate.evaluate(&[(order(Side::Buy, dec!(5)), dec!(100))], &mut s);
+        let buy = ev(&gate, order(Side::Buy, dec!(5)), dec!(100), &mut s);
         assert_eq!(buy[0], Verdict::Reject("RISK.KILL_SWITCH"));
+    }
+
+    /// Two bots hold offsetting legs in one instrument — A long, B short — so the
+    /// net is flat. Under the kill switch BOTH must be able to close their OWN
+    /// leg, even though each close moves the *net* away from zero. A net-only
+    /// exemption (`is_reducing`) says neither is reducing and strands both in
+    /// exactly the incident the kill switch exists for; the per-bot exemption
+    /// (`reduces_position`, keyed off each bot's own position) lets them out.
+    #[test]
+    fn offsetting_legs_can_both_flatten_under_the_kill_switch() {
+        let gate = Gate::new();
+        let mut s = state(dec!(10000));
+        s.kill_switch = true;
+        // Net is flat: +1000 (bot A) and -1000 (bot B) cancel.
+        s.exposure.insert("BTC-USD".into(), Decimal::ZERO);
+
+        // A's sell against a flat NET is not net-reducing (0 -> -1000), so a
+        // net-only kill switch would reject it. Its own position is +10, so it
+        // IS bot-reducing.
+        let a_close = gate.evaluate(&[(order(Side::Sell, dec!(10)), dec!(100), dec!(10))], &mut s);
+        assert_eq!(
+            a_close[0],
+            Verdict::Allow,
+            "bot A must be able to close its own long under the kill switch"
+        );
+
+        // B's buy closes its short (own position -10 -> 0).
+        let b_close = gate.evaluate(&[(order(Side::Buy, dec!(10)), dec!(100), dec!(-10))], &mut s);
+        assert_eq!(
+            b_close[0],
+            Verdict::Allow,
+            "bot B must be able to close its own short under the kill switch"
+        );
+    }
+
+    /// The per-bot exemption is not a blanket bypass: a bot OPENING/increasing
+    /// its own leg under the kill switch is still rejected, even if the net
+    /// happens to move toward zero from another bot's larger opposite position.
+    #[test]
+    fn per_bot_exemption_does_not_pass_a_bot_increasing_its_own_leg() {
+        let gate = Gate::new();
+        let mut s = state(dec!(10000));
+        s.kill_switch = true;
+        // Net is short -2000 (some other bot). This bot is flat and wants to buy,
+        // which is net-reducing but INCREASES this bot's own (zero) position.
+        s.exposure.insert("BTC-USD".into(), dec!(-2000));
+        let v = gate.evaluate(&[(order(Side::Buy, dec!(5)), dec!(100), Decimal::ZERO)], &mut s);
+        assert_eq!(
+            v[0],
+            Verdict::Reject("RISK.KILL_SWITCH"),
+            "opening a fresh leg is not de-risking that bot, kill switch must bite"
+        );
     }
 
     /// A "flatten" that would flip the position past zero is NOT reducing, and
@@ -315,7 +429,7 @@ mod tests {
 
         s.kill_switch = true;
         let gate = Gate::new();
-        let v = gate.evaluate(&[(order(Side::Buy, dec!(10)), dec!(100))], &mut s);
+        let v = ev(&gate, order(Side::Buy, dec!(10)), dec!(100), &mut s);
         assert_eq!(v[0], Verdict::Allow, "must be able to flatten a short");
     }
 
@@ -349,8 +463,8 @@ mod tests {
 
         // Each order adds 12% — either alone reaches 22%, under the 30% cap.
         let batch = vec![
-            (order(Side::Buy, dec!(12)), dec!(100)),
-            (order(Side::Buy, dec!(12)), dec!(100)),
+            (order(Side::Buy, dec!(12)), dec!(100), dec!(10)),
+            (order(Side::Buy, dec!(12)), dec!(100), dec!(10)),
         ];
         let verdicts = gate.evaluate(&batch, &mut s);
 
@@ -367,7 +481,7 @@ mod tests {
         let gate = Gate::new();
         let mut s = state(dec!(10000));
         // 40% of equity in one instrument, over the 30% cap.
-        let v = gate.evaluate(&[(order(Side::Buy, dec!(40)), dec!(100))], &mut s);
+        let v = ev(&gate, order(Side::Buy, dec!(40)), dec!(100), &mut s);
         assert_eq!(v[0], Verdict::Reject("RISK.GLOBAL_CONCENTRATION"));
     }
 
@@ -376,7 +490,7 @@ mod tests {
         let gate = Gate::new();
         let mut s = state(dec!(10000));
         s.equity = dec!(9400); // -6%, past the 5% limit
-        let v = gate.evaluate(&[(order(Side::Buy, dec!(1)), dec!(100))], &mut s);
+        let v = ev(&gate, order(Side::Buy, dec!(1)), dec!(100), &mut s);
         assert_eq!(v[0], Verdict::Reject("RISK.DAILY_LOSS_HALT"));
     }
 
@@ -386,7 +500,7 @@ mod tests {
         let mut s = state(dec!(10000));
         s.equity = dec!(9400);
         s.exposure.insert("BTC-USD".into(), dec!(1000));
-        let v = gate.evaluate(&[(order(Side::Sell, dec!(5)), dec!(100))], &mut s);
+        let v = ev(&gate, order(Side::Sell, dec!(5)), dec!(100), &mut s);
         assert_eq!(v[0], Verdict::Allow);
     }
 
@@ -397,7 +511,7 @@ mod tests {
         let mut s = state(dec!(1000000));
         s.orders_this_second = 10;
         s.exposure.insert("BTC-USD".into(), dec!(10000));
-        let v = gate.evaluate(&[(order(Side::Sell, dec!(1)), dec!(100))], &mut s);
+        let v = ev(&gate, order(Side::Sell, dec!(1)), dec!(100), &mut s);
         assert_eq!(v[0], Verdict::Reject("RISK.RATE_LIMIT"));
     }
 
@@ -410,13 +524,13 @@ mod tests {
 
         // Concentration is relaxed to 100%...
         let mut s = state(dec!(10000));
-        let v = gate.evaluate(&[(order(Side::Buy, dec!(100)), dec!(100))], &mut s);
+        let v = ev(&gate, order(Side::Buy, dec!(100)), dec!(100), &mut s);
         assert_eq!(v[0], Verdict::Allow);
 
         // ...but the kill switch still bites.
         let mut s = state(dec!(10000));
         s.kill_switch = true;
-        let v = gate.evaluate(&[(order(Side::Buy, dec!(1)), dec!(100))], &mut s);
+        let v = ev(&gate, order(Side::Buy, dec!(1)), dec!(100), &mut s);
         assert_eq!(v[0], Verdict::Reject("RISK.KILL_SWITCH"));
     }
 
@@ -427,7 +541,7 @@ mod tests {
             max_notional: dec!(500),
         }));
         let mut s = state(dec!(1000000));
-        let v = gate.evaluate(&[(order(Side::Buy, dec!(10)), dec!(100))], &mut s);
+        let v = ev(&gate, order(Side::Buy, dec!(10)), dec!(100), &mut s);
         assert_eq!(v[0], Verdict::Reject("RISK.SLEEVE_EXCEEDED"));
     }
 
@@ -435,7 +549,7 @@ mod tests {
     fn a_rejected_order_does_not_move_provisional_state() {
         let gate = Gate::new();
         let mut s = state(dec!(10000));
-        gate.evaluate(&[(order(Side::Buy, dec!(40)), dec!(100))], &mut s);
+        ev(&gate, order(Side::Buy, dec!(40)), dec!(100), &mut s);
         assert_eq!(s.exposure_of("BTC-USD"), Decimal::ZERO);
     }
 
@@ -462,7 +576,7 @@ mod tests {
         let gate = Gate::new().with_check(Box::new(ForceReduce(dec!(5))));
         let mut s = state(dec!(1000000));
 
-        let v = gate.evaluate(&[(order(Side::Buy, dec!(10)), dec!(100))], &mut s);
+        let v = ev(&gate, order(Side::Buy, dec!(10)), dec!(100), &mut s);
 
         assert_eq!(v[0], Verdict::Reduce(dec!(5)));
         // The reduced order still executes: exposure reflects 5 @ 100 = 500,

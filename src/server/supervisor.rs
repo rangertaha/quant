@@ -470,8 +470,22 @@ impl Supervisor {
                 .or_default() += bot.position * price;
         }
 
-        let batch: Vec<(Order, Decimal)> =
-            proposed.iter().map(|(_, o)| (o.clone(), price)).collect();
+        // Each entry carries the ORIGINATING bot's own current position so
+        // safety/per-bot checks exempt a bot closing its own leg even when that
+        // leg offsets another bot's in the net (net stays put → net-reducing is
+        // false, but the bot is de-risking itself).
+        let batch: Vec<(Order, Decimal, Decimal)> = proposed
+            .iter()
+            .map(|(name, o)| {
+                let bot_position = self
+                    .bots
+                    .iter()
+                    .find(|b| &b.name == name)
+                    .map(|b| b.position)
+                    .unwrap_or_default();
+                (o.clone(), price, bot_position)
+            })
+            .collect();
         let verdicts = self.gate.evaluate(&batch, &mut state);
 
         for ((name, mut order), verdict) in proposed.into_iter().zip(verdicts) {
@@ -701,6 +715,56 @@ mod tests {
         assert!(
             !tick.rejections.is_empty(),
             "the order should be recorded as a rejection, not silently dropped"
+        );
+    }
+
+    /// Two bots hold offsetting legs in one instrument (A long, B short) so the
+    /// net is flat. With the kill switch engaged, flattening BOTH must close each
+    /// bot's own leg — even though each close moves the *net* away from zero and a
+    /// net-only exemption would reject it, stranding both. `realize` threads each
+    /// bot's own position so the per-bot exemption fires.
+    #[test]
+    fn offsetting_legs_both_flatten_through_the_kill_switch() {
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.add(BotHandle::new("long", sym.clone(), Box::new(NoOp)), dec!(0.4))
+            .unwrap();
+        sup.add(BotHandle::new("short", sym, Box::new(NoOp)), dec!(0.4))
+            .unwrap();
+
+        // Offsetting legs: net exposure is flat. Sized so that un-netting one leg
+        // stays under the 30% concentration cap (0.1 @ 50k = 5% of 100k equity),
+        // isolating the kill-switch exemption this test is about — concentration
+        // is a genuine net cap and is exercised separately.
+        sup.bots[0].position = dec!(0.1);
+        sup.bots[0].state = BotState::Flattening;
+        sup.bots[1].position = dec!(-0.1);
+        sup.bots[1].state = BotState::Flattening;
+
+        // Engage the kill switch, then mark the book so the gate reads live state.
+        sup.kill_switch = true;
+        let bar = btc_bar(50_000.0);
+        sup.mark_to_market(sup.equity, bar.ts_close);
+
+        let tick = sup.on_bar(&bar);
+        assert!(
+            tick.orders
+                .iter()
+                .any(|(n, o)| n == "long" && o.side == Side::Sell && o.qty.0 == dec!(0.1)),
+            "the long bot must close its own leg under the kill switch: {:?}",
+            tick
+        );
+        assert!(
+            tick.orders
+                .iter()
+                .any(|(n, o)| n == "short" && o.side == Side::Buy && o.qty.0 == dec!(0.1)),
+            "the short bot must close its own leg under the kill switch: {:?}",
+            tick
+        );
+        assert!(
+            tick.rejections.is_empty(),
+            "neither self-closing leg should be rejected: {:?}",
+            tick.rejections
         );
     }
 }
