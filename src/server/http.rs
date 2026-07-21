@@ -825,8 +825,25 @@ async fn command_schema() -> Json<serde_json::Value> {
 /// A stable fingerprint of what a command DOES — its action and selector. Used to
 /// detect an idempotency key reused for a different command. `reason`, `dry_run`,
 /// and the key itself are excluded: they don't change the effect.
+///
+/// The `bots`/`tags` selector lists are order-insensitive: `{a, b}` and `{b, a}`
+/// pick the same set of bots, so a retry that merely reorders them is the SAME
+/// command and must replay — not 409 as a "different command". Sorted copies make
+/// the fingerprint canonical over list order while still distinguishing a
+/// genuinely different target set, action, `all`, or `status`.
 fn command_fingerprint(cmd: &Command) -> String {
-    serde_json::to_string(&(&cmd.action, &cmd.select)).unwrap_or_default()
+    let mut bots = cmd.select.bots.clone();
+    bots.sort();
+    let mut tags = cmd.select.tags.clone();
+    tags.sort();
+    serde_json::to_string(&(
+        &cmd.action,
+        &bots,
+        cmd.select.all,
+        &tags,
+        &cmd.select.status,
+    ))
+    .unwrap_or_default()
 }
 
 async fn run_command(
@@ -1362,6 +1379,37 @@ mod tests {
         // Reuse K1 for the SAME command (Kill) -> replays as success, no conflict.
         let r3 = run_command(State(s), Json(cmd(Action::Kill))).await.unwrap();
         assert!(r3.status().is_success());
+    }
+
+    /// The same command whose selector lists are merely REORDERED is the same
+    /// command — a reordered idempotent retry must replay, not 409. `{a,b}` and
+    /// `{b,a}` select the same bots, so `command_fingerprint` is canonical over
+    /// list order.
+    #[test]
+    fn a_reordered_selector_is_the_same_command_fingerprint() {
+        use crate::server::commands::Selector;
+        let cmd = |bots: &[&str], tags: &[&str]| Command {
+            action: Action::Flatten,
+            select: Selector {
+                bots: bots.iter().map(|s| s.to_string()).collect(),
+                all: false,
+                tags: tags.iter().map(|s| s.to_string()).collect(),
+                status: None,
+            },
+            reason: None,
+            idempotency_key: Some("K1".into()),
+            dry_run: false,
+        };
+        // Reordered bots/tags -> identical fingerprint (same command).
+        assert_eq!(
+            command_fingerprint(&cmd(&["a", "b"], &["x", "y"])),
+            command_fingerprint(&cmd(&["b", "a"], &["y", "x"])),
+        );
+        // A genuinely different target set -> different fingerprint (real conflict).
+        assert_ne!(
+            command_fingerprint(&cmd(&["a", "b"], &[])),
+            command_fingerprint(&cmd(&["a", "c"], &[])),
+        );
     }
 
     #[test]
