@@ -93,12 +93,43 @@ function roundSig(x: number, sig = 2): number {
  * nudged times are synthetic — the x-axis under a Renko series is brick order,
  * not wall-clock time — until a proper synthetic (index-based) axis exists.
  */
-export function renkoData(bars: Bar[], atrLength = 14): CandlestickData[] {
-  if (bars.length === 0) return []
+// Frozen Renko box sizes, keyed by series identity. Without this the 15s poll
+// grows `bars` → a new ATR → a new box → every brick recomputes and the whole
+// series reshuffles on every refresh (and worse under replay, which re-derives
+// per step). The box is computed once from the first sufficient window for a
+// series and reused until the series changes (symbol/timeframe/venue switch or
+// reload) — standard fixed-box behavior; the F6 params dialog will expose the
+// choice explicitly. Capped LRU-ish so long sessions don't leak.
+const renkoBoxCache = new Map<string, number>()
+const RENKO_CACHE_CAP = 16
+
+function frozenBox(bars: Bar[], atrLength: number, key: string | undefined): number {
   let box = lastAtr(bars, atrLength)
   if (!Number.isFinite(box) || box <= 0) box = Math.abs(bars[bars.length - 1].close) * 0.01
-  if (!(box > 0)) return [] // flat-at-zero series: no brick height exists
+  if (!(box > 0)) return 0 // flat-at-zero series: no brick height exists
   box = roundSig(box)
+  if (key == null) return box // keyless (tests, ad-hoc): compute per call
+  const cached = renkoBoxCache.get(key)
+  // Only freeze once there is enough data for a real ATR — an early box from a
+  // handful of bars would lock in a poor value for the whole series.
+  if (cached != null) {
+    // Refresh recency (delete+set moves the key to the end for eviction).
+    renkoBoxCache.delete(key)
+    renkoBoxCache.set(key, cached)
+    return cached
+  }
+  if (bars.length < atrLength + 1) return box // not enough yet — don't freeze
+  renkoBoxCache.set(key, box)
+  if (renkoBoxCache.size > RENKO_CACHE_CAP) {
+    renkoBoxCache.delete(renkoBoxCache.keys().next().value as string)
+  }
+  return box
+}
+
+export function renkoData(bars: Bar[], atrLength = 14, seriesKey?: string): CandlestickData[] {
+  if (bars.length === 0) return []
+  const box = frozenBox(bars, atrLength, seriesKey)
+  if (!(box > 0)) return []
   const out: CandlestickData[] = []
   // Top/bottom of the last brick. Seeded to a zero-height anchor at the first
   // close, so the very first brick needs only one box of movement either way.

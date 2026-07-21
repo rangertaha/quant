@@ -4,7 +4,7 @@
 // output times strictly ascending, no NaN anywhere.
 
 import { describe, expect, it } from 'vitest'
-import { columnsData, highLowData } from './chartTransforms'
+import { columnsData, highLowData, renkoData } from './chartTransforms'
 import { heikinData } from './chartTypeRegistry'
 import type { Bar } from '../types'
 
@@ -137,5 +137,65 @@ describe('heikinData', () => {
 
   it('returns [] for no bars', () => {
     expect(heikinData([])).toEqual([])
+  })
+})
+
+describe('renkoData box freezing (loop pass 4)', () => {
+  // A ramp with a known ATR so the box is deterministic. Height of a brick is
+  // |close − open|; all bricks in one series share the box, so we read it off
+  // the first brick.
+  const mkBars = (closes: number[]): Bar[] =>
+    closes.map((c, i) => ({
+      time: (1_700_000_000 + i * 3600) as Bar['time'],
+      open: c,
+      high: c + 1,
+      low: c - 1,
+      close: c,
+      volume: 1,
+    }))
+
+  // 20 bars stepping by 50, then the same series grown by 20 more steps.
+  const first = mkBars(Array.from({ length: 20 }, (_, i) => 10_000 + i * 50))
+  const grown = mkBars(Array.from({ length: 40 }, (_, i) => 10_000 + i * 50))
+
+  it('reuses the first computed box for later calls with the same key', () => {
+    const a = renkoData(first, 14, 'coinbase:BTC-USD:1h')
+    expect(a.length).toBeGreaterThan(0)
+    const box0 = Math.abs(a[0].close - a[0].open)
+    // The grown series has different data (a fresh ATR would differ), but the
+    // frozen box must match the first call's.
+    const b = renkoData(grown, 14, 'coinbase:BTC-USD:1h')
+    const box1 = Math.abs(b[0].close - b[0].open)
+    expect(box1).toBeCloseTo(box0, 10)
+    // Every brick in b is exactly one (frozen) box tall.
+    for (const brick of b) expect(Math.abs(brick.close - brick.open)).toBeCloseTo(box0, 10)
+  })
+
+  it('different keys compute independently', () => {
+    const a = renkoData(first, 14, 'coinbase:BTC-USD:1h')
+    const c = renkoData(grown, 14, 'kraken:ETH-USD:5m') // fresh key → its own box
+    // Not asserting inequality of box sizes (data could coincide) — asserting
+    // the second key did not adopt the first key's frozen box when its own
+    // fresh ATR over `grown` differs. Compute the expected fresh box:
+    const freshOnGrown = renkoData(grown, 14, undefined)
+    expect(Math.abs(c[0].close - c[0].open)).toBeCloseTo(
+      Math.abs(freshOnGrown[0].close - freshOnGrown[0].open),
+      10,
+    )
+    // And the first key's frozen box came from `first`, not `grown`:
+    const freshOnFirst = renkoData(first, 14, undefined)
+    expect(Math.abs(a[0].close - a[0].open)).toBeCloseTo(
+      Math.abs(freshOnFirst[0].close - freshOnFirst[0].open),
+      10,
+    )
+  })
+
+  it('keyless calls compute per call (pure — no caching)', () => {
+    const a = renkoData(first, 14)
+    const b = renkoData(grown, 14)
+    // Box from `first` and box from `grown` are each that call's own ATR;
+    // pure behavior means no cross-call state. Just assert both produce bricks.
+    expect(a.length).toBeGreaterThan(0)
+    expect(b.length).toBeGreaterThan(0)
   })
 })

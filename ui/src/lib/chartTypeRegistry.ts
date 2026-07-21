@@ -89,7 +89,7 @@ export interface ChartTypeDef {
   /** Add the configured main series to the chart from the active palette. */
   addTo: (chart: IChartApi, p: Palette) => MainSeries
   /** Map raw bars to this series' point array (OHLC, value, or Heikin Ashi). */
-  toData: (bars: Bar[]) => unknown[]
+  toData: (bars: Bar[], seriesKey?: string) => unknown[]
   /** Optional post-setData tuning (e.g. baseline needs its level from the data). */
   onData?: (series: MainSeries, bars: Bar[]) => void
   /** Price-derived types whose x-axis points are NOT the raw bar times
@@ -193,7 +193,7 @@ export const CHART_TYPES: ChartTypeDef[] = [
     // wickless, hence the transparent wick colors. Time caveat: bricks that
     // share a completing bar are nudged +1s apiece to keep the time scale
     // strictly ascending — see renkoData for the honest details.
-    toData: (bars) => renkoData(bars),
+    toData: (bars, seriesKey) => renkoData(bars, 14, seriesKey),
     addTo: (chart, p) =>
       chart.addSeries(CandlestickSeries, {
         upColor: p['--up'],

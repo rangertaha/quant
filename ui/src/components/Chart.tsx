@@ -798,10 +798,13 @@ export function Chart({
     // Main series — the registry owns each type's data mapping (OHLC passthrough,
     // close-only value, or the Heikin Ashi transform) and any post-set tuning.
     const def = chartTypeById(chartType)
+    // seriesKey identifies this venue:symbol:timeframe, so synthetic-time types
+    // (Renko) can freeze per-series parameters like the box across polls.
+    const data = def.toData(bars, seriesKey)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    main.setData(def.toData(bars) as any)
+    main.setData(data as any)
     def.onData?.(main, bars)
-    mainDataRef.current = def.toData(bars) as { time: number }[]
+    mainDataRef.current = data as { time: number }[]
 
     // Price-derived types (Renko / Line Break) put the main series on
     // synthetic/sparse times. Any other series added at raw bar times would
