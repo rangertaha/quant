@@ -225,7 +225,12 @@ export function useAlerts(client?: QuantClient): AlertsApi {
       )
     }
     // Record the latest prices as the baseline for the next crossing check.
-    prev.current = { ...prev.current, ...prices }
+    // REPLACE, don't merge: a merged baseline froze unobserved symbols at
+    // their last-seen price, so returning to one after a long gap treated
+    // the whole drift as a single fresh crossing and fired a phantom alert.
+    // With replacement, a symbol re-entering observation seeds its baseline
+    // on the first tick (no fire) and evaluates real crossings from the next.
+    prev.current = { ...prices }
   }, [])
 
   return { alerts, add, remove, clearTriggered, evaluate }

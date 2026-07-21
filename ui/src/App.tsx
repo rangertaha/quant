@@ -237,24 +237,36 @@ export default function App() {
   // the active pane's live vars folded in) so a reload restores the same
   // charts. Debounced (TV's auto_save_delay): rapid interactions coalesce into
   // one serialize+write instead of hitting localStorage on every state change.
-  // The first run after mount is skipped: booting must not write storage —
-  // otherwise every app open re-stamps updatedAt (turning the recency order
-  // into "recently opened") and persists an unsolicited migration/default doc
-  // before the user has touched anything.
-  const bootedRef = useRef(false)
+  // The skip is CONTENT-based, not first-run-based: a save whose body equals
+  // the last persisted body is a no-op. That keeps boot write-free (the boot
+  // doc seeds the baseline) — including under StrictMode, whose double-mount
+  // defeated a first-run ref guard — and stops updatedAt re-stamps when
+  // nothing changed.
+  const currentDocBody = () => ({
+    id: layoutDoc.id,
+    name: layoutDoc.name,
+    grid: layout,
+    activeIndex,
+    panes: workspaceSnap(),
+  })
+  const lastSavedRef = useRef(
+    JSON.stringify({
+      id: boot.doc.id,
+      name: boot.doc.name,
+      grid: boot.doc.grid,
+      activeIndex: boot.doc.activeIndex,
+      panes: boot.doc.panes,
+    }),
+  )
+  const persistDoc = (body: ReturnType<typeof currentDocBody>) => {
+    lastSavedRef.current = JSON.stringify(body)
+    saveLayoutDoc(body)
+  }
   useEffect(() => {
-    if (!bootedRef.current) {
-      bootedRef.current = true
-      return
-    }
     const t = setTimeout(() => {
-      saveLayoutDoc({
-        id: layoutDoc.id,
-        name: layoutDoc.name,
-        grid: layout,
-        activeIndex,
-        panes: workspaceSnap(),
-      })
+      const body = currentDocBody()
+      if (JSON.stringify(body) === lastSavedRef.current) return
+      persistDoc(body)
     }, 500)
     return () => clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -267,15 +279,8 @@ export default function App() {
     if (id === layoutDoc.id) return
     const doc = getLayoutDoc(id)
     if (!doc) return
-    if (bootedRef.current) {
-      saveLayoutDoc({
-        id: layoutDoc.id,
-        name: layoutDoc.name,
-        grid: layout,
-        activeIndex,
-        panes: workspaceSnap(),
-      })
-    }
+    const outgoing = currentDocBody()
+    if (JSON.stringify(outgoing) !== lastSavedRef.current) persistDoc(outgoing)
     const grid = layoutById(doc.grid)
     const fitted = fitPanes(doc.panes, grid.cells)
     const ai = doc.activeIndex >= 0 && doc.activeIndex < fitted.length ? doc.activeIndex : 0
@@ -285,6 +290,15 @@ export default function App() {
     loadPane(fitted[ai])
     setLayoutDoc({ id: doc.id, name: doc.name })
     setReplay(null)
+    // Baseline = the doc as loaded; the post-switch autosave skips unless the
+    // user actually changes something.
+    lastSavedRef.current = JSON.stringify({
+      id: doc.id,
+      name: doc.name,
+      grid: grid.id,
+      activeIndex: ai,
+      panes: fitted,
+    })
   }
   // Save the current workspace as a new named document (and switch into it).
   // Written immediately — not left to the debounce — so the new doc exists in
@@ -293,7 +307,7 @@ export default function App() {
     const trimmed = name.trim()
     if (!trimmed) return
     const id = crypto.randomUUID()
-    saveLayoutDoc({ id, name: trimmed, grid: layout, activeIndex, panes: workspaceSnap() })
+    persistDoc({ id, name: trimmed, grid: layout, activeIndex, panes: workspaceSnap() })
     setLayoutDoc({ id, name: trimmed })
   }
   // Rename the current document in place (the autosave effect persists it).
@@ -362,6 +376,23 @@ export default function App() {
   const selDrawing = symDrawings.find((d) => d.id === selectedDrawing) ?? null
   const patchDrawing = (patch: Partial<Drawing>) =>
     setSymDrawings(symDrawings.map((d) => (d.id === selectedDrawing ? { ...d, ...patch } : d)))
+  // Continuous edits (the native color picker fires onChange per drag step):
+  // push ONE undo snapshot at gesture start, then patch without committing —
+  // otherwise a single drag flooded the 100-entry history and evicted the
+  // real drawing history.
+  const beginDrawingEdit = () => {
+    pastRef.current.push(drawingsRef.current)
+    if (pastRef.current.length > 100) pastRef.current.shift()
+    futureRef.current = []
+  }
+  const patchDrawingLive = (patch: Partial<Drawing>) =>
+    setDrawings((m) => ({
+      ...m,
+      [symbol]: (m[symbol] ?? []).map((d) => (d.id === selectedDrawing ? { ...d, ...patch } : d)),
+    }))
+  // Selection belongs to one symbol's drawing set — switching symbols must
+  // drop it, or returning to the old symbol resurrects a stale style bar.
+  useEffect(() => setSelectedDrawing(null), [symbol])
   const deleteSelected = () => {
     setSymDrawings(symDrawings.filter((d) => d.id !== selectedDrawing))
     setSelectedDrawing(null)
@@ -616,8 +647,13 @@ export default function App() {
                     onSelect={setSelectedDrawing}
                     onOpenChartSettings={() => setModal('chartSettings')}
                     onCreateAlert={(price) => {
+                      // Round to the chart's display precision — the context
+                      // menu shows a formatted price, so the stored alert
+                      // must match what the user was offered.
+                      const f = 10 ** (chartSettings.precision ?? 2)
+                      const p = Math.round(price * f) / f
                       const last = shownBars.at(-1)?.close
-                      alerts.add(symbol, price, last != null && price < last ? 'below' : 'above')
+                      alerts.add(symbol, p, last != null && p < last ? 'below' : 'above')
                       setRightTab('alerts')
                     }}
                     goToTime={goToTime}
@@ -629,6 +665,8 @@ export default function App() {
                     <DrawStyleBar
                       drawing={selDrawing}
                       onChange={patchDrawing}
+                      onChangeLive={patchDrawingLive}
+                      onBeginEdit={beginDrawingEdit}
                       onDelete={deleteSelected}
                       onClose={() => setSelectedDrawing(null)}
                     />

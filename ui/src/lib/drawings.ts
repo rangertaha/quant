@@ -535,15 +535,24 @@ export function hitTest(drawings: Drawing[], vp: Viewport, x: number, y: number)
   return null
 }
 
-/** Index of the anchor handle of `d` under (x,y) within `tol` px, or -1. */
+/** Index of the anchor handle of `d` under (x,y) within `tol` px, or -1.
+ * Picks the NEAREST in-tolerance anchor — first-match made anchor 0 win
+ * whenever two anchors overlapped (a drawing dragged tiny), leaving the
+ * other anchor permanently ungrabbable. */
 export function anchorHandleAt(d: Drawing, vp: Viewport, x: number, y: number, tol = 8): number {
+  let bestIdx = -1
+  let bestDist = Infinity
   for (let i = 0; i < d.anchors.length; i++) {
     const px = vp.timeToX(d.anchors[i].time)
     const py = vp.priceToY(d.anchors[i].price)
     if (px == null || py == null) continue
-    if (Math.hypot(x - px, y - py) <= tol) return i
+    const dist = Math.hypot(x - px, y - py)
+    if (dist <= tol && dist < bestDist) {
+      bestDist = dist
+      bestIdx = i
+    }
   }
-  return -1
+  return bestIdx
 }
 
 function hits(d: Drawing, vp: Viewport, x: number, y: number): boolean {

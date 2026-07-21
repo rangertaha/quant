@@ -183,16 +183,20 @@ export function bootLayoutDoc(fallbackSymbol: string, fallbackVenue: Venue): Lay
   if (first) return first
   try {
     const raw = JSON.parse(localStorage.getItem(LEGACY_KEY) ?? 'null')
-    if (raw && Array.isArray(raw.panes) && raw.panes.length) {
+    // The migration validates panes like every other read path — without the
+    // filter a hand-edited legacy `{"panes":[{}]}` booted symbol=undefined
+    // straight through the guard the docs path enforces.
+    const legacyPanes = raw && Array.isArray(raw.panes) ? raw.panes.filter(isPane) : []
+    if (legacyPanes.length) {
       const ai =
-        raw.activeIndex >= 0 && raw.activeIndex < raw.panes.length ? raw.activeIndex : 0
+        raw.activeIndex >= 0 && raw.activeIndex < legacyPanes.length ? raw.activeIndex : 0
       return {
         v: 1,
         id: crypto.randomUUID(),
         name: 'Default',
         grid: raw.layout ?? '1',
         activeIndex: ai,
-        panes: raw.panes,
+        panes: legacyPanes,
         updatedAt: new Date().toISOString(),
       }
     }

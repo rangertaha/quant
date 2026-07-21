@@ -156,6 +156,26 @@ describe('saveLayoutDoc / getLayoutDoc / listLayoutDocs / deleteLayoutDoc', () =
 })
 
 describe('bootLayoutDoc precedence', () => {
+  // Regression (pass-2 adversarial): the legacy quant.layout migration built
+  // its doc straight from raw panes, bypassing the isPane guard — a
+  // hand-edited legacy {"panes":[{}]} booted symbol=undefined. Panes are now
+  // filtered; a legacy value with no valid panes falls to the fresh default.
+  it('filters invalid panes out of the legacy migration', () => {
+    localStorage.setItem('quant.layout', JSON.stringify({ layout: '1', panes: [{}] }))
+    const doc = bootLayoutDoc('ETH-USD', 'kraken')
+    expect(doc.name).toBe('Default')
+    expect(doc.panes[0].symbol).toBe('ETH-USD') // fresh default, not undefined
+  })
+
+  it('keeps the valid panes of a partially-broken legacy value', () => {
+    const good = { symbol: 'BTC-USD', timeframe: '1h', venue: 'coinbase', chartType: 'candles', indicators: { items: [], showVolume: true }, range: 'All', id: 'p1' }
+    localStorage.setItem('quant.layout', JSON.stringify({ layout: '2h', activeIndex: 1, panes: [good, {}] }))
+    const doc = bootLayoutDoc('ETH-USD', 'kraken')
+    expect(doc.panes).toHaveLength(1)
+    expect(doc.panes[0].symbol).toBe('BTC-USD')
+    expect(doc.activeIndex).toBe(0) // clamped: index 1 no longer exists
+  })
+
   it('prefers the last-used doc', () => {
     const a = saveLayoutDoc(docBody('a'))
     vi.setSystemTime(new Date('2026-01-01T00:01:00.000Z'))

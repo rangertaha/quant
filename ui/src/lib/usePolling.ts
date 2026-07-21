@@ -32,19 +32,28 @@ export function usePolling<T>(
   const fetcherRef = useRef(fetcher)
   fetcherRef.current = fetcher
 
+  // Orders fetches WITHIN one arming: the interval never awaits `run`, so a
+  // response slower than the interval overlaps the next tick's request. Each
+  // run takes a fresh sequence number and only the latest may land — without
+  // this, whichever overlapping response resolved last won, order be damned.
+  // (`generation` is the cross-arming guard: a deps change invalidates every
+  // fetch still in flight from the previous arming.)
+  const seq = useRef(0)
+
   const run = useCallback(async () => {
     const gen = generation.current
+    const mine = ++seq.current
     setLoading(true)
     try {
       const result = await fetcherRef.current()
-      if (gen === generation.current) {
+      if (gen === generation.current && mine === seq.current) {
         setData(result)
         setError(undefined)
       }
     } catch (e) {
-      if (gen === generation.current) setError(e as Error)
+      if (gen === generation.current && mine === seq.current) setError(e as Error)
     } finally {
-      if (gen === generation.current) setLoading(false)
+      if (gen === generation.current && mine === seq.current) setLoading(false)
     }
   }, [])
 
