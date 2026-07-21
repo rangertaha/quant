@@ -251,6 +251,7 @@ export function Chart({
     if (togglesRef.current.hidden) return
     const edit = editRef.current
     for (const d of drawingsRef.current) {
+      if (d.hidden) continue
       // While dragging, draw the live preview in place of the committed drawing.
       const shown = edit && edit.preview && edit.id === d.id ? edit.preview : d
       renderDrawing(ctx, shown, vp, shown.id === selectedRef.current)
@@ -793,6 +794,7 @@ export function Chart({
     indicatorSeriesRef.current = []
     let lowerPane = 0
     for (const item of indicators.items) {
+      if (item.hidden) continue
       const iDef = indicatorById(item.defId)
       if (!iDef) continue
       const paneIndex = iDef.pane === 'lower' ? ++lowerPane : 0

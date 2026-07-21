@@ -15,6 +15,7 @@ export interface RailItem {
 export const RIGHT_RAIL: RailItem[] = [
   { id: 'watch', glyph: '★', title: 'Watchlist', tab: 'watch' },
   { id: 'details', glyph: 'ⓘ', title: 'Details', tab: 'details' },
+  { id: 'objects', glyph: '🗂', title: 'Objects', tab: 'objects' },
   { id: 'alerts', glyph: '⏰', title: 'Alerts', tab: 'alerts' },
   { id: 'bots', glyph: '🤖', title: 'Bots', tab: 'bots' },
   { id: 'calendar', glyph: '📅', title: 'Calendar (soon)', soon: true },

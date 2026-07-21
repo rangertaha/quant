@@ -12,6 +12,8 @@ export interface ActiveIndicator {
   instanceId: string
   defId: string
   params: Record<string, number>
+  /** Hidden from the chart (Object Tree eye toggle) without losing its config. */
+  hidden?: boolean
 }
 
 export interface IndicatorConfig {
