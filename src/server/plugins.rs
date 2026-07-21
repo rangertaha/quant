@@ -1,6 +1,6 @@
 //! Plugin configuration — schema, validation, and the `conf.d` store.
 //!
-//! Realizes the model in [docs/reference/config.md](../../docs/reference/config.md): every plugin
+//! Realizes the model in [docs/operate/config.md](../../docs/operate/config.md): every plugin
 //! declares its config as a [`FieldSpec`] list; values default from the plugin's
 //! `conf.d/<name>.toml` drop-in and are overridable via the API. Credentials are
 //! **never** stored here — a `Secret` field holds the *name* of an entry in the
@@ -238,7 +238,7 @@ pub struct PluginStore {
 
 impl PluginStore {
     /// `config_dir` is the platform config directory; drop-ins live in its
-    /// `conf.d/` subdirectory (docs/reference/config.md).
+    /// `conf.d/` subdirectory (docs/operate/config.md).
     pub fn new(config_dir: impl AsRef<Path>) -> Self {
         PluginStore {
             dir: config_dir.as_ref().join("conf.d"),

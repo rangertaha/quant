@@ -1297,11 +1297,17 @@ async fn run_bot_action(
 /// Refuses a non-loopback bind without TLS: secrets over plain HTTP are
 /// plaintext on the wire, and this is the one mistake that cannot be undone
 /// after the fact.
+///
+/// `tls_configured` is the seam for future in-process TLS; it is always `false`
+/// today (no TLS termination is built), so the only accepted public exposure is
+/// a loopback bind behind a TLS-terminating reverse proxy.
 pub async fn serve(state: Shared, addr: SocketAddr, tls_configured: bool) -> Result<()> {
     if !addr.ip().is_loopback() && !tls_configured {
         return Err(Error::Other(anyhow::anyhow!(
-            "refusing to bind {addr} without TLS — this API manages credentials. \
-             Bind 127.0.0.1, or configure tls_cert (see docs/reference/config.md)."
+            "refusing to bind {addr} without TLS — this API manages credentials, and \
+             plaintext HTTP would expose them on the wire. In-process TLS is not built \
+             yet: bind 127.0.0.1 (the default) and put a TLS-terminating reverse proxy \
+             in front to expose it publicly. See docs/operate/config.md."
         )));
     }
 

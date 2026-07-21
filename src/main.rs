@@ -345,7 +345,7 @@ async fn main() {
     // EVERY command (not just `serve`, which re-loads with `?`) then defaults
     // are used — so a config typo is never silently dropped, whichever
     // subcommand is run.
-    let obs = match quant::config::Config::load(None, &resolve_data_dir(cli.data_dir.clone())) {
+    let obs = match quant::config::Config::load(None, &resolve_config_dir()) {
         Ok(cfg) => cfg.observability,
         Err(e) => {
             eprintln!("⚠ config: {e} — using defaults");
@@ -923,7 +923,7 @@ async fn serve(
         );
     }
 
-    // External signal sources, one TOML file each (docs/reference/config.md conf.d). Each
+    // External signal sources, one TOML file each (docs/operate/config.md conf.d). Each
     // becomes a producer task feeding a channel the runner drains. A disabled
     // source is still parsed and validated, so `enabled = false` never becomes
     // the way a config error hides.
@@ -1022,10 +1022,11 @@ async fn serve(
     // runner; the sender in `AppState` is what SSE subscribers attach to.
     let (events_tx, _events_rx) = tokio::sync::broadcast::channel::<String>(256);
 
-    // Load config.toml (data dir + storage backend) and build the shared object
-    // store. A missing file falls back to the local default rooted at the data
-    // dir, so the zero-config run is unchanged.
-    let config = quant::config::Config::load(None, &data_dir)?;
+    // Load config.toml from the CONFIG dir (not the data dir) and build the
+    // shared object store. A missing file falls back to the local default rooted
+    // at the data dir, so the zero-config run is unchanged.
+    let config_dir = resolve_config_dir();
+    let config = quant::config::Config::load(None, &config_dir)?;
     let storage = quant::data::Storage::from_config(&config.storage, &data_dir)?;
 
     let state = Arc::new(AppState {
@@ -1038,7 +1039,9 @@ async fn serve(
         jobs: quant::server::jobs::Jobs::new(),
         data_dir: data_dir.clone(),
         storage,
-        config_dir: data_dir.clone(),
+        // Plugin `conf.d/` drop-ins live under the config dir, alongside
+        // config.toml — not the data dir.
+        config_dir,
         webhooks,
         events: events_tx.clone(),
     });
@@ -1448,13 +1451,24 @@ async fn backtest(
     Ok(())
 }
 
-/// Platform data directory, per docs/reference/config.md.
+/// Platform data directory (bars, runs, state), per docs/operate/config.md.
 fn resolve_data_dir(flag: Option<PathBuf>) -> PathBuf {
     flag.unwrap_or_else(|| {
         directories::ProjectDirs::from("", "", "quant")
             .map(|d| d.data_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("./data"))
     })
+}
+
+/// Platform **config** directory (`config.toml`, `conf.d/` drop-ins), per
+/// docs/operate/config.md — distinct from the data dir (XDG_CONFIG_HOME vs
+/// XDG_DATA_HOME on Linux). Config lives here; passing the data dir instead
+/// silently ignored an operator's `config.toml` at the documented location.
+/// `QUANT_CONFIG` still overrides the file path inside `Config::load`.
+fn resolve_config_dir() -> PathBuf {
+    directories::ProjectDirs::from("", "", "quant")
+        .map(|d| d.config_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("./config"))
 }
 
 async fn backfill(

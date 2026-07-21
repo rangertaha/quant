@@ -180,35 +180,43 @@ for why storage is pluggable and shared.
 
 ## Layout
 
+The sections below are the ones the loader actually parses today. `config.toml`
+uses `deny_unknown_fields`, so **an unknown section or key makes `quant serve`
+refuse to start** (and prints `⚠ config: … — using defaults` on every other
+command) — only put sections that exist here.
+
 ```toml
-# ~/.config/quant/config.toml
+# ~/.config/quant/config.toml — every section is optional (defaults shown)
 
-[paths]
-# data_dir = "~/.local/share/quant"    # override if bars live on a bigger disk
-# state_db = "~/.local/state/quant/state.db"
+[account]
+base_currency = "USD"          # reporting currency for account equity
 
-[server]
-bind = "127.0.0.1:8088"                # refuses 0.0.0.0 without tls.cert
-# tls_cert = "/etc/quant/tls/cert.pem"
+[data]
+# dir = "~/.local/share/quant" # PARSED BUT NOT YET CONSUMED — the data dir is
+                               # resolved from --data-dir / QUANT_DATA_DIR today
 
-[risk]
-kill_switch          = true            # must be explicitly disengaged
-max_order_notional   = 1000.0
-global_max_instrument_pct = 0.30
-daily_loss_pct       = 0.05
-daily_boundary_utc   = "00:00"
-rebalance_band_bps   = 50
+[state]                        # the durable event store (state.db)
+backend = "sqlite"             # or "postgres" (needs the `postgres` feature)
+# path  = "~/.local/state/quant/state.db"   # sqlite only; defaults under data dir
+# url   = "postgres://quant@db/quant"        # postgres only
 
-[live]
-enabled         = false
-dry_run         = true
-size_multiplier = 0.1
+[storage]                      # the object store the catalogue writes through
+backend = "local"              # or "s3" (feature `aws`) / "gcs" (feature `gcp`)
+# path   = "~/.local/share/quant"            # local only; defaults to the data dir
+# bucket = "my-bars"                          # s3/gcs; credentials come from the
+# region = "us-east-1"                        # environment, NEVER this file
+# prefix = "quant/"
 
-[bots.btc_sma]
-script     = "strategies/btc_sma.rhai"
-instrument = "BTC-USD@coinbase"
-allocation = 0.4
+[observability]
+# log_level = "quant=debug,info"   # else QUANT_LOG, else the built-in default
+metrics   = false                  # enable the engine metrics counters
 ```
+
+> **Not config sections (yet).** Risk limits, the live/dry-run toggle, per-bot
+> allocations, and the server bind/TLS are set via CLI flags and `POST /commands`
+> today, **not** `config.toml`. A `[server]`/`[risk]`/`[live]`/`[bots.*]` block
+> would be rejected as an unknown section — see [index.md](../index.md) for the
+> config roadmap.
 
 ### Plugin config: `conf.d/` drop-ins
 

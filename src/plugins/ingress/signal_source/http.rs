@@ -24,7 +24,7 @@ use crate::script::parse_duration;
 
 /// What a `conf.d/*.toml` file declares for one HTTP signal source.
 ///
-/// **Unknown fields are an error** (`deny_unknown_fields`), per docs/reference/config.md:
+/// **Unknown fields are an error** (`deny_unknown_fields`), per docs/operate/config.md:
 /// a typo'd `value_pat` that silently kept a default is the class of mistake
 /// found only after it costs something.
 #[derive(Debug, Clone, Deserialize)]
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(source.poll_interval, Duration::minutes(5));
     }
 
-    /// docs/reference/config.md: a typo must fail, not silently keep a default.
+    /// docs/operate/config.md: a typo must fail, not silently keep a default.
     #[test]
     fn an_unknown_field_is_rejected() {
         let toml = r#"
