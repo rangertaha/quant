@@ -44,6 +44,8 @@ export interface Drawing {
   color: string
   width: number
   text?: string
+  /** Hidden from the chart (Object Tree eye toggle) without deleting it. */
+  hidden?: boolean
 }
 
 // How many anchors a kind collects before it's complete: 1 = single click,
@@ -527,6 +529,7 @@ function renderPriceRangeLabel(
 export function hitTest(drawings: Drawing[], vp: Viewport, x: number, y: number): string | null {
   // Topmost first: later drawings render on top, so test in reverse.
   for (let i = drawings.length - 1; i >= 0; i--) {
+    if (drawings[i].hidden) continue
     if (hits(drawings[i], vp, x, y)) return drawings[i].id
   }
   return null
