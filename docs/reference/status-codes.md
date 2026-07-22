@@ -236,6 +236,7 @@ silently dropped order is indistinguishable from a bot that chose not to trade.
 | `DATA.BAR_MISMATCH` | Locally aggregated bar differs from the venue's official candle |
 | `DATA.PARITY_DIVERGENCE` | Replay produced a different target sequence than the live run |
 | `DATA.SNAPSHOT_MISMATCH` | Snapshot disagrees with replay-from-genesis — **Critical**, blocks truncation |
+| `DATA.SCHEMA_MISMATCH` | A stored parquet (catalogue bars or signals) has an unexpected schema — a truncated, foreign, or version-mismatched file in the directory. Surfaces in the message; its machine code is `INTERNAL.UNEXPECTED` (an `anyhow`-wrapped read error) |
 
 ### `COMPARE.*` — `quant compare` gates
 

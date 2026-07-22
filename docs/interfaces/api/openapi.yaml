@@ -727,8 +727,11 @@ components:
     limit:
       name: limit
       in: query
-      description: Cap the response to the most recent N items (the tail). Omitted returns the whole window.
-      schema: { type: integer, minimum: 1 }
+      description: >-
+        Cap the response to the most recent N items (the tail), clamped to 50000.
+        Omitted defaults to the most recent 50000 — never the whole unbounded
+        series; narrow with from/to for older data.
+      schema: { type: integer, minimum: 1, maximum: 50000 }
 
   responses:
     BadRequest:
