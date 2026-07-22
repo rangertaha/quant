@@ -754,6 +754,7 @@ export function obv(bars: Bar[]): LinePoint[] {
 
 /** Money Flow Index: RSI of typical-price money flow (volume-weighted, 0..100). */
 export function mfi(bars: Bar[], period: number): LinePoint[] {
+  period = safePeriod(period)
   const out: LinePoint[] = []
   const tp = bars.map((b) => (b.high + b.low + b.close) / 3)
   const money = bars.map((b, i) => tp[i] * b.volume)
@@ -772,6 +773,7 @@ export function mfi(bars: Bar[], period: number): LinePoint[] {
 
 /** Chaikin Money Flow: volume-weighted mean of the money-flow multiplier over `period`. */
 export function cmf(bars: Bar[], period: number): LinePoint[] {
+  period = safePeriod(period)
   const out: LinePoint[] = []
   const mfv = bars.map((b) => {
     const range = b.high - b.low

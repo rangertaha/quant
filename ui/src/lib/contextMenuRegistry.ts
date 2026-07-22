@@ -26,6 +26,11 @@ export interface CtxMenuContext {
   saveImage: () => void
   openSettings: () => void
   addAlert: () => void
+  /** True for a chart type whose x-axis isn't real bar time (Renko/Line
+   * Break) — Chart.tsx suppresses ALL drawing rendering there (with a
+   * visible hint chip explaining why), so offering to add one here would be
+   * a silently-inert action rather than a real one. */
+  syntheticTime: boolean
 }
 
 const fmt = (p: number) => p.toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -35,7 +40,9 @@ export function buildContextMenu(ctx: CtxMenuContext): CtxMenuItem[] {
   if (ctx.price != null) {
     items.push({ id: 'add-alert', label: `Create alert at ${fmt(ctx.price)}`, run: ctx.addAlert })
     items.push({ id: 'copy-price', label: `Copy price ${fmt(ctx.price)}`, run: ctx.copyPrice })
-    items.push({ id: 'add-hline', label: 'Add horizontal line here', run: ctx.addHLine })
+    if (!ctx.syntheticTime) {
+      items.push({ id: 'add-hline', label: 'Add horizontal line here', run: ctx.addHLine })
+    }
   }
   items.push({ id: 'reset', label: 'Reset chart view', hint: 'fit', separatorBefore: items.length > 0, run: ctx.resetView })
   items.push({ id: 'save', label: 'Save chart image…', run: ctx.saveImage })

@@ -44,6 +44,33 @@ export function highLowData(bars: Bar[], up?: string, down?: string): Candlestic
   })
 }
 
+/**
+ * Hollow candles — TradingView's convention colors each candle by
+ * close-vs-PRIOR-close (the first bar compares to itself, so it reads as up),
+ * NOT the same-bar close-vs-open lightweight-charts' built-in candlestick
+ * coloring uses. Left to the series' own coloring, a bar that gaps down but
+ * still closes above its own open (or a doji) would render hollow/up when it
+ * should be filled/down. `up`/`down` are passed in to keep this pure — an "up"
+ * bar gets a transparent fill (hollow) with an up-colored border; a "down"
+ * bar is filled solid in `down`.
+ */
+export function hollowData(bars: Bar[], up?: string, down?: string): CandlestickData[] {
+  return bars.map((b, i) => {
+    const prev = i === 0 ? b.close : bars[i - 1].close
+    const isUp = b.close >= prev
+    const border = up && down ? (isUp ? up : down) : undefined
+    const fill = up && down ? (isUp ? 'rgba(0,0,0,0)' : down) : undefined
+    return {
+      time: b.time as UTCTimestamp,
+      open: b.open,
+      high: b.high,
+      low: b.low,
+      close: b.close,
+      ...(border ? { color: fill, borderColor: border, wickColor: border } : {}),
+    }
+  })
+}
+
 /** Wilder-smoothed ATR over the loaded bars; NaN when fewer than 2 bars. */
 function lastAtr(bars: Bar[], length: number): number {
   if (bars.length < 2) return NaN
