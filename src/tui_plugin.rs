@@ -116,6 +116,189 @@ impl Client {
     }
 }
 
+/// The plugin's kind as a lowercase label (`broker`, `notifier`, …).
+fn kind_label(kind: quant::server::plugins::PluginKind) -> String {
+    format!("{kind:?}").to_lowercase()
+}
+
+/// `quant plugin list` — the plugins available to configure, from the compiled-in
+/// registry. Local; no server needed.
+pub fn list() -> Result<()> {
+    let mut plugins = registry();
+    plugins.sort_by(|a, b| {
+        kind_label(a.kind)
+            .cmp(&kind_label(b.kind))
+            .then(a.name.cmp(b.name))
+    });
+    println!("Plugins available to configure:\n");
+    println!("  {:<18} {:<12} FIELDS", "NAME", "KIND");
+    for d in &plugins {
+        println!(
+            "  {:<18} {:<12} {}",
+            d.name,
+            kind_label(d.kind),
+            d.fields.len()
+        );
+    }
+    println!("\nInspect:   quant plugin get <name>");
+    println!("Configure: quant plugin config <name>");
+    Ok(())
+}
+
+/// A field's kind as a short display label.
+fn field_kind_label(k: &FieldKind) -> String {
+    match k {
+        FieldKind::String => "string".into(),
+        FieldKind::Text => "text".into(),
+        FieldKind::Integer => "integer".into(),
+        FieldKind::Float => "float".into(),
+        FieldKind::Boolean => "bool".into(),
+        FieldKind::StringList => "list".into(),
+        FieldKind::Enum(opts) => format!("enum[{}]", opts.join("|")),
+        FieldKind::Secret => "secret".into(),
+    }
+}
+
+/// Render a config `Value` for display.
+fn render_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| x.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Null => "<unset>".into(),
+        other => other.to_string(),
+    }
+}
+
+/// `quant plugin get <plugin>` — the plugin's details: schema, current effective
+/// config (file defaults ⊕ overrides, fetched from a running server), instances,
+/// and which secrets are set. Talks to `quant server`; needs `QUANT_TOKEN`.
+pub async fn show(name: &str, url: &str) -> Result<()> {
+    let Some(desc) = descriptor(name) else {
+        let known: Vec<&str> = registry().iter().map(|d| d.name).collect();
+        return Err(Error::Other(anyhow::anyhow!(
+            "PLUGIN.UNKNOWN: no plugin named '{name}' — known: {}",
+            known.join(", ")
+        )));
+    };
+    let cfg = Client::new(url).get_override(name).await.map_err(|e| {
+        Error::Other(anyhow::anyhow!(
+            "{e} (is `quant server` running at {url} with QUANT_TOKEN set?)"
+        ))
+    })?;
+
+    println!("Plugin:    {} ({})", desc.name, kind_label(desc.kind));
+    println!("Enabled:   {}", cfg.plugin.enabled);
+    // Multi-instance is task #35; today each plugin is a single instance.
+    println!("Instances: 1 (single-instance; multiple instances are task #35)");
+    println!("\nConfiguration (effective: file defaults ⊕ overrides):");
+    for f in &desc.fields {
+        let value = if matches!(f.kind, FieldKind::Secret) {
+            match cfg.secrets.get(f.key) {
+                Some(n) => format!("<secret: {n}> (set)"),
+                None => "<secret, not set>".into(),
+            }
+        } else {
+            match cfg.config.get(f.key).or(f.default.as_ref()) {
+                Some(v) => render_value(v),
+                None => "<unset>".into(),
+            }
+        };
+        let req = if f.required { "  *required" } else { "" };
+        println!(
+            "  {:<18} {:<10} {}{}",
+            f.key,
+            field_kind_label(&f.kind),
+            value,
+            req
+        );
+        if !f.help.is_empty() {
+            println!("  {:<18} {:<10} — {}", "", "", f.help);
+        }
+    }
+    Ok(())
+}
+
+/// `quant login <username>` — exchange a secret for a JWT session token.
+///
+/// Prompts for the secret (masked so it is not echoed or left in shell history),
+/// POSTs it to the public `/login`, and prints the returned token to use as the
+/// bearer.
+pub async fn login(username: &str, url: &str) -> Result<()> {
+    let secret = read_secret(&format!("Secret for {username}: "))?;
+    let base = url.trim_end_matches('/');
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/login"))
+        .json(&serde_json::json!({ "username": username, "secret": secret }))
+        .send()
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("login request failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        // A bad credential is a flat 401 — no hint which of the two was wrong.
+        return Err(Error::Other(anyhow::anyhow!(
+            "login failed ({status}) — check the username and secret"
+        )));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("login response: {e}")))?;
+    let token = body
+        .get("token")
+        .and_then(|t| t.as_str())
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("login response had no token")))?;
+    println!("Logged in as {username}. Session token (JWT):\n\n{token}\n");
+    println!("Use it as the bearer token:\n  export QUANT_TOKEN={token}");
+    Ok(())
+}
+
+/// Read a line from the terminal without echoing it (a masked password prompt).
+fn read_secret(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    std::io::stdout().flush().map_err(oops)?;
+    if !stdout().is_terminal() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "login needs an interactive terminal to read the secret"
+        )));
+    }
+    enable_raw_mode().map_err(oops)?;
+    let mut secret = String::new();
+    let result = loop {
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break Err(Error::Other(anyhow::anyhow!("cancelled")))
+                }
+                KeyCode::Char(c) => {
+                    secret.push(c);
+                    print!("*");
+                    let _ = std::io::stdout().flush();
+                }
+                KeyCode::Backspace if !secret.is_empty() => {
+                    secret.pop();
+                    print!("\u{8} \u{8}");
+                    let _ = std::io::stdout().flush();
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(e) => break Err(oops(e)),
+        }
+    };
+    disable_raw_mode().map_err(oops)?;
+    println!();
+    result.map(|()| secret)
+}
+
 /// The editable state of one field.
 enum Editor {
     /// A text buffer: `String`, `Text`, `Integer`, `Float`, or a comma-joined

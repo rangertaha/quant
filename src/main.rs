@@ -1,8 +1,9 @@
 //! The `quant` binary.
 //!
-//! Commands: `backfill run/status/verify/bars`, `test` (alias `backtest`),
-//! `paper`, `serve`, `tui`, `verify-parity`, `compare`, `docs`, `completions`.
-//! See docs/cli/index.md for the full reference.
+//! Commands: `data run/status/verify/bars` (alias `backfill`), `test` (alias
+//! `backtest`), `paper`, `server` (alias `serve`), `tui`, `plugin
+//! list/get/config`, `login`, `live`, `mcp`, `docs`. A `--completions <shell>`
+//! flag prints a completion script. See docs/cli/index.md for the full reference.
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 
-use quant::cli::{fmt_delta, fmt_metric, fmt_signed_money, parse_bot_spec, parse_date};
+use quant::cli::{parse_bot_spec, parse_date};
 use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
 
@@ -62,14 +63,14 @@ const DATE_HELP: &str = "Date as YYYY-MM-DD";
     // Group the flat commands in --help by what they are for.
     after_help = "EXAMPLES:\n\
         \x20 # Fetch a year of hourly BTC candles, then check the catalogue\n\
-        \x20 quant backfill run BTC-USD --from 2023-01-01 --to 2024-01-01\n\
-        \x20 quant backfill verify\n\n\
+        \x20 quant data run BTC-USD --from 2023-01-01 --to 2024-01-01\n\
+        \x20 quant data verify\n\n\
         \x20 # Test a strategy over the stored data\n\
         \x20 quant test BTC-USD --bot strategies/btc_sma.rhai --from 2023-01-01\n\n\
         \x20 # Paper-trade the same script against the live feed\n\
         \x20 quant paper BTC-USD --bot strategies/btc_sma.rhai\n\n\
         \x20 # Run the control plane with a bot and an external signal source\n\
-        \x20 quant serve --bot btc=strategies/btc_sma.rhai:0.5 \\\n\
+        \x20 quant server --bot btc=strategies/btc_sma.rhai:0.5 \\\n\
         \x20              --signal-source strategies/signals/funding_rate.toml\n\n\
         ENVIRONMENT:\n\
         \x20 QUANT_DATA_DIR   catalogue + state location (see --data-dir)\n\
@@ -86,8 +87,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
+    /// Print a shell completion script and exit, e.g. `--completions bash`.
+    #[arg(long, value_enum, value_name = "SHELL")]
+    completions: Option<clap_complete::Shell>,
+
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -97,8 +102,12 @@ enum Command {
     /// `run` fetches; `status`, `verify`, and `bars` inspect. These verbs are
     /// reserved words — anything else in that position is read as an instrument,
     /// and since instruments always contain a `-`, the two cannot collide.
-    #[command(subcommand_required = true, arg_required_else_help = true)]
-    Backfill {
+    #[command(
+        visible_alias = "backfill",
+        subcommand_required = true,
+        arg_required_else_help = true
+    )]
+    Data {
         #[command(subcommand)]
         what: Backfill,
     },
@@ -173,7 +182,7 @@ enum Command {
         /// Stop after this many closed bars [default: run until interrupted]
         #[arg(long, value_name = "N")]
         bars: Option<usize>,
-        /// Record ticks here so `verify-parity` can replay the session
+        /// Record ticks here so the parity job can replay the session
         #[arg(long, value_name = "FILE")]
         record: Option<PathBuf>,
     },
@@ -183,11 +192,14 @@ enum Command {
     /// The 24/7 deployment mode. Reads and every mutation go over HTTP; jobs
     /// (backfill, verify) are submitted to `POST /jobs`. Set QUANT_TOKEN to pin
     /// the bearer token, or one is generated and printed at startup.
-    #[command(after_help = "EXAMPLE:\n\
-        \x20 QUANT_TOKEN=secret quant serve \\\n\
+    #[command(
+        visible_alias = "serve",
+        after_help = "EXAMPLE:\n\
+        \x20 QUANT_TOKEN=secret quant server \\\n\
         \x20   --bot btc=strategies/btc_sma.rhai:0.5 \\\n\
-        \x20   --signal-source strategies/signals/funding_rate.toml")]
-    Serve {
+        \x20   --signal-source strategies/signals/funding_rate.toml"
+    )]
+    Server {
         /// Address to listen on. A non-loopback bind is refused without TLS.
         #[arg(long, default_value = "127.0.0.1:8088", value_name = "ADDR")]
         bind: String,
@@ -210,7 +222,7 @@ enum Command {
         equity: f64,
     },
 
-    /// Full-screen terminal UI for a running `quant serve`.
+    /// Full-screen terminal UI for a running `quant server`.
     ///
     /// A full-screen application over the control plane: it takes over the
     /// terminal on the alternate screen, shows a persistent header / bot table /
@@ -236,56 +248,43 @@ enum Command {
         cmd: PluginCmd,
     },
 
-    /// Replay recorded ticks twice and diff the two decision traces.
+    /// Log in to a running server and obtain a session token (JWT).
     ///
-    /// `compare` measures outcomes (slippage, P&L); this measures DECISIONS —
-    /// the byte-for-byte target sequence must replay identically over the same
-    /// recorded ticks, or replay-based validation means nothing. (Diffing the
-    /// replay against the recorded session's own trace is the designed next
-    /// step — see docs/concepts/architecture/parity.md.)
-    #[command(
-        visible_alias = "parity",
-        after_help = "EXAMPLE:\n\
-        \x20 quant verify-parity --ticks ticks.jsonl --bot strategies/btc_sma.rhai"
-    )]
-    VerifyParity {
-        /// Ticks recorded by `quant paper --record`
-        #[arg(long, value_name = "FILE")]
-        ticks: PathBuf,
-        /// The script that produced them
-        #[arg(long, value_name = "FILE")]
-        bot: PathBuf,
-        #[arg(long, default_value = "BTC-USD", value_name = "SYMBOL", help = SYMBOL_HELP)]
-        symbol: String,
-        #[arg(long, default_value = "1m", value_name = "TF", help = TF_HELP)]
-        tf: String,
+    /// Prompts for your secret (masked), exchanges it at `POST /login`, and prints
+    /// the session token to use as the bearer (`export QUANT_TOKEN=<token>`).
+    Login {
+        /// Your username.
+        #[arg(value_name = "USERNAME")]
+        username: String,
+        /// Base URL of the running server.
+        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
+        url: String,
     },
 
-    /// Compare two stored runs' outcomes — P&L deltas and execution slippage.
+    /// Arm LIVE-money execution (real orders to a venue).
     ///
-    /// A is the baseline (typically the backtest), B the candidate (a paper or
-    /// live run); slippage is B measured against A. Where `verify-parity` checks
-    /// decisions replay deterministically, this checks the outcomes are close
-    /// enough to promote — it exits non-zero if mean slippage exceeds the
-    /// tolerance, so it gates a promotion in a script.
-    #[command(after_help = "EXAMPLE:\n\
-        \x20 quant compare bt_btcusd_20240101T000000 paper_btcusd_20240102T000000\n\
-        \x20 quant compare <backtest-id> <paper-id> --tolerance-bps 5")]
-    Compare {
-        /// Baseline run id (e.g. the backtest)
-        #[arg(value_name = "RUN_A")]
-        a: String,
-        /// Candidate run id (e.g. the paper session)
-        #[arg(value_name = "RUN_B")]
-        b: String,
-        /// Fail if mean execution slippage exceeds this many basis points
-        #[arg(long, default_value_t = 10.0, value_name = "BPS")]
-        tolerance_bps: f64,
+    /// SAFETY: live execution places real orders. It is gated — it refuses to arm
+    /// without the safety prerequisites (a wired real broker, 2FA), and real
+    /// broker execution is not wired yet, so today this reports what is missing
+    /// rather than trading. Use `quant paper` for a live-feed dry run.
+    Live {
+        /// Address to listen on. A non-loopback bind is refused without TLS.
+        #[arg(long, default_value = "127.0.0.1:8088", value_name = "ADDR")]
+        bind: String,
+        /// Acknowledge that this arms REAL-money trading.
+        #[arg(long)]
+        i_understand_real_money: bool,
     },
+
+    /// Run an MCP (Model Context Protocol) server — PLACEHOLDER for future work.
+    ///
+    /// Will expose the control plane to AI agents/tools over MCP. Not implemented
+    /// yet; today it reports that and exits.
+    Mcp,
 
     /// Serve the API reference — the OpenAPI spec and a browsable viewer.
     ///
-    /// Renders the same embedded spec `quant serve` exposes at `/docs`, so the
+    /// Renders the same embedded spec `quant server` exposes at `/docs`, so the
     /// reference is available without a running control plane. The raw spec is
     /// at `/openapi.yaml` for any OpenAPI tooling.
     #[command(after_help = "EXAMPLE:\n\
@@ -296,22 +295,26 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8090", value_name = "ADDR")]
         bind: String,
     },
-
-    /// Print a shell completion script.
-    ///
-    /// Enable, e.g. for bash: `quant completions bash > ~/.local/share/bash-completion/completions/quant`
-    Completions {
-        /// Shell to generate completions for
-        #[arg(value_enum, value_name = "SHELL")]
-        shell: clap_complete::Shell,
-    },
 }
 
 /// `quant plugin ...` subcommands.
 #[derive(Subcommand, Debug)]
 enum PluginCmd {
+    /// List the plugins available to configure (name, kind, field count). Local —
+    /// reads the compiled-in plugin registry, no server needed.
+    List,
+    /// Show a plugin's details: its schema fields, current effective config, and
+    /// instances. Talks to a running `quant server` for the config — needs
+    /// `QUANT_TOKEN` set.
+    Get {
+        /// The plugin name (see `quant plugin list`).
+        plugin: String,
+        /// Base URL of the running server.
+        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
+        url: String,
+    },
     /// Edit a plugin's config in an interactive terminal form driven by its
-    /// schema (`quant plugin config <plugin>`). Talks to a running `quant serve`,
+    /// schema (`quant plugin config <plugin>`). Talks to a running `quant server`,
     /// which owns the config-override store — needs `QUANT_TOKEN` set.
     Config {
         /// The plugin name (as listed in the plugin registry).
@@ -329,8 +332,8 @@ enum Backfill {
         name = "run",
         visible_alias = "fetch",
         after_help = "EXAMPLE:\n\
-        \x20 quant backfill run BTC-USD --from 2023-01-01 --to 2024-01-01\n\
-        \x20 quant backfill run BTC-USD --venue kraken --from 2024-01-01"
+        \x20 quant data run BTC-USD --from 2023-01-01 --to 2024-01-01\n\
+        \x20 quant data run BTC-USD --venue kraken --from 2024-01-01"
     )]
     Run {
         #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
@@ -353,7 +356,7 @@ enum Backfill {
     Verify,
     /// Query stored bars with SQL (DataFusion).
     #[command(after_help = "EXAMPLE:\n\
-        \x20 quant backfill bars BTC-USD --sql \"SELECT * FROM bars ORDER BY ts_open DESC LIMIT 5\"")]
+        \x20 quant data bars BTC-USD --sql \"SELECT * FROM bars ORDER BY ts_open DESC LIMIT 5\"")]
     Bars {
         #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
         symbol: String,
@@ -417,7 +420,40 @@ async fn main() {
     }
 }
 
+/// `quant live` — arm live-money execution. GATED: it never places real orders
+/// today. It requires the explicit acknowledgement flag, then refuses because the
+/// real-broker execution path is not wired (Phase 5) — reporting what is missing
+/// rather than silently running paper under a "live" label or trading for real.
+async fn live(bind: &str, acknowledged: bool) -> Result<()> {
+    if !acknowledged {
+        return Err(Error::Other(anyhow::anyhow!(
+            "LIVE.NOT_ARMED: live trading places REAL orders. Re-run with \
+             --i-understand-real-money to acknowledge. Use `quant paper` for a \
+             live-feed dry run."
+        )));
+    }
+    Err(Error::Other(anyhow::anyhow!(
+        "LIVE.NOT_WIRED: real-broker execution is not wired yet — no live venue \
+         orders are placed (bind {bind} unused). Arming lands with the real-broker \
+         + YubiKey-2FA work (docs/planning/auth-multiuser-2fa.md). Run `quant paper`."
+    )))
+}
+
 async fn run(cli: Cli) -> Result<()> {
+    // `--completions` short-circuits: print the script and exit, no command or
+    // catalogue needed.
+    if let Some(shell) = cli.completions {
+        completions(shell);
+        return Ok(());
+    }
+    // No subcommand (and no completions): show help rather than erroring.
+    let Some(command) = cli.command else {
+        use clap::CommandFactory;
+        let _ = Cli::command().print_help();
+        println!();
+        return Ok(());
+    };
+
     // Capture the explicit config path (the `--config` flag) before `cli` is
     // partially moved below, so every config load in this command sees it.
     let config_path = cli.config.clone();
@@ -437,8 +473,8 @@ async fn run(cli: Cli) -> Result<()> {
         None => Catalog::new(data_dir),
     };
 
-    match cli.command {
-        Command::Backfill { what } => match what {
+    match command {
+        Command::Data { what } => match what {
             Backfill::Run {
                 symbol,
                 tf,
@@ -475,7 +511,7 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Serve {
+        Command::Server {
             bind,
             bots,
             signal_sources,
@@ -497,14 +533,19 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Tui { url, interval } => tui::run(&url, interval).await,
         Command::Plugin { cmd } => match cmd {
+            PluginCmd::List => tui_plugin::list(),
+            PluginCmd::Get { plugin, url } => tui_plugin::show(&plugin, &url).await,
             PluginCmd::Config { plugin, url } => tui_plugin::run(&plugin, &url).await,
         },
-        Command::VerifyParity {
-            ticks,
-            bot,
-            symbol,
-            tf,
-        } => verify_parity(&ticks, &bot, &symbol, &tf),
+        Command::Login { username, url } => tui_plugin::login(&username, &url).await,
+        Command::Live {
+            bind,
+            i_understand_real_money,
+        } => live(&bind, i_understand_real_money).await,
+        Command::Mcp => Err(Error::Other(anyhow::anyhow!(
+            "MCP.NOT_IMPLEMENTED: the MCP server is a placeholder for future work \
+             (exposing the control plane to AI agents/tools over MCP)."
+        ))),
         Command::Backtest {
             symbol,
             tf,
@@ -534,16 +575,7 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Compare {
-            a,
-            b,
-            tolerance_bps,
-        } => compare_runs(&catalog, &a, &b, tolerance_bps),
         Command::Docs { bind } => quant::server::docs::serve(&bind).await,
-        Command::Completions { shell } => {
-            completions(shell);
-            Ok(())
-        }
     }
 }
 
@@ -831,7 +863,7 @@ async fn paper(
                 })
             })
             .collect();
-        // The tick recording is a SECONDARY artifact (it feeds `verify-parity`).
+        // The tick recording is a SECONDARY artifact (it feeds the parity job).
         // Warn on failure rather than abort — like the reconcile and run-artifact
         // writes below — so a mistyped `--record` path (e.g. a missing parent
         // dir) does not discard the completed session's primary run artifact.
@@ -898,7 +930,7 @@ async fn paper(
             &metrics,
         );
         match RunStore::new(catalog.root()).write(&artifact) {
-            Ok(()) => println!("  run saved · {run_id}  (view in `quant serve` dashboard)"),
+            Ok(()) => println!("  run saved · {run_id}  (view in `quant server` dashboard)"),
             Err(e) => eprintln!("  ⚠  could not save run artifact: {e}"),
         }
     }
@@ -1011,7 +1043,7 @@ async fn serve(
 
     // The bootstrap token comes from the environment or a file — never from
     // the API itself, which would be a circular dependency that locks you out.
-    // An *empty* QUANT_TOKEN (a common shell mistake: `QUANT_TOKEN= quant serve`)
+    // An *empty* QUANT_TOKEN (a common shell mistake: `QUANT_TOKEN= quant server`)
     // must NOT disable auth — treat empty as absent and generate one, so the
     // control plane is never silently open.
     let token = std::env::var("QUANT_TOKEN")
@@ -1531,197 +1563,6 @@ async fn serve(
     http_serve(state, addr, false).await
 }
 
-/// Replay recorded ticks twice through the backtest runner and diff the two
-/// decision traces — determinism over real recorded data. Diffing against the
-/// session's own recorded trace is the designed next step (parity.md).
-fn verify_parity(
-    ticks_path: &std::path::Path,
-    bot_path: &std::path::Path,
-    symbol: &str,
-    tf: &str,
-) -> Result<()> {
-    use quant::backtest::{compare_parity, run as run_backtest, BacktestConfig};
-    use quant::core::event::Tick;
-    use quant::data::aggregate::aggregate;
-    use rust_decimal::Decimal;
-
-    let symbol = Symbol::new(symbol)?;
-    let tf: Timeframe = tf.parse()?;
-    let source = std::fs::read_to_string(bot_path)?;
-
-    let raw = std::fs::read_to_string(ticks_path)?;
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_str(&raw).map_err(|e| Error::Other(e.into()))?;
-
-    let ticks: Vec<Tick> = rows
-        .iter()
-        .filter_map(|r| {
-            Some(Tick {
-                ts: r.get("ts")?.as_str()?.parse().ok()?,
-                symbol: symbol.clone(),
-                price: quant::core::Price(r.get("price")?.as_str()?.parse::<Decimal>().ok()?),
-                size: quant::core::Quantity(r.get("size")?.as_str()?.parse::<Decimal>().ok()?),
-            })
-        })
-        .collect();
-
-    if ticks.is_empty() {
-        return Err(Error::Other(anyhow::anyhow!(
-            "no ticks in {} — record a session with `quant paper --record`",
-            ticks_path.display()
-        )));
-    }
-
-    let end = ticks.last().expect("non-empty").ts;
-    let bars = aggregate(&ticks, tf, Venue::Coinbase, end);
-
-    // Two independent replays through the same runner.
-    let a = run_backtest(
-        &bars,
-        &mut quant::script::RhaiBot::compile("replay_a", &source)?,
-        &BacktestConfig::default(),
-    )?;
-    let b = run_backtest(
-        &bars,
-        &mut quant::script::RhaiBot::compile("replay_b", &source)?,
-        &BacktestConfig::default(),
-    )?;
-
-    let report = compare_parity(&a.decisions, &b.decisions);
-
-    println!();
-    println!(
-        "  {} ticks · {} closed bars · {} decisions",
-        ticks.len(),
-        bars.len(),
-        report.decisions
-    );
-    if report.is_identical() {
-        println!("  ✓ decision traces identical");
-    } else {
-        println!("  ✗ {} divergence(s)", report.divergences.len());
-        for d in report.divergences.iter().take(5) {
-            println!(
-                "      bar {}  live {:?}  replay {:?}",
-                d.index, d.live, d.replay
-            );
-        }
-        return Err(Error::Other(anyhow::anyhow!("DATA.PARITY_DIVERGENCE")));
-    }
-    println!();
-    Ok(())
-}
-
-/// `quant compare <a> <b>` — the outcome view over two stored runs.
-///
-/// Loads both artifacts from the run store, prints a metric-delta table and a
-/// fill-level slippage summary, and gates: mean slippage over the tolerance, or
-/// fills that do not line up, exits non-zero. The decision-level counterpart is
-/// `verify-parity`.
-fn compare_runs(catalog: &Catalog, a_id: &str, b_id: &str, tolerance_bps: f64) -> Result<()> {
-    use quant::server::runs::{FillComparison, RunStore};
-
-    let store = RunStore::new(catalog.root());
-    let a = load_run(&store, a_id)?;
-    let b = load_run(&store, b_id)?;
-    let cmp = a.compare(&b);
-
-    println!();
-    println!("  compare");
-    println!(
-        "    A  {:<8} {}   {} {}",
-        a.summary.kind.as_str(),
-        a.summary.id,
-        a.summary.symbol,
-        a.summary.timeframe
-    );
-    println!(
-        "    B  {:<8} {}   {} {}",
-        b.summary.kind.as_str(),
-        b.summary.id,
-        b.summary.symbol,
-        b.summary.timeframe
-    );
-    println!();
-
-    println!("    {:<16} {:>12} {:>12} {:>12}", "metric", "A", "B", "Δ");
-    for m in &cmp.metrics {
-        println!(
-            "    {:<16} {:>12} {:>12} {:>12}",
-            m.key,
-            fmt_metric(&m.key, m.a),
-            fmt_metric(&m.key, m.b),
-            fmt_delta(&m.key, m.delta()),
-        );
-    }
-    println!();
-
-    match cmp.fills {
-        FillComparison::Aligned(s) if s.pairs == 0 => {
-            println!("    fills  none to compare");
-            println!();
-            Ok(())
-        }
-        FillComparison::Aligned(s) => {
-            println!(
-                "    fills  {} paired · mean slippage {:.1} bps · worst {:.1} bps · Δfee {} · Δnotional {}",
-                s.pairs,
-                s.mean_bps,
-                s.worst_bps,
-                fmt_signed_money(s.fee_diff),
-                fmt_signed_money(s.notional),
-            );
-            if s.mean_bps.abs() <= tolerance_bps {
-                println!("    ✓ within tolerance ({tolerance_bps:.1} bps)");
-                println!();
-                Ok(())
-            } else {
-                println!(
-                    "    ✗ mean slippage {:.1} bps exceeds tolerance {tolerance_bps:.1} bps",
-                    s.mean_bps
-                );
-                println!();
-                Err(Error::Other(anyhow::anyhow!("COMPARE.SLIPPAGE_EXCEEDED")))
-            }
-        }
-        FillComparison::Diverged {
-            a_fills,
-            b_fills,
-            at,
-        } => {
-            match at {
-                Some(i) => {
-                    println!("    fills  ✗ diverged at #{i} — the runs took different sides there")
-                }
-                None => println!("    fills  ✗ diverged — A has {a_fills}, B has {b_fills}"),
-            }
-            println!(
-                "    → outcomes are not comparable at the fill level; run `quant verify-parity` to see where the decisions split"
-            );
-            println!();
-            Err(Error::Other(anyhow::anyhow!("COMPARE.FILLS_DIVERGED")))
-        }
-    }
-}
-
-/// Load a run by id, or fail with the ids that *are* present — there is no
-/// `quant runs` list command yet, so a typo should still point somewhere.
-fn load_run(
-    store: &quant::server::runs::RunStore,
-    id: &str,
-) -> Result<quant::server::runs::RunArtifact> {
-    if let Some(run) = store.get(id)? {
-        return Ok(run);
-    }
-    let have: Vec<String> = store.list()?.into_iter().map(|s| s.id).collect();
-    let hint = if have.is_empty() {
-        "no runs stored yet — produce one with `quant test` or `quant paper`".to_string()
-    } else {
-        format!("known runs: {}", have.join(", "))
-    };
-    Err(Error::Other(anyhow::anyhow!("no run `{id}` — {hint}")))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn backtest(
     catalog: &Catalog,
@@ -1755,7 +1596,7 @@ async fn backtest(
     if bars.is_empty() {
         return Err(Error::Other(anyhow::anyhow!(
             "no bars stored for {symbol} {tf} on {venue} — run \
-             `quant backfill run {symbol} --venue {venue} --from <DATE>` first"
+             `quant data run {symbol} --venue {venue} --from <DATE>` first"
         )));
     }
 
@@ -1866,7 +1707,7 @@ async fn backtest(
     );
     let store = quant::server::runs::RunStore::new(catalog.root());
     match store.write(&artifact) {
-        Ok(()) => println!("  run saved · {run_id}  (view in `quant serve` dashboard)"),
+        Ok(()) => println!("  run saved · {run_id}  (view in `quant server` dashboard)"),
         Err(e) => eprintln!("  ⚠  could not save run artifact: {e}"),
     }
     println!();
@@ -1984,7 +1825,7 @@ async fn backfill(
     );
     if !report.is_clean() {
         println!(
-            "  ⚠  {} gap(s) remain — `quant backfill verify` for detail",
+            "  ⚠  {} gap(s) remain — `quant data verify` for detail",
             report.gaps.len()
         );
     }
@@ -1994,7 +1835,7 @@ async fn backfill(
 async fn status(catalog: &Catalog) -> Result<()> {
     let series = catalog.series().await?;
     if series.is_empty() {
-        println!("  no data yet — try `quant backfill run BTC-USD --from 2024-01-01`");
+        println!("  no data yet — try `quant data run BTC-USD --from 2024-01-01`");
         return Ok(());
     }
 
@@ -2068,7 +1909,7 @@ async fn verify(catalog: &Catalog) -> Result<()> {
 
     if !clean {
         println!("\n  Gaps are often genuine venue outages. Re-run backfill to refill:");
-        println!("    quant backfill run <SYMBOL> --from <DATE>");
+        println!("    quant data run <SYMBOL> --from <DATE>");
     }
     Ok(())
 }
@@ -2187,25 +2028,34 @@ mod tests {
 
         let cli = Cli::parse_from(["quant", "test", "BTC-USD", "--venue", "kraken"]);
         match cli.command {
-            Command::Backtest { venue, .. } => assert_eq!(venue, "kraken"),
+            Some(Command::Backtest { venue, .. }) => assert_eq!(venue, "kraken"),
             other => panic!("expected Backtest, got {other:?}"),
         }
 
         let cli = Cli::parse_from(["quant", "test", "BTC-USD"]);
         match cli.command {
-            Command::Backtest { venue, .. } => {
+            Some(Command::Backtest { venue, .. }) => {
                 assert_eq!(venue, "coinbase", "default is unchanged")
             }
             other => panic!("expected Backtest, got {other:?}"),
         }
 
-        let cli = Cli::parse_from(["quant", "backfill", "bars", "BTC-USD", "--venue", "binance"]);
+        // `data` is the command; `backfill` still works as an alias.
+        let cli = Cli::parse_from(["quant", "data", "bars", "BTC-USD", "--venue", "binance"]);
         match cli.command {
-            Command::Backfill {
+            Some(Command::Data {
                 what: Backfill::Bars { venue, .. },
-            } => assert_eq!(venue, "binance"),
-            other => panic!("expected Backfill::Bars, got {other:?}"),
+            }) => assert_eq!(venue, "binance"),
+            other => panic!("expected Data::Bars, got {other:?}"),
         }
+        // The alias resolves to the same variant.
+        let aliased = Cli::parse_from(["quant", "backfill", "verify"]);
+        assert!(matches!(
+            aliased.command,
+            Some(Command::Data {
+                what: Backfill::Verify
+            })
+        ));
     }
 
     #[test]
