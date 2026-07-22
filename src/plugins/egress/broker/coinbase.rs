@@ -373,17 +373,24 @@ impl CoinbaseBroker {
     /// submission, so `filled_size` / `executed_value` / `fill_fees` are the
     /// executed truth and the average price is value / size. Zero filled means a
     /// rejected or uncrossed order — an error, not a phantom zero fill that would
-    /// tell the engine a trade happened when none did.
+    /// tell the engine a trade happened when none did. A missing or unparseable
+    /// field is likewise an error rather than a defaulted zero: silently treating
+    /// a malformed `executed_value` as 0 would otherwise produce a real non-zero
+    /// `filled_size` at a phantom zero price.
     fn fill_from_order(order: &Order, ts: DateTime<Utc>, v: &serde_json::Value) -> Result<Fill> {
-        let field = |k: &str| -> Decimal {
+        let field = |k: &str| -> Result<Decimal> {
             v.get(k)
                 .and_then(|x| x.as_str())
                 .and_then(|s| s.parse().ok())
-                .unwrap_or_default()
+                .ok_or_else(|| {
+                    Error::Other(anyhow::anyhow!(
+                        "LIVE.MALFORMED_FILL: missing or unparseable {k}: {v}"
+                    ))
+                })
         };
-        let filled = field("filled_size");
-        let value = field("executed_value");
-        let fee = field("fill_fees");
+        let filled = field("filled_size")?;
+        let value = field("executed_value")?;
+        let fee = field("fill_fees")?;
         if filled <= Decimal::ZERO {
             return Err(Error::Other(anyhow::anyhow!(
                 "LIVE.NOT_FILLED: order reported zero filled size: {v}"
@@ -966,6 +973,29 @@ mod tests {
             .with_credentials(creds());
         let err = broker.place_order(&order(), ts()).await.unwrap_err();
         assert!(err.to_string().contains("LIVE.NOT_FILLED"), "got {err}");
+    }
+
+    /// A non-zero `filled_size` with a missing/unparseable `executed_value` must
+    /// error, not silently default to a phantom zero price — a real quantity
+    /// filled at price 0 would corrupt the position's average cost and equity.
+    #[tokio::test]
+    async fn place_order_malformed_executed_value_is_an_error_not_a_zero_price() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "id": "o3", "status": "done", "settled": true,
+            "filled_size": "0.01", "executed_value": null, "fill_fees": "2.52",
+        });
+        Mock::given(method("POST"))
+            .and(path("/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        let err = broker.place_order(&order(), ts()).await.unwrap_err();
+        assert!(err.to_string().contains("LIVE.MALFORMED_FILL"), "got {err}");
     }
 
     /// A 429 on an order is retryable (matching the read paths), not a hard reject.
