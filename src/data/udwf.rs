@@ -84,32 +84,7 @@ impl WindowUDFImpl for IncrementalUdwf {
         &self,
         args: PartitionEvaluatorArgs,
     ) -> DFResult<Box<dyn PartitionEvaluator>> {
-        // The period arrives as a signed Int64 literal in the second argument; a
-        // missing/non-int literal falls back to the default 14.
-        let raw = args
-            .input_exprs()
-            .get(1)
-            .and_then(|e| e.downcast_ref::<datafusion::physical_expr::expressions::Literal>())
-            .and_then(|lit| match lit.value() {
-                datafusion::common::ScalarValue::Int64(Some(n)) => Some(*n),
-                _ => None,
-            });
-
-        // Validate BEFORE the `as usize` cast. A negative literal (`sma(close, -1)`)
-        // would wrap to `usize::MAX` and a huge positive would ask for a giant
-        // `VecDeque::with_capacity` — both a `capacity overflow` panic / allocation
-        // abort. Reject anything outside `[1, MAX_INDICATOR_PERIOD]` as a clean SQL
-        // plan error instead. (Same bound as the HTTP route and backtest job.)
-        let period = match raw {
-            None => 14,
-            Some(n) if (1..=MAX_INDICATOR_PERIOD as i64).contains(&n) => n as usize,
-            Some(n) => {
-                return Err(datafusion::common::DataFusionError::Plan(format!(
-                    "indicator period must be between 1 and {MAX_INDICATOR_PERIOD} (got {n})"
-                )));
-            }
-        };
-
+        let period = parse_period(args.input_exprs().get(1))?;
         Ok(Box::new(IncrementalEvaluator {
             indicator: (self.build)(period),
         }))
@@ -117,6 +92,41 @@ impl WindowUDFImpl for IncrementalUdwf {
 
     fn field(&self, args: WindowUDFFieldArgs) -> DFResult<FieldRef> {
         Ok(Arc::new(Field::new(args.name(), DataType::Float64, true)))
+    }
+}
+
+/// Parse the indicator period from the window function's second argument.
+///
+/// It must be an integer LITERAL known at plan time (the incremental indicator is
+/// built with a fixed capacity). Validated BEFORE any `as usize` cast: a negative
+/// literal (`sma(close, -1)`) would wrap to `usize::MAX` and a huge positive would
+/// ask for a giant `VecDeque::with_capacity` (a capacity-overflow panic /
+/// allocation abort). Anything outside `[1, MAX_INDICATOR_PERIOD]` is a clean plan
+/// error, and a NON-literal (a column or a computed period) is rejected rather
+/// than silently defaulted to 14 — which would compute a different indicator than
+/// the caller asked for. (Same bound as the HTTP route and the backtest job.)
+fn parse_period(
+    second: Option<&Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+) -> DFResult<usize> {
+    use datafusion::common::{DataFusionError, ScalarValue};
+    use datafusion::physical_expr::expressions::Literal;
+    match second {
+        // No period supplied — the `exact([Float64, Int64])` signature requires it,
+        // so this is unreached from SQL; default 14 defensively.
+        None => Ok(14),
+        Some(expr) => match expr.downcast_ref::<Literal>().map(|l| l.value()) {
+            Some(ScalarValue::Int64(Some(n))) if (1..=MAX_INDICATOR_PERIOD as i64).contains(n) => {
+                Ok(*n as usize)
+            }
+            Some(ScalarValue::Int64(Some(n))) => Err(DataFusionError::Plan(format!(
+                "indicator period must be between 1 and {MAX_INDICATOR_PERIOD} (got {n})"
+            ))),
+            _ => Err(DataFusionError::Plan(
+                "indicator period must be an integer literal — a column or a computed \
+                 period is not supported"
+                    .to_string(),
+            )),
+        },
     }
 }
 
@@ -289,5 +299,37 @@ mod tests {
         let names: Vec<&str> = registry().iter().map(|(n, _)| *n).collect();
         assert!(names.contains(&"sma"));
         assert!(names.contains(&"ema"));
+    }
+
+    #[test]
+    fn parse_period_accepts_a_literal_and_rejects_a_non_literal() {
+        use datafusion::common::ScalarValue;
+        use datafusion::physical_expr::expressions::{Column, Literal};
+        use datafusion::physical_expr::PhysicalExpr;
+
+        let lit = |n: i64| -> Arc<dyn PhysicalExpr> {
+            Arc::new(Literal::new(ScalarValue::Int64(Some(n))))
+        };
+        // A valid literal is accepted.
+        assert_eq!(parse_period(Some(&lit(20))).unwrap(), 20);
+        // Out of range (0, negative) → a clean plan error naming the bound.
+        assert!(parse_period(Some(&lit(0)))
+            .unwrap_err()
+            .to_string()
+            .contains("between 1 and"));
+        assert!(parse_period(Some(&lit(-1)))
+            .unwrap_err()
+            .to_string()
+            .contains("between 1 and"));
+        // A NON-literal (a column, or any computed period) is REJECTED, not
+        // silently defaulted to 14 — the regression this guards.
+        let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("period", 1));
+        let err = parse_period(Some(&col)).unwrap_err().to_string();
+        assert!(
+            err.contains("literal"),
+            "a column period must be rejected: {err}"
+        );
+        // No period argument → defensive default.
+        assert_eq!(parse_period(None).unwrap(), 14);
     }
 }

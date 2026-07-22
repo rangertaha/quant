@@ -43,10 +43,21 @@ impl Metrics {
         let f = |d: Decimal| d.to_f64().unwrap_or(0.0);
         let bars = equity.len();
         if bars < 2 {
+            // 0 bars: nothing ran, everything zero. 1 bar: there is no bar-to-bar
+            // return series (Sharpe / drawdown need `windows(2)`), but the single
+            // equity point is REAL — report it as starting = ending equity rather
+            // than a phantom $0 that contradicts the equity vector. `gross_pnl`
+            // uses the same `end - start + fees` formula as the multi-bar path.
+            let (start, fees) = (equity.first().map(|&e| f(e)).unwrap_or(0.0), f(fees));
             return Metrics {
                 bars,
                 trades,
                 round_trips,
+                starting_equity: start,
+                ending_equity: start,
+                total_return: 0.0,
+                fees,
+                gross_pnl: fees,
                 ..Default::default()
             };
         }
@@ -203,5 +214,26 @@ mod tests {
     fn a_zero_trade_run_warns_loudly() {
         let m = Metrics::compute(&[dec!(100); 10], 0, 0, 0, dec!(0), 0, 8760.0);
         assert!(m.warnings().iter().any(|w| w.contains("no trades")));
+    }
+
+    /// A single-bar backtest has no return series, but its one equity point is
+    /// real — it must be reported as starting = ending equity, not a phantom $0
+    /// that contradicts the equity vector.
+    #[test]
+    fn a_single_bar_reports_its_real_equity_not_zero() {
+        let m = Metrics::compute(&[dec!(10000)], 0, 0, 0, dec!(0), 0, 8760.0);
+        assert_eq!(m.bars, 1);
+        assert_eq!(m.starting_equity, 10000.0);
+        assert_eq!(m.ending_equity, 10000.0);
+        assert_eq!(m.total_return, 0.0);
+    }
+
+    /// An empty backtest (no bars) is all zeros — nothing ran.
+    #[test]
+    fn an_empty_run_is_all_zeros() {
+        let m = Metrics::compute(&[], 0, 0, 0, dec!(0), 0, 8760.0);
+        assert_eq!(m.bars, 0);
+        assert_eq!(m.starting_equity, 0.0);
+        assert_eq!(m.ending_equity, 0.0);
     }
 }
