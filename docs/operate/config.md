@@ -12,22 +12,40 @@
 > instance **cluster** config. See [index.md](../index.md) and
 > [data-platform.md](../planning/data-platform.md).
 
-Config and data locations follow each platform's conventions, and differ by
-whether the process runs as a user or as a system service. Nothing is written
+Config and data locations follow each platform's conventions. Nothing is written
 to the current directory, and nothing is invented that the platform already
 standardizes.
+
+> **What is wired today (all platforms).** Only the **User** column in the
+> tables below is resolved, and only two of its rows: the **Config** dir and the
+> **Data** dir. Both come from the `directories` crate (`ProjectDirs`), which
+> picks the per-OS user path shown — so `$XDG_CONFIG_HOME` on Linux,
+> `~/Library/Application Support` on macOS, `%APPDATA%` on Windows. The Data dir
+> is overridable by `--data-dir` / `$QUANT_DATA_DIR`. Everything else — the
+> **System (root / service)** column (`/etc/quant`, `/var/lib/quant`, …) and the
+> separate **State / Logs / Runtime** dirs — is **planned, not yet resolved by
+> the code**: a config placed under `/etc/quant` is silently ignored (there is no
+> system-path lookup), and today **`state.db` lives in the Data dir**
+> (`~/.local/share/quant/state.db`, or `[state].path`), not in a separate
+> `$XDG_STATE_HOME`.
+>
+> **No config file is ever created.** `config.toml` and the `conf.d/` drop-ins
+> are read if present and otherwise defaults stand — the app never scaffolds
+> them. The Config dir itself is created lazily, only when a plugin config is
+> saved via `PUT /plugins`. So a fresh install has no config files until you
+> write one (or the API does).
 
 ## Locations
 
 ### Linux — XDG Base Directory spec
 
-| | User | System (root / service) |
+| | User | System (root / service) — *planned* |
 |---|---|---|
-| **Config** | `$XDG_CONFIG_HOME/quant` → `~/.config/quant` | `/etc/quant` |
-| **Data** (bars, runs) | `$XDG_DATA_HOME/quant` → `~/.local/share/quant` | `/var/lib/quant` |
-| **State** (`state.db`) | `$XDG_STATE_HOME/quant` → `~/.local/state/quant` | `/var/lib/quant` |
-| **Logs** | `$XDG_STATE_HOME/quant/logs` | `/var/log/quant` |
-| **Runtime** (socket, pid) | `$XDG_RUNTIME_DIR/quant` | `/run/quant` |
+| **Config** ✅ | `$XDG_CONFIG_HOME/quant` → `~/.config/quant` | `/etc/quant` |
+| **Data** ✅ (bars, runs) | `$XDG_DATA_HOME/quant` → `~/.local/share/quant` | `/var/lib/quant` |
+| **State** (`state.db`) — *in Data dir today* | `$XDG_STATE_HOME/quant` → `~/.local/state/quant` | `/var/lib/quant` |
+| **Logs** — *planned* | `$XDG_STATE_HOME/quant/logs` | `/var/log/quant` |
+| **Runtime** (socket, pid) — *planned* | `$XDG_RUNTIME_DIR/quant` | `/run/quant` |
 
 > **Migration note.** `config.toml` (and the `conf.d/` drop-ins) load from the
 > **Config** dir above. An earlier build mistakenly read them from the **Data**
