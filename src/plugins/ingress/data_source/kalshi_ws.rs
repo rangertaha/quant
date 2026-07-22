@@ -51,6 +51,16 @@ pub struct KalshiBook {
     yes: BTreeMap<u8, Decimal>,
     no: BTreeMap<u8, Decimal>,
     ts: DateTime<Utc>,
+    /// The `seq` a delta must carry to be trusted. Kalshi is exempt from the
+    /// crossed-book resync every other venue uses (a cross here is a real arb
+    /// state, not a desync — see `stream_book_at`), so a dropped delta would
+    /// otherwise have NO detection at all: it just silently and permanently
+    /// mis-sizes a level with no error, no log, no resync. `None` means no
+    /// baseline has been established yet (before the first snapshot/delta).
+    expected_seq: Option<u64>,
+    /// Set once a `seq` gap is observed; only a fresh snapshot (`reset_seq`)
+    /// clears it. Checked by the stream loop after every applied message.
+    desynced: bool,
 }
 
 /// Which side a Kalshi level/delta is on.
@@ -72,7 +82,51 @@ impl KalshiBook {
             yes: BTreeMap::new(),
             no: BTreeMap::new(),
             ts: DateTime::<Utc>::MIN_UTC,
+            expected_seq: None,
+            desynced: false,
         }
+    }
+
+    /// Re-establish the sequence baseline from a snapshot's `seq` (the next
+    /// delta must carry `seq + 1`), and clear any prior desync — a fresh
+    /// snapshot is a full repair regardless of what was lost before it.
+    fn reset_seq(&mut self, seq: Option<u64>) {
+        self.expected_seq = seq.map(|s| s + 1);
+        self.desynced = false;
+    }
+
+    /// Check a delta's `seq` against the expected next value. A missing `seq`
+    /// (a message shape Kalshi's docs don't actually specify as optional, but
+    /// nothing here should panic on a wire-format surprise) cannot be checked
+    /// and is passed through; the first `seq` ever seen (no baseline yet)
+    /// establishes one rather than being flagged. Any other mismatch — a
+    /// dropped message, a duplicate, out-of-order delivery — sets `desynced`
+    /// and returns `false`, so the caller does not fold an untrustworthy delta
+    /// into the book.
+    fn check_delta_seq(&mut self, seq: Option<u64>) -> bool {
+        let Some(seq) = seq else { return true };
+        match self.expected_seq {
+            Some(expected) if seq == expected => {
+                self.expected_seq = Some(seq + 1);
+                true
+            }
+            Some(_) => {
+                self.desynced = true;
+                false
+            }
+            None => {
+                self.expected_seq = Some(seq + 1);
+                true
+            }
+        }
+    }
+
+    /// Whether a `seq` gap has been observed since the last snapshot. The
+    /// stream loop treats this the same as a crossed book on other venues: an
+    /// error that sends the resilient driver back for a fresh snapshot, since
+    /// folding further deltas onto a desynced book only compounds the error.
+    pub fn is_desynced(&self) -> bool {
+        self.desynced
     }
 
     /// Replace the book from a snapshot's `(cents, size)` levels.
@@ -143,6 +197,25 @@ impl KalshiBook {
     }
 }
 
+/// Classify a failed WS upgrade: a rejected signed handshake (401/403 — a
+/// revoked/expired/mistyped key) is a named, non-retryable `VENUE.AUTH_FAILED`,
+/// distinct from every other failure (DNS, TCP, TLS, a non-auth HTTP status),
+/// which stays the retryable `VenueUnavailable` a transient network blip is.
+/// Before this, EVERY handshake failure folded into `VenueUnavailable` — the
+/// resilient driver would retry a bad key forever with no named error, the
+/// exact silent-forever-reconnect the Massive feed was already fixed for.
+fn connect_error(e: tokio_tungstenite::tungstenite::Error) -> Error {
+    if let tokio_tungstenite::tungstenite::Error::Http(resp) = &e {
+        let status = resp.status();
+        if status == 401 || status == 403 {
+            return Error::Other(anyhow::anyhow!(
+                "VENUE.AUTH_FAILED: Kalshi rejected the signed handshake ({status})"
+            ));
+        }
+    }
+    Error::VenueUnavailable(format!("kalshi connect: {e}"))
+}
+
 /// Stream one Kalshi market's live order book over `tx`.
 ///
 /// Connects with the signed auth headers (`creds`), subscribes the
@@ -189,7 +262,7 @@ async fn stream_book_at(
 
     let (mut ws, _) = tokio_tungstenite::connect_async(request)
         .await
-        .map_err(|e| Error::VenueUnavailable(format!("kalshi connect: {e}")))?;
+        .map_err(connect_error)?;
 
     let subscribe = serde_json::json!({
         "id": 1,
@@ -208,7 +281,19 @@ async fn stream_book_at(
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
-        if apply_message(&mut book, &v, Utc::now()) {
+        let applied = apply_message(&mut book, &v, Utc::now());
+        // A dropped/out-of-order delta desyncs the book with no crossed-book
+        // backstop to catch it (see the comment below on why Kalshi is exempt
+        // from that resync) — the seq check is the only detection this venue
+        // has. Error out so the resilient driver reconnects for a fresh
+        // snapshot, exactly as a crossed book does on the other venues.
+        if book.is_desynced() {
+            return Err(Error::VenueUnavailable(format!(
+                "kalshi {} book seq gap — resyncing",
+                symbol.as_str()
+            )));
+        }
+        if applied {
             let snap = book.snapshot();
             // Unlike a crypto venue, a crossed Kalshi book is NOT a desync to
             // resync away: YES and NO are independent bid books and an ask is a
@@ -257,6 +342,8 @@ pub fn apply_message(book: &mut KalshiBook, v: &serde_json::Value, ts: DateTime<
             let yes = parse_levels(msg.get("yes"));
             let no = parse_levels(msg.get("no"));
             book.apply_snapshot(&yes, &no, ts);
+            // `seq` is a top-level field (alongside `type`/`msg`), not inside `msg`.
+            book.reset_seq(v.get("seq").and_then(|s| s.as_u64()));
             true
         }
         "orderbook_delta" => {
@@ -273,6 +360,13 @@ pub fn apply_message(book: &mut KalshiBook, v: &serde_json::Value, ts: DateTime<
                 _ => return false,
             };
             if !(1..=99).contains(&cents) {
+                return false;
+            }
+            if !book.check_delta_seq(v.get("seq").and_then(|s| s.as_u64())) {
+                // A gap: the book is now flagged desynced (see `is_desynced`)
+                // and this delta is deliberately NOT folded in — applying it
+                // on top of an already-missed update would only compound the
+                // corruption a resync is about to fix.
                 return false;
             }
             book.apply_delta(side, cents as u8, Decimal::from(delta), ts);
@@ -390,6 +484,78 @@ mod tests {
         .unwrap();
         assert!(apply_message(&mut b, &delta, ts()));
         assert_eq!(b.quote().unwrap().bid, Price(dec!(0.61)), "new best bid");
+    }
+
+    /// Regression test: unlike every other venue here, Kalshi is deliberately
+    /// exempt from crossed-book resync (a cross is a real arb state, not a
+    /// desync) — so a dropped `orderbook_delta` had NO detection at all before
+    /// this fix: it just silently and permanently mis-sized a level. A `seq`
+    /// gap must now flag the book desynced and refuse to fold in the gapped
+    /// delta.
+    #[test]
+    fn a_seq_gap_flags_desync_and_the_gapped_delta_is_not_applied() {
+        let mut b = KalshiBook::new(ticker());
+        let snap: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,
+                "msg":{"market_ticker":"INXD-23DEC29-B5000",
+                       "yes":[[60,100]],"no":[[30,80]]}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &snap, ts()));
+        assert!(!b.is_desynced());
+
+        // seq jumps from 1 straight to 3 -- message seq=2 was dropped in transit.
+        let delta: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta","sid":1,"seq":3,
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","price":61,"delta":25,"side":"yes"}}"#,
+        )
+        .unwrap();
+        assert!(
+            !apply_message(&mut b, &delta, ts()),
+            "a gapped delta must not report as applied"
+        );
+        assert!(b.is_desynced());
+        assert_eq!(
+            b.quote().unwrap().bid,
+            Price(dec!(0.60)),
+            "the gapped delta's size must not be folded into the book"
+        );
+    }
+
+    #[test]
+    fn a_fresh_snapshot_clears_a_prior_desync() {
+        let mut b = KalshiBook::new(ticker());
+        let snap: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","yes":[[60,100]],"no":[[30,80]]}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &snap, ts()));
+
+        let gapped_delta: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta","sid":1,"seq":9,
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","price":61,"delta":25,"side":"yes"}}"#,
+        )
+        .unwrap();
+        apply_message(&mut b, &gapped_delta, ts());
+        assert!(b.is_desynced());
+
+        let resnap: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":50,
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","yes":[[62,10]],"no":[[30,80]]}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &resnap, ts()));
+        assert!(!b.is_desynced(), "a fresh snapshot must repair the desync");
+
+        // The next delta continuing from the NEW snapshot's seq must apply.
+        let next_delta: serde_json::Value = serde_json::from_str(
+            r#"{"type":"orderbook_delta","sid":1,"seq":51,
+                "msg":{"market_ticker":"INXD-23DEC29-B5000","price":63,"delta":5,"side":"yes"}}"#,
+        )
+        .unwrap();
+        assert!(apply_message(&mut b, &next_delta, ts()));
+        assert!(!b.is_desynced());
     }
 
     #[test]
@@ -805,6 +971,59 @@ mod tests {
         );
     }
 
+    /// A `seq` gap has no crossed-book backstop to catch it (see the test
+    /// above), so `stream_book_at` must itself error out on a desync — exactly
+    /// like the crossed-book path on the crypto venues — so the resilient
+    /// driver reconnects for a fresh snapshot rather than silently trading on a
+    /// permanently mis-sized book.
+    #[tokio::test]
+    async fn stream_book_at_reports_a_seq_gap_as_a_stream_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let market = ticker();
+        let snap = serde_json::json!({
+            "type": "orderbook_snapshot", "sid": 1, "seq": 1,
+            "msg": {
+                "market_ticker": market.as_str(),
+                "yes": [[60, 100]], "no": [[30, 80]],
+            },
+        })
+        .to_string();
+        // seq jumps from 1 straight to 5 -- messages 2..4 were dropped in transit.
+        let gapped_delta = serde_json::json!({
+            "type": "orderbook_delta", "sid": 1, "seq": 5,
+            "msg": {
+                "market_ticker": market.as_str(),
+                "price": 61, "delta": 25, "side": "yes",
+            },
+        })
+        .to_string();
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // subscribe
+            ws.send(Message::Text(snap.into())).await.ok();
+            ws.send(Message::Text(gapped_delta.into())).await.ok();
+            ws.flush().await.ok();
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let url = format!("ws://{addr}");
+        let err = stream_book_at(&url, &market, &test_creds(), tx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("seq gap"),
+            "the error should name the cause: {err}"
+        );
+        // The good snapshot was still emitted before the gap arrived.
+        assert!(
+            rx.recv().await.is_some(),
+            "the snapshot before the gap must still reach the consumer"
+        );
+    }
+
     /// A mid-stream reset (server drops without a close handshake) surfaces as a
     /// named `VenueUnavailable`, which a supervisor treats as reconnect-worthy.
     #[tokio::test]
@@ -868,5 +1087,42 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::VenueUnavailable(_)), "got {err:?}");
+    }
+
+    /// Regression test: before this fix, EVERY failed handshake — including a
+    /// 401/403 rejection of the signed request (a revoked/expired/mistyped
+    /// key) — folded into the generic, retryable `VenueUnavailable`, making an
+    /// unfixable auth problem indistinguishable from a transient network blip
+    /// and driving an eternal silent reconnect. A 401 must now surface as a
+    /// named, non-retryable `VENUE.AUTH_FAILED`.
+    #[tokio::test]
+    async fn stream_book_at_reports_an_auth_rejection_as_a_named_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Read (and discard) the upgrade request, then reject it outright
+            // with the status Kalshi returns for a bad signed handshake.
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let resp = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n";
+            let _ = stream.write_all(resp).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let (tx, _rx) = test_mpsc::channel(1);
+        let url = format!("ws://{addr}");
+        let err = stream_book_at(&url, &ticker(), &test_creds(), tx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("VENUE.AUTH_FAILED"),
+            "a 401 on the handshake must be a named, non-retryable auth failure: {err}"
+        );
+        assert!(
+            !err.retryable(),
+            "an auth failure must not be treated as retryable"
+        );
     }
 }
