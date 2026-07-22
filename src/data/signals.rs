@@ -282,26 +282,42 @@ fn values_to_batch(values: &[SignalValue]) -> Result<RecordBatch> {
 }
 
 fn batch_to_values(batch: &RecordBatch) -> Result<Vec<SignalValue>> {
-    let col_str = |i: usize| -> &StringArray {
-        batch
-            .column(i)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("utf8 column")
+    // Resolve every column to its expected Arrow type UP FRONT, returning a
+    // clean error instead of panicking — `SignalStore::read` globs every
+    // `.parquet` under the signal directory, so a truncated write, an
+    // older/newer schema, or a foreign file dropped in must not crash the
+    // process. The same positional-schema hardening `Catalog::batch_to_bars`
+    // applies (this store's write path shares that operational exposure but
+    // previously indexed columns and downcast with `.expect`).
+    let schema_err = |what: String| {
+        Error::Other(anyhow::anyhow!(
+            "DATA.SCHEMA_MISMATCH: signal parquet has an unexpected schema \
+             ({what}) — a truncated, foreign, or version-mismatched file may be \
+             in the signal directory"
+        ))
     };
-    let col_i64 = |i: usize| -> &Int64Array {
+    let col_str = |i: usize| -> Result<&StringArray> {
         batch
-            .column(i)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("int64 column")
+            .columns()
+            .get(i)
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| schema_err(format!("column {i} is not utf8")))
     };
+    let col_i64 = |i: usize| -> Result<&Int64Array> {
+        batch
+            .columns()
+            .get(i)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| schema_err(format!("column {i} is not int64")))
+    };
+    // Bind each column once so a mismatch errors before the per-row loop.
+    let (names, ts_event, ts_avail, kinds) = (col_str(0)?, col_i64(1)?, col_i64(2)?, col_str(3)?);
     let floats = batch
-        .column(4)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .expect("float64 column");
-    let texts = col_str(5);
+        .columns()
+        .get(4)
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+        .ok_or_else(|| schema_err("column 4 is not float64".into()))?;
+    let texts = col_str(5)?;
 
     let ts = |ms: i64| {
         Utc.timestamp_millis_opt(ms)
@@ -311,8 +327,8 @@ fn batch_to_values(batch: &RecordBatch) -> Result<Vec<SignalValue>> {
 
     let mut out = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
-        let name = SignalName::new(col_str(0).value(i))?;
-        let kind: SignalKind = col_str(3).value(i).parse()?;
+        let name = SignalName::new(names.value(i))?;
+        let kind: SignalKind = kinds.value(i).parse()?;
         let value = match kind {
             SignalKind::Float if floats.is_valid(i) => SignalDatum::Float(floats.value(i)),
             SignalKind::Text if texts.is_valid(i) => SignalDatum::Text(texts.value(i).to_string()),
@@ -331,8 +347,8 @@ fn batch_to_values(batch: &RecordBatch) -> Result<Vec<SignalValue>> {
         // value simply by living on disk.
         out.push(SignalValue::new(
             name,
-            ts(col_i64(1).value(i))?,
-            ts(col_i64(2).value(i))?,
+            ts(ts_event.value(i))?,
+            ts(ts_avail.value(i))?,
             value,
         )?);
     }
@@ -367,6 +383,39 @@ mod tests {
 
         store.write(&vals).unwrap();
         assert_eq!(store.read(&name()).unwrap(), vals);
+    }
+
+    #[test]
+    fn a_foreign_schema_batch_errors_rather_than_panicking() {
+        // A file with the wrong types / too few columns (a version-mismatched or
+        // foreign parquet dropped into the signal directory) must surface a
+        // clean DATA.SCHEMA_MISMATCH, not panic the process on an out-of-bounds
+        // column index or a bad downcast.
+        let wrong_types = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("name", DataType::Int64, false), // should be Utf8
+                Field::new("x", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![2_i64])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let err = batch_to_values(&wrong_types).unwrap_err();
+        assert!(
+            err.to_string().contains("DATA.SCHEMA_MISMATCH"),
+            "clean schema error, got: {err}"
+        );
+
+        // Too few columns: column 4/5 access must not index out of bounds.
+        let too_few = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)])),
+            vec![Arc::new(StringArray::from(vec!["funding_rate"])) as ArrayRef],
+        )
+        .unwrap();
+        let err = batch_to_values(&too_few).unwrap_err();
+        assert!(err.to_string().contains("DATA.SCHEMA_MISMATCH"), "{err}");
     }
 
     #[test]
