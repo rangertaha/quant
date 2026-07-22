@@ -56,19 +56,32 @@ standardizes.
 
 ### macOS
 
-| | User | System |
+On macOS, `directories` v6 returns the **same** path for `config_dir()` and
+`data_dir()`, so the wired Config and Data dirs coincide — `config.toml` and the
+data files (`state.db`, `runs/`, …) share one directory:
+
+| | User (wired) | System — *planned* |
 |---|---|---|
-| Config | `~/Library/Application Support/quant` | `/Library/Application Support/quant` |
-| Data | `~/Library/Application Support/quant/data` | `/Library/Application Support/quant/data` |
-| Logs | `~/Library/Logs/quant` | `/var/log/quant` |
+| Config ✅ | `~/Library/Application Support/quant` | `/Library/Application Support/quant` |
+| Data ✅ | `~/Library/Application Support/quant` *(same dir)* | `/Library/Application Support/quant` |
+| Logs — *planned* | `~/Library/Logs/quant` | `/var/log/quant` |
 
 ### Windows
 
-| | User | System (service) |
+The code calls `ProjectDirs::config_dir()` / `data_dir()`, which on `directories`
+v6 both sit under **Roaming** AppData with a `\config` / `\data` suffix — so the
+real user paths are:
+
+| | User (wired) | System (service) — *planned* |
 |---|---|---|
-| Config | `%APPDATA%\quant` | `%PROGRAMDATA%\quant` |
-| Data | `%LOCALAPPDATA%\quant` | `%PROGRAMDATA%\quant\data` |
-| Logs | `%LOCALAPPDATA%\quant\logs` | `%PROGRAMDATA%\quant\logs` |
+| Config ✅ | `%APPDATA%\quant\config` → `C:\Users\<u>\AppData\Roaming\quant\config` | `%PROGRAMDATA%\quant` |
+| Data ✅ | `%APPDATA%\quant\data` → `C:\Users\<u>\AppData\Roaming\quant\data` | `%PROGRAMDATA%\quant\data` |
+| Logs — *planned* | `%LOCALAPPDATA%\quant\logs` | `%PROGRAMDATA%\quant\logs` |
+
+> Note: `data_dir()` (Roaming), not `data_local_dir()` (`%LOCALAPPDATA%`). As on
+> every platform, only the **User** Config + Data paths are resolved today; the
+> System column and separate Logs dir are planned (see the top-of-page note), and
+> `state.db` lives in the Data dir.
 
 Resolved via the [`directories`](https://docs.rs/directories) crate rather than
 hand-rolled paths, so platform conventions are inherited rather than
