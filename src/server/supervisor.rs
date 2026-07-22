@@ -525,6 +525,13 @@ impl Supervisor {
         if !target.is_finite() {
             return None;
         }
+        // Clamp to the sizer's own [-1, 1] range BEFORE the Decimal conversion.
+        // A *finite* target beyond Decimal's range (|t| > ~7.9e28) is finite, so
+        // it passes the guard above, but `Decimal::try_from` then fails and
+        // `unwrap_or_default()` coerces it to 0 — the same silent flatten. The
+        // sizer clamps a huge "max long" target to 1.0; a redundant pre-conversion
+        // here must not turn it into a full exit instead.
+        let target = target.clamp(-1.0, 1.0);
         let bot = &self.bots[i];
         let sleeve = self.allocator.sleeve(&bot.name);
         let scaled = Decimal::try_from(target).unwrap_or_default() * sleeve;
@@ -905,6 +912,37 @@ mod tests {
             tick.orders
         );
         assert_eq!(sup.bots[0].position, dec!(2), "position is untouched");
+    }
+
+    /// A FINITE target beyond Decimal's range (|t| > ~7.9e28) passes the
+    /// non-finite guard, but a naive `Decimal::try_from().unwrap_or_default()`
+    /// would coerce it to 0 — the sizer's flatten signal — silently liquidating a
+    /// live book. It must clamp to the sizer's [-1, 1] range instead, so a huge
+    /// "max long" target sizes to full long, identical to target 1.0, never a
+    /// flatten.
+    #[test]
+    fn a_finite_out_of_range_target_clamps_instead_of_flattening() {
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.add(
+            BotHandle::new("huge", sym.clone(), Box::new(NoOp)),
+            dec!(0.5),
+        )
+        .unwrap();
+        sup.bots[0].position = dec!(2); // a live long
+        let price = Price(dec!(50000));
+
+        let huge = sup.size_target(0, 1e30, Venue::Coinbase, &sym, price);
+        let maxed = sup.size_target(0, 1.0, Venue::Coinbase, &sym, price);
+        let flatten = sup.size_target(0, 0.0, Venue::Coinbase, &sym, price);
+        assert_eq!(
+            huge, maxed,
+            "a huge finite target clamps to 1.0 (max long), not to a flatten"
+        );
+        assert_ne!(
+            huge, flatten,
+            "the position must not be silently flattened by an out-of-range target"
+        );
     }
 
     /// A scoped `flatten` must touch ONLY the named bots — flattening every bot
