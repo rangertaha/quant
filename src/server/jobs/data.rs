@@ -218,33 +218,24 @@ impl Job for BackfillJob {
         let range = TimeRange::new(from, to)?;
 
         let catalog = Catalog::with_storage(&self.storage);
-        let missing = catalog.missing_ranges(venue, &symbol, tf, range).await?;
-        if missing.is_empty() {
-            ctx.progress(1.0, "already complete");
-            return Ok(JobOutcome::done(json!({
-                "venue": venue.as_str(),
-                "symbol": symbol.as_str(),
-                "timeframe": tf.as_str(),
-                "fetched": 0,
-                "note": "range already stored",
-            })));
-        }
-
         let source = crate::plugins::ingress::data_source::for_venue(venue)?;
-        let total = missing.len();
-        let mut fetched = 0usize;
-        for (i, r) in missing.iter().enumerate() {
-            ctx.progress(
-                i as f64 / total as f64,
-                format!("fetching range {} of {total}", i + 1),
-            );
-            let bars = source.candles(&symbol, tf, *r).await?;
-            if !bars.is_empty() {
-                fetched += bars.len();
-                catalog.write(&bars).await?;
-            }
-        }
-
+        // The SAME resilient chunked fetch the CLI `backfill` uses (retry with
+        // backoff on a transient 429, persist per chunk so an interruption
+        // resumes) — so the 24/7 job is as robust as the one-shot CLI, honoring
+        // the parity invariant in this module's doc.
+        let fetched = crate::server::backfill::backfill_range(
+            &catalog,
+            &*source,
+            venue,
+            &symbol,
+            tf,
+            range,
+            |frac, msg| ctx.progress(frac * 0.95, &msg),
+        )
+        .await?;
+        // Always verify: fetched == 0 with no gaps means the range was already
+        // stored (done), but fetched == 0 WITH gaps means the venue could not fill
+        // them (partial) — the verify below distinguishes the two.
         ctx.progress(0.95, "verifying");
         let report = catalog.verify(venue, &symbol, tf).await?;
         let value = json!({
@@ -344,9 +335,11 @@ impl Job for ReconcileJob {
         let now = Utc::now();
 
         ctx.progress(0.4, "re-fetching from venue");
-        let mut fresh = crate::plugins::ingress::data_source::for_venue(venue)?
-            .candles(&symbol, tf, range)
-            .await?;
+        // Retry a transient 429 like the backfill path, so a rate limit does not
+        // fail an otherwise-healthy reconcile.
+        let source = crate::plugins::ingress::data_source::for_venue(venue)?;
+        let mut fresh =
+            crate::server::backfill::fetch_candles_resilient(&*source, &symbol, tf, range).await?;
         // Filter `fresh` the SAME way as `stored` (same range window) and drop the
         // still-forming bucket. The catalogue only ever stores CLOSED bars, but a
         // venue's `candles` returns the in-progress candle for the bucket

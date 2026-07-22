@@ -1761,43 +1761,6 @@ fn wire_bot_signals(
     graph.validate()
 }
 
-/// Bars per fetch-and-write chunk. A missing range is subdivided into windows of
-/// this many bars so progress is persisted incrementally (see `backfill`). Large
-/// enough that the per-write overhead is negligible, small enough that an
-/// interruption loses at most one chunk's worth of re-fetching.
-const BACKFILL_CHUNK_BARS: i64 = 5_000;
-
-/// Fetch one range's candles, retrying a *retryable* venue error (429, transient
-/// network) with capped exponential backoff.
-///
-/// The streaming feed reconnects on these same errors, but the historical fetch
-/// had no retry at all — a single 429 mid-backfill was fatal, and a multi-year
-/// backfill is dozens of paginated requests, so hitting a rate limit is likely,
-/// not exotic. After the attempt budget the error propagates; the caller has
-/// already persisted every prior chunk, so a re-run resumes rather than restarts.
-async fn fetch_candles_resilient(
-    source: &dyn quant::plugins::ingress::data_source::DataSource,
-    symbol: &Symbol,
-    tf: Timeframe,
-    range: TimeRange,
-) -> Result<Vec<quant::core::Bar>> {
-    const MAX_ATTEMPTS: u32 = 5;
-    let mut backoff = 1u64;
-    let mut attempt = 1u32;
-    loop {
-        match source.candles(symbol, tf, range).await {
-            Ok(bars) => return Ok(bars),
-            Err(e) if e.retryable() && attempt < MAX_ATTEMPTS => {
-                println!("    ⚠  {e} — retry {attempt}/{MAX_ATTEMPTS} in {backoff}s");
-                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-                backoff = (backoff * 2).min(60);
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
 async fn backfill(
     catalog: &Catalog,
     symbol: &str,
@@ -1817,55 +1780,23 @@ async fn backfill(
         },
     )?;
 
-    // Only fetch what is missing. Re-running is cheap by construction — and,
-    // because each chunk is persisted as it lands (below), that holds even when
-    // a fetch is interrupted or rate-limited partway through a fresh range.
-    let missing = catalog.missing_ranges(venue, &symbol, tf, range).await?;
-    if missing.is_empty() {
-        println!("  {symbol} {tf}  already complete for that range — nothing to fetch");
-        return Ok(());
-    }
-
-    let total_bars: i64 = missing
-        .iter()
-        .map(|r| (r.end - r.start).num_seconds() / tf.seconds())
-        .sum();
-    println!(
-        "  {venue} {symbol} {tf}  fetching {} range(s), ~{total_bars} bars",
-        missing.len()
-    );
-
     // The one place a venue becomes a concrete adapter. Everything below treats
     // it as a `DataSource` and never learns which venue it is.
     let source = quant::plugins::ingress::data_source::for_venue(venue)?;
-    let mut written = 0usize;
-    // Fetch and PERSIST each missing range in bounded chunks. A single
-    // `candles()` over a multi-year range paginates internally and returns
-    // all-or-nothing, so one transient error dropped every fetched bar and the
-    // command wrote zero — "re-running is cheap by construction" then failed for
-    // the interrupted-fresh-backfill case, which refetched the whole range.
-    // Writing per chunk means an interruption keeps the chunks already stored, so
-    // a re-run's `missing_ranges` genuinely resumes where it stopped.
-    let chunk = chrono::Duration::seconds(tf.seconds() * BACKFILL_CHUNK_BARS);
-    for r in missing {
-        let mut start = r.start;
-        while start < r.end {
-            let end = (start + chunk).min(r.end);
-            let bars =
-                fetch_candles_resilient(&*source, &symbol, tf, TimeRange::new(start, end)?).await?;
-            if !bars.is_empty() {
-                written += bars.len();
-                catalog.write(&bars).await?;
-                println!(
-                    "    {} .. {}  {} bars",
-                    start.format("%Y-%m-%d %H:%M"),
-                    end.format("%Y-%m-%d %H:%M"),
-                    bars.len()
-                );
-            }
-            start = end;
-        }
-    }
+    // The SAME resilient chunked fetch the `/jobs` backfill uses (retry on a
+    // transient 429, persist per chunk so an interruption resumes) — one path, so
+    // the CLI and the server job cannot diverge. `backfill_range` computes the
+    // missing ranges and short-circuits when the range is already stored.
+    let written = quant::server::backfill::backfill_range(
+        catalog,
+        &*source,
+        venue,
+        &symbol,
+        tf,
+        range,
+        |_frac, msg| println!("    {msg}"),
+    )
+    .await?;
 
     let report = catalog.verify(venue, &symbol, tf).await?;
     println!(
@@ -1994,11 +1925,9 @@ async fn bars(
 mod tests {
     use super::*;
     use quant::core::signal::SignalName;
-    use quant::core::{Bar, Price, Quantity, SignalSpec};
-    use quant::plugins::ingress::data_source::DataSource;
+    use quant::core::SignalSpec;
     use quant::server::supervisor::Supervisor;
     use rust_decimal_macros::dec;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn spec(name: &str) -> SignalSpec {
         SignalSpec::text(name, chrono::Duration::hours(6)).unwrap()
@@ -2064,115 +1993,5 @@ mod tests {
             wire_bot_signals(&mut sup, &contracts).is_err(),
             "a two-bot cycle is rejected"
         );
-    }
-
-    /// A data source that fails with a retryable error the first `fail_n` calls,
-    /// then returns a single bar — so a test can prove `fetch_candles_resilient`
-    /// retries through a transient 429 and eventually succeeds, and gives up
-    /// after the attempt budget.
-    struct FlakySource {
-        calls: AtomicU32,
-        fail_n: u32,
-    }
-
-    #[async_trait::async_trait]
-    impl DataSource for FlakySource {
-        fn venue(&self) -> Venue {
-            Venue::Coinbase
-        }
-        fn supported_timeframes(&self) -> &'static [Timeframe] {
-            &[Timeframe::H1]
-        }
-        async fn candles(
-            &self,
-            symbol: &Symbol,
-            tf: Timeframe,
-            range: TimeRange,
-        ) -> Result<Vec<Bar>> {
-            let n = self.calls.fetch_add(1, Ordering::SeqCst);
-            if n < self.fail_n {
-                return Err(Error::VenueRateLimited);
-            }
-            Ok(vec![Bar::new(
-                self.venue(),
-                symbol.clone(),
-                tf,
-                range.start,
-                Price(rust_decimal::Decimal::from(1)),
-                Price(rust_decimal::Decimal::from(1)),
-                Price(rust_decimal::Decimal::from(1)),
-                Price(rust_decimal::Decimal::from(1)),
-                Quantity(rust_decimal::Decimal::from(1)),
-            )])
-        }
-    }
-
-    fn one_hour_range() -> TimeRange {
-        let start = Utc::now();
-        TimeRange::new(start, start + chrono::Duration::hours(1)).unwrap()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn fetch_retries_through_a_transient_rate_limit() {
-        // Fails twice (429), succeeds on the third attempt — within the budget.
-        let src = FlakySource {
-            calls: AtomicU32::new(0),
-            fail_n: 2,
-        };
-        let sym = Symbol::new("BTC-USD").unwrap();
-        let bars = fetch_candles_resilient(&src, &sym, Timeframe::H1, one_hour_range())
-            .await
-            .expect("recovers after retries");
-        assert_eq!(bars.len(), 1);
-        assert_eq!(
-            src.calls.load(Ordering::SeqCst),
-            3,
-            "two failures then success"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn fetch_gives_up_after_the_attempt_budget() {
-        // Always fails: propagates the error after MAX_ATTEMPTS rather than
-        // looping forever, so the caller keeps the chunks already persisted.
-        let src = FlakySource {
-            calls: AtomicU32::new(0),
-            fail_n: u32::MAX,
-        };
-        let sym = Symbol::new("BTC-USD").unwrap();
-        let err = fetch_candles_resilient(&src, &sym, Timeframe::H1, one_hour_range()).await;
-        assert!(err.is_err(), "a persistent failure propagates");
-        assert_eq!(
-            src.calls.load(Ordering::SeqCst),
-            5,
-            "bounded by MAX_ATTEMPTS"
-        );
-    }
-
-    /// A non-retryable error (bad timeframe, etc.) must NOT be retried — fail fast.
-    #[tokio::test]
-    async fn fetch_does_not_retry_a_non_retryable_error() {
-        struct HardFail(AtomicU32);
-        #[async_trait::async_trait]
-        impl DataSource for HardFail {
-            fn venue(&self) -> Venue {
-                Venue::Coinbase
-            }
-            fn supported_timeframes(&self) -> &'static [Timeframe] {
-                &[Timeframe::H1]
-            }
-            async fn candles(&self, _: &Symbol, _: Timeframe, _: TimeRange) -> Result<Vec<Bar>> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Err(Error::UnsupportedTimeframe {
-                    venue: "coinbase".into(),
-                    timeframe: "1h".into(),
-                })
-            }
-        }
-        let src = HardFail(AtomicU32::new(0));
-        let sym = Symbol::new("BTC-USD").unwrap();
-        let err = fetch_candles_resilient(&src, &sym, Timeframe::H1, one_hour_range()).await;
-        assert!(err.is_err());
-        assert_eq!(src.0.load(Ordering::SeqCst), 1, "no retry on a hard error");
     }
 }
