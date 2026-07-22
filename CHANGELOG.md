@@ -22,9 +22,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - **Bot-to-bot signals now work under `quant serve`.** The server registers each
-  bot's `publish` declarations and rejects a publish/subscribe cycle at boot —
-  previously the whole feature was silently inert (publications dropped,
-  subscriptions read `()`).
+  bot's `publish` declarations, rejects a publish/subscribe cycle at boot, and
+  rejects two bots publishing the same signal name — previously the whole feature
+  was silently inert (publications dropped, subscriptions read `()`).
 - **Backfill resilience**: a missing range is fetched and persisted in chunks
   with retry + capped backoff on rate limits, so an interrupted or throttled
   backfill resumes instead of restarting from scratch.
@@ -53,6 +53,11 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   worth of values into a void.
 - **UI indicators** `atr`, `adx`, and `ultimate` guard against a negative period
   that previously threw during render and blanked the terminal.
+- **`quant paper --record`** no longer discards the completed session's run
+  artifact when the tick-recording write fails (e.g. a missing parent directory);
+  the recording is a secondary artifact and now warns instead of aborting.
+- Signed-money formatting no longer shows a misleading `-$0.00` for an amount
+  that rounds to zero.
 
 ### Security
 
