@@ -1018,8 +1018,34 @@ async fn run_command(
             .into_response());
     }
 
-    let results: Vec<ItemResult> = if cmd.dry_run {
-        selected
+    let fleet_size = names.len();
+    let results: Vec<ItemResult> = match cmd.action {
+        // GLOBAL actions — Kill/Release toggle the fleet kill switch and IGNORE the
+        // selector. Both the dry-run preview and the real apply report the
+        // fleet-wide effect, so a preview never understates the blast radius of the
+        // two most destructive actions (the old preview mapped over the — often
+        // empty — selector, so a no-selector kill previewed as "nothing affected"
+        // and then halted every bot).
+        Action::Kill | Action::Release => {
+            let engage = matches!(cmd.action, Action::Kill);
+            if !cmd.dry_run {
+                sup.kill_switch = engage;
+            }
+            let verb = match (cmd.dry_run, engage) {
+                (true, true) => "WOULD ENGAGE the kill switch",
+                (true, false) => "WOULD RELEASE the kill switch",
+                (false, true) => "kill switch ENGAGED",
+                (false, false) => "kill switch RELEASED",
+            };
+            vec![ItemResult {
+                bot: "<all bots>".into(),
+                ok: true,
+                status: Some(format!("{verb} — global, all {fleet_size} bot(s)")),
+                code: None,
+            }]
+        }
+        // PER-BOT actions: dry-run previews per selected bot; apply mutates.
+        _ if cmd.dry_run => selected
             .iter()
             .map(|n| ItemResult {
                 bot: n.clone(),
@@ -1027,37 +1053,26 @@ async fn run_command(
                 status: Some("WOULD_APPLY".into()),
                 code: None,
             })
-            .collect()
-    } else {
-        match cmd.action {
-            Action::Pause => apply_states(sup.pause(&selected), "PAUSED"),
-            Action::Resume => apply_states(sup.resume(&selected), "RUNNING"),
-            Action::Flatten => {
-                let price = *state.last_price.lock().expect("price lock");
-                let orders = sup.flatten(&selected, Price(price));
-                let flattened: Vec<String> = orders.iter().map(|(n, _)| n.clone()).collect();
-                selected
-                    .iter()
-                    .map(|n| ItemResult {
-                        bot: n.clone(),
-                        ok: true,
-                        status: Some(if flattened.contains(n) {
-                            "FLATTENING".into()
-                        } else {
-                            "STOPPED".into()
-                        }),
-                        code: None,
-                    })
-                    .collect()
-            }
-            Action::Kill => {
-                sup.kill_switch = true;
-                vec![]
-            }
-            Action::Release => {
-                sup.kill_switch = false;
-                vec![]
-            }
+            .collect(),
+        Action::Pause => apply_states(sup.pause(&selected), "PAUSED"),
+        Action::Resume => apply_states(sup.resume(&selected), "RUNNING"),
+        Action::Flatten => {
+            let price = *state.last_price.lock().expect("price lock");
+            let orders = sup.flatten(&selected, Price(price));
+            let flattened: Vec<String> = orders.iter().map(|(n, _)| n.clone()).collect();
+            selected
+                .iter()
+                .map(|n| ItemResult {
+                    bot: n.clone(),
+                    ok: true,
+                    status: Some(if flattened.contains(n) {
+                        "FLATTENING".into()
+                    } else {
+                        "STOPPED".into()
+                    }),
+                    code: None,
+                })
+                .collect()
         }
     };
 
@@ -1495,6 +1510,46 @@ mod tests {
             .await
             .unwrap();
         assert!(r3.status().is_success());
+    }
+
+    /// A dry-run Kill/Release must preview its GLOBAL blast radius — Kill toggles
+    /// the fleet kill switch and ignores the selector, so a no-selector Kill
+    /// preview must NOT read as an empty "nothing affected" list (which then
+    /// halts every bot on a real apply). It reports one global result and does not
+    /// engage the switch.
+    #[tokio::test]
+    async fn a_dry_run_kill_previews_the_global_blast_radius() {
+        use crate::server::commands::Selector;
+        use axum::body::to_bytes;
+        let s = state();
+        let cmd = Command {
+            action: Action::Kill,
+            select: Selector::default(), // no selector
+            reason: None,
+            idempotency_key: None,
+            dry_run: true,
+        };
+        let resp = run_command(State(s.clone()), Json(cmd)).await.unwrap();
+        assert!(resp.status().is_success());
+        assert!(
+            !s.supervisor.lock().unwrap().kill_switch,
+            "a dry run must not engage the switch"
+        );
+
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let results = v["results"].as_array().expect("results array");
+        assert_eq!(
+            results.len(),
+            1,
+            "a global kill previews one fleet-wide result, not an empty list"
+        );
+        assert_eq!(results[0]["bot"], "<all bots>");
+        let status = results[0]["status"].as_str().unwrap();
+        assert!(
+            status.contains("global") && status.contains("WOULD ENGAGE"),
+            "the preview must name the global effect, got {status}"
+        );
     }
 
     /// The same command whose selector lists are merely REORDERED is the same
