@@ -625,15 +625,28 @@ export function Chart({
   }
 
   // Right-click → open the context menu with the price under the cursor.
+  //
+  // `vp.yToPrice` reads the MAIN series' price scale (`series.coordinateToPrice`,
+  // see buildViewport above), which is only valid for a y within the main
+  // pane's own height — a container-relative y that lands in a stacked lower
+  // indicator pane (RSI/MACD/Stochastic/etc., rendered below the main pane by
+  // lightweight-charts' multi-pane layout) is well past the main pane's actual
+  // bottom and produces an extrapolated, meaningless price with no bounds
+  // check. Bounding against the main pane's own height (not the full
+  // container height `vp.height`) makes `price` correctly null in that case,
+  // which contextMenuRegistry.ts already gates "Create alert"/"Copy price"/
+  // "Add horizontal line" behind (`ctx.price != null`).
   function onContextMenu(e: ReactMouseEvent) {
     const el = containerRef.current
     const vp = buildViewport()
-    if (!el || !vp) return
+    const chart = chartRef.current
+    if (!el || !vp || !chart) return
     e.preventDefault()
     const r = el.getBoundingClientRect()
     const x = e.clientX - r.left
     const y = e.clientY - r.top
-    const price = y >= 0 && y <= vp.height ? vp.yToPrice(y) : null
+    const mainPaneHeight = chart.panes()[0]?.getHeight() ?? vp.height
+    const price = y >= 0 && y <= mainPaneHeight ? vp.yToPrice(y) : null
     setCtxMenu({ x, y, price })
   }
 
@@ -659,6 +672,7 @@ export function Chart({
       addAlert: () => {
         if (ctxMenu.price != null) onCreateAlertRef.current(ctxMenu.price)
       },
+      syntheticTime: chartTypeById(chartTypeRef.current).syntheticTime === true,
     }
   }
 

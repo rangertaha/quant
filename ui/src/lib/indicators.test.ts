@@ -10,6 +10,7 @@ import {
   bollingerBandwidth,
   bollingerPercentB,
   cci,
+  cmf,
   cmo,
   coppock,
   dema,
@@ -17,6 +18,7 @@ import {
   dpo,
   ema,
   fisher,
+  mfi,
   momentum,
   roc,
   rsi,
@@ -394,6 +396,12 @@ describe('indicators tolerate an invalid period without throwing', () => {
   })
   it('ultimate (a negative maxP starts the emit loop at a negative index)', () => {
     for (const p of bad) expect(() => ultimate(invalidPeriodBars, p, p, p)).not.toThrow()
+  })
+  it('mfi / cmf (missing the safePeriod guard other volume indicators already have)', () => {
+    for (const p of bad) {
+      expect(() => mfi(invalidPeriodBars, p)).not.toThrow()
+      expect(() => cmf(invalidPeriodBars, p)).not.toThrow()
+    }
   })
 
   it('still produces correct-length output for a valid period', () => {

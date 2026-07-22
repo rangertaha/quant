@@ -18,7 +18,7 @@ import {
 } from 'lightweight-charts'
 import type { Bar } from '../types'
 import type { Palette } from './themes'
-import { columnsData, highLowData, lineBreakData, renkoData } from './chartTransforms'
+import { columnsData, highLowData, hollowData, lineBreakData, renkoData } from './chartTransforms'
 
 export type ChartType =
   | 'candles'
@@ -123,7 +123,11 @@ export const CHART_TYPES: ChartTypeDef[] = [
     order: 15,
     toData: ohlcData,
     // Hollow candles: up bars drawn as outline-only (transparent body), down
-    // bars filled — the border always carries the color.
+    // bars filled — the border always carries the color. These series-level
+    // colors are same-bar close-vs-open (lightweight-charts' built-in
+    // candlestick logic); onData below overrides per-point with the real
+    // TradingView convention (close-vs-PRIOR-close), which they disagree on
+    // for a gap or a doji bar.
     addTo: (chart, p) =>
       chart.addSeries(CandlestickSeries, {
         upColor: 'rgba(0,0,0,0)',
@@ -134,6 +138,10 @@ export const CHART_TYPES: ChartTypeDef[] = [
         wickUpColor: p['--up'],
         wickDownColor: p['--down'],
       }),
+    onData: (series, bars) =>
+      (series as ISeriesApi<'Candlestick'>).setData(
+        hollowData(bars, themeColor('--up'), themeColor('--down')),
+      ),
   },
   {
     id: 'heikin',
