@@ -5,6 +5,7 @@ use rust_decimal::Decimal;
 
 use crate::core::event::{Fill, Side};
 use crate::core::{Price, Quantity, Result, Symbol, Venue};
+use crate::engine::routing::{RoutingPolicy, RoutingSpec, VenueQuote, VenueSource};
 
 /// An order the sizer produced and risk approved.
 ///
@@ -66,6 +67,14 @@ impl FillConfig {
 pub trait Broker: Send {
     /// Submit an order, to be filled against `reference` at `ts`.
     fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill>;
+
+    /// Estimated total cost (fees + slippage, in quote currency) of filling
+    /// `order` against `reference` on this broker, for cost-based routing.
+    /// `None` (the default) means "not modelled here" — a cost policy ranks such
+    /// a venue last rather than assuming it is free.
+    fn cost_estimate(&self, _order: &Order, _reference: Price) -> Option<Price> {
+        None
+    }
 }
 
 /// Fills at the caller-supplied reference price, plus slippage and fees.
@@ -106,6 +115,16 @@ impl Broker for SimulatedBroker {
         };
         self.fills.push(fill.clone());
         Ok(fill)
+    }
+
+    fn cost_estimate(&self, order: &Order, reference: Price) -> Option<Price> {
+        // The same fee + slippage the fill would incur: fee on notional, plus the
+        // slippage the fill price moves against you, times quantity.
+        let price = self.config.fill_price(reference, order.side);
+        let notional = price.0 * order.qty.0;
+        let fee = self.config.fee(notional).0;
+        let slippage = (price.0 - reference.0).abs() * order.qty.0;
+        Some(Price(fee + slippage))
     }
 }
 
@@ -165,6 +184,155 @@ mod tests {
         router.register(Venue::Coinbase, Box::new(PaperBroker::default()));
         assert_eq!(router.venues().count(), 1, "same venue replaces");
         assert!(router.has(Venue::Coinbase));
+    }
+
+    fn btc() -> Symbol {
+        Symbol::new("BTC-USD").unwrap()
+    }
+
+    /// A broker whose slippage tags its fills, so a test can tell which venue a
+    /// routed order actually reached.
+    fn broker_with_slippage(bps: u32) -> Box<dyn Broker> {
+        Box::new(SimulatedBroker::new(FillConfig {
+            fee_bps: 0,
+            slippage_bps: bps,
+        }))
+    }
+
+    #[test]
+    fn a_configured_route_round_robins_across_venues() {
+        use crate::engine::routing::RoutingSpec;
+        use chrono::TimeZone;
+        let mut router = BrokerRouter::new();
+        // Coinbase fills at the reference (0 slippage); Kraken fills 10% higher on
+        // a buy (1000 bps) — so the fill price reveals which venue took the order.
+        router.register(Venue::Coinbase, broker_with_slippage(0));
+        router.register(Venue::Kraken, broker_with_slippage(1000));
+        router.configure_route(
+            btc(),
+            RoutingSpec {
+                policy: "round-robin".into(),
+                eligible: vec![Venue::Coinbase, Venue::Kraken],
+            },
+        );
+
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        let prices: Vec<Price> = (0..4)
+            .map(|_| {
+                router
+                    .submit(&order_for(Venue::Coinbase, dec!(1)), Price(dec!(100)), ts)
+                    .unwrap()
+                    .price
+            })
+            .collect();
+        // Coinbase (100), Kraken (110), Coinbase, Kraken — evenly rotated.
+        assert_eq!(
+            prices,
+            vec![
+                Price(dec!(100)),
+                Price(dec!(110)),
+                Price(dec!(100)),
+                Price(dec!(110))
+            ]
+        );
+    }
+
+    #[test]
+    fn routing_fails_over_to_the_next_eligible_venue() {
+        use crate::engine::routing::RoutingSpec;
+        use chrono::TimeZone;
+        let mut router = BrokerRouter::new();
+        // Only Coinbase is registered, but the route ranks Kraken first.
+        router.register(Venue::Coinbase, broker_with_slippage(0));
+        router.configure_route(
+            btc(),
+            RoutingSpec {
+                policy: "round-robin".into(),
+                eligible: vec![Venue::Kraken, Venue::Coinbase],
+            },
+        );
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        // Kraken (unregistered) is skipped; Coinbase fills. Never a silent drop.
+        let fill = router
+            .submit(&order_for(Venue::Coinbase, dec!(1)), Price(dec!(100)), ts)
+            .unwrap();
+        assert_eq!(fill.price, Price(dec!(100)));
+    }
+
+    #[test]
+    fn lowest_cost_routing_picks_the_cheaper_venue() {
+        use crate::engine::routing::RoutingSpec;
+        use chrono::TimeZone;
+        let mut router = BrokerRouter::new();
+        // Same slippage (0), different fees: Kraken 10 bps is cheaper than
+        // Coinbase 60 bps, so lowest-cost must route there. The fill fee proves it.
+        router.register(
+            Venue::Coinbase,
+            Box::new(SimulatedBroker::new(FillConfig {
+                fee_bps: 60,
+                slippage_bps: 0,
+            })),
+        );
+        router.register(
+            Venue::Kraken,
+            Box::new(SimulatedBroker::new(FillConfig {
+                fee_bps: 10,
+                slippage_bps: 0,
+            })),
+        );
+        router.configure_route(
+            btc(),
+            RoutingSpec {
+                policy: "lowest-cost".into(),
+                eligible: vec![Venue::Coinbase, Venue::Kraken],
+            },
+        );
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        let fill = router
+            .submit(&order_for(Venue::Coinbase, dec!(1)), Price(dec!(100)), ts)
+            .unwrap();
+        // 10 bps of 100 notional = 0.1 (Kraken), not 0.6 (Coinbase).
+        assert_eq!(fill.fee, Price(dec!(0.1)));
+    }
+
+    #[test]
+    fn an_unknown_policy_name_is_an_error() {
+        use crate::engine::routing::RoutingSpec;
+        use chrono::TimeZone;
+        let mut router = BrokerRouter::new();
+        router.register(Venue::Coinbase, broker_with_slippage(0));
+        router.configure_route(
+            btc(),
+            RoutingSpec {
+                policy: "nonsense".into(),
+                eligible: vec![Venue::Coinbase],
+            },
+        );
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        let err = router
+            .submit(&order_for(Venue::Coinbase, dec!(1)), Price(dec!(100)), ts)
+            .expect_err("unknown policy must error");
+        assert!(err.to_string().contains("ROUTING.UNKNOWN_POLICY"));
+    }
+
+    #[test]
+    fn all_eligible_venues_unavailable_is_an_error_not_a_drop() {
+        use crate::engine::routing::RoutingSpec;
+        use chrono::TimeZone;
+        let mut router = BrokerRouter::new();
+        // No broker registered for the only eligible venue.
+        router.configure_route(
+            btc(),
+            RoutingSpec {
+                policy: "round-robin".into(),
+                eligible: vec![Venue::Kraken],
+            },
+        );
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        let err = router
+            .submit(&order_for(Venue::Kraken, dec!(1)), Price(dec!(100)), ts)
+            .expect_err("no available venue must error");
+        assert!(err.to_string().contains("VENUE.NOT_CONFIGURED"));
     }
 
     #[test]
@@ -270,6 +438,10 @@ impl Broker for PaperBroker {
     fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill> {
         self.inner.submit(order, reference, ts)
     }
+
+    fn cost_estimate(&self, order: &Order, reference: Price) -> Option<Price> {
+        self.inner.cost_estimate(order, reference)
+    }
 }
 
 /// Wraps a broker, scaling every order down.
@@ -291,26 +463,58 @@ impl<B: Broker> ScaledBroker<B> {
 
 impl<B: Broker> Broker for ScaledBroker<B> {
     fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill> {
-        let scaled = Order {
+        self.inner.submit(&self.scale(order), reference, ts)
+    }
+
+    fn cost_estimate(&self, order: &Order, reference: Price) -> Option<Price> {
+        // Cost of the scaled-down order it would actually submit.
+        self.inner.cost_estimate(&self.scale(order), reference)
+    }
+}
+
+impl<B: Broker> ScaledBroker<B> {
+    /// The order this wrapper would forward, scaled down.
+    fn scale(&self, order: &Order) -> Order {
+        Order {
             venue: order.venue,
             symbol: order.symbol.clone(),
             side: order.side,
             qty: Quantity(order.qty.0 * self.multiplier),
-        };
-        self.inner.submit(&scaled, reference, ts)
+        }
     }
 }
 
-/// Routes each order to the broker for its venue.
+/// Routes each order to a venue's broker.
 ///
 /// TEACHES (Rust): `BTreeMap<Venue, Box<dyn Broker>>` — trait objects behind a
 /// map is how one engine drives many venues without knowing any of them. The
 /// engine holds `dyn Broker`, never `CoinbaseBroker`, which is the same
 /// property that lets `SimulatedBroker` substitute in a backtest. Multi-venue
 /// and backtest/live parity are the *same* abstraction, not two.
-#[derive(Default)]
+///
+/// **Routing.** By default an order goes straight to the broker for its own
+/// `venue` — the single-venue path, unchanged. When an operator has configured a
+/// [`RoutingSpec`](crate::engine::routing::RoutingSpec) for the order's symbol,
+/// the router instead asks the named policy to rank the eligible venues (see
+/// [`crate::engine::routing`]) and submits to the first REGISTERED one, failing
+/// over down the ranking. The policy + eligible venues come from deploy config,
+/// so a strategy still cannot pick its own venue.
 pub struct BrokerRouter {
     brokers: std::collections::BTreeMap<Venue, Box<dyn Broker>>,
+    routes: std::collections::BTreeMap<Symbol, RoutingSpec>,
+    policies: std::collections::BTreeMap<String, Box<dyn RoutingPolicy>>,
+    source: Box<dyn VenueSource>,
+}
+
+impl Default for BrokerRouter {
+    fn default() -> Self {
+        BrokerRouter {
+            brokers: std::collections::BTreeMap::new(),
+            routes: std::collections::BTreeMap::new(),
+            policies: crate::engine::routing::default_policies(),
+            source: Box::new(crate::engine::routing::ReferenceSource),
+        }
+    }
 }
 
 impl BrokerRouter {
@@ -330,19 +534,93 @@ impl BrokerRouter {
         self.brokers.contains_key(&venue)
     }
 
-    /// Submit to the order's venue.
-    ///
-    /// An unregistered venue is an ERROR, never a silent drop. A dropped order
-    /// looks exactly like a strategy that chose not to trade, which is the
-    /// hardest kind of bug to notice.
-    pub fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill> {
-        match self.brokers.get_mut(&order.venue) {
-            Some(broker) => broker.submit(order, reference, ts),
-            None => Err(crate::core::Error::Other(anyhow::anyhow!(
-                "VENUE.NOT_CONFIGURED: no broker registered for {} — order for {} dropped",
-                order.venue,
+    /// Configure load-balancing for `symbol`: the named policy chooses among the
+    /// spec's eligible venues. Operator/deploy config only.
+    pub fn configure_route(&mut self, symbol: Symbol, spec: RoutingSpec) {
+        self.routes.insert(symbol, spec);
+    }
+
+    /// Install or replace a named policy (e.g. a `weighted` configured with real
+    /// per-venue weights). Operator/deploy config only.
+    pub fn set_policy(&mut self, name: impl Into<String>, policy: Box<dyn RoutingPolicy>) {
+        self.policies.insert(name.into(), policy);
+    }
+
+    /// Replace the per-venue price/health source used by price/health-aware
+    /// policies. The default quotes the shared reference and reports every venue
+    /// healthy.
+    pub fn set_source(&mut self, source: Box<dyn VenueSource>) {
+        self.source = source;
+    }
+
+    /// The venue ranking for `order`: its own venue when no route is configured
+    /// (the single-venue default), else the named policy's ranking of the eligible
+    /// venues. An unknown policy name is a loud error, not a silent fallback.
+    fn ranking(&mut self, order: &Order, reference: Price) -> Result<Vec<Venue>> {
+        let (policy_name, eligible) = match self.routes.get(&order.symbol) {
+            None => return Ok(vec![order.venue]),
+            Some(spec) => (spec.policy.clone(), spec.eligible.clone()),
+        };
+        // Gather each eligible venue's facts BEFORE borrowing the policy mutably:
+        // the venue's price/health from the source, and its cost from its broker.
+        let candidates: Vec<VenueQuote> = eligible
+            .iter()
+            .map(|&venue| {
+                let (price, healthy) = self.source.quote(venue, &order.symbol, reference);
+                let cost = self
+                    .brokers
+                    .get(&venue)
+                    .and_then(|b| b.cost_estimate(order, price));
+                VenueQuote {
+                    venue,
+                    cost,
+                    price,
+                    healthy,
+                }
+            })
+            .collect();
+        let policy = self.policies.get_mut(&policy_name).ok_or_else(|| {
+            crate::core::Error::Other(anyhow::anyhow!(
+                "ROUTING.UNKNOWN_POLICY: no routing policy named '{policy_name}' for {}",
                 order.symbol
-            ))),
+            ))
+        })?;
+        Ok(policy.rank(order, &candidates))
+    }
+
+    /// Submit `order`, routing per its symbol's policy (or straight to its own
+    /// venue if none is configured), failing over down the ranking.
+    ///
+    /// An order with no available venue is an ERROR, never a silent drop — a
+    /// dropped order looks exactly like a strategy that chose not to trade, the
+    /// hardest kind of bug to notice. Failover only skips venues with no
+    /// registered broker; a broker that ACCEPTS the order and then errors returns
+    /// that error rather than re-submitting elsewhere (which could double-fill).
+    pub fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill> {
+        let ranking = self.ranking(order, reference)?;
+        for venue in &ranking {
+            if let Some(broker) = self.brokers.get_mut(venue) {
+                // Route the order to the chosen venue (a no-op when it already is).
+                let routed = Order {
+                    venue: *venue,
+                    symbol: order.symbol.clone(),
+                    side: order.side,
+                    qty: order.qty,
+                };
+                return broker.submit(&routed, reference, ts);
+            }
         }
+        // No eligible venue had a registered broker. Report the venues tried so a
+        // misconfiguration is obvious.
+        let tried: Vec<&str> = ranking.iter().map(|v| v.as_str()).collect();
+        let tried = if tried.is_empty() {
+            order.venue.as_str().to_string()
+        } else {
+            tried.join(", ")
+        };
+        Err(crate::core::Error::Other(anyhow::anyhow!(
+            "VENUE.NOT_CONFIGURED: no registered broker among [{tried}] — order for {} dropped",
+            order.symbol
+        )))
     }
 }

@@ -8,6 +8,7 @@ pub mod broker;
 pub mod clock;
 pub mod portfolio;
 pub mod risk;
+pub mod routing;
 pub mod sizer;
 
 pub use allocator::Allocator;
@@ -17,4 +18,8 @@ pub use broker::{
 pub use clock::{Clock, LiveClock, TestClock};
 pub use portfolio::{Portfolio, Position};
 pub use risk::{Gate, GateLimits, ProvisionalState, RiskCheck, Verdict};
+pub use routing::{
+    BestPrice, LowestCost, ReferenceSource, RoundRobin, RoutingPolicy, RoutingSpec, VenueQuote,
+    VenueSource, Weighted,
+};
 pub use sizer::{Sizer, SizerConfig};
