@@ -118,8 +118,12 @@ impl Client {
         Ok((bots?.bots, account?))
     }
 
-    /// Pause or resume the selected bot. A fresh idempotency key makes a retried
-    /// keystroke a no-op rather than a double-apply.
+    /// Pause or resume the selected bot. Safety against a double-apply on a
+    /// retried keystroke comes from pause/resume being naturally idempotent
+    /// at the domain layer (setting an already-`Paused` bot to `Paused` again
+    /// is a no-op) — NOT from `idempotency_key` below, which is a fresh UUID
+    /// on every call and so is never reused; the server's dedup only replays
+    /// when a key IS reused (see `run_command` in `src/server/http.rs`).
     async fn command(&self, action: &str, bot: &str) -> String {
         let body = json!({
             "action": action,
