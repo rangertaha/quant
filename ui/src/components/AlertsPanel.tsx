@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { AlertsApi, AlertCondition } from '../lib/alerts'
 
 interface Props {
@@ -18,13 +18,23 @@ export function AlertsPanel({ symbol, lastPrice, alerts }: Props) {
   const [condition, setCondition] = useState<AlertCondition>('above')
 
   const effectivePrice = price.trim() ? Number(price) : lastPrice
-  const canAdd = effectivePrice != null && Number.isFinite(effectivePrice)
+  const canAdd = effectivePrice != null && Number.isFinite(effectivePrice) && effectivePrice > 0
 
+  // `alerts.add` is fire-and-forget (its own optimistic update is synchronous),
+  // so there's no in-flight promise to disable the button on. A rapid
+  // double-click or Enter-then-click within the same burst read the same
+  // `price`/`condition` state before React re-rendered the cleared input,
+  // creating two identical alerts. Lock re-entry for a short window instead.
+  const submittingRef = useRef(false)
   const add = () => {
-    if (!canAdd) return
+    if (!canAdd || submittingRef.current) return
+    submittingRef.current = true
     alerts.add(symbol, effectivePrice!, condition, message)
     setPrice('')
     setMessage('')
+    setTimeout(() => {
+      submittingRef.current = false
+    }, 300)
   }
 
   const list = alerts.alerts
@@ -93,9 +103,17 @@ export function AlertsPanel({ symbol, lastPrice, alerts }: Props) {
       </ul>
 
       {hasTriggered && (
-        <button className="btn small alerts-clear" onClick={alerts.clearTriggered}>
+        <button
+          className="btn small alerts-clear"
+          onClick={() => confirm('Clear all fired alerts? This cannot be undone.') && alerts.clearTriggered()}
+        >
           Clear fired
         </button>
+      )}
+      {alerts.authError && (
+        <div className="panel-note" title="Alerts still work locally, but won't sync across devices until you sign in.">
+          ⚠ Signed out — alerts save locally only
+        </div>
       )}
     </div>
   )
