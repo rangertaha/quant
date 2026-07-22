@@ -295,6 +295,45 @@ mod tests {
         assert_eq!(fill.fee, Price(dec!(0.1)));
     }
 
+    /// A source that quotes a fixed per-venue price, to prove routed fills use it.
+    struct FixedSource(std::collections::BTreeMap<Venue, Decimal>);
+    impl VenueSource for FixedSource {
+        fn quote(&self, venue: Venue, _symbol: &Symbol, reference: Price) -> (Price, bool) {
+            (
+                self.0.get(&venue).map(|d| Price(*d)).unwrap_or(reference),
+                true,
+            )
+        }
+    }
+
+    #[test]
+    fn a_routed_order_fills_at_the_chosen_venues_source_price() {
+        use crate::engine::routing::RoutingSpec;
+        use chrono::TimeZone;
+        let mut router = BrokerRouter::new();
+        // A 0-cost broker fills exactly at whatever reference it is handed.
+        router.register(Venue::Coinbase, broker_with_slippage(0));
+        // The source says Coinbase trades at 105, though the shared reference is 100.
+        router.set_source(Box::new(FixedSource(std::collections::BTreeMap::from([(
+            Venue::Coinbase,
+            dec!(105),
+        )]))));
+        router.configure_route(
+            btc(),
+            RoutingSpec {
+                policy: "round-robin".into(),
+                eligible: vec![Venue::Coinbase],
+            },
+        );
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        let fill = router
+            .submit(&order_for(Venue::Coinbase, dec!(1)), Price(dec!(100)), ts)
+            .unwrap();
+        // Filled at the venue's own price (105), not the shared reference (100),
+        // so the ranking price and the fill price agree.
+        assert_eq!(fill.price, Price(dec!(105)));
+    }
+
     #[test]
     fn an_unknown_policy_name_is_an_error() {
         use crate::engine::routing::RoutingSpec;
@@ -597,30 +636,48 @@ impl BrokerRouter {
     /// registered broker; a broker that ACCEPTS the order and then errors returns
     /// that error rather than re-submitting elsewhere (which could double-fill).
     pub fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill> {
+        // Default single-venue path — unchanged: straight to the order's own venue
+        // at the caller's `reference`, which encodes the fill-timing model (next
+        // open for backtest, just-closed close for paper/live). No source, no
+        // policy. Kept structurally separate so this path can never regress.
+        if !self.routes.contains_key(&order.symbol) {
+            return match self.brokers.get_mut(&order.venue) {
+                Some(broker) => broker.submit(order, reference, ts),
+                None => Err(Self::not_configured(&[order.venue], &order.symbol)),
+            };
+        }
+
+        // Routed path: rank the eligible venues and submit to the first REGISTERED
+        // one, failing over down the ranking. Fill at the CHOSEN venue's own price
+        // from the source — identical to `reference` under the default
+        // `ReferenceSource`, and correct once a real per-venue source lands (task
+        // #35), so the ranking price and the fill price can never disagree.
         let ranking = self.ranking(order, reference)?;
         for venue in &ranking {
+            // The venue's price first (immutable source borrow), then the broker.
+            let (price, _healthy) = self.source.quote(*venue, &order.symbol, reference);
             if let Some(broker) = self.brokers.get_mut(venue) {
-                // Route the order to the chosen venue (a no-op when it already is).
                 let routed = Order {
                     venue: *venue,
                     symbol: order.symbol.clone(),
                     side: order.side,
                     qty: order.qty,
                 };
-                return broker.submit(&routed, reference, ts);
+                return broker.submit(&routed, price, ts);
             }
         }
-        // No eligible venue had a registered broker. Report the venues tried so a
-        // misconfiguration is obvious.
-        let tried: Vec<&str> = ranking.iter().map(|v| v.as_str()).collect();
-        let tried = if tried.is_empty() {
-            order.venue.as_str().to_string()
-        } else {
-            tried.join(", ")
-        };
-        Err(crate::core::Error::Other(anyhow::anyhow!(
-            "VENUE.NOT_CONFIGURED: no registered broker among [{tried}] — order for {} dropped",
-            order.symbol
-        )))
+        // No eligible venue had a registered broker — a loud error, never a drop.
+        Err(Self::not_configured(&ranking, &order.symbol))
+    }
+
+    /// The "no available venue" error, naming the venues tried so a
+    /// misconfiguration is obvious. Preserves the `VENUE.NOT_CONFIGURED` code the
+    /// single-venue path has always returned.
+    fn not_configured(tried: &[Venue], symbol: &Symbol) -> crate::core::Error {
+        let names: Vec<&str> = tried.iter().map(|v| v.as_str()).collect();
+        crate::core::Error::Other(anyhow::anyhow!(
+            "VENUE.NOT_CONFIGURED: no registered broker among [{}] — order for {symbol} dropped",
+            names.join(", ")
+        ))
     }
 }

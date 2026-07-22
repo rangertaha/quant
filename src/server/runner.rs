@@ -694,6 +694,7 @@ fn apply_routing(router: &mut BrokerRouter, cfg: &crate::config::RoutingConfig) 
         router.set_policy("weighted", Box::new(Weighted::new(weights)));
     }
 
+    let mut seen = std::collections::BTreeSet::new();
     for route in &cfg.route {
         if !POLICY_NAMES.contains(&route.policy.as_str()) {
             return Err(Error::Other(anyhow::anyhow!(
@@ -709,6 +710,16 @@ fn apply_routing(router: &mut BrokerRouter, cfg: &crate::config::RoutingConfig) 
                 route.symbol
             ))
         })?;
+        // A duplicate symbol would silently overwrite the earlier route
+        // (configure_route is a map insert) — reject it loudly, matching this
+        // function's contract of failing on any misconfiguration rather than
+        // quietly dropping a route the operator wrote.
+        if !seen.insert(symbol.clone()) {
+            return Err(Error::Other(anyhow::anyhow!(
+                "ROUTING.DUPLICATE_SYMBOL: {} appears in more than one [[routing.route]]",
+                route.symbol
+            )));
+        }
         let mut eligible = Vec::with_capacity(route.venues.len());
         for name in &route.venues {
             let venue: Venue = name.parse().map_err(|_| {
@@ -1005,6 +1016,19 @@ mod tests {
         };
         let err = apply_routing(&mut BrokerRouter::new(), &cfg).unwrap_err();
         assert!(err.to_string().contains("ROUTING.BAD_VENUE"));
+    }
+
+    #[test]
+    fn apply_routing_rejects_a_duplicate_symbol() {
+        let cfg = RoutingConfig {
+            route: vec![
+                route("BTC-USD", "lowest-cost", &["coinbase", "kraken"]),
+                route("BTC-USD", "round-robin", &["coinbase", "kraken"]),
+            ],
+            weights: Default::default(),
+        };
+        let err = apply_routing(&mut BrokerRouter::new(), &cfg).unwrap_err();
+        assert!(err.to_string().contains("ROUTING.DUPLICATE_SYMBOL"));
     }
 
     #[test]
