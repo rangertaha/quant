@@ -1290,6 +1290,33 @@ async fn serve(
         }
     }
 
+    // Multi-user auth (SQLite RBAC). Active only when QUANT_AUTH_PEPPER is set —
+    // the pepper keys the token HMAC and must be stable across restarts, so it is
+    // the operator's to manage (env). Without it, only the break-glass QUANT_TOKEN
+    // authenticates, exactly as before this feature. JWT login additionally needs
+    // QUANT_JWT_SECRET; API tokens + bootstrap work without it.
+    let auth = match std::env::var("QUANT_AUTH_PEPPER") {
+        Ok(pepper) if !pepper.is_empty() => {
+            match quant::store::auth::AuthStore::open(data_dir.join("auth.db"), pepper).await {
+                Ok(store) => {
+                    let n = store.count_users().await.unwrap_or(0);
+                    println!("  auth · multi-user enabled ({n} user(s); QUANT_TOKEN is break-glass admin)");
+                    Some(Arc::new(store))
+                }
+                Err(e) => {
+                    eprintln!("⚠ auth store unavailable: {e} — QUANT_TOKEN only");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    // JWT session tokens: 1-hour TTL. `None` when QUANT_JWT_SECRET is unset.
+    let jwt = quant::server::jwt::Jwt::from_env(3600).map(Arc::new);
+    if jwt.is_some() {
+        println!("  auth · JWT login at POST /login");
+    }
+
     let state = Arc::new(AppState {
         supervisor: supervisor.clone(),
         secrets: Mutex::new(secret_store),
@@ -1305,6 +1332,8 @@ async fn serve(
         // config.toml — not the data dir.
         config_dir,
         config_store,
+        auth,
+        jwt,
         webhooks,
         events: events_tx.clone(),
         metrics,

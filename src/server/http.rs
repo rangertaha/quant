@@ -159,6 +159,13 @@ pub struct AppState {
     /// than opening the single-process DB itself. `None` in tests that do not
     /// exercise the override routes.
     pub config_store: Option<Arc<crate::store::overrides::ConfigStore>>,
+    /// The multi-user auth store (SQLite RBAC). `Some` when `QUANT_AUTH_PEPPER` is
+    /// set; `None` falls back to the break-glass `QUANT_TOKEN` only. A JWT or an
+    /// opaque API token resolves through this to a user + permissions.
+    pub auth: Option<Arc<crate::store::auth::AuthStore>>,
+    /// The JWT codec for session tokens. `Some` when `QUANT_JWT_SECRET` is set;
+    /// `None` disables the `/login` flow (API tokens + bootstrap still work).
+    pub jwt: Option<Arc<crate::server::jwt::Jwt>>,
     /// Webhook signal sinks by name. `POST /signals/:name` parses a body into a
     /// value and feeds it onto the channel the runner drains. Empty unless
     /// `serve` was given `--webhook-signal` configs — a server with no webhooks
@@ -204,31 +211,133 @@ fn unauthorized() -> ApiError {
     }
 }
 
-fn check_auth(state: &Shared, headers: &HeaderMap) -> std::result::Result<(), ApiError> {
-    // Defense in depth: an empty configured token can never authorize anyone —
-    // otherwise a missing header (also empty) would compare equal and pass.
-    if state.token.is_empty() {
-        return Err(unauthorized());
-    }
-
-    let presented = headers
+/// The bearer credential from the `Authorization` header, or `""`.
+fn bearer_of(headers: &HeaderMap) -> &str {
+    headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    // Length-independent compare would be better still; this at least avoids
-    // an early-exit on the first differing byte.
-    if presented.len() == state.token.len()
+/// Whether `presented` is the break-glass `QUANT_TOKEN`. An empty configured
+/// token can never authorize anyone (a missing header is also empty, and would
+/// otherwise compare equal). The compare avoids an early-exit on the first
+/// differing byte.
+fn bootstrap_ok(state: &Shared, presented: &str) -> bool {
+    !state.token.is_empty()
+        && presented.len() == state.token.len()
         && presented
             .bytes()
             .zip(state.token.bytes())
             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
             == 0
-    {
-        Ok(())
-    } else {
-        Err(unauthorized())
+}
+
+/// An authenticated caller — who they are and what they may do. Resolved by
+/// [`authenticate`] and attached to the request for the permission checks (a
+/// later stage). The break-glass `QUANT_TOKEN` resolves to an all-permission
+/// `bootstrap` identity.
+#[derive(Debug, Clone)]
+pub struct Identity {
+    pub username: String,
+    pub permissions: std::collections::BTreeSet<crate::store::auth::Permission>,
+    pub yubikeys: Vec<String>,
+}
+
+impl Identity {
+    /// The break-glass admin the `QUANT_TOKEN` maps to — every permission.
+    fn bootstrap() -> Self {
+        Identity {
+            username: "bootstrap".into(),
+            permissions: crate::store::auth::Permission::ALL
+                .iter()
+                .copied()
+                .collect(),
+            yubikeys: Vec::new(),
+        }
+    }
+
+    fn from_user(u: crate::store::auth::User) -> Self {
+        Identity {
+            username: u.username,
+            permissions: u.permissions,
+            yubikeys: u.yubikeys,
+        }
+    }
+
+    /// Whether this caller holds `perm`.
+    pub fn can(&self, perm: crate::store::auth::Permission) -> bool {
+        self.permissions.contains(&perm)
+    }
+}
+
+/// Resolve a bearer credential to an [`Identity`], trying, in order: the
+/// break-glass `QUANT_TOKEN`; a JWT session token (verified, then its `sub`
+/// resolved to a live user for FRESH permissions); an opaque API token (HMAC
+/// lookup). `None` means no valid credential — a `401`.
+async fn authenticate(state: &Shared, bearer: &str) -> Option<Identity> {
+    if bearer.is_empty() {
+        return None;
+    }
+    // 1. Break-glass admin — always works when QUANT_TOKEN is set, so multi-user
+    //    can never lock the operator out of their own server.
+    if bootstrap_ok(state, bearer) {
+        return Some(Identity::bootstrap());
+    }
+    // 2. JWT session token: verify signature + expiry, then resolve the subject to
+    //    a live user so permissions are current, not baked into the claim.
+    if let (Some(jwt), Some(auth)) = (&state.jwt, &state.auth) {
+        if let Ok(claims) = jwt.verify(bearer) {
+            if let Ok(Some(user)) = auth.get(&claims.sub).await {
+                return Some(Identity::from_user(user));
+            }
+        }
+    }
+    // 3. Opaque API token (CLI / scripts / CI / scraper).
+    if let Some(auth) = &state.auth {
+        if let Ok(Some(user)) = auth.get_by_token(bearer).await {
+            return Some(Identity::from_user(user));
+        }
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    username: String,
+    /// The user's long-lived secret (their API token), exchanged for a JWT.
+    secret: String,
+}
+
+/// `POST /login` — exchange a user's secret for a short-lived JWT session token.
+///
+/// Public (you have no session yet). Requires both the auth store and a JWT
+/// secret to be configured; a bad username/secret is a flat `401` (no hint which
+/// was wrong). The returned token goes in `Authorization: Bearer` on later calls.
+async fn login(
+    State(state): State<Shared>,
+    Json(body): Json<LoginRequest>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let auth = state.auth.as_ref().ok_or_else(|| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "AUTH.DISABLED",
+        message: "multi-user auth is not configured (set QUANT_AUTH_PEPPER)".into(),
+    })?;
+    let jwt = state.jwt.as_ref().ok_or_else(|| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "AUTH.NO_JWT",
+        message: "JWT login is not configured (set QUANT_JWT_SECRET)".into(),
+    })?;
+    // The secret must resolve to a user, and that user must be the named one.
+    match auth.get_by_token(&body.secret).await.map_err(internal)? {
+        Some(user) if user.username == body.username => {
+            let token = jwt
+                .issue(&user.username, 0, chrono::Utc::now())
+                .map_err(internal)?;
+            Ok(Json(json!({ "token": token, "username": user.username })))
+        }
+        _ => Err(unauthorized()),
     }
 }
 
@@ -287,6 +396,9 @@ pub fn router(state: Shared) -> Router {
         .route("/events", get(events_sse))
         .route("/docs", get(crate::server::docs::redoc_page))
         .route("/openapi.yaml", get(crate::server::docs::openapi_yaml))
+        // Login is public — you have no session yet. It exchanges a user's secret
+        // for a short-lived JWT.
+        .route("/login", post(login))
         .route("/health", get(|| async { "ok" }));
 
     protected.merge(public).with_state(state)
@@ -298,11 +410,19 @@ pub fn router(state: Shared) -> Router {
 /// remember: a new protected route cannot ship unauthenticated by omission.
 async fn require_auth(
     State(state): State<Shared>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> std::result::Result<Response, ApiError> {
-    check_auth(&state, request.headers())?;
-    Ok(next.run(request).await)
+    let bearer = bearer_of(request.headers()).to_string();
+    match authenticate(&state, &bearer).await {
+        Some(identity) => {
+            // Attach the caller so handlers can enforce per-route permissions
+            // (the next stage) and attribute audit records.
+            request.extensions_mut().insert(identity);
+            Ok(next.run(request).await)
+        }
+        None => Err(unauthorized()),
+    }
 }
 
 /// `GET /events` — a Server-Sent Events stream of live-run pings.
@@ -1784,21 +1904,22 @@ mod tests {
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
             config_store: None,
+            auth: None,
+            jwt: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
         })
     }
 
-    fn bearer(token: &str) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert("authorization", format!("Bearer {token}").parse().unwrap());
-        h
-    }
-
-    #[test]
-    fn a_correct_token_authenticates() {
-        assert!(check_auth(&state(), &bearer("test-token")).is_ok());
+    #[tokio::test]
+    async fn the_break_glass_token_authenticates_as_bootstrap_admin() {
+        // With no auth store configured, QUANT_TOKEN resolves to an all-permission
+        // bootstrap identity — the non-breaking, no-lockout path.
+        let id = authenticate(&state(), "test-token").await.expect("valid");
+        assert_eq!(id.username, "bootstrap");
+        assert!(id.can(crate::store::auth::Permission::Kill));
+        assert!(id.can(crate::store::auth::Permission::ManageUsers));
     }
 
     /// An idempotency key reused for a DIFFERENT command is a 409 conflict — it
@@ -1912,30 +2033,83 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_wrong_or_missing_token_is_refused() {
+    #[tokio::test]
+    async fn a_wrong_or_missing_token_is_refused() {
         let s = state();
-        assert!(check_auth(&s, &bearer("wrong")).is_err());
-        assert!(check_auth(&s, &bearer("")).is_err());
-        assert!(check_auth(&s, &HeaderMap::new()).is_err());
+        assert!(authenticate(&s, "wrong").await.is_none());
+        assert!(authenticate(&s, "").await.is_none());
+        assert_eq!(bearer_of(&HeaderMap::new()), "", "no header, no credential");
     }
 
     #[test]
-    fn a_token_without_the_bearer_prefix_is_refused() {
+    fn a_token_without_the_bearer_prefix_yields_no_credential() {
         let mut h = HeaderMap::new();
         h.insert("authorization", "test-token".parse().unwrap());
-        assert!(check_auth(&state(), &h).is_err());
+        assert_eq!(bearer_of(&h), "", "a non-Bearer header is not a credential");
     }
 
     /// An empty configured token must NEVER authorize — otherwise a request with
     /// no header (also empty) would compare equal and pass, silently opening the
     /// control plane. Guards against the empty-`QUANT_TOKEN` misconfiguration.
-    #[test]
-    fn an_empty_token_authorizes_no_one() {
+    #[tokio::test]
+    async fn an_empty_token_authorizes_no_one() {
         let s = state_with_token("");
-        assert!(check_auth(&s, &HeaderMap::new()).is_err(), "no header");
-        assert!(check_auth(&s, &bearer("")).is_err(), "empty bearer");
-        assert!(check_auth(&s, &bearer("anything")).is_err(), "any bearer");
+        assert!(authenticate(&s, "").await.is_none(), "empty bearer");
+        assert!(authenticate(&s, "anything").await.is_none(), "any bearer");
+    }
+
+    /// With a real auth store + JWT configured, both an opaque API token and a JWT
+    /// session token resolve to the same user with their fresh RBAC permissions.
+    #[tokio::test]
+    async fn jwt_and_api_token_both_resolve_to_the_user() {
+        use crate::store::auth::{AuthStore, Permission};
+        let auth = AuthStore::in_memory(b"pep".to_vec()).await.unwrap();
+        auth.create_user(chrono::Utc::now(), "alice", "api-tok", &["operators"])
+            .await
+            .unwrap();
+        let auth = Arc::new(auth);
+        let jwt = Arc::new(crate::server::jwt::Jwt::new(b"jwt-secret", 3600));
+
+        let base = state_with_token("test-token");
+        let s: Shared = Arc::new(AppState {
+            supervisor: base.supervisor.clone(),
+            secrets: Mutex::new(SecretStore::new()),
+            token: "test-token".into(),
+            applied: Mutex::new(Default::default()),
+            bars_cache: Mutex::new(BarsCache::default()),
+            last_price: base.last_price.clone(),
+            latest_quotes: base.latest_quotes.clone(),
+            jobs: Jobs::new(),
+            data_dir: std::env::temp_dir(),
+            storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
+            config_dir: std::env::temp_dir(),
+            config_store: None,
+            auth: Some(auth),
+            jwt: Some(jwt.clone()),
+            webhooks: HashMap::new(),
+            events: tokio::sync::broadcast::channel(16).0,
+            metrics: None,
+        });
+
+        // The opaque API token resolves to alice with operator permissions.
+        let by_api = authenticate(&s, "api-tok").await.expect("api token");
+        assert_eq!(by_api.username, "alice");
+        assert!(by_api.can(Permission::Flatten));
+        assert!(!by_api.can(Permission::ManageUsers));
+
+        // A JWT for alice resolves the same way (fresh permissions from the store).
+        let token = jwt.issue("alice", 0, chrono::Utc::now()).unwrap();
+        let by_jwt = authenticate(&s, &token).await.expect("jwt");
+        assert_eq!(by_jwt.username, "alice");
+        assert!(by_jwt.can(Permission::Flatten));
+
+        // The break-glass token still wins as bootstrap admin.
+        let boot = authenticate(&s, "test-token").await.unwrap();
+        assert_eq!(boot.username, "bootstrap");
+        assert!(boot.can(Permission::ManageUsers));
+
+        // A bogus credential is refused.
+        assert!(authenticate(&s, "nonsense").await.is_none());
     }
 
     /// Secrets over plain HTTP are plaintext on the wire. This is the one
@@ -2013,6 +2187,8 @@ mod tests {
             storage: crate::data::Storage::local(dir.path()).unwrap(),
             config_dir: dir.path().to_path_buf(),
             config_store: None,
+            auth: None,
+            jwt: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -2055,14 +2231,14 @@ mod tests {
     /// Every protected route sits behind one `route_layer` (see `router`), so
     /// auth is a structural property of the subtree — jobs, signals, secrets,
     /// plugins, bots, the account — not a call each handler must remember. The
-    /// rejection itself is `check_auth`'s, exercised here on the tokens a caller
-    /// might present.
-    #[test]
-    fn protected_routes_are_behind_the_auth_layer() {
+    /// resolution itself is `authenticate`'s, exercised here on the credentials a
+    /// caller might present.
+    #[tokio::test]
+    async fn protected_routes_are_behind_the_auth_layer() {
         let s = state();
-        assert!(check_auth(&s, &bearer("wrong")).is_err());
-        assert!(check_auth(&s, &HeaderMap::new()).is_err());
-        assert!(check_auth(&s, &bearer("test-token")).is_ok());
+        assert!(authenticate(&s, "wrong").await.is_none());
+        assert!(authenticate(&s, "").await.is_none());
+        assert!(authenticate(&s, "test-token").await.is_some());
     }
 
     // -- webhook signal ingress -------------------------------------------
@@ -2100,6 +2276,8 @@ mod tests {
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
             config_store: None,
+            auth: None,
+            jwt: None,
             webhooks,
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -2173,6 +2351,8 @@ mod tests {
             storage: crate::data::Storage::local(dir).unwrap(),
             config_dir: dir.to_path_buf(),
             config_store: None,
+            auth: None,
+            jwt: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -2453,6 +2633,8 @@ mod tests {
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: config_dir.to_path_buf(),
             config_store: None,
+            auth: None,
+            jwt: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
