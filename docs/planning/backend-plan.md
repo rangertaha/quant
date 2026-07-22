@@ -61,16 +61,18 @@ Confirmed by zero-production-caller inventory. Ordered by value and dependency.
 
 ### Phase 3 — Live market-data surface
 
-5. **L1 quote feed** — `stream_quotes` (Coinbase) is built but unwired, so
-   `state.latest_quotes` is never populated and `GET /quote/{symbol}` always
-   404s. Spawn the quote stream in `serve`, populate the cache, and the quote
-   route works — which also unblocks **server-side alert firing** (today the
-   desktop client evaluates crossings). Owner:
-   `src/plugins/ingress/data_source/mod.rs`, `src/main.rs`, `src/server/http.rs`.
+5. ✅ **L1 quote feed** — `serve` now runs a resilient Coinbase quote feed
+   (`stream_quotes_resilient`) that populates `state.latest_quotes`, so
+   `GET /quote/{symbol}` serves live bid/ask/mid/spread (404 until the first
+   quote). This is the cache **server-side alert firing** will read.
 
 6. **L2 book feeds** — `stream_book` is built for several venues but internal-only
    and unwired; it needs **sequence-gap resync + crossed-book flagging** before
-   wiring. (Independent of the L1 route above.)
+   wiring. (Independent of the L1 route above.) *Remaining.*
+
+   Also remaining from Phase 3: **server-side alert crossing evaluation** over
+   the now-populated quote cache (fires `list_alerts` server-side instead of only
+   the client).
 
 ### Phase 4 — Durability
 

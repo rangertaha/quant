@@ -1202,6 +1202,32 @@ async fn serve(
     if let Some(instrument) = feed_instrument {
         let tf: Timeframe = "1m".parse()?;
         println!("  feed  {instrument} {tf} (one subscription, shared)");
+
+        // L1 quote feed → the cache `GET /quote` serves and server-side alert
+        // evaluation reads. Coinbase is the feed venue (bots are pinned to it);
+        // an unsupported venue logs once and does not retry. A dropped socket
+        // reconnects. Quotes are keyed by uppercased symbol, how `/quote` looks
+        // them up.
+        let quote_cache = state.latest_quotes.clone();
+        let quote_symbol = instrument.clone();
+        tokio::spawn(async move {
+            let (qtx, mut qrx) = tokio::sync::mpsc::channel::<quant::core::Quote>(256);
+            tokio::spawn(async move {
+                while let Some(q) = qrx.recv().await {
+                    quote_cache
+                        .lock()
+                        .expect("quotes lock")
+                        .insert(q.symbol.as_str().to_uppercase(), q);
+                }
+            });
+            quant::plugins::ingress::data_source::stream_quotes_resilient(
+                quant::core::Venue::Coinbase,
+                &quote_symbol,
+                qtx,
+            )
+            .await;
+        });
+
         // Bot publications are recorded forward into the same catalogue a
         // backtest reads, so a signal published live accrues history.
         let runs = quant::server::runs::RunStore::new(data_dir.clone());

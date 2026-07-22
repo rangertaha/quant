@@ -68,12 +68,13 @@ that wants quotes consumes the market-data feed explicitly.
 1. **Model + Coinbase L1 (built)** — `core::marketdata`, the capability, and a
    live Coinbase `ticker` → `Quote` stream, unit-tested (parse only; the socket
    is not integration-tested here).
-2. **L1 consumers (partly built)** — the server holds a latest-quote cache
-   (`AppState.latest_quotes`) and serves **`GET /quote/{symbol}`** (bid/ask/mid/
-   spread, or 404 until a quote arrives). **Still pending:** a background task
-   that streams `coinbase_ws::stream_quotes` into the cache (needs a live feed to
-   test), server-side alert crossing evaluation over it (unblocks `list_alerts`),
-   and the UI reading a real bid/ask instead of the daily-bar pseudo-quote.
+2. **L1 consumers (built)** — the server holds a latest-quote cache
+   (`AppState.latest_quotes`), **`serve` populates it** from a resilient Coinbase
+   quote feed (`stream_quotes_resilient`), and **`GET /quote/{symbol}`** serves
+   bid/ask/mid/spread (404 until the first quote arrives). **Still pending:**
+   server-side alert crossing evaluation over the cache (unblocks `list_alerts`
+   firing), and the UI reading a real bid/ask instead of the daily-bar
+   pseudo-quote.
 3. **L2 depth** — one venue's `level2` snapshot+delta → `BookSnapshot`/`BookDelta`,
    a `GET /orderbook` route, and a book widget.
 4. **L3 + storage** — order-by-order for a venue that offers it; per-shape

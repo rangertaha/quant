@@ -46,11 +46,9 @@ pub struct AppState {
     pub applied: Mutex<std::collections::BTreeMap<String, (String, CommandResult)>>,
     pub last_price: Arc<Mutex<Decimal>>,
     /// Latest L1 quote per (uppercased) symbol, served by `GET /quote/{symbol}`.
-    /// **Not yet populated by the running system** — a background task streaming
-    /// `coinbase_ws::stream_quotes` into it is the next L1 step (needs a live
-    /// feed to test), so `/quote` returns 404 and server-side alert firing is not
-    /// wired (the client evaluates crossings meanwhile) until it is. Once
-    /// populated it becomes the quote stream the alert evaluator reads. See
+    /// Populated by `serve`'s L1 quote feed (`stream_quotes_resilient`, Coinbase)
+    /// once it has seen a tick — a symbol not yet quoted is a `404`. This is also
+    /// the quote stream server-side alert evaluation reads. See
     /// docs/planning/market-data-levels.md.
     pub latest_quotes: Arc<Mutex<std::collections::HashMap<String, crate::core::Quote>>>,
     /// Submitted jobs and their live state.

@@ -52,6 +52,13 @@ pub fn supports_trades(venue: Venue) -> bool {
     matches!(venue, Venue::Coinbase | Venue::Binance | Venue::Massive)
 }
 
+/// Whether a venue has a live L1 quote feed ([`stream_quotes`] serves it). Only
+/// Coinbase is wired today; the reconnect loop uses this to avoid retrying a
+/// venue that structurally has no quote feed.
+pub fn supports_quotes(venue: Venue) -> bool {
+    matches!(venue, Venue::Coinbase)
+}
+
 /// Stream trades with **reconnect + capped exponential backoff** — the resilience
 /// the live/paper loops need. A routine venue reset makes [`stream_trades`]
 /// return `Err`; without a reconnect loop that single error ends the whole
@@ -102,6 +109,36 @@ pub async fn stream_quotes(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Quote
         other => Err(Error::VenueUnavailable(format!(
             "{other} has no live L1 quote feed yet — only coinbase"
         ))),
+    }
+}
+
+/// Stream L1 quotes with **reconnect + capped exponential backoff**, the quote
+/// analogue of [`stream_trades_resilient`]. A dropped socket must not end the
+/// quote cache that `GET /quote` and server-side alert evaluation read. Returns
+/// (rather than looping) when the venue has no quote feed — reconnecting cannot
+/// conjure one — or when the consumer has dropped `rx`.
+pub async fn stream_quotes_resilient(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Quote>) {
+    use std::time::Duration;
+    if !supports_quotes(venue) {
+        tracing::error!("VENUE.UNAVAILABLE: {venue} has no live L1 quote feed — not reconnecting");
+        return;
+    }
+    const HEALTHY: Duration = Duration::from_secs(30);
+    let mut backoff = 1u64;
+    while !tx.is_closed() {
+        let started = tokio::time::Instant::now();
+        match stream_quotes(venue, symbol, tx.clone()).await {
+            Ok(()) => {}
+            Err(e) => tracing::error!("VENUE.UNAVAILABLE: {e} — reconnecting quotes in {backoff}s"),
+        }
+        if tx.is_closed() {
+            break;
+        }
+        if started.elapsed() >= HEALTHY {
+            backoff = 1;
+        }
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(60);
     }
 }
 
@@ -170,6 +207,26 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         // If this looped it would hang the test (tokio test has no feed to close).
         stream_trades_resilient(Venue::Kraken, &sym(), tx).await;
+    }
+
+    /// `supports_quotes` agrees with which venues `stream_quotes` serves — only
+    /// Coinbase today — so the resilient quote loop keys on it correctly.
+    #[tokio::test]
+    async fn supports_quotes_matches_the_dispatch() {
+        assert!(supports_quotes(Venue::Coinbase), "coinbase has an L1 feed");
+        for v in [Venue::Binance, Venue::Kraken, Venue::Massive, Venue::Kalshi] {
+            assert!(!supports_quotes(v), "{v} has no L1 quote feed");
+            let (tx, _rx) = mpsc::channel(1);
+            assert!(stream_quotes(v, &sym(), tx).await.is_err());
+        }
+    }
+
+    /// The resilient quote wrapper returns at once for a venue with no quote
+    /// feed rather than spinning (which would hang the test).
+    #[tokio::test]
+    async fn stream_quotes_resilient_returns_at_once_for_an_unsupported_venue() {
+        let (tx, _rx) = mpsc::channel(1);
+        stream_quotes_resilient(Venue::Kraken, &sym(), tx).await;
     }
 
     /// Once the consumer drops the receiver, the resilient loop stops cleanly
