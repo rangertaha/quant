@@ -77,8 +77,14 @@ Confirmed by zero-production-caller inventory. Ordered by value and dependency.
    price alerts. Owner: `src/server/alerts.rs`, `src/main.rs`.
 
 7. **L2 book feeds** — `stream_book` is built for several venues but internal-only
-   and unwired; it needs **sequence-gap resync + crossed-book flagging** before
-   wiring. (Independent of the L1 route above.) *Remaining.*
+   and unwired. **Crossed-book flagging is now done** (`BookSnapshot::is_crossed`,
+   with per-venue recovery: resync on the crypto delta books, skip on Binance's
+   full snapshots, log-and-emit on Kalshi's real derived-book cross). What
+   *remains* before wiring to a consumer: **sequence-gap / checksum resync** to
+   catch desyncs that do not manifest as a cross — Kraken publishes a CRC32 book
+   checksum, Kalshi a per-message `seq`; both need venue-specific parsing and
+   live validation data, so they are deferred (no consumer yet). (Independent of
+   the L1 route above.)
 
 ### Phase 4 — Durability
 
