@@ -7,7 +7,7 @@ pub use parity::{compare as compare_parity, ParityReport};
 
 use rust_decimal::Decimal;
 
-use crate::core::{Bar, Result};
+use crate::core::{Bar, Error, Result};
 use crate::engine::clock::Clock;
 use crate::engine::risk::{Gate, GateLimits, ProvisionalState, Verdict};
 use crate::engine::{
@@ -29,6 +29,38 @@ pub struct BacktestConfig {
     /// Risk thresholds. Defaults to `single_strategy()` — see its docs for why
     /// concentration is relaxed for a lone strategy while every check remains.
     pub limits: GateLimits,
+}
+
+/// Validate a user-supplied `--cash` / `"cash"` amount into an exact starting
+/// balance, shared by the CLI (`quant backtest`) and the HTTP compute job
+/// (`POST /jobs {"type":"backtest"}`) so the two surfaces reject the same
+/// inputs — the CLI-parity invariant.
+///
+/// A present-but-bad value must be a NAMED error, not a silent default: a
+/// non-finite or out-of-`Decimal`-range value would otherwise fall back to the
+/// 10,000 default *invisibly* (10,000 is also the no-arg default), and a
+/// non-positive value — including a tiny positive f64 that rounds to `Decimal`
+/// zero (~≤1e-29) — would feed the engine an unusable balance.
+pub fn validate_cash(cash: f64) -> Result<Decimal> {
+    if !cash.is_finite() || cash <= 0.0 {
+        return Err(Error::Other(anyhow::anyhow!(
+            "cash must be a positive, finite amount (got {cash})"
+        )));
+    }
+    let dec = Decimal::try_from(cash).map_err(|_| {
+        Error::Other(anyhow::anyhow!(
+            "cash {cash} is out of range for exact decimal arithmetic"
+        ))
+    })?;
+    // A positive f64 can round to Decimal zero (~≤1e-29); reject it — the f64
+    // guard above passed, but a zero starting balance is exactly what this
+    // function exists to keep out of the engine.
+    if dec.is_zero() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "cash {cash} rounds to zero at Decimal precision — too small to trade"
+        )));
+    }
+    Ok(dec)
 }
 
 impl Default for BacktestConfig {
@@ -231,6 +263,23 @@ mod tests {
     use crate::plugins::process::strategy::SmaCross;
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn validate_cash_accepts_a_valid_amount() {
+        assert_eq!(validate_cash(10_000.0).unwrap(), dec!(10000));
+        assert_eq!(validate_cash(0.5).unwrap(), dec!(0.5));
+    }
+
+    #[test]
+    fn validate_cash_rejects_a_bad_amount() {
+        // Non-finite, non-positive, out-of-range, AND a tiny positive that
+        // rounds to Decimal zero — all named errors, no silent 10,000 default.
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -5_000.0, 1e40, 1e-29] {
+            let err = validate_cash(bad).unwrap_err().to_string();
+            assert!(err.contains("cash"), "names cash for {bad}: {err}");
+        }
+        assert!(validate_cash(1e-29).is_err(), "rounds-to-zero is rejected");
+    }
 
     /// Bars where open != close, so a test CAN distinguish filling at the next
     /// open from filling at the deciding close. With `open == close` the

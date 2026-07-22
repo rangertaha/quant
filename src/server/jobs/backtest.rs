@@ -67,18 +67,27 @@ async fn load_bars(
 }
 
 /// Build the run config from the request, falling back to the CLI's defaults.
-fn build_config(params: &Value) -> BacktestConfig {
+///
+/// `cash` is validated through the SAME `backtest::validate_cash` the CLI uses,
+/// so `POST /jobs {"type":"backtest","cash":X}` rejects exactly the inputs
+/// `quant backtest --cash X` does — a negative, out-of-range, or rounds-to-zero
+/// value is a `JOB.BAD_PARAMS`, not a silent 10,000 default or a negative
+/// balance fed to the engine. Only the CLI-parity invariant makes a fetched
+/// job result trustworthy as "what the CLI would have produced."
+fn build_config(params: &Value) -> Result<BacktestConfig> {
     let cash = params
         .get("cash")
         .and_then(|v| v.as_f64())
         .unwrap_or(10_000.0);
+    let starting_cash = crate::backtest::validate_cash(cash)
+        .map_err(|e| Error::Other(anyhow::anyhow!("JOB.BAD_PARAMS: {e}")))?;
     let fee_bps = params.get("fee_bps").and_then(|v| v.as_u64()).unwrap_or(60) as u32;
     let slippage_bps = params
         .get("slippage_bps")
         .and_then(|v| v.as_u64())
         .unwrap_or(5) as u32;
-    BacktestConfig {
-        starting_cash: Decimal::try_from(cash).unwrap_or_else(|_| Decimal::from(10_000)),
+    Ok(BacktestConfig {
+        starting_cash,
         fill: FillConfig {
             fee_bps,
             slippage_bps,
@@ -87,7 +96,7 @@ fn build_config(params: &Value) -> BacktestConfig {
         // The same gate live uses; single-strategy limits, matching the CLI.
         enforce_risk: true,
         limits: GateLimits::single_strategy(),
-    }
+    })
 }
 
 /// Construct the built-in strategy, refusing the periods it would panic on.
@@ -211,7 +220,7 @@ impl Job for BacktestJob {
         ctx.progress(0.1, "reading catalogue");
         let catalog = Catalog::new(&self.data_dir);
         let bars = load_bars(&catalog, venue, &symbol, tf, &params).await?;
-        let config = build_config(&params);
+        let config = build_config(&params)?;
 
         // Build the strategy before reporting progress so a bad script or bad
         // periods fail as JOB.BAD_PARAMS rather than mid-replay.
@@ -350,7 +359,7 @@ impl Job for SweepJob {
         ctx.progress(0.05, "reading catalogue");
         let catalog = Catalog::new(&self.data_dir);
         let bars = load_bars(&catalog, venue, &symbol, tf, &params).await?;
-        let config = build_config(&params);
+        let config = build_config(&params)?;
 
         let fasts = parse_grid(&params, "fast")?;
         let slows = parse_grid(&params, "slow")?;
@@ -660,6 +669,28 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
     use std::time::Duration;
+
+    /// A bad `cash` on the HTTP job path must be a clean JOB.BAD_PARAMS,
+    /// matching the CLI — not a silent 10,000 default or a negative balance.
+    #[test]
+    fn a_bad_cash_param_is_rejected_like_the_cli() {
+        for bad in [json!(-5_000.0), json!(0), json!(1e40)] {
+            let params = json!({ "cash": bad });
+            let err = build_config(&params)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                err.contains("JOB.BAD_PARAMS"),
+                "clean job error for {bad}: {err}"
+            );
+        }
+        // A valid cash builds a config with that exact starting balance.
+        let ok = build_config(&json!({ "cash": 25_000.0 })).unwrap();
+        assert_eq!(ok.starting_cash, dec!(25000));
+        // Absent cash falls back to the shared 10,000 default.
+        assert_eq!(build_config(&json!({})).unwrap().starting_cash, dec!(10000));
+    }
 
     /// An absurd period must be a clean JOB.BAD_PARAMS, not a process abort from a
     /// failed `VecDeque::with_capacity(4e9)` allocation.
