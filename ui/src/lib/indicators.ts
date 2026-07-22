@@ -7,6 +7,20 @@ import type { Bar } from '../types'
 // src/data/udwf.rs, which exists precisely so research and live never diverge).
 // For true parity the server should grow an endpoint that returns indicator
 // values from the same udwf; until then, do not trade off these lines.
+//
+// WHY COMPUTE HERE AT ALL, given the Rust engine is authoritative? Interaction
+// latency: the chart already holds the bars, so a param tweak or pan/zoom
+// recomputes instantly with no round-trip, and indicators work offline against
+// any loaded series. The cost is a second implementation that can drift from
+// the engine (seeding conventions differ; a DPO variant mismatch was already
+// caught and fixed). The plan resolves this WITHOUT deleting these: milestone
+// B6 expands the udwf (RSI/MACD/BBands/ATR/VWAP/Stoch) and adds a
+// `source: 'server'` flag to IndicatorDef so a chart indicator can be flipped
+// to engine-computed values — same registry entry, no UI change. Client
+// compute then becomes the fast-path/offline fallback; the server is the
+// parity path for anything trade-adjacent. See
+// docs/planning/tradingview/04-indicators/custom-studies.md and
+// docs/planning/tradingview/00-architecture/backend-contract.md (B6).
 
 export interface LinePoint {
   time: number
