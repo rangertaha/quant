@@ -68,6 +68,26 @@ pub struct NewAlert {
     pub message: Option<String>,
 }
 
+impl NewAlert {
+    /// Reject a nonsensical alert before it is persisted: a level must be a
+    /// finite, positive price, and the symbol must not be blank. Without this a
+    /// `{"price": -1}` or `{"price": NaN}` or empty-symbol alert is stored and
+    /// served — a rule that can never fire correctly. Returns the reason for a
+    /// `400`.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.price.is_finite() || self.price <= 0.0 {
+            return Err(format!(
+                "price must be a positive, finite number (got {})",
+                self.price
+            ));
+        }
+        if self.symbol.trim().is_empty() {
+            return Err("symbol must not be empty".into());
+        }
+        Ok(())
+    }
+}
+
 /// Persists and reads alert definitions under `<data_dir>/alerts/`.
 ///
 /// The whole set lives in one `alerts.json` array — there are few alerts and
@@ -233,6 +253,30 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
         // Deleting a gone alert is a no-op, not an error.
         assert!(!store.delete(&a.id).unwrap());
+    }
+
+    #[test]
+    fn a_nonsensical_alert_is_refused() {
+        // Non-positive / non-finite price and a blank symbol are rejected — a
+        // rule that could never fire correctly must not be stored.
+        let bad_price = |p: f64| NewAlert {
+            symbol: "BTC-USD".into(),
+            op: AlertOp::Above,
+            price: p,
+            message: None,
+        };
+        for p in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(bad_price(p).validate().is_err(), "price {p} rejected");
+        }
+        let blank = NewAlert {
+            symbol: "   ".into(),
+            op: AlertOp::Above,
+            price: 1.0,
+            message: None,
+        };
+        assert!(blank.validate().is_err(), "blank symbol rejected");
+        // A well-formed alert passes.
+        assert!(bad_price(70_000.0).validate().is_ok());
     }
 
     #[test]

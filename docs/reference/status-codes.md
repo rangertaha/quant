@@ -138,6 +138,7 @@ hand-coded at each call site. Adding a code means declaring its policy once.
 | `VALIDATION.ALLOCATION_EXCEEDED` | Sleeves would sum above `1 − fee_headroom` |
 | `VALIDATION.SLEEVE_EXCEEDS_GLOBAL_CAP` | Sleeve > global concentration cap; bot could never fill |
 | `VALIDATION.DUPLICATE_NAME` | Bot name already exists |
+| `VALIDATION.BAD_ALERT` | `POST /alerts` price not positive/finite, or symbol blank |
 
 ### `RISK.*` — order refused by the gate
 
