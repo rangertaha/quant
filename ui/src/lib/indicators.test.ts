@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   adx,
+  aroon,
   atr,
   awesome,
   bollinger,
@@ -18,7 +19,10 @@ import {
   donchian,
   dpo,
   ema,
+  envelopes,
   fisher,
+  hma,
+  keltner,
   macd,
   mfi,
   momentum,
@@ -33,9 +37,11 @@ import {
   supertrend,
   tema,
   ultimate,
+  vortex,
   vwap,
   williamsR,
   wma,
+  zigzag,
   type LinePoint,
 } from './indicators'
 import type { Bar } from '../types'
@@ -755,5 +761,161 @@ describe('indicators tolerate an invalid period without throwing', () => {
     // period 5 over 30 bars -> 26 points (warmup of period-1).
     const [mid] = bollinger(invalidPeriodBars, 5, 2).filter((s) => s.key === 'middle')
     expect(mid.points).toHaveLength(26)
+  })
+})
+
+describe('stdev / donchian (golden vectors)', () => {
+  it('stdev matches the population-sd fixture shared with bollinger', () => {
+    // Same fixture as the bollinger golden test: closes [10,20,30,40] period=2
+    // — every 2-bar window has population sd=5.
+    expect(stdev(closeBars([10, 20, 30, 40]), 2)).toEqual([
+      { time: 20, value: 5 },
+      { time: 30, value: 5 },
+      { time: 40, value: 5 },
+    ])
+  })
+
+  it('donchian matches the hand-computed rolling high/low/mid', () => {
+    const BARS: Bar[] = [
+      { time: 10, open: 10, high: 12, low: 8, close: 10, volume: 1 },
+      { time: 20, open: 12, high: 14, low: 9, close: 12, volume: 1 },
+      { time: 30, open: 9, high: 11, low: 7, close: 9, volume: 1 },
+      { time: 40, open: 13, high: 16, low: 10, close: 13, volume: 1 },
+    ]
+    const [upper, middle, lower] = donchian(BARS, 2)
+    // window[0,1]: hi=max(12,14)=14 lo=min(8,9)=8 mid=11
+    // window[1,2]: hi=max(14,11)=14 lo=min(9,7)=7 mid=10.5
+    // window[2,3]: hi=max(11,16)=16 lo=min(7,10)=7 mid=11.5
+    expect(upper.points.map((p) => p.value)).toEqual([14, 14, 16])
+    expect(lower.points.map((p) => p.value)).toEqual([8, 7, 7])
+    expect(middle.points.map((p) => p.value)).toEqual([11, 10.5, 11.5])
+    expect(upper.points.map((p) => p.time)).toEqual([20, 30, 40])
+  })
+})
+
+describe('keltner (golden vector)', () => {
+  // period=2, mult=1. Same 5-bar fixture as the supertrend golden test —
+  // ATR(2) there was hand-traced as [null,null,1.5,2,2.75]; EMA(2) of the
+  // closes [9.5,10.5,9.5,7.5,10.5] (k=2/3) traced below.
+  const BARS: Bar[] = [
+    { time: 10, open: 9.5, high: 10, low: 9, close: 9.5, volume: 1 },
+    { time: 20, open: 10.5, high: 11, low: 9.5, close: 10.5, volume: 1 },
+    { time: 30, open: 9.5, high: 10.5, low: 9, close: 9.5, volume: 1 },
+    { time: 40, open: 7.5, high: 9, low: 7, close: 7.5, volume: 1 },
+    { time: 50, open: 10.5, high: 11, low: 8, close: 10.5, volume: 1 },
+  ]
+
+  it('matches the hand-computed EMA-middle ± mult·ATR', () => {
+    // EMA(2), k=2/3, seed=(9.5+10.5)/2=10 @bar1:
+    //  bar2: 9.5·⅔+10·⅓ = 29/3;  bar3: 7.5·⅔+29/3·⅓ = 74/9;  bar4: 10.5·⅔+74/9·⅓ = 263/27
+    // ATR(2) valid from bar2: [1.5, 2, 2.75] (from the supertrend test).
+    // Both valid only from bar2 on (EMA needs bar1+, ATR needs bar2+).
+    const [upper, middle, lower] = keltner(BARS, 2, 1)
+    expect(middle.points.map((p) => p.value)[0]).toBeCloseTo(29 / 3, 10)
+    expect(middle.points.map((p) => p.value)[1]).toBeCloseTo(74 / 9, 10)
+    expect(middle.points.map((p) => p.value)[2]).toBeCloseTo(263 / 27, 10)
+    expect(upper.points.map((p) => p.value)[0]).toBeCloseTo(29 / 3 + 1.5, 10)
+    expect(lower.points.map((p) => p.value)[0]).toBeCloseTo(29 / 3 - 1.5, 10)
+    expect(upper.points.map((p) => p.value)[2]).toBeCloseTo(263 / 27 + 2.75, 10)
+    expect(lower.points.map((p) => p.value)[2]).toBeCloseTo(263 / 27 - 2.75, 10)
+    expect(middle.points.map((p) => p.time)).toEqual([30, 40, 50])
+  })
+})
+
+describe('aroon (golden vector)', () => {
+  // length=2 → a 3-bar window [i-2,i-1,i] per the function's own convention.
+  const BARS: Bar[] = [
+    { time: 10, open: 10, high: 10, low: 5, close: 10, volume: 1 },
+    { time: 20, open: 15, high: 15, low: 8, close: 15, volume: 1 },
+    { time: 30, open: 12, high: 12, low: 6, close: 12, volume: 1 },
+    { time: 40, open: 20, high: 20, low: 10, close: 20, volume: 1 },
+    { time: 50, open: 14, high: 14, low: 9, close: 14, volume: 1 },
+  ]
+
+  it('matches the hand-computed bars-since-extreme, scaled to 0..100', () => {
+    const [up, down] = aroon(BARS, 2)
+    // i=2 window[0,1,2]: high max is bar1(15), 1 bar back → up=100·(2-1)/2=50
+    //                    low min is bar0(5), 2 bars back → down=100·(2-2)/2=0
+    // i=3 window[1,2,3]: high max is bar3(20), 0 back → up=100
+    //                    low min is bar2(6), 1 back → down=100·(2-1)/2=50
+    // i=4 window[2,3,4]: high max is bar3(20), 1 back → up=50
+    //                    low min is bar2(6), 2 back → down=0
+    expect(up.points.map((p) => p.value)).toEqual([50, 100, 50])
+    expect(down.points.map((p) => p.value)).toEqual([0, 50, 0])
+    expect(up.points.map((p) => p.time)).toEqual([30, 40, 50])
+  })
+})
+
+describe('vortex (golden vector)', () => {
+  // length=2. Built so VI+ and VI- differ at every point (a plus/minus
+  // label swap would be caught, unlike a fixture where they coincide).
+  const BARS: Bar[] = [
+    { time: 10, open: 9, high: 10, low: 8, close: 9, volume: 1 },
+    { time: 20, open: 11, high: 13, low: 9, close: 11, volume: 1 },
+    { time: 30, open: 8, high: 11, low: 6, close: 8, volume: 1 },
+    { time: 40, open: 12, high: 14, low: 7, close: 12, volume: 1 },
+  ]
+  it('matches the hand-traced +VM/-VM/TR sums', () => {
+    // i=1: vmP=|13-8|=5  vmM=|9-10|=1  tr=max(13-9,|13-9|,|9-9|)=4
+    // i=2: vmP=|11-9|=2  vmM=|6-13|=7  tr=max(11-6,|11-11|,|6-11|)=5
+    // i=3: vmP=|14-6|=8  vmM=|7-11|=4  tr=max(14-7,|14-8|,|7-8|)=7
+    // window i=2 (j=1,2): sp=5+2=7 sm=1+7=8 st=4+5=9 → VI+=7/9 VI-=8/9
+    // window i=3 (j=2,3): sp=2+8=10 sm=7+4=11 st=5+7=12 → VI+=10/12 VI-=11/12
+    const [plus, minus] = vortex(BARS, 2)
+    expect(plus.points.map((p) => p.value)[0]).toBeCloseTo(7 / 9, 10)
+    expect(minus.points.map((p) => p.value)[0]).toBeCloseTo(8 / 9, 10)
+    expect(plus.points.map((p) => p.value)[1]).toBeCloseTo(10 / 12, 10)
+    expect(minus.points.map((p) => p.value)[1]).toBeCloseTo(11 / 12, 10)
+    expect(plus.points.map((p) => p.time)).toEqual([30, 40])
+  })
+})
+
+describe('envelopes (golden vector)', () => {
+  it('matches SMA basis ± percent bands', () => {
+    // period=2 percent=10, closes [10,20,30,40]: SMA windows are 15,25,35.
+    const [upper, basis, lower] = envelopes(closeBars([10, 20, 30, 40]), 2, 10)
+    expect(basis.points.map((p) => p.value)).toEqual([15, 25, 35])
+    // upper/lower go through `m * (1 ± 0.1)`, which isn't exact for m=25
+    // (25*1.1 = 27.500000000000004) — compare with tolerance, not toEqual.
+    const upperVals = upper.points.map((p) => p.value)
+    const lowerVals = lower.points.map((p) => p.value)
+    ;[16.5, 27.5, 38.5].forEach((v, i) => expect(upperVals[i]).toBeCloseTo(v, 10))
+    ;[13.5, 22.5, 31.5].forEach((v, i) => expect(lowerVals[i]).toBeCloseTo(v, 10))
+  })
+})
+
+describe('hma (golden vector)', () => {
+  it('reproduces a linear ramp exactly (the well-known HMA-on-a-line identity)', () => {
+    // period=4 → half=2, sqrtN=2. On a perfectly linear input, HMA has zero
+    // lag and exactly reproduces the ramp — the same identity already used
+    // to verify HMA by hand-trace in an earlier finder pass; this locks it
+    // in as a regression test instead of just a one-off manual check.
+    const pts = hma(closeBars([1, 2, 3, 4, 5, 6, 7, 8]), 4)
+    expect(pts.map((p) => p.value)).toEqual([5, 6, 7, 8])
+  })
+})
+
+describe('zigzag (golden vector)', () => {
+  it('matches the hand-traced pivot sequence at a 10% deviation threshold', () => {
+    // Flat bars (high=low=close) tracing: down leg to bar1 (90, -10% from
+    // 100), up leg to bar2 (110, +22% from 90), down leg to bar3 (95, -14%
+    // from 110), up leg to bar4 (120, +26% from 95) — every leg exceeds the
+    // 10% deviation, so every extreme becomes a confirmed pivot, plus the
+    // final open leg flushed at the end (trend=1 → push the last high).
+    const BARS: Bar[] = [100, 90, 110, 95, 120].map((p, i) => ({
+      time: (i + 1) * 10,
+      open: p,
+      high: p,
+      low: p,
+      close: p,
+      volume: 1,
+    }))
+    expect(zigzag(BARS, 10)).toEqual([
+      { time: 10, value: 100 },
+      { time: 20, value: 90 },
+      { time: 30, value: 110 },
+      { time: 40, value: 95 },
+      { time: 50, value: 120 },
+    ])
   })
 })
