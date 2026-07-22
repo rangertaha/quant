@@ -61,22 +61,10 @@ const DATE_HELP: &str = "Date as YYYY-MM-DD";
         catalogue; no server is required for backtesting or paper trading.",
     propagate_version = true,
     arg_required_else_help = true,
-    // Group the flat commands in --help by what they are for.
-    after_help = "EXAMPLES:\n\
-        \x20 # Fetch a year of hourly BTC candles, then check the catalogue\n\
-        \x20 quant data run BTC-USD --from 2023-01-01 --to 2024-01-01\n\
-        \x20 quant data verify\n\n\
-        \x20 # Test a strategy over the stored data\n\
-        \x20 quant bot test BTC-USD --bot strategies/btc_sma.rhai --from 2023-01-01\n\n\
-        \x20 # Paper-trade the same script against the live feed\n\
-        \x20 quant bot paper BTC-USD --bot strategies/btc_sma.rhai\n\n\
-        \x20 # Run the control plane with a bot and an external signal source\n\
-        \x20 quant server --bot btc=strategies/btc_sma.rhai:0.5 \\\n\
-        \x20              --signal-source strategies/signals/funding_rate.toml\n\n\
-        ENVIRONMENT:\n\
+    after_help = "ENVIRONMENT:\n\
         \x20 QUANT_DATA_DIR   catalogue + state location (see --data-dir)\n\
         \x20 QUANT_LOG        tracing filter, e.g. quant=debug (default quant=info)\n\
-        \x20 QUANT_TOKEN      bootstrap bearer token for `serve`\n\n\
+        \x20 QUANT_TOKEN      bootstrap bearer token for `server`\n\n\
         Run `quant <command> --help` for the details of any command."
 )]
 struct Cli {
@@ -84,7 +72,7 @@ struct Cli {
     #[arg(long, global = true, env = "QUANT_DATA_DIR", value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
-    /// Config file path [default: $QUANT_CONFIG, else <config_dir>/config.toml]
+    /// Config file [default: $QUANT_CONFIG or <config_dir>/config.toml]
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
@@ -98,7 +86,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Fetch market data into the local catalogue, or inspect what is stored.
+    /// Fetch or inspect market data in the local catalogue.
     ///
     /// `run` fetches; `status`, `verify`, and `bars` inspect. These verbs are
     /// reserved words — anything else in that position is read as an instrument,
@@ -113,7 +101,7 @@ enum Command {
         what: Backfill,
     },
 
-    /// Start the control plane: an HTTP API supervising bots on one live feed.
+    /// Start the control plane (HTTP API supervising live bots).
     ///
     /// The 24/7 deployment mode. Reads and every mutation go over HTTP; jobs
     /// (backfill, verify) are submitted to `POST /jobs`. Set QUANT_TOKEN to pin
@@ -187,7 +175,7 @@ enum Command {
         url: String,
     },
 
-    /// Run an MCP (Model Context Protocol) server — PLACEHOLDER for future work.
+    /// Run an MCP server — placeholder for future work.
     ///
     /// Will expose the control plane to AI agents/tools over MCP. Not implemented
     /// yet; today it reports that and exits.
@@ -203,30 +191,33 @@ enum Command {
     #[command(hide = true)]
     Lock,
 
-    /// Manage users (multi-user auth). Operates on the local `auth.db` directly,
-    /// so it works offline — including creating the first admin. Needs
+    /// Manage users (multi-user auth; local auth.db).
+    ///
+    /// Works offline — including creating the first admin. Needs
     /// `QUANT_AUTH_PEPPER` (the same value the server uses).
     User {
         #[command(subcommand)]
         cmd: UserCmd,
     },
 
-    /// Manage groups and their permissions (multi-user auth). Local `auth.db`;
-    /// needs `QUANT_AUTH_PEPPER`.
+    /// Manage groups and permissions (multi-user auth).
+    ///
+    /// Local `auth.db`; needs `QUANT_AUTH_PEPPER`.
     Group {
         #[command(subcommand)]
         cmd: GroupCmd,
     },
 
-    /// Show a quick status snapshot from a running server (account + health).
+    /// Show a quick status snapshot from a server.
     Status {
         /// Base URL of the running server.
         #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
         url: String,
     },
 
-    /// Log out — forget the local session token. PLACEHOLDER: token storage is
-    /// not wired yet, so this explains how to clear `QUANT_TOKEN`.
+    /// Log out — forget the local session token (placeholder).
+    ///
+    /// Token storage is not wired yet; this explains how to clear `QUANT_TOKEN`.
     Logout,
 
     /// Background jobs/tasks on a running server.
@@ -253,12 +244,12 @@ enum Command {
 /// `quant plugin ...` subcommands.
 #[derive(Subcommand, Debug)]
 enum PluginCmd {
-    /// List the plugins available to configure (name, kind, field count). Local —
+    /// List the plugins available to configure (local).
     /// reads the compiled-in plugin registry, no server needed.
     List,
-    /// Show a plugin's details: its schema fields, current effective config, and
-    /// instances. Talks to a running `quant server` for the config — needs
-    /// `QUANT_TOKEN` set.
+    /// Show a plugin's schema, config, and instances.
+    ///
+    /// Talks to a running `quant server` for the config — needs `QUANT_TOKEN`.
     Get {
         /// The plugin name (see `quant plugin list`).
         plugin: String,
@@ -335,7 +326,7 @@ enum BotCmd {
         #[arg(long, default_value_t = 5, value_name = "BPS")]
         slippage_bps: u32,
     },
-    /// Paper-trade a bot's script against the live feed (real prices, sim fills).
+    /// Paper-trade a bot's script against the live feed.
     Paper {
         #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
         symbol: String,
@@ -435,7 +426,7 @@ enum Backfill {
         symbol: String,
         #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
         tf: String,
-        /// Data source to fetch candles from: coinbase | kraken | binance | massive
+        /// Candle source: coinbase | kraken | binance | massive.
         #[arg(long, default_value = "coinbase", value_name = "VENUE")]
         venue: String,
         /// Inclusive start
