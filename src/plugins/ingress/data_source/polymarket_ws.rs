@@ -291,10 +291,12 @@ fn parse_levels(v: Option<&serde_json::Value>) -> Vec<Level> {
         .collect()
 }
 
-/// Polymarket sends prices/sizes as JSON strings (`"0.52"`). Parse one into a
-/// [`Decimal`], tolerating a numeric JSON value as a fallback — via its exact
-/// literal text, never `f64`, so no binary-float rounding reaches the book
-/// (matching `kraken_ws::parse_decimal`).
+/// Polymarket sends prices/sizes as JSON strings (`"0.52"`), parsed exactly.
+/// Tolerates a numeric JSON value as a fallback — but that path goes through
+/// serde_json's f64 (no `arbitrary_precision`), so it is the shortest f64
+/// round-trip, exact only for ≤15 significant digits (see
+/// `kraken_ws::parse_decimal`). Polymarket's string encoding means the exact
+/// path is the one actually taken.
 fn parse_decimal(v: &serde_json::Value) -> Option<Decimal> {
     if let Some(s) = v.as_str() {
         s.parse().ok()
