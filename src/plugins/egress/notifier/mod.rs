@@ -11,14 +11,15 @@
 //!    full. A wedged webhook slows nothing; a trading engine does not wait on
 //!    Telegram.
 //!
-//! **NOT YET WIRED into any run mode.** The bus, dispatch, and both notifiers
-//! (log, webhook) are built and unit-tested, but nothing in `serve`/`paper`
-//! constructs a `NotificationBus` or calls `notify`, and no factory instantiates
-//! a notifier from `PluginKind::Notifier` config — so a `RISK.DAILY_LOSS_HALT`
-//! or a `LIVE.*` gate today reaches the log/tracing sink but never this alert
-//! path. Wiring it (a `--notifier` config → bus in the supervisor, fed the
-//! status codes the gate and arming gates emit) is a tracked follow-up, the same
-//! "built but not on the live path" state as the event store.
+//! **Wired into `serve`.** When `[notifier].enabled`, `serve` builds a
+//! `NotificationBus` (a [`LogNotifier`] always, plus a [`WebhookNotifier`] when
+//! `QUANT_NOTIFIER_WEBHOOK` holds a POST URL), spawns its worker, and attaches
+//! it to the supervisor via `Supervisor::set_notifier`. Every gate rejection is
+//! then pushed onto the bus, which routes by severity — a routine Warn reject is
+//! dropped below an `error` threshold while a `RISK.DAILY_LOSS_HALT` (Critical)
+//! reaches the webhook. Off by default (`None` sink = no-op). Instantiating a
+//! notifier from `PluginKind::Notifier` config (rather than the env var) remains
+//! a follow-up.
 
 pub mod webhook;
 

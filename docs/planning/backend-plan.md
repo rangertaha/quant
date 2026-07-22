@@ -46,20 +46,18 @@ Confirmed by zero-production-caller inventory. Ordered by value and dependency.
    fixed by delegating a local `with_storage` to `Catalog::new` (one local
    layout). Local behaviour is byte-identical; only a cloud config changes.
 
-### Phase 2 — Observability & operability
+### Phase 2 — Observability & operability — ✅ DONE
 
-3. **Metrics exporter** — six money-path counters exist and are flag-gated by
-   `[observability].metrics`, but nothing exposes them; a backend cannot scrape.
-   Add a Prometheus text endpoint (e.g. `GET /metrics`) or an OTLP exporter,
-   config-gated, zero-cost when disabled. Owner: `src/observability.rs`,
-   `src/server/http.rs`. Task #40.
+3. ✅ **Metrics exporter** — `serve` installs a Prometheus recorder when
+   `[observability].metrics` is enabled and exposes the money-path counters at an
+   authenticated `GET /metrics` on the existing router. 404 when disabled.
 
-4. **Wire the notifier** — the alert bus + log/webhook notifiers are built and
-   tested but have no caller, so a `RISK.DAILY_LOSS_HALT` never pages. Add a
-   `--notifier` / `[notifier]` config (webhook URL + severity threshold),
-   construct a `NotificationBus` in the supervisor, and feed it the `RISK.*` and
-   `LIVE.*` codes the gate and arming gates already emit. Owner:
-   `src/plugins/egress/notifier/`, `src/server/supervisor.rs`.
+4. ✅ **Wire the notifier** — `[notifier].enabled` builds a `NotificationBus`
+   (log always, webhook from `QUANT_NOTIFIER_WEBHOOK`) attached to the
+   supervisor, which pushes every gate rejection onto it; the bus routes by
+   severity, so Critical halts page while routine Warn rejects stay quiet.
+   Follow-ups: notifier-from-`PluginKind::Notifier` config, and a direct
+   `RISK.UNVALUABLE_MARK` alert.
 
 ### Phase 3 — Live market-data surface
 

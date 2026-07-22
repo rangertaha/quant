@@ -1109,6 +1109,34 @@ async fn serve(
     let config = quant::config::Config::load(None, &config_dir)?;
     let storage = quant::data::Storage::from_config(&config.storage, &data_dir)?;
 
+    // Wire the alert bus if [notifier] is enabled: gate rejections at/above the
+    // threshold flow to a log notifier always, plus a webhook when
+    // QUANT_NOTIFIER_WEBHOOK holds a POST URL (read by name so the webhook
+    // token stays out of config.toml). The bus's worker drains off the hot path.
+    if config.notifier.enabled {
+        use quant::core::status::Severity;
+        use quant::plugins::egress::notifier::{
+            LogNotifier, NotificationBus, Notifier, WebhookNotifier,
+        };
+        let threshold: Severity = config.notifier.threshold.parse()?;
+        let mut notifiers: Vec<Box<dyn Notifier>> = vec![Box::new(LogNotifier::new(threshold))];
+        match std::env::var("QUANT_NOTIFIER_WEBHOOK") {
+            Ok(url) if !url.is_empty() => {
+                notifiers.push(Box::new(WebhookNotifier::new("webhook", url, threshold)));
+                println!("  notifier · log + webhook · threshold {threshold}");
+            }
+            _ => println!(
+                "  notifier · log · threshold {threshold} (set QUANT_NOTIFIER_WEBHOOK for push)"
+            ),
+        }
+        let (bus, worker) = NotificationBus::new(notifiers, 256);
+        tokio::spawn(worker);
+        supervisor
+            .lock()
+            .expect("supervisor lock")
+            .set_notifier(bus);
+    }
+
     // Install the Prometheus recorder so the money-path counters (turned on in
     // `main` when [observability].metrics is set) become scrapable at
     // GET /metrics. Only `serve` does this — a one-shot CLI has nothing to

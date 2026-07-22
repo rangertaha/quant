@@ -52,6 +52,24 @@ impl std::fmt::Display for Severity {
     }
 }
 
+impl std::str::FromStr for Severity {
+    type Err = crate::core::Error;
+    /// Parse a case-insensitive severity name (the `[notifier].threshold`
+    /// config value). An unknown name is a validation error, not a silent
+    /// default, so a typo does not quietly widen or narrow alerting.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "info" => Ok(Severity::Info),
+            "warn" => Ok(Severity::Warn),
+            "error" => Ok(Severity::Error),
+            "critical" => Ok(Severity::Critical),
+            other => Err(crate::core::Error::Other(anyhow::anyhow!(
+                "unknown severity '{other}' (expected info|warn|error|critical)"
+            ))),
+        }
+    }
+}
+
 /// The severity of a status code.
 ///
 /// The most specific codes are named individually; everything else falls back

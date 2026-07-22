@@ -13,6 +13,7 @@ use crate::core::signal::{SignalDatum, SignalName, SignalValue};
 use crate::core::{Bar, Price, Result, SignalSpec, Symbol, Venue};
 use crate::engine::risk::{Gate, ProvisionalState, Verdict};
 use crate::engine::{Allocator, Order, Sizer, SizerConfig};
+use crate::plugins::egress::notifier::{Notification, NotificationBus};
 use crate::plugins::ingress::signal_source::{SignalBook, SignalRegistry};
 use crate::plugins::process::strategy::Strategy;
 
@@ -129,6 +130,10 @@ pub struct Supervisor {
     /// The current value of each signal, as of the last observation. Read at
     /// decision time through the one-bar visibility lag.
     book: SignalBook,
+    /// Alert sink, `Some` only when `[notifier].enabled`. A gate rejection is
+    /// pushed here (non-blocking; the bus drops rather than stalls the loop) so
+    /// a Critical halt can reach a webhook. `None` — the default — is a no-op.
+    notifier: Option<NotificationBus>,
 }
 
 impl Supervisor {
@@ -146,7 +151,15 @@ impl Supervisor {
             kill_switch: false,
             registry: SignalRegistry::new(),
             book: SignalBook::new(),
+            notifier: None,
         }
+    }
+
+    /// Attach an alert bus. `serve` calls this at startup when `[notifier]` is
+    /// enabled; the bus's worker is spawned by the caller. Idempotent-ish: a
+    /// second call replaces the sink.
+    pub fn set_notifier(&mut self, bus: NotificationBus) {
+        self.notifier = Some(bus);
     }
 
     pub fn add(&mut self, bot: BotHandle, sleeve: Decimal) -> Result<()> {
@@ -535,7 +548,22 @@ impl Supervisor {
                     order.qty = crate::core::Quantity(q);
                     out.orders.push((name, order));
                 }
-                Verdict::Reject(code) => out.rejections.push((name, code)),
+                Verdict::Reject(code) => {
+                    // Route the rejection to the alert bus (if configured). The
+                    // bus filters by severity, so a routine Warn reject is
+                    // dropped while a Critical halt reaches a webhook; `notify`
+                    // is non-blocking. The alert timestamp is wall-clock (an
+                    // advisory side-effect, not part of the decision trace).
+                    if let Some(bus) = &self.notifier {
+                        bus.notify(Notification::new(
+                            code,
+                            "risk gate rejection",
+                            format!("{name}: {code}"),
+                            Utc::now(),
+                        ));
+                    }
+                    out.rejections.push((name, code));
+                }
             }
         }
     }
@@ -1059,5 +1087,73 @@ mod tests {
             "neither self-closing leg should be rejected: {:?}",
             tick.rejections
         );
+    }
+
+    /// **A gate rejection reaches the attached notifier.** With the kill switch
+    /// engaged, an opening order is rejected; when a notifier is set, that code
+    /// is pushed onto the bus and drained to the channel.
+    #[tokio::test]
+    async fn a_gate_rejection_is_pushed_to_the_notifier() {
+        use crate::core::status::Severity;
+        use crate::plugins::egress::notifier::{Notification, NotificationBus, Notifier};
+        use std::time::Duration;
+
+        // A notifier (threshold Info, so it sees every code) that forwards the
+        // code it receives onto a channel the test awaits — deterministic, no
+        // sleep.
+        struct Forwarding(tokio::sync::mpsc::UnboundedSender<String>);
+        #[async_trait::async_trait]
+        impl Notifier for Forwarding {
+            fn name(&self) -> &str {
+                "test-forwarding"
+            }
+            fn threshold(&self) -> Severity {
+                Severity::Info
+            }
+            async fn send(&self, n: &Notification) -> Result<()> {
+                let _ = self.0.send(n.code.clone());
+                Ok(())
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (bus, worker) = NotificationBus::new(vec![Box::new(Forwarding(tx))], 16);
+        tokio::spawn(worker);
+
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let t = Utc.timestamp_opt(1_704_117_600, 0).unwrap();
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.set_notifier(bus);
+        sup.add(BotHandle::new("a", sym, Box::new(AlwaysLong)), dec!(0.1))
+            .unwrap();
+        sup.kill_switch = true; // opening orders are rejected
+        sup.mark_to_market(dec!(100000), t);
+
+        let tick = sup.on_bar(&btc_bar(50_000.0));
+        assert!(
+            !tick.rejections.is_empty(),
+            "the kill switch rejects the opening order"
+        );
+
+        let code = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the notifier is reached within the timeout")
+            .expect("a code was forwarded");
+        assert_eq!(code, "RISK.KILL_SWITCH");
+    }
+
+    /// With no notifier attached (the default), a rejection still records on the
+    /// tick — the alert path is purely additive.
+    #[test]
+    fn a_rejection_without_a_notifier_still_records() {
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let t = Utc.timestamp_opt(1_704_117_600, 0).unwrap();
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.add(BotHandle::new("a", sym, Box::new(AlwaysLong)), dec!(0.1))
+            .unwrap();
+        sup.kill_switch = true;
+        sup.mark_to_market(dec!(100000), t);
+        let tick = sup.on_bar(&btc_bar(50_000.0));
+        assert!(!tick.rejections.is_empty(), "rejection recorded, no panic");
     }
 }

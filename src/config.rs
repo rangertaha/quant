@@ -44,6 +44,7 @@ pub struct Config {
     pub state: StateConfig,
     pub account: AccountConfig,
     pub observability: ObservabilityConfig,
+    pub notifier: NotifierConfig,
 }
 
 /// Metrics + logging, off by default so a plain run stays quiet.
@@ -51,9 +52,9 @@ pub struct Config {
 /// `log_level` drives the tracing filter (precedence: this > the `QUANT_LOG`
 /// environment variable > the built-in `quant=info` default). `metrics` enables
 /// the engine's money-path counters (orders proposed/approved/rejected-by-code,
-/// fills); when false the counters are never touched. Note there is no metrics
-/// *exporter* installed yet, so enabling `metrics` increments the counters but a
-/// backend cannot scrape them until an exporter is wired — a follow-up.
+/// fills); `serve` then installs a Prometheus recorder and exposes them at an
+/// authenticated `GET /metrics`. When `metrics` is false the counters are never
+/// touched.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ObservabilityConfig {
@@ -62,6 +63,30 @@ pub struct ObservabilityConfig {
     pub log_level: Option<String>,
     /// Enable the engine metrics counters.
     pub metrics: bool,
+}
+
+/// Alert routing, off by default. When `enabled`, the supervisor pushes gate
+/// rejections at or above `threshold` (`info`|`warn`|`error`|`critical`) onto a
+/// notification bus — a log notifier always, plus a webhook notifier when the
+/// `QUANT_NOTIFIER_WEBHOOK` env var holds a POST URL (read by name, never stored
+/// in this file, so a Slack/Discord webhook token stays out of `config.toml`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotifierConfig {
+    pub enabled: bool,
+    pub threshold: String,
+}
+
+impl Default for NotifierConfig {
+    fn default() -> Self {
+        // `error` so the routine Warn-level reject reasons (a bot hitting its own
+        // limit) stay quiet and only the ones worth a human — the Critical halts
+        // and any Error-level condition — page.
+        NotifierConfig {
+            enabled: false,
+            threshold: "error".into(),
+        }
+    }
 }
 
 /// The backend for the durable event store (`state.db`). `sqlite` is the default
