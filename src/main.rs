@@ -1333,6 +1333,26 @@ fn load_run(
     Err(Error::Other(anyhow::anyhow!("no run `{id}` — {hint}")))
 }
 
+/// Validate the `--cash` argument into an exact starting balance.
+///
+/// A present-but-bad value must be a NAMED error, not a silent default: a
+/// non-finite or out-of-`Decimal`-range `cash` would otherwise
+/// `unwrap_or(10_000)` and backtest at a base the user never chose — invisibly,
+/// since 10,000 is also the default — and a non-positive value would feed the
+/// engine an unusable balance.
+fn validate_cash(cash: f64) -> Result<rust_decimal::Decimal> {
+    if !cash.is_finite() || cash <= 0.0 {
+        return Err(Error::Other(anyhow::anyhow!(
+            "--cash must be a positive, finite amount (got {cash})"
+        )));
+    }
+    rust_decimal::Decimal::try_from(cash).map_err(|_| {
+        Error::Other(anyhow::anyhow!(
+            "--cash {cash} is out of range for exact decimal arithmetic"
+        ))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn backtest(
     catalog: &Catalog,
@@ -1350,7 +1370,6 @@ async fn backtest(
     use quant::backtest::{run as run_backtest, BacktestConfig};
     use quant::engine::{FillConfig, SizerConfig};
     use quant::plugins::process::strategy::SmaCross;
-    use rust_decimal::Decimal;
 
     let symbol = Symbol::new(symbol)?;
     let tf: Timeframe = tf.parse()?;
@@ -1369,7 +1388,7 @@ async fn backtest(
     }
 
     let config = BacktestConfig {
-        starting_cash: Decimal::try_from(cash).unwrap_or(Decimal::from(10_000)),
+        starting_cash: validate_cash(cash)?,
         fill: FillConfig {
             fee_bps,
             slippage_bps,
@@ -1677,3 +1696,25 @@ async fn bars(
 // Date and metric-formatting helpers moved to `quant::cli` (tested there);
 // `parse_date`, `fmt_metric`, `fmt_delta`, and `fmt_signed_money` are imported
 // at the top of this file.
+
+#[cfg(test)]
+mod tests {
+    use super::validate_cash;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn valid_cash_parses_exactly() {
+        assert_eq!(validate_cash(10_000.0).unwrap(), dec!(10000));
+        assert_eq!(validate_cash(0.5).unwrap(), dec!(0.5));
+    }
+
+    #[test]
+    fn a_bad_cash_argument_errors_rather_than_defaulting() {
+        // Non-finite, non-positive, and out-of-Decimal-range all name --cash
+        // instead of silently substituting the 10,000 default.
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -5_000.0, 1e40] {
+            let err = validate_cash(bad).unwrap_err().to_string();
+            assert!(err.contains("--cash"), "names --cash for {bad}: {err}");
+        }
+    }
+}
