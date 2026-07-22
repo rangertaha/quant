@@ -283,11 +283,10 @@ pub struct BarOutcome {
     /// given) and observed forward. Surfaced for logging and tests.
     pub published: Vec<SignalValue>,
     /// A bot whose order failed to submit this bar/signal (venue error, not a
-    /// risk rejection — see `rejected` for those). Orders before the failure in
-    /// submission order have already been applied to `filled`/`fills` above and
-    /// mutated the bot's live position; dispatch stops at the first failure
-    /// rather than continuing to submit into a possibly-broken venue, but what
-    /// already executed is never discarded (see `dispatch_orders`).
+    /// risk rejection — see `rejected` for those). Every order in the batch is
+    /// still attempted regardless of an earlier failure — one bot's broken
+    /// venue must never silently starve a later-sorted bot's independent order
+    /// (see `dispatch_orders`) — so this can hold more than one entry per bar.
     pub dispatch_errors: Vec<(String, String)>,
 }
 
@@ -346,10 +345,15 @@ pub fn drive_bar(
 /// would discard the whole `BarOutcome` at the caller, losing the record of a
 /// fill that genuinely happened (never folded into equity, never appended to
 /// the durable log) while the position mutation itself stands. Instead, a
-/// failure is recorded in `outcome.dispatch_errors` and dispatch stops (an
-/// unconfigured/erroring venue is unlikely to succeed for the remaining orders
-/// either), so everything applied before the failure is still returned to the
-/// caller for recording.
+/// failure is recorded in `outcome.dispatch_errors` and dispatch CONTINUES to
+/// the next order rather than stopping the batch: bots are sorted and
+/// dispatched in a fixed, deterministic order every bar (alphabetically by
+/// name), so stopping at the first failure would silently starve every
+/// later-sorted bot's order, every single bar, for as long as one bot stays
+/// broken — the exact "a dropped order is indistinguishable from a strategy
+/// that chose not to trade" failure mode this module exists to prevent. Each
+/// order is independent (a different bot, often a different venue), so one
+/// order's failure says nothing about whether the next would also fail.
 fn dispatch_orders(
     supervisor: &mut Supervisor,
     router: &mut BrokerRouter,
@@ -364,7 +368,7 @@ fn dispatch_orders(
             Err(e) => {
                 tracing::error!(bot = %bot, "order submit failed: {e}");
                 outcome.dispatch_errors.push((bot, e.to_string()));
-                break;
+                continue;
             }
         };
         let signed = match fill.side {
@@ -1070,6 +1074,68 @@ mod tests {
             ok_bot.position,
             Decimal::ZERO,
             "ok_bot's position mutation from apply_fill must not be rolled back"
+        );
+    }
+
+    /// Regression test for a starvation bug found adversarially in the fix
+    /// above: `dispatch_orders` used to `break` on the first failure, which —
+    /// since bots dispatch in a fixed, deterministic order every bar
+    /// (alphabetical) — silently starved EVERY later-sorted bot's order,
+    /// every bar, for as long as the earlier bot stayed broken. A bot ordered
+    /// after a persistently-failing one must still get its own order
+    /// attempted and filled.
+    #[test]
+    fn a_bot_ordered_after_a_broken_one_still_gets_dispatched() {
+        let mut sup = Supervisor::new(dec!(100000));
+        // Sorted alphabetically within the flatten group: "aaa_broken" first,
+        // "zzz_ok" second — the exact ordering a `break` would starve.
+        sup.add(
+            BotHandle::on_venue(
+                "aaa_broken",
+                Venue::Kraken,
+                sym(),
+                Box::new(RhaiBot::compile("aaa_broken", LONG).unwrap()),
+            ),
+            dec!(0.05),
+        )
+        .unwrap();
+        sup.add(
+            BotHandle::on_venue(
+                "zzz_ok",
+                Venue::Coinbase,
+                sym(),
+                Box::new(RhaiBot::compile("zzz_ok", LONG).unwrap()),
+            ),
+            dec!(0.05),
+        )
+        .unwrap();
+        for (name, position) in [("aaa_broken", dec!(1)), ("zzz_ok", dec!(1))] {
+            let bot = sup.bots.iter_mut().find(|b| b.name == name).unwrap();
+            bot.state = BotState::Flattening;
+            bot.position = position;
+        }
+
+        // Only Coinbase (zzz_ok's venue) is registered; Kraken (aaa_broken's
+        // venue) is not.
+        let mut router = router_with_sim();
+        let out = drive_bar(&mut sup, &mut router, &bar(100.0, 0), Utc::now(), None).unwrap();
+
+        assert_eq!(
+            out.dispatch_errors
+                .iter()
+                .map(|(b, _)| b.as_str())
+                .collect::<Vec<_>>(),
+            vec!["aaa_broken"],
+            "the earlier bot's failure must still be recorded"
+        );
+        assert_eq!(
+            out.filled
+                .iter()
+                .map(|(b, _)| b.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zzz_ok"],
+            "a later bot's independent order must still be attempted and filled, \
+             not silently starved by an earlier bot's failure"
         );
     }
 
