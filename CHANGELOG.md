@@ -19,6 +19,13 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is **backward-compatible** — an old `run.json` with the full arrays and no
   sidecars reads unchanged. A torn final sidecar line (a crash mid-append) is
   skipped. (`paper`/backtest still write the artifact once, at the end.)
+- **`quant paper` no longer re-aggregates the whole session every tick** (was
+  O(n²)). It pushed each tick to one buffer and re-ran `aggregate` over the entire
+  accumulated history on every tick. It now aggregates over a SEPARATE buffer
+  pruned past the last closed bar (O(recent ticks) — the same pruning the live
+  runner uses), while the full tick history is kept in a second buffer for the
+  end-of-session venue reconciliation and `--record`. Proven to emit the identical
+  bar sequence.
 - **The sweep grid search now runs in parallel** (`rayon`). Each `(fast, slow)`
   combo is an independent backtest over the same shared, read-only bars, so the
   grid is embarrassingly parallel — it now uses every core (near-linear speedup)

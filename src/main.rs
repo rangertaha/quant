@@ -588,9 +588,16 @@ async fn paper(
             .await;
     });
 
+    // `ticks` keeps the FULL session history (for the venue reconciliation,
+    // `--record`, and the closing price). `agg` is a SEPARATE aggregation buffer,
+    // pruned past the last closed bar each batch so `aggregate` stays O(recent
+    // ticks) rather than re-scanning the whole session every tick (O(n²)) — the
+    // same pruning the live runner uses, proven to yield the identical bars.
     let mut ticks: Vec<Tick> = Vec::new();
+    let mut agg: Vec<Tick> = Vec::new();
     let mut seen = 0usize;
     let mut emitted = 0usize;
+    let mut total_bars = 0usize;
 
     // Accumulate the SAME series a backtest produces, so this session writes an
     // identically-shaped run artifact the dashboard renders like any other.
@@ -630,10 +637,13 @@ async fn paper(
             );
         }
         seen += 1;
+        agg.push(tick.clone());
         ticks.push(tick);
 
         // Only CLOSED buckets are visible — the in-progress bar is withheld.
-        let bars = aggregate(&ticks, tf, venue, clock.now());
+        // Aggregate over the PRUNED buffer, so this is O(recent ticks), not
+        // O(whole session) — the O(n²) the live runner already avoids.
+        let bars = aggregate(&agg, tf, venue, clock.now());
         if bars.len() <= emitted {
             continue;
         }
@@ -760,10 +770,20 @@ async fn paper(
                 bars_in_market += 1;
             }
         }
+        total_bars += bars.len() - emitted;
         emitted = bars.len();
 
-        if max_bars.is_some_and(|m| emitted >= m) {
+        if max_bars.is_some_and(|m| total_bars >= m) {
             break;
+        }
+
+        // Prune the aggregation buffer past the last closed bar — keep only the
+        // still-forming bar's ticks so the next `aggregate` stays cheap. The full
+        // history for reconciliation / `--record` lives in `ticks`.
+        if let Some(last) = bars.last() {
+            let cutoff = last.ts_close;
+            agg.retain(|t| t.ts >= cutoff);
+            emitted = 0;
         }
     }
 
@@ -798,7 +818,7 @@ async fn paper(
     println!(
         "\n  {} ticks · {} closed bars · equity {:.2}",
         seen,
-        emitted,
+        total_bars,
         portfolio.equity(|_| last_price)
     );
 
@@ -807,7 +827,7 @@ async fn paper(
     // silently disagree with the venue's, and every downstream decision inherits
     // the error. Best-effort and networked — a fetch failure warns rather than
     // failing the session, since reconciliation is a check, not the trade path.
-    if emitted > 0 {
+    if total_bars > 0 {
         if let Err(e) = reconcile_session(&symbol, tf, &ticks, clock.now(), venue).await {
             eprintln!("  ⚠  reconciliation skipped: {e}");
         }
@@ -1948,6 +1968,65 @@ mod tests {
     }
     fn sig(name: &str) -> SignalName {
         SignalName::new(name).unwrap()
+    }
+
+    /// `paper` aggregates over a PRUNED buffer (O(recent ticks)) instead of the
+    /// whole session every tick (O(n²)). This replicates its emit + prune + count
+    /// loop over a fixed tick stream and asserts it yields the SAME closed bars —
+    /// and the same total count — as aggregating the entire history at once.
+    #[test]
+    fn paper_pruned_aggregation_matches_the_full_aggregation() {
+        use chrono::{TimeZone, Utc};
+        use quant::core::event::Tick;
+        use quant::core::{Price, Quantity, Symbol, Timeframe, Venue};
+        use quant::data::aggregate::aggregate;
+        use rust_decimal::Decimal;
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let tf = Timeframe::H1;
+        let base = 1_704_117_600i64; // hour-aligned
+        let tick = |sec: i64, px: i64| Tick {
+            ts: Utc.timestamp_opt(base + sec, 0).unwrap(),
+            symbol: sym.clone(),
+            price: Price(Decimal::from(px)),
+            size: Quantity(Decimal::ONE),
+        };
+        // Ticks across four hourly buckets; each later bucket's first tick closes
+        // the previous one.
+        let stream = [
+            tick(10, 100),
+            tick(1800, 110),
+            tick(3500, 105), // bucket 0
+            tick(3700, 120),
+            tick(7100, 130), // bucket 1 (closes 0)
+            tick(7300, 140), // bucket 2 (closes 1)
+            tick(11000, 90), // bucket 3 (closes 2)
+        ];
+        let now = stream.last().unwrap().ts;
+
+        // Reference: every closed bar from aggregating the WHOLE stream at once.
+        let reference = aggregate(&stream, tf, Venue::Coinbase, now);
+
+        // paper's pruned path: emit new bars, then prune the buffer past the last
+        // closed bar (emitted resets to 0), counting bars via `total_bars`.
+        let (mut agg, mut emitted, mut total_bars) = (Vec::<Tick>::new(), 0usize, 0usize);
+        let mut got = Vec::new();
+        for t in &stream {
+            agg.push(t.clone());
+            let bars = aggregate(&agg, tf, Venue::Coinbase, t.ts);
+            if bars.len() <= emitted {
+                continue;
+            }
+            got.extend_from_slice(&bars[emitted..]);
+            total_bars += bars.len() - emitted;
+            emitted = bars.len();
+            if let Some(last) = bars.last() {
+                let cutoff = last.ts_close;
+                agg.retain(|x| x.ts >= cutoff);
+                emitted = 0;
+            }
+        }
+        assert_eq!(got, reference, "pruned aggregation must match the full");
+        assert_eq!(total_bars, reference.len(), "the bar count must be exact");
     }
 
     /// Regression test: `test`/`backtest` and `backfill bars` used to hardcode
