@@ -5,10 +5,19 @@ interface Props {
   account: Account | undefined
   bots: Bot[] | undefined
   error: Error | undefined
+  /** The bots poll's own error — a separate request from the account poll, so
+   * it can fail independently (e.g. after logout) while `error` stays clear,
+   * otherwise the bot list keeps rendering stale data with no indication
+   * anything is wrong (same pattern as OrderPanel/RhaiPanel's botsError gate). */
+  botsError: Error | undefined
 }
 
-export function AccountPanel({ account, bots, error }: Props) {
-  const authNeeded = error instanceof ApiError && (error.code === 'NO_TOKEN' || error.status === 401)
+function isAuthErr(e: Error | undefined) {
+  return e instanceof ApiError && (e.code === 'NO_TOKEN' || e.status === 401)
+}
+
+export function AccountPanel({ account, bots, error, botsError }: Props) {
+  const authNeeded = isAuthErr(error) || isAuthErr(botsError)
 
   return (
     <div className="panel account-panel">
@@ -30,22 +39,26 @@ export function AccountPanel({ account, bots, error }: Props) {
             />
           </div>
           <div className="panel-subheader">Bots</div>
-          <div className="bot-list">
-            {(bots ?? []).map((b) => (
-              <div key={b.name} className="bot-row">
-                <div className="bot-main">
-                  <span className="bot-name">{b.name}</span>
-                  <span className={`badge state-${b.state.toLowerCase()}`}>{b.state}</span>
+          {botsError ? (
+            <div className="panel-error">{botsError.message}</div>
+          ) : (
+            <div className="bot-list">
+              {(bots ?? []).map((b) => (
+                <div key={b.name} className="bot-row">
+                  <div className="bot-main">
+                    <span className="bot-name">{b.name}</span>
+                    <span className={`badge state-${b.state.toLowerCase()}`}>{b.state}</span>
+                  </div>
+                  <div className="bot-meta">
+                    <span>{b.instrument}</span>
+                    <span>pos {b.position}</span>
+                    <span>{b.sleeve}</span>
+                  </div>
                 </div>
-                <div className="bot-meta">
-                  <span>{b.instrument}</span>
-                  <span>pos {b.position}</span>
-                  <span>{b.sleeve}</span>
-                </div>
-              </div>
-            ))}
-            {bots && bots.length === 0 && <div className="empty">No bots running</div>}
-          </div>
+              ))}
+              {bots && bots.length === 0 && <div className="empty">No bots running</div>}
+            </div>
+          )}
         </>
       )}
     </div>

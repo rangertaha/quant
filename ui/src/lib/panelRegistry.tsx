@@ -158,7 +158,12 @@ export const PANELS: PanelDef[] = [
     order: 40,
     render: (c) => (
       <div className="stacked">
-        <AccountPanel account={c.account.data} bots={c.bots.data} error={c.account.error} />
+        <AccountPanel
+          account={c.account.data}
+          bots={c.bots.data}
+          error={c.account.error}
+          botsError={c.bots.error}
+        />
         <OrderPanel
           client={c.client}
           bots={c.bots.data}

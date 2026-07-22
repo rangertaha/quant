@@ -13,7 +13,12 @@ export interface Quote {
  * symbol by reading its most recent daily bars. One request per symbol per
  * poll — fine for a handful of symbols; the fetch is batched with Promise.all
  * and stale responses are dropped by generation token (same pattern as
- * usePolling) so a symbol removed mid-flight can't resurrect its quote.
+ * usePolling) so a symbol removed mid-flight can't resurrect its quote. A
+ * `seq` ref additionally orders overlapping ticks WITHIN one arming — the
+ * interval never awaits `load`, so a slow tick can still be in flight when
+ * the next one fires; without `seq`, whichever response resolved last won,
+ * regardless of which tick was actually more recent (the same class of bug
+ * usePolling.ts documents and guards against).
  *
  * Change is close-vs-previous-close over the `1d` series, matching what the
  * chart's own legend shows for the active symbol.
@@ -30,11 +35,13 @@ export function useQuotes(
   // every parent render that produces a new array identity.
   const key = symbols.join(',')
 
+  const seq = useRef(0)
+
   useEffect(() => {
     const gen = ++generation.current
-    let cancelled = false
 
     const load = async () => {
+      const mine = ++seq.current
       const entries = await Promise.all(
         symbols.map(async (symbol): Promise<[string, Quote] | null> => {
           try {
@@ -54,14 +61,14 @@ export function useQuotes(
           }
         }),
       )
-      if (cancelled || gen !== generation.current) return
+      if (gen !== generation.current || mine !== seq.current) return
       setQuotes(Object.fromEntries(entries.filter((e): e is [string, Quote] => e !== null)))
     }
 
     load()
     const id = intervalMs > 0 ? setInterval(load, intervalMs) : undefined
     return () => {
-      cancelled = true
+      generation.current += 1
       if (id) clearInterval(id)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
