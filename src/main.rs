@@ -15,6 +15,7 @@ use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
 
 mod tui;
+mod tui_plugin;
 
 /// The `quant` wordmark in ASCII (figlet, "slant"). Shown at the top of `--help`
 /// and printed when the control plane starts. Raw string so the backslashes and
@@ -229,6 +230,12 @@ enum Command {
         interval: f64,
     },
 
+    /// Configure plugins.
+    Plugin {
+        #[command(subcommand)]
+        cmd: PluginCmd,
+    },
+
     /// Replay recorded ticks twice and diff the two decision traces.
     ///
     /// `compare` measures outcomes (slippage, P&L); this measures DECISIONS —
@@ -297,6 +304,17 @@ enum Command {
         /// Shell to generate completions for
         #[arg(value_enum, value_name = "SHELL")]
         shell: clap_complete::Shell,
+    },
+}
+
+/// `quant plugin ...` subcommands.
+#[derive(Subcommand, Debug)]
+enum PluginCmd {
+    /// Edit a plugin's config in an interactive terminal form driven by its
+    /// schema (`quant plugin config <plugin>`).
+    Config {
+        /// The plugin name (as listed in the plugin registry).
+        plugin: String,
     },
 }
 
@@ -474,6 +492,9 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Tui { url, interval } => tui::run(&url, interval).await,
+        Command::Plugin { cmd } => match cmd {
+            PluginCmd::Config { plugin } => tui_plugin::run(&plugin, &resolve_config_dir()),
+        },
         Command::VerifyParity {
             ticks,
             bot,
