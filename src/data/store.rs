@@ -119,6 +119,14 @@ impl Storage {
         &self.base_url
     }
 
+    /// Build a `Storage` from an explicit store + base URL — a test seam for the
+    /// cloud layout (`s3://bucket/prefix/`) without a real backend or the `aws`
+    /// feature. Not on the production path, where `from_config` is the one door.
+    #[cfg(test)]
+    pub(crate) fn from_parts(store: Arc<dyn ObjectStore>, base_url: Url) -> Self {
+        Storage { store, base_url }
+    }
+
     /// Put arbitrary bytes at `key` (a `/`-separated path). Convenience for
     /// plugins storing whatever they need without touching the `object_store`
     /// API directly.

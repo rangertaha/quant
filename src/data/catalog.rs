@@ -108,12 +108,20 @@ impl Catalog {
             return Catalog::new(base.to_file_path().unwrap_or_default());
         }
         // A cloud store is rooted at the bucket, so keys must carry the config
-        // prefix, which lives in the base URL's path.
+        // prefix. Keep the prefix ONLY in `self.prefix` (which `dir` joins for
+        // read/write keys) and strip it from the base URL down to the
+        // scheme+authority. `series_url` starts from the base URL and re-appends
+        // `dir` (which already carries the prefix), so a base URL that also kept
+        // the prefix would double it — `Query::open` would resolve
+        // `s3://bucket/prefix/prefix/…` and find nothing. Registration keys on
+        // scheme+authority only, so dropping the path does not affect it.
         let prefix = StorePath::from(base.path().trim_matches('/'));
+        let mut base_url = base.clone();
+        base_url.set_path("/");
         Catalog {
             store: storage.store(),
             prefix,
-            base_url: base.clone(),
+            base_url,
             root: PathBuf::new(),
         }
     }
@@ -574,6 +582,31 @@ mod tests {
 
     fn sym() -> Symbol {
         Symbol::new("BTC-USD").unwrap()
+    }
+
+    /// **A cloud backend with a prefix must not double it in `series_url`.** The
+    /// prefix lives only in `self.prefix` (which `dir` joins for read/write keys)
+    /// and the base URL is stripped to scheme+authority, so `Query::open`
+    /// resolves `s3://bucket/prefix/…` exactly once, matching where `write` lands.
+    #[test]
+    fn cloud_with_storage_does_not_double_the_prefix() {
+        let storage = crate::data::Storage::from_parts(
+            std::sync::Arc::new(object_store::memory::InMemory::new()),
+            Url::parse("s3://bucket/myprefix/").unwrap(),
+        );
+        let cat = Catalog::with_storage(&storage);
+        let url = cat
+            .series_url(Venue::Coinbase, &sym(), Timeframe::H1)
+            .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "s3://bucket/myprefix/coinbase/BTC-USD/1h/",
+            "the prefix appears exactly once"
+        );
+        // The write/read key (dir) carries the same single prefix, so the query
+        // URL's path equals the store key — the invariant the fix restores.
+        let dir = cat.dir(Venue::Coinbase, &sym(), Timeframe::H1);
+        assert_eq!(dir.as_ref(), "myprefix/coinbase/BTC-USD/1h");
     }
 
     /// A corrupt / foreign / version-mismatched parquet must surface a clean
