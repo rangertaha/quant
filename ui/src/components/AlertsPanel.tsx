@@ -111,8 +111,11 @@ export function AlertsPanel({ symbol, lastPrice, alerts }: Props) {
         </button>
       )}
       {alerts.authError && (
-        <div className="panel-note" title="Alerts still work locally, but won't sync across devices until you sign in.">
-          ⚠ Signed out — alerts save locally only
+        <div
+          className="panel-note"
+          title="Alerts still work locally. This client was built when no token was configured, so it won't pick up a token entered afterward — reload the app once you've signed in to resume syncing."
+        >
+          ⚠ Signed out — alerts save locally only (reload after signing in to resync)
         </div>
       )}
     </div>

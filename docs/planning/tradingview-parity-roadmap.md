@@ -69,11 +69,12 @@ same shape. No god-components, no hardcoded lists.
   `/brokers`, `/bots`, `/runs`, `/jobs`, `/plugins`, `/secrets`, `/commands`,
   `/signals`, `/events` (SSE), `/account`, `/health`, `/docs`.
 - **Known holes:**
-  - `latest_quotes` cache is **never populated** → `/quote` returns 404
-    (`http.rs` documents this; see `market-data-levels.md`). Blocks live
-    watchlist quotes, server-side alert firing, DOM.
-  - Alert **firing** is client-side only; `alerts.rs` is definitions-only by design
-    until the quote stream exists.
+  - ✅ `latest_quotes` cache is now populated by a resilient L1 quote feed —
+    `/quote/{symbol}` serves live bid/ask/mid/spread (404 only until the first
+    tick). Still open: wiring the UI's Watchlist onto this feed (it currently
+    derives quotes from daily bars) and a DOM panel off the L2 book (below).
+  - Alert **firing** is still client-side only — `/quote` being live unblocks
+    a server-side evaluator, but `alerts.rs` remains definitions-only for now.
   - No `/layouts` (charts-storage) routes — drawings/layouts/watchlists persist in
     localStorage only.
   - No L2 **book endpoint** — `MarketData::Book` streams internally
@@ -197,13 +198,14 @@ component core)*
 
 ### Track B — backend
 
-**B1. Quote pipeline** *(unblocks the most)*
-- Background task streaming L1 quotes (`coinbase_ws::stream_quotes` + keyless
-  feeds) into `AppState::latest_quotes`; `/quote/{symbol}` starts answering.
-- Push quotes over `/events` SSE (or a `/quotes/stream`) for the UI.
-- Wire `Watchlist` + `DetailsPanel` to live quotes.
-- Done when: `/quote/{symbol}` returns live top-of-book for subscribed symbols;
-  watchlist updates without polling `/bars`.
+**B1. Quote pipeline** *(unblocks the most)* — 🟡 **backend done, UI wiring open**
+- ✅ Background task streaming L1 quotes into `AppState::latest_quotes`;
+  `/quote/{symbol}` answers with live bid/ask/mid/spread.
+- ⬜ Push quotes over `/events` SSE (or a `/quotes/stream`) for the UI.
+- ⬜ Wire `Watchlist` + `DetailsPanel` to live quotes (currently client-derived
+  from daily bars, not this feed).
+- Done when: `/quote/{symbol}` returns live top-of-book for subscribed symbols
+  (✅); watchlist updates without polling `/bars` (⬜ — still polls).
 
 **B2. Alert firing** *(depends: B1)*
 - Server-side evaluator: quotes vs. `alerts.rs` definitions → fire events on
