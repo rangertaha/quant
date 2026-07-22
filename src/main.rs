@@ -311,10 +311,14 @@ enum Command {
 #[derive(Subcommand, Debug)]
 enum PluginCmd {
     /// Edit a plugin's config in an interactive terminal form driven by its
-    /// schema (`quant plugin config <plugin>`).
+    /// schema (`quant plugin config <plugin>`). Talks to a running `quant serve`,
+    /// which owns the config-override store — needs `QUANT_TOKEN` set.
     Config {
         /// The plugin name (as listed in the plugin registry).
         plugin: String,
+        /// Base URL of the running server.
+        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
+        url: String,
     },
 }
 
@@ -493,7 +497,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Tui { url, interval } => tui::run(&url, interval).await,
         Command::Plugin { cmd } => match cmd {
-            PluginCmd::Config { plugin } => tui_plugin::run(&plugin, &resolve_config_dir()),
+            PluginCmd::Config { plugin, url } => tui_plugin::run(&plugin, &url).await,
         },
         Command::VerifyParity {
             ticks,
@@ -1243,6 +1247,28 @@ async fn serve(
         None
     };
 
+    // Open the plugin-config override store (file defaults from conf.d ⊕
+    // SurrealDB overrides). serve OWNS the embedded database — the CLI
+    // `quant plugin config` form reaches it through GET/PUT
+    // /plugins/{name}/override rather than opening the single-process DB itself.
+    // A failure to open disables the override routes (they 503) but never stops
+    // serve; file defaults still load.
+    let config_store = match quant::store::overrides::ConfigStore::open(
+        &config_dir,
+        data_dir.join("config-overrides"),
+    )
+    .await
+    {
+        Ok(store) => {
+            println!("  config · plugin overrides in SurrealDB (embedded)");
+            Some(Arc::new(store))
+        }
+        Err(e) => {
+            eprintln!("⚠ config override store unavailable: {e} — file defaults only");
+            None
+        }
+    };
+
     let state = Arc::new(AppState {
         supervisor: supervisor.clone(),
         secrets: Mutex::new(SecretStore::new()),
@@ -1257,6 +1283,7 @@ async fn serve(
         // Plugin `conf.d/` drop-ins live under the config dir, alongside
         // config.toml — not the data dir.
         config_dir,
+        config_store,
         webhooks,
         events: events_tx.clone(),
         metrics,

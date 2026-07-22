@@ -1,21 +1,22 @@
 //! `quant plugin config <plugin>` — an interactive terminal form to edit a
-//! plugin's `conf.d/<name>.toml` from its declared schema.
+//! plugin's config from its declared schema.
 //!
 //! The plugin registry declares each field's [`FieldKind`]; this renders one
 //! widget per kind — a text input (`String`), a textbox (`Text`), a number input
 //! (`Integer`/`Float`), a checkbox (`Boolean`), a dropdown (`Enum`), and a
 //! comma-separated list (`StringList`) — plus the `enabled` toggle. A `Secret`
-//! field is shown read-only: its value never travels through `conf.d` (it is a
-//! reference into the secret store), so the form displays the reference but does
-//! not let you type a credential into a plaintext file.
+//! field is shown read-only here (secrets are edited separately; they never
+//! travel through the plaintext config path).
 //!
-//! Edits are validated against the schema and saved atomically via `PluginStore`
-//! (the same store `serve` reads at startup). The [`Screen`] guard restores the
-//! terminal on every exit path — quit, error, or panic.
+//! The form is a CLIENT of a running `quant serve`, which owns the embedded
+//! config-override database: it `GET`s the effective config (file defaults ⊕
+//! SurrealDB overrides) from `/plugins/{name}/override` on open and `PUT`s the
+//! override back on a valid save. So it needs `serve` running and `QUANT_TOKEN`
+//! set — the same as `quant tui`. The [`Screen`] guard restores the terminal on
+//! every exit path — quit, error, or panic.
 
 use std::collections::BTreeMap;
 use std::io::{stdout, IsTerminal, Stdout, Write};
-use std::path::Path;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
@@ -28,8 +29,92 @@ use serde_json::Value;
 use quant::core::{Error, Result};
 use quant::server::plugins::{
     descriptor, registry, validate, FieldKind, PluginConfig, PluginDescriptor, PluginSection,
-    PluginStore,
 };
+
+/// A minimal authenticated HTTP client for the override endpoints, mirroring the
+/// `quant tui` client: the bearer token comes from `QUANT_TOKEN`.
+struct Client {
+    http: reqwest::Client,
+    base: String,
+    token: Option<String>,
+}
+
+impl Client {
+    fn new(base: &str) -> Self {
+        Client {
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .expect("reqwest client builds with valid settings"),
+            base: base.trim_end_matches('/').to_string(),
+            token: std::env::var("QUANT_TOKEN").ok().filter(|t| !t.is_empty()),
+        }
+    }
+
+    /// GET the effective config (file defaults ⊕ overrides) for `name`.
+    async fn get_override(&self, name: &str) -> Result<PluginConfig> {
+        let mut req = self
+            .http
+            .get(format!("{}/plugins/{name}/override", self.base));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await.map_err(oops)?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(Error::Other(anyhow::anyhow!(
+                "401 — set QUANT_TOKEN to the server's bearer token"
+            )));
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(Error::Other(anyhow::anyhow!(
+                "GET override failed: {status} {body}"
+            )));
+        }
+        resp.json::<PluginConfig>().await.map_err(oops)
+    }
+
+    /// PUT `cfg` as the override for `name`. `Err(message)` is operator-facing
+    /// feedback (a validation rejection from the server, or a transport failure).
+    async fn put_override(
+        &self,
+        name: &str,
+        cfg: &PluginConfig,
+    ) -> std::result::Result<(), String> {
+        let body = serde_json::json!({
+            "enabled": cfg.plugin.enabled,
+            "config": cfg.config,
+            "secrets": cfg.secrets,
+        });
+        let mut req = self
+            .http
+            .put(format!("{}/plugins/{name}/override", self.base))
+            .json(&body);
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await.map_err(|e| format!("PUT failed: {e}"))?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status();
+        // Surface the server's `{code, message}` if present, else the raw body.
+        let body = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                let code = v.get("code").and_then(|c| c.as_str()).map(String::from);
+                let message = v.get("message").and_then(|m| m.as_str()).map(String::from);
+                match (code, message) {
+                    (Some(c), Some(m)) => Some(format!("{c}: {m}")),
+                    _ => None,
+                }
+            })
+            .unwrap_or_else(|| format!("{status}: {body}"));
+        Err(msg)
+    }
+}
 
 /// The editable state of one field.
 enum Editor {
@@ -227,8 +312,11 @@ impl Form {
     }
 }
 
-/// Run the interactive form for `name`, saving to `config_dir/conf.d/<name>.toml`.
-pub fn run(name: &str, config_dir: &Path) -> Result<()> {
+/// Run the interactive form for `name` against a running `serve` at `url`.
+///
+/// Fetches the effective config over HTTP, runs the form, and `PUT`s the override
+/// back on a valid save. Needs `serve` running and `QUANT_TOKEN` set.
+pub async fn run(name: &str, url: &str) -> Result<()> {
     let Some(desc) = descriptor(name) else {
         let known: Vec<&str> = registry().iter().map(|d| d.name).collect();
         return Err(Error::Other(anyhow::anyhow!(
@@ -242,8 +330,14 @@ pub fn run(name: &str, config_dir: &Path) -> Result<()> {
         )));
     }
 
-    let store = PluginStore::new(config_dir);
-    let cfg = store.load(name)?;
+    // Fetch the current effective config from serve BEFORE entering raw mode, so a
+    // connection/auth error prints normally instead of inside the alt-screen.
+    let client = Client::new(url);
+    let cfg = client.get_override(name).await.map_err(|e| {
+        Error::Other(anyhow::anyhow!(
+            "{e} (is `quant serve` running at {url} with QUANT_TOKEN set?)"
+        ))
+    })?;
     let mut form = Form::build(&desc, &cfg);
 
     let mut screen = Screen::enter()?;
@@ -274,11 +368,21 @@ pub fn run(name: &str, config_dir: &Path) -> Result<()> {
             continue;
         }
         match k.code {
-            // Save. Only a VALID form closes the UI; an invalid one shows feedback
-            // and stays open so the operator can fix it.
-            KeyCode::Char('s') if ctrl => match try_save(&desc, &form, &store, name) {
-                Ok(()) => return Ok(()),
+            // Save. Validate locally; only a VALID form is PUT and closes the UI.
+            // An invalid form (or a server rejection) shows feedback and stays open.
+            KeyCode::Char('s') if ctrl => match form.validated(&desc) {
                 Err(msg) => form.status = msg,
+                Ok(cfg) => {
+                    // The interactive loop is sync; run the one async PUT on the
+                    // current multi-thread runtime without blocking the reactor.
+                    let result = tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(client.put_override(name, &cfg))
+                    });
+                    match result {
+                        Ok(()) => return Ok(()),
+                        Err(msg) => form.status = msg,
+                    }
+                }
             },
             KeyCode::Up => form.focus = form.focus.saturating_sub(1),
             KeyCode::Down | KeyCode::Tab => {
@@ -349,32 +453,26 @@ fn handle_edit(form: &mut Form, code: KeyCode) -> bool {
     changed
 }
 
-/// Validate and persist the form. `Ok(())` means the config was type-checked,
-/// schema-validated, all required fields present, and written; the caller then
-/// closes the UI. `Err(message)` is operator-facing feedback to show while the
-/// form stays open.
-fn try_save(
-    desc: &PluginDescriptor,
-    form: &Form,
-    store: &PluginStore,
-    name: &str,
-) -> std::result::Result<(), String> {
-    let cfg = form.to_config()?;
-    // Required fields must be present before the form will close.
-    for field in &desc.fields {
-        if !field.required {
-            continue;
+impl Form {
+    /// Validate the form and return the config to PUT. `Ok(cfg)` means every field
+    /// type-checks, all required fields are present, and the schema validator
+    /// passes; the caller PUTs it. `Err(message)` is operator-facing feedback shown
+    /// while the form stays open — the form never closes on invalid input.
+    fn validated(&self, desc: &PluginDescriptor) -> std::result::Result<PluginConfig, String> {
+        let cfg = self.to_config()?;
+        for field in &desc.fields {
+            if !field.required {
+                continue;
+            }
+            let present = cfg.config.contains_key(field.key) || cfg.secrets.contains_key(field.key);
+            if !present {
+                return Err(format!("{} is required", field.key));
+            }
         }
-        let present = cfg.config.contains_key(field.key) || cfg.secrets.contains_key(field.key);
-        if !present {
-            return Err(format!("{} is required", field.key));
-        }
+        validate(desc, &cfg.config, &cfg.secrets)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        Ok(cfg)
     }
-    validate(desc, &cfg.config, &cfg.secrets).map_err(|e| format!("{}: {}", e.code, e.message))?;
-    store
-        .save(name, &cfg)
-        .map_err(|e| format!("save failed: {e}"))?;
-    Ok(())
 }
 
 // -- rendering ---------------------------------------------------------------

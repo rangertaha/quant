@@ -153,6 +153,12 @@ pub struct AppState {
     /// Platform config directory, holding the `conf.d/` plugin drop-ins that
     /// `GET/PUT /plugins` read and write.
     pub config_dir: PathBuf,
+    /// The plugin-config override store (file defaults ⊕ SurrealDB overrides).
+    /// `serve` owns the embedded database — the CLI `quant plugin config` form
+    /// reads/writes overrides through `GET/PUT /plugins/{name}/override` rather
+    /// than opening the single-process DB itself. `None` in tests that do not
+    /// exercise the override routes.
+    pub config_store: Option<Arc<crate::store::overrides::ConfigStore>>,
     /// Webhook signal sinks by name. `POST /signals/:name` parses a body into a
     /// value and feeds it onto the channel the runner drains. Empty unless
     /// `serve` was given `--webhook-signal` configs — a server with no webhooks
@@ -253,6 +259,10 @@ pub fn router(state: Shared) -> Router {
         .route("/plugins", get(list_plugins))
         .route("/plugins/{name}", get(get_plugin))
         .route("/plugins/{name}/config", put(put_plugin_config))
+        .route(
+            "/plugins/{name}/override",
+            get(get_plugin_override).put(put_plugin_override),
+        )
         .route("/alerts", post(create_alert))
         .route("/alerts/{id}", delete(remove_alert))
         // Metrics reveal money-path activity (order/fill/reject counts), so the
@@ -1398,6 +1408,71 @@ async fn put_plugin_config(
     )))
 }
 
+/// The override store, or a `503` when `serve` started without one (the embedded
+/// database failed to open — file defaults still work, overrides do not).
+fn config_store(
+    state: &Shared,
+) -> std::result::Result<&Arc<crate::store::overrides::ConfigStore>, ApiError> {
+    state.config_store.as_ref().ok_or_else(|| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "CONFIG.STORE_UNAVAILABLE",
+        message: "the plugin-config override store is not available".into(),
+    })
+}
+
+/// `GET /plugins/:name/override` — the EFFECTIVE config (file defaults ⊕ the
+/// SurrealDB override) for `quant plugin config` to edit. serve owns the embedded
+/// override database; the form reaches it here rather than opening it directly.
+async fn get_plugin_override(
+    State(state): State<Shared>,
+    Path(name): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
+    let cfg = config_store(&state)?
+        .load_effective(desc.name)
+        .await
+        .map_err(internal)?;
+    // The raw effective PluginConfig (enabled + config + secret refs). The form
+    // already holds the schema locally, so it needs only the current values.
+    let json = serde_json::to_value(&cfg)
+        .map_err(|e| internal(Error::Other(anyhow::anyhow!("serialize config: {e}"))))?;
+    Ok(Json(json))
+}
+
+/// `PUT /plugins/:name/override` — validate the body against the schema and store
+/// it as the plugin's override in SurrealDB. The file default is never rewritten,
+/// so it stays the recoverable baseline. The override is REPLACED by the body (a
+/// full snapshot from the form), so omitting a field falls back to the file
+/// default rather than pinning a stale override value.
+async fn put_plugin_override(
+    State(state): State<Shared>,
+    Path(name): Path<String>,
+    Json(body): Json<PluginConfigUpdate>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
+    crate::server::plugins::validate(&desc, &body.config, &body.secrets).map_err(|e| ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: e.code,
+        message: e.message,
+    })?;
+    let cfg = crate::server::plugins::PluginConfig {
+        plugin: crate::server::plugins::PluginSection {
+            enabled: body.enabled.unwrap_or(true),
+        },
+        config: body.config,
+        secrets: body.secrets,
+    };
+    config_store(&state)?
+        .save_override(desc.name, &cfg)
+        .await
+        .map_err(internal)?;
+    let secrets = state.secrets.lock().expect("secrets lock");
+    let present = |n: &str| secrets.get(n).is_some();
+    Ok(Json(crate::server::plugins::descriptor_json(
+        &desc, &cfg, present,
+    )))
+}
+
 fn plugin_not_found(name: &str) -> ApiError {
     ApiError {
         status: StatusCode::NOT_FOUND,
@@ -1680,6 +1755,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
+            config_store: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -1908,6 +1984,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             storage: crate::data::Storage::local(dir.path()).unwrap(),
             config_dir: dir.path().to_path_buf(),
+            config_store: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -1994,6 +2071,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
+            config_store: None,
             webhooks,
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -2066,6 +2144,7 @@ mod tests {
             data_dir: dir.to_path_buf(),
             storage: crate::data::Storage::local(dir).unwrap(),
             config_dir: dir.to_path_buf(),
+            config_store: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -2345,6 +2424,7 @@ mod tests {
             data_dir: std::env::temp_dir(),
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: config_dir.to_path_buf(),
+            config_store: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
