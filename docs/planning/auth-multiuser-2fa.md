@@ -49,6 +49,15 @@ role, yubikeys: [public_id_prefix] }`.
 6. **User management** — `quant user add/list/rm/enroll` (CLI, through serve like
    `quant plugin config`), or authenticated admin API. Bootstrap the first admin.
 
+## Per-user vs global plugin config (added 2026-07-22)
+Each user configures their OWN plugins; admin configures GLOBAL plugins. This
+adds a per-user layer to the config-override system ([[config-overrides-surrealdb]]):
+effective config = `file defaults ⊕ global (admin) ⊕ user:<id>`. The override
+record gains a scope key (`global` | `user:<id>`); `admin` role writes `global`,
+every user writes their own `user:<id>`. Fold into stage 3 (role checks) — the
+`GET/PUT /plugins/{name}/override` endpoints resolve the caller's scope, and the
+already-built ConfigStore's single-scope overrides become the `global` scope.
+
 ## Risks / notes
 - **Bootstrap / lockout:** stage 2 must not lock out an existing single-token
   deploy — fall back to `QUANT_TOKEN` as a bootstrap admin until a real user

@@ -77,6 +77,24 @@ replaces it.
 - Stages 1-2 (SurrealDB dep + ConfigStore, file ⊕ DB overrides): DONE (commit 182635d).
 - Stage 3+ blocked on an access-model decision (below).
 
+## Three-tier layering (added 2026-07-22, with multi-user)
+Config resolves in three layers, each winning over the one before:
+1. **File defaults** — `conf.d/<name>.toml` (shipped/operator baseline).
+2. **Global overrides** — admin, in SurrealDB. **This is the single-scope override
+   layer already built (stages 1-4)** — keyed by plugin name today; it becomes the
+   `global` scope.
+3. **Per-user overrides** — each user, in SurrealDB. A user's personal config on
+   top of global.
+
+Effective config for user U = `file ⊕ global ⊕ user:U`. **Permissions (ties to
+the auth work):** `admin` edits the `global` layer; every user edits only their
+own `user:<id>` layer. Implementation: the override record gains a **scope key**
+(`global` | `user:<id>`); `load_effective(name, scope)` merges file → global →
+user; `save_override(name, scope, cfg)` writes the caller's scope. The
+`GET/PUT /plugins/{name}/override` endpoints resolve the authenticated user →
+scope (admin may target `global`). Depends on [[auth-multiuser-2fa]] for identity,
+so it lands WITH the multi-user build, not before.
+
 ## Access model (DECIDED: A — form is a client of `serve`)
 `serve` owns the embedded ConfigStore; the form reads/writes overrides through a
 new authenticated endpoint (`GET/PUT /plugins/{name}/override`) and requires
