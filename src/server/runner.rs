@@ -73,6 +73,17 @@ struct LiveRecorder {
     /// Pinged after each write so `GET /events` subscribers refetch. `None`
     /// when the session is not served over HTTP (nothing to notify).
     events: Option<tokio::sync::broadcast::Sender<String>>,
+    /// Minimum wall-clock gap between two full-artifact writes. Rewriting the
+    /// whole (growing) artifact every bar is O(bars) per bar — O(bars²) over a
+    /// session. Throttling by WALL CLOCK bounds the write amplification by real
+    /// time, not bar count: a real-time live session (bars ≥ this interval apart)
+    /// still persists every bar with zero staleness, while a fast replay or a
+    /// sub-second-bar burst is capped to one write per interval. The in-memory
+    /// state is always authoritative; a throttled bar's data is written by the
+    /// next due persist or the session-end flush (`persist(true)`).
+    persist_interval: std::time::Duration,
+    /// When the last full-artifact write happened, for the throttle above.
+    last_persisted: Option<std::time::Instant>,
 }
 
 impl LiveRecorder {
@@ -111,6 +122,10 @@ impl LiveRecorder {
             periods_per_year: 31_557_600.0 / tf.seconds() as f64,
             fx: FxRates::with_usd_pegged(),
             events,
+            // 1s: shorter than any real bar close (1m+), so a live session persists
+            // every bar; long enough to cap a fast replay's write amplification.
+            persist_interval: std::time::Duration::from_secs(1),
+            last_persisted: None,
         }
     }
 
@@ -203,7 +218,7 @@ impl LiveRecorder {
         for fill in &outcome.fills {
             self.fold_fill_scored(fill, price);
         }
-        self.persist()
+        self.persist(false)
     }
 
     /// Fold one closed bar into the session and persist the updated artifact.
@@ -233,12 +248,28 @@ impl LiveRecorder {
             target: net_target,
         });
 
-        self.persist()
+        self.persist(false)
     }
 
     /// Recompute metrics from the current session state and write the artifact,
     /// then ping any dashboards. Shared by every path that mutates the session.
-    fn persist(&mut self) -> Result<()> {
+    ///
+    /// `force` bypasses the [`Self::persist_interval`] throttle — used for the
+    /// session-end flush so the final artifact is always complete on disk. A
+    /// throttled (non-forced) call that falls inside the interval is a no-op: the
+    /// in-memory session state is untouched, so the next due or forced persist
+    /// writes it in full.
+    fn persist(&mut self, force: bool) -> Result<()> {
+        let now = std::time::Instant::now();
+        if !force {
+            if let Some(last) = self.last_persisted {
+                if now.duration_since(last) < self.persist_interval {
+                    return Ok(());
+                }
+            }
+        }
+        self.last_persisted = Some(now);
+
         let metrics = Metrics::compute(
             &self.equity_curve,
             self.trades,
@@ -787,7 +818,13 @@ pub async fn run(
             emitted = 0;
         }
     }
-    let _ = Price(Decimal::ZERO);
+    // The feed closed. Flush the final artifact unconditionally so the on-disk run
+    // is complete even if the last bars fell inside the persist throttle window.
+    if let Some(rec) = recorder.as_mut() {
+        if let Err(e) = rec.persist(true) {
+            tracing::warn!("could not flush the final run artifact: {e}");
+        }
+    }
     Ok(())
 }
 
@@ -1420,6 +1457,9 @@ mod tests {
         // Bar 1: no fill, price rises — equity marks up.
         rec.on_bar(&bar(110.0, 1), &BarOutcome::default(), 1.0)
             .unwrap();
+        // Flush the throttled tail, as `run` does when the feed closes, so the
+        // on-disk artifact is complete.
+        rec.persist(true).unwrap();
 
         // The run is on disk, shaped like any other, and marked to market.
         let read = RunStore::new(dir.path());
@@ -1443,6 +1483,46 @@ mod tests {
         let ping = rx.try_recv().expect("a ping was emitted");
         assert!(ping.contains(&listed[0].id), "ping names the run: {ping}");
         assert!(ping.contains("\"kind\":\"live\""));
+    }
+
+    /// The full-artifact write is THROTTLED to bound the O(bars²) amplification:
+    /// two bars within the persist interval write once, so an immediate read is
+    /// stale (the first bar only). The session-end flush (`persist(true)`, as
+    /// `run` does when the feed closes) then writes the COMPLETE artifact — so
+    /// throttling never loses data, it only defers the disk write.
+    #[test]
+    fn the_full_artifact_write_is_throttled_then_flushed_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        let mut rec = LiveRecorder::new(
+            store,
+            &sym(),
+            Timeframe::H1,
+            dec!(10000),
+            Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
+            None,
+        );
+        // Two bars within the 1s interval → only the first writes to disk.
+        rec.on_bar(&bar(100.0, 0), &BarOutcome::default(), 0.0)
+            .unwrap();
+        rec.on_bar(&bar(101.0, 1), &BarOutcome::default(), 0.0)
+            .unwrap();
+
+        let read = RunStore::new(dir.path());
+        let id = read.list().unwrap()[0].id.clone();
+        assert_eq!(
+            read.get(&id).unwrap().unwrap().equity.len(),
+            1,
+            "the second bar is throttled — the on-disk artifact lags by up to the interval"
+        );
+
+        // The session-end flush writes the complete artifact — nothing is lost.
+        rec.persist(true).unwrap();
+        assert_eq!(
+            read.get(&id).unwrap().unwrap().equity.len(),
+            2,
+            "the flush catches the throttled tail up"
+        );
     }
 
     /// **A signal-driven fill (between bars) reaches the recorder.** Without

@@ -8,6 +8,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The live run recorder throttles its full-artifact writes** (was O(bars²)).
+  `serve`'s `LiveRecorder` rewrote the entire, growing run artifact (equity curve
+  + all fills + decisions) on every bar — O(bars) per bar, O(bars²) per session.
+  It now writes at most once per wall-clock second, so a real-time live session
+  (bars ≥ 1s apart) still persists every bar with zero staleness, while a fast
+  replay or sub-second-bar burst is capped to one write per second. The in-memory
+  state is authoritative; the session-end flush writes the complete artifact, so
+  no data is lost. (`paper`/backtest already write once, at the end.)
 - **The sweep grid search now runs in parallel** (`rayon`). Each `(fast, slow)`
   combo is an independent backtest over the same shared, read-only bars, so the
   grid is embarrassingly parallel — it now uses every core (near-linear speedup)
