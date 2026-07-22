@@ -210,15 +210,17 @@ async fn stream_book_at(
         };
         if apply_message(&mut book, &v, Utc::now()) {
             let snap = book.snapshot();
-            // A crossed book (best bid >= best ask) means a dropped or mis-ordered
-            // delta desynced the local copy; reconnect for a fresh snapshot rather
-            // than emit or compound it. (Kalshi's `orderbook_delta` is folded, so
-            // the cross persists until a re-subscribe re-snapshots.)
+            // Unlike a crypto venue, a crossed Kalshi book is NOT a desync to
+            // resync away: YES and NO are independent bid books and an ask is a
+            // NO bid mapped to `1 − price`, so best YES bid + best NO bid > 100¢
+            // yields a crossed derived book — a real, transient cross-market arb
+            // state. Log it for visibility but emit it rather than dropping or
+            // reconnecting (which would only re-derive the same cross).
             if snap.is_crossed() {
-                return Err(Error::VenueUnavailable(format!(
-                    "kalshi {} book crossed (best bid >= best ask) — resyncing",
-                    symbol.as_str()
-                )));
+                tracing::debug!(
+                    symbol = symbol.as_str(),
+                    "kalshi derived book crossed (yes+no bids > 100c) — a real arb state, emitting"
+                );
             }
             // Suppress the half-built book during warmup, but once a complete book
             // has been seen, emit EVERY applied change — including one that empties
@@ -750,6 +752,56 @@ mod tests {
         assert!(
             handle.await.unwrap().is_ok(),
             "a clean close ends the loop Ok"
+        );
+    }
+
+    /// A crossed Kalshi book is a REAL prediction-market state (best YES + best
+    /// NO bids sum past 100¢), not a desync, so — unlike the crypto venues — it
+    /// is emitted, not resynced. `yes@60` (bid 0.60) with `no@45` (ask 1−0.45 =
+    /// 0.55) crosses; the loop must emit that crossed book and end `Ok`, never
+    /// return a resync error.
+    #[tokio::test]
+    async fn a_crossed_kalshi_book_is_emitted_not_resynced() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let market = ticker();
+        let snap = serde_json::json!({
+            "type": "orderbook_snapshot",
+            "msg": {
+                "market_ticker": market.as_str(),
+                "yes": [[60, 100]],
+                "no":  [[45, 80]],
+            },
+        })
+        .to_string();
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // subscribe
+            ws.send(Message::Text(snap.into())).await.ok();
+            ws.flush().await.ok();
+            ws.close(None).await.ok();
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let url = format!("ws://{addr}");
+        let market_for_loop = market.clone();
+        let handle =
+            tokio::spawn(
+                async move { stream_book_at(&url, &market_for_loop, &test_creds(), tx).await },
+            );
+
+        let got = rx.recv().await.expect("the crossed book is still emitted");
+        let MarketData::Book(snap) = got else {
+            panic!("expected a Book")
+        };
+        assert_eq!(snap.best_bid().expect("a bid").price, Price(dec!(0.60)));
+        assert_eq!(snap.best_ask().expect("an ask").price, Price(dec!(0.55)));
+        assert!(snap.is_crossed(), "this derived book is genuinely crossed");
+        assert!(
+            handle.await.unwrap().is_ok(),
+            "a crossed Kalshi book is emitted and the loop ends Ok — not a resync error"
         );
     }
 
