@@ -19,9 +19,11 @@ use crate::core::{Error, Price, Quantity, Result, Symbol};
 
 const WS_URL: &str = "wss://socket.polygon.io/crypto";
 
-/// Stream one pair's trades over `tx`. Needs `MASSIVE_API_KEY`; without it the
-/// socket authenticates as nobody and the subscription is refused, so we fail
-/// fast and named rather than hanging on a silent no-data connection.
+/// Stream one pair's trades over `tx`. Needs `MASSIVE_API_KEY`: a *missing* key
+/// fails fast and named here, and a *present-but-rejected* key (expired,
+/// revoked, mistyped) surfaces as a named `VENUE.AUTH_FAILED` from the read loop
+/// when the venue replies `status: auth_failed` — either way named, never a
+/// silent no-data connection.
 pub async fn stream_trades(symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()> {
     let key = std::env::var("MASSIVE_API_KEY").map_err(|_| {
         Error::Other(anyhow::anyhow!(
@@ -65,6 +67,16 @@ async fn stream_trades_at(
             continue;
         };
         for ev in &events {
+            // A rejected/timed-out auth is a NAMED error, not a silent
+            // reconnect. The venue answers a bad/expired/revoked key with a
+            // `status: auth_failed` event and then closes cleanly — which
+            // would otherwise surface as `Ok(())` and reconnect forever with
+            // no log line, the exact "silent no-data connection" the module
+            // doc says can't happen. Auth is unfixable at runtime, so we
+            // surface it named and let the resilient loop log each retry.
+            if let Some(err) = auth_failure(ev) {
+                return Err(err);
+            }
             if let Some(tick) = parse_xt(ev, symbol) {
                 if tx.send(tick).await.is_err() {
                     return Ok(()); // consumer gone
@@ -73,6 +85,22 @@ async fn stream_trades_at(
         }
     }
     Ok(())
+}
+
+/// A `status` event reporting a failed or timed-out authentication, as a named
+/// [`Error`]; `None` for any other event (data, `auth_success`, `connected`).
+fn auth_failure(v: &serde_json::Value) -> Option<Error> {
+    if v.get("ev")?.as_str()? != "status" {
+        return None;
+    }
+    let status = v.get("status")?.as_str()?;
+    if status == "auth_failed" || status == "auth_timeout" {
+        let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or(status);
+        return Some(Error::Other(anyhow::anyhow!(
+            "VENUE.AUTH_FAILED: Massive rejected MASSIVE_API_KEY ({status}): {msg}"
+        )));
+    }
+    None
 }
 
 /// Parse a crypto-trade (`XT`) event: `p` price and `s` size are numbers, `t` is
@@ -234,6 +262,64 @@ mod tests {
         assert_eq!(tick.price, Price(dec!(42000.5)));
         assert_eq!(tick.size, Quantity(dec!(0.01)));
         assert!(result.is_ok(), "a clean close ends the loop with Ok(())");
+    }
+
+    #[test]
+    fn auth_failed_and_timeout_status_events_are_named_errors() {
+        for status in ["auth_failed", "auth_timeout"] {
+            let v: serde_json::Value = serde_json::from_str(&format!(
+                r#"{{"ev":"status","status":"{status}","message":"bad key"}}"#
+            ))
+            .unwrap();
+            let err = auth_failure(&v).expect("a failed auth is an error");
+            assert!(
+                err.to_string().contains("VENUE.AUTH_FAILED"),
+                "named: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_successful_or_non_status_event_is_not_an_auth_error() {
+        for text in [
+            r#"{"ev":"status","status":"auth_success"}"#,
+            r#"{"ev":"status","status":"connected"}"#,
+            r#"{"ev":"XT","p":1,"s":1,"t":1704067200000}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert!(auth_failure(&v).is_none(), "not an auth error: {text}");
+        }
+    }
+
+    /// A rejected key (venue sends `status: auth_failed`, then closes) surfaces
+    /// as a named error rather than an `Ok(())` that reconnects in silence.
+    #[tokio::test]
+    async fn stream_trades_at_surfaces_a_rejected_key_as_a_named_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // auth
+            let _ = ws.next().await; // subscribe
+            ws.send(Message::Text(
+                r#"[{"ev":"status","status":"auth_failed","message":"invalid key"}]"#
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .ok();
+            ws.close(None).await.ok();
+        });
+
+        let (tx, _rx) = test_mpsc::channel(4);
+        let result = stream_trades_at(&format!("ws://{addr}"), "bad-key", &sym(), tx).await;
+        match result {
+            Err(Error::Other(e)) => {
+                assert!(e.to_string().contains("VENUE.AUTH_FAILED"), "named: {e}")
+            }
+            other => panic!("expected a named auth error, got {other:?}"),
+        }
     }
 
     /// A connection reset without a close handshake surfaces as a named
