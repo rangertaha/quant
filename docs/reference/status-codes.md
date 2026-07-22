@@ -151,7 +151,7 @@ hand-coded at each call site. Adding a code means declaring its policy once.
 | `RISK.NET_SHORT_CLAMPED` | Warn | no |
 | `RISK.BUYING_POWER_CLIPPED` | Warn | no |
 | `RISK.BELOW_MIN_NOTIONAL` | Info | no |
-| `RISK.INVALID_REDUCE` | Warn | no |
+| `RISK.INVALID_REDUCE` | Error | no |
 | `RISK.DAILY_LOSS_HALT` | **Critical** | **all bots** |
 | `RISK.KILL_SWITCH` | Critical | all bots |
 
@@ -162,7 +162,12 @@ cannot be disabled or reconfigured via `disable_plugin` or
 A plugin check's `Reduce` verdict is validated by the gate itself — a malformed
 reduction (≤ 0, or larger than the order it claims to reduce) is rejected as
 `RISK.INVALID_REDUCE` rather than trusted, since the mandatory prelude only
-ever examined the original size.
+ever examined the original size. Unlike the routine user-facing reject reasons
+above (a strategy hitting its own notional/sleeve limit), an invalid reduction
+is a *plugin bug*, so it carries the `RISK` family-default `Error` severity from
+`severity_of` — worth an alert, not a quiet warn. (The finer Warn/Info policy
+the other rows document is the design target; `severity_of` names only the two
+halts today and resolves every other `RISK.*` code to that `Error` default.)
 `disable_plugin` refuses `kind: RiskCheck` outright, and a startup assertion
 verifies the mandatory set is non-empty.
 
