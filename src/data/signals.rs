@@ -223,15 +223,24 @@ impl SignalStore {
 
     fn write_file(&self, path: &Path, values: &[SignalValue]) -> Result<()> {
         let batch = values_to_batch(values)?;
-        let file = fs::File::create(path)?;
+        // Serialize to a buffer, then write atomically (temp + fsync + rename).
+        // A direct `File::create` truncates the existing year-file in place, so a
+        // crash / power-loss / ENOSPC mid-write leaves a truncated parquet AFTER
+        // destroying the previously-good one — and one corrupt year-file makes the
+        // WHOLE signal history unreadable, because `read()` aggregates every
+        // year-file and propagates the first error. Reuse the same `write_atomic`
+        // `RunStore` uses (the object-store catalogue gets this from
+        // LocalFileSystem's put), so a reader always sees the old complete file or
+        // the new one, never a torn parquet.
+        let mut buf: Vec<u8> = Vec::new();
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .build();
-        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))
             .map_err(|e| Error::Other(e.into()))?;
         writer.write(&batch).map_err(|e| Error::Other(e.into()))?;
         writer.close().map_err(|e| Error::Other(e.into()))?;
-        Ok(())
+        crate::server::runs::write_atomic(path, &buf)
     }
 }
 
@@ -383,6 +392,34 @@ mod tests {
 
         store.write(&vals).unwrap();
         assert_eq!(store.read(&name()).unwrap(), vals);
+    }
+
+    /// A rewrite must be an atomic rename of a fresh file, not an in-place
+    /// truncate — otherwise a crash mid-write destroys the existing year-file, and
+    /// one corrupt file makes the whole signal history unreadable. The observable
+    /// difference (Unix): an atomic rename gives the path a NEW inode; a
+    /// `File::create` truncate keeps the same one.
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_is_an_atomic_rename_not_an_in_place_truncate() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SignalStore::new(dir.path());
+        let path = store.file(&name(), 2024);
+
+        store.write(&[val(T0, T0 + 60, 0.01)]).unwrap();
+        let ino1 = fs::metadata(&path).unwrap().ino();
+
+        // A second write to the same year-file overwrites it (read-modify-write).
+        store.write(&[val(T0 + H, T0 + H + 60, 0.02)]).unwrap();
+        let ino2 = fs::metadata(&path).unwrap().ino();
+
+        assert_ne!(
+            ino1, ino2,
+            "an atomic write renames a fresh file (new inode); an in-place truncate keeps it"
+        );
+        // And both values survive the rewrite — the merge is intact.
+        assert_eq!(store.read(&name()).unwrap().len(), 2);
     }
 
     #[test]
