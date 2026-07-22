@@ -285,11 +285,18 @@ async fn list_alerts(
 ///
 /// Authenticated: creating an alert mutates the persisted store. The id,
 /// `active`, and `created_at` are minted server-side, never taken from the body.
-/// A malformed `op` (not `above`/`below`) fails body deserialization as a `422`.
+/// A malformed `op` (not `above`/`below`) fails body deserialization as a `422`;
+/// a non-positive/non-finite price or blank symbol is a `400` — a rule that
+/// could never fire correctly is refused rather than stored.
 async fn create_alert(
     State(state): State<Shared>,
     Json(body): Json<crate::server::alerts::NewAlert>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    body.validate().map_err(|reason| ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "VALIDATION.BAD_ALERT",
+        message: reason,
+    })?;
     let store = crate::server::alerts::AlertStore::new(&state.data_dir);
     let alert = store.create(body).map_err(internal)?;
     let value = serde_json::to_value(alert).map_err(|e| internal(Error::Other(e.into())))?;
@@ -320,10 +327,26 @@ struct BarsQuery {
     venue: String,
     from: Option<String>,
     to: Option<String>,
-    /// Cap the response to the most recent N candles. Omitted returns the whole
-    /// window — but a multi-year 1m series is large, so a chart should ask for
-    /// what it draws.
+    /// Cap the response to the most recent N candles, clamped to
+    /// `MAX_SERIES_POINTS`. Omitted defaults to that maximum — never the whole
+    /// unbounded series — so a chart on a multi-year 1m symbol cannot exhaust
+    /// server memory; ask for a narrower `from`/`to` window for older data.
     limit: Option<usize>,
+}
+
+/// The most points `/bars` and `/indicators` will ever return in one response,
+/// and the default when a caller omits `limit`. These are PUBLIC, unauthenticated
+/// routes, so an omitted limit must not let `GET /bars?symbol=…&tf=1m` against a
+/// multi-year 1m series load and serialize millions of objects per request (a
+/// memory-exhaustion DoS, and one the shipped chart hit normally by never sending
+/// a limit). A caller wanting a specific slice passes `limit` (clamped to this) or
+/// narrows with `from`/`to`; more than this in one call is not offered here.
+const MAX_SERIES_POINTS: usize = 50_000;
+
+/// The effective output cap: the caller's `limit` clamped to [`MAX_SERIES_POINTS`],
+/// or that maximum when none is given. Never unbounded.
+fn effective_limit(limit: Option<usize>) -> usize {
+    limit.map_or(MAX_SERIES_POINTS, |n| n.min(MAX_SERIES_POINTS))
 }
 
 /// Keep at most the most recent `limit` items (the tail, since a chart wants the
@@ -367,6 +390,12 @@ async fn get_bars(
     )
     .await?;
 
+    // Cap to the most-recent N BEFORE materializing JSON, so a limitless request
+    // over a huge series bounds both the work and the response (see
+    // MAX_SERIES_POINTS). Trimming the bars themselves — not just the JSON —
+    // keeps the allocation bounded too.
+    let bars = tail(bars, Some(effective_limit(q.limit)));
+
     use rust_decimal::prelude::ToPrimitive;
     let candles: Vec<_> = bars
         .iter()
@@ -381,7 +410,6 @@ async fn get_bars(
             })
         })
         .collect();
-    let candles = tail(candles, q.limit);
 
     Ok(Json(json!({
         "symbol": symbol.as_str(),
@@ -605,8 +633,10 @@ async fn compute_indicator(
             Some(json!({ "time": b.ts_open.timestamp(), "value": v }))
         })
         .collect();
-    // Trim AFTER computing, so warmup uses the full history.
-    let points = tail(points, q.limit);
+    // Trim AFTER computing, so warmup uses the full history — but always cap the
+    // returned series (default and maximum MAX_SERIES_POINTS) so this public
+    // route cannot be made to serialize an unbounded response.
+    let points = tail(points, Some(effective_limit(q.limit)));
 
     Ok(Json(json!({
         "kind": kind,
@@ -626,13 +656,26 @@ fn parse_day(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
 }
 
 fn internal(e: Error) -> ApiError {
+    // Preserve the domain/IO code (a Catalog or RunStore failure carries one)
+    // rather than flattening every 500 to "INTERNAL" — `bad_request` already
+    // keeps it, and the two should behave alike.
+    let code = e.code();
+    // Always log the full detail server-side. The public read routes (/bars,
+    // /runs, /symbols, …) call this, so the raw string must NOT reach an
+    // unauthenticated client: an INTERNAL.* error wraps an io/anyhow message
+    // that on an S3/GCS backend can carry bucket/key/path detail. Domain codes
+    // (VENUE.*, DATA.*, …) are safe to echo — their message is a modelled
+    // condition, not backend internals.
+    tracing::error!(code, error = %e, "internal error serving request");
+    let message = if code.starts_with("INTERNAL.") {
+        "internal error — see server logs".to_string()
+    } else {
+        e.to_string()
+    };
     ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
-        // Preserve the domain/IO code (a Catalog or RunStore failure carries
-        // one) rather than flattening every 500 to "INTERNAL" — `bad_request`
-        // already keeps it, and the two should behave alike.
-        code: e.code(),
-        message: e.to_string(),
+        code,
+        message,
     }
 }
 
@@ -1809,6 +1852,19 @@ mod tests {
         assert_eq!(tail(vec![1, 2, 3], None), vec![1, 2, 3]);
         assert_eq!(tail(vec![1, 2], Some(5)), vec![1, 2], "fewer than the cap");
         assert_eq!(tail(Vec::<i32>::new(), Some(3)), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn effective_limit_is_never_unbounded() {
+        // Omitted -> the max (never the whole series); a smaller request is
+        // honored; an over-cap request is clamped down to the max.
+        assert_eq!(effective_limit(None), MAX_SERIES_POINTS);
+        assert_eq!(effective_limit(Some(100)), 100);
+        assert_eq!(
+            effective_limit(Some(MAX_SERIES_POINTS + 1)),
+            MAX_SERIES_POINTS
+        );
+        assert_eq!(effective_limit(Some(0)), 0);
     }
 
     /// The API reference is public — the spec and viewer need no token, since a
