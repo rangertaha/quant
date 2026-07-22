@@ -484,9 +484,16 @@ pub fn registry() -> Vec<PluginDescriptor> {
                 },
                 FieldSpec {
                     key: "threshold",
-                    kind: FieldKind::Enum(vec!["info", "warning", "critical"]),
+                    // Must match `Severity::from_str` (core/status.rs) exactly:
+                    // "warning" is not a valid severity ("warn" is), and
+                    // "error" was missing entirely — either would reject the
+                    // value once this stored config is actually consumed by a
+                    // notifier instance (that wiring is a documented follow-up
+                    // in plugins/egress/notifier/mod.rs), including the
+                    // descriptor's own default.
+                    kind: FieldKind::Enum(vec!["info", "warn", "error", "critical"]),
                     required: false,
-                    default: Some(json!("warning")),
+                    default: Some(json!("warn")),
                     help: "Minimum severity to deliver.",
                 },
             ],
@@ -560,6 +567,36 @@ mod tests {
         );
         cfg.insert("threshold".to_string(), json!("critical"));
         assert!(validate(&webhook, &cfg, &BTreeMap::new()).is_ok());
+    }
+
+    /// Regression test: the webhook notifier's `threshold` enum/default used
+    /// to be `["info", "warning", "critical"]` / `"warning"` — "warning" is not
+    /// a valid `Severity` ("warn" is), "error" was missing entirely, and the
+    /// descriptor's OWN default wasn't even a value it would accept. Every
+    /// enum choice, and the default, must parse as a real `Severity` — this
+    /// stored config is read through that exact parser once the (currently
+    /// unwired) notifier-instantiation follow-up lands.
+    #[test]
+    fn threshold_enum_and_default_match_severity_from_str() {
+        use crate::core::Severity;
+        use std::str::FromStr;
+
+        let webhook = descriptor("webhook").unwrap();
+        let threshold = webhook.field("threshold").unwrap();
+        let FieldKind::Enum(choices) = &threshold.kind else {
+            panic!("threshold must be an enum field");
+        };
+        for choice in choices {
+            assert!(
+                Severity::from_str(choice).is_ok(),
+                "{choice:?} must be a real Severity"
+            );
+        }
+        let default = threshold.default.as_ref().unwrap().as_str().unwrap();
+        assert!(
+            Severity::from_str(default).is_ok(),
+            "the descriptor's own default {default:?} must itself be a valid Severity"
+        );
     }
 
     #[test]
