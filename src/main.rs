@@ -1274,16 +1274,20 @@ async fn serve(
                 while let Some(q) = qrx.recv().await {
                     let key = q.symbol.as_str().to_uppercase();
                     let symbol = q.symbol.as_str().to_string();
-                    // A degenerate tick must not be evaluated: a one-sided book
-                    // gives mid 0 and a venue glitch a non-finite one, and crossing
-                    // a Below alert against price 0 would falsely fire (and disarm)
-                    // it. Guard before forwarding; the cache still records the raw
-                    // quote for GET /quote.
+                    // Only a valid TWO-sided quote drives alert evaluation. A venue
+                    // can send 0 for a missing side; the resulting mid (0, or half
+                    // the live side) would falsely cross a Below alert and disarm
+                    // it. Require both sides positive before forwarding; the cache
+                    // still records the raw quote for GET /quote.
+                    let two_sided = q.bid.0 > rust_decimal::Decimal::ZERO
+                        && q.ask.0 > rust_decimal::Decimal::ZERO;
                     let price = q.mid().0.to_f64().filter(|p| p.is_finite() && *p > 0.0);
                     quote_cache.lock().expect("quotes lock").insert(key, q);
-                    if let Some(price) = price {
-                        // Best-effort: drop rather than block the cache if eval lags.
-                        let _ = atx.try_send((symbol, price));
+                    if two_sided {
+                        if let Some(price) = price {
+                            // Best-effort: drop rather than block the cache if eval lags.
+                            let _ = atx.try_send((symbol, price));
+                        }
                     }
                 }
             });
