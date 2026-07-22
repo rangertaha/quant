@@ -42,5 +42,9 @@ To finish setup:
    endpoint URL shape above. GitHub Releases + `tauri-action` is the common
    path; see https://v2.tauri.app/plugin/updater/ for the manifest format.
 
-Until steps 1–4 are done, `checkForUpdates()` (`ui/src/lib/updater.ts`)
-resolves to `{ status: 'not-configured' }` and the UI says so plainly.
+Until steps 1–4 are done, `checkForUpdates()` (`ui/src/lib/updater.ts`) will
+fail with whatever error `@tauri-apps/plugin-updater` throws for a missing
+config, surfaced verbatim as `{ status: 'error', message }` — the UI's
+"Check for Updates" points back at this doc rather than guessing that every
+error means "not configured" (a real network/DNS failure against a properly
+configured endpoint would otherwise be misreported the same way).

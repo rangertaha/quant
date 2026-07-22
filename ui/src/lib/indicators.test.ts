@@ -3,7 +3,23 @@
 // chosen to be exact binary fractions wherever possible so toEqual is exact.
 
 import { describe, expect, it } from 'vitest'
-import { atr, bollingerPercentB, cmo, dema, dpo, ema, rsi, sma, tema, wma, type LinePoint } from './indicators'
+import {
+  atr,
+  bollingerBandwidth,
+  bollingerPercentB,
+  cmo,
+  coppock,
+  dema,
+  dpo,
+  ema,
+  fisher,
+  rsi,
+  sma,
+  stochRsi,
+  tema,
+  wma,
+  type LinePoint,
+} from './indicators'
 import type { Bar } from '../types'
 
 /** Build close-only bars (H/L/O don't matter for close-based helpers). */
@@ -229,10 +245,95 @@ describe('F3 batch 2 golden vectors', () => {
     expectAscendingNoNaN(pts)
   })
 
+  // Bandwidth on the SAME fixture as %B above: sd=5 (population) every window,
+  // so band width = 2·mult·sd = 20 throughout; middle is each window's mean.
+  //  window [10,20]: middle=15 → 20/15·100 = 133.333…
+  //  window [20,30]: middle=25 → 20/25·100 = 80
+  //  window [30,40]: middle=35 → 20/35·100 = 57.142857…
+  it('bollingerBandwidth matches hand-computed values', () => {
+    const pts = bollingerBandwidth(closeBars([10, 20, 30, 40]), 2, 2)
+    expect(pts.map((p) => p.value)[0]).toBeCloseTo(400 / 3, 6)
+    expect(pts.map((p) => p.value)[1]).toBeCloseTo(80, 10)
+    expect(pts.map((p) => p.value)[2]).toBeCloseTo(400 / 7, 6)
+    expect(pts[0].time).toBe(20)
+    expectAscendingNoNaN(pts)
+  })
+
+  // StochRSI rsiLen=2 stochLen=2 smoothK=1 smoothD=1, closes [10,12,11,14,13,16].
+  // RSI(2) Wilder at bars[2..5]: 66.667, 88.889, 61.538, 86.486 — each 2-bar
+  // %K window's close sits at that window's own extremum, so the ratio is
+  // mathematically 0 or 1 regardless of the RSI decimals (the 100-cases use
+  // toBeCloseTo: `(100 * (a-b)) / (a-b)` isn't bit-exact 100 in float64 — the
+  // `100 *` rounds before the division cancels — but the 0-case is exact
+  // since 100*0 is exactly 0 regardless):
+  //  window [66.667,88.889]: close=88.889 is the window max → %K≈100
+  //  window [88.889,61.538]: close=61.538 is the window min → %K=0 (exact)
+  //  window [61.538,86.486]: close=86.486 is the window max → %K≈100
+  // smoothK=smoothD=1 is a no-op SMA (period-1 sum), so k/d equal kRaw exactly.
+  it('stochRsi matches hand-computed values (extrema collapse to 0/100)', () => {
+    const series = stochRsi(closeBars([10, 12, 11, 14, 13, 16]), 2, 2, 1, 1)
+    const k = series.find((s) => s.key === 'k')!.points
+    const d = series.find((s) => s.key === 'd')!.points
+    const kVals = k.map((p) => p.value)
+    const dVals = d.map((p) => p.value)
+    expect(kVals[0]).toBeCloseTo(100, 10)
+    expect(kVals[1]).toBe(0)
+    expect(kVals[2]).toBeCloseTo(100, 10)
+    expect(dVals).toEqual(kVals) // smoothD=1 is a no-op, so d === k exactly
+    expect(k.map((p) => p.time)).toEqual([40, 50, 60])
+    expectAscendingNoNaN(k)
+    expectAscendingNoNaN(d)
+  })
+
+  // Fisher Transform: trigger must lag fisher by exactly one bar (TradingView's
+  // convention: trigger[i] = fisher[i-1], trigger[0] = the initial seed 0).
+  // This locks in the exact subtlety a review flagged: the source pushes
+  // `fishPrev` onto trigger BEFORE updating fishPrev to the new value — swap
+  // that order and this test catches it without needing hand-computed
+  // logarithms (which the transform's math otherwise requires).
+  it('fisher trigger lags fisher by exactly one bar', () => {
+    const series = fisher(closeBars([10, 20, 30, 40, 32, 25]), 2)
+    const fish = series.find((s) => s.key === 'fisher')!.points
+    const trigger = series.find((s) => s.key === 'trigger')!.points
+    expect(trigger.length).toBe(fish.length)
+    expect(trigger[0].value).toBe(0) // seeded fishPrev, before any bar
+    for (let i = 1; i < trigger.length; i++) expect(trigger[i].value).toBe(fish[i - 1].value)
+    expectAscendingNoNaN(fish)
+  })
+
+  // Coppock wmaLen=2, roc1=1, roc2=2, closes [100,200,300,400,500,600] (each
+  // +100 so ROC% comes out in clean fractions). ROC(1) at bars[1..5]:
+  // [100,50,100/3,25,20]; ROC(2) at bars[2..5]: [200,100,200/3,50]. Summed
+  // where both exist (bars 2..5): [250, 400/3+100=... ] — see the exact
+  // fraction chain below (WMA denom = period·(period+1)/2 = 3):
+  //  sv = [250, 100/3+100, 25+200/3, 70] = [250, 400/3, 275/3, 70]
+  //  wma[1] = (250·1 + 400/3·2)/3 = 1550/9 ≈ 172.222
+  //  wma[2] = (400/3·1 + 275/3·2)/3 = 950/9  ≈ 105.556
+  //  wma[3] = (275/3·1 + 70·2)/3   = 695/9  ≈  77.222
+  it('coppock matches hand-computed values (asymmetric roc1/roc2 periods)', () => {
+    const pts = coppock(closeBars([100, 200, 300, 400, 500, 600]), 2, 1, 2)
+    const vals = pts.map((p) => p.value)
+    expect(vals[0]).toBeCloseTo(1550 / 9, 6)
+    expect(vals[1]).toBeCloseTo(950 / 9, 6)
+    expect(vals[2]).toBeCloseTo(695 / 9, 6)
+    expect(pts.map((p) => p.time)).toEqual([40, 50, 60])
+    expectAscendingNoNaN(pts)
+  })
+
   it('all batch-2 indicators emit nothing on too-short data', () => {
     expect(cmo(closeBars([10]), 2)).toEqual([])
     expect(dema(closeBars([10, 20]), 5)).toEqual([])
     expect(tema(closeBars([10, 20]), 5)).toEqual([])
     expect(bollingerPercentB(closeBars([10]), 2, 2)).toEqual([])
+    expect(bollingerBandwidth(closeBars([10]), 2, 2)).toEqual([])
+    expect(stochRsi(closeBars([10, 20]), 5, 5, 3, 3)).toEqual([
+      { key: 'k', color: expect.any(String), points: [] },
+      { key: 'd', color: expect.any(String), points: [] },
+    ])
+    expect(fisher(closeBars([10]), 5)).toEqual([
+      { key: 'fisher', color: expect.any(String), points: [] },
+      { key: 'trigger', color: expect.any(String), points: [] },
+    ])
+    expect(coppock(closeBars([10, 20]), 10, 14, 11)).toEqual([])
   })
 })

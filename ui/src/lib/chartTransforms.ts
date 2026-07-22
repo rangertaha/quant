@@ -109,17 +109,22 @@ function frozenBox(bars: Bar[], atrLength: number, key: string | undefined): num
   if (!(box > 0)) return 0 // flat-at-zero series: no brick height exists
   box = roundSig(box)
   if (key == null) return box // keyless (tests, ad-hoc): compute per call
-  const cached = renkoBoxCache.get(key)
+  // atrLength is part of the cache key — today's only call site hardcodes 14,
+  // but a future params dialog (the F6 TODO above) letting a user change ATR
+  // length on an already-frozen series must get a fresh box for the new
+  // length, not the old one's stale value.
+  const cacheKey = `${key}:${atrLength}`
+  const cached = renkoBoxCache.get(cacheKey)
   // Only freeze once there is enough data for a real ATR — an early box from a
   // handful of bars would lock in a poor value for the whole series.
   if (cached != null) {
     // Refresh recency (delete+set moves the key to the end for eviction).
-    renkoBoxCache.delete(key)
-    renkoBoxCache.set(key, cached)
+    renkoBoxCache.delete(cacheKey)
+    renkoBoxCache.set(cacheKey, cached)
     return cached
   }
   if (bars.length < atrLength + 1) return box // not enough yet — don't freeze
-  renkoBoxCache.set(key, box)
+  renkoBoxCache.set(cacheKey, box)
   if (renkoBoxCache.size > RENKO_CACHE_CAP) {
     renkoBoxCache.delete(renkoBoxCache.keys().next().value as string)
   }

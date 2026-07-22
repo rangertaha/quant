@@ -198,4 +198,20 @@ describe('renkoData box freezing (loop pass 4)', () => {
     expect(a.length).toBeGreaterThan(0)
     expect(b.length).toBeGreaterThan(0)
   })
+
+  it('the same series key with a different atrLength freezes its own box, and does not disturb the original length\'s frozen entry', () => {
+    const key = 'shared-key:atrlen-test'
+    const a14 = renkoData(first, 14, key)
+    const box14 = Math.abs(a14[0].close - a14[0].open)
+    // A different atrLength on the SAME key must compute its own fresh box
+    // (the cache key includes atrLength), not silently reuse box14.
+    const a20 = renkoData(first, 20, key)
+    const box20 = Math.abs(a20[0].close - a20[0].open)
+    const freshAt20 = renkoData(first, 20, undefined)
+    expect(box20).toBeCloseTo(Math.abs(freshAt20[0].close - freshAt20[0].open), 10)
+    // And the atrLength=14 entry must still be there, unperturbed, on a later call.
+    const b14 = renkoData(grown, 14, key)
+    const boxAfter = Math.abs(b14[0].close - b14[0].open)
+    expect(boxAfter).toBeCloseTo(box14, 10)
+  })
 })

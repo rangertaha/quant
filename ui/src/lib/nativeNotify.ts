@@ -6,27 +6,34 @@
 import { isTauri } from './tauriEnv'
 
 export async function ensureNotificationPermission(): Promise<void> {
-  if (isTauri()) {
-    const { isPermissionGranted, requestPermission } = await import('@tauri-apps/plugin-notification')
-    if (!(await isPermissionGranted())) await requestPermission().catch(() => {})
-    return
-  }
-  if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-    await Notification.requestPermission().catch(() => {})
+  try {
+    if (isTauri()) {
+      const { isPermissionGranted, requestPermission } = await import('@tauri-apps/plugin-notification')
+      if (!(await isPermissionGranted())) await requestPermission()
+      return
+    }
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      await Notification.requestPermission()
+    }
+  } catch {
+    // Best-effort, as documented above — a plugin/permission-API failure
+    // here must never surface as an unhandled rejection.
   }
 }
 
 export async function notify(title: string, body: string): Promise<void> {
-  if (isTauri()) {
-    const { isPermissionGranted, sendNotification } = await import('@tauri-apps/plugin-notification')
-    if (await isPermissionGranted()) sendNotification({ title, body })
-    return
-  }
-  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-    try {
-      new Notification(title, { body })
-    } catch {
-      // Some webviews reject the constructor form; caller's in-app UI still updates.
+  try {
+    if (isTauri()) {
+      const { isPermissionGranted, sendNotification } = await import('@tauri-apps/plugin-notification')
+      if (await isPermissionGranted()) sendNotification({ title, body })
+      return
     }
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      new Notification(title, { body })
+    }
+  } catch {
+    // Best-effort, as documented above — some webviews reject the
+    // constructor form, and the plugin can throw if not yet initialized;
+    // either way the caller's in-app UI still updates regardless.
   }
 }

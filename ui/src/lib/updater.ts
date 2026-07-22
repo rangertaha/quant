@@ -8,7 +8,6 @@ import { isTauri } from './tauriEnv'
 
 export type UpdateCheckResult =
   | { status: 'unsupported' }
-  | { status: 'not-configured' }
   | { status: 'error'; message: string }
   | { status: 'up-to-date' }
   | { status: 'available'; version: string; installAndRestart: () => Promise<void> }
@@ -29,11 +28,13 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
       },
     }
   } catch (e) {
-    const message = String(e)
-    // The plugin throws when tauri.conf.json has no "updater" config block
-    // (no pubkey/endpoints yet) — treat that as "not set up" rather than a
-    // real failure so the UI can say something more useful than an error.
-    if (/endpoint|pubkey|config/i.test(message)) return { status: 'not-configured' }
-    return { status: 'error', message }
+    // Surfaced verbatim rather than pattern-matched into a friendlier
+    // "not configured" status: a real network/DNS failure against a
+    // genuinely-configured endpoint can also mention "endpoint" or similar
+    // in its message, and guessing wrong there would hide an actual outage
+    // behind a reassuring "not set up yet" — worse than a plain error. The
+    // caller's copy (see AboutPanel.tsx) points at the setup doc for anyone
+    // seeing this before completing docs/desktop-updater-setup.md.
+    return { status: 'error', message: String(e) }
   }
 }

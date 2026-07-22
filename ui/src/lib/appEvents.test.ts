@@ -77,6 +77,18 @@ describe('appEvents local delivery', () => {
     emit('symbol-changed', { symbol: 'X' })
     expect(order.sort()).toEqual(['one', 'two'])
   })
+
+  it('a throwing subscriber does not block delivery to siblings or escape emit()', () => {
+    const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const after = vi.fn()
+    on('symbol-changed', () => {
+      throw new Error('boom')
+    })
+    on('symbol-changed', after)
+    expect(() => emit('symbol-changed', { symbol: 'X' })).not.toThrow()
+    expect(after).toHaveBeenCalledWith({ symbol: 'X' })
+    consoleErr.mockRestore()
+  })
 })
 
 describe('appEvents BroadcastChannel transport', () => {

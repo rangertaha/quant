@@ -7,7 +7,8 @@ in React for the Tauri desktop app (`ui/`), building on what already exists.
 **Approach:** the app is *not* starting from zero — it already mirrors a large
 part of the TradingView UI with its own registries (`chartTypeRegistry`,
 `indicatorRegistry`, `drawToolRegistry`, `panelRegistry`) over `lightweight-charts`
-(2D) + SciChart (3D), fed by the `quant serve` HTTP API (our "datafeed"). This is
+(2D — a SciChart-based 3D view was tried and removed), fed by the `quant serve`
+HTTP API (our "datafeed"). This is
 a **gap analysis**: each TradingView area is tagged ✅ done / 🟡 partial / ⬜
 missing, with the concrete work to close it. Everything must keep the app's
 principle: **query real data, never hardcode** (see the UI real-data audit).

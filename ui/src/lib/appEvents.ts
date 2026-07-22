@@ -71,8 +71,17 @@ function dispatchLocal<K extends EventType>(type: K, payload: AppEvents[K]): voi
   const set = handlers.get(type)
   if (!set) return
   // Copy before iterating so a handler that unsubscribes mid-dispatch can't
-  // mutate the set we're walking.
-  for (const h of [...set]) (h as Handler<K>)(payload)
+  // mutate the set we're walking. Each handler is isolated with its own
+  // try/catch: emit() runs synchronously inside callers like App.tsx's
+  // symbol-changed effect, so one throwing subscriber must not stop delivery
+  // to its siblings or propagate out and crash the emitting effect.
+  for (const h of [...set]) {
+    try {
+      ;(h as Handler<K>)(payload)
+    } catch (e) {
+      console.error(`appEvents: subscriber to "${type}" threw`, e)
+    }
+  }
 }
 
 /** Emit an event to local subscribers; broadcast-flagged types also cross windows. */

@@ -160,13 +160,20 @@ real OS-level app, not a browser tab.
   Settings → About "Check for Updates" / "Install & Restart". Deliberately
   **not** wired to a real signing key or release endpoint — see
   `docs/desktop-updater-setup.md` for the (user-run) setup steps. Until then
-  the check reports "not configured" rather than erroring.
+  the check surfaces whatever error the plugin throws verbatim, rather than
+  guessing "not configured" (a loop-pass finding: pattern-matching the error
+  text risked misreporting a real network/DNS failure the same way).
 - Capabilities updated (`src-tauri/capabilities/default.json`):
   `notification:default`, `dialog:default`, `updater:default`,
   `process:default`, `fs:allow-read-text-file`/`fs:allow-write-text-file`
-  scoped to `$HOME/**` (the user picks the exact path via the native dialog,
-  so app-wide home-dir scope is the practical equivalent of "wherever the
-  user chose").
+  scoped to `**` (unrestricted path) — narrowed to only these two text-file
+  operations, nothing else in `fs:*`. A loop-pass finding caught an earlier
+  `$HOME/**` scope silently failing Export/Import for any path the native
+  save/open dialog let the user pick outside the home directory (a mounted
+  drive, `/media`, another OS drive letter); the OS dialog is itself the
+  access control here (the app never guesses a path — the user explicitly
+  picked it), so scope-restricting on top of that only broke legitimate
+  choices without adding real protection.
 - Verified: `cargo build` + `cargo clippy --all-targets` clean against the
   real `tauri`/plugin crates (2.9.5+ resolved to 2.11.5); frontend gate green
   (tsc, 75/75 vitest, build, lint unchanged at 3 pre-existing warnings).

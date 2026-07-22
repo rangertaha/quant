@@ -363,10 +363,11 @@ export default function App() {
     const result = await checkForUpdates()
     const { message } = await import('@tauri-apps/plugin-dialog')
     if (result.status === 'up-to-date') await message('Quant Terminal is up to date.', { title: 'Check for Updates' })
-    else if (result.status === 'not-configured')
-      await message('Updates are not configured yet for this build.', { title: 'Check for Updates' })
     else if (result.status === 'error')
-      await message(`Update check failed: ${result.message}`, { title: 'Check for Updates', kind: 'error' })
+      await message(
+        `Update check failed: ${result.message}\n(if updates aren't set up yet, see docs/desktop-updater-setup.md)`,
+        { title: 'Check for Updates', kind: 'error' },
+      )
     else if (result.status === 'available')
       await message(`Update ${result.version} is available — open Settings → About to install.`, {
         title: 'Update available',

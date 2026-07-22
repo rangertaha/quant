@@ -13,9 +13,9 @@ export function AboutPanel() {
     setInstaller(null)
     const result = await checkForUpdates()
     if (result.status === 'unsupported') setMsg('Update checks are only available in the desktop build.')
-    else if (result.status === 'not-configured') setMsg('Updates are not configured yet for this build.')
     else if (result.status === 'up-to-date') setMsg('You are on the latest version.')
-    else if (result.status === 'error') setMsg(`Update check failed: ${result.message}`)
+    else if (result.status === 'error')
+      setMsg(`Update check failed: ${result.message} — if updates aren't set up yet, see docs/desktop-updater-setup.md.`)
     else {
       setMsg(`Update ${result.version} is available.`)
       setInstaller(() => result.installAndRestart)
