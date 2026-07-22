@@ -212,8 +212,10 @@ registered.
 `engine/broker.rs` defines the `Broker` **port** — `submit(order, reference, ts)
 -> Result<Fill>` — plus `BrokerRouter` (venue → `Box<dyn Broker>`, an
 unregistered venue is `VENUE.NOT_CONFIGURED`, never a silent drop),
-`SimulatedBroker` (fills at the next bar's open, with pessimistic default fees
-and slippage), and `PaperBroker` (the same fill logic driven by a live feed).
+`SimulatedBroker` (backtest fills, referenced to the next bar's open, with
+pessimistic default fees and slippage), and `PaperBroker` (the same slippage/fee
+logic driven by a live feed, referenced to the just-closed bar's close — the
+live timing; see [parity](../architecture/parity.md#fill-timing-by-mode)).
 The port *type* lives in `engine` because the sizer and risk gate produce an
 `Order` for it, but order **execution is egress** — see [Plugin
 ports](ports.md#broker) and the egress

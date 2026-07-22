@@ -62,18 +62,24 @@ one:
 | Broker | Mode | Fill model | Venue contact | Status |
 |---|---|---|---|---|
 | `SimulatedBroker` | backtest | next bar's open + `FillConfig` slippage & fee | none | ✅ built |
-| `PaperBroker` | dry-run on a live feed | wraps `SimulatedBroker` — identical fills | none | ✅ built |
+| `PaperBroker` | dry-run on a live feed | wraps `SimulatedBroker` — same slippage/fee model, but referenced to the just-closed bar's close (the live timing) | none | ✅ built |
 | `ScaledBroker<B>` | wrapper | delegates, scaling order qty by a constant | inherits inner | ✅ built |
 | `CoinbaseBroker` | live | dry-run: synthetic fill at reference; armed: REST | signed REST **when armed** | ⚠️ armed placement unbuilt |
 | Kalshi | live (CLOB) | — | — | ✗ planned |
 
 - **`SimulatedBroker`** — the one place a backtest can lie, so its `FillConfig`
   defaults are pessimistically chosen (60 bps taker fee, 5 bps slippage against
-  you, both recorded in run metadata). It fills at the *next* bar's open, never
-  the current close — filling at the price you decided on would be lookahead.
+  you, both recorded in run metadata). The backtest references fills to the
+  *next* bar's open, never the current close — filling in historical replay at
+  the price you decided on would be lookahead.
 - **`PaperBroker`** — real prices, simulated fills, no venue contact. It is the
   same `SimulatedBroker` driven by a live feed instead of Parquet; a test
-  asserts its fills are byte-identical to the backtest's.
+  asserts that, given the same reference price, its fills are byte-identical to
+  the backtest's. The paper runner references fills to the just-closed bar's
+  **close** — the same real-time model live uses (acting at ~the price of the
+  bar you just observed is not lookahead in real time), which is a deliberate
+  timing difference from the backtest — see
+  [parity](../architecture/parity.md#fill-timing-by-mode).
 - **`ScaledBroker<B>`** — shrinks every order by a multiplier. It is a broker,
   not a live-only flag, so it stays inside the "clock + broker" seam and does not
   add a third axis of difference between modes.

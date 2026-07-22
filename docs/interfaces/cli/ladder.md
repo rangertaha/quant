@@ -59,7 +59,11 @@ read**. The run registry carries `n_trials` forward so deflated Sharpe is
 computed against the cumulative trial count across everything that has touched
 that range.
 
-`paper` and `live` take no range — they run forward from now.
+`paper` and `live` take no range — they run forward from now. They also share
+one fill-timing model: fills reference the just-closed bar's **close** (in real
+time you act on the bar you just observed), while `backtest`/`foretest`
+reference the **next** bar's open (no lookahead in historical replay) — see
+[fill timing by mode](../../concepts/architecture/parity.md#fill-timing-by-mode).
 
 ### Script-path form vs bot-scoped form
 

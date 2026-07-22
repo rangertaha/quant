@@ -18,9 +18,9 @@ use crate::data::aggregate::aggregate;
 use crate::data::SignalStore;
 use crate::engine::clock::{Clock, LiveClock};
 use crate::engine::{BrokerRouter, FillConfig, PaperBroker, Portfolio};
+use crate::plugins::ingress::signal_source::SignalSource;
 use crate::server::runs::{DecisionPoint, EquityPoint, RunArtifact, RunFill, RunKind, RunStore};
 use crate::server::supervisor::Supervisor;
-use crate::plugins::ingress::signal_source::SignalSource;
 
 /// Accumulates a live session into the same run-artifact SHAPE a backtest and a
 /// paper session produce, and rewrites it each bar so the dashboard shows the
@@ -30,11 +30,14 @@ use crate::plugins::ingress::signal_source::SignalSource;
 /// Marks a portfolio to market at every bar close, producing the same
 /// artifact-shaped curve/fills/metrics (`Metrics::compute`) the dashboard renders
 /// for any run. The NUMBERS are not directly comparable to a backtest of the same
-/// strategy, though: the live path decides and **fills at the same bar's close**
-/// (real-time execution), whereas the backtest and CLI `paper` defer and fill at
-/// the **next bar's open** to avoid look-ahead in historical replay. So a
-/// live-vs-backtest `compare` will diverge by design (a known reconciliation
-/// item — the three loops should agree on one fill model). Rewriting the whole artifact per
+/// strategy, though: the two real-time loops (this recorder and CLI `paper`)
+/// decide and **fill at the same bar's close** — acting on the just-closed bar
+/// at ~its price is not look-ahead in real time — whereas the backtest defers
+/// and fills at the **next bar's open**, the first price genuinely available
+/// after the decision in HISTORICAL replay. So a live/paper-vs-backtest
+/// `compare` reports the close→next-open move as slippage by design;
+/// `verify-parity` diffs decision targets only and is timing-independent. See
+/// docs/concepts/architecture/parity.md. Rewriting the whole artifact per
 /// bar is O(bars) and fine for the sessions a single-process supervisor runs; a
 /// very long session would want an append path, noted for later.
 struct LiveRecorder {
@@ -148,9 +151,8 @@ impl LiveRecorder {
         self.fold_fill(fill);
         let after = self.folio.position(&fill.symbol).qty;
 
-        let flipped = !was_flat
-            && !after.is_zero()
-            && (after > Decimal::ZERO) != (before > Decimal::ZERO);
+        let flipped =
+            !was_flat && !after.is_zero() && (after > Decimal::ZERO) != (before > Decimal::ZERO);
         let closed = !was_flat && after.is_zero();
         if closed || flipped {
             self.round_trips += 1;
@@ -604,7 +606,7 @@ mod tests {
             tick(3700, 30.0),
             tick(5000, 25.0), // bucket 1
             tick(7300, 40.0),
-            tick(8000, 50.0), // bucket 2
+            tick(8000, 50.0),  // bucket 2
             tick(10900, 45.0), // bucket 3 (closes bucket 2)
         ];
 
@@ -635,7 +637,11 @@ mod tests {
         let pruned = run(true);
         let full = run(false);
         assert_eq!(pruned, full, "pruning must emit the identical bar sequence");
-        assert_eq!(pruned.len(), 3, "buckets 0,1,2 close and emit; bucket 3 still forming");
+        assert_eq!(
+            pruned.len(),
+            3,
+            "buckets 0,1,2 close and emit; bucket 3 still forming"
+        );
     }
 
     fn router_with_sim() -> BrokerRouter {
@@ -1091,7 +1097,11 @@ mod tests {
         // A following bar close marks the now signal-inclusive folio.
         rec.on_bar(&bar(110.0, 1), &BarOutcome::default(), 1.0)
             .unwrap();
-        assert_eq!(rec.equity.len(), 1, "the bar emits exactly one equity point");
+        assert_eq!(
+            rec.equity.len(),
+            1,
+            "the bar emits exactly one equity point"
+        );
         assert_eq!(rec.fills.len(), 1, "the bar added no new fill");
     }
 
@@ -1127,20 +1137,36 @@ mod tests {
         };
 
         // Trip 1: buy 10@100, sell 10@90 → a loss, equity 10000 → 9900.
-        rec.on_bar(&bar(100.0, 0), &bar_with(0, Side::Buy, dec!(10), dec!(100)), 1.0)
-            .unwrap();
-        rec.on_bar(&bar(90.0, 1), &bar_with(1, Side::Sell, dec!(10), dec!(90)), 0.0)
-            .unwrap();
+        rec.on_bar(
+            &bar(100.0, 0),
+            &bar_with(0, Side::Buy, dec!(10), dec!(100)),
+            1.0,
+        )
+        .unwrap();
+        rec.on_bar(
+            &bar(90.0, 1),
+            &bar_with(1, Side::Sell, dec!(10), dec!(90)),
+            0.0,
+        )
+        .unwrap();
         assert_eq!(rec.round_trips, 1);
         assert_eq!(rec.wins, 0, "the first trip lost");
 
         // Trip 2: buy 10@90, sell 10@100 → a gain, equity 9900 → 10000. This trip
         // is profitable even though closing equity only returns to 10000: scored
         // against its entry (9900), it is a win. Against starting cash it wouldn't.
-        rec.on_bar(&bar(90.0, 2), &bar_with(2, Side::Buy, dec!(10), dec!(90)), 1.0)
-            .unwrap();
-        rec.on_bar(&bar(100.0, 3), &bar_with(3, Side::Sell, dec!(10), dec!(100)), 0.0)
-            .unwrap();
+        rec.on_bar(
+            &bar(90.0, 2),
+            &bar_with(2, Side::Buy, dec!(10), dec!(90)),
+            1.0,
+        )
+        .unwrap();
+        rec.on_bar(
+            &bar(100.0, 3),
+            &bar_with(3, Side::Sell, dec!(10), dec!(100)),
+            0.0,
+        )
+        .unwrap();
         assert_eq!(rec.round_trips, 2);
         assert_eq!(rec.wins, 1, "a profitable trip while underwater is a win");
     }
@@ -1174,11 +1200,22 @@ mod tests {
         };
 
         // Open long 10, then a single sell of 20 flips to short 10.
-        rec.on_bar(&bar(100.0, 0), &outcome(0, Side::Buy, dec!(10), dec!(100)), 1.0)
-            .unwrap();
-        rec.on_bar(&bar(100.0, 1), &outcome(1, Side::Sell, dec!(20), dec!(100)), -1.0)
-            .unwrap();
-        assert_eq!(rec.round_trips, 1, "the flip closes the long and opens a short");
+        rec.on_bar(
+            &bar(100.0, 0),
+            &outcome(0, Side::Buy, dec!(10), dec!(100)),
+            1.0,
+        )
+        .unwrap();
+        rec.on_bar(
+            &bar(100.0, 1),
+            &outcome(1, Side::Sell, dec!(20), dec!(100)),
+            -1.0,
+        )
+        .unwrap();
+        assert_eq!(
+            rec.round_trips, 1,
+            "the flip closes the long and opens a short"
+        );
         assert_eq!(rec.folio.position(&sym()).qty, dec!(-10));
     }
 }

@@ -372,7 +372,9 @@ async fn main() {
         // The counters are incremented but no exporter is installed yet, so
         // nothing is scraped until one lands — say so rather than imply metrics
         // are being collected.
-        tracing::info!("observability: engine metrics counters enabled (no exporter installed yet)");
+        tracing::info!(
+            "observability: engine metrics counters enabled (no exporter installed yet)"
+        );
     }
 
     if let Err(e) = run(cli).await {
@@ -461,20 +463,22 @@ async fn run(cli: Cli) -> Result<()> {
             cash,
             fee_bps,
             slippage_bps,
-        } => backtest(
-            &catalog,
-            &symbol,
-            &tf,
-            from.as_deref(),
-            to.as_deref(),
-            bot.as_deref(),
-            fast,
-            slow,
-            cash,
-            fee_bps,
-            slippage_bps,
-        )
-        .await,
+        } => {
+            backtest(
+                &catalog,
+                &symbol,
+                &tf,
+                from.as_deref(),
+                to.as_deref(),
+                bot.as_deref(),
+                fast,
+                slow,
+                cash,
+                fee_bps,
+                slippage_bps,
+            )
+            .await
+        }
         Command::Compare {
             a,
             b,
@@ -516,10 +520,10 @@ async fn paper(
         Broker, FillConfig, Gate, GateLimits, PaperBroker, Portfolio, ProvisionalState, Sizer,
         SizerConfig, Verdict,
     };
+    use quant::plugins::process::strategy::Strategy;
     use quant::server::runs::{
         DecisionPoint, EquityPoint, RunArtifact, RunFill, RunKind, RunStore,
     };
-    use quant::plugins::process::strategy::Strategy;
     use rust_decimal::prelude::ToPrimitive;
     use rust_decimal::Decimal;
 
@@ -558,13 +562,13 @@ async fn paper(
     // Reconnect on a dropped socket: a routine venue reset must not end the whole
     // paper session. An unsupported venue returns immediately (no feed to retry).
     tokio::spawn(async move {
-        quant::plugins::ingress::data_source::stream_trades_resilient(venue, &feed_symbol, tx).await;
+        quant::plugins::ingress::data_source::stream_trades_resilient(venue, &feed_symbol, tx)
+            .await;
     });
 
     let mut ticks: Vec<Tick> = Vec::new();
     let mut seen = 0usize;
     let mut emitted = 0usize;
-    let mut pending: Option<quant::engine::Order> = None;
 
     // Accumulate the SAME series a backtest produces, so this session writes an
     // identically-shaped run artifact the dashboard renders like any other.
@@ -597,59 +601,22 @@ async fn paper(
         }
 
         for bar in &bars[emitted..] {
-            // Roll the daily-loss anchor at the UTC boundary, exactly as the
-            // backtest and live paths do, so the gate's DailyLoss halt measures
-            // against the day's opening equity.
+            // Roll the daily-loss anchor at the UTC boundary, as the backtest
+            // and live paths do, so the gate's DailyLoss halt measures against
+            // the day's opening equity — marked at the close, matching live's
+            // mark_to_market (the backtest, on its next-open time-domain,
+            // anchors at the day's first open instead).
             let day = bar.ts_close.date_naive();
             if current_day != Some(day) {
-                day_start_equity = portfolio.equity(|_| bar.open);
+                day_start_equity = portfolio.equity(|_| bar.close);
                 current_day = Some(day);
             }
 
-            let position_before = portfolio.position(&bar.symbol).qty;
-            if let Some(order) = pending.take() {
-                let fill = broker.submit(&order, bar.open, clock.now())?;
-                let was_flat = position_before.is_zero();
-                portfolio.apply(&fill);
-                trades += 1;
-                fees += fill.fee.0;
-                let after = portfolio.position(&bar.symbol).qty;
-                // A round trip completes on a return to flat OR a sign flip, and a
-                // win is scored against the trip's ENTRY equity — the same shape
-                // the backtest metrics use (src/backtest/mod.rs). Scoring against
-                // the fixed session start mislabels a profitable trip taken while
-                // the account is underwater, and flat-only detection undercounts
-                // trips for short-capable strategies.
-                let flipped = !was_flat
-                    && !after.is_zero()
-                    && (after > Decimal::ZERO) != (position_before > Decimal::ZERO);
-                let closed = !was_flat && after.is_zero();
-                if closed || flipped {
-                    round_trips += 1;
-                    if let Some(entry) = entry_equity.take() {
-                        if portfolio.equity(|_| bar.open) > entry {
-                            wins += 1;
-                        }
-                    }
-                }
-                if !after.is_zero() && (was_flat || flipped || entry_equity.is_none()) {
-                    entry_equity = Some(portfolio.equity(|_| bar.open));
-                }
-                fills.push(RunFill {
-                    ts: fill.ts,
-                    side: match fill.side {
-                        Side::Buy => "buy".into(),
-                        Side::Sell => "sell".into(),
-                    },
-                    qty: fill.qty.0.to_f64().unwrap_or(0.0),
-                    price: fill.price.0.to_f64().unwrap_or(0.0),
-                    fee: fill.fee.0.to_f64().unwrap_or(0.0),
-                });
-                println!(
-                    "    FILL  {:?} {} @ {}  fee {}",
-                    fill.side, fill.qty, fill.price, fill.fee
-                );
-            }
+            // Decide, gate, and FILL AT THE CLOSE in the SAME bar — the real-time
+            // model the live/server recorder uses: you act on the just-closed bar
+            // at ~its price, with no next-bar look-ahead problem live. This is the
+            // deliberate difference from the backtest, which defers the fill to the
+            // next bar's open to avoid look-ahead in HISTORICAL replay.
             if let Some(target) = bot.on_bar(bar) {
                 println!(
                     "    BAR   {} close {}  -> target {target}",
@@ -660,12 +627,13 @@ async fn paper(
                     ts: bar.ts_close,
                     target,
                 });
-                pending = sizer.plan(bar.venue, &bar.symbol, target, bar.close, &portfolio);
 
-                // Gate the planned order through the same risk checks the backtest
-                // and live serve apply. Reduce resizes; Reject drops the order (and
-                // is surfaced) so paper never reaches the broker by an ungated path.
-                if let Some(mut order) = pending.take() {
+                if let Some(mut order) =
+                    sizer.plan(bar.venue, &bar.symbol, target, bar.close, &portfolio)
+                {
+                    // Gate through the same risk checks the backtest and live serve
+                    // apply. Reduce resizes; Reject drops the order (surfaced) so
+                    // paper never reaches the broker by an ungated path.
                     let mut state = ProvisionalState {
                         equity: portfolio.equity(|_| bar.close),
                         day_start_equity,
@@ -680,16 +648,63 @@ async fn paper(
                     // One strategy per paper session, so the bot's own position is
                     // the portfolio position for this symbol.
                     let bot_position = portfolio.position(&bar.symbol).qty;
-                    match gate.evaluate(&[(order.clone(), bar.close.0, bot_position)], &mut state)[0]
+                    let approved = match gate
+                        .evaluate(&[(order.clone(), bar.close.0, bot_position)], &mut state)[0]
                     {
-                        Verdict::Allow => pending = Some(order),
+                        Verdict::Allow => Some(order),
                         Verdict::Reduce(q) => {
                             order.qty = quant::core::Quantity(q);
-                            pending = Some(order);
+                            Some(order)
                         }
                         Verdict::Reject(code) => {
                             println!("    RISK  {code} — order rejected");
+                            None
                         }
+                    };
+
+                    if let Some(order) = approved {
+                        let position_before = portfolio.position(&bar.symbol).qty;
+                        let was_flat = position_before.is_zero();
+                        // Execution price is this bar's close ± slippage.
+                        let fill = broker.submit(&order, bar.close, clock.now())?;
+                        portfolio.apply(&fill);
+                        trades += 1;
+                        fees += fill.fee.0;
+                        let after = portfolio.position(&bar.symbol).qty;
+                        // A round trip completes on a return to flat OR a sign flip;
+                        // a win is scored against the trip's ENTRY equity, marked at
+                        // the fill's execution price — mirroring the live recorder
+                        // (server/runner.rs::fold_fill_scored). Flat-only detection
+                        // would undercount trips for short-capable strategies.
+                        let flipped = !was_flat
+                            && !after.is_zero()
+                            && (after > Decimal::ZERO) != (position_before > Decimal::ZERO);
+                        let closed = !was_flat && after.is_zero();
+                        if closed || flipped {
+                            round_trips += 1;
+                            if let Some(entry) = entry_equity.take() {
+                                if portfolio.equity(|_| fill.price) > entry {
+                                    wins += 1;
+                                }
+                            }
+                        }
+                        if !after.is_zero() && (was_flat || flipped || entry_equity.is_none()) {
+                            entry_equity = Some(portfolio.equity(|_| fill.price));
+                        }
+                        fills.push(RunFill {
+                            ts: fill.ts,
+                            side: match fill.side {
+                                Side::Buy => "buy".into(),
+                                Side::Sell => "sell".into(),
+                            },
+                            qty: fill.qty.0.to_f64().unwrap_or(0.0),
+                            price: fill.price.0.to_f64().unwrap_or(0.0),
+                            fee: fill.fee.0.to_f64().unwrap_or(0.0),
+                        });
+                        println!(
+                            "    FILL  {:?} {} @ {}  fee {}",
+                            fill.side, fill.qty, fill.price, fill.fee
+                        );
                     }
                 }
             }
@@ -883,14 +898,14 @@ async fn serve(
     print_banner();
 
     use quant::data::SignalStore;
-    use quant::server::http::{serve as http_serve, AppState};
-    use quant::server::supervisor::{BotHandle, Supervisor};
-    use quant::server::SecretStore;
     use quant::plugins::ingress::signal_source::{
         ChannelSignalSource, HttpSignalSource, SignalSource, SignalSourceConfig,
         WebhookSignalSource, WebhookSignalSourceConfig, WebhookSink, WsSignalSource,
         WsSignalSourceConfig,
     };
+    use quant::server::http::{serve as http_serve, AppState};
+    use quant::server::supervisor::{BotHandle, Supervisor};
+    use quant::server::SecretStore;
     use rust_decimal::Decimal;
     use std::sync::{Arc, Mutex};
 
@@ -950,7 +965,9 @@ async fn serve(
         let (chan, tx) = ChannelSignalSource::new(cfg.name.clone(), vec![http.spec.clone()], 256);
         sources.push(Box::new(chan));
         println!("  signal {} · {} · every {}", cfg.name, cfg.url, cfg.poll);
-        tokio::spawn(quant::plugins::ingress::signal_source::http::poll_loop(http, tx));
+        tokio::spawn(quant::plugins::ingress::signal_source::http::poll_loop(
+            http, tx,
+        ));
     }
 
     // Websocket signal sources, same conf.d shape but push instead of poll: each
@@ -974,7 +991,9 @@ async fn serve(
         let (chan, tx) = ChannelSignalSource::new(cfg.name.clone(), vec![ws.spec.clone()], 256);
         sources.push(Box::new(chan));
         println!("  signal {} · {} · streaming", cfg.name, cfg.url);
-        tokio::spawn(quant::plugins::ingress::signal_source::ws::stream_loop(ws, tx));
+        tokio::spawn(quant::plugins::ingress::signal_source::ws::stream_loop(
+            ws, tx,
+        ));
     }
 
     // Webhook signal sources: values arrive by POST /signals/<name>, so there is
@@ -1357,21 +1376,22 @@ async fn backtest(
     // Same runner either way — the strategy is the only thing that varies.
     let mut compiled;
     let mut scripted;
-    let (strategy, label): (&mut dyn quant::plugins::process::strategy::Strategy, String) = match bot {
-        Some(path) => {
-            let source = std::fs::read_to_string(path)?;
-            let name = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "bot".into());
-            scripted = quant::script::RhaiBot::compile(name.clone(), &source)?;
-            (&mut scripted, format!("{name}.rhai"))
-        }
-        None => {
-            compiled = SmaCross::new(fast, slow);
-            (&mut compiled, format!("sma_cross({fast},{slow})"))
-        }
-    };
+    let (strategy, label): (&mut dyn quant::plugins::process::strategy::Strategy, String) =
+        match bot {
+            Some(path) => {
+                let source = std::fs::read_to_string(path)?;
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "bot".into());
+                scripted = quant::script::RhaiBot::compile(name.clone(), &source)?;
+                (&mut scripted, format!("{name}.rhai"))
+            }
+            None => {
+                compiled = SmaCross::new(fast, slow);
+                (&mut compiled, format!("sma_cross({fast},{slow})"))
+            }
+        };
 
     let started = std::time::Instant::now();
     let result = run_backtest(&bars, strategy, &config)?;

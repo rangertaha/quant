@@ -68,11 +68,15 @@ pub trait Broker: Send {
     fn submit(&mut self, order: &Order, reference: Price, ts: DateTime<Utc>) -> Result<Fill>;
 }
 
-/// Fills at the next bar's open, plus slippage and fees.
+/// Fills at the caller-supplied reference price, plus slippage and fees.
 ///
-/// Filling at the *current* bar's close would be lookahead — you decided using
-/// that price and then claim to have traded at it. The next open is the first
-/// price genuinely available after the decision.
+/// The reference each runner passes encodes its fill-timing model. The
+/// **backtest** passes the *next* bar's open: filling at the current bar's
+/// close in historical replay would be lookahead — you decided using that
+/// price and then claim to have traded at it. The **paper and live** runners
+/// pass the just-closed bar's *close*: in real time the decision and the fill
+/// are contemporaneous, so acting at ~that price is not lookahead. See
+/// docs/concepts/architecture/parity.md for the cross-mode consequences.
 #[derive(Debug, Default)]
 pub struct SimulatedBroker {
     pub config: FillConfig,

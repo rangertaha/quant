@@ -29,6 +29,25 @@ DryRunBroker  { inner: Box<dyn Broker> }   // logs and acks, never sends
 The difference stays exactly "clock + broker," and the multiplier is recorded
 in `meta.json` so `quant compare` refuses a mismatch.
 
+### Fill timing by mode
+
+All three modes share one slippage/fee model (`FillConfig`), but the *reference
+price* a fill is computed against follows the mode's time-domain:
+
+| Mode | Reference price | Why |
+|---|---|---|
+| Backtest | **next** bar's open | In historical replay, filling at the close you decided on is lookahead; the next open is the first price genuinely available after the decision. |
+| Paper / Live | **same** bar's close | In real time the decision and the fill are contemporaneous — you act on the just-closed bar at ~its price. There is no future bar to defer to. |
+
+The consequence is deliberate and measured, not hidden: `quant compare` between
+a backtest and a paper/live run of the same strategy reports the close→next-open
+move as slippage. `verify-parity` byte-diffs the *decision* sequence, which does
+not depend on fill prices directly — but a bot that branches on
+`ctx.position()` or equity sees state that updates a bar earlier in real time
+than in replay, and `verify-parity` surfaces exactly that divergence (see
+below). "Same code, same decisions" stays a checked property; the fill-timing
+difference stays a *priced* one.
+
 ### Bar construction is the same code in all modes
 
 An earlier draft had backtest reading pre-aggregated Parquet bars while
