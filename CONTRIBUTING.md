@@ -78,4 +78,4 @@ check that compares docs to `src/` is open, welcome work.
 
 ## License
 
-Contributions are dual-licensed under MIT OR Apache-2.0, matching the project.
+Contributions are licensed under GPL-3.0-or-later, matching the project.

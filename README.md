@@ -225,4 +225,4 @@ unused in the database, and every strategy order bypassed the risk engine.
 
 ## License
 
-MIT OR Apache-2.0.
+GPL-3.0-or-later — see [LICENSE](LICENSE).
