@@ -92,25 +92,50 @@ impl Default for NotifierConfig {
     }
 }
 
-/// The backend for the durable event store (`state.db`). `sqlite` is the default
+/// The durable event store (`state.db`). Off by default: `serve`/`paper` persist
+/// via `RunStore`, and `enabled = true` additionally opens this append-only event
+/// log, replays + integrity-verifies it on boot, and records the money path
+/// (orders submitted/filled/rejected) forward. `sqlite` is the default backend
 /// and needs no services; `postgres` requires the `postgres` build feature and a
-/// reachable server, and is selected here at runtime — mirroring `[storage]`.
+/// reachable server, selected here at runtime — mirroring `[storage]`.
+///
+/// TOML: `[state]` with `enabled = true`, `backend = "sqlite"|"postgres"`, and
+/// the backend's own field (`path` / `url`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
 pub enum StateConfig {
     /// Single-file SQLite. `path` defaults to `<data_dir>/state.db` when omitted.
     Sqlite {
         #[serde(default)]
+        enabled: bool,
+        #[serde(default)]
         path: Option<PathBuf>,
     },
     /// PostgreSQL (requires the `postgres` feature). Credentials live in the URL
     /// or the server's own auth — never elsewhere in this file.
-    Postgres { url: String },
+    Postgres {
+        #[serde(default)]
+        enabled: bool,
+        url: String,
+    },
 }
 
 impl Default for StateConfig {
     fn default() -> Self {
-        StateConfig::Sqlite { path: None }
+        StateConfig::Sqlite {
+            enabled: false,
+            path: None,
+        }
+    }
+}
+
+impl StateConfig {
+    /// Whether the event store should be wired into the live path. When false
+    /// (the default), the backend selection is inert — nothing opens `state.db`.
+    pub fn enabled(&self) -> bool {
+        match self {
+            StateConfig::Sqlite { enabled, .. } | StateConfig::Postgres { enabled, .. } => *enabled,
+        }
     }
 }
 
@@ -257,10 +282,18 @@ mod tests {
     }
 
     #[test]
-    fn state_defaults_to_sqlite() {
+    fn state_defaults_to_sqlite_and_disabled() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::load(None, dir.path()).unwrap();
-        assert!(matches!(cfg.state, StateConfig::Sqlite { path: None }));
+        assert!(matches!(
+            cfg.state,
+            StateConfig::Sqlite {
+                enabled: false,
+                path: None
+            }
+        ));
+        // Off by default — nothing opens state.db on a zero-config run.
+        assert!(!cfg.state.enabled());
     }
 
     #[test]
@@ -278,9 +311,39 @@ mod tests {
         .unwrap();
         let cfg = Config::load(Some(&f), dir.path()).unwrap();
         match cfg.state {
-            StateConfig::Postgres { url } => assert_eq!(url, "postgres://quant@db/quant"),
+            StateConfig::Postgres { url, enabled } => {
+                assert_eq!(url, "postgres://quant@db/quant");
+                assert!(
+                    !enabled,
+                    "enabled defaults to false even when a backend is set"
+                );
+            }
             other => panic!("expected Postgres, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn state_enabled_is_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("config.toml");
+        std::fs::write(
+            &f,
+            r#"
+            [state]
+            enabled = true
+            backend = "sqlite"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&f), dir.path()).unwrap();
+        assert!(cfg.state.enabled());
+        assert!(matches!(
+            cfg.state,
+            StateConfig::Sqlite {
+                enabled: true,
+                path: None
+            }
+        ));
     }
 
     #[test]

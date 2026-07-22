@@ -40,11 +40,11 @@ pub use postgres::PgEventLog;
 /// — not a panic at the first write.
 pub async fn open_event_store(cfg: &StateConfig, data_dir: &Path) -> Result<Box<dyn EventStore>> {
     match cfg {
-        StateConfig::Sqlite { path } => {
+        StateConfig::Sqlite { path, .. } => {
             let path = path.clone().unwrap_or_else(|| data_dir.join("state.db"));
             Ok(Box::new(sqlite::EventLog::open(path).await?))
         }
-        StateConfig::Postgres { url } => {
+        StateConfig::Postgres { url, .. } => {
             #[cfg(feature = "postgres")]
             {
                 Ok(Box::new(postgres::PgEventLog::connect(url).await?))
@@ -69,7 +69,10 @@ mod tests {
     #[tokio::test]
     async fn selector_opens_sqlite_at_the_default_path() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = StateConfig::Sqlite { path: None };
+        let cfg = StateConfig::Sqlite {
+            enabled: true,
+            path: None,
+        };
         // Returns a working store behind the port; default path is <data_dir>/state.db.
         let store = open_event_store(&cfg, dir.path()).await.unwrap();
         assert_eq!(store.len().await.unwrap(), 0);
@@ -81,6 +84,7 @@ mod tests {
     async fn postgres_without_the_feature_fails_clearly() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = StateConfig::Postgres {
+            enabled: true,
             url: "postgres://x@y/z".into(),
         };
         match open_event_store(&cfg, dir.path()).await {
