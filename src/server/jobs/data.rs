@@ -234,13 +234,19 @@ impl Job for BackfillJob {
         )
         .await?;
         ctx.progress(0.95, "verifying");
-        // Scope the completeness check to the REQUESTED range. `missing_ranges`
-        // (range-aware) reports only gaps still open in [from, to] after the fetch;
-        // `verify` scans the WHOLE stored series, so a pre-existing gap elsewhere
-        // (an old venue outage the caller never asked about) would make EVERY
-        // backfill of this symbol report PARTIAL even when the requested range was
-        // filled completely. `verify.bars` is still fine as the informational total.
-        let remaining = catalog.missing_ranges(venue, &symbol, tf, range).await?;
+        // Scope the completeness check to the REQUESTED range, minus the still-
+        // forming current bucket. `missing_ranges` (range-aware) reports only gaps
+        // open in the checked range after the fetch — so, unlike a whole-series
+        // `verify`, a pre-existing gap elsewhere (an old venue outage the caller
+        // never asked about) does NOT flag this backfill PARTIAL. And clamping the
+        // end past the last closed bucket (`completeness_range`) keeps the open
+        // trailing bucket of a `to = now` backfill from being reported as a gap,
+        // which would flag every caught-up run PARTIAL. `verify.bars` stays as the
+        // informational stored total.
+        let remaining = match crate::server::backfill::completeness_range(range, tf, Utc::now()) {
+            Some(check) => catalog.missing_ranges(venue, &symbol, tf, check).await?,
+            None => Vec::new(),
+        };
         let report = catalog.verify(venue, &symbol, tf).await?;
         let value = json!({
             "venue": venue.as_str(),

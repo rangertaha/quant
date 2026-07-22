@@ -46,6 +46,28 @@ pub async fn fetch_candles_resilient(
     }
 }
 
+/// The sub-range of `range` to run a *completeness* check over: the requested
+/// range, clamped to exclude the still-forming current bucket.
+///
+/// Only CLOSED bars are ever stored, so a range ending at `now` always has an
+/// open trailing bucket that a `missing_ranges` gap check would report as a
+/// fillable hole — flagging every fully-caught-up backfill-to-now as PARTIAL.
+/// Clamp the end to the last closed bucket boundary (`bucket_start(now)` is the
+/// first instant of the forming bucket = the end of the last closed one).
+/// `None` when the whole requested range lies within the forming bucket — there
+/// is nothing closed to complete, so the backfill is trivially done.
+pub fn completeness_range(
+    range: TimeRange,
+    tf: Timeframe,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<TimeRange> {
+    let closed_end = range.end.min(tf.bucket_start(now));
+    if closed_end <= range.start {
+        return None;
+    }
+    TimeRange::new(range.start, closed_end).ok()
+}
+
 /// Fetch every missing bar in `range` and persist it in resilient, resumable
 /// chunks: subdivide each missing range into [`BACKFILL_CHUNK_BARS`] windows,
 /// fetch each with [`fetch_candles_resilient`], and **write per chunk** so an
@@ -112,8 +134,33 @@ pub async fn backfill_range(
 mod tests {
     use super::*;
     use crate::core::{Error, Price, Quantity};
-    use chrono::Utc;
+    use chrono::{TimeZone, Utc};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// The completeness check must exclude the still-forming current bucket, so a
+    /// caught-up backfill-to-now is not flagged PARTIAL by its own open trailing
+    /// bucket. A range fully in a closed past is unchanged; one fully inside the
+    /// forming bucket has nothing closed to check.
+    #[test]
+    fn completeness_range_excludes_the_forming_bucket() {
+        let t = |secs: i64| Utc.timestamp_opt(secs, 0).unwrap();
+        let h = 3600i64;
+        let base = 1_704_117_600; // hour-aligned
+        let range = TimeRange::new(t(base), t(base + 10 * h)).unwrap();
+
+        // `now` inside the bucket at base+5h → clamp the check end to base+5h.
+        let got = completeness_range(range, Timeframe::H1, t(base + 5 * h + 1800)).unwrap();
+        assert_eq!(got.start, t(base));
+        assert_eq!(got.end, t(base + 5 * h), "the forming bucket is excluded");
+
+        // `now` far past the range → the whole requested range is closed; unchanged.
+        let got = completeness_range(range, Timeframe::H1, t(base + 100 * h)).unwrap();
+        assert_eq!(got.end, t(base + 10 * h));
+
+        // A range entirely within the forming bucket → nothing closed to complete.
+        let tiny = TimeRange::new(t(base + 5 * h), t(base + 5 * h + 600)).unwrap();
+        assert!(completeness_range(tiny, Timeframe::H1, t(base + 5 * h + 300)).is_none());
+    }
 
     /// A data source that fails with a retryable error the first `fail_n` calls,
     /// then returns a single bar — so a test can prove `fetch_candles_resilient`
