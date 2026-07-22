@@ -10,6 +10,15 @@
 //!    off the hot path through a bounded queue that *drops with a warning* when
 //!    full. A wedged webhook slows nothing; a trading engine does not wait on
 //!    Telegram.
+//!
+//! **NOT YET WIRED into any run mode.** The bus, dispatch, and both notifiers
+//! (log, webhook) are built and unit-tested, but nothing in `serve`/`paper`
+//! constructs a `NotificationBus` or calls `notify`, and no factory instantiates
+//! a notifier from `PluginKind::Notifier` config — so a `RISK.DAILY_LOSS_HALT`
+//! or a `LIVE.*` gate today reaches the log/tracing sink but never this alert
+//! path. Wiring it (a `--notifier` config → bus in the supervisor, fed the
+//! status codes the gate and arming gates emit) is a tracked follow-up, the same
+//! "built but not on the live path" state as the event store.
 
 pub mod webhook;
 

@@ -101,9 +101,9 @@ docs-fences: ## Every ``` fence is closed
 
 .PHONY: docs-codes
 docs-codes: ## Every referenced status code exists in the catalogue
-	@grep -ohE '`(VALIDATION|RISK|SCRIPT|JOB|VENUE|DATA|COMMAND|SECRET|PLUGIN|LIVE)\.[A-Z_]+`' \
+	@grep -ohE '`(VALIDATION|RISK|SCRIPT|JOB|VENUE|DATA|COMMAND|SECRET|PLUGIN|LIVE|INTERNAL|RUN|AUTH|STORE|STATE|COMPARE)\.[A-Z_]+`' \
 	   $(DOCS) | tr -d '`' | sort -u > /tmp/quant-used.txt; \
-	 grep -ohE '^\| `(VALIDATION|RISK|SCRIPT|JOB|VENUE|DATA|COMMAND|SECRET|PLUGIN|LIVE)\.[A-Z_]+`' \
+	 grep -ohE '^\| `(VALIDATION|RISK|SCRIPT|JOB|VENUE|DATA|COMMAND|SECRET|PLUGIN|LIVE|INTERNAL|RUN|AUTH|STORE|STATE|COMPARE)\.[A-Z_]+`' \
 	   docs/reference/status-codes.md | tr -d '|` ' | sort -u > /tmp/quant-cat.txt; \
 	 orphans=$$(comm -23 /tmp/quant-used.txt /tmp/quant-cat.txt); \
 	 if [ -n "$$orphans" ]; then \

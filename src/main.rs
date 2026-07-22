@@ -741,11 +741,17 @@ async fn paper(
                 })
             })
             .collect();
-        std::fs::write(
-            path,
-            serde_json::to_string(&json).map_err(|e| Error::Other(e.into()))?,
-        )?;
-        println!("  recorded {} ticks -> {}", ticks.len(), path.display());
+        // The tick recording is a SECONDARY artifact (it feeds `verify-parity`).
+        // Warn on failure rather than abort — like the reconcile and run-artifact
+        // writes below — so a mistyped `--record` path (e.g. a missing parent
+        // dir) does not discard the completed session's primary run artifact.
+        match serde_json::to_string(&json)
+            .map_err(|e| Error::Other(e.into()))
+            .and_then(|s| std::fs::write(path, s).map_err(Error::from))
+        {
+            Ok(()) => println!("  recorded {} ticks -> {}", ticks.len(), path.display()),
+            Err(e) => eprintln!("  ⚠  could not write --record file {}: {e}", path.display()),
+        }
     }
 
     let last_price = ticks
