@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enforce the TIERED coverage policy from docs/ops/testing.md.
+# Enforce the TIERED coverage policy from docs/operate/testing.md.
 #
 # `cargo llvm-cov`'s own --fail-under flags are a single workspace-wide number;
 # our policy is per-module (money paths 100%, network adapters 85%, …). So we
@@ -8,7 +8,7 @@
 # is under, which a flat gate cannot tell you.
 set -euo pipefail
 
-# Tier thresholds — "min_lines min_regions" — mirroring docs/ops/testing.md.
+# Tier thresholds — "min_lines min_regions" — mirroring docs/operate/testing.md.
 tier() {
   case "$1" in
     core)     echo "100 100" ;;  # domain types + status catalogue
@@ -67,7 +67,7 @@ for dir in $(printf '%s\n' "${!LT[@]}" | sort); do
 done
 
 if [ "$fail" -ne 0 ]; then
-  echo "coverage-check: FAIL — module(s) below their tier (see docs/ops/testing.md)"
+  echo "coverage-check: FAIL — module(s) below their tier (see docs/operate/testing.md)"
   exit 1
 fi
 echo "coverage: every module meets its tier"

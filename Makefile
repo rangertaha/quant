@@ -66,7 +66,7 @@ coverage: ## Coverage report (HTML, opens locally)
 	$(CARGO) llvm-cov --workspace --html --open
 
 .PHONY: coverage-check
-coverage-check: ## Enforce the per-module tiered coverage policy (docs/ops/testing.md)
+coverage-check: ## Enforce the per-module tiered coverage policy (docs/operate/testing.md)
 	@CARGO="$(CARGO)" bash scripts/coverage-check.sh
 
 .PHONY: mutants
