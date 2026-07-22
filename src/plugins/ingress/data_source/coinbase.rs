@@ -91,14 +91,19 @@ impl Coinbase {
 
         // Each row is [time, low, high, open, close, volume].
         // `time` is the bucket START — see Bar's docs for why that matters.
-        let rows: Vec<[f64; 6]> = resp
+        // Parse the page as an array of raw values, then convert each row
+        // independently: a single structurally-bad row (wrong arity, or a null
+        // field) is DROPPED, not fatal — matching binance/kraken/massive, which
+        // keep the good rows in a page rather than aborting the whole backfill on
+        // one malformed entry.
+        let rows: Vec<serde_json::Value> = resp
             .json()
             .await
             .map_err(|e| Error::VenueUnavailable(format!("malformed candle JSON: {e}")))?;
 
         Ok(rows
             .iter()
-            .filter_map(|row| row_to_bar(symbol, tf, row))
+            .filter_map(|row| row_to_bar(symbol, tf, &parse_candle_row(row)?))
             .collect())
     }
 }
@@ -176,6 +181,19 @@ fn candle_pages(range: TimeRange, tf: Timeframe) -> Vec<(DateTime<Utc>, DateTime
     pages
 }
 
+/// Parse one raw candle row into `[time, low, high, open, close, volume]`,
+/// returning `None` for a structurally-bad row — wrong arity, or a null /
+/// non-numeric field — so a single bad entry is dropped rather than aborting the
+/// whole page (the same drop-not-abort contract binance/kraken/massive follow).
+fn parse_candle_row(row: &serde_json::Value) -> Option<[f64; 6]> {
+    let nums: Vec<f64> = row
+        .as_array()?
+        .iter()
+        .map(|v| v.as_f64())
+        .collect::<Option<_>>()?;
+    nums.try_into().ok()
+}
+
 /// Convert one Coinbase row into a [`Bar`], or `None` if malformed.
 fn row_to_bar(symbol: &Symbol, tf: Timeframe, row: &[f64; 6]) -> Option<Bar> {
     let [time, low, high, open, close, volume] = *row;
@@ -205,6 +223,34 @@ mod tests {
 
     fn sym() -> Symbol {
         Symbol::new("BTC-USD").unwrap()
+    }
+
+    #[test]
+    fn a_structurally_bad_row_is_dropped_not_fatal() {
+        use serde_json::json;
+        // A well-formed row parses; a short row, an over-long row, a null field,
+        // and a non-numeric field each parse to None (dropped) rather than
+        // aborting — so one bad entry in a page never loses the good rows.
+        assert!(
+            parse_candle_row(&json!([1_704_117_600, 90.0, 110.0, 100.0, 105.0, 3.5])).is_some()
+        );
+        assert!(
+            parse_candle_row(&json!([1, 2, 3, 4, 5])).is_none(),
+            "wrong arity (short)"
+        );
+        assert!(
+            parse_candle_row(&json!([1, 2, 3, 4, 5, 6, 7])).is_none(),
+            "wrong arity (long)"
+        );
+        assert!(
+            parse_candle_row(&json!([1, 2, 3, 4, null, 6])).is_none(),
+            "null field"
+        );
+        assert!(
+            parse_candle_row(&json!([1, 2, 3, 4, "x", 6])).is_none(),
+            "non-numeric field"
+        );
+        assert!(parse_candle_row(&json!({})).is_none(), "not an array");
     }
 
     #[test]
