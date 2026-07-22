@@ -31,7 +31,7 @@ to its components.
 
 | Block | What it does | Zoom | Reference |
 |---|---|---|---|
-| **API** | one façade over every stage — REST · Sockets · NATS | [00](diagrams/00-architecture.svg) | [interfaces/api](interfaces/api/) |
+| **API** | one façade over every stage — REST · Sockets | [00](diagrams/00-architecture.svg) | [interfaces/api](interfaces/api/) |
 | **Ingress** | feeds in — `DataSource` / `SignalSource` adapters → bars, quotes, books, signals | [08](diagrams/08-ingress.svg) | **[ingress components](concepts/architecture/ingress.md)** · [market-data-levels](planning/market-data-levels.md) |
 | **Process** | the decision pipeline — bots → allocator → sizer → risk | [16](diagrams/16-process-pipeline.svg) | **[process components](concepts/architecture/process.md)** |
 | **Egress** | orders/alerts out — `Broker` / `Notifier` ports; fills return | [17](diagrams/17-broker-port.svg) | **[egress components](concepts/architecture/egress.md)** |

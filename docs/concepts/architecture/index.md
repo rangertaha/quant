@@ -36,9 +36,9 @@ layers, state, plugins, source tree) is in [diagrams/](../../diagrams/index.md).
 
 The top-level topology: an **API façade** over a three-stage pipeline —
 **Input → Process → Output** — backed by a shared **Database** and **Secrets**
-store. Input and Output each speak multiple transports (REST, sockets, NATS);
-the API fronts all three stages so a client (the desktop app, the CLI) sees one
-surface. The [core/plugin view below](#the-shape) zooms into *Process*.
+store. Input and Output each speak multiple transports (REST, sockets); the API
+fronts all three stages so a client (the desktop app, the CLI) sees one surface.
+The [core/plugin view below](#the-shape) zooms into *Process*.
 
 ```mermaid
 %%{init: {'flowchart': {'htmlLabels': true, 'curve': 'linear', 'nodeSpacing': 50, 'rankSpacing': 55}}}%%
@@ -46,13 +46,13 @@ flowchart TB
     feeds(["▶ feeds / commands"])
     sinks(["market · subscribers ▶"])
 
-    API["<b>API</b> — one façade<br/>REST · Sockets · NATS"]
+    API["<b>API</b> — one façade<br/>REST · Sockets"]
 
     subgraph pipe["pipeline"]
         direction LR
-        IN["<b>Input</b><br/>Sockets · REST · NATS"]
+        IN["<b>Input</b><br/>Sockets · REST"]
         PROC["<b>Process</b><br/>Trading · engine · bots · runner"]
-        OUT["<b>Output</b><br/>NATS · Alerts · Brokers"]
+        OUT["<b>Output</b><br/>Alerts · Brokers"]
         IN --> PROC
         PROC <--> OUT
     end
@@ -74,8 +74,8 @@ flowchart TB
 
 > **Status: partly built.** The API (`src/server/http.rs`, REST), Process
 > (`src/engine/`, bots, runner), Database (`src/store/` catalog) and Secrets
-> (`src/server/secrets.rs`) exist. **NATS** on Input/Output and a first-class
-> **Alerts** output are backlog — see the parity roadmap's backend phases.
+> (`src/server/secrets.rs`) exist. A first-class **Alerts** output is backlog —
+> see the parity roadmap's backend phases.
 
 ## The shape
 

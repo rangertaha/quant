@@ -45,7 +45,7 @@
 
   <!-- API façade -->
   <rect class="api" x="40" y="120" width="920" height="40" rx="9"/>
-  <text class="name" x="500" y="145" text-anchor="middle">API — one façade over every stage · REST · Sockets · NATS</text>
+  <text class="name" x="500" y="145" text-anchor="middle">API — one façade over every stage · REST · Sockets</text>
 
   <!-- Pipeline band -->
   <rect class="band" x="40" y="196" width="920" height="112" rx="10"/>
