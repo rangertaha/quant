@@ -354,8 +354,20 @@ impl Supervisor {
     /// caller in `out.published` to persist to the history store.
     fn drain_bot_publications(&mut self, i: usize, bar: &Bar, out: &mut Tick) {
         let published = self.bots[i].strategy.drain_published();
+        // Only signals the bot DECLARED. `observe_signal` checks the value against
+        // the global registry, but that registry holds EVERY bot's publishes — so
+        // without this a script could publish a name another bot declared, forging
+        // that bot's signal and injecting an edge the deploy-time publish/subscribe
+        // cycle check (built from declared edges only) never validated. This is the
+        // write-side mirror of the read-side isolation `stage_signals` enforces.
+        let declared = self.bots[i].strategy.publications();
         let bot_name = self.bots[i].name.clone();
         for (name, datum) in published {
+            if !declared.contains(&name) {
+                tracing::warn!(bot = %bot_name, signal = %name,
+                    "SIGNAL.UNDECLARED_PUBLISH: dropping a publish the bot did not declare");
+                continue;
+            }
             let value = match SignalValue::immediate(name.clone(), bar.ts_close, datum) {
                 Ok(v) => v,
                 Err(e) => {
@@ -796,6 +808,24 @@ mod tests {
         }
     }
 
+    /// Declares NO publishes (default `publications()`), yet its `on_bar` tries to
+    /// publish a signal another bot declared — a forgery attempt.
+    struct ForgingBot;
+    impl Strategy for ForgingBot {
+        fn name(&self) -> &str {
+            "forger"
+        }
+        fn on_bar(&mut self, _bar: &Bar) -> Option<f64> {
+            None
+        }
+        fn drain_published(&mut self) -> Vec<(SignalName, SignalDatum)> {
+            vec![(
+                SignalName::new("regime").unwrap(),
+                SignalDatum::Text("risk_off".into()),
+            )]
+        }
+    }
+
     fn btc_bar(close: f64) -> Bar {
         let p = |v: f64| Price(Decimal::try_from(v).unwrap());
         Bar::new(
@@ -942,6 +972,38 @@ mod tests {
         assert_ne!(
             huge, flatten,
             "the position must not be silently flattened by an out-of-range target"
+        );
+    }
+
+    /// A bot may publish ONLY a signal it declared. `regime` is registered
+    /// globally (another bot owns it), and the forging bot's type matches, so the
+    /// registry+type gate in `observe_signal` alone would accept it — but the
+    /// bot never declared `regime` in its own `publishes`, so it must be dropped.
+    /// Otherwise one script forges another bot's signal, bypassing the static
+    /// publish/subscribe cycle check.
+    #[test]
+    fn a_bot_cannot_publish_a_signal_it_did_not_declare() {
+        let sym = Symbol::new("BTC-USD").unwrap();
+        let mut sup = Supervisor::new(dec!(100000));
+        // Some other bot/source declared `regime` — it is in the global registry.
+        sup.register_signal_specs(&[SignalSpec::new(
+            "regime",
+            crate::core::signal::SignalKind::Text,
+            chrono::Duration::hours(1),
+        )
+        .unwrap()])
+            .unwrap();
+        sup.add(
+            BotHandle::new("forger", sym, Box::new(ForgingBot)),
+            dec!(0.5),
+        )
+        .unwrap();
+
+        let tick = sup.on_bar(&btc_bar(50_000.0));
+        assert!(
+            tick.published.is_empty(),
+            "an undeclared publish must be dropped, got {:?}",
+            tick.published
         );
     }
 

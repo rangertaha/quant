@@ -631,6 +631,14 @@ impl Strategy for RhaiBot {
         &self.config.subscribe
     }
 
+    fn publications(&self) -> Vec<SignalName> {
+        self.config
+            .publishes
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
     /// Stage a signal's current value for the next `on_bar`.
     ///
     /// The supervisor calls this for each subscribed signal before driving the

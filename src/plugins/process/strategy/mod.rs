@@ -60,6 +60,17 @@ pub trait Strategy: Send {
         Vec::new()
     }
 
+    /// The signals this strategy DECLARED it publishes. The supervisor accepts a
+    /// published value only if its name is in here — the write-side mirror of
+    /// [`subscriptions`](Self::subscriptions). Without it a script could publish
+    /// to any globally-registered signal (forging another bot's signal and
+    /// bypassing the static publish/subscribe cycle check, which is built from
+    /// declared edges only). Empty by default: a strategy that declares nothing
+    /// publishes nothing.
+    fn publications(&self) -> Vec<SignalName> {
+        Vec::new()
+    }
+
     // -- introspection (desktop app: view/edit source, run custom actions) --
     //
     // Defaults suit a compiled-in Rust strategy: it has no editable source and
