@@ -50,6 +50,49 @@ pub struct Config {
     pub observability: ObservabilityConfig,
     pub notifier: NotifierConfig,
     pub routing: RoutingConfig,
+    pub influxdb: InfluxDbConfig,
+}
+
+/// InfluxDB v2 connection, shared by the egress telemetry sink and the ingress
+/// query client. Off by default. When `enabled`, `serve` mirrors live telemetry
+/// (account numbers, orders, money-path metrics) into the `bucket`. The write /
+/// query token is read by name from `QUANT_INFLUXDB_TOKEN` — NEVER from this
+/// file, which is safe to paste into an issue.
+///
+/// TOML: `[influxdb]` with `enabled = true`, `url`, `org`, `bucket`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InfluxDbConfig {
+    /// Enable the egress telemetry export in `serve`.
+    pub enabled: bool,
+    /// Server root, e.g. `http://localhost:8086`.
+    pub url: String,
+    /// The v2 organization.
+    pub org: String,
+    /// The bucket telemetry is written to (and the default ingress query bucket).
+    pub bucket: String,
+}
+
+impl Default for InfluxDbConfig {
+    fn default() -> Self {
+        InfluxDbConfig {
+            enabled: false,
+            url: "http://localhost:8086".into(),
+            org: String::new(),
+            bucket: "quant".into(),
+        }
+    }
+}
+
+impl InfluxDbConfig {
+    /// The write/query token, read by name from the environment (never stored in
+    /// config). `None` when unset — the caller then keeps telemetry disabled
+    /// rather than authenticating with an empty token.
+    pub fn token() -> Option<String> {
+        std::env::var("QUANT_INFLUXDB_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty())
+    }
 }
 
 /// Order-routing / venue load-balancing. Empty by default: every order goes to
@@ -460,6 +503,37 @@ mod tests {
         // Policy defaults to round-robin when omitted.
         assert_eq!(cfg.routing.route[1].policy, "round-robin");
         assert_eq!(cfg.routing.weights.get("coinbase"), Some(&3));
+    }
+
+    #[test]
+    fn influxdb_defaults_to_disabled_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load(None, dir.path()).unwrap();
+        assert!(!cfg.influxdb.enabled);
+        assert_eq!(cfg.influxdb.url, "http://localhost:8086");
+        assert_eq!(cfg.influxdb.bucket, "quant");
+    }
+
+    #[test]
+    fn parses_an_influxdb_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("config.toml");
+        std::fs::write(
+            &f,
+            r#"
+            [influxdb]
+            enabled = true
+            url = "http://influx:8086"
+            org = "acme"
+            bucket = "trading"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&f), dir.path()).unwrap();
+        assert!(cfg.influxdb.enabled);
+        assert_eq!(cfg.influxdb.url, "http://influx:8086");
+        assert_eq!(cfg.influxdb.org, "acme");
+        assert_eq!(cfg.influxdb.bucket, "trading");
     }
 
     #[test]
