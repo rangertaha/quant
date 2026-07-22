@@ -378,25 +378,39 @@ impl Job for SweepJob {
         }
 
         let total = combos.len();
-        let mut rows = Vec::with_capacity(total);
-        for (i, (fast, slow)) in combos.iter().enumerate() {
-            ctx.progress(
-                i as f64 / total as f64,
-                format!("evaluating {} of {total}: sma_cross({fast},{slow})", i + 1),
-            );
-            let mut strat = make_sma(*fast, *slow)?;
-            let result = run_backtest(&bars, &mut strat, &config)?;
-            let m = &result.metrics;
-            rows.push(json!({
-                "fast": fast,
-                "slow": slow,
-                "sharpe": m.sharpe,
-                "total_return": m.total_return,
-                "max_drawdown": m.max_drawdown,
-                "trades": m.trades,
-                "ending_equity": m.ending_equity,
-            }));
-        }
+        // The combos are INDEPENDENT — each runs its own strategy over the same
+        // shared, read-only `bars`/`config` — so the grid search is embarrassingly
+        // parallel. Run it with rayon inside `spawn_blocking`, so the CPU-bound
+        // sweep uses every core WITHOUT blocking the async runtime that serves
+        // other requests. `par_iter().collect()` preserves combo order (results are
+        // deterministic per combo), so the ranking below is unaffected.
+        let ctx_sweep = ctx.clone();
+        let mut rows: Vec<Value> = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+            use rayon::prelude::*;
+            let done = std::sync::atomic::AtomicUsize::new(0);
+            combos
+                .par_iter()
+                .map(|&(fast, slow)| {
+                    let mut strat = make_sma(fast, slow)?;
+                    let result = run_backtest(&bars, &mut strat, &config)?;
+                    let m = &result.metrics;
+                    let row = json!({
+                        "fast": fast,
+                        "slow": slow,
+                        "sharpe": m.sharpe,
+                        "total_return": m.total_return,
+                        "max_drawdown": m.max_drawdown,
+                        "trades": m.trades,
+                        "ending_equity": m.ending_equity,
+                    });
+                    let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    ctx_sweep.progress(n as f64 / total as f64, format!("evaluated {n}/{total}"));
+                    Ok(row)
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("JOB.SWEEP_PANICKED: {e}")))??;
 
         // Rank by Sharpe, best first. A NaN Sharpe (a run that never traded)
         // sorts last rather than poisoning the comparison.
@@ -1137,6 +1151,38 @@ mod tests {
             "results must be sorted by Sharpe descending: {sharpes:?}"
         );
         assert_eq!(result["best"], rows[0]);
+    }
+
+    /// The sweep runs the combos in PARALLEL (rayon), so it must stay
+    /// deterministic: two runs of the same grid produce byte-identical, identically
+    /// ordered results — `par_iter().collect()` preserves combo order and each
+    /// backtest is pure over the shared bars, so parallelism cannot reorder or
+    /// perturb the ranking.
+    #[tokio::test]
+    async fn sweep_is_deterministic_across_parallel_runs() {
+        let params = json!({ "symbol": "BTC-USD", "fast": [3, 5, 8], "slow": [13, 21, 34] });
+        let run_once = || async {
+            let (dir, _) = seeded_catalog().await;
+            let jobs = Jobs::new();
+            let job = build_job(
+                "sweep",
+                dir.path().to_path_buf(),
+                Storage::local(dir.path()).unwrap(),
+            )
+            .unwrap();
+            let id = jobs.submit(job, params.clone(), "det");
+            let rec = wait(&jobs, &id).await;
+            assert_eq!(rec.state, JobState::Succeeded);
+            rec.result.unwrap()
+        };
+        let a = run_once().await;
+        let b = run_once().await;
+        assert_eq!(
+            a["results"], b["results"],
+            "the parallel sweep must be deterministic across runs"
+        );
+        // And it evaluated every valid pair (all 9 have fast < slow).
+        assert_eq!(a["evaluated"], 9);
     }
 
     /// A grid whose every pair has `fast >= slow` has nothing to evaluate.

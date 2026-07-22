@@ -15,6 +15,9 @@ thiserror = "2"
 
 # --- async runtime & HTTP ---
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+# Data-parallelism for the sweep grid search — each (fast, slow) combo is an
+# independent backtest over the same shared bars, so `par_iter` is near-linear.
+rayon = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 # A network-backed port is genuinely async; `async fn` in traits is not yet
 # dyn-compatible, and the engine selects a data source by venue at runtime.

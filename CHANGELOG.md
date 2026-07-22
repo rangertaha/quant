@@ -8,6 +8,13 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The sweep grid search now runs in parallel** (`rayon`). Each `(fast, slow)`
+  combo is an independent backtest over the same shared, read-only bars, so the
+  grid is embarrassingly parallel — it now uses every core (near-linear speedup)
+  via `par_iter` inside a `spawn_blocking`, so the CPU-bound sweep does not block
+  the async runtime serving other requests. Deterministic: `collect` preserves
+  combo order and each backtest is pure, so the Sharpe ranking is byte-identical
+  across runs.
 - **Paper trading now fills at the just-closed bar's close**, matching the
   live/server recorder, instead of deferring to the next bar's open. The backtest
   deliberately keeps next-open fills (no look-ahead in historical replay); the
