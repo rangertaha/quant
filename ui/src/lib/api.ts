@@ -23,6 +23,13 @@ const runningInTauri = (): boolean =>
 const doFetch: typeof fetch = ((input, init) =>
   runningInTauri() ? tauriFetch(input, init) : window.fetch(input, init)) as typeof fetch
 
+// No request in this file previously had any deadline — a genuinely dead
+// connection (accepted then silent, not a fast-failing refusal) hung the
+// awaiting promise forever, with no way for a panel to recover short of
+// navigating away. SSE (useEventStream.ts) is a separate, deliberately
+// long-lived connection and doesn't go through this client.
+const REQUEST_TIMEOUT_MS = 20_000
+
 export class ApiError extends Error {
   status: number
   code: string
@@ -167,18 +174,31 @@ export class QuantClient {
       headers['Authorization'] = `Bearer ${this.conn.token}`
     }
 
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+
     let res: Response
     try {
       res = await doFetch(this.url(path, opts.query), {
         method: opts.method ?? 'GET',
         headers,
         body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        signal: controller.signal,
       })
     } catch (e) {
+      if (controller.signal.aborted) {
+        throw new ApiError(0, 'TIMEOUT', `No response from ${this.conn.baseUrl} within ${REQUEST_TIMEOUT_MS}ms`)
+      }
       throw new ApiError(0, 'NETWORK', `Cannot reach ${this.conn.baseUrl}: ${String(e)}`)
+    } finally {
+      clearTimeout(timer)
     }
 
     const text = await res.text()
+    // `data` is `undefined` on a 200 with an empty body (e.g. a 204-shaped
+    // response) — list/object-returning wrapper methods below destructure via
+    // `r?.field ?? []`, not `r.field`, so an empty success body degrades to an
+    // empty list instead of throwing a raw TypeError before `??` can run.
     const data = text ? safeJson(text) : undefined
 
     if (!res.ok) {
@@ -216,7 +236,7 @@ export class QuantClient {
     const r = await this.request<{ symbols: SymbolEntry[] }>('/symbols', {
       query: { venue },
     })
-    return r.symbols ?? []
+    return r?.symbols ?? []
   }
 
   /**
@@ -228,18 +248,18 @@ export class QuantClient {
     const r = await this.request<{ results: SymbolEntry[] }>('/search', {
       query: { query, venue },
     })
-    return r.results ?? []
+    return r?.results ?? []
   }
 
   async runs(): Promise<Run[]> {
     const r = await this.request<{ runs: Run[] }>('/runs')
-    return r.runs ?? []
+    return r?.runs ?? []
   }
 
   /** The indicator kinds the engine can compute (parity source for the chart). */
   async indicators(): Promise<string[]> {
     const r = await this.request<{ indicators: { kind: string }[] }>('/indicators')
-    return (r.indicators ?? []).map((i) => i.kind)
+    return (r?.indicators ?? []).map((i) => i.kind)
   }
 
   /**
@@ -261,7 +281,7 @@ export class QuantClient {
       `/indicators/${encodeURIComponent(kind)}`,
       { query: { symbol, tf, venue, period: String(period), from, to } },
     )
-    return r.points ?? []
+    return r?.points ?? []
   }
 
   async run(id: string): Promise<Run> {
@@ -275,7 +295,7 @@ export class QuantClient {
    */
   async alerts(): Promise<AlertDef[]> {
     const r = await this.request<{ alerts: AlertDef[] }>('/alerts')
-    return r.alerts ?? []
+    return r?.alerts ?? []
   }
 
   // --- authenticated ---
@@ -286,7 +306,7 @@ export class QuantClient {
 
   async bots(): Promise<Bot[]> {
     const r = await this.request<{ bots: Bot[] }>('/bots', { auth: true })
-    return r.bots ?? []
+    return r?.bots ?? []
   }
 
   /**
@@ -301,7 +321,7 @@ export class QuantClient {
    */
   async brokers(): Promise<BrokerInfo[]> {
     const r = await this.request<{ brokers: BrokerInfo[] }>('/brokers', { auth: true })
-    return r.brokers ?? []
+    return r?.brokers ?? []
   }
 
   async command(cmd: Command): Promise<unknown> {
@@ -317,7 +337,7 @@ export class QuantClient {
       `/bots/${encodeURIComponent(name)}/actions`,
       { auth: true },
     )
-    return r.actions ?? []
+    return r?.actions ?? []
   }
 
   /**
@@ -351,7 +371,7 @@ export class QuantClient {
 
   async jobs(): Promise<unknown[]> {
     const r = await this.request<{ jobs: unknown[] }>('/jobs', { auth: true })
-    return r.jobs ?? []
+    return r?.jobs ?? []
   }
 
   async submitJob(body: Record<string, unknown>): Promise<{ id: string; state: string }> {
@@ -362,7 +382,7 @@ export class QuantClient {
 
   async secrets(): Promise<SecretInfo[]> {
     const r = await this.request<{ secrets: SecretInfo[] }>('/secrets', { auth: true })
-    return r.secrets ?? []
+    return r?.secrets ?? []
   }
 
   async setSecret(name: string, value: string): Promise<{ name: string; fingerprint: string }> {
@@ -399,7 +419,7 @@ export class QuantClient {
 
   async plugins(): Promise<PluginInfo[]> {
     const r = await this.request<{ plugins: PluginInfo[] }>('/plugins', { auth: true })
-    return r.plugins ?? []
+    return r?.plugins ?? []
   }
 
   async setPluginConfig(name: string, update: PluginConfigUpdate): Promise<unknown> {

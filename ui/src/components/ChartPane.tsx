@@ -45,7 +45,16 @@ export function ChartPane({
 }: Props) {
   const [hover, setHover] = useState<Crosshair>()
   const from = useMemo(() => rangeToFrom(pane.range), [pane.range])
+  // `client` in the dep array forces an immediate re-poll when the connection
+  // changes (App.tsx rebuilds `client` via useMemo on `connection`) — without
+  // it, this pane's fetcher closure still picks up the new client (usePolling
+  // always calls the latest fetcher), but only on the NEXT scheduled tick, up
+  // to 15s later, so a secondary pane could keep hitting the old
+  // server/account for a visible stretch after the active pane already
+  // switched. Mirrors the active pane's own poll (App.tsx keys on
+  // `connection.baseUrl`).
   const bars = usePolling(() => client.bars(pane.symbol, pane.timeframe, pane.venue, from), 15_000, [
+    client,
     pane.symbol,
     pane.timeframe,
     pane.venue,
