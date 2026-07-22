@@ -153,6 +153,32 @@ export default function App() {
   // Bar replay: a cursor into the loaded bars. null = off. When on, the chart
   // and legend see only bars up to `i`, and `playing` advances it on a timer.
   const [replay, setReplay] = useState<{ i: number; playing: boolean; speed: number } | null>(null)
+  // `replay.i` is a raw index into the CURRENT symbol/timeframe/venue/range's
+  // `allBars` — it was only reset on pane/layout switches, not on a plain
+  // symbol/timeframe/venue/range change from the toolbar/watchlist/command
+  // palette/range bar. Switching series mid-replay left the cursor pointing
+  // into whatever `allBars` became for the new series (silently showing an
+  // arbitrary stale-index prefix, not a crash, but definitely not "replay").
+  // Every direct setter for those four is replaced below with a wrapper that
+  // also drops replay — `loadPane`'s own internal calls stay raw since its
+  // callers (activatePane/openLayoutDoc/importLayoutIntoWorkspace) already
+  // reset replay themselves before calling it.
+  const changeSymbol = (s: string) => {
+    setReplay(null)
+    setSymbol(s)
+  }
+  const changeTimeframe = (t: Timeframe) => {
+    setReplay(null)
+    setTimeframe(t)
+  }
+  const changeVenue = (v: Venue) => {
+    setReplay(null)
+    setVenue(v)
+  }
+  const changeRange = (r: Range) => {
+    setReplay(null)
+    setRange(r)
+  }
   // Go-to-date target (unix seconds); the chart scrolls to it when it changes.
   const [goToTime, setGoToTime] = useState<number | null>(null)
   const goToDate = (d: string) => setGoToTime(Math.floor(new Date(`${d}T00:00:00Z`).getTime() / 1000))
@@ -451,9 +477,15 @@ export default function App() {
   const setSymDrawings = (d: Drawing[]) => commitDrawings({ ...drawingsRef.current, [symbol]: d })
 
   // The selected drawing (if any) and helpers for the floating style bar.
+  // A selection made before "lock all" was toggled survives the toggle (only
+  // NEW selections are blocked, in Chart.tsx), so every mutation path below
+  // must also check `toggles.locked` — otherwise the still-visible style bar
+  // and keyboard delete could restyle/remove a drawing the user just locked.
   const selDrawing = symDrawings.find((d) => d.id === selectedDrawing) ?? null
-  const patchDrawing = (patch: Partial<Drawing>) =>
+  const patchDrawing = (patch: Partial<Drawing>) => {
+    if (toggles.locked) return
     setSymDrawings(symDrawings.map((d) => (d.id === selectedDrawing ? { ...d, ...patch } : d)))
+  }
   // Continuous edits (the native color picker fires onChange per drag step):
   // ONE undo snapshot per gesture, pushed lazily on the FIRST live change —
   // not on pointerdown, which would add a no-op history entry every time the
@@ -464,6 +496,7 @@ export default function App() {
     gestureArmedRef.current = true
   }
   const patchDrawingLive = (patch: Partial<Drawing>) => {
+    if (toggles.locked) return
     if (gestureArmedRef.current) {
       gestureArmedRef.current = false
       pastRef.current.push(drawingsRef.current)
@@ -479,15 +512,26 @@ export default function App() {
   // drop it, or returning to the old symbol resurrects a stale style bar.
   useEffect(() => setSelectedDrawing(null), [symbol])
   const deleteSelected = () => {
+    if (toggles.locked) return
     setSymDrawings(symDrawings.filter((d) => d.id !== selectedDrawing))
     setSelectedDrawing(null)
   }
 
   // Left-rail control strip: `remove` clears the current symbol's drawings;
-  // everything else flips a sticky toggle.
+  // everything else flips a sticky toggle. Locking drops the current
+  // selection too — with it cleared, the floating style bar (which only
+  // renders while something is selected) disappears rather than sitting
+  // there inert, which was confusing on its own even once its buttons
+  // stopped doing anything.
   const onToggle = (id: ToolControlId) => {
     if (id === 'remove') setSymDrawings([])
-    else setToggles((t) => ({ ...t, [id]: !t[id as keyof DrawToggles] }))
+    else {
+      setToggles((t) => {
+        const next = { ...t, [id]: !t[id as keyof DrawToggles] }
+        if (id === 'locked' && next.locked) setSelectedDrawing(null)
+        return next
+      })
+    }
   }
 
   // Add a fresh indicator instance (shared by the menu and the command palette).
@@ -558,7 +602,7 @@ export default function App() {
 
   const addSymbol = (s: string) => {
     setWatch((w) => (w.includes(s) ? w : [...w, s]))
-    setSymbol(s)
+    changeSymbol(s)
   }
   const removeSymbol = (s: string) => setWatch((w) => w.filter((x) => x !== s))
 
@@ -595,7 +639,7 @@ export default function App() {
     runs,
     jobs,
     alerts,
-    onSelectSymbol: setSymbol,
+    onSelectSymbol: changeSymbol,
     onAddSymbol: addSymbol,
     onRemoveSymbol: removeSymbol,
     refreshAll,
@@ -605,8 +649,8 @@ export default function App() {
   // toolbar uses; the command list itself comes from commandRegistry.
   const cmdCtx: CommandContext = {
     symbols: watch,
-    onSymbol: setSymbol,
-    onTimeframe: (t) => setTimeframe(t as Timeframe),
+    onSymbol: changeSymbol,
+    onTimeframe: (t) => changeTimeframe(t as Timeframe),
     onChartType: (id) => setChartType(id as ChartType),
     onAddIndicator: addIndicator,
     onTool: (id) => setTool(id as DrawTool),
@@ -659,9 +703,9 @@ export default function App() {
         symbol={symbol}
         onOpenSearch={() => setModal('search')}
         timeframe={timeframe}
-        onTimeframe={setTimeframe}
+        onTimeframe={changeTimeframe}
         venue={venue}
-        onVenue={setVenue}
+        onVenue={changeVenue}
         chartType={chartType}
         onChartType={setChartType}
         onOpenIndicators={() => setModal('indicators')}
@@ -781,7 +825,7 @@ export default function App() {
             )}
           </div>
 
-          <RangeBar range={range} onRange={setRange} onGoToDate={goToDate} />
+          <RangeBar range={range} onRange={changeRange} onGoToDate={goToDate} />
 
           <div className={`tv-bottom ${bottomOpen ? '' : 'collapsed'}`}>
             <div className="bottom-bar">

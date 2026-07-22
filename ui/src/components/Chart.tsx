@@ -165,6 +165,20 @@ export function Chart({
     onSelectRef.current?.(id)
   }
 
+  // A symbol/timeframe/venue switch (seriesKey change) must drop any in-flight
+  // gesture — none of draftRef/collectingThirdRef/editRef were tied to
+  // anything keyed on the series, so a switch mid-gesture (e.g. a Cmd+K symbol
+  // jump while a mouse button is still down) left a stale draft/edit that
+  // would finalize against the NEW symbol's drawings on the next mouseup,
+  // built from anchors resolved through two different price/time scales.
+  useEffect(() => {
+    draftRef.current = null
+    collectingThirdRef.current = false
+    editRef.current = null
+    select(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seriesKey])
+
   // ── Coordinate viewport: data (time/price) ⇄ pixels, rebuilt each frame ─────
   // Drawings are anchored in time+price so they stay pinned to candles. Time ⇄
   // pixel goes through logical (fractional bar) indices, interpolated against
@@ -574,7 +588,11 @@ export function Chart({
         select(null)
         onToolChangeRef.current('cursor')
         redraw()
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedRef.current) {
+      } else if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        selectedRef.current &&
+        !togglesRef.current.locked
+      ) {
         const id = selectedRef.current
         select(null)
         onDrawingsRef.current(drawingsRef.current.filter((d) => d.id !== id))
