@@ -313,6 +313,91 @@ impl CoinbaseBroker {
             Err(e) => Err(e),
         }
     }
+
+    /// Place a live MARKET order and return the resulting fill.
+    ///
+    /// **The real order path — built and unit-tested, but deliberately OPT-IN:
+    /// [`Broker::submit`] (the engine's dispatch path) never calls this.** So
+    /// arming the gates alone still cannot trade — wiring `submit` to `place_order`
+    /// is an explicit, separate step (and needs an async dispatch path, since
+    /// `submit` is sync). This keeps the "no engine code path places a real order"
+    /// invariant while the signing/request/fill-parse logic exists and is proven.
+    ///
+    /// Signs and POSTs the market order to `/orders`, then reads the executed
+    /// size / value / fees back as a [`Fill`]. A 429 is retryable
+    /// (`VenueRateLimited`); any other non-2xx is `VenueRejected`; a response
+    /// reporting zero filled is surfaced as an error, never a phantom zero fill.
+    pub async fn place_order(&self, order: &Order, ts: DateTime<Utc>) -> Result<Fill> {
+        let creds = self
+            .credentials
+            .as_ref()
+            .ok_or_else(|| Error::Other(anyhow::anyhow!("LIVE.NO_CREDENTIALS")))?;
+
+        let path = "/orders";
+        let body = Self::order_body(order);
+        let tsig = Utc::now().timestamp().to_string();
+        let sign = Self::sign(creds.secret.expose(), &tsig, "POST", path, &body)?;
+
+        let resp = self
+            .http
+            .post(format!("{}{}", self.base, path))
+            .header("CB-ACCESS-KEY", creds.key.expose())
+            .header("CB-ACCESS-SIGN", sign)
+            .header("CB-ACCESS-TIMESTAMP", tsig)
+            .header("CB-ACCESS-PASSPHRASE", creds.passphrase.expose())
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
+
+        match resp.status().as_u16() {
+            200..=299 => {}
+            429 => return Err(Error::VenueRateLimited),
+            other => {
+                return Err(Error::VenueRejected {
+                    status: other,
+                    body: resp.text().await.unwrap_or_default(),
+                });
+            }
+        }
+
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
+        Self::fill_from_order(order, ts, &v)
+    }
+
+    /// Parse a Coinbase order response into a [`Fill`]. A market order fills on
+    /// submission, so `filled_size` / `executed_value` / `fill_fees` are the
+    /// executed truth and the average price is value / size. Zero filled means a
+    /// rejected or uncrossed order — an error, not a phantom zero fill that would
+    /// tell the engine a trade happened when none did.
+    fn fill_from_order(order: &Order, ts: DateTime<Utc>, v: &serde_json::Value) -> Result<Fill> {
+        let field = |k: &str| -> Decimal {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_default()
+        };
+        let filled = field("filled_size");
+        let value = field("executed_value");
+        let fee = field("fill_fees");
+        if filled <= Decimal::ZERO {
+            return Err(Error::Other(anyhow::anyhow!(
+                "LIVE.NOT_FILLED: order reported zero filled size: {v}"
+            )));
+        }
+        Ok(Fill {
+            ts,
+            symbol: order.symbol.clone(),
+            side: order.side,
+            qty: crate::core::Quantity(filled),
+            price: Price(value / filled),
+            fee: Price(fee),
+        })
+    }
 }
 
 impl Default for CoinbaseBroker {
@@ -348,10 +433,15 @@ impl Broker for CoinbaseBroker {
             });
         }
 
-        // Armed. Reaching here requires all four gates deliberately flipped.
+        // Armed. Reaching here requires all four gates deliberately flipped —
+        // and STILL the engine's dispatch path does not place a real order. The
+        // live order logic exists as the opt-in async `place_order`, deliberately
+        // NOT invoked here: wiring `submit` to it (and making dispatch async) is a
+        // separate, explicit step, so arming the gates alone cannot trade.
         Err(Error::Other(anyhow::anyhow!(
-            "LIVE.NOT_IMPLEMENTED: armed submission is deliberately unbuilt — \
-             see docs/planning/roadmap.md M6. Body would be: {}",
+            "LIVE.NOT_WIRED: armed, but submit does not auto-place orders — the live \
+             path is the opt-in place_order (built + tested); wiring it is deliberate. \
+             Body would be: {}",
             Self::order_body(order)
         )))
     }
@@ -465,10 +555,13 @@ mod tests {
         assert_eq!(a.side, b.side);
     }
 
-    /// Even fully armed, real submission is deliberately unbuilt — so no code
-    /// path in this repository can place a real order.
+    /// Even fully armed, the ENGINE dispatch path (`submit`) still does not place
+    /// a real order — the live logic (`place_order`) is opt-in and never invoked
+    /// here, so arming the gates alone cannot trade. This preserves the "no engine
+    /// code path auto-places a real order" invariant even now that the order logic
+    /// exists.
     #[test]
-    fn an_armed_broker_still_refuses_to_place_a_real_order() {
+    fn an_armed_broker_submit_still_does_not_auto_place_a_real_order() {
         let mut broker = CoinbaseBroker::new().with_credentials(creds());
         broker.gates = ArmingGates {
             kill_switch: false,
@@ -479,7 +572,7 @@ mod tests {
         let err = broker
             .submit(&order(), Price(dec!(42000)), ts())
             .expect_err("must not send");
-        assert!(err.to_string().contains("LIVE.NOT_IMPLEMENTED"));
+        assert!(err.to_string().contains("LIVE.NOT_WIRED"));
     }
 
     // -- signing -----------------------------------------------------------
@@ -824,5 +917,73 @@ mod tests {
             .with_base(server.uri())
             .with_credentials(creds());
         assert!(broker.test_credentials().await.is_err());
+    }
+
+    /// `place_order` signs a POST /orders and parses the executed market order
+    /// into a Fill: qty = filled_size, price = executed_value / filled_size, fee =
+    /// fill_fees. (This is the opt-in live path — never reached via `submit`.)
+    #[tokio::test]
+    async fn place_order_signs_and_parses_the_executed_fill() {
+        let server = MockServer::start().await;
+        // Buy 0.01 BTC filled for 420.00 with 2.52 fee → avg 42000.
+        let body = serde_json::json!({
+            "id": "o1", "status": "done", "settled": true,
+            "filled_size": "0.01", "executed_value": "420.00", "fill_fees": "2.52",
+        });
+        signed_request(Mock::given(method("POST")).and(path("/orders")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        let fill = broker.place_order(&order(), ts()).await.unwrap();
+
+        assert_eq!(fill.qty, Quantity(dec!(0.01)));
+        assert_eq!(fill.price, Price(dec!(42000)));
+        assert_eq!(fill.fee, Price(dec!(2.52)));
+        assert_eq!(fill.side, Side::Buy);
+    }
+
+    /// A response reporting zero filled is an error, not a phantom zero fill that
+    /// would tell the engine a trade happened when none did.
+    #[tokio::test]
+    async fn place_order_zero_filled_is_an_error_not_a_phantom_fill() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "id": "o2", "status": "rejected",
+            "filled_size": "0", "executed_value": "0", "fill_fees": "0",
+        });
+        Mock::given(method("POST"))
+            .and(path("/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        let err = broker.place_order(&order(), ts()).await.unwrap_err();
+        assert!(err.to_string().contains("LIVE.NOT_FILLED"), "got {err}");
+    }
+
+    /// A 429 on an order is retryable (matching the read paths), not a hard reject.
+    #[tokio::test]
+    async fn place_order_429_is_retryable() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/orders"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        assert!(matches!(
+            broker.place_order(&order(), ts()).await,
+            Err(Error::VenueRateLimited)
+        ));
     }
 }

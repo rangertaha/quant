@@ -216,11 +216,17 @@ impl Broker for PolymarketBroker {
             });
         }
 
-        // Armed. Order placement needs EIP-712 signing with the wallet private
-        // key — a deliberate, un-armed follow-up. No live trade is executed here.
+        // Armed. Unlike the Coinbase broker (whose live order logic is built as
+        // the opt-in `place_order`), Polymarket order placement needs EIP-712
+        // typed-data signing with a secp256k1 wallet key — and the workspace has
+        // no secp256k1 / EIP-712 crypto deps. Implementing that hash+signature
+        // blind, with no way to validate it against the venue, is a money-path
+        // hazard (a subtly-wrong signature = rejected orders), so it is a scoped
+        // follow-up: add the crypto deps, implement the CLOB order EIP-712 hash to
+        // spec, and validate against the sandbox before wiring. No trade here.
         Err(Error::Other(anyhow::anyhow!(
-            "LIVE.NOT_IMPLEMENTED: Polymarket order placement requires EIP-712 order \
-             signing with the funding wallet key, which is deliberately unbuilt"
+            "LIVE.NOT_IMPLEMENTED: Polymarket order placement needs EIP-712 signing \
+             (secp256k1) — crypto deps + venue validation required, deliberately unbuilt"
         )))
     }
 }

@@ -110,10 +110,16 @@ Confirmed by zero-production-caller inventory. Ordered by value and dependency.
 9. **Register a real broker** — `CoinbaseBroker`/`PolymarketBroker` are built
    (HMAC/L2 signing, balances) but never registered; `serve` runs `PaperBroker`.
    Arming is intentionally hard: `kill_switch` engaged, `live_enabled` off,
-   `dry_run` on, `credentials_tested` false by default. Registering a real
-   broker behind those gates — and only then — is the last step. Do this last,
-   with the notifier (Phase 2) and event store (Phase 4) in place. Owner:
-   `src/plugins/egress/broker/`, `src/server/runner.rs`.
+   `dry_run` on, `credentials_tested` false by default. **Coinbase live order
+   placement is now built as the opt-in, tested `place_order` (signs + POSTs a
+   market order, parses the executed fill), but the engine's `submit` dispatch
+   still does NOT call it — arming the gates alone cannot trade.** What *remains*:
+   (a) wire `submit` → `place_order` (needs the async dispatch path, since `submit`
+   is sync); (b) register the broker in `serve`; (c) **Polymarket EIP-712 signing**
+   — needs secp256k1/EIP-712 crypto deps (none in the workspace) + the CLOB order
+   hash to spec + sandbox validation, deliberately not implemented blind; and
+   (d) seed recovered state + append-before-dispatch (Phase 4 item 8). Do this
+   last, deliberately. Owner: `src/plugins/egress/broker/`, `src/server/runner.rs`.
 
 10. **`POST /secrets/{name}/test` real probe** — currently shape-only; a real
    authenticated venue probe pairs with Phase 5 arming (`credentials_tested`).

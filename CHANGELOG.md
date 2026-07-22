@@ -52,6 +52,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   into the running engine land with the real broker (they only matter for a
   network order and a venue-held position). `RunStore` still holds the dashboard
   artifact.
+- **Coinbase live order placement — built, gated, opt-in.** `CoinbaseBroker::place_order`
+  signs and POSTs a market order and parses the executed size/value/fees into a
+  `Fill` (a zero-filled response is an error, never a phantom fill; a 429 is
+  retryable). It is deliberately **not** invoked by the engine's `submit` dispatch
+  path, so arming the four gates alone still cannot trade — wiring `submit` to it
+  is a separate explicit step. The default gates remain fully disarmed and `serve`
+  still runs `PaperBroker`. Polymarket order placement stays unbuilt: it needs
+  EIP-712 (secp256k1) signing with no crypto deps in the workspace and no way to
+  validate a signature against the venue — a scoped follow-up rather than blind
+  money-path crypto.
 - **Server-side price-alert firing** — `serve` now evaluates stored alerts
   against the live quote feed and fires on a *crossing* (a transition through
   the level, not a level-satisfied state; the first quote only sets a baseline,
