@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import {
   adx,
   atr,
+  awesome,
   bollinger,
   bollingerBandwidth,
   bollingerPercentB,
@@ -21,6 +22,7 @@ import {
   macd,
   mfi,
   momentum,
+  obv,
   psar,
   roc,
   rsi,
@@ -321,6 +323,140 @@ describe('vwap (golden vector)', () => {
       { time: 20, value: 15 },
       { time: 30, value: 22.5 },
     ])
+  })
+})
+
+describe('momentum / roc (golden vectors)', () => {
+  it('momentum is a plain close[i]-close[i-period] difference', () => {
+    const pts = momentum(closeBars([10, 20, 35, 40]), 2)
+    expect(pts).toEqual([
+      { time: 30, value: 25 }, // 35-10
+      { time: 40, value: 20 }, // 40-20
+    ])
+  })
+
+  it('roc is the percentage form of the same difference', () => {
+    const pts = roc(closeBars([10, 20, 15, 5]), 2)
+    expect(pts).toEqual([
+      { time: 30, value: 50 }, // 100*(15-10)/10
+      { time: 40, value: -75 }, // 100*(5-20)/20
+    ])
+  })
+})
+
+describe('cci (golden vector)', () => {
+  // period=2, h=l=c (tp=close) so every window is exactly 2 typical prices.
+  // A 2-element window is always symmetric around its mean, so meanDev is
+  // always exactly range/2 and (tp[i]-mean) is always ±range/2 — CCI
+  // therefore collapses to a CONSTANT ±1/0.015 = ±200/3 whenever tp[i] is the
+  // window's larger (+) or smaller (-) value, regardless of the actual
+  // prices. Not a degenerate fixture: a wrong constant (0.015) or a flipped
+  // sign would break this immediately.
+  it('collapses to ±200/3 by the period=2 structural property', () => {
+    const BARS: Bar[] = [10, 20, 12, 26].map((c, i) => ({
+      time: (i + 1) * 10,
+      open: c,
+      high: c,
+      low: c,
+      close: c,
+      volume: 1,
+    }))
+    const pts = cci(BARS, 2)
+    expect(pts[0].value).toBeCloseTo(200 / 3, 10) // window [10,20]: 20 is the max
+    expect(pts[1].value).toBeCloseTo(-200 / 3, 10) // window [20,12]: 12 is the min
+    expect(pts[2].value).toBeCloseTo(200 / 3, 10) // window [12,26]: 26 is the max
+    expect(pts.map((p) => p.time)).toEqual([20, 30, 40])
+  })
+})
+
+describe('williamsR (golden vector)', () => {
+  // period=2. Each window's %R = -100*(hi-close)/(hi-lo).
+  const BARS: Bar[] = [
+    { time: 10, open: 10, high: 12, low: 8, close: 10, volume: 1 },
+    { time: 20, open: 13, high: 14, low: 9, close: 13, volume: 1 },
+    { time: 30, open: 8, high: 11, low: 7, close: 8, volume: 1 },
+    { time: 40, open: 15, high: 16, low: 10, close: 15, volume: 1 },
+  ]
+  it('matches the hand-computed %R for each window', () => {
+    const pts = williamsR(BARS, 2)
+    // window[0,1]: hi=14,lo=8,range=6, close=13 → -100*(14-13)/6
+    expect(pts[0].value).toBeCloseTo((-100 * 1) / 6, 10)
+    // window[1,2]: hi=14,lo=7,range=7, close=8 → -100*(14-8)/7
+    expect(pts[1].value).toBeCloseTo((-100 * 6) / 7, 10)
+    // window[2,3]: hi=16,lo=7,range=9, close=15 → -100*(16-15)/9
+    expect(pts[2].value).toBeCloseTo(-100 / 9, 10)
+    expect(pts.map((p) => p.time)).toEqual([20, 30, 40])
+  })
+})
+
+describe('obv (golden vector)', () => {
+  it('accumulates volume signed by the close-vs-prior-close direction', () => {
+    const closes = [10, 15, 12, 12, 20]
+    const volumes = [100, 50, 30, 40, 60]
+    const BARS: Bar[] = closes.map((c, i) => ({
+      time: (i + 1) * 10,
+      open: c,
+      high: c,
+      low: c,
+      close: c,
+      volume: volumes[i],
+    }))
+    expect(obv(BARS)).toEqual([
+      { time: 10, value: 0 }, // no prior bar
+      { time: 20, value: 50 }, // 15>10: +50
+      { time: 30, value: 20 }, // 12<15: -30 → 50-30
+      { time: 40, value: 20 }, // 12==12: unchanged
+      { time: 50, value: 80 }, // 20>12: +60 → 20+60
+    ])
+  })
+})
+
+describe('awesome (golden vector)', () => {
+  // fast=2, slow=3, median=(h+l)/2 forming a linear ramp [10,20,30,40,50] —
+  // same "EMA/SMA on a ramp settles to a constant" property as the macd test,
+  // but for SMA: diff = step·(slow-1)/2 - step·(fast-1)/2 = 10·(3-1)/2 -
+  // 10·(2-1)/2 = 10-5 = 5, constant at every valid point.
+  it('the fast-minus-slow median SMA settles to a constant on a linear ramp', () => {
+    const BARS: Bar[] = [10, 20, 30, 40, 50].map((m, i) => ({
+      time: (i + 1) * 10,
+      open: m,
+      high: m,
+      low: m,
+      close: m,
+      volume: 1,
+    }))
+    const [ao] = awesome(BARS, 2, 3)
+    expect(ao.points).toEqual([
+      { time: 30, value: 5 },
+      { time: 40, value: 5 },
+      { time: 50, value: 5 },
+    ])
+  })
+})
+
+describe('ultimate (golden vector)', () => {
+  // p1=2, p2=3, p3=4. BP/TR hand-traced bar by bar:
+  //  i=1: pc=10, low=min(9,10)=9 → bp=13-9=4,  tr=max(14,10)-9=5
+  //  i=2: pc=13, low=min(7,13)=7 → bp=8-7=1,   tr=max(11,13)-7=6
+  //  i=3: pc=8,  low=min(10,8)=8 → bp=15-8=7,  tr=max(16,8)-8=8
+  //  i=4: pc=15, low=min(11,15)=11→ bp=12-11=1,tr=max(15,15)-11=4
+  // maxP=4 → only i=4 emits:
+  //  avg(p1=2)=(7+1)/(8+4)=8/12;  avg(p2=3)=(1+7+1)/(6+8+4)=9/18;
+  //  avg(p3=4)=(4+1+7+1)/(5+6+8+4)=13/23
+  //  UO = 100·(4·8/12 + 2·9/18 + 13/23)/7
+  it('matches the hand-traced buying-pressure/true-range averages', () => {
+    const BARS: Bar[] = [
+      { time: 10, open: 10, high: 12, low: 8, close: 10, volume: 1 },
+      { time: 20, open: 13, high: 14, low: 9, close: 13, volume: 1 },
+      { time: 30, open: 8, high: 11, low: 7, close: 8, volume: 1 },
+      { time: 40, open: 15, high: 16, low: 10, close: 15, volume: 1 },
+      { time: 50, open: 12, high: 15, low: 11, close: 12, volume: 1 },
+    ]
+    const pts = ultimate(BARS, 2, 3, 4)
+    const expected = (100 * (4 * (8 / 12) + 2 * (9 / 18) + 13 / 23)) / 7
+    expect(pts).toHaveLength(1)
+    expect(pts[0].time).toBe(50)
+    expect(pts[0].value).toBeCloseTo(expected, 10)
   })
 })
 
