@@ -594,9 +594,22 @@ fn json_err(e: serde_json::Error) -> Error {
 /// survive a power loss (without it the rename may not be durable, re-opening the
 /// "lists but cannot be opened" window the ordering exists to close). The temp
 /// file sits beside the target so the rename stays within one filesystem.
+///
+/// The temp name is unique per call (a random suffix), not just `path` with a
+/// fixed `.tmp` extension: two concurrent callers targeting the SAME `path`
+/// (e.g. two writers to the same signal/year file — a known, separately
+/// tracked gap, see the write-lock backlog) must never share a temp file. A
+/// shared, fixed temp name would let their `write_all`/`sync_all`/`rename`
+/// calls interleave into the same inode, producing a torn write that then gets
+/// renamed OVER the good file — corrupting the "winning" write, which is worse
+/// than the known race's lost update. A unique name turns that into two
+/// harmless independent temp files, each internally atomic; the race over
+/// which one's `rename` lands last is the pre-existing, tracked concern, not a
+/// new corruption source.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
+    let file_name = path.file_name().and_then(|f| f.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", uuid::Uuid::new_v4()));
     {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -1073,5 +1086,46 @@ mod tests {
         assert_eq!(read.fills.len(), art.fills.len());
         assert_eq!(read.metrics["trades"], art.metrics["trades"]);
         assert_eq!(store.list().unwrap()[0].id, "bt_x");
+    }
+
+    /// Regression test: two concurrent `write_atomic` calls to the SAME path
+    /// used to share a single fixed `path.with_extension("tmp")` temp file, so
+    /// their writes could interleave into the same inode before either
+    /// `rename` landed — a torn write then overwriting the good file, worse
+    /// than a merely lost update. Each call now gets its own uniquely-named
+    /// temp file, so the two writes cannot corrupt each other regardless of
+    /// interleaving: the final file is always one writer's COMPLETE bytes,
+    /// never a mix of both.
+    #[test]
+    fn concurrent_writes_to_the_same_path_never_produce_a_torn_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.json");
+
+        let a = vec![b'a'; 10_000];
+        let b = vec![b'b'; 10_000];
+        let path_a = path.clone();
+        let path_b = path.clone();
+        let ta = std::thread::spawn(move || write_atomic(&path_a, &a));
+        let tb = std::thread::spawn(move || write_atomic(&path_b, &b));
+        ta.join().unwrap().unwrap();
+        tb.join().unwrap().unwrap();
+
+        let contents = fs::read(&path).unwrap();
+        assert_eq!(contents.len(), 10_000, "no torn/short write survives");
+        assert!(
+            contents.iter().all(|&byte| byte == b'a') || contents.iter().all(|&byte| byte == b'b'),
+            "the final file must be one writer's complete bytes, never a mix of both"
+        );
+
+        // No stray temp file left behind by either writer.
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files must be renamed away, not left behind"
+        );
     }
 }
