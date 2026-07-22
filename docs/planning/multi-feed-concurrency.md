@@ -71,6 +71,12 @@ decision). Any change here must keep three invariants:
   registers the real broker per venue.
 - Gate ordering enforced by the router: an order's venue must have a registered
   broker or the order is rejected with a clear code (`LIVE.NOT_WIRED` exists).
+- **The load-balancing / smart-order-routing layer this stage feeds is already
+  BUILT** (`src/engine/routing.rs`, `[routing]` config; commits 497be64 +
+  928905a): once brokers are registered per venue here, an operator's `[routing]`
+  route across those venues activates automatically (today it fails over to the
+  single Coinbase broker). best-price's real per-venue quotes come from Stage 4.
+  See [[smart-order-routing]].
 
 ### Stage 4 — per-instrument L1 quote feeds (`main.rs`)
 - Spawn one `stream_quotes_resilient` per distinct (venue, symbol), each writing the
