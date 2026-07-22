@@ -556,6 +556,11 @@ impl Supervisor {
         let verdicts = self.gate.evaluate(&batch, &mut state);
         // Persist the count so the next tick in the same second continues from it.
         self.orders_this_second = state.orders_this_second;
+        // Whether any order was actually evaluated. A `realize` with no proposed
+        // orders (e.g. a between-bars signal no bot acts on) must NOT touch the
+        // alert-dedup state: it tested nothing, so it neither clears a persistent
+        // halt's suppression nor re-alerts it.
+        let evaluated_orders = !batch.is_empty();
 
         for ((name, mut order), verdict) in proposed.into_iter().zip(verdicts) {
             match verdict {
@@ -567,7 +572,9 @@ impl Supervisor {
                 Verdict::Reject(code) => out.rejections.push((name, code)),
             }
         }
-        self.route_reject_alerts(&out.rejections);
+        if evaluated_orders {
+            self.route_reject_alerts(&out.rejections);
+        }
     }
 
     /// Push gate-rejection alerts onto the notifier bus, EDGE-TRIGGERED so a
@@ -1164,6 +1171,14 @@ mod tests {
         sup.set_notifier(bus);
         sup.add(BotHandle::new("a", sym, Box::new(AlwaysLong)), dec!(0.1))
             .unwrap();
+        // A registered signal the bot does NOT subscribe to, so an interleaved
+        // `on_signal` produces no orders — an EMPTY realize that must not disturb
+        // the dedup state.
+        sup.register_source_signals(
+            "feed",
+            &[SignalSpec::text("regime", chrono::Duration::hours(6)).unwrap()],
+        )
+        .unwrap();
         sup.kill_switch = true; // opening orders are rejected
         sup.mark_to_market(dec!(100000), t);
 
@@ -1179,15 +1194,24 @@ mod tests {
             .expect("a code was forwarded");
         assert_eq!(code, "RISK.KILL_SWITCH");
 
-        // The halt persists: two more bars each re-propose and re-reject the
-        // opening order, but the alert is EDGE-TRIGGERED, so no further
-        // notification is sent (no per-bar alert storm on a stuck halt).
+        // The halt persists: an interleaved between-bars signal the bot ignores
+        // (empty realize) must NOT clear the suppression, and two more bars each
+        // re-propose and re-reject the opening order — but the alert is
+        // EDGE-TRIGGERED, so no further notification is sent (no per-bar storm,
+        // and no storm reintroduced by empty signal ticks).
+        let regime = crate::core::signal::SignalValue::immediate(
+            crate::core::signal::SignalName::new("regime").unwrap(),
+            btc_bar(50_000.0).ts_close,
+            crate::core::signal::SignalDatum::Text("risk_off".into()),
+        )
+        .unwrap();
+        sup.on_signal(&regime, Price(dec!(50000)));
         let _ = sup.on_bar(&btc_bar(50_000.0));
         let _ = sup.on_bar(&btc_bar(50_000.0));
         let repeat = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
         assert!(
             repeat.is_err(),
-            "a persistent halt must not re-alert every bar (got {repeat:?})"
+            "a persistent halt must not re-alert (even across empty signal ticks): {repeat:?}"
         );
     }
 
