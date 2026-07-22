@@ -42,22 +42,18 @@ impl Metrics {
     ) -> Metrics {
         let f = |d: Decimal| d.to_f64().unwrap_or(0.0);
         let bars = equity.len();
-        if bars < 2 {
-            // 0 bars: nothing ran, everything zero. 1 bar: there is no bar-to-bar
-            // return series (Sharpe / drawdown need `windows(2)`), but the single
-            // equity point is REAL — report it as starting = ending equity rather
-            // than a phantom $0 that contradicts the equity vector. `gross_pnl`
-            // uses the same `end - start + fees` formula as the multi-bar path.
-            let (start, fees) = (equity.first().map(|&e| f(e)).unwrap_or(0.0), f(fees));
+        let fees = f(fees);
+
+        // 0 bars: nothing ran (or fills landed before the first bar closed — a
+        // transient the next bar's persist corrects). With NO equity point there
+        // is no basis for any money metric, so report an empty run — not a phantom
+        // P&L from `fees` alone (which `end - start + fees` would fabricate on an
+        // empty curve).
+        if bars == 0 {
             return Metrics {
-                bars,
+                bars: 0,
                 trades,
                 round_trips,
-                starting_equity: start,
-                ending_equity: start,
-                total_return: 0.0,
-                fees,
-                gross_pnl: fees,
                 ..Default::default()
             };
         }
@@ -66,33 +62,40 @@ impl Metrics {
         let end = f(equity[bars - 1]);
         let total_return = if start > 0.0 { end / start - 1.0 } else { 0.0 };
 
-        // Bar-to-bar returns, for Sharpe and drawdown.
-        let mut returns = Vec::with_capacity(bars - 1);
-        for w in equity.windows(2) {
-            let (a, b) = (f(w[0]), f(w[1]));
-            returns.push(if a > 0.0 { b / a - 1.0 } else { 0.0 });
-        }
-
-        let mean = returns.iter().sum::<f64>() / returns.len() as f64;
-        let variance =
-            returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / returns.len() as f64;
-        let stddev = variance.sqrt();
-        let sharpe = if stddev > 0.0 {
-            mean / stddev * periods_per_year.sqrt()
+        // Sharpe and drawdown need a bar-to-bar return series (`windows(2)`); a
+        // single bar has none, so both are 0 there. EVERYTHING ELSE (P&L, cost
+        // ratio, time in market) is computed uniformly for `bars >= 1`, so a
+        // fee-eaten single-bar run does not read as cost-clean (cost_ratio 0 with
+        // the fee warning suppressed) — the self-inconsistency a naive single-bar
+        // special case introduces.
+        let (sharpe, max_dd) = if bars >= 2 {
+            let mut returns = Vec::with_capacity(bars - 1);
+            for w in equity.windows(2) {
+                let (a, b) = (f(w[0]), f(w[1]));
+                returns.push(if a > 0.0 { b / a - 1.0 } else { 0.0 });
+            }
+            let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+            let variance =
+                returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / returns.len() as f64;
+            let stddev = variance.sqrt();
+            let sharpe = if stddev > 0.0 {
+                mean / stddev * periods_per_year.sqrt()
+            } else {
+                0.0
+            };
+            // Peak-to-trough, the worst it ever felt.
+            let (mut peak, mut max_dd) = (f(equity[0]), 0.0f64);
+            for e in equity.iter().map(|d| f(*d)) {
+                peak = peak.max(e);
+                if peak > 0.0 {
+                    max_dd = max_dd.max((peak - e) / peak);
+                }
+            }
+            (sharpe, max_dd)
         } else {
-            0.0
+            (0.0, 0.0)
         };
 
-        // Peak-to-trough, the worst it ever felt.
-        let (mut peak, mut max_dd) = (f(equity[0]), 0.0f64);
-        for e in equity.iter().map(|d| f(*d)) {
-            peak = peak.max(e);
-            if peak > 0.0 {
-                max_dd = max_dd.max((peak - e) / peak);
-            }
-        }
-
-        let fees = f(fees);
         let gross_pnl = end - start + fees;
         Metrics {
             bars,
@@ -221,19 +224,39 @@ mod tests {
     /// that contradicts the equity vector.
     #[test]
     fn a_single_bar_reports_its_real_equity_not_zero() {
-        let m = Metrics::compute(&[dec!(10000)], 0, 0, 0, dec!(0), 0, 8760.0);
+        let m = Metrics::compute(&[dec!(10000)], 0, 0, 0, dec!(0), 1, 8760.0);
         assert_eq!(m.bars, 1);
         assert_eq!(m.starting_equity, 10000.0);
         assert_eq!(m.ending_equity, 10000.0);
         assert_eq!(m.total_return, 0.0);
+        // The non-return metrics are computed uniformly (not left at 0): a bar
+        // fully in-market reports time_in_market 1.0.
+        assert_eq!(m.time_in_market, 1.0);
     }
 
-    /// An empty backtest (no bars) is all zeros — nothing ran.
+    /// A fee-eaten single-bar run must NOT read as cost-clean: cost_ratio and the
+    /// fee warning are computed the same as the multi-bar path (gross_pnl == fees
+    /// on one bar → cost_ratio 1.0 → "100% of gross P&L" warning), not suppressed.
     #[test]
-    fn an_empty_run_is_all_zeros() {
-        let m = Metrics::compute(&[], 0, 0, 0, dec!(0), 0, 8760.0);
+    fn a_single_bar_with_fees_is_not_reported_cost_clean() {
+        let m = Metrics::compute(&[dec!(10000)], 1, 0, 0, dec!(5), 1, 8760.0);
+        assert_eq!(m.fees, 5.0);
+        assert_eq!(m.gross_pnl, 5.0, "end - start + fees = 0 + fees");
+        assert_eq!(m.cost_ratio, 1.0, "fees / |gross_pnl| = 1.0, not a clean 0");
+        assert!(m.warnings().iter().any(|w| w.contains("gross P&L")));
+    }
+
+    /// An empty backtest (no bars) is all zeros — even when fills bumped `fees`
+    /// before the first bar closed (a transient the next bar corrects). With no
+    /// equity point there is no basis to report a P&L, so `fees`/`gross_pnl` stay
+    /// 0 rather than fabricating a phantom.
+    #[test]
+    fn an_empty_run_is_all_zeros_even_with_stray_fees() {
+        let m = Metrics::compute(&[], 1, 0, 0, dec!(5), 0, 8760.0);
         assert_eq!(m.bars, 0);
         assert_eq!(m.starting_equity, 0.0);
         assert_eq!(m.ending_equity, 0.0);
+        assert_eq!(m.fees, 0.0, "no equity basis → no fee report");
+        assert_eq!(m.gross_pnl, 0.0);
     }
 }
