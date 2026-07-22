@@ -99,7 +99,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   removing one before its create round-tripped could leave an orphaned
   "ghost" alert on the server. `AlertsPanel` had no double-submit guard,
   accepted non-positive prices, and gave no indication when signed-out alerts
-  had silently stopped syncing.
+  had silently stopped syncing. Found live rather than by code review: the
+  right-dock's tab strip (7 labels) overflowed its own width with no
+  `overflow-x` boundary anywhere in the ancestor chain, so that overflow
+  silently leaked all the way to the document root — any horizontal scroll
+  of the page (e.g. Tab-key focus navigation through the tab buttons) shifted
+  the entire fixed-width app layout and pushed the left toolbar/drawing rail
+  off-screen. All 41 client-side chart indicators now have golden-vector
+  regression tests (previously untested, verified correct by hand-trace).
 - **Gate equity is valued in the base currency** (`Portfolio::equity_in`) instead
   of an implicit 1:1 sum: a held position whose quote currency has no FX rate
   halts (`RISK.UNVALUABLE_MARK`) rather than silently misreporting the daily-loss

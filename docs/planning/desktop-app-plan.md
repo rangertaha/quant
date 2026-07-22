@@ -176,11 +176,38 @@ real OS-level app, not a browser tab.
   choices without adding real protection.
 - Verified: `cargo build` + `cargo clippy --all-targets` clean against the
   real `tauri`/plugin crates (2.9.5+ resolved to 2.11.5); frontend gate green
-  (tsc, 75/75 vitest, build, lint unchanged at 3 pre-existing warnings).
-  **Not yet verified interactively** — this sandbox has no display server, so
-  the tray icon / native menu clicks / file dialogs have not been exercised
-  in a real running window. Needs a manual pass on an actual desktop before
-  calling this fully done.
+  (tsc, 142/142 vitest, build, lint unchanged at 3 pre-existing warnings).
+  **Tauri-native pieces specifically (tray icon, native menu, native file
+  dialogs) still not verified interactively** — this sandbox has no display
+  server for the packaged desktop binary. Needs a manual pass on an actual
+  desktop before calling those fully done.
+- **Live browser-UI verification (2026-07-22):** once a Chrome session
+  connected mid-loop, drove the plain-browser dev build (`npm run dev` + the
+  vite proxy) against a real `quant serve` instance with real BTC-USD data.
+  Confirmed live: drawing-lock gating survives click+keyboard-delete while
+  locked and correctly resumes when unlocked; the replay cursor resets on a
+  symbol switch (verified via the toolbar button's DOM class, not just
+  eyeballing); the context-menu price-in-lower-pane fix (right-clicking an
+  RSI pane correctly omits "Create alert"/"Copy price"); Renko renders
+  correctly with a live feed; a draft alert note survives a right-dock tab
+  switch (the keep-mounted fix). This same live session is what surfaced the
+  tab-strip overflow bug below — a class of bug pure code review can't catch,
+  since it only manifests through actual DOM layout measurement.
+- **Found live, fixed (2026-07-22):** the right-dock's tab strip (`Watchlist/
+  Details/Data Window/Objects/Alerts/Trade/Bots` — 7 labels) is wider than
+  its ~300px panel with no `overflow-x` boundary anywhere in the ancestor
+  chain, so the overflow silently leaked all the way to the document root
+  (`#root`), which is horizontally scrollable by default. Any horizontal
+  scroll of the page — reproduced via clicking "Save & sign in" in Settings,
+  but a real user could trigger the identical thing via Tab-key focus
+  navigation through the tab buttons — shifted the entire fixed-width app
+  layout and pushed the left toolbar/drawing rail off-screen (elements still
+  fully "visible" per computed style, just positioned outside the viewport).
+  Pre-existing, not introduced by this session's Tabs.tsx keep-mounted
+  change. Fixed with three layered containment rules (`.tab-strip` scrolls
+  within itself, `.tabs-container` gets `min-width: 0`, `.tv-right` gets
+  `overflow-x: hidden` as a hard boundary) so this can't recur as more tabs
+  are added later.
 
 ## X. Cross-cutting: highly modular, extensible architecture (directive)
 Every feature axis should be a **registry** — adding a capability = adding one entry,
