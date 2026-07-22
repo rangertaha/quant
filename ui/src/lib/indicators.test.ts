@@ -20,12 +20,14 @@ import {
   fisher,
   mfi,
   momentum,
+  psar,
   roc,
   rsi,
   sma,
   stdev,
   stochastic,
   stochRsi,
+  supertrend,
   tema,
   ultimate,
   williamsR,
@@ -214,6 +216,110 @@ describe('dpo', () => {
 
   it('emits nothing on data too short for the shifted SMA', () => {
     expect(dpo(closeBars([10, 12, 14, 16, 18, 20]), 4)).toEqual([])
+  })
+})
+
+// Golden vectors for the three most stateful indicators (Wilder-recursive
+// ADX, ratchet+flip Supertrend, accelerating-AF PSAR) — previously verified
+// correct by independent hand-trace but with zero regression coverage, so a
+// future refactor could silently reintroduce a bug (as happened once with
+// DPO) and nothing would catch it.
+describe('adx (stateful golden vector)', () => {
+  // period=2. Deltas chosen so DX collapses to clean fractions at every step:
+  //  bars[1..5] TR=[3,4,5,3,5], +DM=[2,0,2,0,3], -DM=[0,2,0,0,0].
+  //  Seed (k=0,1): trS=7,pS=2,mS=2 → emit(1): pdi=mdi=200/7 → DX=0.
+  //  k=2: trS=8.5,pS=3,mS=1 → DX=100*|3-1|/(3+1)=50.
+  //  k=3: trS=7.25,pS=1.5,mS=0.5 → DX=100*|1.5-0.5|/2=50.
+  //  k=4: trS=8.625,pS=3.75,mS=0.25 → DX=100*3.5/4=87.5.
+  //  ADX seeds at mean(DX[0],DX[1])=(0+50)/2=25, then Wilder-recurs:
+  //   (25*1+50)/2=37.5, (37.5*1+87.5)/2=62.5.
+  const BARS: Bar[] = [
+    { time: 10, open: 9, high: 10, low: 8, close: 9, volume: 1 },
+    { time: 20, open: 11, high: 12, low: 9, close: 11, volume: 1 },
+    { time: 30, open: 8, high: 11, low: 7, close: 8, volume: 1 },
+    { time: 40, open: 12, high: 13, low: 8, close: 12, volume: 1 },
+    { time: 50, open: 10, high: 12, low: 9, close: 10, volume: 1 },
+    { time: 60, open: 14, high: 15, low: 10, close: 14, volume: 1 },
+  ]
+
+  it('matches the hand-computed Wilder-smoothed DI/DX/ADX values', () => {
+    const [plusDI, minusDI, adxLine] = adx(BARS, 2)
+    expect(plusDI.points.map((p) => p.value)).toEqual([
+      200 / 7,
+      300 / 8.5,
+      150 / 7.25,
+      375 / 8.625,
+    ])
+    expect(minusDI.points.map((p) => p.value)).toEqual([200 / 7, 100 / 8.5, 50 / 7.25, 25 / 8.625])
+    expect(plusDI.points.map((p) => p.time)).toEqual([30, 40, 50, 60])
+    // ADX itself: 0/50/50/87.5 → 25/37.5/62.5 in real-number arithmetic; the
+    // last step accumulates a sub-1e-13 float residue through the chained
+    // Wilder recursion, so compare with tolerance rather than exact toEqual.
+    expect(adxLine.points.map((p) => p.time)).toEqual([40, 50, 60])
+    expect(adxLine.points[0].value).toBeCloseTo(25, 10)
+    expect(adxLine.points[1].value).toBeCloseTo(37.5, 10)
+    expect(adxLine.points[2].value).toBeCloseTo(62.5, 10)
+    expectAscendingNoNaN(plusDI.points)
+    expectAscendingNoNaN(adxLine.points)
+  })
+})
+
+describe('supertrend (stateful golden vector)', () => {
+  // period=2, mult=1. Bars chosen to exercise: initial seed (upper band,
+  // close below it), the "ratchet" narrowing of the upper band while still
+  // tracking it (ties ride bUB down but never loosen against the trend), and
+  // a flip to the lower band once close breaks above the tightened upper band.
+  const BARS: Bar[] = [
+    { time: 10, open: 9.5, high: 10, low: 9, close: 9.5, volume: 1 },
+    { time: 20, open: 10.5, high: 11, low: 9.5, close: 10.5, volume: 1 },
+    { time: 30, open: 9.5, high: 10.5, low: 9, close: 9.5, volume: 1 },
+    { time: 40, open: 7.5, high: 9, low: 7, close: 7.5, volume: 1 },
+    { time: 50, open: 10.5, high: 11, low: 8, close: 10.5, volume: 1 },
+  ]
+
+  it('matches the hand-computed band ratchet and trend flip', () => {
+    // ATR(2) (Wilder, seeded from TR[1],TR[2]) = [null,null,1.5,2,2.75].
+    // bar2: hl2=9.75, bUB=11.25, bLB=8.25 — seed: close 9.5<=11.25 → st=11.25.
+    // bar3: bUB=10 (tightens, 10<11.25) → finalUB=10; finalLB stays 8.25
+    //   (prior-track: prevST===prevUB → close 7.5<=10 → st=finalUB=10.
+    // bar4: finalUB stays 10 (bUB=12.25 not tighter, close 7.5 not above
+    //   prevUB); finalLB moves to bLB=6.75 (prevClose 7.5 < prevLB 8.25) →
+    //   prevST(10)===prevUB(10) → close 10.5 > finalUB(10) → FLIP → st=finalLB=6.75.
+    const pts = supertrend(BARS, 2, 1)
+    expect(pts).toEqual([
+      { time: 30, value: 11.25 },
+      { time: 40, value: 10 },
+      { time: 50, value: 6.75 },
+    ])
+    expectAscendingNoNaN(pts)
+  })
+})
+
+describe('psar (stateful golden vector)', () => {
+  // step=0.1, maxStep=0.2. Bars trace: two up-bars (AF increments 0.1→0.2,
+  // EP tracks the rising high), a break below SAR (bullish→bearish reversal:
+  // SAR jumps to the old EP, EP resets to the new low, AF resets to step),
+  // then two down-bars (AF re-increments once, EP tracks the falling low,
+  // SAR clamped by the max of the trailing two highs).
+  const BARS: Bar[] = [
+    { time: 10, open: 9.5, high: 10, low: 9, close: 9.5, volume: 1 },
+    { time: 20, open: 10.5, high: 11, low: 10, close: 10.5, volume: 1 },
+    { time: 30, open: 11.25, high: 12, low: 10.5, close: 11.25, volume: 1 },
+    { time: 40, open: 10.25, high: 11.5, low: 9, close: 10.25, volume: 1 },
+    { time: 50, open: 9, high: 10, low: 8, close: 9, volume: 1 },
+    { time: 60, open: 8, high: 9, low: 7, close: 8, volume: 1 },
+  ]
+
+  it('matches the hand-computed AF/EP progression and a bull→bear reversal', () => {
+    const pts = psar(BARS, 0.1, 0.2)
+    expect(pts).toEqual([
+      { time: 20, value: 9 },
+      { time: 30, value: 9 },
+      { time: 40, value: 12 },
+      { time: 50, value: 12 },
+      { time: 60, value: 11.5 },
+    ])
+    expectAscendingNoNaN(pts)
   })
 })
 

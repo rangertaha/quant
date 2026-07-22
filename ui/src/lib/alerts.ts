@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import { QuantClient, type AlertDef } from './api'
+import { ApiError, QuantClient, type AlertDef } from './api'
 import { loadConnection } from './settings'
 import { ensureNotificationPermission, notify as sendNativeNotification } from './nativeNotify'
 
@@ -76,6 +76,16 @@ export interface AlertsApi {
   clearTriggered: () => void
   /** Feed current prices (symbol → price); crossings fire and mark alerts. */
   evaluate: (prices: Record<string, number>) => void
+  /** True once a server sync (hydrate or create) has hit NO_TOKEN/401 — alerts
+   * still work via the localStorage fallback, but aren't reaching the server,
+   * so they won't sync across devices until the user signs in. Unlike
+   * AccountPanel/OrderPanel/RhaiPanel/TradingPanel, this never gates the whole
+   * panel: alerts remain genuinely usable without a token, just local-only. */
+  authError: boolean
+}
+
+function isAuthErr(e: unknown): boolean {
+  return e instanceof ApiError && (e.code === 'NO_TOKEN' || e.status === 401)
 }
 
 /**
@@ -89,6 +99,7 @@ export interface AlertsApi {
  */
 export function useAlerts(client?: QuantClient): AlertsApi {
   const [alerts, setAlerts] = useState<Alert[]>(load)
+  const [authError, setAuthError] = useState(false)
   // Latest alert list in a ref, written every render. `evaluate` (deps `[]`)
   // reads this instead of the `setAlerts` functional updater: the updater is
   // DEFERRED (React batches it and only runs it eagerly when the fiber has no
@@ -147,8 +158,9 @@ export function useAlerts(client?: QuantClient): AlertsApi {
           return [...hydrated, ...localOnly]
         })
       })
-      .catch(() => {
+      .catch((e) => {
         // Server unreachable — keep the localStorage-loaded alerts as-is.
+        if (!cancelled && isAuthErr(e)) setAuthError(true)
       })
     return () => {
       cancelled = true
@@ -190,9 +202,10 @@ export function useAlerts(client?: QuantClient): AlertsApi {
             ),
           )
         })
-        .catch(() => {
+        .catch((e) => {
           // No token or server unreachable — the alert lives on locally, and the
           // localStorage write-through keeps it across reloads.
+          if (isAuthErr(e)) setAuthError(true)
         })
     },
     [api],
@@ -260,5 +273,5 @@ export function useAlerts(client?: QuantClient): AlertsApi {
     prev.current = { ...prices }
   }, [])
 
-  return { alerts, add, remove, clearTriggered, evaluate }
+  return { alerts, add, remove, clearTriggered, evaluate, authError }
 }

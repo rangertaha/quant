@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 
 import { useAlerts } from './alerts'
-import type { AlertDef, QuantClient } from './api'
+import { ApiError, type AlertDef, type QuantClient } from './api'
 
 function deferred<T>() {
   let resolve!: (v: T) => void
@@ -143,5 +143,51 @@ describe('useAlerts server-sync races', () => {
     // No ghost re-added locally, and the now-orphaned server record is cleaned up.
     expect(result.current.alerts).toEqual([])
     expect(deleteAlert).toHaveBeenCalledWith('srv-99')
+  })
+})
+
+describe('useAlerts authError', () => {
+  it('is set when the mount-time hydration GET rejects with NO_TOKEN, and alerts still work locally', async () => {
+    const client = {
+      alerts: () => Promise.reject(new ApiError(0, 'NO_TOKEN', 'No API token configured')),
+      createAlert: () => Promise.reject(new Error('offline')),
+      deleteAlert: () => Promise.resolve(),
+    } as unknown as QuantClient
+
+    const { result } = renderHook(() => useAlerts(client))
+    await act(async () => {}) // flush the rejected hydration
+    expect(result.current.authError).toBe(true)
+
+    // Still fully usable — just local-only, per the file's own contract.
+    act(() => result.current.add('BTC-USD', 100, 'above'))
+    expect(result.current.alerts).toHaveLength(1)
+  })
+
+  it('is set when createAlert rejects with a 401, not just NO_TOKEN', async () => {
+    const client = {
+      alerts: () => Promise.resolve([]),
+      createAlert: () => Promise.reject(new ApiError(401, 'AUTH.INVALID_TOKEN', 'token rejected')),
+      deleteAlert: () => Promise.resolve(),
+    } as unknown as QuantClient
+
+    const { result } = renderHook(() => useAlerts(client))
+    await act(async () => {})
+    expect(result.current.authError).toBe(false) // hydration succeeded, no auth issue yet
+
+    await act(async () => {
+      result.current.add('BTC-USD', 100, 'above')
+    })
+    expect(result.current.authError).toBe(true)
+  })
+
+  it('stays false for a plain network failure (not an auth problem)', async () => {
+    const client = {
+      alerts: () => Promise.reject(new Error('network down')),
+      createAlert: () => Promise.reject(new Error('offline')),
+      deleteAlert: () => Promise.resolve(),
+    } as unknown as QuantClient
+    const { result } = renderHook(() => useAlerts(client))
+    await act(async () => {})
+    expect(result.current.authError).toBe(false)
   })
 })
