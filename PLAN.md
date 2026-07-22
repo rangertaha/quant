@@ -116,6 +116,38 @@ part:
 
 Full detail in the documents linked above.
 
+### Corrections from the improvement loop
+
+A later multi-pass adversarial review of the built system. Same discipline, same
+reason for keeping them: the *reasoning* generalizes.
+
+- **Fill timing is a mode difference, not a bug — but it must be priced, not
+  hidden.** Real-time paper/live act on the just-closed bar at ~its close (there
+  is no future bar to wait for); the backtest defers to the next bar's open (the
+  first price not used to decide). This stays inside "clock + broker" — the
+  reference price the broker is handed encodes the timing — and *decisions* stay
+  identical (`verify-parity` is timing-independent). The consequence is
+  deliberate: `quant compare` reports the close→next-open move as slippage. See
+  [parity.md](docs/concepts/architecture/parity.md#fill-timing-by-mode).
+- **A documented invariant that nothing enforces is not an invariant.** The risk
+  gate's `Reduce` verdict was documented "never raise a size, never flip sign"
+  but no code checked it, so a buggy plugin check could put an up-sized or
+  sign-flipped order past a prelude that only ever saw the original size —
+  re-introducing sizing into the gate, the exact thing principle 1 forbids. The
+  gate now rejects a malformed reduction (`RISK.INVALID_REDUCE`).
+- **"Built and tested" is not "wired."** Bot-to-bot signals — publish/subscribe,
+  the one-bar lag, and `SignalGraph` cycle rejection — were fully implemented and
+  unit-tested, but `quant serve` never registered a bot's publications, so the
+  whole feature was silently inert in production (publications dropped,
+  subscriptions read `()`, cycles never checked). Wiring must be tested at the
+  seam it lives in, not only in the unit that owns the logic.
+- **Money-path config that skips validation can silently disable a safety.** A
+  bad `--equity` fell through `try_from(x).unwrap_or(default)` to the default or
+  to a non-positive value; at `equity <= 0` the daily-loss and concentration
+  checks short-circuit to `Allow`, so a fat-fingered starting balance ran a live
+  session with two gate checks off. Every starting-balance input is now validated
+  through one shared function.
+
 ## Approach — build order
 
 Deliberately front-loads the end-to-end path. **M1 is the milestone v1 never

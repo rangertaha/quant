@@ -21,6 +21,9 @@ digraph components {
     "core";
     "core/error";
     "core/event";
+    "core/fx";
+    "core/instrument";
+    "core/marketdata";
     "core/signal";
     "core/status";
     "core/types";
@@ -48,12 +51,17 @@ digraph components {
     "engine/risk/checks";
     "engine/sizer";
   }
+  subgraph cluster_observability {
+    label="observability"; style=rounded;
+    "observability";
+  }
   subgraph cluster_plugins {
     label="plugins"; style=rounded;
     "plugins";
     "plugins/egress";
     "plugins/egress/broker";
     "plugins/egress/broker/coinbase";
+    "plugins/egress/broker/polymarket";
     "plugins/egress/notifier";
     "plugins/egress/notifier/webhook";
     "plugins/ingress";
@@ -62,9 +70,15 @@ digraph components {
     "plugins/ingress/data_source/binance_ws";
     "plugins/ingress/data_source/coinbase";
     "plugins/ingress/data_source/coinbase_ws";
+    "plugins/ingress/data_source/kalshi";
+    "plugins/ingress/data_source/kalshi_auth";
+    "plugins/ingress/data_source/kalshi_ws";
     "plugins/ingress/data_source/kraken";
+    "plugins/ingress/data_source/kraken_ws";
     "plugins/ingress/data_source/massive";
     "plugins/ingress/data_source/massive_ws";
+    "plugins/ingress/data_source/polymarket";
+    "plugins/ingress/data_source/polymarket_ws";
     "plugins/ingress/data_source/source";
     "plugins/ingress/signal_source";
     "plugins/ingress/signal_source/channel";
@@ -102,32 +116,38 @@ digraph components {
   subgraph cluster_store {
     label="store"; style=rounded;
     "store";
-    "store/log";
+    "store/event_store";
+    "store/postgres";
     "store/projection";
+    "store/sqlite";
   }
-  "server" -> "core" [label="78"];
-  "plugins" -> "core" [label="41"];
-  "server" -> "data" [label="26"];
-  "server" -> "backtest" [label="16"];
+  "server" -> "core" [label="97"];
+  "plugins" -> "core" [label="52"];
+  "server" -> "data" [label="31"];
+  "server" -> "backtest" [label="17"];
+  "engine" -> "core" [label="15"];
   "server" -> "plugins" [label="14"];
-  "engine" -> "core" [label="14"];
   "data" -> "core" [label="11"];
   "server" -> "engine" [label="10"];
-  "plugins" -> "engine" [label="6"];
+  "plugins" -> "engine" [label="7"];
+  "store" -> "core" [label="6"];
   "server" -> "script" [label="4"];
+  "plugins" -> "server" [label="4"];
+  "engine" -> "observability" [label="4"];
+  "cli" -> "core" [label="4"];
   "backtest" -> "engine" [label="4"];
+  "backtest" -> "core" [label="4"];
   "script" -> "core" [label="3"];
-  "plugins" -> "server" [label="3"];
   "plugins" -> "script" [label="3"];
   "plugins" -> "data" [label="3"];
-  "backtest" -> "core" [label="3"];
-  "store" -> "core" [label="2"];
+  "backtest" -> "plugins" [label="3"];
   "script" -> "plugins" [label="2"];
+  "script" -> "data" [label="2"];
   "data" -> "config" [label="2"];
-  "cli" -> "core" [label="2"];
-  "backtest" -> "plugins" [label="2"];
   "tui" -> "top" [label="1"];
-  "script" -> "data" [label="1"];
+  "store" -> "config" [label="1"];
+  "server" -> "observability" [label="1"];
+  "observability" -> "engine" [label="1"];
   "config" -> "core" [label="1"];
   "cli" -> "script" [label="1"];
   "cli" -> "data" [label="1"];
