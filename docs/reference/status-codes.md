@@ -296,6 +296,7 @@ exit non-zero so a promotion script stops on them.
 | `LIVE.NOT_IMPLEMENTED` | Armed, but the venue's order placement is unbuilt (Polymarket: needs EIP-712 signing) |
 | `LIVE.NOT_WIRED` | Armed, but the engine's `submit` deliberately does not auto-place — the live path (`place_order`) is opt-in |
 | `LIVE.NOT_FILLED` | An order response reports no executed fill (pending/rejected, or needs settlement polling) |
+| `LIVE.MALFORMED_FILL` | An order response is missing or has an unparseable `filled_size`/`executed_value`/`fill_fees` field |
 
 The first four `LIVE.*` codes above are the [arming gates](../operate/security.md#arming-gates),
 checked in a fixed order; only the first failing gate is reported.

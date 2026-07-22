@@ -69,13 +69,21 @@ fn on_app_menu_event(app: &tauri::AppHandle, id: &str) {
 // minimize pattern); the context menu also offers Show/Hide/Quit directly, so
 // the window never becomes unreachable if it was hidden rather than closed.
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+  // Degrade gracefully rather than panicking the whole app at startup: an
+  // icon is configured in tauri.conf.json today, so this should always
+  // resolve, but a future config/platform change that leaves it unresolved
+  // must not crash launch over a tray icon.
+  let Some(icon) = app.default_window_icon().cloned() else {
+    log::error!("no default window icon resolved; skipping system tray");
+    return Ok(());
+  };
   let show_item = MenuItem::with_id(app, "tray-show", "Show", true, None::<&str>)?;
   let hide_item = MenuItem::with_id(app, "tray-hide", "Hide", true, None::<&str>)?;
   let quit_item = MenuItem::with_id(app, "tray-quit", "Quit", true, None::<&str>)?;
   let menu = Menu::with_items(app, &[&show_item, &hide_item, &quit_item])?;
 
   TrayIconBuilder::new()
-    .icon(app.default_window_icon().unwrap().clone())
+    .icon(icon)
     .menu(&menu)
     .on_menu_event(|app, event| match event.id.as_ref() {
       "tray-quit" => app.exit(0),
@@ -140,6 +148,23 @@ pub fn run() {
       app.set_menu(menu)?;
       app.on_menu_event(|app, event| on_app_menu_event(app, event.id().0.as_str()));
       build_tray(app.handle())?;
+      // The tray's own "Hide" item is not the only way to minimize-to-tray:
+      // the native close button (titlebar X / Alt-F4 / Cmd-W) must do the same,
+      // not destroy the window and exit the whole process (Tauri's default for
+      // the only window) — that would silently stop price-alert monitoring
+      // instead of backgrounding it, contradicting build_tray's documented
+      // intent. Quitting for real still goes through the tray/menu's
+      // PredefinedMenuItem::quit / "tray-quit", which call app.exit()
+      // directly and never route through this handler.
+      if let Some(window) = app.get_webview_window("main") {
+        let win = window.clone();
+        window.on_window_event(move |event| {
+          if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = win.hide();
+          }
+        });
+      }
       Ok(())
     })
     .run(tauri::generate_context!())
