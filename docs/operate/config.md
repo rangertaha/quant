@@ -257,6 +257,12 @@ backend = "local"              # or "s3" (feature `aws`) / "gcs" (feature `gcp`)
 # log_level = "quant=debug,info"   # else QUANT_LOG, else the built-in default
 metrics   = false                  # enable the engine metrics counters
 
+# [influxdb] — telemetry export (optional; off by default)
+# enabled = true
+# url     = "http://localhost:8086"
+# org     = "my-org"
+# bucket  = "quant"                # token: QUANT_INFLUXDB_TOKEN env, NEVER here
+
 # [routing] — venue load-balancing (optional; empty = each order to its own venue)
 # [[routing.route]]
 # symbol = "BTC-USD"
@@ -266,6 +272,16 @@ metrics   = false                  # enable the engine metrics counters
 # coinbase = 3
 # kraken   = 1
 ```
+
+> **`[influxdb]`.** When `enabled`, `serve` mirrors live telemetry into an
+> InfluxDB v2 bucket for Grafana: an `account` measurement (equity, net target),
+> an `orders` measurement (one point per fill and per risk rejection, tagged by
+> bot/symbol/side/code), and a per-bar `metrics` measurement (fill/rejection/error
+> counts — the same money-path counts as `/metrics`). Best-effort and off the hot
+> path: a full queue or a dead InfluxDB drops points with a warning, never
+> blocking trading. The write token is read from the `QUANT_INFLUXDB_TOKEN`
+> environment variable, never this file; `enabled` with no token disables export
+> with a warning rather than authenticating empty.
 
 > **`[routing]`.** Each `[[routing.route]]` load-balances one symbol's orders
 > across `venues` by the named `policy`, applied to the live order router at

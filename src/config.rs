@@ -12,7 +12,10 @@
 //! `enabled`, `serve` opens the durable event store, replays + verifies it on
 //! boot, and records the money path forward — see `store`), and `[routing]`
 //! (per-symbol venue load-balancing, applied to the live `BrokerRouter` — see
-//! `engine::routing`; empty by default, so every order goes to its own venue).
+//! `engine::routing`; empty by default, so every order goes to its own venue),
+//! and `[influxdb]` (when `enabled`, `serve` mirrors live telemetry — account
+//! numbers, orders, money-path metrics — into an InfluxDB v2 bucket, best-effort
+//! off the hot path; the token is read from `QUANT_INFLUXDB_TOKEN`).
 //! `[data].dir` and `[account]` are parsed and validated but **not yet wired** —
 //! reserved for their phases (the data dir is currently resolved from the
 //! `--data-dir` flag / `QUANT_DATA_DIR`, not this file). The plugin `conf.d`

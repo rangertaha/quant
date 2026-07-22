@@ -636,6 +636,86 @@ async fn record_money_path(
     }
 }
 
+/// Mirror a bar/signal outcome into InfluxDB as best-effort telemetry: the
+/// account numbers, the orders (fills + rejections), and the per-bar money-path
+/// metrics. `record` never blocks or fails — a full queue or dead InfluxDB just
+/// drops points — so this is safe to call inline on the money path.
+///
+/// `account` is `Some((equity, net_target))` on the bar path (where the account
+/// is marked to market) and `None` on the signal path.
+fn emit_telemetry(
+    bus: &crate::plugins::egress::influxdb::TelemetryBus,
+    outcome: &BarOutcome,
+    account: Option<(Decimal, f64)>,
+    ts: chrono::DateTime<chrono::Utc>,
+) {
+    for point in telemetry_points(outcome, account, ts) {
+        bus.record(point);
+    }
+}
+
+/// Build the telemetry points for one outcome — a pure mapping, so it is tested
+/// without a bus or a network. Emits an `account` point (bar path only), an
+/// `orders` point per fill and per rejection, and a per-bar `metrics` point.
+fn telemetry_points(
+    outcome: &BarOutcome,
+    account: Option<(Decimal, f64)>,
+    ts: chrono::DateTime<chrono::Utc>,
+) -> Vec<crate::plugins::egress::influxdb::Point> {
+    use crate::plugins::egress::influxdb::Point;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let f64_of = |d: Decimal| d.to_f64().unwrap_or(f64::NAN);
+    let mut points = Vec::new();
+
+    if let Some((equity, net_target)) = account {
+        points.push(
+            Point::new("account", ts)
+                .field_f64("equity", f64_of(equity))
+                .field_f64("net_target", net_target),
+        );
+    }
+
+    // Orders: one point per fill, one per risk rejection. `filled` and `fills`
+    // are index-aligned (see record_money_path), so zip pairs bot with fill.
+    for ((bot, _signed), fill) in outcome.filled.iter().zip(&outcome.fills) {
+        let side = match fill.side {
+            Side::Buy => "buy",
+            Side::Sell => "sell",
+        };
+        points.push(
+            Point::new("orders", ts)
+                .tag("bot", bot.as_str())
+                .tag("symbol", fill.symbol.as_str())
+                .tag("side", side)
+                .tag("event", "filled")
+                .field_f64("price", f64_of(fill.price.0))
+                .field_f64("qty", f64_of(fill.qty.0))
+                .field_f64("fee", f64_of(fill.fee.0)),
+        );
+    }
+    for (bot, code) in &outcome.rejected {
+        points.push(
+            Point::new("orders", ts)
+                .tag("bot", bot.as_str())
+                .tag("event", "rejected")
+                .tag("code", *code)
+                .field_i64("count", 1),
+        );
+    }
+
+    // Per-bar money-path metrics — the same counts the Prometheus counters track,
+    // so the two observability surfaces agree.
+    points.push(
+        Point::new("metrics", ts)
+            .field_i64("fills", outcome.fills.len() as i64)
+            .field_i64("rejected", outcome.rejected.len() as i64)
+            .field_i64("errors", outcome.dispatch_errors.len() as i64),
+    );
+
+    points
+}
+
 /// Record the boot reconciliation into the durable log.
 ///
 /// For each non-flat position the replay recovered, append a
@@ -773,6 +853,7 @@ pub async fn run(
     events: Option<tokio::sync::broadcast::Sender<String>>,
     state_store: Option<Box<dyn EventStore>>,
     routing: crate::config::RoutingConfig,
+    telemetry: Option<std::sync::Arc<crate::plugins::egress::influxdb::TelemetryBus>>,
 ) -> Result<()> {
     let clock = LiveClock;
     let mut router = BrokerRouter::new();
@@ -903,6 +984,9 @@ pub async fn run(
                     if let Some(store) = state_store.as_deref() {
                         record_money_path(store, &outcome, clock.now()).await;
                     }
+                    if let Some(bus) = telemetry.as_deref() {
+                        emit_telemetry(bus, &outcome, None, clock.now());
+                    }
                 }
                 Err(e) => tracing::error!("signal drive failed: {e}"),
             }
@@ -917,7 +1001,7 @@ pub async fn run(
         for bar in &bars[emitted..] {
             // Drive the bar and read the portfolio-level target in one lock, so
             // the recorded decision reflects the state that produced the fills.
-            let (outcome, net_target) = {
+            let (outcome, net_target, equity) = {
                 let mut sup = state.lock().expect("supervisor lock");
                 // Mark the account to market BEFORE deciding, so the risk gate's
                 // daily-loss halt and concentration cap see live equity (not a
@@ -927,7 +1011,7 @@ pub async fn run(
                 sup.mark_to_market(equity, bar.ts_close);
                 let outcome = drive_bar(&mut sup, &mut router, bar, clock.now(), signals.as_ref());
                 let net_target = sup.bots.iter().filter_map(|b| b.last_target).sum::<f64>();
-                (outcome, net_target)
+                (outcome, net_target, equity)
             };
 
             match outcome {
@@ -948,6 +1032,9 @@ pub async fn run(
                     }
                     if let Some(store) = state_store.as_deref() {
                         record_money_path(store, &outcome, bar.ts_close).await;
+                    }
+                    if let Some(bus) = telemetry.as_deref() {
+                        emit_telemetry(bus, &outcome, Some((equity, net_target)), bar.ts_close);
                     }
                 }
                 Err(e) => tracing::error!("bar failed: {e}"),
@@ -996,6 +1083,67 @@ mod tests {
             policy: policy.into(),
             venues: venues.iter().map(|v| v.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn telemetry_points_cover_account_orders_and_metrics() {
+        use crate::core::event::Fill;
+        use crate::plugins::egress::influxdb::encode_batch;
+        let ts = Utc.timestamp_opt(1_704_117_600, 0).unwrap();
+        let fill = Fill {
+            ts,
+            symbol: Symbol::new("BTC-USD").unwrap(),
+            side: Side::Buy,
+            qty: Quantity(dec!(2)),
+            price: Price(dec!(100)),
+            fee: Price(dec!(0.5)),
+        };
+        let outcome = BarOutcome {
+            filled: vec![("btc".into(), dec!(2))],
+            rejected: vec![("eth".into(), "RISK.RATE_LIMIT")],
+            fills: vec![fill],
+            published: vec![],
+            dispatch_errors: vec![],
+        };
+        let points = telemetry_points(&outcome, Some((dec!(10250.5), 1.5)), ts);
+        let body = encode_batch(&points).expect("points render");
+
+        // Account numbers, the fill (orders), the rejection (orders, by code), and
+        // the per-bar money-path metric counts are all present.
+        assert!(
+            body.contains("account equity=10250.5,net_target=1.5"),
+            "account: {body}"
+        );
+        assert!(
+            body.contains(
+                "orders,bot=btc,symbol=BTC-USD,side=buy,event=filled price=100,qty=2,fee=0.5"
+            ),
+            "fill order: {body}"
+        );
+        assert!(
+            body.contains("orders,bot=eth,event=rejected,code=RISK.RATE_LIMIT count=1i"),
+            "rejection order: {body}"
+        );
+        assert!(
+            body.contains("metrics fills=1i,rejected=1i,errors=0i"),
+            "metrics: {body}"
+        );
+    }
+
+    #[test]
+    fn telemetry_points_omit_account_on_the_signal_path() {
+        // The signal path passes account = None (equity is marked on the bar path).
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        let outcome = BarOutcome {
+            filled: vec![],
+            rejected: vec![],
+            fills: vec![],
+            published: vec![],
+            dispatch_errors: vec![],
+        };
+        let points = telemetry_points(&outcome, None, ts);
+        // No account point; only the always-present per-bar metrics point.
+        assert_eq!(points.len(), 1);
     }
 
     #[test]

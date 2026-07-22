@@ -1173,6 +1173,41 @@ async fn serve(
             .set_notifier(bus);
     }
 
+    // Wire the InfluxDB telemetry export if [influxdb] is enabled: account
+    // numbers, orders, and money-path metrics are mirrored into an InfluxDB v2
+    // bucket for Grafana. The write token is read by name from
+    // QUANT_INFLUXDB_TOKEN (never config); enabled-but-no-token disables export
+    // with a warning rather than authenticating with an empty token. The bus's
+    // worker drains off the hot path; a full queue or dead InfluxDB drops points.
+    let telemetry = if config.influxdb.enabled {
+        match quant::config::InfluxDbConfig::token() {
+            Some(token) => {
+                use quant::plugins::egress::influxdb::{InfluxDbEgress, TelemetryBus};
+                let sink = InfluxDbEgress::new(
+                    &config.influxdb.url,
+                    &config.influxdb.org,
+                    &config.influxdb.bucket,
+                    token,
+                );
+                let (bus, worker) = TelemetryBus::new(sink, 4096);
+                tokio::spawn(worker);
+                println!(
+                    "  influx · telemetry -> {} bucket {}",
+                    config.influxdb.url, config.influxdb.bucket
+                );
+                Some(Arc::new(bus))
+            }
+            None => {
+                eprintln!(
+                    "⚠ [influxdb].enabled but QUANT_INFLUXDB_TOKEN is unset — telemetry export disabled"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Install the Prometheus recorder so the money-path counters (turned on in
     // `main` when [observability].metrics is set) become scrapable at
     // GET /metrics. Only `serve` does this — a one-shot CLI has nothing to
@@ -1371,6 +1406,7 @@ async fn serve(
                 Some(feed_events),
                 state_store,
                 routing_config,
+                telemetry,
             )
             .await
             {
