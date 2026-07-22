@@ -98,6 +98,7 @@ is reference you reach for when you need it.
 | Area | Covers | |
 |---|---|---|
 | [planning/roadmap.md](planning/roadmap.md) | M0–M11, done-criteria, and where each milestone stands | ● |
+| [planning/backend-plan.md](planning/backend-plan.md) | Forward plan for the API / backend / CLI surfaces — the built-but-unwired backlog, phased | ◐ |
 | [planning/training.md](planning/training.md) | Model-driven bots: train as a job, serve as a signal | ○ |
 | [planning/ui.md](planning/ui.md) | Dashboard + Tauri desktop app (post-M5) | ○ |
 | [planning/desktop-app-plan.md](planning/desktop-app-plan.md) | The Tauri desktop client — phased plan | ○ |
