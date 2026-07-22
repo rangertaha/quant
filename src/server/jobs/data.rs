@@ -12,7 +12,7 @@ use chrono::Utc;
 use serde_json::{json, Value};
 
 use crate::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
-use crate::data::Catalog;
+use crate::data::{Catalog, Storage};
 use crate::server::jobs::{param, Job, JobCtx, JobOutcome};
 use crate::server::plugins::{FieldKind, FieldSpec};
 
@@ -21,14 +21,18 @@ use crate::server::plugins::{FieldKind, FieldSpec};
 /// The one place a kind becomes a job — a new job is wired in here and is then
 /// reachable over HTTP and the CLI with no route to add. An unknown kind is
 /// `None`, which the HTTP layer turns into `JOB.UNKNOWN_TYPE`.
-pub fn build_job(kind: &str, data_dir: PathBuf) -> Option<Arc<dyn Job>> {
+pub fn build_job(kind: &str, data_dir: PathBuf, storage: Storage) -> Option<Arc<dyn Job>> {
     use crate::server::jobs::{BacktestJob, CompareJob, ParityJob, SweepJob};
     match kind {
-        "verify" => Some(Arc::new(VerifyJob { data_dir })),
-        "reconcile" => Some(Arc::new(ReconcileJob { data_dir })),
-        "backfill" => Some(Arc::new(BackfillJob { data_dir })),
-        "backtest" => Some(Arc::new(BacktestJob { data_dir })),
-        "sweep" => Some(Arc::new(SweepJob { data_dir })),
+        // Catalogue jobs read/write bars through the configured [storage]
+        // backend, so a serve backfill lands where serve's reads look (no split
+        // brain). `data_dir` stays for the LOCAL run-result store (RunStore).
+        "verify" => Some(Arc::new(VerifyJob { storage })),
+        "reconcile" => Some(Arc::new(ReconcileJob { storage })),
+        "backfill" => Some(Arc::new(BackfillJob { storage })),
+        "backtest" => Some(Arc::new(BacktestJob { data_dir, storage })),
+        "sweep" => Some(Arc::new(SweepJob { data_dir, storage })),
+        // Compare/parity work on stored runs / recorded ticks, not the catalogue.
         "compare" => Some(Arc::new(CompareJob { data_dir })),
         "parity" => Some(Arc::new(ParityJob { data_dir })),
         _ => None,
@@ -139,7 +143,7 @@ pub(super) fn to_field() -> FieldSpec {
 /// live in the result, where a caller inspects them — a dirty catalogue is a
 /// finding, not a failed verification.
 pub struct VerifyJob {
-    pub data_dir: PathBuf,
+    pub storage: Storage,
 }
 
 #[async_trait]
@@ -158,7 +162,7 @@ impl Job for VerifyJob {
         let venue = parse_venue(&params)?;
 
         ctx.progress(0.1, "reading catalogue");
-        let catalog = Catalog::new(&self.data_dir);
+        let catalog = Catalog::with_storage(&self.storage);
         let report = catalog.verify(venue, &symbol, tf).await?;
         ctx.progress(1.0, "verified");
 
@@ -183,7 +187,7 @@ impl Job for VerifyJob {
 /// — a gap remaining after the fetch means the data simply does not exist
 /// upstream, and a caller must know before backtesting over it.
 pub struct BackfillJob {
-    pub data_dir: PathBuf,
+    pub storage: Storage,
 }
 
 #[async_trait]
@@ -213,7 +217,7 @@ impl Job for BackfillJob {
         };
         let range = TimeRange::new(from, to)?;
 
-        let catalog = Catalog::new(&self.data_dir);
+        let catalog = Catalog::with_storage(&self.storage);
         let missing = catalog.missing_ranges(venue, &symbol, tf, range).await?;
         if missing.is_empty() {
             ctx.progress(1.0, "already complete");
@@ -273,7 +277,7 @@ impl Job for BackfillJob {
 /// passes verify but is caught here. Always `SUCCEEDED` — a disagreement is a
 /// finding in the result, not a failed job, the same stance `verify` takes.
 pub struct ReconcileJob {
-    pub data_dir: PathBuf,
+    pub storage: Storage,
 }
 
 /// Whether a venue candle should be compared against the catalogue.
@@ -328,7 +332,7 @@ impl Job for ReconcileJob {
             .unwrap_or(5.0);
 
         ctx.progress(0.1, "reading catalogue");
-        let catalog = Catalog::new(&self.data_dir);
+        let catalog = Catalog::with_storage(&self.storage);
         let mut stored = catalog.read(venue, &symbol, tf).await?;
         stored.retain(|b| range.contains(b.ts_open));
         // Capture the closed-bucket cutoff HERE, before the venue fetch — the same
@@ -438,10 +442,30 @@ mod tests {
 
     #[test]
     fn build_job_maps_known_kinds_and_rejects_the_rest() {
-        assert!(build_job("verify", PathBuf::from("/tmp")).is_some());
-        assert!(build_job("reconcile", PathBuf::from("/tmp")).is_some());
-        assert!(build_job("backfill", PathBuf::from("/tmp")).is_some());
-        assert!(build_job("nonsense", PathBuf::from("/tmp")).is_none());
+        assert!(build_job(
+            "verify",
+            PathBuf::from("/tmp"),
+            Storage::local(std::path::Path::new("/tmp")).unwrap()
+        )
+        .is_some());
+        assert!(build_job(
+            "reconcile",
+            PathBuf::from("/tmp"),
+            Storage::local(std::path::Path::new("/tmp")).unwrap()
+        )
+        .is_some());
+        assert!(build_job(
+            "backfill",
+            PathBuf::from("/tmp"),
+            Storage::local(std::path::Path::new("/tmp")).unwrap()
+        )
+        .is_some());
+        assert!(build_job(
+            "nonsense",
+            PathBuf::from("/tmp"),
+            Storage::local(std::path::Path::new("/tmp")).unwrap()
+        )
+        .is_none());
     }
 
     /// `JOB_KINDS` and `build_job` stay in step, and every job declares a
@@ -450,9 +474,12 @@ mod tests {
     fn every_declared_job_kind_builds_and_has_a_schema() {
         use crate::server::jobs::JOB_KINDS;
         for kind in JOB_KINDS {
-            let job = build_job(kind, PathBuf::from("/tmp")).unwrap_or_else(|| {
-                panic!("JOB_KINDS lists '{kind}' but build_job does not build it")
-            });
+            let job = build_job(
+                kind,
+                PathBuf::from("/tmp"),
+                Storage::local(std::path::Path::new("/tmp")).unwrap(),
+            )
+            .unwrap_or_else(|| panic!("JOB_KINDS lists '{kind}' but build_job does not build it"));
             let fields = job.params();
             assert!(!fields.is_empty(), "{kind} declares no params");
             // A required field with a default is contradictory.
@@ -535,7 +562,12 @@ mod tests {
         catalog.write(&bars).await.unwrap();
 
         let jobs = Jobs::new();
-        let job = build_job("verify", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "verify",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(job, json!({ "symbol": "BTC-USD", "timeframe": "1h" }), "v1");
 
         let rec = wait(&jobs, &id).await;
@@ -561,7 +593,12 @@ mod tests {
             .unwrap();
 
         let jobs = Jobs::new();
-        let job = build_job("verify", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "verify",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(job, json!({ "symbol": "BTC-USD" }), "v2");
 
         let rec = wait(&jobs, &id).await;
@@ -577,7 +614,12 @@ mod tests {
     async fn verify_job_rejects_a_missing_symbol() {
         let dir = tempfile::tempdir().unwrap();
         let jobs = Jobs::new();
-        let job = build_job("verify", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "verify",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(job, json!({ "timeframe": "1h" }), "v3");
 
         let rec = wait(&jobs, &id).await;
@@ -600,7 +642,12 @@ mod tests {
         catalog.write(&bars).await.unwrap();
 
         let jobs = Jobs::new();
-        let job = build_job("backfill", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "backfill",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             json!({ "symbol": "BTC-USD", "timeframe": "1h",
@@ -619,7 +666,12 @@ mod tests {
     async fn backfill_job_rejects_a_bad_date() {
         let dir = tempfile::tempdir().unwrap();
         let jobs = Jobs::new();
-        let job = build_job("backfill", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "backfill",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             json!({ "symbol": "BTC-USD", "from": "not-a-date" }),

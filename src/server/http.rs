@@ -784,7 +784,7 @@ async fn submit_job(
         message: "missing job \"type\"".into(),
     })?;
 
-    let job = build_job(kind, state.data_dir.clone()).ok_or(ApiError {
+    let job = build_job(kind, state.data_dir.clone(), state.storage.clone()).ok_or(ApiError {
         status: StatusCode::BAD_REQUEST,
         code: "JOB.UNKNOWN_TYPE",
         message: format!("no such job type: {kind}"),
@@ -825,7 +825,7 @@ async fn list_job_schemas(State(state): State<Shared>) -> Json<serde_json::Value
     let jobs: Vec<_> = JOB_KINDS
         .iter()
         .filter_map(|kind| {
-            build_job(kind, state.data_dir.clone()).map(|job| {
+            build_job(kind, state.data_dir.clone(), state.storage.clone()).map(|job| {
                 let fields: Vec<_> = job
                     .params()
                     .iter()

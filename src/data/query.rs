@@ -164,6 +164,40 @@ mod tests {
         }
     }
 
+    /// **`Query::open` resolves over a local `with_storage` catalogue.** The CLI
+    /// now builds its catalogue via `[storage]` (`Catalog::with_storage`), so
+    /// `bars --sql` must find the parquet without the double-data-dir path a
+    /// prefix-rooted local store would have produced. Reading back every written
+    /// row proves the URL resolved.
+    #[tokio::test]
+    async fn query_open_resolves_over_a_local_with_storage_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::data::Storage::local(dir.path()).unwrap();
+        let cat = Catalog::with_storage(&storage);
+        cat.write(&bars(50)).await.unwrap();
+
+        let q = Query::open(
+            &cat,
+            Venue::Coinbase,
+            &Symbol::new("BTC-USD").unwrap(),
+            Timeframe::H1,
+        )
+        .await
+        .unwrap();
+        let batches = q
+            .sql("SELECT ts_open FROM bars")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            rows, 50,
+            "all written bars are readable — path resolved once"
+        );
+    }
+
     #[tokio::test]
     async fn both_registered_indicators_are_callable_from_sql() {
         let dir = tempfile::tempdir().unwrap();

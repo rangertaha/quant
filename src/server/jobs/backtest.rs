@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::backtest::{run as run_backtest, BacktestConfig, Metrics};
 use crate::core::{Bar, Error, Result, Symbol, TimeRange, Timeframe, Venue};
-use crate::data::Catalog;
+use crate::data::{Catalog, Storage};
 use crate::engine::{FillConfig, GateLimits, SizerConfig};
 use crate::plugins::process::strategy::{SmaCross, Strategy};
 use crate::server::jobs::data::{
@@ -152,6 +152,7 @@ fn metrics_json(m: &Metrics) -> Value {
 /// does with and without `--bot`.
 pub struct BacktestJob {
     pub data_dir: PathBuf,
+    pub storage: Storage,
 }
 
 #[async_trait]
@@ -218,7 +219,7 @@ impl Job for BacktestJob {
         let venue = parse_venue(&params)?;
 
         ctx.progress(0.1, "reading catalogue");
-        let catalog = Catalog::new(&self.data_dir);
+        let catalog = Catalog::with_storage(&self.storage);
         let bars = load_bars(&catalog, venue, &symbol, tf, &params).await?;
         let config = build_config(&params)?;
 
@@ -290,6 +291,7 @@ impl Job for BacktestJob {
 /// is the parameter pair.
 pub struct SweepJob {
     pub data_dir: PathBuf,
+    pub storage: Storage,
 }
 
 /// A grid axis is a list of periods (`[5, 10, 20]`) or a single period (`10`).
@@ -357,7 +359,7 @@ impl Job for SweepJob {
         let venue = parse_venue(&params)?;
 
         ctx.progress(0.05, "reading catalogue");
-        let catalog = Catalog::new(&self.data_dir);
+        let catalog = Catalog::with_storage(&self.storage);
         let bars = load_bars(&catalog, venue, &symbol, tf, &params).await?;
         let config = build_config(&params)?;
 
@@ -753,9 +755,24 @@ mod tests {
 
     #[test]
     fn build_job_maps_the_compute_kinds() {
-        assert!(build_job("backtest", PathBuf::from("/tmp")).is_some());
-        assert!(build_job("sweep", PathBuf::from("/tmp")).is_some());
-        assert!(build_job("compare", PathBuf::from("/tmp")).is_some());
+        assert!(build_job(
+            "backtest",
+            PathBuf::from("/tmp"),
+            Storage::local(std::path::Path::new("/tmp")).unwrap()
+        )
+        .is_some());
+        assert!(build_job(
+            "sweep",
+            PathBuf::from("/tmp"),
+            Storage::local(std::path::Path::new("/tmp")).unwrap()
+        )
+        .is_some());
+        assert!(build_job(
+            "compare",
+            PathBuf::from("/tmp"),
+            Storage::local(std::path::Path::new("/tmp")).unwrap()
+        )
+        .is_some());
     }
 
     /// A minimal stored run with a single buy fill at `price` — enough to drive
@@ -797,7 +814,12 @@ mod tests {
         store.write(&run_with("b", 42_210.0)).unwrap(); // +50 bps on the buy
 
         let jobs = Jobs::new();
-        let job = build_job("compare", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "compare",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             json!({ "a": "a", "b": "b", "tolerance_bps": 10.0 }),
@@ -819,7 +841,12 @@ mod tests {
     async fn compare_job_rejects_a_missing_run() {
         let dir = tempfile::tempdir().unwrap();
         let jobs = Jobs::new();
-        let job = build_job("compare", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "compare",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(job, json!({ "a": "nope", "b": "nope" }), "c2");
 
         let rec = wait(&jobs, &id).await;
@@ -880,7 +907,12 @@ mod tests {
             .unwrap();
 
         let jobs = Jobs::new();
-        let job = build_job("parity", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "parity",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             json!({ "run": "r1", "bot": "fn config() { #{ instrument: \"BTC-USD\", timeframe: \"1h\" } } fn on_bar(ctx) { 0.5 }", "ticks": tick_rows() }),
@@ -907,7 +939,12 @@ mod tests {
             .unwrap();
 
         let jobs = Jobs::new();
-        let job = build_job("parity", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "parity",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             // …but replaying the ticks through this bot goes long.
@@ -929,7 +966,12 @@ mod tests {
     async fn parity_job_rejects_a_missing_run() {
         let dir = tempfile::tempdir().unwrap();
         let jobs = Jobs::new();
-        let job = build_job("parity", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "parity",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             json!({ "run": "nope", "bot": "fn on_bar(ctx){0.0}", "ticks": tick_rows() }),
@@ -949,7 +991,12 @@ mod tests {
             .unwrap();
 
         let jobs = Jobs::new();
-        let job = build_job("parity", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "parity",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             json!({ "run": "r3", "bot": "fn on_bar(ctx){0.0}", "ticks": [] }),
@@ -967,7 +1014,12 @@ mod tests {
     async fn backtest_job_runs_the_builtin_strategy() {
         let (dir, _) = seeded_catalog().await;
         let jobs = Jobs::new();
-        let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "backtest",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             json!({ "symbol": "BTC-USD", "timeframe": "1h", "fast": 5, "slow": 20 }),
@@ -996,7 +1048,12 @@ mod tests {
     async fn backtest_job_runs_an_inline_bot() {
         let (dir, _) = seeded_catalog().await;
         let jobs = Jobs::new();
-        let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "backtest",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         // Minimal always-flat bot: valid source, deterministic.
         let bot =
             r#"fn config() { #{ instrument: "BTC-USD", timeframe: "1h" } } fn on_bar(ctx) { 0.0 }"#;
@@ -1013,7 +1070,12 @@ mod tests {
     async fn backtest_job_rejects_fast_not_less_than_slow() {
         let (dir, _) = seeded_catalog().await;
         let jobs = Jobs::new();
-        let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "backtest",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             json!({ "symbol": "BTC-USD", "fast": 50, "slow": 20 }),
@@ -1030,7 +1092,12 @@ mod tests {
     async fn backtest_job_reports_no_data_for_an_empty_catalogue() {
         let dir = tempfile::tempdir().unwrap();
         let jobs = Jobs::new();
-        let job = build_job("backtest", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "backtest",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(job, json!({ "symbol": "BTC-USD" }), "bt4");
 
         let rec = wait(&jobs, &id).await;
@@ -1044,7 +1111,12 @@ mod tests {
     async fn sweep_job_ranks_the_grid_best_first() {
         let (dir, _) = seeded_catalog().await;
         let jobs = Jobs::new();
-        let job = build_job("sweep", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "sweep",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             json!({ "symbol": "BTC-USD", "fast": [5, 10], "slow": [20, 30] }),
@@ -1072,7 +1144,12 @@ mod tests {
     async fn sweep_job_rejects_a_grid_with_no_valid_pair() {
         let (dir, _) = seeded_catalog().await;
         let jobs = Jobs::new();
-        let job = build_job("sweep", dir.path().to_path_buf()).unwrap();
+        let job = build_job(
+            "sweep",
+            dir.path().to_path_buf(),
+            Storage::local(dir.path()).unwrap(),
+        )
+        .unwrap();
         let id = jobs.submit(
             job,
             json!({ "symbol": "BTC-USD", "fast": [50], "slow": [20] }),

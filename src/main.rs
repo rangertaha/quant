@@ -389,7 +389,21 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let catalog = Catalog::new(resolve_data_dir(cli.data_dir));
+    let data_dir = resolve_data_dir(cli.data_dir);
+    // Honor [storage] so the CLI catalogue reads and writes the SAME backend
+    // `serve` does. Without this an operator with `[storage] backend = "s3"`
+    // backfills to the local data dir while `serve` reads an empty cloud store —
+    // a split brain. A local backend delegates to `Catalog::new` (identical
+    // layout), so the zero-config path is unchanged; only a cloud config
+    // changes behaviour. A storage/config error falls back to a local catalogue
+    // (the config parse error, if any, was already reported in `main`).
+    let catalog = match quant::config::Config::load(None, &resolve_config_dir())
+        .ok()
+        .and_then(|cfg| quant::data::Storage::from_config(&cfg.storage, &data_dir).ok())
+    {
+        Some(storage) => Catalog::with_storage(&storage),
+        None => Catalog::new(data_dir),
+    };
 
     match cli.command {
         Command::Backfill { what } => match what {

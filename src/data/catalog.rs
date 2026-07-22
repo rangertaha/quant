@@ -98,25 +98,23 @@ impl Catalog {
     pub fn with_storage(storage: &Storage) -> Self {
         let base = storage.base_url();
         if base.scheme() == "file" {
-            // `Storage::from_config` roots the local store AT the data dir
-            // (`new_with_prefix`), so keys are relative and the prefix is empty.
-            let root = base.to_file_path().unwrap_or_default();
-            Catalog {
-                store: storage.store(),
-                prefix: StorePath::default(),
-                base_url: base.clone(),
-                root,
-            }
-        } else {
-            // A cloud store is rooted at the bucket, so keys must carry the
-            // config prefix, which lives in the base URL's path.
-            let prefix = StorePath::from(base.path().trim_matches('/'));
-            Catalog {
-                store: storage.store(),
-                prefix,
-                base_url: base.clone(),
-                root: PathBuf::new(),
-            }
+            // A local backend IS the zero-config catalogue: delegate to `new`,
+            // which uses a root-rooted `LocalFileSystem` with the absolute data
+            // dir as the key prefix and a `file:///` base. Reusing that one local
+            // layout is what keeps `Query::open` (which registers the store at the
+            // base URL and lets DataFusion resolve the series URL) correct — a
+            // prefix-rooted store with a full-path base URL would make DataFusion
+            // prepend the data dir twice (`data_dir/data_dir/…`).
+            return Catalog::new(base.to_file_path().unwrap_or_default());
+        }
+        // A cloud store is rooted at the bucket, so keys must carry the config
+        // prefix, which lives in the base URL's path.
+        let prefix = StorePath::from(base.path().trim_matches('/'));
+        Catalog {
+            store: storage.store(),
+            prefix,
+            base_url: base.clone(),
+            root: PathBuf::new(),
         }
     }
 
