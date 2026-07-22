@@ -511,6 +511,12 @@ export default function App() {
   // Selection belongs to one symbol's drawing set — switching symbols must
   // drop it, or returning to the old symbol resurrects a stale style bar.
   useEffect(() => setSelectedDrawing(null), [symbol])
+  // `hover` only updates when the mouse moves over the chart (Chart.tsx's
+  // crosshair handler) — switching symbol/timeframe/venue via the watchlist,
+  // search modal, or command palette (none of which move the mouse) left the
+  // OLD series' OHLC frozen in the legend, labeled with the NEW symbol's name,
+  // until the next mouse move happened to re-fire the crosshair event.
+  useEffect(() => setHover(undefined), [symbol, timeframe, venue])
   const deleteSelected = () => {
     if (toggles.locked) return
     setSymDrawings(symDrawings.filter((d) => d.id !== selectedDrawing))

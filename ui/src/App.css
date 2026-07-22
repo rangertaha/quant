@@ -966,6 +966,13 @@
   min-height: 0;
   overflow-y: auto;
 }
+/* One wrapper per tab (kept mounted so switching tabs doesn't discard a
+   panel's in-progress state) — height:100% so panels like .rhai that size
+   themselves against their containing block still fill .tab-content exactly
+   as they did when they were its direct (sole) child. */
+.tab-pane {
+  height: 100%;
+}
 .stacked {
   display: flex;
   flex-direction: column;

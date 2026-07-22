@@ -101,6 +101,14 @@ export function useAlerts(client?: QuantClient): AlertsApi {
   const prev = useRef<Record<string, number>>({})
   // Monotonic counter for ids — avoids Date.now()/random collisions on a burst.
   const seq = useRef(0)
+  // Every id (temp or server) the user has explicitly deleted this session.
+  // The mount-time hydration GET is a snapshot that can be in flight (or the
+  // server's own DELETE not yet processed) when the user deletes something —
+  // without this, the stale snapshot's response still contains that id and
+  // silently re-adds it. Also doubles as the guard against add()'s
+  // create-then-remove race below. Never cleared (a session-lifetime set of a
+  // few dozen ids at most, not a real memory concern).
+  const deletedIdsRef = useRef<Set<string>>(new Set())
 
   // A client bound to the saved connection when the caller didn't supply one.
   // Built once: the connection is read at mount, matching how the rest of the
@@ -124,7 +132,14 @@ export function useAlerts(client?: QuantClient): AlertsApi {
         setAlerts((local) => {
           const byId = new Map(local.map((a) => [a.id, a]))
           const serverIds = new Set(defs.map((d) => d.id))
-          const hydrated = defs.map((d) => fromServer(d, byId.get(d.id)))
+          // Excludes anything the user has since deleted — this GET was a
+          // snapshot fetched before that delete (or before the server's own
+          // DELETE finished processing), so its response can still list an id
+          // the user already removed; without this filter it would silently
+          // reappear.
+          const hydrated = defs
+            .filter((d) => !deletedIdsRef.current.has(d.id))
+            .map((d) => fromServer(d, byId.get(d.id)))
           // Keep local-only alerts the server does not know about — one created
           // while the server was unreachable, or an optimistic add still in
           // flight — so hydration never silently drops a user's alert.
@@ -155,6 +170,18 @@ export function useAlerts(client?: QuantClient): AlertsApi {
       api
         .createAlert({ symbol, op: condition, price, message: note })
         .then((created) => {
+          // The user removed this alert (by its temp id) before the create
+          // round-tripped — the temp-id row is already gone from local state,
+          // so the swap below would find nothing to update, but the server
+          // now holds a durable record the client would otherwise lose track
+          // of and later resurrect via hydration. Delete it immediately
+          // instead, and mark the real id too in case hydration races in
+          // before this DELETE lands.
+          if (deletedIdsRef.current.has(tempId)) {
+            deletedIdsRef.current.add(created.id)
+            api.deleteAlert(created.id).catch(() => {})
+            return
+          }
           setAlerts((list) =>
             list.map((a) =>
               a.id === tempId
@@ -173,6 +200,7 @@ export function useAlerts(client?: QuantClient): AlertsApi {
 
   const remove: AlertsApi['remove'] = useCallback(
     (id) => {
+      deletedIdsRef.current.add(id)
       setAlerts((list) => list.filter((a) => a.id !== id))
       // Idempotent server-side; a local-only id simply removes nothing there.
       api.deleteAlert(id).catch(() => {})

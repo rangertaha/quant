@@ -1,8 +1,16 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 
 import { useAlerts } from './alerts'
-import type { QuantClient } from './api'
+import type { AlertDef, QuantClient } from './api'
+
+function deferred<T>() {
+  let resolve!: (v: T) => void
+  const promise = new Promise<T>((r) => {
+    resolve = r
+  })
+  return { promise, resolve }
+}
 
 // A client that stays "offline": mount-hydrate returns no server alerts, and
 // createAlert/deleteAlert reject/resolve so an added alert lives locally. This
@@ -67,5 +75,73 @@ describe('useAlerts crossing detection', () => {
     act(() => result.current.evaluate({ 'ETH-USD': 95 }))
     act(() => result.current.evaluate({ 'ETH-USD': 105 }))
     expect(result.current.alerts[0].triggered).toBe(false)
+  })
+})
+
+describe('useAlerts server-sync races', () => {
+  it('deleting an alert while the mount-time hydration GET is still in flight does not resurrect it', async () => {
+    localStorage.setItem(
+      'quant.alerts',
+      JSON.stringify([
+        { id: 'srv-1', symbol: 'BTC-USD', price: 100, condition: 'above', createdAt: Date.now(), triggered: false },
+      ]),
+    )
+    const hydrate = deferred<AlertDef[]>()
+    const client = {
+      alerts: () => hydrate.promise,
+      createAlert: () => Promise.reject(new Error('offline')),
+      deleteAlert: () => Promise.resolve(),
+    } as unknown as QuantClient
+
+    const { result } = renderHook(() => useAlerts(client))
+    // Loaded synchronously from localStorage, visible before hydration resolves.
+    expect(result.current.alerts.map((a) => a.id)).toEqual(['srv-1'])
+
+    act(() => result.current.remove('srv-1'))
+    expect(result.current.alerts).toEqual([])
+
+    // The in-flight GET resolves with a stale snapshot fetched before the
+    // delete — it still lists the alert the user just removed.
+    await act(async () => {
+      hydrate.resolve([
+        {
+          id: 'srv-1',
+          symbol: 'BTC-USD',
+          op: 'above',
+          price: 100,
+          active: true,
+          created_at: new Date().toISOString(),
+        },
+      ])
+    })
+
+    expect(result.current.alerts).toEqual([])
+  })
+
+  it('removing an alert before its createAlert round-trip resolves deletes the server record instead of resurrecting it', async () => {
+    const create = deferred<{ id: string; created_at: string }>()
+    const deleteAlert = vi.fn(() => Promise.resolve())
+    const client = {
+      alerts: () => Promise.resolve([]),
+      createAlert: () => create.promise,
+      deleteAlert,
+    } as unknown as QuantClient
+
+    const { result } = renderHook(() => useAlerts(client))
+    await act(async () => {}) // flush mount hydration
+
+    act(() => result.current.add('BTC-USD', 100, 'above'))
+    const tempId = result.current.alerts[0].id
+    act(() => result.current.remove(tempId))
+    expect(result.current.alerts).toEqual([])
+
+    // The create round-trips AFTER the user already removed the temp row.
+    await act(async () => {
+      create.resolve({ id: 'srv-99', created_at: new Date().toISOString() })
+    })
+
+    // No ghost re-added locally, and the now-orphaned server record is cleaned up.
+    expect(result.current.alerts).toEqual([])
+    expect(deleteAlert).toHaveBeenCalledWith('srv-99')
   })
 })
