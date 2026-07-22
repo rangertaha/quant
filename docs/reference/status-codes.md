@@ -151,6 +151,7 @@ hand-coded at each call site. Adding a code means declaring its policy once.
 | `RISK.NET_SHORT_CLAMPED` | Warn | no |
 | `RISK.BUYING_POWER_CLIPPED` | Warn | no |
 | `RISK.BELOW_MIN_NOTIONAL` | Info | no |
+| `RISK.INVALID_REDUCE` | Warn | no |
 | `RISK.DAILY_LOSS_HALT` | **Critical** | **all bots** |
 | `RISK.KILL_SWITCH` | Critical | all bots |
 
@@ -158,6 +159,10 @@ Checks in the **mandatory prelude** — kill switch, daily loss, global
 concentration, sleeve cap, spot clamp, order state machine — are compiled in and
 cannot be disabled or reconfigured via `disable_plugin` or
 `set_plugin_config`. Plugin checks append to that set; they never replace it.
+A plugin check's `Reduce` verdict is validated by the gate itself — a malformed
+reduction (≤ 0, or larger than the order it claims to reduce) is rejected as
+`RISK.INVALID_REDUCE` rather than trusted, since the mandatory prelude only
+ever examined the original size.
 `disable_plugin` refuses `kind: RiskCheck` outright, and a startup assertion
 verifies the mandatory set is non-empty.
 

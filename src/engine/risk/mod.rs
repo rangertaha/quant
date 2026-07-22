@@ -27,7 +27,10 @@ use crate::engine::broker::Order;
 pub enum Verdict {
     Allow,
     /// Monotonically non-increasing, never sign-flipping. A check that could
-    /// *raise* a size would put sizing back in a plugin.
+    /// *raise* a size would put sizing back in a plugin. ENFORCED by
+    /// [`Gate::evaluate`], fail-closed: a malformed reduction (≤ 0, or larger
+    /// than the order) from a buggy plugin check becomes
+    /// `Reject("RISK.INVALID_REDUCE")` rather than being trusted.
     Reduce(Decimal),
     Reject(&'static str),
 }
@@ -244,6 +247,16 @@ impl Gate {
                 }
                 match check.check(order, *price, state) {
                     Verdict::Allow => {}
+                    // The Reduce invariant (never raise a size, never flip
+                    // sign) is enforced HERE, not trusted: every mandatory
+                    // check upstream evaluated the ORIGINAL qty, so an
+                    // up-sized or negative "reduction" from a buggy plugin
+                    // check would execute unexamined — sizing back in a
+                    // plugin's hands. Fail closed instead.
+                    Verdict::Reduce(q) if q <= Decimal::ZERO || q > order.qty.0 => {
+                        verdict = Verdict::Reject("RISK.INVALID_REDUCE");
+                        break;
+                    }
                     other => {
                         verdict = other;
                         break;
@@ -661,5 +674,62 @@ mod tests {
             s.orders_this_second, 1,
             "a reduced order counts toward the rate"
         );
+    }
+
+    #[test]
+    fn an_upsizing_reduce_is_rejected_not_trusted() {
+        // A buggy plugin check "reduces" 10 to 20. The mandatory prelude only
+        // ever examined qty 10, so trusting the verdict would execute a doubled
+        // order no check has seen. The gate must fail closed.
+        let gate = Gate::new().with_check(Box::new(ForceReduce(dec!(20))));
+        let mut s = state(dec!(1000000));
+
+        let v = ev(&gate, order(Side::Buy, dec!(10)), dec!(100), &mut s);
+
+        assert_eq!(v[0], Verdict::Reject("RISK.INVALID_REDUCE"));
+        assert_eq!(
+            s.exposure_of("BTC-USD"),
+            Decimal::ZERO,
+            "nothing was applied to provisional state"
+        );
+        assert_eq!(s.orders_this_second, 0, "a rejected order is not counted");
+    }
+
+    #[test]
+    fn a_negative_reduce_is_rejected_not_trusted() {
+        // Reduce(-5) would invert side semantics downstream (a Buy of -5 books
+        // as a sell, with a negative fee). Fail closed.
+        let gate = Gate::new().with_check(Box::new(ForceReduce(dec!(-5))));
+        let mut s = state(dec!(1000000));
+
+        let v = ev(&gate, order(Side::Buy, dec!(10)), dec!(100), &mut s);
+
+        assert_eq!(v[0], Verdict::Reject("RISK.INVALID_REDUCE"));
+        assert_eq!(s.exposure_of("BTC-USD"), Decimal::ZERO);
+    }
+
+    #[test]
+    fn a_zero_reduce_is_rejected_not_submitted() {
+        // Reduce(0) is "don't trade" wearing an approval — passing it through
+        // would submit a zero-qty order and count a phantom trade.
+        let gate = Gate::new().with_check(Box::new(ForceReduce(Decimal::ZERO)));
+        let mut s = state(dec!(1000000));
+
+        let v = ev(&gate, order(Side::Buy, dec!(10)), dec!(100), &mut s);
+
+        assert_eq!(v[0], Verdict::Reject("RISK.INVALID_REDUCE"));
+    }
+
+    #[test]
+    fn a_reduce_at_exactly_the_order_qty_still_executes() {
+        // The boundary: q == order.qty is a no-op reduction, not an up-size —
+        // it must stay approved.
+        let gate = Gate::new().with_check(Box::new(ForceReduce(dec!(10))));
+        let mut s = state(dec!(1000000));
+
+        let v = ev(&gate, order(Side::Buy, dec!(10)), dec!(100), &mut s);
+
+        assert_eq!(v[0], Verdict::Reduce(dec!(10)));
+        assert_eq!(s.exposure_of("BTC-USD"), dec!(1000));
     }
 }
