@@ -85,7 +85,7 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 enum Command {
     /// Fetch market data into the local catalogue, or inspect what is stored.
     ///
@@ -117,6 +117,9 @@ enum Command {
         symbol: String,
         #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
         tf: String,
+        /// Venue the stored bars were backfilled under.
+        #[arg(long, default_value = "coinbase", value_name = "VENUE")]
+        venue: String,
         /// Inclusive start [default: earliest stored]
         #[arg(long, value_name = "DATE", help = DATE_HELP)]
         from: Option<String>,
@@ -293,7 +296,7 @@ enum Command {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 enum Backfill {
     /// Fetch candles for an instrument, filling only what is missing.
     #[command(
@@ -330,6 +333,9 @@ enum Backfill {
         symbol: String,
         #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
         tf: String,
+        /// Venue the stored bars were backfilled under.
+        #[arg(long, default_value = "coinbase", value_name = "VENUE")]
+        venue: String,
         /// Rows to show
         #[arg(long, default_value_t = 10, value_name = "N")]
         limit: usize,
@@ -416,9 +422,10 @@ async fn run(cli: Cli) -> Result<()> {
             Backfill::Bars {
                 symbol,
                 tf,
+                venue,
                 limit,
                 sql,
-            } => bars(&catalog, &symbol, &tf, limit, sql.as_deref()).await,
+            } => bars(&catalog, &symbol, &tf, &venue, limit, sql.as_deref()).await,
         },
         Command::Paper {
             symbol,
@@ -468,6 +475,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Backtest {
             symbol,
             tf,
+            venue,
             from,
             to,
             bot,
@@ -481,6 +489,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &catalog,
                 &symbol,
                 &tf,
+                &venue,
                 from.as_deref(),
                 to.as_deref(),
                 bot.as_deref(),
@@ -1551,6 +1560,7 @@ async fn backtest(
     catalog: &Catalog,
     symbol: &str,
     tf: &str,
+    venue: &str,
     from: Option<&str>,
     to: Option<&str>,
     bot: Option<&std::path::Path>,
@@ -1566,8 +1576,9 @@ async fn backtest(
 
     let symbol = Symbol::new(symbol)?;
     let tf: Timeframe = tf.parse()?;
+    let venue: Venue = venue.parse()?;
 
-    let mut bars = catalog.read(Venue::Coinbase, &symbol, tf).await?;
+    let mut bars = catalog.read(venue, &symbol, tf).await?;
     // Apply the `--from`/`--to` window (tested in cli::resolve_window). None means
     // no window; the resolver handles a `--to` without `--from` correctly.
     if let Some(range) = quant::cli::resolve_window(from, to, Utc::now())? {
@@ -1576,7 +1587,8 @@ async fn backtest(
 
     if bars.is_empty() {
         return Err(Error::Other(anyhow::anyhow!(
-            "no bars stored for {symbol} {tf} — run `quant backfill run {symbol} --from <DATE>` first"
+            "no bars stored for {symbol} {tf} on {venue} — run \
+             `quant backfill run {symbol} --venue {venue} --from <DATE>` first"
         )));
     }
 
@@ -1898,12 +1910,14 @@ async fn bars(
     catalog: &Catalog,
     symbol: &str,
     tf: &str,
+    venue: &str,
     limit: usize,
     sql: Option<&str>,
 ) -> Result<()> {
     let symbol = Symbol::new(symbol)?;
     let tf: Timeframe = tf.parse()?;
-    let q = quant::data::Query::open(catalog, Venue::Coinbase, &symbol, tf).await?;
+    let venue: Venue = venue.parse()?;
+    let q = quant::data::Query::open(catalog, venue, &symbol, tf).await?;
 
     let sql = sql.map(str::to_string).unwrap_or_else(|| {
         format!(
@@ -1934,6 +1948,38 @@ mod tests {
     }
     fn sig(name: &str) -> SignalName {
         SignalName::new(name).unwrap()
+    }
+
+    /// Regression test: `test`/`backtest` and `backfill bars` used to hardcode
+    /// `Venue::Coinbase`, silently ignoring the venue the caller's data was
+    /// actually backfilled under (ONLY `backfill run` and `paper` accepted
+    /// `--venue`). Both now parse it, default to `coinbase` so existing
+    /// invocations are unaffected.
+    #[test]
+    fn backtest_and_bars_accept_a_venue_flag() {
+        use clap::Parser;
+
+        let cli = Cli::parse_from(["quant", "test", "BTC-USD", "--venue", "kraken"]);
+        match cli.command {
+            Command::Backtest { venue, .. } => assert_eq!(venue, "kraken"),
+            other => panic!("expected Backtest, got {other:?}"),
+        }
+
+        let cli = Cli::parse_from(["quant", "test", "BTC-USD"]);
+        match cli.command {
+            Command::Backtest { venue, .. } => {
+                assert_eq!(venue, "coinbase", "default is unchanged")
+            }
+            other => panic!("expected Backtest, got {other:?}"),
+        }
+
+        let cli = Cli::parse_from(["quant", "backfill", "bars", "BTC-USD", "--venue", "binance"]);
+        match cli.command {
+            Command::Backfill {
+                what: Backfill::Bars { venue, .. },
+            } => assert_eq!(venue, "binance"),
+            other => panic!("expected Backfill::Bars, got {other:?}"),
+        }
     }
 
     #[test]
