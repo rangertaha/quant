@@ -458,6 +458,15 @@ async fn record_money_path(
     outcome: &BarOutcome,
     ts: chrono::DateTime<chrono::Utc>,
 ) {
+    // `filled` and `fills` are pushed in lockstep by `dispatch_orders`, so index
+    // i in one matches i in the other; assert it so a future refactor that pushes
+    // one without the other trips a test rather than silently zip-truncating the
+    // durable log.
+    debug_assert_eq!(
+        outcome.filled.len(),
+        outcome.fills.len(),
+        "filled/fills must stay 1:1 for the durable log"
+    );
     for ((bot, _signed), fill) in outcome.filled.iter().zip(&outcome.fills) {
         let coid = format!("co_{}", uuid::Uuid::new_v4());
         let side = match fill.side {
@@ -488,7 +497,10 @@ async fn record_money_path(
         let rejected = Record::OrderRejected {
             client_order_id: format!("co_{}", uuid::Uuid::new_v4()),
             code: code.to_string(),
-            reason: bot.clone(),
+            // The bot is the append attribution (`Some(bot)` below); `reason` is
+            // the human label for the rejection, not a second copy of the bot id.
+            // The specific code is in `code`; this is its category.
+            reason: "risk gate rejection".to_string(),
         };
         if let Err(e) = store.append(ts, Some(bot), &rejected).await {
             tracing::error!(bot = %bot, "event store: rejection append failed: {e}");
@@ -1586,6 +1598,19 @@ mod tests {
         let p = Projection::replay(&log).await.unwrap();
         assert_eq!(p.orders_rejected, 1);
         assert_eq!(p.orders_filled, 0);
+
+        // The code carries the specifics; the bot is the append attribution, NOT a
+        // second copy in `reason`.
+        let events = log.read_all().await.unwrap();
+        assert_eq!(events[0].bot.as_deref(), Some("bot0"));
+        let rec: Record = serde_json::from_value(events[0].payload.clone()).unwrap();
+        match rec {
+            Record::OrderRejected { code, reason, .. } => {
+                assert_eq!(code, "RISK.RATE_LIMIT");
+                assert_ne!(reason, "bot0", "reason must not be the bot id");
+            }
+            other => panic!("expected OrderRejected, got {other:?}"),
+        }
     }
 
     /// The boot reconciliation records a PositionAdjusted(-> 0) for each recovered
