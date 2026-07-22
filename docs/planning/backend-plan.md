@@ -136,5 +136,7 @@ bot-orchestration / visual-workflow engine. The control transport is HTTP; see
 
 **Deferred, large** (tracked, not scheduled here): the SurrealDB complementary
 store, the Parquet Decimal128 migration (breaking schema change — task #36),
-multi-instance/cluster config, multi-plugin concurrency (task #35), and
-cross-venue arbitrage. These are their own planning docs / memories.
+multi-instance/cluster config, multi-plugin concurrency (task #35 — the
+data-source ingress and live loop are single-instrument today; concrete staged
+plan in [multi-feed-concurrency.md](multi-feed-concurrency.md)), and cross-venue
+arbitrage. These are their own planning docs / memories.
