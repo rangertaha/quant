@@ -154,9 +154,14 @@ pub fn fmt_delta(key: &str, d: f64) -> String {
 }
 
 /// A signed dollar amount, sign ahead of the symbol: `+$42.00`, `-$3.10`.
+///
+/// The sign is chosen from the ROUNDED cents, not the raw value, so an amount
+/// that rounds to zero (e.g. a `-0.004` fee delta) shows a clean `+$0.00` rather
+/// than a misleading `-$0.00`.
 pub fn fmt_signed_money(v: f64) -> String {
-    let sign = if v < 0.0 { "-" } else { "+" };
-    format!("{sign}${:.2}", v.abs())
+    let cents = (v * 100.0).round() / 100.0;
+    let sign = if cents < 0.0 { "-" } else { "+" };
+    format!("{sign}${:.2}", cents.abs())
 }
 
 // -- backtest presentation ---------------------------------------------------
@@ -446,6 +451,19 @@ mod tests {
     fn signed_money_puts_the_sign_before_the_symbol() {
         assert_eq!(fmt_signed_money(42.0), "+$42.00");
         assert_eq!(fmt_signed_money(-3.1), "-$3.10");
+    }
+
+    #[test]
+    fn signed_money_that_rounds_to_zero_is_positive_not_negative() {
+        // The sign comes from the rounded cents, so a tiny negative that rounds
+        // to zero reads +$0.00, not a misleading -$0.00.
+        assert_eq!(fmt_signed_money(-0.004), "+$0.00");
+        assert_eq!(fmt_signed_money(0.0), "+$0.00");
+        assert_eq!(
+            fmt_signed_money(-0.006),
+            "-$0.01",
+            "a real cent still shows -"
+        );
     }
 
     // -- backtest presentation -----------------------------------------------

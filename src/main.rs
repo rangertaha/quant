@@ -1543,9 +1543,25 @@ fn wire_bot_signals(
 ) -> Result<()> {
     use quant::plugins::ingress::signal_source::published::SignalGraph;
     let mut graph = SignalGraph::new();
+    // Which bot first claimed each published name. `register_signal_specs` alone
+    // cannot catch a cross-bot collision: every bot registers under the single
+    // "bots" owner, and the registry's owner-reload allowance silently MERGES a
+    // second bot that publishes the same name with an identical spec (only a
+    // *differing* spec errors). Two live publishers writing one signal slot is
+    // ambiguous — last-writer-per-bar wins by iteration order — so reject it
+    // explicitly, naming both bots.
+    let mut claimed: std::collections::BTreeMap<quant::core::SignalName, &str> =
+        std::collections::BTreeMap::new();
     for (name, publishes, subscribes) in contracts {
-        // A second bot publishing an already-claimed name is an error here
-        // (fail-fast at boot) rather than two silently-dropped publications.
+        for s in publishes {
+            if let Some(prev) = claimed.insert(s.name.clone(), name.as_str()) {
+                return Err(Error::Other(anyhow::anyhow!(
+                    "VALIDATION.DUPLICATE_NAME: signal '{}' is published by both \
+                     '{prev}' and '{name}' — one signal has one publisher",
+                    s.name
+                )));
+            }
+        }
         sup.register_signal_specs(publishes)?;
         let publish_names: Vec<_> = publishes.iter().map(|s| s.name.clone()).collect();
         graph.add_bot(name.clone(), &publish_names, subscribes);
@@ -1819,6 +1835,27 @@ mod tests {
         assert!(
             sup.validate_signal(&v).is_ok(),
             "the published signal is registered and validates"
+        );
+    }
+
+    #[test]
+    fn wire_bot_signals_rejects_two_bots_publishing_the_same_name() {
+        // Two bots publishing "regime" with an IDENTICAL spec would be silently
+        // merged by the registry (shared "bots" owner + reload allowance), so
+        // wire_bot_signals must reject the collision explicitly — one signal has
+        // one publisher, else last-writer-per-bar wins by iteration order.
+        let mut sup = Supervisor::new(dec!(100000));
+        let contracts = vec![
+            ("A".to_string(), vec![spec("regime")], vec![]),
+            ("B".to_string(), vec![spec("regime")], vec![]),
+        ];
+        let err = wire_bot_signals(&mut sup, &contracts)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("DUPLICATE_NAME") && err.contains('A') && err.contains('B'),
+            "names both publishers: {err}"
         );
     }
 
