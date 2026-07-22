@@ -134,6 +134,10 @@ pub struct Supervisor {
     /// pushed here (non-blocking; the bus drops rather than stalls the loop) so
     /// a Critical halt can reach a webhook. `None` — the default — is a no-op.
     notifier: Option<NotificationBus>,
+    /// Reject codes alerted in the PREVIOUS `realize`, so a persistent halt
+    /// alerts once (on the false→true edge) rather than every bar. See
+    /// `route_reject_alerts`.
+    recently_alerted: std::collections::HashSet<&'static str>,
 }
 
 impl Supervisor {
@@ -152,6 +156,7 @@ impl Supervisor {
             registry: SignalRegistry::new(),
             book: SignalBook::new(),
             notifier: None,
+            recently_alerted: std::collections::HashSet::new(),
         }
     }
 
@@ -559,27 +564,46 @@ impl Supervisor {
                     order.qty = crate::core::Quantity(q);
                     out.orders.push((name, order));
                 }
-                Verdict::Reject(code) => {
-                    // Route the rejection to the alert bus (if configured). The
-                    // bus filters by severity: every reject is Error or Critical,
-                    // so at the default `critical` threshold only the halts
-                    // (`KILL_SWITCH`, `DAILY_LOSS_HALT`) page while a routine
-                    // Error reject (rate limit, concentration) is dropped —
-                    // lower the threshold to `error` to alert on those too.
-                    // `notify` is non-blocking; the alert timestamp is wall-clock
-                    // (an advisory side-effect, not part of the decision trace).
-                    if let Some(bus) = &self.notifier {
-                        bus.notify(Notification::new(
-                            code,
-                            "risk gate rejection",
-                            format!("{name}: {code}"),
-                            Utc::now(),
-                        ));
-                    }
-                    out.rejections.push((name, code));
+                Verdict::Reject(code) => out.rejections.push((name, code)),
+            }
+        }
+        self.route_reject_alerts(&out.rejections);
+    }
+
+    /// Push gate-rejection alerts onto the notifier bus, EDGE-TRIGGERED so a
+    /// persistent halt does not storm the webhook.
+    ///
+    /// Without this, a bot that re-proposes a blocked opening order every bar
+    /// while a `RISK.DAILY_LOSS_HALT` / `RISK.KILL_SWITCH` is engaged would page a
+    /// Critical alert per bar. Instead a code alerts only when it FIRST appears
+    /// (was not rejected in the previous `realize`), stays quiet while it
+    /// persists, and re-alerts if it clears and returns — the same false→true
+    /// edge the off-gate `alert` path uses. The bus still filters by severity, so
+    /// at the default `critical` threshold only the halts page.
+    fn route_reject_alerts(&mut self, rejections: &[(String, &'static str)]) {
+        if self.notifier.is_none() {
+            return;
+        }
+        let this_pass: std::collections::HashSet<&'static str> =
+            rejections.iter().map(|(_, c)| *c).collect();
+        for &code in &this_pass {
+            if !self.recently_alerted.contains(code) {
+                let name = rejections
+                    .iter()
+                    .find(|(_, c)| *c == code)
+                    .map(|(n, _)| n.as_str())
+                    .unwrap_or("");
+                if let Some(bus) = &self.notifier {
+                    bus.notify(Notification::new(
+                        code,
+                        "risk gate rejection",
+                        format!("{name}: {code}"),
+                        Utc::now(),
+                    ));
                 }
             }
         }
+        self.recently_alerted = this_pass;
     }
 
     /// Mark the account to market at `equity` as of `ts`, rolling the daily-loss
@@ -1154,6 +1178,17 @@ mod tests {
             .expect("the notifier is reached within the timeout")
             .expect("a code was forwarded");
         assert_eq!(code, "RISK.KILL_SWITCH");
+
+        // The halt persists: two more bars each re-propose and re-reject the
+        // opening order, but the alert is EDGE-TRIGGERED, so no further
+        // notification is sent (no per-bar alert storm on a stuck halt).
+        let _ = sup.on_bar(&btc_bar(50_000.0));
+        let _ = sup.on_bar(&btc_bar(50_000.0));
+        let repeat = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+        assert!(
+            repeat.is_err(),
+            "a persistent halt must not re-alert every bar (got {repeat:?})"
+        );
     }
 
     /// **`alert()` pushes an off-gate-path halt to the notifier.** The

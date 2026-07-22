@@ -14,9 +14,11 @@
 //! **Wired into `serve`.** When `[notifier].enabled`, `serve` builds a
 //! `NotificationBus` (a [`LogNotifier`] always, plus a [`WebhookNotifier`] when
 //! `QUANT_NOTIFIER_WEBHOOK` holds a POST URL), spawns its worker, and attaches
-//! it to the supervisor via `Supervisor::set_notifier`. Every gate rejection is
-//! pushed onto the bus, and the account halts that arise off the gate path
-//! (`RISK.UNVALUABLE_MARK`) via `Supervisor::alert`. The bus routes by severity:
+//! it to the supervisor via `Supervisor::set_notifier`. Gate rejections are
+//! pushed onto the bus EDGE-TRIGGERED (a code alerts when it first fires, stays
+//! quiet while it persists, and re-alerts if it clears and returns — so a stuck
+//! halt does not page every bar), and the account halts that arise off the gate
+//! path (`RISK.UNVALUABLE_MARK`) via `Supervisor::alert`. The bus routes by severity:
 //! every gate reject is Error or Critical, so at the default `critical` threshold
 //! only the halts (`DAILY_LOSS_HALT`, `KILL_SWITCH`, `UNVALUABLE_MARK`) page while
 //! routine Error rejects (rate limit, concentration) stay quiet unless the
