@@ -1,8 +1,9 @@
 //! The `quant` binary.
 //!
-//! Commands: `data run/status/verify/bars` (alias `backfill`), `test` (alias
-//! `backtest`), `paper`, `server` (alias `serve`), `tui`, `plugin
-//! list/get/config`, `login`, `live`, `mcp`, `docs`. A `--completions <shell>`
+//! Commands: `data run/status/verify/bars` (alias `backfill`), `server` (alias
+//! `serve`), `tui`, `bot validate/test/paper/live/…`, `plugin list/get/config`,
+//! `user`, `group`, `tasks list/status`, `login`, `logout`, `status`, `mcp`,
+//! `docs`. (`test`/`paper`/`live` now live under `bot`.) A `--completions <shell>`
 //! flag prints a completion script. See docs/cli/index.md for the full reference.
 
 use std::io::IsTerminal;
@@ -66,9 +67,9 @@ const DATE_HELP: &str = "Date as YYYY-MM-DD";
         \x20 quant data run BTC-USD --from 2023-01-01 --to 2024-01-01\n\
         \x20 quant data verify\n\n\
         \x20 # Test a strategy over the stored data\n\
-        \x20 quant test BTC-USD --bot strategies/btc_sma.rhai --from 2023-01-01\n\n\
+        \x20 quant bot test BTC-USD --bot strategies/btc_sma.rhai --from 2023-01-01\n\n\
         \x20 # Paper-trade the same script against the live feed\n\
-        \x20 quant paper BTC-USD --bot strategies/btc_sma.rhai\n\n\
+        \x20 quant bot paper BTC-USD --bot strategies/btc_sma.rhai\n\n\
         \x20 # Run the control plane with a bot and an external signal source\n\
         \x20 quant server --bot btc=strategies/btc_sma.rhai:0.5 \\\n\
         \x20              --signal-source strategies/signals/funding_rate.toml\n\n\
@@ -110,81 +111,6 @@ enum Command {
     Data {
         #[command(subcommand)]
         what: Backfill,
-    },
-
-    /// Test a strategy over stored bars (no network, no server).
-    ///
-    /// The development loop: runs a script at full capital with default sizing.
-    /// To run what production would — the bot's configured sleeve and params —
-    /// use the (future) `quant bot test`. Both reach the same engine.
-    ///
-    /// Named `test`; `backtest` remains a visible alias.
-    #[command(
-        name = "test",
-        visible_alias = "backtest",
-        after_help = "EXAMPLE:\n\
-        \x20 quant test BTC-USD --bot strategies/btc_sma.rhai \\\n\
-        \x20            --from 2023-01-01 --to 2024-01-01 --cash 10000"
-    )]
-    Backtest {
-        #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
-        symbol: String,
-        #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
-        tf: String,
-        /// Venue the stored bars were backfilled under.
-        #[arg(long, default_value = "coinbase", value_name = "VENUE")]
-        venue: String,
-        /// Inclusive start [default: earliest stored]
-        #[arg(long, value_name = "DATE", help = DATE_HELP)]
-        from: Option<String>,
-        /// Exclusive end [default: latest stored]
-        #[arg(long, value_name = "DATE", help = DATE_HELP)]
-        to: Option<String>,
-        /// Rhai script to run [default: the built-in sma_cross]
-        #[arg(long, value_name = "FILE")]
-        bot: Option<PathBuf>,
-        /// Fast MA period (built-in strategy only)
-        #[arg(long, default_value_t = 20, value_name = "N")]
-        fast: usize,
-        /// Slow MA period (built-in strategy only)
-        #[arg(long, default_value_t = 50, value_name = "N")]
-        slow: usize,
-        /// Starting cash, in quote currency
-        #[arg(long, default_value_t = 10_000.0, value_name = "AMOUNT")]
-        cash: f64,
-        /// Taker fee, in basis points
-        #[arg(long, default_value_t = 60, value_name = "BPS")]
-        fee_bps: u32,
-        /// Slippage assumption, in basis points
-        #[arg(long, default_value_t = 5, value_name = "BPS")]
-        slippage_bps: u32,
-    },
-
-    /// Paper-trade against the live feed. Real prices, simulated fills.
-    ///
-    /// The last rung before real money: the exact code path `live` uses, only
-    /// the broker differs. Runs in the foreground until interrupted (or until
-    /// `--bars` closed bars).
-    #[command(after_help = "EXAMPLE:\n\
-        \x20 quant paper BTC-USD --bot strategies/btc_sma.rhai --record ticks.jsonl\n\
-        \x20 quant paper BTC-USD --venue binance --bot strategies/btc_sma.rhai")]
-    Paper {
-        #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
-        symbol: String,
-        #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
-        tf: String,
-        /// Live feed to trade against: `coinbase` or `binance`.
-        #[arg(long, default_value = "coinbase", value_name = "VENUE")]
-        venue: String,
-        /// Rhai script to paper-trade
-        #[arg(long, value_name = "FILE")]
-        bot: PathBuf,
-        /// Stop after this many closed bars [default: run until interrupted]
-        #[arg(long, value_name = "N")]
-        bars: Option<usize>,
-        /// Record ticks here so the parity job can replay the session
-        #[arg(long, value_name = "FILE")]
-        record: Option<PathBuf>,
     },
 
     /// Start the control plane: an HTTP API supervising bots on one live feed.
@@ -259,21 +185,6 @@ enum Command {
         /// Base URL of the running server.
         #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
         url: String,
-    },
-
-    /// Arm LIVE-money execution (real orders to a venue).
-    ///
-    /// SAFETY: live execution places real orders. It is gated — it refuses to arm
-    /// without the safety prerequisites (a wired real broker, 2FA), and real
-    /// broker execution is not wired yet, so today this reports what is missing
-    /// rather than trading. Use `quant paper` for a live-feed dry run.
-    Live {
-        /// Address to listen on. A non-loopback bind is refused without TLS.
-        #[arg(long, default_value = "127.0.0.1:8088", value_name = "ADDR")]
-        bind: String,
-        /// Acknowledge that this arms REAL-money trading.
-        #[arg(long)]
-        i_understand_real_money: bool,
     },
 
     /// Run an MCP (Model Context Protocol) server — PLACEHOLDER for future work.
@@ -390,12 +301,68 @@ enum BotCmd {
     Fill { name: String },
     /// Train a bot (ML — future).
     Train { name: String },
-    /// Backtest a bot.
-    Test { name: String },
-    /// Paper-trade a bot.
-    Paper { name: String },
-    /// Arm a bot for live execution.
-    Live { name: String },
+    /// Backtest a bot's script over stored bars (no network, no server).
+    Test {
+        #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
+        symbol: String,
+        #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
+        tf: String,
+        /// Venue the stored bars were backfilled under.
+        #[arg(long, default_value = "coinbase", value_name = "VENUE")]
+        venue: String,
+        /// Inclusive start [default: earliest stored]
+        #[arg(long, value_name = "DATE", help = DATE_HELP)]
+        from: Option<String>,
+        /// Exclusive end [default: latest stored]
+        #[arg(long, value_name = "DATE", help = DATE_HELP)]
+        to: Option<String>,
+        /// Rhai script to run [default: the built-in sma_cross]
+        #[arg(long, value_name = "FILE")]
+        bot: Option<PathBuf>,
+        /// Fast MA period (built-in strategy only)
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        fast: usize,
+        /// Slow MA period (built-in strategy only)
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        slow: usize,
+        /// Starting cash, in quote currency
+        #[arg(long, default_value_t = 10_000.0, value_name = "AMOUNT")]
+        cash: f64,
+        /// Taker fee, in basis points
+        #[arg(long, default_value_t = 60, value_name = "BPS")]
+        fee_bps: u32,
+        /// Slippage assumption, in basis points
+        #[arg(long, default_value_t = 5, value_name = "BPS")]
+        slippage_bps: u32,
+    },
+    /// Paper-trade a bot's script against the live feed (real prices, sim fills).
+    Paper {
+        #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
+        symbol: String,
+        #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
+        tf: String,
+        /// Live feed to trade against: `coinbase` or `binance`.
+        #[arg(long, default_value = "coinbase", value_name = "VENUE")]
+        venue: String,
+        /// Rhai script to paper-trade
+        #[arg(long, value_name = "FILE")]
+        bot: PathBuf,
+        /// Stop after this many closed bars [default: run until interrupted]
+        #[arg(long, value_name = "N")]
+        bars: Option<usize>,
+        /// Record ticks here so the parity job can replay the session
+        #[arg(long, value_name = "FILE")]
+        record: Option<PathBuf>,
+    },
+    /// Arm a bot for LIVE-money execution (gated; real execution deferred).
+    Live {
+        /// Address to listen on. A non-loopback bind is refused without TLS.
+        #[arg(long, default_value = "127.0.0.1:8088", value_name = "ADDR")]
+        bind: String,
+        /// Acknowledge that this arms REAL-money trading.
+        #[arg(long)]
+        i_understand_real_money: bool,
+    },
     /// Pause a bot.
     Pause { name: String },
     /// Flatten a bot's positions.
@@ -548,7 +515,7 @@ async fn main() {
     }
 }
 
-/// `quant live` — arm live-money execution. GATED: it never places real orders
+/// `quant bot live` — arm live-money execution. GATED: it never places real orders
 /// today. It requires the explicit acknowledgement flag, then refuses because the
 /// real-broker execution path is not wired (Phase 5) — reporting what is missing
 /// rather than silently running paper under a "live" label or trading for real.
@@ -556,14 +523,14 @@ async fn live(bind: &str, acknowledged: bool) -> Result<()> {
     if !acknowledged {
         return Err(Error::Other(anyhow::anyhow!(
             "LIVE.NOT_ARMED: live trading places REAL orders. Re-run with \
-             --i-understand-real-money to acknowledge. Use `quant paper` for a \
+             --i-understand-real-money to acknowledge. Use `quant bot paper` for a \
              live-feed dry run."
         )));
     }
     Err(Error::Other(anyhow::anyhow!(
         "LIVE.NOT_WIRED: real-broker execution is not wired yet — no live venue \
          orders are placed (bind {bind} unused). Arming lands with the real-broker \
-         + YubiKey-2FA work (docs/planning/auth-multiuser-2fa.md). Run `quant paper`."
+         + YubiKey-2FA work (docs/planning/auth-multiuser-2fa.md). Run `quant bot paper`."
     )))
 }
 
@@ -706,9 +673,9 @@ fn bot_cmd(cmd: BotCmd) -> Result<()> {
         }
         BotCmd::Fill { .. } => "read fills from the server /account or a run artifact",
         BotCmd::Train { .. } => "ML training is future work (docs/planning/training.md)",
-        BotCmd::Test { .. } => "maps to `quant test` — run that with the bot's script",
-        BotCmd::Paper { .. } => "maps to `quant paper`",
-        BotCmd::Live { .. } => "maps to `quant live` (gated; real execution deferred)",
+        BotCmd::Test { .. } | BotCmd::Paper { .. } | BotCmd::Live { .. } => {
+            unreachable!("test/paper/live are handled directly in the Bot dispatch")
+        }
         BotCmd::Pause { .. } => "control plane: POST /commands (pause) on the running server",
         BotCmd::Flat { .. } => "control plane: POST /commands (flatten)",
         BotCmd::Kill { .. } => "control plane: POST /commands (kill)",
@@ -755,7 +722,9 @@ async fn tasks_cmd(catalog: &Catalog, cmd: TasksCmd) -> Result<()> {
         TasksCmd::List => {
             let runs = store.list()?;
             if runs.is_empty() {
-                println!("no runs stored yet — produce one with `quant test` or `quant paper`");
+                println!(
+                    "no runs stored yet — produce one with `quant bot test` or `quant bot paper`"
+                );
                 return Ok(());
             }
             println!(
@@ -851,25 +820,6 @@ async fn run(cli: Cli) -> Result<()> {
                 sql,
             } => bars(&catalog, &symbol, &tf, &venue, limit, sql.as_deref()).await,
         },
-        Command::Paper {
-            symbol,
-            tf,
-            venue,
-            bot,
-            bars,
-            record,
-        } => {
-            paper(
-                &catalog,
-                &symbol,
-                &tf,
-                &venue,
-                &bot,
-                bars,
-                record.as_deref(),
-            )
-            .await
-        }
         Command::Server {
             bind,
             bots,
@@ -897,15 +847,65 @@ async fn run(cli: Cli) -> Result<()> {
             PluginCmd::Config { plugin, url } => tui_plugin::run(&plugin, &url).await,
         },
         Command::Login { username, url } => tui_plugin::login(&username, &url).await,
-        Command::Live {
-            bind,
-            i_understand_real_money,
-        } => live(&bind, i_understand_real_money).await,
         Command::Mcp => Err(Error::Other(anyhow::anyhow!(
             "MCP.NOT_IMPLEMENTED: the MCP server is a placeholder for future work \
              (exposing the control plane to AI agents/tools over MCP)."
         ))),
-        Command::Bot { cmd } => bot_cmd(cmd),
+        Command::Bot { cmd } => match cmd {
+            BotCmd::Test {
+                symbol,
+                tf,
+                venue,
+                from,
+                to,
+                bot,
+                fast,
+                slow,
+                cash,
+                fee_bps,
+                slippage_bps,
+            } => {
+                backtest(
+                    &catalog,
+                    &symbol,
+                    &tf,
+                    &venue,
+                    from.as_deref(),
+                    to.as_deref(),
+                    bot.as_deref(),
+                    fast,
+                    slow,
+                    cash,
+                    fee_bps,
+                    slippage_bps,
+                )
+                .await
+            }
+            BotCmd::Paper {
+                symbol,
+                tf,
+                venue,
+                bot,
+                bars,
+                record,
+            } => {
+                paper(
+                    &catalog,
+                    &symbol,
+                    &tf,
+                    &venue,
+                    &bot,
+                    bars,
+                    record.as_deref(),
+                )
+                .await
+            }
+            BotCmd::Live {
+                bind,
+                i_understand_real_money,
+            } => live(&bind, i_understand_real_money).await,
+            other => bot_cmd(other),
+        },
         Command::Lock => Err(Error::Other(anyhow::anyhow!(
             "LOCK.NOT_IMPLEMENTED: control-plane lock is a placeholder for future work"
         ))),
@@ -921,35 +921,6 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Tasks { cmd } => tasks_cmd(&catalog, cmd).await,
-        Command::Backtest {
-            symbol,
-            tf,
-            venue,
-            from,
-            to,
-            bot,
-            fast,
-            slow,
-            cash,
-            fee_bps,
-            slippage_bps,
-        } => {
-            backtest(
-                &catalog,
-                &symbol,
-                &tf,
-                &venue,
-                from.as_deref(),
-                to.as_deref(),
-                bot.as_deref(),
-                fast,
-                slow,
-                cash,
-                fee_bps,
-                slippage_bps,
-            )
-            .await
-        }
         Command::Docs { bind } => quant::server::docs::serve(&bind).await,
     }
 }
@@ -1011,7 +982,7 @@ async fn paper(
     // them, so a strategy that trades gated in a backtest and gated live must be
     // gated here too — otherwise paper results reflect a broker path that neither
     // of the other two has, and the comparison is meaningless. Single-strategy
-    // limits: one bot, so the concentration cap is relaxed exactly as `quant test`
+    // limits: one bot, so the concentration cap is relaxed exactly as `quant bot test`
     // relaxes it (per-bot caps don't compose only when there are several bots).
     let gate = Gate::with_limits(GateLimits::single_strategy());
     let mut day_start_equity = starting_cash;
@@ -2401,18 +2372,20 @@ mod tests {
     fn backtest_and_bars_accept_a_venue_flag() {
         use clap::Parser;
 
-        let cli = Cli::parse_from(["quant", "test", "BTC-USD", "--venue", "kraken"]);
+        let cli = Cli::parse_from(["quant", "bot", "test", "BTC-USD", "--venue", "kraken"]);
         match cli.command {
-            Some(Command::Backtest { venue, .. }) => assert_eq!(venue, "kraken"),
-            other => panic!("expected Backtest, got {other:?}"),
+            Some(Command::Bot {
+                cmd: BotCmd::Test { venue, .. },
+            }) => assert_eq!(venue, "kraken"),
+            other => panic!("expected bot test, got {other:?}"),
         }
 
-        let cli = Cli::parse_from(["quant", "test", "BTC-USD"]);
+        let cli = Cli::parse_from(["quant", "bot", "test", "BTC-USD"]);
         match cli.command {
-            Some(Command::Backtest { venue, .. }) => {
-                assert_eq!(venue, "coinbase", "default is unchanged")
-            }
-            other => panic!("expected Backtest, got {other:?}"),
+            Some(Command::Bot {
+                cmd: BotCmd::Test { venue, .. },
+            }) => assert_eq!(venue, "coinbase", "default is unchanged"),
+            other => panic!("expected bot test, got {other:?}"),
         }
 
         // `data` is the command; `backfill` still works as an alias.
