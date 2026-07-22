@@ -134,10 +134,11 @@ pub struct Supervisor {
     /// pushed here (non-blocking; the bus drops rather than stalls the loop) so
     /// a Critical halt can reach a webhook. `None` — the default — is a no-op.
     notifier: Option<NotificationBus>,
-    /// Reject codes alerted in the PREVIOUS `realize`, so a persistent halt
-    /// alerts once (on the false→true edge) rather than every bar. See
-    /// `route_reject_alerts`.
-    recently_alerted: std::collections::HashSet<&'static str>,
+    /// When each alert code was last sent, so a persistent condition re-pages at
+    /// most once per [`Self::ALERT_COOLDOWN`] rather than every bar. A time
+    /// cooldown, not an order-flow edge: nothing a bot proposes (an interleaved
+    /// signal, an allowed reducing order) can reset it. See `notify_throttled`.
+    last_alert: std::collections::HashMap<&'static str, DateTime<Utc>>,
 }
 
 impl Supervisor {
@@ -156,7 +157,7 @@ impl Supervisor {
             registry: SignalRegistry::new(),
             book: SignalBook::new(),
             notifier: None,
-            recently_alerted: std::collections::HashSet::new(),
+            last_alert: std::collections::HashMap::new(),
         }
     }
 
@@ -167,14 +168,40 @@ impl Supervisor {
         self.notifier = Some(bus);
     }
 
+    /// The minimum gap between two alerts of the SAME code. A persistent halt
+    /// re-pages at this cadence (a "still engaged" reminder) instead of every
+    /// bar. Chosen so an incident is not silenced yet a webhook is not stormed.
+    const ALERT_COOLDOWN: chrono::Duration = chrono::Duration::minutes(5);
+
     /// Push a status-code alert onto the notifier bus, if one is attached
     /// (a no-op otherwise). For halts that arise OUTSIDE the gate-reject path —
     /// e.g. an unvaluable mark engaging the kill switch — which would otherwise
-    /// never reach the bus even though `severity_of` marks them Critical. The
-    /// bus filters by severity; `notify` is non-blocking.
-    pub fn alert(&self, code: &'static str, body: impl Into<String>) {
+    /// never reach the bus even though `severity_of` marks them Critical.
+    pub fn alert(&mut self, code: &'static str, body: impl Into<String>) {
+        self.notify_throttled(code, "risk halt", body.into());
+    }
+
+    /// Send an alert for `code`, rate-limited to at most one per
+    /// [`Self::ALERT_COOLDOWN`] so a persistent condition does not storm the
+    /// webhook. A no-op with no notifier attached. The clock (and the alert
+    /// timestamp) is wall-clock — an advisory side-effect, not part of the
+    /// decision trace, so replay determinism is unaffected. The bus still filters
+    /// by severity.
+    fn notify_throttled(&mut self, code: &'static str, title: &str, body: String) {
+        if self.notifier.is_none() {
+            return;
+        }
+        let now = Utc::now();
+        let suppressed = self
+            .last_alert
+            .get(code)
+            .is_some_and(|last| now - *last < Self::ALERT_COOLDOWN);
+        if suppressed {
+            return;
+        }
+        self.last_alert.insert(code, now);
         if let Some(bus) = &self.notifier {
-            bus.notify(Notification::new(code, "risk halt", body, Utc::now()));
+            bus.notify(Notification::new(code, title, body, now));
         }
     }
 
@@ -556,11 +583,6 @@ impl Supervisor {
         let verdicts = self.gate.evaluate(&batch, &mut state);
         // Persist the count so the next tick in the same second continues from it.
         self.orders_this_second = state.orders_this_second;
-        // Whether any order was actually evaluated. A `realize` with no proposed
-        // orders (e.g. a between-bars signal no bot acts on) must NOT touch the
-        // alert-dedup state: it tested nothing, so it neither clears a persistent
-        // halt's suppression nor re-alerts it.
-        let evaluated_orders = !batch.is_empty();
 
         for ((name, mut order), verdict) in proposed.into_iter().zip(verdicts) {
             match verdict {
@@ -572,45 +594,22 @@ impl Supervisor {
                 Verdict::Reject(code) => out.rejections.push((name, code)),
             }
         }
-        if evaluated_orders {
-            self.route_reject_alerts(&out.rejections);
-        }
+        self.route_reject_alerts(&out.rejections);
     }
 
-    /// Push gate-rejection alerts onto the notifier bus, EDGE-TRIGGERED so a
-    /// persistent halt does not storm the webhook.
+    /// Push gate-rejection alerts onto the notifier bus, rate-limited per code
+    /// (see `notify_throttled`) so a persistent halt does not storm.
     ///
-    /// Without this, a bot that re-proposes a blocked opening order every bar
-    /// while a `RISK.DAILY_LOSS_HALT` / `RISK.KILL_SWITCH` is engaged would page a
-    /// Critical alert per bar. Instead a code alerts only when it FIRST appears
-    /// (was not rejected in the previous `realize`), stays quiet while it
-    /// persists, and re-alerts if it clears and returns — the same false→true
-    /// edge the off-gate `alert` path uses. The bus still filters by severity, so
-    /// at the default `critical` threshold only the halts page.
+    /// A bot that re-proposes a blocked opening order every bar while a
+    /// `RISK.DAILY_LOSS_HALT` / `RISK.KILL_SWITCH` is engaged would otherwise page
+    /// a Critical alert per bar. The cooldown caps each code to one alert per
+    /// window regardless of order flow — it cannot be defeated by an interleaved
+    /// signal tick or an allowed reducing order, which an order-flow edge-trigger
+    /// could. `notify_throttled` handles the no-notifier and same-code-twice cases.
     fn route_reject_alerts(&mut self, rejections: &[(String, &'static str)]) {
-        if self.notifier.is_none() {
-            return;
+        for (name, code) in rejections {
+            self.notify_throttled(code, "risk gate rejection", format!("{name}: {code}"));
         }
-        let this_pass: std::collections::HashSet<&'static str> =
-            rejections.iter().map(|(_, c)| *c).collect();
-        for &code in &this_pass {
-            if !self.recently_alerted.contains(code) {
-                let name = rejections
-                    .iter()
-                    .find(|(_, c)| *c == code)
-                    .map(|(n, _)| n.as_str())
-                    .unwrap_or("");
-                if let Some(bus) = &self.notifier {
-                    bus.notify(Notification::new(
-                        code,
-                        "risk gate rejection",
-                        format!("{name}: {code}"),
-                        Utc::now(),
-                    ));
-                }
-            }
-        }
-        self.recently_alerted = this_pass;
     }
 
     /// Mark the account to market at `equity` as of `ts`, rolling the daily-loss
@@ -1195,10 +1194,10 @@ mod tests {
         assert_eq!(code, "RISK.KILL_SWITCH");
 
         // The halt persists: an interleaved between-bars signal the bot ignores
-        // (empty realize) must NOT clear the suppression, and two more bars each
-        // re-propose and re-reject the opening order — but the alert is
-        // EDGE-TRIGGERED, so no further notification is sent (no per-bar storm,
-        // and no storm reintroduced by empty signal ticks).
+        // and two more rejecting bars all fall within the per-code cooldown, so
+        // no further notification is sent — no per-bar storm, and (unlike the
+        // earlier order-flow edge-trigger) nothing a realize does in between can
+        // reintroduce one.
         let regime = crate::core::signal::SignalValue::immediate(
             crate::core::signal::SignalName::new("regime").unwrap(),
             btc_bar(50_000.0).ts_close,
@@ -1257,8 +1256,65 @@ mod tests {
     /// `alert()` with no notifier attached is a no-op (does not panic).
     #[test]
     fn alert_without_a_notifier_is_a_noop() {
-        let sup = Supervisor::new(dec!(100000));
+        let mut sup = Supervisor::new(dec!(100000));
         sup.alert("RISK.UNVALUABLE_MARK", "no sink");
+    }
+
+    /// **Alerts are rate-limited PER CODE by a time cooldown.** The same code
+    /// within the window is suppressed (no storm); a different code is not. Being
+    /// time-based, the cooldown cannot be defeated by any order-flow interleaving
+    /// (an empty signal tick, an allowed reducing order) — the gap that broke the
+    /// earlier order-flow edge-trigger.
+    #[tokio::test]
+    async fn alerts_are_rate_limited_per_code() {
+        use crate::core::status::Severity;
+        use crate::plugins::egress::notifier::{Notification, NotificationBus, Notifier};
+        use std::time::Duration;
+
+        struct Forwarding(tokio::sync::mpsc::UnboundedSender<String>);
+        #[async_trait::async_trait]
+        impl Notifier for Forwarding {
+            fn name(&self) -> &str {
+                "test-forwarding"
+            }
+            fn threshold(&self) -> Severity {
+                Severity::Info
+            }
+            async fn send(&self, n: &Notification) -> Result<()> {
+                let _ = self.0.send(n.code.clone());
+                Ok(())
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (bus, worker) = NotificationBus::new(vec![Box::new(Forwarding(tx))], 16);
+        tokio::spawn(worker);
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.set_notifier(bus);
+
+        sup.alert("RISK.KILL_SWITCH", "first");
+        sup.alert("RISK.KILL_SWITCH", "again within the cooldown"); // suppressed
+        sup.alert("RISK.DAILY_LOSS_HALT", "a different code"); // not suppressed
+
+        let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("first alert in time")
+            .expect("a code");
+        assert_eq!(first, "RISK.KILL_SWITCH");
+        // The next code delivered is the DIFFERENT one, not a repeat of KILL_SWITCH.
+        let next = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the different code in time")
+            .expect("a code");
+        assert_eq!(
+            next, "RISK.DAILY_LOSS_HALT",
+            "the repeated code was suppressed; a distinct code still pages"
+        );
+        let extra = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+        assert!(
+            extra.is_err(),
+            "no repeat of the cooled-down code: {extra:?}"
+        );
     }
 
     /// With no notifier attached (the default), a rejection still records on the
