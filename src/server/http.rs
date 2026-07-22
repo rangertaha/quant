@@ -1273,15 +1273,37 @@ async fn set_secret(
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
     // NOTE: this handler must never log its body. Rotation is audited by NAME
     // and fingerprint, never by value.
+    //
+    // Persist encrypted-at-rest first (so a crash cannot lose a just-set secret),
+    // then reflect it into the in-memory store so it is live for the gate at once.
+    // When no master key is configured the encrypted store is unavailable and the
+    // secret is in-memory only (ephemeral) — a loud warning, not a silent
+    // plaintext write.
+    let persisted = match &state.config_store {
+        Some(store) if store.secrets_enabled() => {
+            store
+                .set_secret(&body.name, &body.value)
+                .await
+                .map_err(internal)?;
+            true
+        }
+        _ => {
+            tracing::warn!(
+                secret = %body.name,
+                "QUANT_MASTER_KEY unset — secret held in memory only, not persisted at rest"
+            );
+            false
+        }
+    };
     let mut store = state.secrets.lock().expect("secrets lock");
     store.set(&body.name, &body.value);
     let fingerprint = store
         .get(&body.name)
         .map(|s| s.fingerprint())
         .unwrap_or_default();
-    tracing::info!(secret = %body.name, %fingerprint, "secret rotated");
+    tracing::info!(secret = %body.name, %fingerprint, persisted, "secret rotated");
     Ok(Json(
-        json!({ "name": body.name, "set": true, "fingerprint": fingerprint }),
+        json!({ "name": body.name, "set": true, "persisted": persisted, "fingerprint": fingerprint }),
     ))
 }
 
@@ -1289,6 +1311,12 @@ async fn remove_secret(
     State(state): State<Shared>,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    // Remove from the durable store too, so a restart does not resurrect it.
+    if let Some(store) = &state.config_store {
+        if store.secrets_enabled() {
+            store.remove_secret(&name).await.map_err(internal)?;
+        }
+    }
     let removed = state.secrets.lock().expect("secrets lock").remove(&name);
     Ok(Json(json!({ "name": name, "removed": removed })))
 }

@@ -1269,9 +1269,30 @@ async fn serve(
         }
     };
 
+    // Seed the in-memory secret store from the encrypted-at-rest store, so a
+    // restart restores every secret the operator set. Requires QUANT_MASTER_KEY;
+    // without it there is nothing at rest to load.
+    let mut secret_store = SecretStore::new();
+    if let Some(store) = &config_store {
+        if store.secrets_enabled() {
+            match store.load_all_secrets().await {
+                Ok(secrets) => {
+                    let n = secrets.len();
+                    for (name, value) in secrets {
+                        secret_store.set(&name, &value);
+                    }
+                    if n > 0 {
+                        println!("  secrets · loaded {n} from the encrypted store");
+                    }
+                }
+                Err(e) => eprintln!("⚠ could not load secrets from the encrypted store: {e}"),
+            }
+        }
+    }
+
     let state = Arc::new(AppState {
         supervisor: supervisor.clone(),
-        secrets: Mutex::new(SecretStore::new()),
+        secrets: Mutex::new(secret_store),
         token,
         applied: Mutex::new(Default::default()),
         bars_cache: Mutex::new(BarsCache::default()),
