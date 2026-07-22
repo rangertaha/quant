@@ -1211,37 +1211,31 @@ async fn serve(
         let alert_events = events_tx.clone();
         tokio::spawn(async move {
             let (qtx, mut qrx) = tokio::sync::mpsc::channel::<quant::core::Quote>(256);
+            // Alert evaluation runs on its OWN task, fed a (symbol, mid) per quote,
+            // so its file I/O — list, and the fsync in mark_triggered — can never
+            // stall the quote-cache updates GET /quote serves. The channel is
+            // best-effort: if a burst of fires backs it up, quotes are dropped from
+            // ALERT eval only (a rare missed crossing), never from the cache.
+            let (atx, mut arx) = tokio::sync::mpsc::channel::<(String, f64)>(256);
             tokio::spawn(async move {
                 use quant::server::alerts::AlertMonitor;
                 let mut monitor = AlertMonitor::new();
-                // Alert definitions change over HTTP rarely and quotes arrive
-                // often, so evaluate against a cached list refreshed every N
-                // quotes (and immediately after a fire, to drop the now-disarmed
-                // rule) rather than re-reading the file per quote.
+                // Reload the cached definitions only when the file actually changes
+                // (create/delete/fire all rewrite it atomically -> a new mtime), so
+                // a brand-new alert is visible on the very next quote — no blind
+                // window — without re-reading the file on every tick.
                 let mut alerts = alert_store.list().unwrap_or_default();
-                let mut since_reload: u32 = 0;
-                while let Some(q) = qrx.recv().await {
-                    let key = q.symbol.as_str().to_uppercase();
-                    let mid = q.mid();
-                    quote_cache
-                        .lock()
-                        .expect("quotes lock")
-                        .insert(key, q.clone());
-
-                    since_reload += 1;
-                    if since_reload >= 32 {
-                        since_reload = 0;
-                        if let Ok(a) = alert_store.list() {
-                            alerts = a;
-                        }
+                let mut last_mtime = alert_store.modified();
+                while let Some((symbol, price)) = arx.recv().await {
+                    let mtime = alert_store.modified();
+                    if mtime != last_mtime {
+                        last_mtime = mtime;
+                        alerts = alert_store.list().unwrap_or_default();
                     }
-
-                    // Owned copies so the `alerts` borrow is released before we
-                    // reload it below.
-                    let price = rust_decimal::prelude::ToPrimitive::to_f64(&mid.0);
-                    let Some(price) = price else { continue };
+                    // Owned copies so the `alerts` borrow is released before a fire
+                    // rewrites the file (which the next quote reloads).
                     let fired: Vec<(String, String, Option<String>)> = monitor
-                        .observe(q.symbol.as_str(), price, &alerts)
+                        .observe(&symbol, price, &alerts)
                         .into_iter()
                         .map(|a| {
                             (
@@ -1270,11 +1264,27 @@ async fn serve(
                             }
                         }
                     }
-                    // Drop the disarmed rules and nudge any dashboard to refetch.
-                    if let Ok(a) = alert_store.list() {
-                        alerts = a;
-                    }
+                    // The fire bumped the file mtime, so the next quote reloads and
+                    // drops the disarmed rules; nudge any dashboard to refetch now.
                     let _ = alert_events.send(String::from("alerts"));
+                }
+            });
+            tokio::spawn(async move {
+                use rust_decimal::prelude::ToPrimitive;
+                while let Some(q) = qrx.recv().await {
+                    let key = q.symbol.as_str().to_uppercase();
+                    let symbol = q.symbol.as_str().to_string();
+                    // A degenerate tick must not be evaluated: a one-sided book
+                    // gives mid 0 and a venue glitch a non-finite one, and crossing
+                    // a Below alert against price 0 would falsely fire (and disarm)
+                    // it. Guard before forwarding; the cache still records the raw
+                    // quote for GET /quote.
+                    let price = q.mid().0.to_f64().filter(|p| p.is_finite() && *p > 0.0);
+                    quote_cache.lock().expect("quotes lock").insert(key, q);
+                    if let Some(price) = price {
+                        // Best-effort: drop rather than block the cache if eval lags.
+                        let _ = atx.try_send((symbol, price));
+                    }
                 }
             });
             quant::plugins::ingress::data_source::stream_quotes_resilient(

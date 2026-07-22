@@ -176,6 +176,15 @@ impl AlertStore {
         self.root.join("alerts.json")
     }
 
+    /// The alert file's last-modified time, or `None` if it does not exist yet.
+    /// The server-side evaluator polls this to reload the cached definitions only
+    /// when they actually change — create, delete, and fire (`mark_triggered`)
+    /// all rewrite the file atomically, bumping its mtime — so a hot quote stream
+    /// re-reads the file on change rather than on every tick.
+    pub fn modified(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(self.file()).and_then(|m| m.modified()).ok()
+    }
+
     /// Every stored alert, newest first. A missing store is an empty list, not
     /// an error — nothing has been created yet.
     pub fn list(&self) -> Result<Vec<Alert>> {
@@ -358,6 +367,21 @@ mod tests {
 
     fn t(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    #[test]
+    fn modified_is_none_until_a_write_then_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AlertStore::new(dir.path());
+        // No file yet — the evaluator treats this as "no alerts, nothing to
+        // reload" rather than an error.
+        assert!(store.modified().is_none());
+        store
+            .create(new_alert("BTC-USD", AlertOp::Above, 70_000.0))
+            .unwrap();
+        // A create wrote the file, so its mtime is now observable — the signal the
+        // server-side evaluator polls to know its cached list is stale.
+        assert!(store.modified().is_some());
     }
 
     #[test]

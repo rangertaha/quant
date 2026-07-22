@@ -47,10 +47,10 @@ pub struct AppState {
     pub last_price: Arc<Mutex<Decimal>>,
     /// Latest L1 quote per (uppercased) symbol, served by `GET /quote/{symbol}`.
     /// Populated by `serve`'s L1 quote feed (`stream_quotes_resilient`, Coinbase)
-    /// once it has seen a tick — a symbol not yet quoted is a `404`. `GET /quote`
-    /// is its only reader today; server-side alert-crossing evaluation is planned
-    /// to read it too, but alerts still fire client-side for now (see
-    /// `server::alerts`). See docs/planning/market-data-levels.md.
+    /// once it has seen a tick — a symbol not yet quoted is a `404`. The same feed
+    /// also drives server-side alert-crossing evaluation (a separate task reads
+    /// each quote's mid; see `server::alerts` and `serve`). See
+    /// docs/planning/market-data-levels.md.
     pub latest_quotes: Arc<Mutex<std::collections::HashMap<String, crate::core::Quote>>>,
     /// Submitted jobs and their live state.
     pub jobs: Jobs,
