@@ -87,12 +87,7 @@ pub trait EventStore: Send + Sync {
     ///
     /// This must complete **before** the broker is called. A crash between
     /// dispatching an order and logging it leaves a live order with no record.
-    async fn append(
-        &self,
-        ts: DateTime<Utc>,
-        bot: Option<&str>,
-        record: &Record,
-    ) -> Result<i64>;
+    async fn append(&self, ts: DateTime<Utc>, bot: Option<&str>, record: &Record) -> Result<i64>;
 
     /// Every event from `after` (exclusive), in sequence order.
     async fn read_from(&self, after: i64) -> Result<Vec<LoggedEvent>>;

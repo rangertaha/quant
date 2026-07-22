@@ -369,7 +369,10 @@ mod tests {
         // A's sell against a flat NET is not net-reducing (0 -> -1000), so a
         // net-only kill switch would reject it. Its own position is +10, so it
         // IS bot-reducing.
-        let a_close = gate.evaluate(&[(order(Side::Sell, dec!(10)), dec!(100), dec!(10))], &mut s);
+        let a_close = gate.evaluate(
+            &[(order(Side::Sell, dec!(10)), dec!(100), dec!(10))],
+            &mut s,
+        );
         assert_eq!(
             a_close[0],
             Verdict::Allow,
@@ -377,7 +380,10 @@ mod tests {
         );
 
         // B's buy closes its short (own position -10 -> 0).
-        let b_close = gate.evaluate(&[(order(Side::Buy, dec!(10)), dec!(100), dec!(-10))], &mut s);
+        let b_close = gate.evaluate(
+            &[(order(Side::Buy, dec!(10)), dec!(100), dec!(-10))],
+            &mut s,
+        );
         assert_eq!(
             b_close[0],
             Verdict::Allow,
@@ -396,7 +402,10 @@ mod tests {
         // Net is short -2000 (some other bot). This bot is flat and wants to buy,
         // which is net-reducing but INCREASES this bot's own (zero) position.
         s.exposure.insert("BTC-USD".into(), dec!(-2000));
-        let v = gate.evaluate(&[(order(Side::Buy, dec!(5)), dec!(100), Decimal::ZERO)], &mut s);
+        let v = gate.evaluate(
+            &[(order(Side::Buy, dec!(5)), dec!(100), Decimal::ZERO)],
+            &mut s,
+        );
         assert_eq!(
             v[0],
             Verdict::Reject("RISK.KILL_SWITCH"),
@@ -417,13 +426,27 @@ mod tests {
         s.exposure.insert("BTC-USD".into(), Decimal::ZERO); // net flat
 
         // A closes its +40 (=40% of equity) long; its own position is +40.
-        let a = gate.evaluate(&[(order(Side::Sell, dec!(40)), dec!(100), dec!(40))], &mut s);
-        assert_eq!(a[0], Verdict::Allow, "bot A must close its own over-cap long");
+        let a = gate.evaluate(
+            &[(order(Side::Sell, dec!(40)), dec!(100), dec!(40))],
+            &mut s,
+        );
+        assert_eq!(
+            a[0],
+            Verdict::Allow,
+            "bot A must close its own over-cap long"
+        );
 
         // B closes its -40 short; A's close moved the net to -4000, but B is
         // reducing its OWN leg, so concentration must not block it either.
-        let b = gate.evaluate(&[(order(Side::Buy, dec!(40)), dec!(100), dec!(-40))], &mut s);
-        assert_eq!(b[0], Verdict::Allow, "bot B must close its own over-cap short");
+        let b = gate.evaluate(
+            &[(order(Side::Buy, dec!(40)), dec!(100), dec!(-40))],
+            &mut s,
+        );
+        assert_eq!(
+            b[0],
+            Verdict::Allow,
+            "bot B must close its own over-cap short"
+        );
     }
 
     /// The concentration exemption is per-bot-reduce only: a bot OPENING an
@@ -433,7 +456,10 @@ mod tests {
         let gate = Gate::new();
         let mut s = state(dec!(10000));
         // Flat net, flat bot: a 40% open is not reducing anyone → capped.
-        let v = gate.evaluate(&[(order(Side::Buy, dec!(40)), dec!(100), Decimal::ZERO)], &mut s);
+        let v = gate.evaluate(
+            &[(order(Side::Buy, dec!(40)), dec!(100), Decimal::ZERO)],
+            &mut s,
+        );
         assert_eq!(v[0], Verdict::Reject("RISK.GLOBAL_CONCENTRATION"));
     }
 
@@ -546,7 +572,11 @@ mod tests {
         s.orders_this_second = 10;
         s.exposure.insert("BTC-USD".into(), dec!(10000));
         let reduce = ev(&gate, order(Side::Sell, dec!(1)), dec!(100), &mut s);
-        assert_eq!(reduce[0], Verdict::Allow, "a de-risking exit is not rate-capped");
+        assert_eq!(
+            reduce[0],
+            Verdict::Allow,
+            "a de-risking exit is not rate-capped"
+        );
 
         // An OPENING buy from flat at the cap is still rejected (runaway guard).
         let mut s = state(dec!(1000000));
@@ -627,6 +657,9 @@ mod tests {
         // not the full 10 @ 100 = 1000 — proving `state.apply` ran at the
         // reduced qty rather than being skipped.
         assert_eq!(s.exposure_of("BTC-USD"), dec!(500));
-        assert_eq!(s.orders_this_second, 1, "a reduced order counts toward the rate");
+        assert_eq!(
+            s.orders_this_second, 1,
+            "a reduced order counts toward the rate"
+        );
     }
 }

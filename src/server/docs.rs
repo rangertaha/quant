@@ -78,7 +78,10 @@ mod tests {
     /// The embedded spec is a real OpenAPI document, not an empty include.
     #[test]
     fn the_spec_is_embedded_and_well_formed() {
-        assert!(OPENAPI_YAML.starts_with("openapi: 3."), "has an OpenAPI version");
+        assert!(
+            OPENAPI_YAML.starts_with("openapi: 3."),
+            "has an OpenAPI version"
+        );
         assert!(OPENAPI_YAML.contains("title: quant control-plane API"));
         // A spot-check that key paths are documented.
         for path in ["/health", "/runs", "/jobs", "/commands", "/secrets"] {

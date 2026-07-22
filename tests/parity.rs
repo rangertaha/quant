@@ -7,8 +7,8 @@ use rust_decimal_macros::dec;
 use quant::backtest::{run, BacktestConfig};
 use quant::core::{Bar, Price, Quantity, Symbol, Timeframe, Venue};
 use quant::engine::{FillConfig, SizerConfig};
-use quant::script::RhaiBot;
 use quant::plugins::process::strategy::SmaCross;
+use quant::script::RhaiBot;
 
 /// The same logic the compiled `SmaCross` implements.
 const SMA_CROSS_RHAI: &str = r#"

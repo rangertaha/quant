@@ -70,7 +70,15 @@ mod tests {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
     /// Sum the counter values recorded for `name` in a debug snapshot.
-    fn counter(snap: &[(metrics_util::CompositeKey, Option<metrics::Unit>, Option<metrics::SharedString>, DebugValue)], name: &str) -> u64 {
+    fn counter(
+        snap: &[(
+            metrics_util::CompositeKey,
+            Option<metrics::Unit>,
+            Option<metrics::SharedString>,
+            DebugValue,
+        )],
+        name: &str,
+    ) -> u64 {
         snap.iter()
             .filter(|(k, _, _, _)| k.key().name() == name)
             .filter_map(|(_, _, _, v)| match v {
@@ -116,7 +124,11 @@ mod tests {
         let snap = snapshotter.snapshot().into_vec();
         assert_eq!(counter(&snap, "quant.orders.proposed"), 4);
         assert_eq!(counter(&snap, "quant.orders.approved"), 1);
-        assert_eq!(counter(&snap, "quant.orders.rejected"), 2, "both rejects, one code");
+        assert_eq!(
+            counter(&snap, "quant.orders.rejected"),
+            2,
+            "both rejects, one code"
+        );
         assert_eq!(counter(&snap, "quant.fills"), 1);
     }
 }

@@ -1314,7 +1314,11 @@ mod tests {
             fn on_bar(ctx) { if ctx.close > 0 { 1 } else { 0 } }
         "#;
         let mut bot = RhaiBot::compile("t", src).unwrap();
-        assert_eq!(bot.on_bar(&bar(100.0, 0)), Some(1.0), "int 1 is a full long");
+        assert_eq!(
+            bot.on_bar(&bar(100.0, 0)),
+            Some(1.0),
+            "int 1 is a full long"
+        );
     }
 
     /// An indicator the script named `close` must feed the script ITS value (the

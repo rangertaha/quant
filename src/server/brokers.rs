@@ -92,8 +92,7 @@ pub fn enumerate(
     let mut out = vec![BrokerView::paper_default()];
 
     for desc in registry() {
-        let is_broker =
-            desc.kind == PluginKind::Broker || LIVE_BROKER_PLUGINS.contains(&desc.name);
+        let is_broker = desc.kind == PluginKind::Broker || LIVE_BROKER_PLUGINS.contains(&desc.name);
         if !is_broker {
             continue;
         }
@@ -173,7 +172,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = PluginStore::new(dir.path());
         let views = enumerate(&store, |_| false, &[]).unwrap();
-        let cb = views.iter().find(|v| v.name == "coinbase").expect("coinbase listed");
+        let cb = views
+            .iter()
+            .find(|v| v.name == "coinbase")
+            .expect("coinbase listed");
         assert_eq!(cb.kind, "broker");
         assert!(!cb.credentials_resolved, "no secrets bound → not resolved");
         assert!(cb.paper, "an uncredentialed broker is paper");
@@ -215,7 +217,15 @@ mod tests {
     fn view_json_carries_the_documented_shape() {
         let v = BrokerView::paper_default();
         let j = view_json(&v);
-        for key in ["name", "kind", "connected", "paper", "enabled", "credentialsResolved", "active"] {
+        for key in [
+            "name",
+            "kind",
+            "connected",
+            "paper",
+            "enabled",
+            "credentialsResolved",
+            "active",
+        ] {
             assert!(j.get(key).is_some(), "missing {key}");
         }
     }

@@ -208,9 +208,8 @@ mod tests {
         let run = |period: String| {
             let q = &q;
             async move {
-                let sql = format!(
-                    "SELECT sma(close, {period}) OVER (ORDER BY ts_open) AS s FROM bars"
-                );
+                let sql =
+                    format!("SELECT sma(close, {period}) OVER (ORDER BY ts_open) AS s FROM bars");
                 match q.sql(&sql).await {
                     Ok(df) => df.collect().await.map(|_| ()).map_err(|e| e.to_string()),
                     Err(e) => Err(e.to_string()),
@@ -223,7 +222,10 @@ mod tests {
             run(format!("{}", MAX_INDICATOR_PERIOD + 1)).await.is_err(),
             "one past the cap must be rejected"
         );
-        assert!(run("5000000000".into()).await.is_err(), "a giant period must be rejected");
+        assert!(
+            run("5000000000".into()).await.is_err(),
+            "a giant period must be rejected"
+        );
         // At the cap is still allowed.
         assert!(
             run(format!("{MAX_INDICATOR_PERIOD}")).await.is_ok(),

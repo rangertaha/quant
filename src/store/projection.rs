@@ -99,7 +99,8 @@ impl Projection {
             // Reconciliation is recorded, so replaying the log reproduces the
             // post-reconciliation truth rather than diverging from it.
             Record::PositionAdjusted { symbol, to_qty, .. } => {
-                self.positions.insert(symbol.clone(), dec("to_qty", to_qty)?);
+                self.positions
+                    .insert(symbol.clone(), dec("to_qty", to_qty)?);
             }
 
             Record::CommandApplied { .. } => {}
@@ -310,7 +311,9 @@ mod tests {
         let mut forged = good.clone();
         forged.positions.insert("BTC-USD".into(), dec!(999));
         let state = serde_json::to_string(&forged).unwrap();
-        log.save_snapshot(forged.seq, Utc::now(), &state).await.unwrap();
+        log.save_snapshot(forged.seq, Utc::now(), &state)
+            .await
+            .unwrap();
 
         assert_eq!(
             Projection::restore(&log).await.unwrap().position("BTC-USD"),

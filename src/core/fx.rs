@@ -44,7 +44,8 @@ impl FxRates {
         if rate <= Decimal::ZERO {
             return;
         }
-        self.rates.insert((to.clone(), from.clone()), Decimal::ONE / rate);
+        self.rates
+            .insert((to.clone(), from.clone()), Decimal::ONE / rate);
         self.rates.insert((from, to), rate);
     }
 
@@ -82,7 +83,10 @@ mod tests {
     #[test]
     fn missing_rate_is_none_not_one() {
         let fx = FxRates::new();
-        assert_eq!(fx.convert(Decimal::from(100), &ccy("EUR"), &ccy("USD")), None);
+        assert_eq!(
+            fx.convert(Decimal::from(100), &ccy("EUR"), &ccy("USD")),
+            None
+        );
     }
 
     #[test]
@@ -106,6 +110,9 @@ mod tests {
         let mut fx = FxRates::new();
         fx.set(ccy("EUR"), ccy("USD"), Decimal::ZERO);
         fx.set(ccy("EUR"), ccy("USD"), Decimal::from(-1));
-        assert_eq!(fx.convert(Decimal::from(100), &ccy("EUR"), &ccy("USD")), None);
+        assert_eq!(
+            fx.convert(Decimal::from(100), &ccy("EUR"), &ccy("USD")),
+            None
+        );
     }
 }

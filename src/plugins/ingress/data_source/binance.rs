@@ -357,8 +357,18 @@ mod tests {
     /// millisecond times and string OHLCV. Well-formed so it survives the filter.
     fn kline(open_ms: i64) -> Value {
         serde_json::json!([
-            open_ms, "100.0", "110.0", "90.0", "105.0", "1.0",
-            open_ms + 3_599_999i64, "0", 1, "0", "0", "0"
+            open_ms,
+            "100.0",
+            "110.0",
+            "90.0",
+            "105.0",
+            "1.0",
+            open_ms + 3_599_999i64,
+            "0",
+            1,
+            "0",
+            "0",
+            "0"
         ])
     }
 
@@ -433,7 +443,10 @@ mod tests {
         let t0 = t0_ms / 1000;
         let step = step_ms / 1000;
         let end = t0 + (MAX_LIMIT as i64 + 2) * step;
-        let bars = b.candles(&sym(), Timeframe::H1, range(t0, end)).await.unwrap();
+        let bars = b
+            .candles(&sym(), Timeframe::H1, range(t0, end))
+            .await
+            .unwrap();
 
         assert_eq!(bars.len(), MAX_LIMIT + 2);
         assert_eq!(bars[0].ts_open.timestamp(), t0, "oldest first");

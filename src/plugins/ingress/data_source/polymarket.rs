@@ -311,8 +311,14 @@ mod tests {
         // Prices are probabilities in (0, 1]; a p > 1 (venue glitch) must not be
         // marked at an impossible probability.
         let rows = vec![
-            HistPoint { t: 1_704_117_600, p: 0.5 },
-            HistPoint { t: 1_704_121_200, p: 1.5 }, // out of range
+            HistPoint {
+                t: 1_704_117_600,
+                p: 0.5,
+            },
+            HistPoint {
+                t: 1_704_121_200,
+                p: 1.5,
+            }, // out of range
         ];
         let bars = history_to_bars(Venue::PolymarketUs, &sym(), Timeframe::H1, &rows);
         assert_eq!(bars.len(), 1, "the p>1 point is dropped");

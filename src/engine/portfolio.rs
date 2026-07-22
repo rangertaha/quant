@@ -363,7 +363,11 @@ mod tests {
         let pos = p.position(&btc());
         assert_eq!(pos.qty, dec!(-1));
         assert_eq!(pos.realized, dec!(10), "bought back 10 cheaper");
-        assert_eq!(pos.avg_price, dec!(100), "basis unchanged by a partial cover");
+        assert_eq!(
+            pos.avg_price,
+            dec!(100),
+            "basis unchanged by a partial cover"
+        );
     }
 
     #[test]

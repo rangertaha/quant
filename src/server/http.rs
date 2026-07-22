@@ -24,11 +24,11 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::core::signal::SignalName;
 use crate::core::{Error, Price, Result};
+use crate::plugins::ingress::signal_source::WebhookSink;
 use crate::server::commands::{Action, Command, CommandResult, ItemResult};
 use crate::server::jobs::{build_job, Jobs};
 use crate::server::secrets::SecretStore;
 use crate::server::supervisor::Supervisor;
-use crate::plugins::ingress::signal_source::WebhookSink;
 
 pub struct AppState {
     /// Shared with the feed runner: HTTP commands and market data drive the
@@ -705,7 +705,11 @@ async fn list_brokers(
     // broker(s)" half of the answer, read from the shared supervisor.
     let active_venues: Vec<String> = {
         let sup = state.supervisor.lock().expect("supervisor lock");
-        let mut v: Vec<String> = sup.bots.iter().map(|b| b.venue.as_str().to_string()).collect();
+        let mut v: Vec<String> = sup
+            .bots
+            .iter()
+            .map(|b| b.venue.as_str().to_string())
+            .collect();
         v.sort();
         v.dedup();
         v
@@ -713,9 +717,12 @@ async fn list_brokers(
 
     let secrets = state.secrets.lock().expect("secrets lock");
     let present = |name: &str| secrets.get(name).is_some();
-    let views = crate::server::brokers::enumerate(&store, present, &active_venues).map_err(internal)?;
-    let brokers: Vec<serde_json::Value> =
-        views.iter().map(crate::server::brokers::view_json).collect();
+    let views =
+        crate::server::brokers::enumerate(&store, present, &active_venues).map_err(internal)?;
+    let brokers: Vec<serde_json::Value> = views
+        .iter()
+        .map(crate::server::brokers::view_json)
+        .collect();
     Ok(Json(json!({ "brokers": brokers })))
 }
 
@@ -1395,10 +1402,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2.status(), StatusCode::CONFLICT);
-        assert!(s.supervisor.lock().unwrap().kill_switch, "release must not have applied");
+        assert!(
+            s.supervisor.lock().unwrap().kill_switch,
+            "release must not have applied"
+        );
 
         // Reuse K1 for the SAME command (Kill) -> replays as success, no conflict.
-        let r3 = run_command(State(s), Json(cmd(Action::Kill))).await.unwrap();
+        let r3 = run_command(State(s), Json(cmd(Action::Kill)))
+            .await
+            .unwrap();
         assert!(r3.status().is_success());
     }
 
@@ -1587,9 +1599,14 @@ mod tests {
 
     /// A state with one webhook sink registered, plus the source that drains it
     /// so a test can confirm a POSTed value actually lands on the channel.
-    fn state_with_webhook() -> (Shared, crate::plugins::ingress::signal_source::ChannelSignalSource) {
+    fn state_with_webhook() -> (
+        Shared,
+        crate::plugins::ingress::signal_source::ChannelSignalSource,
+    ) {
         use crate::core::signal::SignalSpec;
-        use crate::plugins::ingress::signal_source::{ChannelSignalSource, WebhookSignalSource, WebhookSink};
+        use crate::plugins::ingress::signal_source::{
+            ChannelSignalSource, WebhookSignalSource, WebhookSink,
+        };
 
         let spec = SignalSpec::float("tv_alert", chrono::Duration::minutes(15)).unwrap();
         let (drain, tx) = ChannelSignalSource::new("tv_alert", vec![spec.clone()], 8);

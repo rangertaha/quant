@@ -113,7 +113,10 @@ impl KalshiBook {
             .yes
             .iter()
             .rev()
-            .map(|(&c, &sz)| Level { price: cents_to_prob(c), size: Quantity(sz) })
+            .map(|(&c, &sz)| Level {
+                price: cents_to_prob(c),
+                size: Quantity(sz),
+            })
             .collect();
         // Asks: a no at c¢ is an ask at (100−c)¢. Highest no cents = lowest ask
         // = best ask, so iterate no high-to-low to get asks ascending.
@@ -121,9 +124,17 @@ impl KalshiBook {
             .no
             .iter()
             .rev()
-            .map(|(&c, &sz)| Level { price: cents_to_prob(100 - c), size: Quantity(sz) })
+            .map(|(&c, &sz)| Level {
+                price: cents_to_prob(100 - c),
+                size: Quantity(sz),
+            })
             .collect();
-        BookSnapshot { ts: self.ts, symbol: self.symbol.clone(), bids, asks }
+        BookSnapshot {
+            ts: self.ts,
+            symbol: self.symbol.clone(),
+            bids,
+            asks,
+        }
     }
 
     /// Top of book as an L1 [`Quote`], or `None` if either side is empty.
@@ -217,7 +228,9 @@ pub fn apply_message(book: &mut KalshiBook, v: &serde_json::Value, ts: DateTime<
     let Some(kind) = v.get("type").and_then(|t| t.as_str()) else {
         return false;
     };
-    let Some(msg) = v.get("msg") else { return false };
+    let Some(msg) = v.get("msg") else {
+        return false;
+    };
 
     // Only fold messages for THIS book's market. A multiplexed connection or a
     // replay of mixed markets must not corrupt the book with another market's
@@ -329,11 +342,20 @@ mod tests {
         assert_eq!(b.snapshot().bids[0].price, Price(dec!(0.61)));
         // Reduce the 60¢ level partially.
         b.apply_delta(KalshiSide::Yes, 60, dec!(-30), ts());
-        let sixty = b.snapshot().bids.iter().find(|l| l.price == Price(dec!(0.60))).cloned();
+        let sixty = b
+            .snapshot()
+            .bids
+            .iter()
+            .find(|l| l.price == Price(dec!(0.60)))
+            .cloned();
         assert_eq!(sixty.unwrap().size, Quantity(dec!(70)));
         // Remove it entirely (delta drives it to zero).
         b.apply_delta(KalshiSide::Yes, 60, dec!(-70), ts());
-        assert!(b.snapshot().bids.iter().all(|l| l.price != Price(dec!(0.60))));
+        assert!(b
+            .snapshot()
+            .bids
+            .iter()
+            .all(|l| l.price != Price(dec!(0.60))));
     }
 
     #[test]
@@ -406,7 +428,10 @@ mod tests {
                        "yes":[[60,100]],"no":[[30,80]]}}"#,
         )
         .unwrap();
-        assert!(!apply_message(&mut b, &snap, ts()), "wrong market must not apply");
+        assert!(
+            !apply_message(&mut b, &snap, ts()),
+            "wrong market must not apply"
+        );
         let s = b.snapshot();
         assert!(
             s.bids.is_empty() && s.asks.is_empty(),
@@ -455,7 +480,11 @@ mod tests {
         let mut b = KalshiBook::new(ticker());
         b.apply_snapshot(&[(60, dec!(100))], &[(30, dec!(80))], ts());
         b.apply_delta(KalshiSide::Yes, 60, dec!(-500), ts());
-        assert!(b.snapshot().bids.iter().all(|l| l.price != Price(dec!(0.60))));
+        assert!(b
+            .snapshot()
+            .bids
+            .iter()
+            .all(|l| l.price != Price(dec!(0.60))));
     }
 
     #[test]
@@ -511,7 +540,10 @@ mod tests {
                 "msg":{"market_ticker":"OTHER-MARKET-99","price":61,"delta":25,"side":"yes"}}"#,
         )
         .unwrap();
-        assert!(!apply_message(&mut b, &delta, ts()), "wrong market must not apply");
+        assert!(
+            !apply_message(&mut b, &delta, ts()),
+            "wrong market must not apply"
+        );
         // The book's best bid is unchanged.
         assert_eq!(b.snapshot().bids[0].price, Price(dec!(0.60)));
     }
@@ -680,9 +712,10 @@ mod tests {
         let (tx, mut rx) = test_mpsc::channel(4);
         let url = format!("ws://{addr}");
         let market_for_loop = market.clone();
-        let handle = tokio::spawn(async move {
-            stream_book_at(&url, &market_for_loop, &test_creds(), tx).await
-        });
+        let handle =
+            tokio::spawn(
+                async move { stream_book_at(&url, &market_for_loop, &test_creds(), tx).await },
+            );
 
         let got = rx.recv().await.expect("a book was emitted");
         match got {
@@ -695,9 +728,18 @@ mod tests {
         }
 
         let sub = sub_rx.await.unwrap();
-        assert!(sub.contains("orderbook_delta"), "subscribe names the channel: {sub}");
-        assert!(sub.contains(market.as_str()), "subscribe names the market: {sub}");
-        assert!(handle.await.unwrap().is_ok(), "a clean close ends the loop Ok");
+        assert!(
+            sub.contains("orderbook_delta"),
+            "subscribe names the channel: {sub}"
+        );
+        assert!(
+            sub.contains(market.as_str()),
+            "subscribe names the market: {sub}"
+        );
+        assert!(
+            handle.await.unwrap().is_ok(),
+            "a clean close ends the loop Ok"
+        );
     }
 
     /// A mid-stream reset (server drops without a close handshake) surfaces as a
@@ -732,7 +774,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_async(stream).await.unwrap();
             let _ = ws.next().await; // subscribe
-            // Emit a full book repeatedly; the client should stop once rx is gone.
+                                     // Emit a full book repeatedly; the client should stop once rx is gone.
             let snap = serde_json::json!({
                 "type": "orderbook_snapshot",
                 "msg": { "market_ticker": market_str, "yes": [[60, 100]], "no": [[30, 80]] },
@@ -749,7 +791,10 @@ mod tests {
         drop(rx); // consumer is gone before the loop starts sending
         let url = format!("ws://{addr}");
         let res = stream_book_at(&url, &market, &test_creds(), tx).await;
-        assert!(res.is_ok(), "a dropped receiver is a clean stop, got {res:?}");
+        assert!(
+            res.is_ok(),
+            "a dropped receiver is a clean stop, got {res:?}"
+        );
     }
 
     /// A connect failure (nothing listening) is a named error, not a panic.

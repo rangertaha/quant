@@ -718,8 +718,7 @@ mod tests {
             Mock::given(method("GET"))
                 .and(path("/orders"))
                 .respond_with(
-                    ResponseTemplate::new(status)
-                        .set_body_string("{\"message\":\"Unauthorized\"}"),
+                    ResponseTemplate::new(status).set_body_string("{\"message\":\"Unauthorized\"}"),
                 )
                 .mount(&server)
                 .await;
@@ -757,8 +756,14 @@ mod tests {
             .with_base(server.uri())
             .with_credentials(creds());
 
-        assert!(matches!(broker.balances().await, Err(Error::VenueRateLimited)));
-        assert!(matches!(broker.open_orders().await, Err(Error::VenueRateLimited)));
+        assert!(matches!(
+            broker.balances().await,
+            Err(Error::VenueRateLimited)
+        ));
+        assert!(matches!(
+            broker.open_orders().await,
+            Err(Error::VenueRateLimited)
+        ));
         // A rate-limited probe must not read as "bad credentials" (Ok(false)).
         assert!(matches!(
             broker.test_credentials().await,

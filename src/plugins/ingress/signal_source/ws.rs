@@ -409,9 +409,11 @@ mod tests {
             let mut ws = accept_async(stream).await.unwrap();
             // A binary frame is not a signal — it must be skipped, not parsed.
             ws.send(Message::Binary(vec![1, 2, 3].into())).await.ok();
-            ws.send(Message::Text(r#"{"data":{"p":41999.5}}"#.to_string().into()))
-                .await
-                .ok();
+            ws.send(Message::Text(
+                r#"{"data":{"p":41999.5}}"#.to_string().into(),
+            ))
+            .await
+            .ok();
             ws.close(None).await.ok();
         });
 
@@ -423,7 +425,10 @@ mod tests {
         let v = rx.recv().await.expect("one value made it through");
         assert_eq!(v.value, SignalDatum::Float(41999.5));
         assert!(result.is_err(), "a closed stream is a reconnect-worthy Err");
-        assert!(connected_at.is_some(), "a session that streamed marks itself connected");
+        assert!(
+            connected_at.is_some(),
+            "a session that streamed marks itself connected"
+        );
     }
 
     /// The subscribe frame is sent verbatim on connect — the server captures the
@@ -447,7 +452,11 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let _ = connect_and_stream(&src, &tx, &mut None).await;
 
-        assert_eq!(got_rx.await.unwrap(), frame, "subscribe passed through verbatim");
+        assert_eq!(
+            got_rx.await.unwrap(),
+            frame,
+            "subscribe passed through verbatim"
+        );
     }
 
     /// When the receiver is gone, a successful frame's failed send stops the
@@ -470,7 +479,10 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         drop(rx); // receiver gone before the value arrives
         let result = connect_and_stream(&src, &tx, &mut None).await;
-        assert!(result.is_ok(), "a dropped receiver is a clean stop, not an error");
+        assert!(
+            result.is_ok(),
+            "a dropped receiver is a clean stop, not an error"
+        );
     }
 
     /// A connection that cannot be established is a named `VenueUnavailable`.
@@ -488,7 +500,10 @@ mod tests {
             }
             other => panic!("expected a connect failure, got {other:?}"),
         }
-        assert!(connected_at.is_none(), "a connect failure never marks the session connected");
+        assert!(
+            connected_at.is_none(),
+            "a connect failure never marks the session connected"
+        );
     }
 
     /// `stream_loop` returns (rather than reconnecting forever) once a connection

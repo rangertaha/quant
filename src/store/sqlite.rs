@@ -8,9 +8,7 @@
 use std::str::FromStr;
 
 use chrono::{DateTime, TimeZone, Utc};
-use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
-};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
 use crate::core::{Error, Result};
@@ -93,21 +91,17 @@ impl EventLog {
 
 #[async_trait::async_trait]
 impl EventStore for EventLog {
-    async fn append(
-        &self,
-        ts: DateTime<Utc>,
-        bot: Option<&str>,
-        record: &Record,
-    ) -> Result<i64> {
+    async fn append(&self, ts: DateTime<Utc>, bot: Option<&str>, record: &Record) -> Result<i64> {
         let payload = serde_json::to_string(record).map_err(|e| Error::Other(e.into()))?;
-        let res = sqlx::query("INSERT INTO events (ts_ns, bot, kind, payload) VALUES (?1, ?2, ?3, ?4)")
-            .bind(ts.timestamp_nanos_opt().unwrap_or(0))
-            .bind(bot)
-            .bind(record.kind())
-            .bind(payload)
-            .execute(&self.pool)
-            .await
-            .map_err(db)?;
+        let res =
+            sqlx::query("INSERT INTO events (ts_ns, bot, kind, payload) VALUES (?1, ?2, ?3, ?4)")
+                .bind(ts.timestamp_nanos_opt().unwrap_or(0))
+                .bind(bot)
+                .bind(record.kind())
+                .bind(payload)
+                .execute(&self.pool)
+                .await
+                .map_err(db)?;
         Ok(res.last_insert_rowid())
     }
 
@@ -257,8 +251,12 @@ mod tests {
     #[tokio::test]
     async fn snapshots_keep_only_the_newest() {
         let log = EventLog::in_memory().await.unwrap();
-        log.save_snapshot(10, Utc::now(), "{\"a\":1}").await.unwrap();
-        log.save_snapshot(20, Utc::now(), "{\"a\":2}").await.unwrap();
+        log.save_snapshot(10, Utc::now(), "{\"a\":1}")
+            .await
+            .unwrap();
+        log.save_snapshot(20, Utc::now(), "{\"a\":2}")
+            .await
+            .unwrap();
         let (seq, state) = log.latest_snapshot().await.unwrap().unwrap();
         assert_eq!(seq, 20);
         assert!(state.contains("\"a\":2"));
@@ -269,8 +267,12 @@ mod tests {
     #[tokio::test]
     async fn save_snapshot_prunes_older_rows() {
         let log = EventLog::in_memory().await.unwrap();
-        log.save_snapshot(10, Utc::now(), "{\"a\":1}").await.unwrap();
-        log.save_snapshot(20, Utc::now(), "{\"a\":2}").await.unwrap();
+        log.save_snapshot(10, Utc::now(), "{\"a\":1}")
+            .await
+            .unwrap();
+        log.save_snapshot(20, Utc::now(), "{\"a\":2}")
+            .await
+            .unwrap();
 
         let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM snapshots")
             .fetch_one(&log.pool)

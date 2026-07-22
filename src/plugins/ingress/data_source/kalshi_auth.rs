@@ -80,7 +80,12 @@ impl KalshiCreds {
     }
 
     /// The three auth headers for a request, as `(name, value)` pairs.
-    pub fn headers(&self, timestamp_ms: i64, method: &str, path: &str) -> Result<[(&'static str, String); 3]> {
+    pub fn headers(
+        &self,
+        timestamp_ms: i64,
+        method: &str,
+        path: &str,
+    ) -> Result<[(&'static str, String); 3]> {
         let signature = self.sign(timestamp_ms, method, path)?;
         Ok([
             (HEADER_KEY, self.key_id.clone()),
@@ -148,7 +153,9 @@ mod tests {
         let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
         let creds = KalshiCreds::from_pem("kid-42", pem.as_str()).unwrap();
 
-        let headers = creds.headers(1_700_000_000_123, "GET", "/trade-api/ws/v2").unwrap();
+        let headers = creds
+            .headers(1_700_000_000_123, "GET", "/trade-api/ws/v2")
+            .unwrap();
         assert_eq!(headers[0], (HEADER_KEY, "kid-42".to_string()));
         assert_eq!(headers[2], (HEADER_TIMESTAMP, "1700000000123".to_string()));
         assert!(!headers[1].1.is_empty(), "a signature is present");
@@ -170,13 +177,19 @@ mod tests {
     fn a_pkcs1_pem_is_accepted_too() {
         let (key, public) = keypair();
         let pem = key.to_pkcs1_pem(LineEnding::LF).expect("pkcs1 pem");
-        assert!(pem.contains("BEGIN RSA PRIVATE KEY"), "is PKCS#1: {}", &pem[..40]);
+        assert!(
+            pem.contains("BEGIN RSA PRIVATE KEY"),
+            "is PKCS#1: {}",
+            &pem[..40]
+        );
 
         let creds = KalshiCreds::from_pem("kid-pkcs1", pem.as_str()).unwrap();
         let (ts, method, path) = (1_700_000_000_000, "GET", "/portfolio/balance");
         let sig = creds.sign(ts, method, path).unwrap();
 
-        let sig_bytes = base64::engine::general_purpose::STANDARD.decode(sig).unwrap();
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(sig)
+            .unwrap();
         let signature = rsa::pss::Signature::try_from(sig_bytes.as_slice()).unwrap();
         VerifyingKey::<Sha256>::new(public)
             .verify(format!("{ts}{method}{path}").as_bytes(), &signature)
@@ -208,8 +221,8 @@ mod tests {
         // Each single-component change breaks verification.
         for altered in [
             format!("{}{method}{path}", ts + 1),      // timestamp
-            format!("{ts}{}{path}", "POST"),           // method
-            format!("{ts}{method}{}", "/other/path"),  // path
+            format!("{ts}{}{path}", "POST"),          // method
+            format!("{ts}{method}{}", "/other/path"), // path
         ] {
             assert!(
                 verify.verify(altered.as_bytes(), &signature).is_err(),
@@ -235,19 +248,31 @@ mod tests {
 
         // Missing key id → named error.
         std::env::remove_var("KALSHI_API_KEY_ID");
-        let err = KalshiCreds::from_env().err().expect("must fail").to_string();
+        let err = KalshiCreds::from_env()
+            .err()
+            .expect("must fail")
+            .to_string();
         assert!(err.contains("KALSHI_API_KEY_ID"), "{err}");
         assert!(err.contains("AUTH_FAILED"), "{err}");
 
         // Key id back, missing private key → named error.
         std::env::set_var("KALSHI_API_KEY_ID", "env-kid");
         std::env::remove_var("KALSHI_PRIVATE_KEY");
-        let err = KalshiCreds::from_env().err().expect("must fail").to_string();
+        let err = KalshiCreds::from_env()
+            .err()
+            .expect("must fail")
+            .to_string();
         assert!(err.contains("KALSHI_PRIVATE_KEY"), "{err}");
 
         // Present but garbage private key → the PEM parse error surfaces via env.
-        std::env::set_var("KALSHI_PRIVATE_KEY", "-----BEGIN RSA PRIVATE KEY-----\nnope\n-----END RSA PRIVATE KEY-----");
-        let err = KalshiCreds::from_env().err().expect("must fail").to_string();
+        std::env::set_var(
+            "KALSHI_PRIVATE_KEY",
+            "-----BEGIN RSA PRIVATE KEY-----\nnope\n-----END RSA PRIVATE KEY-----",
+        );
+        let err = KalshiCreds::from_env()
+            .err()
+            .expect("must fail")
+            .to_string();
         assert!(err.contains("AUTH_FAILED"), "{err}");
 
         std::env::remove_var("KALSHI_API_KEY_ID");

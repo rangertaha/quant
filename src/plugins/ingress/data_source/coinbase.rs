@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn candle_pages_never_exceed_the_300_candle_cap() {
         let step = Timeframe::H1.seconds(); // 3600
-        // Two full pages plus a bit: 700 hourly buckets.
+                                            // Two full pages plus a bit: 700 hourly buckets.
         let start = 1_704_117_600;
         let r = range(start, start + 700 * step);
         let pages = candle_pages(r, Timeframe::H1);
@@ -307,10 +307,13 @@ mod tests {
         let r = range(start, start + 5 * step);
         let pages = candle_pages(r, Timeframe::H1);
         assert_eq!(pages.len(), 1);
-        assert_eq!(pages[0], (
-            Utc.timestamp_opt(start, 0).unwrap(),
-            Utc.timestamp_opt(start + 5 * step, 0).unwrap(),
-        ));
+        assert_eq!(
+            pages[0],
+            (
+                Utc.timestamp_opt(start, 0).unwrap(),
+                Utc.timestamp_opt(start + 5 * step, 0).unwrap(),
+            )
+        );
     }
 
     // --- networked paths, against an API-doc-shaped mock (wiremock) ------------
@@ -328,7 +331,7 @@ mod tests {
         // Two hourly rows, newest-first as the venue returns them.
         let body = serde_json::json!([
             [t0 + step, 101.0, 111.0, 105.0, 108.0, 2.0],
-            [t0,        90.0,  110.0, 100.0, 105.0, 3.5],
+            [t0, 90.0, 110.0, 100.0, 105.0, 3.5],
         ]);
         Mock::given(method("GET"))
             .and(path("/products/BTC-USD/candles"))
@@ -373,9 +376,7 @@ mod tests {
     async fn candles_maps_400_to_a_rejection_with_body() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(
-                ResponseTemplate::new(400).set_body_string("granularity too small"),
-            )
+            .respond_with(ResponseTemplate::new(400).set_body_string("granularity too small"))
             .mount(&server)
             .await;
 

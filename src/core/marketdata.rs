@@ -254,7 +254,10 @@ mod tests {
     #[test]
     fn a_crossed_book_is_detected() {
         assert!(quote(dec!(102), dec!(100)).is_crossed());
-        assert!(quote(dec!(100), dec!(100)).is_crossed(), "locked counts too");
+        assert!(
+            quote(dec!(100), dec!(100)).is_crossed(),
+            "locked counts too"
+        );
     }
 
     #[test]
@@ -263,12 +266,24 @@ mod tests {
             ts: ts(),
             symbol: sym(),
             bids: vec![
-                Level { price: Price(dec!(100)), size: Quantity(dec!(2)) },
-                Level { price: Price(dec!(99)), size: Quantity(dec!(5)) },
+                Level {
+                    price: Price(dec!(100)),
+                    size: Quantity(dec!(2)),
+                },
+                Level {
+                    price: Price(dec!(99)),
+                    size: Quantity(dec!(5)),
+                },
             ],
             asks: vec![
-                Level { price: Price(dec!(101)), size: Quantity(dec!(3)) },
-                Level { price: Price(dec!(102)), size: Quantity(dec!(4)) },
+                Level {
+                    price: Price(dec!(101)),
+                    size: Quantity(dec!(3)),
+                },
+                Level {
+                    price: Price(dec!(102)),
+                    size: Quantity(dec!(4)),
+                },
             ],
         };
         let q = book.to_quote().unwrap();
@@ -283,7 +298,10 @@ mod tests {
         let book = BookSnapshot {
             ts: ts(),
             symbol: sym(),
-            bids: vec![Level { price: Price(dec!(100)), size: Quantity(dec!(1)) }],
+            bids: vec![Level {
+                price: Price(dec!(100)),
+                size: Quantity(dec!(1)),
+            }],
             asks: vec![],
         };
         assert!(book.to_quote().is_none());
@@ -302,7 +320,9 @@ mod tests {
             MarketData::from(BookDelta {
                 ts: ts(),
                 symbol: sym(),
-                action: BookAction::Remove { order_id: "x".into() },
+                action: BookAction::Remove {
+                    order_id: "x".into(),
+                },
             }),
         ];
         for item in items {

@@ -98,14 +98,25 @@ impl PolymarketBook {
             .bids
             .iter()
             .rev()
-            .map(|(&p, &sz)| Level { price: Price(p), size: Quantity(sz) })
+            .map(|(&p, &sz)| Level {
+                price: Price(p),
+                size: Quantity(sz),
+            })
             .collect();
         let asks: Vec<Level> = self
             .asks
             .iter()
-            .map(|(&p, &sz)| Level { price: Price(p), size: Quantity(sz) })
+            .map(|(&p, &sz)| Level {
+                price: Price(p),
+                size: Quantity(sz),
+            })
             .collect();
-        BookSnapshot { ts: self.ts, symbol: self.symbol.clone(), bids, asks }
+        BookSnapshot {
+            ts: self.ts,
+            symbol: self.symbol.clone(),
+            bids,
+            asks,
+        }
     }
 
     /// Top of book as an L1 [`Quote`], or `None` if either side is empty.
@@ -250,7 +261,12 @@ pub fn parse_book(v: &serde_json::Value, symbol: &Symbol) -> Option<BookSnapshot
     asks.sort_by_key(|l| l.price.0);
 
     let ts = parse_ts(v.get("timestamp")).unwrap_or_else(Utc::now);
-    Some(BookSnapshot { ts, symbol: symbol.clone(), bids, asks })
+    Some(BookSnapshot {
+        ts,
+        symbol: symbol.clone(),
+        bids,
+        asks,
+    })
 }
 
 /// Parse a `[{"price":"0.52","size":"100"}, …]` array into [`Level`]s, dropping
@@ -267,7 +283,10 @@ fn parse_levels(v: Option<&serde_json::Value>) -> Vec<Level> {
             if price <= Decimal::ZERO || price > Decimal::ONE || size <= Decimal::ZERO {
                 return None;
             }
-            Some(Level { price: Price(price), size: Quantity(size) })
+            Some(Level {
+                price: Price(price),
+                size: Quantity(size),
+            })
         })
         .collect()
 }
@@ -409,7 +428,10 @@ mod tests {
             "bids": [ { "price": "oops", "size": "1" }, { "price": "0", "size": "1" } ],
             "asks": [ { "price": "0.55", "size": "80" } ],
         });
-        assert!(parse_book(&bad, &sym()).is_none(), "all bids dropped -> None");
+        assert!(
+            parse_book(&bad, &sym()).is_none(),
+            "all bids dropped -> None"
+        );
     }
 
     #[test]
@@ -419,7 +441,10 @@ mod tests {
             "bids": [ { "price": "0.52", "size": "100" } ],
             "asks": [ { "price": "0.55", "size": "80" } ],
         });
-        assert!(parse_book(&other, &sym()).is_none(), "wrong token must not apply");
+        assert!(
+            parse_book(&other, &sym()).is_none(),
+            "wrong token must not apply"
+        );
     }
 
     // -- pure: subscribe frame ------------------------------------------------
@@ -507,7 +532,10 @@ mod tests {
                 "changes":[{"price":"0.99","size":"1","side":"BUY"}]}"#,
         ] {
             let v: serde_json::Value = serde_json::from_str(text).unwrap();
-            assert!(!apply_message(&mut b, &v, Utc::now()), "should ignore: {text}");
+            assert!(
+                !apply_message(&mut b, &v, Utc::now()),
+                "should ignore: {text}"
+            );
         }
         // The top of book is unchanged by any of the above.
         assert_eq!(b.quote().unwrap().bid, Price(dec!(0.52)));
@@ -518,7 +546,10 @@ mod tests {
         let mut b = PolymarketBook::new(sym());
         // apply_snapshot directly with an empty ask side.
         b.apply_snapshot(
-            &[Level { price: Price(dec!(0.52)), size: Quantity(dec!(100)) }],
+            &[Level {
+                price: Price(dec!(0.52)),
+                size: Quantity(dec!(100)),
+            }],
             &[],
             Utc::now(),
         );
@@ -582,7 +613,10 @@ mod tests {
         let sub: serde_json::Value = serde_json::from_str(&sub_rx.await.unwrap()).unwrap();
         assert_eq!(sub["type"], "market");
         assert_eq!(sub["assets_ids"][0], TOKEN, "subscribe names the token");
-        assert!(handle.await.unwrap().is_ok(), "a clean close ends the loop Ok");
+        assert!(
+            handle.await.unwrap().is_ok(),
+            "a clean close ends the loop Ok"
+        );
     }
 
     /// A mid-stream reset (server drops without a close handshake) surfaces as a
@@ -630,14 +664,19 @@ mod tests {
         drop(rx); // consumer is gone before the loop starts sending
         let url = format!("ws://{addr}");
         let res = stream_book_at(&url, &sym(), tx).await;
-        assert!(res.is_ok(), "a dropped receiver is a clean stop, got {res:?}");
+        assert!(
+            res.is_ok(),
+            "a dropped receiver is a clean stop, got {res:?}"
+        );
     }
 
     /// A connect failure (nothing listening) is a named error, not a panic.
     #[tokio::test]
     async fn stream_book_at_reports_a_connect_failure() {
         let (tx, _rx) = test_mpsc::channel(1);
-        let err = stream_book_at("ws://127.0.0.1:1", &sym(), tx).await.unwrap_err();
+        let err = stream_book_at("ws://127.0.0.1:1", &sym(), tx)
+            .await
+            .unwrap_err();
         match err {
             Error::VenueUnavailable(msg) => {
                 assert!(msg.contains("connect"), "names the connect stage: {msg}")

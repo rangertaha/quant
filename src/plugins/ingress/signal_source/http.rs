@@ -377,7 +377,9 @@ mod tests {
     async fn fetch_reads_a_numeric_string_body() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": { "rate": "0.02" } })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "data": { "rate": "0.02" } })),
+            )
             .mount(&server)
             .await;
 
@@ -398,7 +400,10 @@ mod tests {
             .await;
 
         let src = source_at(server.uri(), "data.rate");
-        assert!(matches!(src.fetch().await.unwrap_err(), Error::VenueRateLimited));
+        assert!(matches!(
+            src.fetch().await.unwrap_err(),
+            Error::VenueRateLimited
+        ));
     }
 
     /// A non-success, non-429 status is a rejection carrying the venue's body.
@@ -451,7 +456,10 @@ mod tests {
         match src.fetch().await.unwrap_err() {
             Error::BadSignalValue { name, reason } => {
                 assert_eq!(name, "funding_rate");
-                assert!(reason.contains("data.rate"), "reason names the path: {reason}");
+                assert!(
+                    reason.contains("data.rate"),
+                    "reason names the path: {reason}"
+                );
             }
             other => panic!("expected BadSignalValue, got {other:?}"),
         }
@@ -463,7 +471,9 @@ mod tests {
     async fn poll_loop_delivers_a_fetched_value() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": { "rate": 0.0125 } })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "data": { "rate": 0.0125 } })),
+            )
             .mount(&server)
             .await;
 
@@ -471,7 +481,10 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         tokio::spawn(poll_loop(src, tx));
 
-        let v = rx.recv().await.expect("the loop delivers the first fetched value");
+        let v = rx
+            .recv()
+            .await
+            .expect("the loop delivers the first fetched value");
         assert_eq!(v.value, SignalDatum::Float(0.0125));
     }
 }

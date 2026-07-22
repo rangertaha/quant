@@ -499,7 +499,6 @@ fn is_safe_id(id: &str) -> bool {
 }
 
 impl RunStore {
-
     /// Write a run artifact, both its summary and its full body.
     ///
     /// Overwrites an existing run of the same id — a re-run under a fixed id is
@@ -704,7 +703,7 @@ mod tests {
         .unwrap();
 
         let store = RunStore::new(dir.path()); // root = <dir>/runs
-        // `<dir>/runs/../secret/run.json` would resolve to the planted file.
+                                               // `<dir>/runs/../secret/run.json` would resolve to the planted file.
         for evil in ["../secret", "..", "../../etc", "a/b", ".", ""] {
             assert!(
                 store.get(evil).unwrap().is_none(),
@@ -714,7 +713,10 @@ mod tests {
 
         // write() refuses an unsafe id outright.
         let bad = artifact("../escape", RunKind::Backtest, 2);
-        assert!(store.write(&bad).is_err(), "writing an unsafe id is refused");
+        assert!(
+            store.write(&bad).is_err(),
+            "writing an unsafe id is refused"
+        );
 
         // A normal id still round-trips.
         assert!(is_safe_id("bt_2024-01-02T03:04:05Z_ab12"));

@@ -450,8 +450,9 @@ mod tests {
     fn every_declared_job_kind_builds_and_has_a_schema() {
         use crate::server::jobs::JOB_KINDS;
         for kind in JOB_KINDS {
-            let job = build_job(kind, PathBuf::from("/tmp"))
-                .unwrap_or_else(|| panic!("JOB_KINDS lists '{kind}' but build_job does not build it"));
+            let job = build_job(kind, PathBuf::from("/tmp")).unwrap_or_else(|| {
+                panic!("JOB_KINDS lists '{kind}' but build_job does not build it")
+            });
             let fields = job.params();
             assert!(!fields.is_empty(), "{kind} declares no params");
             // A required field with a default is contradictory.

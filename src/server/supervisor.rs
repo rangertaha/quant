@@ -737,8 +737,11 @@ mod tests {
         let mut sup = Supervisor::new(dec!(100000000)); // huge equity: no concentration bite
         let sym = |i: usize| Symbol::new(format!("SYM{i}-USD")).unwrap();
         for i in 0..12 {
-            sup.add(BotHandle::new(format!("b{i}"), sym(i), Box::new(AlwaysLong)), dec!(0.05))
-                .unwrap();
+            sup.add(
+                BotHandle::new(format!("b{i}"), sym(i), Box::new(AlwaysLong)),
+                dec!(0.05),
+            )
+            .unwrap();
         }
         let bar_for = |i: usize, ts| {
             Bar::new(
@@ -765,7 +768,10 @@ mod tests {
                 .filter(|(_, c)| *c == "RISK.RATE_LIMIT")
                 .count();
         }
-        assert_eq!(approved, 10, "the per-second cap holds across separate ticks");
+        assert_eq!(
+            approved, 10,
+            "the per-second cap holds across separate ticks"
+        );
         assert_eq!(rate_rejected, 2, "orders 11 and 12 hit the rate limit");
 
         // A new second resets the window, so a previously rate-rejected bot (still
@@ -773,7 +779,11 @@ mod tests {
         let t2 = t + chrono::Duration::seconds(1);
         sup.mark_to_market(dec!(100000000), t2);
         let tick = sup.on_bar(&bar_for(11, t2));
-        assert_eq!(tick.orders.len(), 1, "the rate window reset on the new second");
+        assert_eq!(
+            tick.orders.len(),
+            1,
+            "the rate window reset on the new second"
+        );
     }
 
     /// Gross exposure sums |position|·price across every bot and instrument —
@@ -829,17 +839,27 @@ mod tests {
     fn pause_or_resume_cannot_abandon_an_in_progress_flatten() {
         let sym = Symbol::new("BTC-USD").unwrap();
         let mut sup = Supervisor::new(dec!(100000));
-        sup.add(BotHandle::new("m", sym, Box::new(NoOp)), dec!(0.3)).unwrap();
+        sup.add(BotHandle::new("m", sym, Box::new(NoOp)), dec!(0.3))
+            .unwrap();
         sup.bots[0].position = dec!(2);
 
         sup.flatten(&["m".to_string()], Price(dec!(50000)));
         assert!(matches!(sup.bots[0].state, BotState::Flattening));
 
         // A pause of a flattening bot is refused and leaves the state untouched.
-        assert_eq!(sup.pause(&["m".to_string()]), vec![("m".to_string(), false)]);
-        assert!(matches!(sup.bots[0].state, BotState::Flattening), "still flattening");
+        assert_eq!(
+            sup.pause(&["m".to_string()]),
+            vec![("m".to_string(), false)]
+        );
+        assert!(
+            matches!(sup.bots[0].state, BotState::Flattening),
+            "still flattening"
+        );
         // ...and so is a resume (which would otherwise cancel the flatten).
-        assert_eq!(sup.resume(&["m".to_string()]), vec![("m".to_string(), false)]);
+        assert_eq!(
+            sup.resume(&["m".to_string()]),
+            vec![("m".to_string(), false)]
+        );
         assert!(matches!(sup.bots[0].state, BotState::Flattening));
     }
 
@@ -851,8 +871,11 @@ mod tests {
     fn a_duplicate_bot_name_is_refused() {
         let sym = Symbol::new("BTC-USD").unwrap();
         let mut sup = Supervisor::new(dec!(100000));
-        sup.add(BotHandle::new("momentum", sym.clone(), Box::new(NoOp)), dec!(0.3))
-            .unwrap();
+        sup.add(
+            BotHandle::new("momentum", sym.clone(), Box::new(NoOp)),
+            dec!(0.3),
+        )
+        .unwrap();
         let err = sup
             .add(BotHandle::new("momentum", sym, Box::new(NoOp)), dec!(0.4))
             .expect_err("a duplicate name must be refused");
@@ -876,7 +899,11 @@ mod tests {
 
         // Flatten only "a".
         let orders = sup.flatten(&["a".to_string()], Price(dec!(50000)));
-        assert_eq!(orders.len(), 1, "only one bot's close is emitted: {orders:?}");
+        assert_eq!(
+            orders.len(),
+            1,
+            "only one bot's close is emitted: {orders:?}"
+        );
         assert_eq!(orders[0].0, "a");
         assert!(matches!(sup.bots[0].state, BotState::Flattening));
         // "b" is untouched — still running, position intact.
@@ -888,7 +915,10 @@ mod tests {
 
         // flatten_all still closes everything (delegates to flatten with all names).
         let all = sup.flatten_all(Price(dec!(50000)));
-        assert!(all.iter().any(|(n, _)| n == "b"), "flatten_all covers b: {all:?}");
+        assert!(
+            all.iter().any(|(n, _)| n == "b"),
+            "flatten_all covers b: {all:?}"
+        );
     }
 
     /// The `flatten` regression: a flattening bot must actually close its
@@ -944,8 +974,11 @@ mod tests {
 
         // Control: no drawdown → the bot's new long is allowed.
         let mut ok = Supervisor::new(dec!(100000));
-        ok.add(BotHandle::new("a", sym.clone(), Box::new(AlwaysLong)), dec!(0.1))
-            .unwrap();
+        ok.add(
+            BotHandle::new("a", sym.clone(), Box::new(AlwaysLong)),
+            dec!(0.1),
+        )
+        .unwrap();
         ok.mark_to_market(dec!(100000), t);
         assert!(
             !ok.on_bar(&btc_bar(50_000.0)).orders.is_empty(),
@@ -979,8 +1012,11 @@ mod tests {
     fn offsetting_legs_both_flatten_through_the_kill_switch() {
         let sym = Symbol::new("BTC-USD").unwrap();
         let mut sup = Supervisor::new(dec!(100000));
-        sup.add(BotHandle::new("long", sym.clone(), Box::new(NoOp)), dec!(0.4))
-            .unwrap();
+        sup.add(
+            BotHandle::new("long", sym.clone(), Box::new(NoOp)),
+            dec!(0.4),
+        )
+        .unwrap();
         sup.add(BotHandle::new("short", sym, Box::new(NoOp)), dec!(0.4))
             .unwrap();
 

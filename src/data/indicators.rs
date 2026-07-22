@@ -298,7 +298,9 @@ impl Bbands {
     /// negative values from floating-point cancellation.
     fn stddev(&self) -> f64 {
         let mean = self.middle();
-        (self.sum_sq / self.period as f64 - mean * mean).max(0.0).sqrt()
+        (self.sum_sq / self.period as f64 - mean * mean)
+            .max(0.0)
+            .sqrt()
     }
 
     /// Upper band (`middle + k * stddev`), once the window is full.
@@ -631,7 +633,10 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked > 0, "rsi should emit converged values on 300 points");
+        assert!(
+            checked > 0,
+            "rsi should emit converged values on 300 points"
+        );
     }
 
     #[test]
@@ -749,12 +754,15 @@ mod tests {
         // A gap up: prevClose 10, next bar high 20 low 18 -> TR = |20-10| = 10.
         let mut atr = Atr::new(1); // period 1 => ATR tracks TR directly
         atr.update(11.0, 9.0, 10.0); // seed, TR = 2 (no prev close)
-        // period 1 converges at 5 samples; drive a few flat bars then the gap.
+                                     // period 1 converges at 5 samples; drive a few flat bars then the gap.
         for _ in 0..5 {
             atr.update(11.0, 9.0, 10.0);
         }
         let v = atr.update(20.0, 18.0, 19.0).unwrap();
-        assert!((v - 10.0).abs() < 1e-9, "gap TR = |high - prevClose|, got {v}");
+        assert!(
+            (v - 10.0).abs() < 1e-9,
+            "gap TR = |high - prevClose|, got {v}"
+        );
     }
 
     // --- Stochastic ---------------------------------------------------------

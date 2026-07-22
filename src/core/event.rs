@@ -261,11 +261,19 @@ mod tests {
         };
         let order_of = |mut e: Vec<Event>| {
             sort_events(&mut e);
-            e.iter().map(|ev| ev.tiebreak().0.to_string()).collect::<Vec<_>>()
+            e.iter()
+                .map(|ev| ev.tiebreak().0.to_string())
+                .collect::<Vec<_>>()
         };
         // Both input orders must yield the same canonical (BTC before ETH) order.
-        assert_eq!(order_of(vec![btc(3_600), eth(3_600)]), vec!["BTC-USD", "ETH-USD"]);
-        assert_eq!(order_of(vec![eth(3_600), btc(3_600)]), vec!["BTC-USD", "ETH-USD"]);
+        assert_eq!(
+            order_of(vec![btc(3_600), eth(3_600)]),
+            vec!["BTC-USD", "ETH-USD"]
+        );
+        assert_eq!(
+            order_of(vec![eth(3_600), btc(3_600)]),
+            vec!["BTC-USD", "ETH-USD"]
+        );
     }
 
     /// One symbol on two timeframes closes at the same instant (top of the hour:
@@ -319,9 +327,7 @@ mod tests {
         // Venue derives Ord by declaration order; whatever it is, it must be stable.
         let venues = |mut e: Vec<Event>| {
             sort_events(&mut e);
-            e.iter()
-                .map(|ev| ev.tiebreak().2)
-                .collect::<Vec<_>>()
+            e.iter().map(|ev| ev.tiebreak().2).collect::<Vec<_>>()
         };
         let a = venues(vec![mk(Venue::Coinbase), mk(Venue::Kraken)]);
         let b = venues(vec![mk(Venue::Kraken), mk(Venue::Coinbase)]);

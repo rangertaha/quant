@@ -301,7 +301,9 @@ mod tests {
     fn resolve_window_to_only_opens_at_the_epoch() {
         // The bug this guards: a `--to` without `--from` used to be ignored.
         let now = at(2026, 1, 1);
-        let w = resolve_window(None, Some("2023-06-01"), now).unwrap().unwrap();
+        let w = resolve_window(None, Some("2023-06-01"), now)
+            .unwrap()
+            .unwrap();
         assert_eq!(w.start, DateTime::<Utc>::MIN_UTC);
         assert_eq!(w.end, at(2023, 6, 1));
     }
@@ -309,7 +311,9 @@ mod tests {
     #[test]
     fn resolve_window_from_only_closes_at_now() {
         let now = at(2026, 1, 1);
-        let w = resolve_window(Some("2023-01-01"), None, now).unwrap().unwrap();
+        let w = resolve_window(Some("2023-01-01"), None, now)
+            .unwrap()
+            .unwrap();
         assert_eq!(w.start, at(2023, 1, 1));
         assert_eq!(w.end, now);
     }
@@ -355,8 +359,14 @@ mod tests {
     #[test]
     fn an_absurd_relative_date_errors_rather_than_panicking() {
         let now = at(2026, 1, 1);
-        assert!(parse_date_at("200000000000d", now).is_err(), "days out of range");
-        assert!(parse_date_at("300000y", now).is_err(), "year underflows the calendar");
+        assert!(
+            parse_date_at("200000000000d", now).is_err(),
+            "days out of range"
+        );
+        assert!(
+            parse_date_at("300000y", now).is_err(),
+            "year underflows the calendar"
+        );
         assert!(
             parse_date_at("90000000000000000y", now).is_err(),
             "n * 365 overflows i64"
@@ -398,7 +408,10 @@ mod tests {
     fn a_present_but_unparseable_sleeve_is_a_named_error() {
         for spec in ["btc=btc.rhai:huge", "btc=btc.rhai:0.5x", "btc=btc.rhai:"] {
             let err = parse_bot_spec(spec).unwrap_err();
-            assert!(err.to_string().contains("sleeve"), "names the sleeve: {err}");
+            assert!(
+                err.to_string().contains("sleeve"),
+                "names the sleeve: {err}"
+            );
         }
     }
 

@@ -415,7 +415,10 @@ mod tests {
     fn asset_class_defaults_to_crypto() {
         assert_eq!(AssetClass::default(), AssetClass::Crypto);
         // Every catalogued instrument is crypto spot today.
-        assert_eq!(Symbol::new("BTC-USD").unwrap().asset_class(), AssetClass::Crypto);
+        assert_eq!(
+            Symbol::new("BTC-USD").unwrap().asset_class(),
+            AssetClass::Crypto
+        );
     }
 
     #[test]
@@ -432,7 +435,10 @@ mod tests {
             assert_eq!(v.as_str(), s);
             assert_eq!(Venue::from_str(s).unwrap(), v);
             assert_eq!(serde_json::to_string(&v).unwrap(), format!("\"{s}\""));
-            assert_eq!(serde_json::from_str::<Venue>(&format!("\"{s}\"")).unwrap(), v);
+            assert_eq!(
+                serde_json::from_str::<Venue>(&format!("\"{s}\"")).unwrap(),
+                v
+            );
             assert_eq!(v.is_prediction_market(), pm);
         }
         assert!(Venue::from_str("nope").is_err());
@@ -450,7 +456,10 @@ mod tests {
         ] {
             assert_eq!(c.as_str(), s);
             assert_eq!(serde_json::to_string(&c).unwrap(), format!("\"{s}\""));
-            assert_eq!(serde_json::from_str::<AssetClass>(&format!("\"{s}\"")).unwrap(), c);
+            assert_eq!(
+                serde_json::from_str::<AssetClass>(&format!("\"{s}\"")).unwrap(),
+                c
+            );
         }
     }
 

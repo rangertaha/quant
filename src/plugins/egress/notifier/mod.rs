@@ -150,7 +150,10 @@ pub async fn dispatch(notifiers: &[Box<dyn Notifier>], n: &Notification) -> usiz
                 }
             }
         });
-    futures_util::future::join_all(sends).await.into_iter().sum()
+    futures_util::future::join_all(sends)
+        .await
+        .into_iter()
+        .sum()
 }
 
 /// The non-blocking entry point the event loop uses.
@@ -366,7 +369,10 @@ mod tests {
     #[test]
     fn log_notifier_threshold_and_name() {
         assert_eq!(LogNotifier::default().threshold(), Severity::Info);
-        assert_eq!(LogNotifier::new(Severity::Error).threshold(), Severity::Error);
+        assert_eq!(
+            LogNotifier::new(Severity::Error).threshold(),
+            Severity::Error
+        );
         assert_eq!(LogNotifier::default().name(), "log");
     }
 

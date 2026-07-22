@@ -99,9 +99,7 @@ pub fn for_venue(venue: Venue) -> Result<Box<dyn DataSource>> {
         Venue::Kalshi => Ok(Box::new(super::Kalshi::new())),
         // Candle-serving: Polymarket's public CLOB exposes a probability price
         // series (`prices-history`); one adapter serves both entities.
-        Venue::PolymarketUs | Venue::PolymarketIntl => {
-            Ok(Box::new(super::Polymarket::new(venue)))
-        }
+        Venue::PolymarketUs | Venue::PolymarketIntl => Ok(Box::new(super::Polymarket::new(venue))),
     }
 }
 
@@ -122,7 +120,11 @@ mod tests {
     fn kalshi_and_polymarket_both_have_adapters() {
         assert_eq!(for_venue(Venue::Kalshi).unwrap().venue(), Venue::Kalshi);
         for v in [Venue::PolymarketUs, Venue::PolymarketIntl] {
-            assert_eq!(for_venue(v).unwrap().venue(), v, "{v} adapter reports its venue");
+            assert_eq!(
+                for_venue(v).unwrap().venue(),
+                v,
+                "{v} adapter reports its venue"
+            );
         }
     }
 
@@ -155,7 +157,10 @@ mod tests {
             .unwrap()
             .supported_levels()
             .contains(&MarketDataLevel::L2));
-        assert!(for_venue(Venue::Massive).unwrap().supported_levels().is_empty());
+        assert!(for_venue(Venue::Massive)
+            .unwrap()
+            .supported_levels()
+            .is_empty());
     }
 
     #[test]

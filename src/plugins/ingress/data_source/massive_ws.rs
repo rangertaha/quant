@@ -156,9 +156,10 @@ mod tests {
     #[test]
     fn an_xt_with_integer_valued_price_and_size_parses() {
         // p and s arrive as JSON numbers; integers are valid numbers too.
-        let v: serde_json::Value =
-            serde_json::from_str(r#"{"ev":"XT","pair":"BTC-USD","p":42000,"s":2,"t":1704067200000}"#)
-                .unwrap();
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"ev":"XT","pair":"BTC-USD","p":42000,"s":2,"t":1704067200000}"#,
+        )
+        .unwrap();
         let tick = parse_xt(&v, &sym()).unwrap();
         assert_eq!(tick.price, Price(dec!(42000)));
         assert_eq!(tick.size, Quantity(dec!(2)));
@@ -287,7 +288,10 @@ mod tests {
         let (tx, rx) = test_mpsc::channel(4);
         drop(rx);
         let result = stream_trades_at(&format!("ws://{addr}"), "k", &sym(), tx).await;
-        assert!(result.is_ok(), "a dropped receiver is a clean stop, not an error");
+        assert!(
+            result.is_ok(),
+            "a dropped receiver is a clean stop, not an error"
+        );
     }
 
     /// A non-array frame (and a binary frame) on the socket is skipped rather

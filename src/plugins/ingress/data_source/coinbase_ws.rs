@@ -301,10 +301,9 @@ mod tests {
 
     #[test]
     fn a_match_without_a_type_is_dropped() {
-        let v: serde_json::Value = serde_json::from_str(
-            r#"{"price":"1","size":"1","time":"2024-01-01T00:00:00Z"}"#,
-        )
-        .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"price":"1","size":"1","time":"2024-01-01T00:00:00Z"}"#)
+                .unwrap();
         assert!(parse_match(&v, &sym()).is_none());
     }
 
@@ -356,14 +355,12 @@ mod tests {
             }
             // A binary frame is not a trade — it must be skipped, not parsed.
             ws.send(Message::Binary(vec![1, 2, 3].into())).await.ok();
-            ws.send(
-                Message::Text(
-                    r#"{"type":"match","price":"42000.50","size":"0.01",
+            ws.send(Message::Text(
+                r#"{"type":"match","price":"42000.50","size":"0.01",
                         "time":"2024-01-01T14:00:00Z","product_id":"BTC-USD"}"#
-                        .to_string()
-                        .into(),
-                ),
-            )
+                    .to_string()
+                    .into(),
+            ))
             .await
             .ok();
             ws.close(None).await.ok();
@@ -436,16 +433,14 @@ mod tests {
             ))
             .await
             .ok();
-            ws.send(
-                Message::Text(
-                    r#"{"type":"ticker","product_id":"BTC-USD",
+            ws.send(Message::Text(
+                r#"{"type":"ticker","product_id":"BTC-USD",
                         "best_bid":"42000.10","best_bid_size":"1.25",
                         "best_ask":"42000.90","best_ask_size":"0.80",
                         "time":"2024-01-01T14:00:00Z"}"#
-                        .to_string()
-                        .into(),
-                ),
-            )
+                    .to_string()
+                    .into(),
+            ))
             .await
             .ok();
             ws.close(None).await.ok();
@@ -488,7 +483,10 @@ mod tests {
         let (tx, rx) = test_mpsc::channel(4);
         drop(rx); // receiver gone before the tick arrives
         let result = stream_trades_at(&format!("ws://{addr}"), &sym(), tx).await;
-        assert!(result.is_ok(), "a dropped receiver is a clean stop, not an error");
+        assert!(
+            result.is_ok(),
+            "a dropped receiver is a clean stop, not an error"
+        );
     }
 
     /// A connection that cannot be established is a named `VenueUnavailable`.

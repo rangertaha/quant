@@ -109,15 +109,17 @@ pub async fn stream_quotes(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Quote
 /// Kalshi is wired (authenticated — credentials come from the environment, see
 /// [`kalshi_auth::KalshiCreds::from_env`]); Polymarket, Binance, and Kraken are
 /// wired keyless (public depth websockets); other venues refuse.
-pub async fn stream_book(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Result<()> {
+pub async fn stream_book(
+    venue: Venue,
+    symbol: &Symbol,
+    tx: mpsc::Sender<MarketData>,
+) -> Result<()> {
     match venue {
         Venue::Kalshi => {
             let creds = kalshi_auth::KalshiCreds::from_env()?;
             kalshi_ws::stream_book(symbol, &creds, tx).await
         }
-        Venue::PolymarketUs | Venue::PolymarketIntl => {
-            polymarket_ws::stream_book(symbol, tx).await
-        }
+        Venue::PolymarketUs | Venue::PolymarketIntl => polymarket_ws::stream_book(symbol, tx).await,
         Venue::Binance => binance_ws::stream_book(symbol, tx).await,
         Venue::Kraken => kraken_ws::stream_book(symbol, tx).await,
         other => Err(Error::VenueUnavailable(format!(

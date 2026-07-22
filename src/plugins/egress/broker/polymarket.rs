@@ -89,7 +89,12 @@ impl PolymarketBroker {
     /// empty → no credentials, so the broker stays disarmed. Values are never
     /// read from source or written back.
     pub fn from_env(venue: Venue) -> Self {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).map(Secret::new);
+        let var = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(Secret::new)
+        };
         let credentials = match (
             var("POLYMARKET_API_KEY"),
             var("POLYMARKET_API_SECRET"),
@@ -126,7 +131,9 @@ impl PolymarketBroker {
     ) -> Result<String> {
         let key = base64::engine::general_purpose::URL_SAFE
             .decode(secret_b64url)
-            .map_err(|e| Error::Other(anyhow::anyhow!("polymarket secret is not base64url: {e}")))?;
+            .map_err(|e| {
+                Error::Other(anyhow::anyhow!("polymarket secret is not base64url: {e}"))
+            })?;
         let mut mac = Hmac::<Sha256>::new_from_slice(&key)
             .map_err(|e| Error::Other(anyhow::anyhow!("hmac key: {e}")))?;
         mac.update(format!("{timestamp}{method}{path}{body}").as_bytes());
@@ -134,7 +141,12 @@ impl PolymarketBroker {
     }
 
     /// The five L2 auth headers for a request. Errors if no credentials are set.
-    fn l2_headers(&self, method: &str, path: &str, body: &str) -> Result<[(&'static str, String); 5]> {
+    fn l2_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Result<[(&'static str, String); 5]> {
         let creds = self
             .credentials
             .as_ref()
@@ -277,10 +289,22 @@ mod tests {
     fn each_signed_component_changes_the_signature() {
         let s = base64::engine::general_purpose::URL_SAFE.encode(b"k");
         let base = PolymarketBroker::sign(&s, "1", "GET", "/x", "").unwrap();
-        assert_ne!(base, PolymarketBroker::sign(&s, "2", "GET", "/x", "").unwrap());
-        assert_ne!(base, PolymarketBroker::sign(&s, "1", "POST", "/x", "").unwrap());
-        assert_ne!(base, PolymarketBroker::sign(&s, "1", "GET", "/y", "").unwrap());
-        assert_ne!(base, PolymarketBroker::sign(&s, "1", "GET", "/x", "b").unwrap());
+        assert_ne!(
+            base,
+            PolymarketBroker::sign(&s, "2", "GET", "/x", "").unwrap()
+        );
+        assert_ne!(
+            base,
+            PolymarketBroker::sign(&s, "1", "POST", "/x", "").unwrap()
+        );
+        assert_ne!(
+            base,
+            PolymarketBroker::sign(&s, "1", "GET", "/y", "").unwrap()
+        );
+        assert_ne!(
+            base,
+            PolymarketBroker::sign(&s, "1", "GET", "/x", "b").unwrap()
+        );
     }
 
     #[test]
@@ -300,7 +324,12 @@ mod tests {
         assert!(names.contains(&"POLY_SIGNATURE"));
         // The key id and passphrase are the fabricated values; the signature is
         // non-empty.
-        let by = |k: &str| h.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()).unwrap();
+        let by = |k: &str| {
+            h.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
         assert_eq!(by("POLY_API_KEY"), "test-key-id");
         assert!(!by("POLY_SIGNATURE").is_empty());
     }
@@ -337,13 +366,18 @@ mod tests {
             .and(path("/auth/api-keys"))
             .and(header_exists("POLY_SIGNATURE"))
             .and(header_exists("POLY_API_KEY"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"apiKeys": []})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"apiKeys": []})),
+            )
             .mount(&server)
             .await;
         let b = PolymarketBroker::new(Venue::PolymarketUs)
             .with_base(server.uri())
             .with_credentials(creds());
-        assert!(b.test_credentials().await.unwrap(), "authenticated read succeeds");
+        assert!(
+            b.test_credentials().await.unwrap(),
+            "authenticated read succeeds"
+        );
     }
 
     #[tokio::test]
@@ -356,7 +390,10 @@ mod tests {
         let b = PolymarketBroker::new(Venue::PolymarketUs)
             .with_base(server.uri())
             .with_credentials(creds());
-        assert!(!b.test_credentials().await.unwrap(), "401 -> Ok(false), a clear no");
+        assert!(
+            !b.test_credentials().await.unwrap(),
+            "401 -> Ok(false), a clear no"
+        );
     }
 
     #[tokio::test]
@@ -370,7 +407,10 @@ mod tests {
             .with_base(server.uri())
             .with_credentials(creds());
         assert!(
-            matches!(b.test_credentials().await.unwrap_err(), Error::VenueRateLimited),
+            matches!(
+                b.test_credentials().await.unwrap_err(),
+                Error::VenueRateLimited
+            ),
             "429 -> retryable rate-limit error"
         );
     }
@@ -385,6 +425,9 @@ mod tests {
         let b = PolymarketBroker::new(Venue::PolymarketUs)
             .with_base(server.uri())
             .with_credentials(creds());
-        assert!(b.test_credentials().await.is_err(), "5xx is a transport error");
+        assert!(
+            b.test_credentials().await.is_err(),
+            "5xx is a transport error"
+        );
     }
 }

@@ -79,12 +79,16 @@ async fn an_order_logged_but_never_filled_is_still_known_after_restart() {
 
     {
         let log = EventLog::open(&path).await.unwrap();
-        log.append(Utc::now(), Some("b"), &submitted(1)).await.unwrap();
+        log.append(Utc::now(), Some("b"), &submitted(1))
+            .await
+            .unwrap();
         log.append(Utc::now(), Some("b"), &filled(1, "Buy"))
             .await
             .unwrap();
         // Submitted, then death before any fill arrives.
-        log.append(Utc::now(), Some("b"), &submitted(2)).await.unwrap();
+        log.append(Utc::now(), Some("b"), &submitted(2))
+            .await
+            .unwrap();
     }
 
     let p = Projection::replay(&EventLog::open(&path).await.unwrap())

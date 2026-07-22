@@ -22,6 +22,7 @@ use crate::backtest::{run as run_backtest, BacktestConfig, Metrics};
 use crate::core::{Bar, Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use crate::data::Catalog;
 use crate::engine::{FillConfig, GateLimits, SizerConfig};
+use crate::plugins::process::strategy::{SmaCross, Strategy};
 use crate::server::jobs::data::{
     from_field, parse_date, parse_symbol, parse_timeframe, parse_venue, required_str, symbol_field,
     timeframe_field, to_field, venue_field,
@@ -29,7 +30,6 @@ use crate::server::jobs::data::{
 use crate::server::jobs::{param, Job, JobCtx, JobOutcome};
 use crate::server::plugins::{FieldKind, FieldSpec};
 use crate::server::runs::{RunArtifact, RunStore};
-use crate::plugins::process::strategy::{SmaCross, Strategy};
 
 // -- shared: bars, config, and the built-in strategy ------------------------
 
@@ -585,11 +585,14 @@ impl Job for ParityJob {
         let symbol = Symbol::new(&run.summary.symbol)?;
         let tf: Timeframe = run.summary.timeframe.parse()?;
 
-        let rows = params.get("ticks").and_then(|v| v.as_array()).ok_or_else(|| {
-            Error::Other(anyhow::anyhow!(
-                "JOB.BAD_PARAMS: 'ticks' must be an array of recorded ticks"
-            ))
-        })?;
+        let rows = params
+            .get("ticks")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                Error::Other(anyhow::anyhow!(
+                    "JOB.BAD_PARAMS: 'ticks' must be an array of recorded ticks"
+                ))
+            })?;
         let ticks = parse_tick_rows(rows, &symbol);
         if ticks.is_empty() {
             return Err(Error::Other(anyhow::anyhow!(
@@ -663,7 +666,10 @@ mod tests {
     #[test]
     fn an_absurd_period_is_rejected_not_aborted() {
         assert!(make_sma(1, 4_000_000_000).is_err(), "huge slow period");
-        assert!(make_sma(1, MAX_INDICATOR_PERIOD + 1).is_err(), "just over the cap");
+        assert!(
+            make_sma(1, MAX_INDICATOR_PERIOD + 1).is_err(),
+            "just over the cap"
+        );
         assert!(make_sma(2, 50).is_ok(), "a normal pair is fine");
     }
 

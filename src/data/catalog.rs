@@ -540,8 +540,13 @@ fn batch_to_bars(batch: &RecordBatch) -> Result<Vec<Bar>> {
 
     let (venue, symbol, timeframe) = (str_col(0)?, str_col(1)?, str_col(2)?);
     let (ts_open, ts_close) = (i64_col(3)?, i64_col(4)?);
-    let (open, high, low, close, volume) =
-        (f64_col(5)?, f64_col(6)?, f64_col(7)?, f64_col(8)?, f64_col(9)?);
+    let (open, high, low, close, volume) = (
+        f64_col(5)?,
+        f64_col(6)?,
+        f64_col(7)?,
+        f64_col(8)?,
+        f64_col(9)?,
+    );
 
     let dec = |v: f64| Decimal::from_f64(v).unwrap_or_default();
     let ts = |v: i64| Utc.timestamp_opt(v, 0).single().unwrap_or_default();
@@ -580,10 +585,13 @@ mod tests {
     fn batch_to_bars_errors_on_a_schema_mismatch_instead_of_panicking() {
         // A one-column Int64 batch where column 0 should be the Utf8 `venue`.
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1i64]))])
-            .unwrap();
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1i64]))]).unwrap();
         let err = batch_to_bars(&batch).unwrap_err();
-        assert!(err.to_string().contains("DATA.SCHEMA_MISMATCH"), "got {err}");
+        assert!(
+            err.to_string().contains("DATA.SCHEMA_MISMATCH"),
+            "got {err}"
+        );
     }
 
     fn bar_at(secs: i64) -> Bar {
@@ -618,7 +626,10 @@ mod tests {
         let bars: Vec<Bar> = (0..5).map(|i| bar_at(T0 + i * H)).collect();
 
         cat.write(&bars).await.unwrap();
-        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
+        let read = cat
+            .read(Venue::Coinbase, &sym(), Timeframe::H1)
+            .await
+            .unwrap();
 
         assert_eq!(read, bars, "bars must survive the round trip unchanged");
         assert_eq!(
@@ -638,7 +649,10 @@ mod tests {
         cat.write(&bars).await.unwrap();
         cat.write(&bars).await.unwrap();
 
-        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
+        let read = cat
+            .read(Venue::Coinbase, &sym(), Timeframe::H1)
+            .await
+            .unwrap();
         assert_eq!(read.len(), 5, "re-writing the same bars must not duplicate");
     }
 
@@ -657,7 +671,10 @@ mod tests {
         corrected.close = Price(dec!(105));
         cat.write(&[corrected]).await.unwrap();
 
-        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
+        let read = cat
+            .read(Venue::Coinbase, &sym(), Timeframe::H1)
+            .await
+            .unwrap();
         assert_eq!(read.len(), 1, "still one bar");
         assert_eq!(
             read[0].close,
@@ -671,11 +688,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         cat.write(&(0..5).map(|i| bar_at(T0 + i * H)).collect::<Vec<_>>())
-            .await.unwrap();
+            .await
+            .unwrap();
         cat.write(&(3..8).map(|i| bar_at(T0 + i * H)).collect::<Vec<_>>())
-            .await.unwrap();
+            .await
+            .unwrap();
 
-        let read = cat.read(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
+        let read = cat
+            .read(Venue::Coinbase, &sym(), Timeframe::H1)
+            .await
+            .unwrap();
         assert_eq!(read.len(), 8, "overlap merges rather than duplicating");
     }
 
@@ -687,7 +709,8 @@ mod tests {
 
         let missing = cat
             .missing_ranges(Venue::Coinbase, &sym(), Timeframe::H1, want)
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(missing, vec![want]);
     }
 
@@ -696,7 +719,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         cat.write(&(0..5).map(|i| bar_at(T0 + i * H)).collect::<Vec<_>>())
-            .await.unwrap();
+            .await
+            .unwrap();
 
         let missing = cat
             .missing_ranges(
@@ -705,7 +729,8 @@ mod tests {
                 Timeframe::H1,
                 range(T0, T0 + 5 * H),
             )
-            .await.unwrap();
+            .await
+            .unwrap();
         assert!(missing.is_empty(), "nothing to fetch, got {missing:?}");
     }
 
@@ -778,7 +803,8 @@ mod tests {
                 .map(|i| bar_at(T0 + i * H))
                 .collect::<Vec<_>>(),
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
         let missing = cat
             .missing_ranges(
@@ -787,7 +813,8 @@ mod tests {
                 Timeframe::H1,
                 range(T0, T0 + 5 * H),
             )
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].start.timestamp(), T0 + 2 * H);
         assert_eq!(missing[0].end.timestamp(), T0 + 4 * H);
@@ -803,9 +830,13 @@ mod tests {
                 .map(|i| bar_at(T0 + i * H))
                 .collect::<Vec<_>>(),
         )
-        .await.unwrap();
+        .await
+        .unwrap();
 
-        let report = cat.verify(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
+        let report = cat
+            .verify(Venue::Coinbase, &sym(), Timeframe::H1)
+            .await
+            .unwrap();
         assert!(!report.is_clean());
         assert_eq!(report.gaps.len(), 1);
         assert_eq!(report.gaps[0].missing_bars, 2);
@@ -817,9 +848,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new(dir.path());
         cat.write(&(0..24).map(|i| bar_at(T0 + i * H)).collect::<Vec<_>>())
-            .await.unwrap();
+            .await
+            .unwrap();
 
-        let report = cat.verify(Venue::Coinbase, &sym(), Timeframe::H1).await.unwrap();
+        let report = cat
+            .verify(Venue::Coinbase, &sym(), Timeframe::H1)
+            .await
+            .unwrap();
         assert!(report.is_clean(), "{report:?}");
         assert_eq!(report.bars, 24);
     }
@@ -831,7 +866,8 @@ mod tests {
         // 2023-12-29T23:00Z and 2023-12-30T00:00Z are both 2023; use a real
         // boundary: 2023-12-31T23:00Z -> 2024-01-01T00:00Z
         cat.write(&[bar_at(1_703_984_400), bar_at(1_703_988_000)])
-            .await.unwrap();
+            .await
+            .unwrap();
 
         assert_eq!(
             cat.read(Venue::Coinbase, &sym(), Timeframe::H1)

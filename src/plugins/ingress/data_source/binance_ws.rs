@@ -140,7 +140,12 @@ fn parse_book(v: &serde_json::Value, symbol: &Symbol) -> Option<BookSnapshot> {
     // Best-first: highest bid, lowest ask — regardless of the frame's order.
     bids.sort_by_key(|l| std::cmp::Reverse(l.price.0));
     asks.sort_by_key(|l| l.price.0);
-    Some(BookSnapshot { ts: Utc::now(), symbol: symbol.clone(), bids, asks })
+    Some(BookSnapshot {
+        ts: Utc::now(),
+        symbol: symbol.clone(),
+        bids,
+        asks,
+    })
 }
 
 /// Parse a `[["px","qty"], …]` depth array into [`Level`]s, dropping any
@@ -158,7 +163,10 @@ fn parse_levels(v: Option<&serde_json::Value>) -> Vec<Level> {
             if price <= Decimal::ZERO || size <= Decimal::ZERO {
                 return None;
             }
-            Some(Level { price: Price(price), size: Quantity(size) })
+            Some(Level {
+                price: Price(price),
+                size: Quantity(size),
+            })
         })
         .collect()
 }
@@ -232,7 +240,8 @@ mod tests {
         // Binance sends p/q as strings; JSON numbers fail as_str() and are dropped
         // rather than silently mis-parsed.
         let v: serde_json::Value =
-            serde_json::from_str(r#"{"e":"trade","p":42000.5,"q":0.01,"T":1704067200000}"#).unwrap();
+            serde_json::from_str(r#"{"e":"trade","p":42000.5,"q":0.01,"T":1704067200000}"#)
+                .unwrap();
         assert!(parse_trade(&v, &sym()).is_none());
     }
 
@@ -248,9 +257,10 @@ mod tests {
     #[test]
     fn a_trade_stamps_the_requested_symbol() {
         // The frame's `s` (BTCUSDT) is ignored; the caller's Symbol is stamped.
-        let v: serde_json::Value =
-            serde_json::from_str(r#"{"e":"trade","s":"BTCUSDT","p":"1","q":"1","T":1704067200000}"#)
-                .unwrap();
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"e":"trade","s":"BTCUSDT","p":"1","q":"1","T":1704067200000}"#,
+        )
+        .unwrap();
         let tick = parse_trade(&v, &sym()).unwrap();
         assert_eq!(tick.symbol, sym());
     }
@@ -301,14 +311,12 @@ mod tests {
             };
             let mut ws = accept_hdr_async(stream, capture).await.unwrap();
             ws.send(Message::Binary(vec![9, 9].into())).await.ok();
-            ws.send(
-                Message::Text(
-                    r#"{"e":"trade","E":1704067200123,"s":"BTCUSDT","t":42,
+            ws.send(Message::Text(
+                r#"{"e":"trade","E":1704067200123,"s":"BTCUSDT","t":42,
                         "p":"42000.50","q":"0.01","T":1704067200000,"m":false}"#
-                        .to_string()
-                        .into(),
-                ),
-            )
+                    .to_string()
+                    .into(),
+            ))
             .await
             .ok();
             ws.close(None).await.ok();
@@ -374,7 +382,10 @@ mod tests {
         let (tx, rx) = test_mpsc::channel(4);
         drop(rx);
         let result = stream_trades_at(&format!("ws://{addr}"), &sym(), tx).await;
-        assert!(result.is_ok(), "a dropped receiver is a clean stop, not an error");
+        assert!(
+            result.is_ok(),
+            "a dropped receiver is a clean stop, not an error"
+        );
     }
 
     /// A connection that cannot be established is a named `VenueUnavailable`.
@@ -426,8 +437,14 @@ mod tests {
     fn parse_book_keeps_the_venues_best_first_ordering() {
         // Binance delivers bids descending and asks ascending; parse_book keeps it.
         let snap = parse_book(&depth_frame(), &sym()).unwrap();
-        assert!(snap.bids[0].price.0 > snap.bids[1].price.0, "bids descending");
-        assert!(snap.asks[0].price.0 < snap.asks[1].price.0, "asks ascending");
+        assert!(
+            snap.bids[0].price.0 > snap.bids[1].price.0,
+            "bids descending"
+        );
+        assert!(
+            snap.asks[0].price.0 < snap.asks[1].price.0,
+            "asks ascending"
+        );
     }
 
     #[test]
@@ -462,7 +479,10 @@ mod tests {
             "bids": [["oops", "1"], ["42000.50"], ["42000.00", "0"]],
             "asks": [["42001.00", "0.8"]],
         });
-        assert!(parse_book(&bad, &sym()).is_none(), "all bids dropped -> None");
+        assert!(
+            parse_book(&bad, &sym()).is_none(),
+            "all bids dropped -> None"
+        );
 
         // A single bad row among good ones is skipped, the rest survive.
         let mixed = serde_json::json!({
@@ -520,7 +540,10 @@ mod tests {
         match got {
             MarketData::Book(snap) => {
                 assert_eq!(snap.best_bid().expect("a bid").price, Price(dec!(42000.50)));
-                assert_eq!(snap.best_ask().expect("an ask").price, Price(dec!(42001.00)));
+                assert_eq!(
+                    snap.best_ask().expect("an ask").price,
+                    Price(dec!(42001.00))
+                );
             }
             other => panic!("expected a Book, got {other:?}"),
         }
@@ -572,7 +595,10 @@ mod tests {
         let (tx, rx) = test_mpsc::channel(1);
         drop(rx);
         let result = stream_book_at(&format!("ws://{addr}"), &sym(), tx).await;
-        assert!(result.is_ok(), "a dropped receiver is a clean stop, not an error");
+        assert!(
+            result.is_ok(),
+            "a dropped receiver is a clean stop, not an error"
+        );
     }
 
     /// A connection that cannot be established is a named `VenueUnavailable`.

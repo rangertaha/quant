@@ -10,8 +10,8 @@ pub mod plugins;
 pub mod runner;
 pub mod runs;
 pub mod secrets;
-pub mod symbols;
 pub mod supervisor;
+pub mod symbols;
 
 pub use commands::{Command, CommandResult, Selector};
 pub use jobs::{Job, JobCtx, JobOutcome, JobRecord, JobState, Jobs};

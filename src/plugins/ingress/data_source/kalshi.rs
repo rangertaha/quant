@@ -42,7 +42,12 @@ impl DataSource for Kalshi {
         &[MarketDataLevel::L1, MarketDataLevel::L2]
     }
 
-    async fn candles(&self, _symbol: &Symbol, _tf: Timeframe, _range: TimeRange) -> Result<Vec<Bar>> {
+    async fn candles(
+        &self,
+        _symbol: &Symbol,
+        _tf: Timeframe,
+        _range: TimeRange,
+    ) -> Result<Vec<Bar>> {
         Err(Error::VenueUnavailable(
             "kalshi is a book-first venue; OHLC candles are not implemented — \
              use the L1/L2 book feed (kalshi_ws)"

@@ -41,13 +41,24 @@ impl Storage {
                 let store = object_store::local::LocalFileSystem::new_with_prefix(root)
                     .map_err(|e| Error::Other(e.into()))?;
                 let base_url = Url::from_directory_path(root).map_err(|_| {
-                    Error::Other(anyhow::anyhow!("data dir is not an absolute path: {}", root.display()))
+                    Error::Other(anyhow::anyhow!(
+                        "data dir is not an absolute path: {}",
+                        root.display()
+                    ))
                 })?;
-                Ok(Self { store: Arc::new(store), base_url })
+                Ok(Self {
+                    store: Arc::new(store),
+                    base_url,
+                })
             }
 
             #[cfg(feature = "aws")]
-            StorageConfig::S3 { bucket, region, prefix, endpoint } => {
+            StorageConfig::S3 {
+                bucket,
+                region,
+                prefix,
+                endpoint,
+            } => {
                 let mut b = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket);
                 if let Some(r) = region {
                     b = b.with_region(r);
@@ -57,7 +68,10 @@ impl Storage {
                 }
                 let store = b.build().map_err(|e| Error::Other(e.into()))?;
                 let base_url = object_url("s3", bucket, prefix.as_deref())?;
-                Ok(Self { store: Arc::new(store), base_url })
+                Ok(Self {
+                    store: Arc::new(store),
+                    base_url,
+                })
             }
             #[cfg(not(feature = "aws"))]
             StorageConfig::S3 { .. } => Err(Error::Other(anyhow::anyhow!(
@@ -71,7 +85,10 @@ impl Storage {
                     .build()
                     .map_err(|e| Error::Other(e.into()))?;
                 let base_url = object_url("gs", bucket, prefix.as_deref())?;
-                Ok(Self { store: Arc::new(store), base_url })
+                Ok(Self {
+                    store: Arc::new(store),
+                    base_url,
+                })
             }
             #[cfg(not(feature = "gcp"))]
             StorageConfig::Gcs { .. } => Err(Error::Other(anyhow::anyhow!(
@@ -83,7 +100,12 @@ impl Storage {
     /// A local-filesystem store rooted at `dir` — the zero-config default, and a
     /// convenient constructor for wiring/tests without a full config.
     pub fn local(dir: &Path) -> Result<Self> {
-        Self::from_config(&StorageConfig::Local { path: Some(dir.to_path_buf()) }, dir)
+        Self::from_config(
+            &StorageConfig::Local {
+                path: Some(dir.to_path_buf()),
+            },
+            dir,
+        )
     }
 
     /// The shared object store, for direct use (DataFusion registration, or a
@@ -112,7 +134,11 @@ impl Storage {
     /// Get the bytes stored at `key`.
     pub async fn get(&self, key: &str) -> Result<Vec<u8>> {
         let path = object_store::path::Path::from(key);
-        let got = self.store.get(&path).await.map_err(|e| Error::Other(e.into()))?;
+        let got = self
+            .store
+            .get(&path)
+            .await
+            .map_err(|e| Error::Other(e.into()))?;
         let bytes = got.bytes().await.map_err(|e| Error::Other(e.into()))?;
         Ok(bytes.to_vec())
     }
@@ -136,9 +162,14 @@ mod tests {
     #[tokio::test]
     async fn local_put_get_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = StorageConfig::Local { path: Some(dir.path().to_path_buf()) };
+        let cfg = StorageConfig::Local {
+            path: Some(dir.path().to_path_buf()),
+        };
         let storage = Storage::from_config(&cfg, dir.path()).unwrap();
-        storage.put("plugins/demo/hello.txt", b"hi".to_vec()).await.unwrap();
+        storage
+            .put("plugins/demo/hello.txt", b"hi".to_vec())
+            .await
+            .unwrap();
         let got = storage.get("plugins/demo/hello.txt").await.unwrap();
         assert_eq!(got, b"hi");
         assert!(storage.base_url().as_str().starts_with("file://"));
@@ -158,6 +189,9 @@ mod tests {
             Ok(_) => panic!("expected an error without the aws feature"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("aws"), "message names the feature: {err}");
+        assert!(
+            err.to_string().contains("aws"),
+            "message names the feature: {err}"
+        );
     }
 }

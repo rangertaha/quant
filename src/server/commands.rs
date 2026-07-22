@@ -109,7 +109,13 @@ pub fn schema() -> Value {
     ]);
 
     let selector = [
-        param("all", FieldKind::Boolean, false, Some(json!(false)), "Apply to every bot"),
+        param(
+            "all",
+            FieldKind::Boolean,
+            false,
+            Some(json!(false)),
+            "Apply to every bot",
+        ),
         param(
             "bots",
             FieldKind::StringList,

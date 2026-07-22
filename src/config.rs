@@ -90,7 +90,9 @@ pub struct AccountConfig {
 
 impl Default for AccountConfig {
     fn default() -> Self {
-        AccountConfig { base_currency: "USD".into() }
+        AccountConfig {
+            base_currency: "USD".into(),
+        }
     }
 }
 
@@ -111,7 +113,10 @@ pub struct DataConfig {
 #[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
 pub enum StorageConfig {
     /// Local filesystem. `path` defaults to the data dir when omitted.
-    Local { #[serde(default)] path: Option<PathBuf> },
+    Local {
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
     /// AWS S3 (requires the `aws` feature). Credentials resolve from the
     /// environment / instance role, never from this file.
     S3 {
@@ -201,7 +206,12 @@ mod tests {
         let cfg = Config::load(Some(&f), dir.path()).unwrap();
         assert_eq!(cfg.data.dir.as_deref(), Some(Path::new("/srv/quant")));
         match cfg.storage {
-            StorageConfig::S3 { bucket, region, prefix, .. } => {
+            StorageConfig::S3 {
+                bucket,
+                region,
+                prefix,
+                ..
+            } => {
                 assert_eq!(bucket, "my-bars");
                 assert_eq!(region.as_deref(), Some("us-east-1"));
                 assert_eq!(prefix.as_deref(), Some("catalog"));

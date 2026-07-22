@@ -69,12 +69,7 @@ impl PgEventLog {
 
 #[async_trait::async_trait]
 impl EventStore for PgEventLog {
-    async fn append(
-        &self,
-        ts: DateTime<Utc>,
-        bot: Option<&str>,
-        record: &Record,
-    ) -> Result<i64> {
+    async fn append(&self, ts: DateTime<Utc>, bot: Option<&str>, record: &Record) -> Result<i64> {
         let payload = serde_json::to_string(record).map_err(|e| Error::Other(e.into()))?;
 
         // Serialize appends so BIGSERIAL commit order matches seq order.
@@ -205,7 +200,10 @@ mod tests {
     async fn round_trips_against_a_live_server() {
         let url = std::env::var("QUANT_TEST_PG_URL").expect("QUANT_TEST_PG_URL");
         let log = PgEventLog::connect(&url).await.unwrap();
-        let seq = log.append(Utc::now(), Some("b"), &submitted("a")).await.unwrap();
+        let seq = log
+            .append(Utc::now(), Some("b"), &submitted("a"))
+            .await
+            .unwrap();
         let after = log.read_from(seq - 1).await.unwrap();
         assert!(after.iter().any(|e| e.seq == seq));
     }

@@ -150,13 +150,11 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hook = WebhookNotifier::new(
-            "phone",
-            format!("{}/hook", server.uri()),
-            Severity::Info,
-        );
+        let hook = WebhookNotifier::new("phone", format!("{}/hook", server.uri()), Severity::Info);
         let n = Notification::new("RISK.DAILY_LOSS_HALT", "HALT", "down 5%", now());
-        hook.send(&n).await.expect("a 2xx endpoint must accept the POST");
+        hook.send(&n)
+            .await
+            .expect("a 2xx endpoint must accept the POST");
         // `.expect(1)` verifies the single POST fired when the server drops.
     }
 

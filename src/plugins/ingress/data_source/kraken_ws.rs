@@ -115,14 +115,25 @@ impl KrakenBook {
             .bids
             .iter()
             .rev()
-            .map(|(&p, &sz)| Level { price: Price(p), size: Quantity(sz) })
+            .map(|(&p, &sz)| Level {
+                price: Price(p),
+                size: Quantity(sz),
+            })
             .collect();
         let asks: Vec<Level> = self
             .asks
             .iter()
-            .map(|(&p, &sz)| Level { price: Price(p), size: Quantity(sz) })
+            .map(|(&p, &sz)| Level {
+                price: Price(p),
+                size: Quantity(sz),
+            })
             .collect();
-        BookSnapshot { ts: self.ts, symbol: self.symbol.clone(), bids, asks }
+        BookSnapshot {
+            ts: self.ts,
+            symbol: self.symbol.clone(),
+            bids,
+            asks,
+        }
     }
 
     /// Top of book as an L1 [`Quote`], or `None` if either side is empty.
@@ -365,7 +376,10 @@ mod tests {
     fn prices_are_parsed_exactly_from_numbers() {
         // A JSON number goes straight through Decimal via its literal text, never
         // via f64, so the exact value survives.
-        assert_eq!(parse_decimal(&serde_json::json!(50000.5)), Some(dec!(50000.5)));
+        assert_eq!(
+            parse_decimal(&serde_json::json!(50000.5)),
+            Some(dec!(50000.5))
+        );
         assert_eq!(parse_decimal(&serde_json::json!(3)), Some(dec!(3)));
         // A string-encoded value is tolerated as a fallback.
         assert_eq!(parse_decimal(&serde_json::json!("0.25")), Some(dec!(0.25)));
@@ -384,7 +398,11 @@ mod tests {
             "data": [{ "symbol": PAIR, "bids": [{ "price": 50000.75, "qty": 4.0 }], "asks": [] }],
         });
         assert!(apply_message(&mut b, &update, Utc::now()));
-        assert_eq!(b.quote().unwrap().bid, Price(dec!(50000.75)), "new best bid");
+        assert_eq!(
+            b.quote().unwrap().bid,
+            Price(dec!(50000.75)),
+            "new best bid"
+        );
     }
 
     #[test]
@@ -465,7 +483,10 @@ mod tests {
                 "asks": [{ "price": 3001.0, "qty": 1.0 }],
             }],
         });
-        assert!(!apply_message(&mut b, &other, Utc::now()), "wrong symbol must not apply");
+        assert!(
+            !apply_message(&mut b, &other, Utc::now()),
+            "wrong symbol must not apply"
+        );
         // The book's top is unchanged.
         assert_eq!(b.quote().unwrap().bid, Price(dec!(50000.5)));
     }
@@ -485,7 +506,10 @@ mod tests {
             r#"{"nonsense":true}"#,
         ] {
             let v: serde_json::Value = serde_json::from_str(text).unwrap();
-            assert!(!apply_message(&mut b, &v, Utc::now()), "should ignore: {text}");
+            assert!(
+                !apply_message(&mut b, &v, Utc::now()),
+                "should ignore: {text}"
+            );
         }
         // The top of book is unchanged by any of the above.
         assert_eq!(b.quote().unwrap().bid, Price(dec!(50000.5)));
@@ -562,9 +586,15 @@ mod tests {
 
         let sub: serde_json::Value = serde_json::from_str(&sub_rx.await.unwrap()).unwrap();
         assert_eq!(sub["params"]["channel"], "book");
-        assert_eq!(sub["params"]["symbol"][0], "XBT/USD", "subscribe names the mapped pair");
+        assert_eq!(
+            sub["params"]["symbol"][0], "XBT/USD",
+            "subscribe names the mapped pair"
+        );
         assert_eq!(sub["params"]["depth"], 25);
-        assert!(handle.await.unwrap().is_ok(), "a clean close ends the loop Ok");
+        assert!(
+            handle.await.unwrap().is_ok(),
+            "a clean close ends the loop Ok"
+        );
     }
 
     /// Emptying a side after a complete book has been emitted must PROPAGATE, not
@@ -604,13 +634,20 @@ mod tests {
 
         // First book: both sides present.
         let first = rx.recv().await.expect("the initial complete book");
-        let MarketData::Book(b1) = first else { panic!("expected a Book") };
+        let MarketData::Book(b1) = first else {
+            panic!("expected a Book")
+        };
         assert!(b1.best_ask().is_some(), "initial book has an ask");
 
         // Second book: the ask side is now empty — and it was EMITTED (pre-fix it
         // was silently dropped because quote() became None).
-        let second = rx.recv().await.expect("the side-empty update must be emitted");
-        let MarketData::Book(b2) = second else { panic!("expected a Book") };
+        let second = rx
+            .recv()
+            .await
+            .expect("the side-empty update must be emitted");
+        let MarketData::Book(b2) = second else {
+            panic!("expected a Book")
+        };
         assert!(b2.best_ask().is_none(), "the cleared ask side is empty");
         assert!(b2.best_bid().is_some(), "the bid side is untouched");
     }
@@ -660,14 +697,19 @@ mod tests {
         drop(rx); // consumer is gone before the loop starts sending
         let url = format!("ws://{addr}");
         let res = stream_book_at(&url, &sym(), tx).await;
-        assert!(res.is_ok(), "a dropped receiver is a clean stop, got {res:?}");
+        assert!(
+            res.is_ok(),
+            "a dropped receiver is a clean stop, got {res:?}"
+        );
     }
 
     /// A connect failure (nothing listening) is a named error, not a panic.
     #[tokio::test]
     async fn stream_book_at_reports_a_connect_failure() {
         let (tx, _rx) = test_mpsc::channel(1);
-        let err = stream_book_at("ws://127.0.0.1:1", &sym(), tx).await.unwrap_err();
+        let err = stream_book_at("ws://127.0.0.1:1", &sym(), tx)
+            .await
+            .unwrap_err();
         match err {
             Error::VenueUnavailable(msg) => {
                 assert!(msg.contains("connect"), "names the connect stage: {msg}")
