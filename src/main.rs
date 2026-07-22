@@ -282,6 +282,48 @@ enum Command {
     /// yet; today it reports that and exits.
     Mcp,
 
+    /// Manage bots — validate, inspect, and drive their lifecycle.
+    Bot {
+        #[command(subcommand)]
+        cmd: BotCmd,
+    },
+
+    /// (hidden) Lock the control plane — PLACEHOLDER for future work.
+    #[command(hide = true)]
+    Lock,
+
+    /// Manage users (multi-user auth). Operates on the local `auth.db` directly,
+    /// so it works offline — including creating the first admin. Needs
+    /// `QUANT_AUTH_PEPPER` (the same value the server uses).
+    User {
+        #[command(subcommand)]
+        cmd: UserCmd,
+    },
+
+    /// Manage groups and their permissions (multi-user auth). Local `auth.db`;
+    /// needs `QUANT_AUTH_PEPPER`.
+    Group {
+        #[command(subcommand)]
+        cmd: GroupCmd,
+    },
+
+    /// Show a quick status snapshot from a running server (account + health).
+    Status {
+        /// Base URL of the running server.
+        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
+        url: String,
+    },
+
+    /// Log out — forget the local session token. PLACEHOLDER: token storage is
+    /// not wired yet, so this explains how to clear `QUANT_TOKEN`.
+    Logout,
+
+    /// Background jobs/tasks on a running server.
+    Tasks {
+        #[command(subcommand)]
+        cmd: TasksCmd,
+    },
+
     /// Serve the API reference — the OpenAPI spec and a browsable viewer.
     ///
     /// Renders the same embedded spec `quant server` exposes at `/docs`, so the
@@ -320,6 +362,92 @@ enum PluginCmd {
         /// The plugin name (as listed in the plugin registry).
         plugin: String,
         /// Base URL of the running server.
+        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
+        url: String,
+    },
+}
+
+/// `quant bot ...` subcommands. `validate` is real; the lifecycle/store ops are
+/// placeholders until a bot store lands (bots are ephemeral `--bot` flags today).
+#[derive(Subcommand, Debug)]
+enum BotCmd {
+    /// List configured bots.
+    List,
+    /// Show a bot's recent log.
+    Log { name: String },
+    /// Validate a bot script: compile it and print its config.
+    Validate {
+        /// Path to the Rhai bot script.
+        script: PathBuf,
+    },
+    /// Create a bot.
+    Create { name: String },
+    /// Update a bot.
+    Update { name: String },
+    /// Delete a bot.
+    Delete { name: String },
+    /// Show a bot's fills.
+    Fill { name: String },
+    /// Train a bot (ML — future).
+    Train { name: String },
+    /// Backtest a bot.
+    Test { name: String },
+    /// Paper-trade a bot.
+    Paper { name: String },
+    /// Arm a bot for live execution.
+    Live { name: String },
+    /// Pause a bot.
+    Pause { name: String },
+    /// Flatten a bot's positions.
+    Flat { name: String },
+    /// Kill a bot.
+    Kill { name: String },
+}
+
+/// `quant user ...` subcommands (multi-user auth; local `auth.db`).
+#[derive(Subcommand, Debug)]
+enum UserCmd {
+    /// Create a user (prompts for their secret) in the given groups.
+    Create {
+        username: String,
+        /// A group to add the user to. Repeatable.
+        #[arg(long = "group", value_name = "GROUP")]
+        groups: Vec<String>,
+    },
+    /// List users and their groups.
+    List,
+    /// Delete a user.
+    Delete { username: String },
+    /// Enroll a YubiKey public ID for a user.
+    Enroll { username: String, public_id: String },
+    /// Rotate a user's secret (prompts for the new one).
+    Passwd { username: String },
+}
+
+/// `quant group ...` subcommands (multi-user auth; local `auth.db`).
+#[derive(Subcommand, Debug)]
+enum GroupCmd {
+    /// List groups.
+    List,
+    /// Show a group's permissions.
+    Show { group: String },
+    /// Create a group.
+    Create { name: String },
+    /// Grant a permission to a group.
+    Grant { group: String, permission: String },
+    /// Revoke a permission from a group.
+    Revoke { group: String, permission: String },
+}
+
+/// `quant tasks ...` subcommands — stored runs (backtest/paper/live sessions).
+#[derive(Subcommand, Debug)]
+enum TasksCmd {
+    /// List stored runs.
+    List,
+    /// Show a stored run's summary.
+    Status { id: String },
+    /// Submit a job to a running server.
+    Exec {
         #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
         url: String,
     },
@@ -439,6 +567,234 @@ async fn live(bind: &str, acknowledged: bool) -> Result<()> {
     )))
 }
 
+/// Open the local auth store, or a clear error when the pepper is unset.
+async fn open_auth_store(auth_dir: &std::path::Path) -> Result<quant::store::auth::AuthStore> {
+    let pepper = std::env::var("QUANT_AUTH_PEPPER")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "AUTH.NO_PEPPER: set QUANT_AUTH_PEPPER (the same value the server uses) \
+                 to manage users and groups"
+            ))
+        })?;
+    quant::store::auth::AuthStore::open(auth_dir.join("auth.db"), pepper).await
+}
+
+/// `quant user ...` — manage users in the local auth database.
+async fn user_cmd(auth_dir: &std::path::Path, cmd: UserCmd) -> Result<()> {
+    let store = open_auth_store(auth_dir).await?;
+    match cmd {
+        UserCmd::Create { username, groups } => {
+            let secret = tui_plugin::read_secret(&format!("Secret for {username}: "))?;
+            let grefs: Vec<&str> = groups.iter().map(String::as_str).collect();
+            store
+                .create_user(chrono::Utc::now(), &username, &secret, &grefs)
+                .await?;
+            let g = if grefs.is_empty() {
+                "(no groups)".to_string()
+            } else {
+                grefs.join(", ")
+            };
+            println!("created user '{username}' in {g}");
+            Ok(())
+        }
+        UserCmd::List => {
+            for name in store.list_users().await? {
+                if let Some(u) = store.get(&name).await? {
+                    let g = if u.groups.is_empty() {
+                        "-".into()
+                    } else {
+                        u.groups.join(",")
+                    };
+                    println!(
+                        "  {:<16} groups: {:<24} yubikeys: {}",
+                        u.username,
+                        g,
+                        u.yubikeys.len()
+                    );
+                }
+            }
+            Ok(())
+        }
+        UserCmd::Delete { username } => {
+            if store.delete_user(&username).await? {
+                println!("deleted '{username}'");
+            } else {
+                println!("no such user '{username}'");
+            }
+            Ok(())
+        }
+        UserCmd::Enroll {
+            username,
+            public_id,
+        } => {
+            store.enroll_yubikey(&username, &public_id).await?;
+            println!("enrolled YubiKey '{public_id}' for '{username}'");
+            Ok(())
+        }
+        UserCmd::Passwd { username } => {
+            let secret = tui_plugin::read_secret(&format!("New secret for {username}: "))?;
+            store.set_token(&username, &secret).await?;
+            println!("rotated secret for '{username}' — the old token no longer works");
+            Ok(())
+        }
+    }
+}
+
+/// `quant group ...` — manage groups and permissions in the local auth database.
+async fn group_cmd(auth_dir: &std::path::Path, cmd: GroupCmd) -> Result<()> {
+    use quant::store::auth::Permission;
+    let store = open_auth_store(auth_dir).await?;
+    match cmd {
+        GroupCmd::List => {
+            for g in store.list_groups().await? {
+                println!("  {g}");
+            }
+            Ok(())
+        }
+        GroupCmd::Show { group } => {
+            println!("Group '{group}' permissions:");
+            for p in store.group_permissions(&group).await? {
+                let tag = if p.requires_2fa() { "  (2FA)" } else { "" };
+                println!("  {}{tag}", p.as_str());
+            }
+            Ok(())
+        }
+        GroupCmd::Create { name } => {
+            store.create_group(&name).await?;
+            println!("created group '{name}'");
+            Ok(())
+        }
+        GroupCmd::Grant { group, permission } => {
+            let p: Permission = permission.parse()?;
+            store.grant(&group, p).await?;
+            println!("granted {} to '{group}'", p.as_str());
+            Ok(())
+        }
+        GroupCmd::Revoke { group, permission } => {
+            let p: Permission = permission.parse()?;
+            store.revoke(&group, p).await?;
+            println!("revoked {} from '{group}'", p.as_str());
+            Ok(())
+        }
+    }
+}
+
+/// `quant bot ...` — `validate` is real; the rest report how they will map once a
+/// bot store (and the deferred pieces) land.
+fn bot_cmd(cmd: BotCmd) -> Result<()> {
+    if let BotCmd::Validate { script } = &cmd {
+        let source = std::fs::read_to_string(script)
+            .map_err(|e| Error::Other(anyhow::anyhow!("read {}: {e}", script.display())))?;
+        let name = script
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bot")
+            .to_string();
+        // compile() parses + type-checks + runs config(), so a bad script fails here.
+        let bot = quant::script::RhaiBot::compile(name, &source)?;
+        println!("✓ {} is valid", script.display());
+        println!("  config: {:?}", bot.config());
+        return Ok(());
+    }
+    let note = match cmd {
+        BotCmd::List => "bots are ephemeral `--bot` flags today; needs a bot store",
+        BotCmd::Log { .. } => "needs log capture; see the server logs / dashboard",
+        BotCmd::Create { .. } | BotCmd::Update { .. } | BotCmd::Delete { .. } => {
+            "needs a bot store to persist scripts + deploy config"
+        }
+        BotCmd::Fill { .. } => "read fills from the server /account or a run artifact",
+        BotCmd::Train { .. } => "ML training is future work (docs/planning/training.md)",
+        BotCmd::Test { .. } => "maps to `quant test` — run that with the bot's script",
+        BotCmd::Paper { .. } => "maps to `quant paper`",
+        BotCmd::Live { .. } => "maps to `quant live` (gated; real execution deferred)",
+        BotCmd::Pause { .. } => "control plane: POST /commands (pause) on the running server",
+        BotCmd::Flat { .. } => "control plane: POST /commands (flatten)",
+        BotCmd::Kill { .. } => "control plane: POST /commands (kill)",
+        BotCmd::Validate { .. } => unreachable!("handled above"),
+    };
+    Err(Error::Other(anyhow::anyhow!("BOT.NOT_IMPLEMENTED: {note}")))
+}
+
+/// `quant status` — a quick account snapshot from a running server.
+async fn status_cmd(url: &str) -> Result<()> {
+    let base = url.trim_end_matches('/');
+    let token = std::env::var("QUANT_TOKEN").ok().filter(|t| !t.is_empty());
+    let mut req = reqwest::Client::new().get(format!("{base}/account"));
+    if let Some(t) = &token {
+        req = req.bearer_auth(t);
+    }
+    let resp = req.send().await.map_err(|e| {
+        Error::Other(anyhow::anyhow!(
+            "status request failed: {e} (is `quant server` running at {url}?)"
+        ))
+    })?;
+    if !resp.status().is_success() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "status: {} — set QUANT_TOKEN to the server's bearer token",
+            resp.status()
+        )));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("status body: {e}")))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&body).unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// `quant tasks ...` — stored runs (backtest/paper/live sessions).
+async fn tasks_cmd(catalog: &Catalog, cmd: TasksCmd) -> Result<()> {
+    use quant::server::runs::RunStore;
+    let store = RunStore::new(catalog.root());
+    match cmd {
+        TasksCmd::List => {
+            let runs = store.list()?;
+            if runs.is_empty() {
+                println!("no runs stored yet — produce one with `quant test` or `quant paper`");
+                return Ok(());
+            }
+            println!(
+                "  {:<34} {:<8} {:<10} {:>12} {:>9}",
+                "ID", "KIND", "SYMBOL", "END EQUITY", "RETURN"
+            );
+            for r in runs {
+                println!(
+                    "  {:<34} {:<8} {:<10} {:>12.2} {:>8.2}%",
+                    r.id,
+                    format!("{:?}", r.kind).to_lowercase(),
+                    r.symbol,
+                    r.ending_equity,
+                    r.total_return * 100.0
+                );
+            }
+            Ok(())
+        }
+        TasksCmd::Status { id } => match store.list()?.into_iter().find(|r| r.id == id) {
+            Some(r) => {
+                println!("Run {}", r.id);
+                println!("  kind:       {:?}", r.kind);
+                println!("  symbol:     {} {}", r.symbol, r.timeframe);
+                println!("  created:    {}", r.created);
+                println!("  end equity: {:.2}", r.ending_equity);
+                println!("  return:     {:.2}%", r.total_return * 100.0);
+                Ok(())
+            }
+            None => Err(Error::Other(anyhow::anyhow!(
+                "no run '{id}' — try `quant tasks list`"
+            ))),
+        },
+        TasksCmd::Exec { url } => Err(Error::Other(anyhow::anyhow!(
+            "TASKS.NOT_IMPLEMENTED: submit a job via POST {url}/jobs — CLI job \
+             submission is not wired yet"
+        ))),
+    }
+}
+
 async fn run(cli: Cli) -> Result<()> {
     // `--completions` short-circuits: print the script and exit, no command or
     // catalogue needed.
@@ -458,6 +814,9 @@ async fn run(cli: Cli) -> Result<()> {
     // partially moved below, so every config load in this command sees it.
     let config_path = cli.config.clone();
     let data_dir = resolve_data_dir(cli.data_dir);
+    // The local data dir for the auth database (SQLite is local even when the
+    // catalogue storage is cloud), captured before `data_dir` may move below.
+    let auth_dir = data_dir.clone();
     // Honor [storage] so the CLI catalogue reads and writes the SAME backend
     // `serve` does. Without this an operator with `[storage] backend = "s3"`
     // backfills to the local data dir while `serve` reads an empty cloud store —
@@ -546,6 +905,22 @@ async fn run(cli: Cli) -> Result<()> {
             "MCP.NOT_IMPLEMENTED: the MCP server is a placeholder for future work \
              (exposing the control plane to AI agents/tools over MCP)."
         ))),
+        Command::Bot { cmd } => bot_cmd(cmd),
+        Command::Lock => Err(Error::Other(anyhow::anyhow!(
+            "LOCK.NOT_IMPLEMENTED: control-plane lock is a placeholder for future work"
+        ))),
+        Command::User { cmd } => user_cmd(&auth_dir, cmd).await,
+        Command::Group { cmd } => group_cmd(&auth_dir, cmd).await,
+        Command::Status { url } => status_cmd(&url).await,
+        Command::Logout => {
+            println!(
+                "Logout: session tokens are not stored locally yet. Clear your \
+                 bearer token with:\n  unset QUANT_TOKEN\n(To revoke a token \
+                 server-side, an admin rotates it: `quant user passwd <you>`.)"
+            );
+            Ok(())
+        }
+        Command::Tasks { cmd } => tasks_cmd(&catalog, cmd).await,
         Command::Backtest {
             symbol,
             tf,

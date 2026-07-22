@@ -261,7 +261,7 @@ pub async fn login(username: &str, url: &str) -> Result<()> {
 }
 
 /// Read a line from the terminal without echoing it (a masked password prompt).
-fn read_secret(prompt: &str) -> Result<String> {
+pub fn read_secret(prompt: &str) -> Result<String> {
     print!("{prompt}");
     std::io::stdout().flush().map_err(oops)?;
     if !stdout().is_terminal() {
