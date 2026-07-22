@@ -968,7 +968,7 @@ async fn serve(
         WebhookSignalSource, WebhookSignalSourceConfig, WebhookSink, WsSignalSource,
         WsSignalSourceConfig,
     };
-    use quant::server::http::{serve as http_serve, AppState};
+    use quant::server::http::{serve as http_serve, AppState, BarsCache};
     use quant::server::supervisor::{BotHandle, Supervisor};
     use quant::server::SecretStore;
     use rust_decimal::Decimal;
@@ -1182,6 +1182,7 @@ async fn serve(
         secrets: Mutex::new(SecretStore::new()),
         token,
         applied: Mutex::new(Default::default()),
+        bars_cache: Mutex::new(BarsCache::default()),
         last_price: last_price.clone(),
         latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
         jobs: quant::server::jobs::Jobs::new(),

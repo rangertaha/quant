@@ -7,6 +7,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -64,6 +65,57 @@ impl Applied {
     }
 }
 
+/// A small time-bounded cache of full bar series (pre-window), shared by the
+/// `/bars` and `/indicators` read paths. Both open the catalog and decode the
+/// same Parquet series on every request today, and a dashboard rendering a chart
+/// fires one `/bars` plus several `/indicators` over the SAME series in a single
+/// frame — decoding it several times over. Caching the decoded series collapses
+/// that burst to one read.
+///
+/// Correctness rests on a short TTL: an entry is served only within
+/// [`BarsCache::TTL`] of its fetch, so a just-written bar — from a backfill job
+/// in-process, or the CLI in another process (which no in-process invalidation
+/// could observe anyway) — appears within that bound. The `from`/`to` window is
+/// applied per request to the cached series, so different windows over one series
+/// still share the entry. Bounded to [`BarsCache::CAP`] series, oldest-first.
+#[derive(Default)]
+pub struct BarsCache {
+    entries: std::collections::BTreeMap<String, (Instant, Arc<Vec<crate::core::Bar>>)>,
+    /// Insertion order of the keys in `entries`, front = oldest. Drives eviction.
+    order: std::collections::VecDeque<String>,
+}
+
+impl BarsCache {
+    /// How long a decoded series may be served before a re-read. Small on
+    /// purpose: it collapses a single chart render's burst of reads without
+    /// letting the chart lag freshly-written data by more than this.
+    const TTL: Duration = Duration::from_secs(2);
+    /// Distinct (venue, symbol, timeframe) series retained at once.
+    const CAP: usize = 256;
+
+    /// The cached series for `key` if it was fetched within [`Self::TTL`] of
+    /// `now`; a stale or absent entry is a miss (`None`).
+    fn get_fresh(&self, key: &str, now: Instant) -> Option<Arc<Vec<crate::core::Bar>>> {
+        self.entries
+            .get(key)
+            .and_then(|(at, bars)| (now.duration_since(*at) < Self::TTL).then(|| Arc::clone(bars)))
+    }
+
+    /// Store `bars` for `key`, stamped at `now`, evicting the oldest series once
+    /// over the cap. Refreshing an existing key updates it in place (new stamp)
+    /// without duplicating its order entry.
+    fn insert(&mut self, key: String, bars: Arc<Vec<crate::core::Bar>>, now: Instant) {
+        if self.entries.insert(key.clone(), (now, bars)).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > Self::CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
 pub struct AppState {
     /// Shared with the feed runner: HTTP commands and market data drive the
     /// same supervisor, so a `flatten` lands against live positions.
@@ -79,6 +131,10 @@ pub struct AppState {
     /// Bounded (see [`Applied`]) so a long-lived `serve` does not grow it for the
     /// whole process lifetime.
     pub applied: Mutex<Applied>,
+    /// Time-bounded cache of decoded bar series for the `/bars` + `/indicators`
+    /// read paths (see [`BarsCache`]), so a chart render's burst of reads over one
+    /// series decodes the Parquet once, not once per request.
+    pub bars_cache: Mutex<BarsCache>,
     pub last_price: Arc<Mutex<Decimal>>,
     /// Latest L1 quote per (uppercased) symbol, served by `GET /quote/{symbol}`.
     /// Populated by `serve`'s L1 quote feed (`stream_quotes_resilient`, Coinbase)
@@ -534,16 +590,50 @@ async fn load_bars_windowed(
     from: Option<&str>,
     to: Option<&str>,
 ) -> std::result::Result<Vec<crate::core::Bar>, ApiError> {
+    // Parse the window bounds first — a bad date is a client error, and doing it
+    // before the (possibly cached) read means a malformed request never pays for
+    // a catalogue read at all.
+    let from = from.map(parse_day).transpose().map_err(bad_request)?;
+    let to = to.map(parse_day).transpose().map_err(bad_request)?;
+
+    let series = read_series_cached(state, symbol, tf, venue).await?;
+    let bars = series
+        .iter()
+        .filter(|b| from.is_none_or(|f| b.ts_open >= f))
+        .filter(|b| to.is_none_or(|t| b.ts_open < t))
+        .cloned()
+        .collect();
+    Ok(bars)
+}
+
+/// Read a symbol's full (un-windowed) bar series for `venue`/`tf`, serving a
+/// recent decode from [`BarsCache`] when one is fresh. A miss opens the catalogue
+/// and caches the decoded series before returning it, so the sibling calls of a
+/// single chart render — `/bars` plus its indicators — decode the Parquet once.
+async fn read_series_cached(
+    state: &Shared,
+    symbol: &crate::core::Symbol,
+    tf: crate::core::Timeframe,
+    venue: crate::core::Venue,
+) -> std::result::Result<Arc<Vec<crate::core::Bar>>, ApiError> {
+    let key = format!("{}|{}|{}", venue.as_str(), symbol.as_str(), tf.as_str());
+    if let Some(hit) = state
+        .bars_cache
+        .lock()
+        .expect("bars cache lock")
+        .get_fresh(&key, Instant::now())
+    {
+        return Ok(hit);
+    }
+    // Miss: read, decode, and cache. Two concurrent misses may both read — a
+    // harmless duplicate, not a correctness problem — and the last write wins.
     let catalog = crate::data::Catalog::with_storage(&state.storage);
-    let mut bars = catalog.read(venue, symbol, tf).await.map_err(internal)?;
-    if let Some(from) = from {
-        let from = parse_day(from).map_err(bad_request)?;
-        bars.retain(|b| b.ts_open >= from);
-    }
-    if let Some(to) = to {
-        let to = parse_day(to).map_err(bad_request)?;
-        bars.retain(|b| b.ts_open < to);
-    }
+    let bars = Arc::new(catalog.read(venue, symbol, tf).await.map_err(internal)?);
+    state.bars_cache.lock().expect("bars cache lock").insert(
+        key,
+        Arc::clone(&bars),
+        Instant::now(),
+    );
     Ok(bars)
 }
 
@@ -1510,6 +1600,55 @@ mod tests {
     }
 
     #[test]
+    fn bars_cache_serves_within_ttl_and_misses_after() {
+        let t0 = Instant::now();
+        let mut cache = BarsCache::default();
+        cache.insert("v|s|1m".into(), Arc::new(vec![]), t0);
+        assert!(cache.get_fresh("v|s|1m", t0).is_some(), "fresh immediately");
+        assert!(
+            cache
+                .get_fresh("v|s|1m", t0 + BarsCache::TTL - Duration::from_millis(1))
+                .is_some(),
+            "fresh just inside the TTL"
+        );
+        assert!(
+            cache.get_fresh("v|s|1m", t0 + BarsCache::TTL).is_none(),
+            "stale at exactly the TTL (strict <)"
+        );
+        assert!(
+            cache.get_fresh("absent", t0).is_none(),
+            "unknown key misses"
+        );
+    }
+
+    #[test]
+    fn bars_cache_evicts_oldest_over_cap_and_refreshes_in_place() {
+        let t0 = Instant::now();
+        let mut cache = BarsCache::default();
+        for i in 0..BarsCache::CAP {
+            cache.insert(format!("k{i}"), Arc::new(vec![]), t0);
+        }
+        assert_eq!(cache.entries.len(), BarsCache::CAP);
+
+        cache.insert("k_new".into(), Arc::new(vec![]), t0);
+        assert_eq!(cache.entries.len(), BarsCache::CAP, "stays bounded");
+        assert!(cache.get_fresh("k0", t0).is_none(), "oldest evicted");
+        assert!(cache.get_fresh("k_new", t0).is_some(), "newest retained");
+
+        // Refreshing an existing key must not duplicate its order entry.
+        cache.insert(
+            "k_new".into(),
+            Arc::new(vec![]),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            cache.order.len(),
+            cache.entries.len(),
+            "order stays in sync"
+        );
+    }
+
+    #[test]
     fn applied_reinsert_updates_in_place_without_growing_order() {
         let mut applied = Applied::default();
         applied.insert("k".into(), ("fp1".into(), command_result("first")));
@@ -1533,6 +1672,7 @@ mod tests {
             secrets: Mutex::new(SecretStore::new()),
             token: token.into(),
             applied: Mutex::new(Default::default()),
+            bars_cache: Mutex::new(BarsCache::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             jobs: Jobs::new(),
@@ -1760,6 +1900,7 @@ mod tests {
             secrets: Mutex::new(SecretStore::new()),
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
+            bars_cache: Mutex::new(BarsCache::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             jobs: Jobs::new(),
@@ -1845,6 +1986,7 @@ mod tests {
             secrets: Mutex::new(SecretStore::new()),
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
+            bars_cache: Mutex::new(BarsCache::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             jobs: Jobs::new(),
@@ -1916,6 +2058,7 @@ mod tests {
             secrets: Mutex::new(SecretStore::new()),
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
+            bars_cache: Mutex::new(BarsCache::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             jobs: Jobs::new(),
@@ -2194,6 +2337,7 @@ mod tests {
             secrets: Mutex::new(SecretStore::new()),
             token: "test-token".into(),
             applied: Mutex::new(Default::default()),
+            bars_cache: Mutex::new(BarsCache::default()),
             last_price: Arc::new(Mutex::new(Decimal::from(42_000))),
             latest_quotes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             jobs: Jobs::new(),
