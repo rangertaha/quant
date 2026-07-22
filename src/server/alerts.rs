@@ -8,11 +8,12 @@
 //! process-wide lock, so concurrent handler calls cannot lose updates and a
 //! reader never sees torn JSON.
 //!
-//! NOTE: server-side *firing* — evaluating live quotes against these
-//! definitions and emitting a notification when one crosses — is out of scope
-//! here and wires in when the quote stream exists. Until then the desktop app
-//! evaluates crossings client-side against the prices it already streams; this
-//! store only owns the durable definitions those evaluations read from.
+//! Server-side *firing* also lives here: [`crossed`] and [`AlertMonitor`]
+//! evaluate live quotes against these definitions for a *crossing* (a transition
+//! through the level, not a level-satisfied state), and `serve` drives them off
+//! its L1 quote feed — `mark_triggered` disarms a fired alert once and stamps
+//! `triggered_at`. The desktop app still evaluates crossings client-side too;
+//! the two are independent (a headless `serve` fires without any client).
 
 use std::fs;
 use std::path::PathBuf;
@@ -176,13 +177,18 @@ impl AlertStore {
         self.root.join("alerts.json")
     }
 
-    /// The alert file's last-modified time, or `None` if it does not exist yet.
-    /// The server-side evaluator polls this to reload the cached definitions only
-    /// when they actually change — create, delete, and fire (`mark_triggered`)
-    /// all rewrite the file atomically, bumping its mtime — so a hot quote stream
-    /// re-reads the file on change rather than on every tick.
-    pub fn modified(&self) -> Option<std::time::SystemTime> {
-        fs::metadata(self.file()).and_then(|m| m.modified()).ok()
+    /// A cheap change fingerprint for the alert file — `(last-modified, byte
+    /// length)` — or `None` if it does not exist yet. The server-side evaluator
+    /// polls this to reload the cached definitions only when they actually change
+    /// (create, delete, and fire via `mark_triggered` all rewrite the file
+    /// atomically), so a hot quote stream re-reads the file on change, not on
+    /// every tick. One `stat` yields both fields; pairing the length with the
+    /// mtime catches a second write that lands within the same mtime-granularity
+    /// tick as the previous one — which mtime alone would miss on a
+    /// coarse-resolution filesystem. (`alerts.json` is always on local disk.)
+    pub fn change_key(&self) -> Option<(std::time::SystemTime, u64)> {
+        let m = fs::metadata(self.file()).ok()?;
+        Some((m.modified().ok()?, m.len()))
     }
 
     /// Every stored alert, newest first. A missing store is an empty list, not
@@ -370,18 +376,33 @@ mod tests {
     }
 
     #[test]
-    fn modified_is_none_until_a_write_then_some() {
+    fn change_key_is_none_until_a_write_then_shifts_on_mutation() {
         let dir = tempfile::tempdir().unwrap();
         let store = AlertStore::new(dir.path());
         // No file yet — the evaluator treats this as "no alerts, nothing to
         // reload" rather than an error.
-        assert!(store.modified().is_none());
-        store
+        assert!(store.change_key().is_none());
+        let a = store
             .create(new_alert("BTC-USD", AlertOp::Above, 70_000.0))
             .unwrap();
-        // A create wrote the file, so its mtime is now observable — the signal the
+        // A create wrote the file, so a fingerprint now exists — the signal the
         // server-side evaluator polls to know its cached list is stale.
-        assert!(store.modified().is_some());
+        let after_create = store.change_key();
+        assert!(after_create.is_some());
+        // A second create adds bytes, so even at the same mtime tick the length
+        // component shifts the key — the evaluator will reload.
+        store
+            .create(new_alert("ETH-USD", AlertOp::Below, 3_000.0))
+            .unwrap();
+        assert_ne!(
+            store.change_key(),
+            after_create,
+            "a second alert shifts the key"
+        );
+        // A fire (mark_triggered) rewrites the file too, so it also shifts.
+        let before_fire = store.change_key();
+        store.mark_triggered(&a.id, t(1)).unwrap();
+        assert_ne!(store.change_key(), before_fire, "a fire shifts the key");
     }
 
     #[test]

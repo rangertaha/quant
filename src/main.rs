@@ -1221,15 +1221,19 @@ async fn serve(
                 use quant::server::alerts::AlertMonitor;
                 let mut monitor = AlertMonitor::new();
                 // Reload the cached definitions only when the file actually changes
-                // (create/delete/fire all rewrite it atomically -> a new mtime), so
-                // a brand-new alert is visible on the very next quote — no blind
-                // window — without re-reading the file on every tick.
+                // (create/delete/fire all rewrite it atomically -> a new change
+                // key), so a brand-new alert is visible on the very next quote — no
+                // blind window — without re-reading the file on every tick. Capture
+                // the key BEFORE the content: if a write lands between the two, the
+                // key is then older than the content, so the next quote reloads
+                // (redundantly) — never the reverse, which would pair a fresh key
+                // with stale content and mask the write indefinitely.
+                let mut last_key = alert_store.change_key();
                 let mut alerts = alert_store.list().unwrap_or_default();
-                let mut last_mtime = alert_store.modified();
                 while let Some((symbol, price)) = arx.recv().await {
-                    let mtime = alert_store.modified();
-                    if mtime != last_mtime {
-                        last_mtime = mtime;
+                    let key = alert_store.change_key();
+                    if key != last_key {
+                        last_key = key;
                         alerts = alert_store.list().unwrap_or_default();
                     }
                     // Owned copies so the `alerts` borrow is released before a fire
