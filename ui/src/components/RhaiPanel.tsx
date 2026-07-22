@@ -5,6 +5,9 @@ import { ApiError, QuantClient } from '../lib/api'
 interface Props {
   client: QuantClient
   bots: Bot[] | undefined
+  /** The bots poll's error — gates the panel after logout so the last
+   * authenticated fleet's names don't linger (same pattern as AccountPanel). */
+  botsError: Error | undefined
 }
 
 // The quant analogue of TradingView's Pine editor: pick a scripted bot, edit its
@@ -14,7 +17,7 @@ interface Props {
 // value and cannot place orders. A compile error or a change to the deploy-time
 // contract (instrument / signals) comes back as a domain no and the running
 // script is left untouched.
-export function RhaiPanel({ client, bots }: Props) {
+export function RhaiPanel({ client, bots, botsError }: Props) {
   const [selected, setSelected] = useState<string>()
   const [source, setSource] = useState<string>('')
   const [scripted, setScripted] = useState(true)
@@ -93,7 +96,20 @@ export function RhaiPanel({ client, bots }: Props) {
     }
   }
 
-  const authNeeded = error instanceof ApiError && (error.code === 'NO_TOKEN' || error.status === 401)
+  // Auth gate from either signal: the source-load error (this panel's own
+  // request) or the bots poll error (which otherwise leaves the previous
+  // session's bot names in the dropdown after logout). The early return gates
+  // the whole panel, dropdown included.
+  const isAuthErr = (e: Error | undefined) =>
+    e instanceof ApiError && (e.code === 'NO_TOKEN' || e.status === 401)
+  const authNeeded = isAuthErr(error) || isAuthErr(botsError)
+  if (authNeeded) {
+    return (
+      <div className="rhai">
+        <div className="panel-note">Set an API token in Settings to edit bot scripts.</div>
+      </div>
+    )
+  }
 
   return (
     <div className="rhai">

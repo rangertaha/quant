@@ -11,6 +11,7 @@ import type { Poll } from './usePolling'
 import type { Quote } from './useQuotes'
 import type { AlertsApi } from './alerts'
 import type { Crosshair, IndicatorConfig } from './chartConfig'
+import type { Drawing } from './drawings'
 import type { Account, BarsResponse, Bot, Run, Timeframe, Venue } from '../types'
 
 import { Watchlist } from '../components/Watchlist'
@@ -23,6 +24,7 @@ import { RunsPanel } from '../components/RunsPanel'
 import { JobsPanel } from '../components/JobsPanel'
 import { RhaiPanel } from '../components/RhaiPanel'
 import { AlertsPanel } from '../components/AlertsPanel'
+import { ObjectTreePanel } from '../components/tv/ObjectTreePanel'
 
 export type PanelSlot = 'right' | 'bottom'
 
@@ -38,6 +40,12 @@ export interface PanelContext {
   quotes: Record<string, Quote>
   hover: Crosshair | undefined
   indicators: IndicatorConfig
+  setIndicators: (cfg: IndicatorConfig) => void
+  /** The active symbol's drawings + the setter that routes through undo history. */
+  drawings: Drawing[]
+  setDrawings: (d: Drawing[]) => void
+  selectedDrawing: string | null
+  onSelectDrawing: (id: string | null) => void
   bars: Poll<BarsResponse>
   account: Poll<Account>
   bots: Poll<Bot[]>
@@ -101,6 +109,22 @@ export const PANELS: PanelDef[] = [
     ),
   },
   {
+    id: 'objects',
+    slot: 'right',
+    label: 'Objects',
+    order: 27,
+    render: (c) => (
+      <ObjectTreePanel
+        indicators={c.indicators}
+        onIndicators={c.setIndicators}
+        drawings={c.drawings}
+        onDrawings={c.setDrawings}
+        selected={c.selectedDrawing}
+        onSelect={c.onSelectDrawing}
+      />
+    ),
+  },
+  {
     id: 'alerts',
     slot: 'right',
     label: 'Alerts',
@@ -135,7 +159,12 @@ export const PANELS: PanelDef[] = [
     render: (c) => (
       <div className="stacked">
         <AccountPanel account={c.account.data} bots={c.bots.data} error={c.account.error} />
-        <OrderPanel client={c.client} bots={c.bots.data} onDone={c.refreshAll} />
+        <OrderPanel
+          client={c.client}
+          bots={c.bots.data}
+          botsError={c.bots.error}
+          onDone={c.refreshAll}
+        />
       </div>
     ),
   },
@@ -158,7 +187,7 @@ export const PANELS: PanelDef[] = [
     slot: 'bottom',
     label: 'Rhai',
     order: 30,
-    render: (c) => <RhaiPanel client={c.client} bots={c.bots.data} />,
+    render: (c) => <RhaiPanel client={c.client} bots={c.bots.data} botsError={c.bots.error} />,
   },
 ]
 

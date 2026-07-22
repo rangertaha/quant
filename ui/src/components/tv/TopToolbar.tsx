@@ -21,6 +21,20 @@ interface Props {
   onToggleReplay: () => void
   layout: LayoutId
   onLayout: (id: LayoutId) => void
+  layoutDocId: string
+  layoutDocName: string
+  onOpenLayoutDoc: (id: string) => void
+  onSaveLayoutAs: (name: string) => void
+  onRenameLayout: (name: string) => void
+  onDeleteLayoutDoc: (id: string) => void
+  /** Export the open layout document to a standalone .json file. */
+  onExportLayout: () => void
+  /** Import a layout document from a .json file (native/browser file picker). */
+  onImportLayout: () => void
+  /** Export the active chart (with drawings) as a PNG. */
+  onSnapshot: () => void
+  /** Toggle app fullscreen (Tauri window / browser document). */
+  onFullscreen: () => void
 }
 
 export function TopToolbar(props: Props) {
@@ -41,6 +55,16 @@ export function TopToolbar(props: Props) {
     onToggleReplay,
     layout,
     onLayout,
+    layoutDocId,
+    layoutDocName,
+    onOpenLayoutDoc,
+    onSaveLayoutAs,
+    onRenameLayout,
+    onDeleteLayoutDoc,
+    onExportLayout,
+    onImportLayout,
+    onSnapshot,
+    onFullscreen,
   } = props
 
   return (
@@ -116,7 +140,26 @@ export function TopToolbar(props: Props) {
 
       <div className="tb-spacer" />
 
-      <LayoutMenu layout={layout} onLayout={onLayout} />
+      <LayoutMenu
+        layout={layout}
+        onLayout={onLayout}
+        docId={layoutDocId}
+        docName={layoutDocName}
+        onOpenDoc={onOpenLayoutDoc}
+        onSaveAs={onSaveLayoutAs}
+        onRenameDoc={onRenameLayout}
+        onDeleteDoc={onDeleteLayoutDoc}
+        onExport={onExportLayout}
+        onImport={onImportLayout}
+      />
+
+      <button
+        className="tb-icon"
+        onClick={onSnapshot}
+        title="Snapshot — export chart + drawings as PNG"
+      >
+        📷
+      </button>
 
       <button className="tb-icon" onClick={onRefresh} title="Refresh">
         ⟳
@@ -127,11 +170,8 @@ export function TopToolbar(props: Props) {
       />
       <button
         className="tb-icon"
-        onClick={() => {
-          if (document.fullscreenElement) void document.exitFullscreen()
-          else void document.documentElement.requestFullscreen()
-        }}
-        title="Fullscreen"
+        onClick={onFullscreen}
+        title="Fullscreen (Tauri window / browser)"
       >
         ⛶
       </button>

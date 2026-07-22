@@ -31,23 +31,20 @@ the backlog below.
 
 Confirmed by zero-production-caller inventory. Ordered by value and dependency.
 
-### Phase 1 — Correctness & safety (contained)
+### Phase 1 — Correctness & safety (contained) — ✅ DONE
 
-1. **FX-aware gate equity** — `Portfolio::equity_in` + `FxRates` exist but nothing
-   calls them; the gate's daily-loss anchor and concentration denominator use
-   `equity()` at an implicit 1:1. Latent today (catalogue is all `*-USD`), but a
-   non-base-quote instrument (e.g. `ETH-EUR`) would silently misreport. Route
-   `marked_equity`/gate equity through `equity_in` and treat `None` (a mark that
-   can't be valued) as a **hard halt** — fail-safe, not silent. Owner:
-   `src/engine/portfolio.rs`, `src/server/runner.rs`, `src/server/supervisor.rs`.
+1. ✅ **FX-aware gate equity** — the gate's daily-loss anchor and concentration
+   denominator now value the account via `Portfolio::equity_in`; a mark that
+   cannot be valued (missing FX rate) is a hard halt (`RISK.UNVALUABLE_MARK` —
+   kill switch live, session-stop in `paper`) rather than a silent 1:1
+   misreport. Byte-identical for the all-`*-USD` present; the halt is reachable
+   only for a cross-currency deploy without a rate.
 
-2. **CLI storage split-brain** — CLI catalogue commands ignore `[storage]` and
-   always read/write local, while `serve` honors the configured backend, so an
-   `s3` config backfills locally then serves an empty cloud store. Route the CLI
-   catalogue through `Catalog::with_storage`. **Blocked on** the `Query::open`
-   double-path trap (a local `with_storage` doubles the data-dir segment for
-   `bars --sql`) — fix that path construction first. Owner: `src/data/`,
-   `src/main.rs`.
+2. ✅ **CLI storage split-brain** — the CLI commands and `serve`'s background
+   jobs now build their catalogue via `Catalog::with_storage`, so a cloud
+   backend reads and writes one store. The `Query::open` double-path trap was
+   fixed by delegating a local `with_storage` to `Catalog::new` (one local
+   layout). Local behaviour is byte-identical; only a cloud config changes.
 
 ### Phase 2 — Observability & operability
 

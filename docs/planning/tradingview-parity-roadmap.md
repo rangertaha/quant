@@ -49,7 +49,8 @@ same shape. No god-components, no hardcoded lists.
   `DetailsPanel`, `AlertsPanel` (client-side eval), themes + `AppearancePanel`,
   `lib/layouts.ts` (localStorage).
 - **Our differentiators (done):** bots, runs + SSE, jobs (read-only), plugins,
-  secrets, Rhai console, account/kill-switch, 3D charts (SciChart).
+  secrets, Rhai console, account/kill-switch. (A SciChart-based 3D chart view
+  was tried and then removed — the app is 2D-only.)
 
 **Backend (`src/server`)**
 - **Routes that exist:** `/bars`, `/symbols`, `/search`, `/quote/{symbol}`,

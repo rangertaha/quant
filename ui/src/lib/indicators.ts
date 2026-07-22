@@ -7,6 +7,20 @@ import type { Bar } from '../types'
 // src/data/udwf.rs, which exists precisely so research and live never diverge).
 // For true parity the server should grow an endpoint that returns indicator
 // values from the same udwf; until then, do not trade off these lines.
+//
+// WHY COMPUTE HERE AT ALL, given the Rust engine is authoritative? Interaction
+// latency: the chart already holds the bars, so a param tweak or pan/zoom
+// recomputes instantly with no round-trip, and indicators work offline against
+// any loaded series. The cost is a second implementation that can drift from
+// the engine (seeding conventions differ; a DPO variant mismatch was already
+// caught and fixed). The plan resolves this WITHOUT deleting these: milestone
+// B6 expands the udwf (RSI/MACD/BBands/ATR/VWAP/Stoch) and adds a
+// `source: 'server'` flag to IndicatorDef so a chart indicator can be flipped
+// to engine-computed values — same registry entry, no UI change. Client
+// compute then becomes the fast-path/offline fallback; the server is the
+// parity path for anything trade-adjacent. See
+// docs/planning/tradingview/04-indicators/custom-studies.md and
+// docs/planning/tradingview/00-architecture/backend-contract.md (B6).
 
 export interface LinePoint {
   time: number
@@ -96,6 +110,28 @@ function atrArr(bars: Bar[], period: number): (number | null)[] {
     out[i] = prev
   }
   return out
+}
+
+/** SMA over a value array, `null` until `period` values are available. */
+function smaArr(vals: number[], period: number): (number | null)[] {
+  const out: (number | null)[] = new Array(vals.length).fill(null)
+  if (period < 1) return out
+  let sum = 0
+  for (let i = 0; i < vals.length; i++) {
+    sum += vals[i]
+    if (i >= period) sum -= vals[i - period]
+    if (i >= period - 1) out[i] = sum / period
+  }
+  return out
+}
+
+/** Median spacing between consecutive bar times — used to extrapolate displaced series. */
+function barInterval(bars: Bar[]): number {
+  if (bars.length < 2) return 60
+  const diffs: number[] = []
+  for (let i = 1; i < bars.length; i++) diffs.push(bars[i].time - bars[i - 1].time)
+  diffs.sort((a, b) => a - b)
+  return diffs[Math.floor(diffs.length / 2)] || 60
 }
 
 // ── Composite indicators ─────────────────────────────────────────────────────
@@ -318,6 +354,28 @@ export function hma(bars: Bar[], period: number): LinePoint[] {
   return out
 }
 
+/** MA Envelopes: SMA basis with bands a fixed `percent` above and below it. */
+export function envelopes(bars: Bar[], period: number, percent: number): NamedSeries[] {
+  const s = smaArr(closes(bars), period)
+  const upper: LinePoint[] = []
+  const basis: LinePoint[] = []
+  const lower: LinePoint[] = []
+  const f = percent / 100
+  for (let i = 0; i < bars.length; i++) {
+    const m = s[i]
+    if (m == null) continue
+    const t = bars[i].time
+    basis.push({ time: t, value: m })
+    upper.push({ time: t, value: m * (1 + f) })
+    lower.push({ time: t, value: m * (1 - f) })
+  }
+  return [
+    { key: 'upper', color: '#4c9aff', points: upper },
+    { key: 'basis', color: '#8899a6', points: basis },
+    { key: 'lower', color: '#4c9aff', points: lower },
+  ]
+}
+
 // ── Oscillators ──────────────────────────────────────────────────────────────
 
 /** Momentum: close minus the close `period` bars ago. */
@@ -429,6 +487,252 @@ export function ultimate(bars: Bar[], p1: number, p2: number, p3: number): LineP
     const uo = 100 * (4 * avg(i, p1) + 2 * avg(i, p2) + avg(i, p3)) / 7
     out.push({ time: bars[i].time, value: uo })
   }
+  return out
+}
+
+/**
+ * TRIX: percent rate of change of a triple-smoothed EMA of close. Each EMA
+ * stage's non-null run is compacted so the next stage sees contiguous values
+ * (same technique as MACD's signal and HMA above).
+ */
+export function trix(bars: Bar[], length: number): LinePoint[] {
+  const e1 = emaArr(closes(bars), length)
+  const v1: number[] = []
+  const i1: number[] = []
+  for (let i = 0; i < bars.length; i++) {
+    if (e1[i] != null) {
+      v1.push(e1[i]!)
+      i1.push(i)
+    }
+  }
+  const e2 = emaArr(v1, length)
+  const v2: number[] = []
+  const i2: number[] = []
+  for (let k = 0; k < v1.length; k++) {
+    if (e2[k] != null) {
+      v2.push(e2[k]!)
+      i2.push(i1[k])
+    }
+  }
+  const e3 = emaArr(v2, length)
+  const v3: number[] = []
+  const i3: number[] = []
+  for (let k = 0; k < v2.length; k++) {
+    if (e3[k] != null) {
+      v3.push(e3[k]!)
+      i3.push(i2[k])
+    }
+  }
+  const out: LinePoint[] = []
+  for (let k = 1; k < v3.length; k++) {
+    const prev = v3[k - 1]
+    if (prev === 0) continue
+    out.push({ time: bars[i3[k]].time, value: (100 * (v3[k] - prev)) / prev })
+  }
+  return out
+}
+
+/**
+ * Detrended Price Oscillator (non-centered, TradingView's default): the
+ * current close minus the `length`-bar SMA from `length/2 + 1` bars back —
+ * `close[i] − SMA(n)[i − (n/2+1)]`. (The mirrored variant, shifting the close
+ * instead of the SMA, is StockCharts' displaced-plot convention — not what
+ * this docstring or the F3 plan specify.)
+ */
+export function dpo(bars: Bar[], length: number): LinePoint[] {
+  const out: LinePoint[] = []
+  if (length < 1) return out
+  const shift = Math.floor(length / 2) + 1
+  const s = smaArr(closes(bars), length)
+  for (let i = 0; i < bars.length; i++) {
+    if (i < shift || s[i - shift] == null) continue
+    out.push({ time: bars[i].time, value: bars[i].close - s[i - shift]! })
+  }
+  return out
+}
+
+// ── F3 batch 2 ────────────────────────────────────────────────────────────────
+
+/** Nested EMAs of a value array, each level scattered back to source indices so
+ * DEMA/TEMA can combine levels that start at different offsets. `out[0]` is
+ * EMA¹, `out[1]` EMA², … each a bar-index-aligned (number|null)[]. */
+function nestedEmaArrs(vals: number[], period: number, levels: number): (number | null)[][] {
+  const out: (number | null)[][] = []
+  let prevVals = vals
+  let prevIdx = vals.map((_, i) => i)
+  for (let lv = 0; lv < levels; lv++) {
+    const e = emaArr(prevVals, period)
+    const aligned: (number | null)[] = new Array(vals.length).fill(null)
+    const nextVals: number[] = []
+    const nextIdx: number[] = []
+    for (let k = 0; k < e.length; k++) {
+      if (e[k] != null) {
+        aligned[prevIdx[k]] = e[k]!
+        nextVals.push(e[k]!)
+        nextIdx.push(prevIdx[k])
+      }
+    }
+    out.push(aligned)
+    prevVals = nextVals
+    prevIdx = nextIdx
+  }
+  return out
+}
+
+/** Double EMA: 2·EMA − EMA(EMA). Less lag than a single EMA of the same length. */
+export function dema(bars: Bar[], length: number): LinePoint[] {
+  const [e1, e2] = nestedEmaArrs(closes(bars), length, 2)
+  const out: LinePoint[] = []
+  for (let i = 0; i < bars.length; i++) {
+    if (e2[i] != null) out.push({ time: bars[i].time, value: 2 * e1[i]! - e2[i]! })
+  }
+  return out
+}
+
+/** Triple EMA: 3·EMA − 3·EMA(EMA) + EMA(EMA(EMA)). */
+export function tema(bars: Bar[], length: number): LinePoint[] {
+  const [e1, e2, e3] = nestedEmaArrs(closes(bars), length, 3)
+  const out: LinePoint[] = []
+  for (let i = 0; i < bars.length; i++) {
+    if (e3[i] != null) out.push({ time: bars[i].time, value: 3 * e1[i]! - 3 * e2[i]! + e3[i]! })
+  }
+  return out
+}
+
+/** Chande Momentum Oscillator: 100·(ΣUp − ΣDown)/(ΣUp + ΣDown) over `length`. */
+export function cmo(bars: Bar[], length: number): LinePoint[] {
+  const out: LinePoint[] = []
+  for (let i = length; i < bars.length; i++) {
+    let up = 0
+    let dn = 0
+    for (let j = i - length + 1; j <= i; j++) {
+      const d = bars[j].close - bars[j - 1].close
+      if (d > 0) up += d
+      else dn -= d
+    }
+    const denom = up + dn
+    out.push({ time: bars[i].time, value: denom === 0 ? 0 : (100 * (up - dn)) / denom })
+  }
+  return out
+}
+
+/** Bollinger %B: where price sits within the bands — (close−lower)/(upper−lower). */
+export function bollingerPercentB(bars: Bar[], period: number, mult: number): LinePoint[] {
+  const [upper, , lower] = bollinger(bars, period, mult)
+  const out: LinePoint[] = []
+  for (let k = 0; k < upper.points.length; k++) {
+    const i = period - 1 + k // bollinger series start at bars[period-1]
+    const rng = upper.points[k].value - lower.points[k].value
+    out.push({
+      time: upper.points[k].time,
+      value: rng === 0 ? 0 : (bars[i].close - lower.points[k].value) / rng,
+    })
+  }
+  return out
+}
+
+/** Bollinger Bandwidth: (upper−lower)/middle · 100 — band width relative to price. */
+export function bollingerBandwidth(bars: Bar[], period: number, mult: number): LinePoint[] {
+  const [upper, middle, lower] = bollinger(bars, period, mult)
+  const out: LinePoint[] = []
+  for (let k = 0; k < middle.points.length; k++) {
+    const m = middle.points[k].value
+    out.push({
+      time: middle.points[k].time,
+      value: m === 0 ? 0 : ((upper.points[k].value - lower.points[k].value) / m) * 100,
+    })
+  }
+  return out
+}
+
+/** SMA over a LinePoint series (helper for the smoothed StochRSI lines). */
+function smaPoints(pts: LinePoint[], period: number): LinePoint[] {
+  const out: LinePoint[] = []
+  for (let i = period - 1; i < pts.length; i++) {
+    let sum = 0
+    for (let j = i - period + 1; j <= i; j++) sum += pts[j].value
+    out.push({ time: pts[i].time, value: sum / period })
+  }
+  return out
+}
+
+/** Stochastic RSI: a stochastic oscillator computed over the RSI, then smoothed. */
+export function stochRsi(
+  bars: Bar[],
+  rsiLen: number,
+  stochLen: number,
+  smoothK: number,
+  smoothD: number,
+): NamedSeries[] {
+  const r = rsi(bars, rsiLen)
+  const kRaw: LinePoint[] = []
+  for (let i = stochLen - 1; i < r.length; i++) {
+    let hi = -Infinity
+    let lo = Infinity
+    for (let j = i - stochLen + 1; j <= i; j++) {
+      if (r[j].value > hi) hi = r[j].value
+      if (r[j].value < lo) lo = r[j].value
+    }
+    const rng = hi - lo
+    kRaw.push({ time: r[i].time, value: rng === 0 ? 0 : (100 * (r[i].value - lo)) / rng })
+  }
+  const k = smaPoints(kRaw, smoothK)
+  const d = smaPoints(k, smoothD)
+  return [
+    { key: 'k', color: '#4c9aff', points: k },
+    { key: 'd', color: '#f0a020', points: d },
+  ]
+}
+
+/** Fisher Transform of hl2, normalized over `length`; trigger = the prior value. */
+export function fisher(bars: Bar[], length: number): NamedSeries[] {
+  const hl2 = bars.map((b) => (b.high + b.low) / 2)
+  const fish: LinePoint[] = []
+  const trigger: LinePoint[] = []
+  let value = 0
+  let fishPrev = 0
+  for (let i = length - 1; i < bars.length; i++) {
+    let hi = -Infinity
+    let lo = Infinity
+    for (let j = i - length + 1; j <= i; j++) {
+      if (hl2[j] > hi) hi = hl2[j]
+      if (hl2[j] < lo) lo = hl2[j]
+    }
+    const rng = hi - lo
+    const norm = rng === 0 ? 0 : 2 * ((hl2[i] - lo) / rng) - 1 // [-1, 1]
+    value = 0.33 * norm + 0.67 * value
+    value = Math.max(-0.999, Math.min(0.999, value))
+    const f = 0.5 * Math.log((1 + value) / (1 - value)) + 0.5 * fishPrev
+    trigger.push({ time: bars[i].time, value: fishPrev }) // prior fisher
+    fish.push({ time: bars[i].time, value: f })
+    fishPrev = f
+  }
+  return [
+    { key: 'fisher', color: '#4c9aff', points: fish },
+    { key: 'trigger', color: '#f0a020', points: trigger },
+  ]
+}
+
+/** Coppock Curve: WMA(`wmaLen`) of ROC(`roc1`) + ROC(`roc2`). */
+export function coppock(bars: Bar[], wmaLen: number, roc1: number, roc2: number): LinePoint[] {
+  const r1v: (number | null)[] = new Array(bars.length).fill(null)
+  const r2v: (number | null)[] = new Array(bars.length).fill(null)
+  const a = roc(bars, roc1)
+  const b = roc(bars, roc2)
+  // roc's k-th point corresponds to bars[period + k] (it emits from i=period).
+  for (let k = 0; k < a.length; k++) r1v[roc1 + k] = a[k].value
+  for (let k = 0; k < b.length; k++) r2v[roc2 + k] = b[k].value
+  const sv: number[] = []
+  const si: number[] = []
+  for (let i = 0; i < bars.length; i++) {
+    if (r1v[i] != null && r2v[i] != null) {
+      sv.push(r1v[i]! + r2v[i]!)
+      si.push(i)
+    }
+  }
+  const w = wmaArr(sv, wmaLen)
+  const out: LinePoint[] = []
+  for (let k = 0; k < sv.length; k++) if (w[k] != null) out.push({ time: bars[si[k]].time, value: w[k]! })
   return out
 }
 
@@ -641,6 +945,196 @@ export function psar(bars: Bar[], step: number, maxStep: number): LinePoint[] {
     out.push({ time: bars[i].time, value: sar })
   }
   return out
+}
+
+/**
+ * Ichimoku Cloud, emitted as five line series — the renderer only draws
+ * line/histogram series, so there is no senkou A/B cloud fill. Senkou A/B are
+ * displaced forward and chikou backward by `disp` bars: real bar times are used
+ * where they exist, and times past the last loaded bar are extrapolated with
+ * the median bar interval. Chikou points needing times before the first bar
+ * are skipped (standard short-data behavior).
+ */
+export function ichimoku(
+  bars: Bar[],
+  tenkanP: number,
+  kijunP: number,
+  senkouBP: number,
+  disp: number,
+): NamedSeries[] {
+  const n = bars.length
+  const mid = (i: number, period: number): number => {
+    let hi = -Infinity
+    let lo = Infinity
+    for (let j = i - period + 1; j <= i; j++) {
+      if (bars[j].high > hi) hi = bars[j].high
+      if (bars[j].low < lo) lo = bars[j].low
+    }
+    return (hi + lo) / 2
+  }
+  const interval = barInterval(bars)
+  const timeAt = (idx: number): number =>
+    idx < n ? bars[idx].time : bars[n - 1].time + (idx - (n - 1)) * interval
+  const tenkan: LinePoint[] = []
+  const kijun: LinePoint[] = []
+  const senkouA: LinePoint[] = []
+  const senkouB: LinePoint[] = []
+  const chikou: LinePoint[] = []
+  for (let i = 0; i < n; i++) {
+    const t = i >= tenkanP - 1 ? mid(i, tenkanP) : null
+    const k = i >= kijunP - 1 ? mid(i, kijunP) : null
+    if (t != null) tenkan.push({ time: bars[i].time, value: t })
+    if (k != null) kijun.push({ time: bars[i].time, value: k })
+    if (t != null && k != null) senkouA.push({ time: timeAt(i + disp), value: (t + k) / 2 })
+    if (i >= senkouBP - 1) senkouB.push({ time: timeAt(i + disp), value: mid(i, senkouBP) })
+    if (i >= disp) chikou.push({ time: bars[i - disp].time, value: bars[i].close })
+  }
+  return [
+    { key: 'tenkan', color: '#4c9aff', points: tenkan },
+    { key: 'kijun', color: '#e06c75', points: kijun },
+    { key: 'senkouA', color: '#26a69a', points: senkouA },
+    { key: 'senkouB', color: '#ef5350', points: senkouB },
+    { key: 'chikou', color: '#2ecc71', points: chikou },
+  ]
+}
+
+/**
+ * Standard (classic/floor) pivot points from the PRIOR completed UTC day's
+ * high/low/close, held flat across each day so the lines render as steps.
+ * NOTE: `IndicatorParamSpec` is numeric-only, so only the daily period is
+ * offered (weekly/monthly would need a string param type); and since the
+ * renderer draws plain line series, each day boundary shows a connecting
+ * segment rather than a hard step. On daily bars the "prior day" is simply
+ * the prior bar.
+ */
+export function pivotPoints(bars: Bar[]): NamedSeries[] {
+  const series: Record<string, LinePoint[]> = { p: [], r1: [], r2: [], r3: [], s1: [], s2: [], s3: [] }
+  const dayOf = (t: number) => Math.floor(t / 86400)
+  let prev: { h: number; l: number; c: number } | null = null
+  let cur: { key: number; h: number; l: number; c: number } | null = null
+  for (const b of bars) {
+    const key = dayOf(b.time)
+    if (!cur || key !== cur.key) {
+      if (cur) prev = { h: cur.h, l: cur.l, c: cur.c }
+      cur = { key, h: b.high, l: b.low, c: b.close }
+    } else {
+      if (b.high > cur.h) cur.h = b.high
+      if (b.low < cur.l) cur.l = b.low
+      cur.c = b.close
+    }
+    if (!prev) continue // first loaded day has no prior period; skip
+    const p = (prev.h + prev.l + prev.c) / 3
+    const range = prev.h - prev.l
+    series.p.push({ time: b.time, value: p })
+    series.r1.push({ time: b.time, value: 2 * p - prev.l })
+    series.s1.push({ time: b.time, value: 2 * p - prev.h })
+    series.r2.push({ time: b.time, value: p + range })
+    series.s2.push({ time: b.time, value: p - range })
+    series.r3.push({ time: b.time, value: prev.h + 2 * (p - prev.l) })
+    series.s3.push({ time: b.time, value: prev.l - 2 * (prev.h - p) })
+  }
+  const colorOf = (k: string) => (k === 'p' ? '#f0a020' : k.startsWith('r') ? '#ef5350' : '#26a69a')
+  return Object.entries(series).map(([key, points]) => ({
+    key,
+    color: colorOf(key),
+    points,
+    lineWidth: 1,
+  }))
+}
+
+/**
+ * ZigZag: straight segments between swing pivots, where a pivot confirms once
+ * price reverses by `deviation` percent from the running extreme. The final
+ * leg ends at the current (still unconfirmed) extreme, so it repaints as new
+ * bars arrive — inherent to ZigZag, not a bug.
+ */
+export function zigzag(bars: Bar[], deviation: number): LinePoint[] {
+  const out: LinePoint[] = []
+  if (bars.length < 2 || deviation <= 0) return out
+  const dev = deviation / 100
+  const push = (time: number, value: number) => {
+    // A same-bar high+low double pivot would break strictly-ascending time
+    // order; keep only the newer pivot in that degenerate case.
+    if (out.length > 0 && out[out.length - 1].time >= time) out.pop()
+    out.push({ time, value })
+  }
+  let trend = 0 // 1 = up leg, -1 = down leg, 0 = not yet resolved
+  let hiIdx = 0
+  let loIdx = 0
+  for (let i = 1; i < bars.length; i++) {
+    if (trend >= 0 && bars[i].high > bars[hiIdx].high) hiIdx = i
+    if (trend <= 0 && bars[i].low < bars[loIdx].low) loIdx = i
+    if (trend <= 0 && bars[i].high >= bars[loIdx].low * (1 + dev)) {
+      push(bars[loIdx].time, bars[loIdx].low)
+      trend = 1
+      hiIdx = i
+    } else if (trend >= 0 && bars[i].low <= bars[hiIdx].high * (1 - dev)) {
+      push(bars[hiIdx].time, bars[hiIdx].high)
+      trend = -1
+      loIdx = i
+    }
+  }
+  if (trend === 1) push(bars[hiIdx].time, bars[hiIdx].high)
+  else if (trend === -1) push(bars[loIdx].time, bars[loIdx].low)
+  return out
+}
+
+/** Aroon: bars since the `length`-window high/low, scaled to 0..100 (most recent extreme on ties). */
+export function aroon(bars: Bar[], length: number): NamedSeries[] {
+  const up: LinePoint[] = []
+  const down: LinePoint[] = []
+  if (length >= 1) {
+    // Window is the last length+1 bars (current bar included), per the standard definition.
+    for (let i = length; i < bars.length; i++) {
+      let hiIdx = i - length
+      let loIdx = i - length
+      for (let j = i - length + 1; j <= i; j++) {
+        if (bars[j].high >= bars[hiIdx].high) hiIdx = j
+        if (bars[j].low <= bars[loIdx].low) loIdx = j
+      }
+      up.push({ time: bars[i].time, value: (100 * (length - (i - hiIdx))) / length })
+      down.push({ time: bars[i].time, value: (100 * (length - (i - loIdx))) / length })
+    }
+  }
+  return [
+    { key: 'up', color: '#26a69a', points: up },
+    { key: 'down', color: '#ef5350', points: down },
+  ]
+}
+
+/** Vortex: VI+ and VI− — vortex movement (|high−prior low|, |low−prior high|) over summed true range. */
+export function vortex(bars: Bar[], length: number): NamedSeries[] {
+  const n = bars.length
+  const plus: LinePoint[] = []
+  const minus: LinePoint[] = []
+  if (length >= 1 && n > length) {
+    const vmP = new Array(n).fill(0)
+    const vmM = new Array(n).fill(0)
+    const tr = new Array(n).fill(0)
+    for (let i = 1; i < n; i++) {
+      vmP[i] = Math.abs(bars[i].high - bars[i - 1].low)
+      vmM[i] = Math.abs(bars[i].low - bars[i - 1].high)
+      const pc = bars[i - 1].close
+      tr[i] = Math.max(bars[i].high - bars[i].low, Math.abs(bars[i].high - pc), Math.abs(bars[i].low - pc))
+    }
+    for (let i = length; i < n; i++) {
+      let sp = 0
+      let sm = 0
+      let st = 0
+      for (let j = i - length + 1; j <= i; j++) {
+        sp += vmP[j]
+        sm += vmM[j]
+        st += tr[j]
+      }
+      if (st === 0) continue
+      plus.push({ time: bars[i].time, value: sp / st })
+      minus.push({ time: bars[i].time, value: sm / st })
+    }
+  }
+  return [
+    { key: 'viPlus', color: '#26a69a', points: plus },
+    { key: 'viMinus', color: '#ef5350', points: minus },
+  ]
 }
 
 // ── Volatility ───────────────────────────────────────────────────────────────

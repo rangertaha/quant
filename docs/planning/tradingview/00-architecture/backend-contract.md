@@ -32,6 +32,7 @@ in [../../tradingview-parity-roadmap.md](../../tradingview-parity-roadmap.md).
 | News Center (10-apps) | `/news/sources` `/news/feeds` `/news/filters` CRUD + RSS/Atom fetcher task (ETag, dedupe, server-side word filters) + `GET /news` + `news` SSE topic | ⛔ new (keyless — un-blocks the 06 news panel) | headlines panel, source/feed/filter management, filter-driven alerts |
 | Risk Monitor (10-apps) | `GET /risk` (config + live utilization) · audited `PUT /risk` (loosening-while-armed rejected server-side) · `GET /risk/schema` · `GET /risk/log` + `risk` SSE (gate decisions) | ⛔ new (gate/sizer already compute it — expose it) | risk UI: gauges, gate log, limits editor; kill-switch reuses `/commands` ✅ |
 | Alerts framework (10-apps) | `alerts.rs` rule-model upgrade (price/series/drawing/**query** sources, ok→pending→firing states) + scheduled query-rule evaluator over B7 + `GET /alerts/history` + `alert` SSE + notifier routing w/ cooldown | extends **B2** (+B7 for query rules) | right-click-anywhere alerts, dashboard-panel alerts, Alerts Center |
+| Bot Console (10-apps) | `GET /bots/{name}/logs` (ring buffer) + `bot-log` SSE topic (the UI face of the [[observability]] backlog, task #40) · per-bot declared action schemas (`/commands/schema` pattern) · status enrichment (uptime, last-error, live equity/PnL series) | ⛔ new (bots/actions/commands routes ✅) | fleet table, live log tail, schema-rendered custom actions |
 
 ## Deferred (documented, not scheduled)
 

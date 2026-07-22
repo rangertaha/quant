@@ -8,6 +8,10 @@ import type { Drawing } from '../../lib/chartConfig'
 interface Props {
   drawing: Drawing
   onChange: (patch: Partial<Drawing>) => void
+  /** Continuous patch during a drag gesture — bypasses undo history. */
+  onChangeLive: (patch: Partial<Drawing>) => void
+  /** Push one undo snapshot before a continuous gesture starts. */
+  onBeginEdit: () => void
   onDelete: () => void
   onClose: () => void
 }
@@ -26,7 +30,7 @@ const SWATCHES = [
 
 const WIDTHS = [1, 2, 3, 4]
 
-export function DrawStyleBar({ drawing, onChange, onDelete, onClose }: Props) {
+export function DrawStyleBar({ drawing, onChange, onChangeLive, onBeginEdit, onDelete, onClose }: Props) {
   return (
     <div className="draw-style-bar" role="toolbar" aria-label="Drawing style">
       <div className="dsb-group">
@@ -43,7 +47,10 @@ export function DrawStyleBar({ drawing, onChange, onDelete, onClose }: Props) {
           <input
             type="color"
             value={drawing.color}
-            onChange={(e) => onChange({ color: e.target.value })}
+            // One undo snapshot when the picker opens; the continuous per-step
+            // onChange patches live so a drag is a single undoable action.
+            onPointerDown={onBeginEdit}
+            onChange={(e) => onChangeLive({ color: e.target.value })}
           />
         </label>
       </div>

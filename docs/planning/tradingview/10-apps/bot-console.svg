@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" role="img" aria-label="Bot Console wireframe: fleet table with state chips and equity sparks, per-bot detail tabs for status, logs, source and actions; common actions as buttons and custom actions rendered from server-declared schemas; logs stream over SSE.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .mono{fill:#48586b;font-size:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .up{fill:#2f9e6e}.warn{fill:#b58a2a}.dn{fill:#c25e5e}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .arrow{stroke:#3b6ea5;stroke-width:1.8;fill:none;marker-end:url(#ah)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .api{fill:#152130;stroke:#3a5878}.planned{fill:#241f16;stroke:#d8ab52}
+        .title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}.name{fill:#e6eaf0}
+        .sub{fill:#8b95a3}.mono{fill:#7f92a8}.tag{fill:#d8ab52}.up{fill:#3fbf8a}.warn{fill:#d8ab52}.dn{fill:#e07a7a}
+        .foot{fill:#5a6472}.arrow{stroke:#6ea3d8}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="520"/>
+  <text class="eyebrow" x="40" y="40">TRADINGVIEW PARITY · 10 APPS · BOT CONSOLE (BOT)</text>
+  <text class="title" x="40" y="66">The fleet, its actions, and its logs</text>
+  <text class="lead" x="40" y="86">Common actions are buttons; custom actions render from server-declared schemas; logs stream live.</text>
+
+  <!-- fleet table -->
+  <rect class="band" x="40" y="100" width="640" height="180" rx="8"/>
+  <text class="name" x="52" y="120">Fleet — DataTable (state chips · equity sparks)</text>
+  <text class="sub" x="440" y="120">header: ⏸ pause all · ⏹ flatten all (risk-gated)</text>
+  <text class="mono" x="52" y="144">bot            state     venue     uptime   today      last action</text>
+  <text class="mono" x="52" y="164"><tspan class="up">●</tspan> sma-cross-1  running   coinbase  3d 4h    <tspan class="up">+124.50</tspan>    hot-reload 2h</text>
+  <text class="mono" x="52" y="184"><tspan class="up">●</tspan> fund-arb-2   running   kraken    18h      <tspan class="up">+72.45</tspan>     —</text>
+  <text class="mono" x="52" y="204"><tspan class="warn">●</tspan> mm-kalshi    paused    kalshi    6d 1h    0.00       pause 40m</text>
+  <text class="mono" x="52" y="224"><tspan class="dn">●</tspan> breakout-3   error     binance   —        <tspan class="dn">-13.10</tspan>     restart 5m</text>
+  <text class="sub" x="52" y="252">row click → detail · context: Open Trade Journal · error chip → Notification Center</text>
+  <text class="sub" x="52" y="268">state + rows live over SSE (useBots) — no polling</text>
+
+  <!-- detail -->
+  <rect class="comp" x="40" y="292" width="640" height="196" rx="8"/>
+  <text class="name" x="52" y="312">breakout-3 — tabs: Status │ Logs │ Source │ Actions</text>
+  <rect class="store" x="52" y="322" width="380" height="120" rx="4"/>
+  <text class="sub" x="60" y="338">Logs — live tail · level filter · search · follow</text>
+  <text class="mono" x="60" y="356">12:01:04 INFO  bar close 23148.19 signal=hold</text>
+  <text class="mono" x="60" y="372">12:01:05 WARN  spread above bound, skipping</text>
+  <text class="mono" x="60" y="388"><tspan class="dn">12:01:09 ERROR ws feed reset (kraken), retrying</tspan></text>
+  <text class="mono" x="60" y="404">12:01:11 INFO  reconnected, resubscribed 2 topics</text>
+  <text class="sub" x="60" y="428">GET /bots/{name}/logs + bot-log SSE (observability #40)</text>
+  <rect class="planned" x="444" y="322" width="224" height="120" rx="4"/>
+  <text class="tag" x="452" y="338">ACTIONS</text>
+  <text class="sub" x="452" y="356">common: pause · resume · flatten ·</text>
+  <text class="sub" x="452" y="370">restart · hot-reload  (existing routes)</text>
+  <text class="sub" x="452" y="392">custom: bot-declared schema →</text>
+  <text class="sub" x="452" y="406">SchemaForm (zero bespoke UI)</text>
+  <text class="sub" x="452" y="428">idempotency keys · risk gate honored</text>
+
+  <!-- right rail -->
+  <rect class="api" x="700" y="100" width="260" height="150" rx="6"/>
+  <text class="name" x="714" y="120">Existing routes ✅</text>
+  <text class="mono" x="714" y="140">/bots · /bots/{n}/source</text>
+  <text class="mono" x="714" y="156">/bots/{n}/actions</text>
+  <text class="mono" x="714" y="172">/commands (+schema, idem keys)</text>
+  <text class="sub" x="714" y="196">BotsPanel absorbed — the app is</text>
+  <text class="sub" x="714" y="212">its page+panel surfaces</text>
+  <text class="sub" x="714" y="234">runs artifacts → equity sparks (B7)</text>
+
+  <rect class="planned" x="700" y="262" width="260" height="110" rx="6"/>
+  <text class="tag" x="714" y="280">⛔ BACKEND</text>
+  <text class="name" x="714" y="298">GET /bots/{n}/logs + SSE</text>
+  <text class="sub" x="714" y="316">ring buffer · level/limit params</text>
+  <text class="sub" x="714" y="332">= observability backlog (#40) UI face</text>
+  <text class="name" x="714" y="352">per-bot action schemas</text>
+  <text class="sub" x="714" y="368">/commands/schema pattern, per bot</text>
+
+  <rect class="comp" x="700" y="384" width="260" height="104" rx="6"/>
+  <text class="name" x="714" y="404">Contributions</text>
+  <text class="sub" x="714" y="422">BOT shortcode · palette actions</text>
+  <text class="sub" x="714" y="438">openApp('bot',{botName}) from blotters</text>
+  <text class="sub" x="714" y="454">error transitions → NOTIF inbox</text>
+  <text class="sub" x="714" y="470">Trade Journal per-bot cross-links</text>
+
+  <path class="arrow" d="M680 175 L700 175"/>
+  <path class="arrow" d="M680 317 L700 317"/>
+
+  <text class="foot" x="40" y="508">Fleet-wide actions stay risk-gated with idempotency keys; logs are config-gated per the observability backlog and honored here.</text>
+</svg>

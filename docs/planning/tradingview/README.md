@@ -8,8 +8,9 @@ TradingView's feature surface → our current state → the gap → the work.
 
 **We are not embedding their library** (it requires a TradingView license and
 ships closed bundles). We replicate its features natively: React +
-`lightweight-charts` (+ SciChart 3D) over `quant serve` as the datafeed, keeping
-the app's registry architecture and its **real-data-only** rule.
+`lightweight-charts` over `quant serve` as the datafeed, keeping the app's
+registry architecture and its **real-data-only** rule. (A SciChart-based 3D
+chart view was explored and then removed — the app is 2D-only.)
 
 ## Plan tree
 

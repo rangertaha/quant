@@ -2190,12 +2190,113 @@
   right: 0;
   z-index: 40;
   display: flex;
-  gap: 4px;
+  flex-direction: column;
+  gap: 6px;
   padding: 6px;
+  min-width: 200px;
   background: var(--bg-3, var(--bg-2));
   border: 1px solid var(--border);
   border-radius: 8px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+.layout-grid-row {
+  display: flex;
+  gap: 4px;
+}
+/* Named layout documents section under the grid picker. */
+.layout-docs {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.layout-docs-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  opacity: 0.55;
+  padding: 0 4px 2px;
+}
+.layout-doc {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.layout-doc-name {
+  flex: 1;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  padding: 4px 6px;
+  font-size: 12px;
+  color: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.layout-doc-name:hover {
+  background: var(--border);
+}
+.layout-doc.active .layout-doc-name {
+  color: var(--accent);
+}
+.layout-doc-del {
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  padding: 2px 6px;
+  color: inherit;
+  opacity: 0.5;
+  cursor: pointer;
+}
+.layout-doc-del:hover {
+  opacity: 1;
+  background: var(--border);
+}
+.layout-doc-new {
+  display: flex;
+  gap: 4px;
+  padding-top: 4px;
+}
+.layout-doc-io {
+  display: flex;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+}
+.layout-doc-io .layout-doc-act {
+  flex: 1;
+}
+.layout-doc-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-2, transparent);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 6px;
+  font-size: 12px;
+  color: inherit;
+}
+.layout-doc-act {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-size: 11px;
+  color: inherit;
+  cursor: pointer;
+}
+.layout-doc-act:hover:not(:disabled) {
+  background: var(--border);
+}
+.layout-doc-act:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 .layout-opt {
   background: transparent;
@@ -2228,97 +2329,91 @@
 .lg-3 { grid-template: 1fr / 1fr 1fr 1fr; }
 .lg-4 { grid-template: 1fr 1fr / 1fr 1fr; }
 
-/* ---------- 3D chart (SciChart) ---------- */
-/* The 2D/3D toggle sits in the pane's top-right corner. */
-.chart-dim-toggle {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 5;
-  width: 34px;
-  height: 24px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-dim);
-  background: var(--bg-2);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  cursor: pointer;
+/* Auth status line in Settings → Connection (AuthProvider). */
+.conn-auth-status {
+  font-size: 12px;
+  padding: 2px 0 6px;
 }
-.chart-dim-toggle:hover {
-  color: var(--text);
-  border-color: var(--accent);
-}
+.auth-ok { color: var(--up, #2f9e6e); }
+.auth-err { color: var(--down, #c25e5e); }
+.auth-checking { opacity: 0.7; }
+.auth-none { opacity: 0.6; }
 
-.chart3d-view {
-  position: absolute;
-  inset: 0;
+/* Object Tree panel (right rail "Objects"): indicator + drawing rows. */
+.ot-row {
   display: flex;
-  min-height: 0;
-}
-.chart3d-controls {
-  width: 240px;
-  flex: 0 0 240px;
-  padding: 12px;
-  overflow-y: auto;
-  border-right: 1px solid var(--border);
-  background: var(--panel);
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
   font-size: 12px;
 }
-.chart3d-algo {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+.ot-row:hover {
+  background: var(--bg-3);
 }
-.chart3d-algo > span {
+.ot-row.ot-selectable {
+  cursor: pointer;
+}
+.ot-row.active {
+  background: var(--bg-3);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.ot-row.ot-hidden .ot-label,
+.ot-row.ot-hidden .ot-dot {
+  opacity: 0.4;
+}
+.ot-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.ot-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ot-sub {
+  margin-left: 6px;
   color: var(--text-muted);
-  text-transform: uppercase;
-  font-size: 10px;
-  letter-spacing: 0.04em;
-}
-.chart3d-algo select {
-  padding: 5px 6px;
-  color: var(--text);
-  background: var(--bg-2);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-}
-.chart3d-desc {
-  margin: 10px 0;
-  color: var(--text-dim);
-  line-height: 1.4;
-}
-.chart3d-warn {
-  margin: 8px 0;
-  color: var(--warn);
-}
-.chart3d-params {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  margin-top: 8px;
-}
-.chart3d-param {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.chart3d-param > span {
-  display: flex;
-  justify-content: space-between;
-  color: var(--text-dim);
-}
-.chart3d-param em {
-  color: var(--accent);
-  font-style: normal;
   font-variant-numeric: tabular-nums;
 }
-.chart3d-param input[type='range'] {
-  width: 100%;
-  accent-color: var(--accent);
+.ot-actions {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
 }
-.chart3d-canvas-wrap {
-  position: relative;
-  flex: 1 1 auto;
-  min-width: 0;
+.ot-row:hover .ot-actions,
+.ot-row.ot-hidden .ot-actions {
+  opacity: 1;
+}
+.ot-btn {
+  background: none;
+  border: none;
+  padding: 0 3px;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  color: var(--text-muted);
+}
+.ot-btn:hover {
+  color: var(--text);
+}
+
+/* Hint chip shown while a synthetic-time chart type (Renko/Line Break) is
+   active and bar-anchored overlays are suppressed. */
+.synthetic-hint {
+  position: absolute;
+  top: 8px;
+  right: 76px;
+  z-index: 5;
+  padding: 3px 8px;
+  font-size: 10.5px;
+  color: var(--text-dim);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  pointer-events: none;
 }

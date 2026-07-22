@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { QuantClient } from './lib/api'
-import { loadConnection, saveConnection, type Connection } from './lib/settings'
+import type { Connection } from './lib/settings'
+import { toggleFullscreen } from './lib/fullscreen'
+import { useAuth } from './components/providers/AuthProvider'
 import { usePolling } from './lib/usePolling'
 import { useQuotes } from './lib/useQuotes'
 import { useEventStream } from './lib/useEventStream'
@@ -20,7 +22,6 @@ import {
 } from './lib/chartConfig'
 import type { ToolControlId } from './lib/drawToolRegistry'
 import { Chart } from './components/Chart'
-import { Chart3DView } from './components/Chart3DView'
 import { DrawStyleBar } from './components/tv/DrawStyleBar'
 import { TopToolbar } from './components/tv/TopToolbar'
 import { ToolRail } from './components/tv/ToolRail'
@@ -39,13 +40,22 @@ import { panelsForSlot, type PanelContext } from './lib/panelRegistry'
 import { defaultParams, indicatorById } from './lib/indicatorRegistry'
 import type { CommandContext } from './lib/commandRegistry'
 import {
+  bootLayoutDoc,
+  deleteLayoutDoc,
   fitPanes,
+  getLayoutDoc,
   layoutById,
-  makePane,
+  listLayoutDocs,
+  saveLayoutDoc,
+  type LayoutDoc,
   type LayoutId,
   type PaneState,
 } from './lib/layouts'
 import type { Timeframe, Venue } from './types'
+import { emit as emitAppEvent } from './lib/appEvents'
+import { exportLayoutDoc, importLayoutDoc } from './lib/layoutIO'
+import { listenNativeMenu, type NativeMenuHandlers } from './lib/nativeMenu'
+import { checkForUpdates } from './lib/updater'
 
 const WATCH_KEY = 'quant.watchlist'
 const DEFAULT_WATCH = ['BTC-USD', 'ETH-USD', 'SOL-USD']
@@ -76,28 +86,24 @@ function loadDrawings(): Record<string, Drawing[]> {
   }
 }
 
-const LAYOUT_KEY = 'quant.layout'
-
-// Restore the saved multi-chart arrangement (grid + panes + active slot). The
-// active pane's editable state also seeds the App-level chart vars below, so a
-// reload comes back to the same charts.
-function bootLayout(): { layout: LayoutId; activeIndex: number; panes: PaneState[]; active: PaneState } {
-  try {
-    const raw = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? 'null')
-    if (raw && Array.isArray(raw.panes) && raw.panes.length) {
-      const ai = raw.activeIndex >= 0 && raw.activeIndex < raw.panes.length ? raw.activeIndex : 0
-      return { layout: raw.layout, activeIndex: ai, panes: raw.panes, active: raw.panes[ai] }
-    }
-  } catch {
-    /* fall through to defaults */
-  }
-  const p = makePane(loadWatch()[0] ?? 'BTC-USD', 'coinbase')
-  return { layout: '1', activeIndex: 0, panes: [p], active: p }
+// Restore the last-used layout document (grid + panes + active slot; named,
+// versioned — see lib/layouts.ts). The active pane's editable state also seeds
+// the App-level chart vars below, so a reload comes back to the same charts.
+// The grid id is resolved through the registry (unknown ids fall back) and the
+// pane list is fit to the resolved grid's cell count, so a legacy/hand-edited
+// doc can't render N panes into an M-cell template.
+function bootLayout(): { doc: LayoutDoc; active: PaneState } {
+  const raw = bootLayoutDoc(loadWatch()[0] ?? 'BTC-USD', 'coinbase')
+  const grid = layoutById(raw.grid)
+  const panes = fitPanes(raw.panes, grid.cells)
+  const ai = raw.activeIndex >= 0 && raw.activeIndex < panes.length ? raw.activeIndex : 0
+  return { doc: { ...raw, grid: grid.id, panes, activeIndex: ai }, active: panes[ai] }
 }
 
 export default function App() {
   const boot = bootLayout()
-  const [connection, setConnection] = useState<Connection>(loadConnection)
+  const auth = useAuth()
+  const { connection } = auth
   const [modal, setModal] = useState<
     'settings' | 'search' | 'indicators' | 'command' | 'chartSettings' | null
   >(null)
@@ -106,15 +112,18 @@ export default function App() {
   // The App-level chart vars ARE the active pane's editable state; secondary
   // panes live in `panes` and are rendered by ChartPane. On activating another
   // pane, these swap (see activatePane).
-  const [layout, setLayout] = useState<LayoutId>(boot.layout)
-  const [panes, setPanes] = useState<PaneState[]>(boot.panes)
-  const [activeIndex, setActiveIndex] = useState(boot.activeIndex)
+  const [layout, setLayout] = useState<LayoutId>(boot.doc.grid)
+  const [panes, setPanes] = useState<PaneState[]>(boot.doc.panes)
+  const [activeIndex, setActiveIndex] = useState(boot.doc.activeIndex)
+  // Which named layout document the workspace is (auto)saving into.
+  const [layoutDoc, setLayoutDoc] = useState<{ id: string; name: string }>({
+    id: boot.doc.id,
+    name: boot.doc.name,
+  })
   const [symbol, setSymbol] = useState(boot.active.symbol)
   const [timeframe, setTimeframe] = useState<Timeframe>(boot.active.timeframe)
   const [venue, setVenue] = useState<Venue>(boot.active.venue)
   const [chartType, setChartType] = useState<ChartType>(boot.active.chartType)
-  // The active pane can switch to a SciChart 3D view (algorithmic x/y/z graphs).
-  const [chart3d, setChart3d] = useState(false)
   const [indicators, setIndicators] = useState<IndicatorConfig>(boot.active.indicators)
   const [tool, setTool] = useState<DrawTool>('cursor')
   const [selectedDrawing, setSelectedDrawing] = useState<string | null>(null)
@@ -132,6 +141,14 @@ export default function App() {
   const [rightTab, setRightTab] = useState('watch')
   // Recompute the lower bound only when the range changes (stamps "now" then).
   const from = useMemo(() => rangeToFrom(range), [range])
+
+  // Foundation emissions on the app event bus (lib/appEvents). Consumers —
+  // link groups, detached windows — arrive with their milestones; this seeds
+  // the seam and the cross-window transport. Broadcast-flagged types also
+  // reach other windows over the BroadcastChannel.
+  useEffect(() => emitAppEvent('symbol-changed', { symbol }), [symbol])
+  useEffect(() => emitAppEvent('interval-changed', { timeframe }), [timeframe])
+  useEffect(() => emitAppEvent('layout-changed', { docId: layoutDoc.id }), [layoutDoc.id])
   const [bottomOpen, setBottomOpen] = useState(true)
   // Bar replay: a cursor into the loaded bars. null = off. When on, the chart
   // and legend see only bars up to `i`, and `playing` advances it on a timer.
@@ -139,6 +156,23 @@ export default function App() {
   // Go-to-date target (unix seconds); the chart scrolls to it when it changes.
   const [goToTime, setGoToTime] = useState<number | null>(null)
   const goToDate = (d: string) => setGoToTime(Math.floor(new Date(`${d}T00:00:00Z`).getTime() / 1000))
+
+  // Snapshot (F1): the Chart fills this with a chart+overlay composite fn.
+  const screenshotRef = useRef<(() => HTMLCanvasElement | null) | null>(null)
+  const takeSnapshot = () => {
+    const canvas = screenshotRef.current?.()
+    if (!canvas) return
+    canvas.toBlob((blob) => {
+      if (!blob) return
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      const stamp = new Date().toISOString().slice(0, 19).replaceAll(':', '-')
+      a.download = `${symbol}-${timeframe}-${stamp}.png`
+      a.click()
+      URL.revokeObjectURL(url)
+    }, 'image/png')
+  }
 
   // The active pane's editable state, packed from the App-level chart vars.
   const activePane = (): PaneState => ({
@@ -197,16 +231,172 @@ export default function App() {
     localStorage.setItem('quant.chartSettings', JSON.stringify(chartSettings))
   }, [chartSettings])
 
-  // Persist the whole workspace (grid + panes, with the active pane's live vars
-  // folded in) so a reload restores the same charts.
-  useEffect(() => {
-    const snap = panes.map((p, i) =>
+  // The current workspace folded into a persistable snapshot.
+  const workspaceSnap = () =>
+    panes.map((p, i) =>
       i === activeIndex
         ? { ...p, symbol, timeframe, venue, chartType, indicators, range }
         : p,
     )
-    localStorage.setItem(LAYOUT_KEY, JSON.stringify({ layout, activeIndex, panes: snap }))
-  }, [layout, activeIndex, panes, symbol, timeframe, venue, chartType, indicators, range])
+
+  // Autosave the workspace into its named layout document (grid + panes, with
+  // the active pane's live vars folded in) so a reload restores the same
+  // charts. Debounced (TV's auto_save_delay): rapid interactions coalesce into
+  // one serialize+write instead of hitting localStorage on every state change.
+  // The skip is CONTENT-based, not first-run-based: a save whose body equals
+  // the last persisted body is a no-op. That keeps boot write-free (the boot
+  // doc seeds the baseline) — including under StrictMode, whose double-mount
+  // defeated a first-run ref guard — and stops updatedAt re-stamps when
+  // nothing changed.
+  const currentDocBody = () => ({
+    id: layoutDoc.id,
+    name: layoutDoc.name,
+    grid: layout,
+    activeIndex,
+    panes: workspaceSnap(),
+  })
+  const lastSavedRef = useRef(
+    JSON.stringify({
+      id: boot.doc.id,
+      name: boot.doc.name,
+      grid: boot.doc.grid,
+      activeIndex: boot.doc.activeIndex,
+      panes: boot.doc.panes,
+    }),
+  )
+  const persistDoc = (body: ReturnType<typeof currentDocBody>) => {
+    lastSavedRef.current = JSON.stringify(body)
+    saveLayoutDoc(body)
+  }
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const body = currentDocBody()
+      if (JSON.stringify(body) === lastSavedRef.current) return
+      persistDoc(body)
+    }, 500)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layoutDoc, layout, activeIndex, panes, symbol, timeframe, venue, chartType, indicators, range])
+
+  // Open a saved layout document: flush the outgoing workspace first (the
+  // debounced autosave's pending tail would otherwise be cancelled — up to
+  // 500ms of edits silently lost), then swap to the target.
+  const openLayoutDoc = (id: string) => {
+    if (id === layoutDoc.id) return
+    const doc = getLayoutDoc(id)
+    if (!doc) return
+    const outgoing = currentDocBody()
+    if (JSON.stringify(outgoing) !== lastSavedRef.current) persistDoc(outgoing)
+    const grid = layoutById(doc.grid)
+    const fitted = fitPanes(doc.panes, grid.cells)
+    const ai = doc.activeIndex >= 0 && doc.activeIndex < fitted.length ? doc.activeIndex : 0
+    setLayout(grid.id)
+    setPanes(fitted)
+    setActiveIndex(ai)
+    loadPane(fitted[ai])
+    setLayoutDoc({ id: doc.id, name: doc.name })
+    setReplay(null)
+    // Baseline = the doc as loaded; the post-switch autosave skips unless the
+    // user actually changes something.
+    lastSavedRef.current = JSON.stringify({
+      id: doc.id,
+      name: doc.name,
+      grid: grid.id,
+      activeIndex: ai,
+      panes: fitted,
+    })
+  }
+  // Save the current workspace as a new named document (and switch into it).
+  // Written immediately — not left to the debounce — so the new doc exists in
+  // the store the moment the menu closes.
+  const saveLayoutAs = (name: string) => {
+    const trimmed = name.trim()
+    if (!trimmed) return
+    const id = crypto.randomUUID()
+    persistDoc({ id, name: trimmed, grid: layout, activeIndex, panes: workspaceSnap() })
+    setLayoutDoc({ id, name: trimmed })
+  }
+  // Rename the current document in place (the autosave effect persists it).
+  const renameLayout = (name: string) => {
+    const trimmed = name.trim()
+    if (trimmed) setLayoutDoc((d) => ({ ...d, name: trimmed }))
+  }
+  // Delete a saved document (the menu disables deleting the open one).
+  const removeLayoutDoc = (id: string) => {
+    if (id !== layoutDoc.id) deleteLayoutDoc(id)
+  }
+
+  // Export the open document to a standalone .json file (native save dialog
+  // in the Tauri build, a browser download otherwise) — the live in-memory
+  // workspace, not whatever is last-flushed to storage, so a mid-edit export
+  // never misses the debounced autosave's pending tail.
+  const exportCurrentLayout = () => {
+    void exportLayoutDoc({ ...currentDocBody(), v: 1, updatedAt: new Date().toISOString() })
+  }
+  // Import a document from a .json file and switch the workspace into it — the
+  // same "flush outgoing, then load" sequence as openLayoutDoc, but for a doc
+  // that isn't already in the store. A fresh id sidesteps colliding with any
+  // existing saved doc, and a taken name is disambiguated rather than merged.
+  const importLayoutIntoWorkspace = async () => {
+    const doc = await importLayoutDoc()
+    if (!doc) return
+    const outgoing = currentDocBody()
+    if (JSON.stringify(outgoing) !== lastSavedRef.current) persistDoc(outgoing)
+    const id = crypto.randomUUID()
+    const existingNames = new Set(listLayoutDocs().map((d) => d.name))
+    const name = existingNames.has(doc.name) ? `${doc.name} (imported)` : doc.name
+    const grid = layoutById(doc.grid)
+    const fitted = fitPanes(doc.panes, grid.cells)
+    const ai = doc.activeIndex >= 0 && doc.activeIndex < fitted.length ? doc.activeIndex : 0
+    persistDoc({ id, name, grid: grid.id, activeIndex: ai, panes: fitted })
+    setLayout(grid.id)
+    setPanes(fitted)
+    setActiveIndex(ai)
+    loadPane(fitted[ai])
+    setLayoutDoc({ id, name })
+    setReplay(null)
+  }
+  // Native Help → Check for Updates: informational only (the install action
+  // lives in Settings → About, a deliberate click). Only ever invoked via the
+  // native menu bridge, which is itself a no-op outside the Tauri build.
+  const checkUpdatesFromMenu = async () => {
+    const result = await checkForUpdates()
+    const { message } = await import('@tauri-apps/plugin-dialog')
+    if (result.status === 'up-to-date') await message('Quant Terminal is up to date.', { title: 'Check for Updates' })
+    else if (result.status === 'error')
+      await message(
+        `Update check failed: ${result.message}\n(if updates aren't set up yet, see docs/desktop-updater-setup.md)`,
+        { title: 'Check for Updates', kind: 'error' },
+      )
+    else if (result.status === 'available')
+      await message(`Update ${result.version} is available — open Settings → About to install.`, {
+        title: 'Update available',
+      })
+  }
+
+  // Native menu handlers go stale if captured once at mount, since the
+  // subscription below only registers a single time; forwarding through a
+  // ref (updated every render, same pattern as alertsRef/drawingsRef) keeps
+  // the callbacks live without re-subscribing on every keystroke.
+  const nativeMenuHandlersRef = useRef<NativeMenuHandlers>({
+    onExportLayout: exportCurrentLayout,
+    onImportLayout: () => void importLayoutIntoWorkspace(),
+    onCheckUpdates: () => void checkUpdatesFromMenu(),
+  })
+  nativeMenuHandlersRef.current = {
+    onExportLayout: exportCurrentLayout,
+    onImportLayout: () => void importLayoutIntoWorkspace(),
+    onCheckUpdates: () => void checkUpdatesFromMenu(),
+  }
+  useEffect(
+    () =>
+      listenNativeMenu({
+        onExportLayout: () => nativeMenuHandlersRef.current.onExportLayout(),
+        onImportLayout: () => nativeMenuHandlersRef.current.onImportLayout(),
+        onCheckUpdates: () => nativeMenuHandlersRef.current.onCheckUpdates(),
+      }),
+    [],
+  )
 
   // Undo/redo history for drawings — snapshots of the whole per-symbol map.
   // Kept in refs so undo/redo are stable and don't re-subscribe the hotkey.
@@ -264,6 +454,30 @@ export default function App() {
   const selDrawing = symDrawings.find((d) => d.id === selectedDrawing) ?? null
   const patchDrawing = (patch: Partial<Drawing>) =>
     setSymDrawings(symDrawings.map((d) => (d.id === selectedDrawing ? { ...d, ...patch } : d)))
+  // Continuous edits (the native color picker fires onChange per drag step):
+  // ONE undo snapshot per gesture, pushed lazily on the FIRST live change —
+  // not on pointerdown, which would add a no-op history entry every time the
+  // picker is opened and dismissed unchanged. Without the single-snapshot
+  // model a drag flooded the 100-entry history and evicted real history.
+  const gestureArmedRef = useRef(false)
+  const beginDrawingEdit = () => {
+    gestureArmedRef.current = true
+  }
+  const patchDrawingLive = (patch: Partial<Drawing>) => {
+    if (gestureArmedRef.current) {
+      gestureArmedRef.current = false
+      pastRef.current.push(drawingsRef.current)
+      if (pastRef.current.length > 100) pastRef.current.shift()
+      futureRef.current = []
+    }
+    setDrawings((m) => ({
+      ...m,
+      [symbol]: (m[symbol] ?? []).map((d) => (d.id === selectedDrawing ? { ...d, ...patch } : d)),
+    }))
+  }
+  // Selection belongs to one symbol's drawing set — switching symbols must
+  // drop it, or returning to the old symbol resurrects a stale style bar.
+  useEffect(() => setSelectedDrawing(null), [symbol])
   const deleteSelected = () => {
     setSymDrawings(symDrawings.filter((d) => d.id !== selectedDrawing))
     setSelectedDrawing(null)
@@ -299,8 +513,7 @@ export default function App() {
   }, [])
 
   const saveConn = (c: Connection) => {
-    saveConnection(c)
-    setConnection(loadConnection())
+    void auth.login(c)
   }
 
   const bars = usePolling(() => client.bars(symbol, timeframe, venue, from), 15_000, [
@@ -371,6 +584,11 @@ export default function App() {
     quotes,
     hover,
     indicators,
+    setIndicators,
+    drawings: symDrawings,
+    setDrawings: setSymDrawings,
+    selectedDrawing,
+    onSelectDrawing: setSelectedDrawing,
     bars,
     account,
     bots,
@@ -395,12 +613,22 @@ export default function App() {
     openSearch: () => setModal('search'),
     openIndicators: () => setModal('indicators'),
     openSettings: () => setModal('settings'),
+    snapshot: takeSnapshot,
+    fullscreen: () => void toggleFullscreen(),
   }
 
   // Replay: the chart and legend see only bars up to the cursor while active.
-  const allBars = bars.data?.bars ?? []
-  const shownBars = replay ? allBars.slice(0, replay.i + 1) : allBars
-  const shownData = replay && bars.data ? { ...bars.data, bars: shownBars } : bars.data
+  // Memoized so consumers (Chart, legend, DataWindow) keep a stable identity
+  // between polls — a fresh array every render re-ran their memos for nothing.
+  const allBars = useMemo(() => bars.data?.bars ?? [], [bars.data])
+  const shownBars = useMemo(
+    () => (replay ? allBars.slice(0, replay.i + 1) : allBars),
+    [allBars, replay],
+  )
+  const shownData = useMemo(
+    () => (replay && bars.data ? { ...bars.data, bars: shownBars } : bars.data),
+    [bars.data, replay, shownBars],
+  )
 
   const toggleReplay = () => {
     if (replay) setReplay(null)
@@ -444,6 +672,16 @@ export default function App() {
         onToggleReplay={toggleReplay}
         layout={layout}
         onLayout={changeLayout}
+        layoutDocId={layoutDoc.id}
+        layoutDocName={layoutDoc.name}
+        onOpenLayoutDoc={openLayoutDoc}
+        onSaveLayoutAs={saveLayoutAs}
+        onRenameLayout={renameLayout}
+        onDeleteLayoutDoc={removeLayoutDoc}
+        onExportLayout={exportCurrentLayout}
+        onImportLayout={() => void importLayoutIntoWorkspace()}
+        onSnapshot={takeSnapshot}
+        onFullscreen={() => void toggleFullscreen()}
       />
 
       <div className="tv-body">
@@ -467,17 +705,7 @@ export default function App() {
                     data={shownData}
                     hover={hover}
                   />
-                  <button
-                    className="chart-dim-toggle"
-                    onClick={() => setChart3d((v) => !v)}
-                    title={chart3d ? 'Switch to the 2D chart' : 'Switch to 3D algorithm graphs'}
-                  >
-                    {chart3d ? '2D' : '3D'}
-                  </button>
                   {bars.error && <div className="chart-err-banner">{bars.error.message}</div>}
-                  {chart3d ? (
-                    <Chart3DView bars={shownBars} />
-                  ) : (
                   <Chart
                     bars={shownBars}
                     chartType={chartType}
@@ -493,18 +721,25 @@ export default function App() {
                     onSelect={setSelectedDrawing}
                     onOpenChartSettings={() => setModal('chartSettings')}
                     onCreateAlert={(price) => {
+                      // Round to the chart's display precision — the context
+                      // menu shows a formatted price, so the stored alert
+                      // must match what the user was offered.
+                      const f = 10 ** (chartSettings.precision ?? 2)
+                      const p = Math.round(price * f) / f
                       const last = shownBars.at(-1)?.close
-                      alerts.add(symbol, price, last != null && price < last ? 'below' : 'above')
+                      alerts.add(symbol, p, last != null && p < last ? 'below' : 'above')
                       setRightTab('alerts')
                     }}
                     goToTime={goToTime}
                     seriesKey={`${venue}:${symbol}:${timeframe}`}
+                    screenshotRef={screenshotRef}
                   />
-                  )}
-                  {selDrawing && !chart3d && (
+                  {selDrawing && (
                     <DrawStyleBar
                       drawing={selDrawing}
                       onChange={patchDrawing}
+                      onChangeLive={patchDrawingLive}
+                      onBeginEdit={beginDrawingEdit}
                       onDelete={deleteSelected}
                       onClose={() => setSelectedDrawing(null)}
                     />
@@ -534,7 +769,7 @@ export default function App() {
                   toggles={toggles}
                   settings={chartSettings}
                   drawings={drawings[p.symbol] ?? []}
-                  onDrawings={(d) => setDrawings((m) => ({ ...m, [p.symbol]: d }))}
+                  onDrawings={(d) => commitDrawings({ ...drawingsRef.current, [p.symbol]: d })}
                   onActivate={() => activatePane(k)}
                   onOpenChartSettings={() => setModal('chartSettings')}
                   onCreateAlert={(price, condition) => {
@@ -588,6 +823,10 @@ export default function App() {
           onSave={saveConn}
           theme={theme}
           onClose={() => setModal(null)}
+          authStatus={auth.status}
+          authError={auth.error}
+          onLogout={auth.logout}
+          onReset={auth.reset}
         />
       )}
       {modal === 'command' && <CommandPalette ctx={cmdCtx} onClose={() => setModal(null)} />}

@@ -1,10 +1,13 @@
 import { useState } from 'react'
 import type { Action, Bot, Command } from '../types'
-import { QuantClient } from '../lib/api'
+import { ApiError, QuantClient } from '../lib/api'
 
+// Gate on the bots poll's auth error like AccountPanel does — without it the
+// last authenticated fleet stayed visible after logout (stale poll data).
 interface Props {
   client: QuantClient
   bots: Bot[] | undefined
+  botsError: Error | undefined
   onDone: () => void
 }
 
@@ -16,12 +19,23 @@ const ACTIONS: { action: Action; label: string; danger?: boolean }[] = [
   { action: 'release', label: 'Release' },
 ]
 
-export function OrderPanel({ client, bots, onDone }: Props) {
+export function OrderPanel({ client, bots, botsError, onDone }: Props) {
   const [target, setTarget] = useState<string>('__all__')
   const [reason, setReason] = useState('')
   const [dryRun, setDryRun] = useState(true)
   const [busy, setBusy] = useState<Action | null>(null)
   const [result, setResult] = useState<string>()
+
+  const authNeeded =
+    botsError instanceof ApiError && (botsError.code === 'NO_TOKEN' || botsError.status === 401)
+  if (authNeeded) {
+    return (
+      <div className="panel order-panel">
+        <div className="panel-header">Command</div>
+        <div className="panel-note">Set an API token in Settings to send commands.</div>
+      </div>
+    )
+  }
 
   const send = async (action: Action) => {
     // Non-dry-run destructive actions confirm first: both send real orders /

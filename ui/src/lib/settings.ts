@@ -39,3 +39,9 @@ export function saveConnection(conn: Connection): void {
   const baseUrl = conn.baseUrl.replace(/\/+$/, '')
   localStorage.setItem(KEY, JSON.stringify({ ...conn, baseUrl }))
 }
+
+/** Remove the stored connection entirely (next load returns the defaults).
+ * Owned here so the storage key stays private to this module. */
+export function clearConnection(): void {
+  localStorage.removeItem(KEY)
+}

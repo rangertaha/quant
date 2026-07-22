@@ -64,3 +64,154 @@ export function fitPanes(panes: PaneState[], cells: number): PaneState[] {
   while (grown.length < cells) grown.push(makePane(seed.symbol, seed.venue))
   return grown
 }
+
+// ---------------------------------------------------------------------------
+// Layout documents — named, versioned workspace snapshots (the F1 layout
+// document from docs/planning/tradingview/07-storage/layouts-api.md). One doc
+// = grid + panes + active slot under a user-given name. Documents persist in
+// localStorage now (tier 1) and are shaped to round-trip through the future
+// `PUT /layouts` route (tier 2, milestone B3) unchanged. Drawings deliberately
+// live in their own per-symbol store (TV's "save drawings separately" model).
+
+export interface LayoutDoc {
+  /** Schema version — loaders migrate old versions forward in memory. */
+  v: 1
+  id: string
+  name: string
+  grid: LayoutId
+  activeIndex: number
+  panes: PaneState[]
+  /** RFC 3339; stamped on every save, echoed by the server once B3 lands. */
+  updatedAt: string
+}
+
+const DOCS_KEY = 'quant.layouts'
+const LAST_KEY = 'quant.layouts.last'
+/** Pre-document single-workspace key — migrated into a doc on first boot. */
+const LEGACY_KEY = 'quant.layout'
+
+/** One pane is usable if the fields every consumer dereferences are present —
+ * otherwise boot seeds `symbol: undefined` and the app fetches
+ * `/bars?symbol=undefined` without ever crashing (silently broken). */
+function isPane(p: unknown): p is PaneState {
+  const pane = p as PaneState
+  return (
+    !!pane &&
+    typeof pane === 'object' &&
+    typeof pane.symbol === 'string' &&
+    typeof pane.timeframe === 'string' &&
+    typeof pane.venue === 'string' &&
+    typeof pane.chartType === 'string' &&
+    !!pane.indicators &&
+    typeof pane.indicators === 'object'
+  )
+}
+
+/** Minimal shape guard: enough to keep a hand-edited value from crashing boot.
+ * Exported for reuse by import paths (file import, future server sync) that
+ * need to validate an externally-sourced doc before it reaches the store. */
+export function isLayoutDoc(d: unknown): d is LayoutDoc {
+  const doc = d as LayoutDoc
+  return (
+    !!doc &&
+    typeof doc === 'object' &&
+    typeof doc.id === 'string' &&
+    typeof doc.name === 'string' &&
+    // Without this, a doc missing updatedAt passes the guard and the recency
+    // sort's localeCompare throws — the exact crash the guard exists to stop.
+    typeof doc.updatedAt === 'string' &&
+    Array.isArray(doc.panes) &&
+    doc.panes.length > 0 &&
+    doc.panes.every(isPane)
+  )
+}
+
+function readDocs(): Record<string, LayoutDoc> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(DOCS_KEY) ?? '{}')
+    if (!parsed || typeof parsed !== 'object') return {}
+    const docs: Record<string, LayoutDoc> = {}
+    for (const [id, doc] of Object.entries(parsed)) {
+      if (isLayoutDoc(doc)) docs[id] = doc
+    }
+    return docs
+  } catch {
+    return {}
+  }
+}
+
+function writeDocs(docs: Record<string, LayoutDoc>): void {
+  localStorage.setItem(DOCS_KEY, JSON.stringify(docs))
+}
+
+/** All saved layout documents, most recently updated first. */
+export function listLayoutDocs(): LayoutDoc[] {
+  return Object.values(readDocs()).sort((a, b) =>
+    b.updatedAt.localeCompare(a.updatedAt),
+  )
+}
+
+export function getLayoutDoc(id: string): LayoutDoc | undefined {
+  return readDocs()[id]
+}
+
+/** Save (create or overwrite) a document; stamps `updatedAt` and marks it last-used. */
+export function saveLayoutDoc(doc: Omit<LayoutDoc, 'updatedAt' | 'v'>): LayoutDoc {
+  const stamped: LayoutDoc = { ...doc, v: 1, updatedAt: new Date().toISOString() }
+  const docs = readDocs()
+  docs[stamped.id] = stamped
+  writeDocs(docs)
+  localStorage.setItem(LAST_KEY, stamped.id)
+  return stamped
+}
+
+export function deleteLayoutDoc(id: string): void {
+  const docs = readDocs()
+  delete docs[id]
+  writeDocs(docs)
+  if (localStorage.getItem(LAST_KEY) === id) localStorage.removeItem(LAST_KEY)
+}
+
+/**
+ * The document to boot into: last-used → any saved doc → the legacy
+ * single-workspace key (migrated to a doc named "Default") → a fresh default.
+ * Boot never writes storage; migration persists on the first regular save.
+ */
+export function bootLayoutDoc(fallbackSymbol: string, fallbackVenue: Venue): LayoutDoc {
+  const docs = readDocs()
+  const last = localStorage.getItem(LAST_KEY)
+  if (last && docs[last]) return docs[last]
+  const first = listLayoutDocs()[0]
+  if (first) return first
+  try {
+    const raw = JSON.parse(localStorage.getItem(LEGACY_KEY) ?? 'null')
+    // The migration validates panes like every other read path — without the
+    // filter a hand-edited legacy `{"panes":[{}]}` booted symbol=undefined
+    // straight through the guard the docs path enforces.
+    const legacyPanes = raw && Array.isArray(raw.panes) ? raw.panes.filter(isPane) : []
+    if (legacyPanes.length) {
+      const ai =
+        raw.activeIndex >= 0 && raw.activeIndex < legacyPanes.length ? raw.activeIndex : 0
+      return {
+        v: 1,
+        id: crypto.randomUUID(),
+        name: 'Default',
+        grid: raw.layout ?? '1',
+        activeIndex: ai,
+        panes: legacyPanes,
+        updatedAt: new Date().toISOString(),
+      }
+    }
+  } catch {
+    /* fall through to a fresh default */
+  }
+  return {
+    v: 1,
+    id: crypto.randomUUID(),
+    name: 'Default',
+    grid: '1',
+    activeIndex: 0,
+    panes: [makePane(fallbackSymbol, fallbackVenue)],
+    updatedAt: new Date().toISOString(),
+  }
+}

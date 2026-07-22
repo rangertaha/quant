@@ -39,7 +39,9 @@ function valueAt(points: LinePoint[], time?: number): number | undefined {
 // the prior close (colored), and volume — then each active indicator's value at
 // the same bar. Rows are a label on the left, a right-aligned mono value.
 export function DataWindowPanel({ symbol, timeframe, data, hover, indicators }: Props) {
-  const bars = data?.bars ?? []
+  // Stable identity when data is absent — a fresh [] every render would defeat
+  // the indicator-rows memo below (and tripped the exhaustive-deps lint).
+  const bars = useMemo(() => data?.bars ?? [], [data])
   const last = bars[bars.length - 1]
   // The bar we report on: the hovered one, else the latest. `show` carries its
   // OHLCV; `idx` locates it in `bars` so we can reach the prior bar for change.

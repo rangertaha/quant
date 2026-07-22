@@ -67,6 +67,9 @@ interface Props {
   /** Identity of the current series (venue:symbol:timeframe). The view is
    * auto-fit only when this changes — not on every data refresh. */
   seriesKey: string
+  /** Filled with a snapshot function compositing the chart + drawings overlay
+   * into one canvas (F1 screenshot export). Null while unmounted. */
+  screenshotRef?: React.MutableRefObject<(() => HTMLCanvasElement | null) | null>
 }
 
 // A hex color with an alpha suffix, for translucent fills/volume bars.
@@ -89,6 +92,7 @@ export function Chart({
   onCreateAlert,
   goToTime,
   seriesKey,
+  screenshotRef,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   // The series this chart last auto-fit to. The view is fit only when the series
@@ -101,6 +105,9 @@ export function Chart({
     null,
   )
   const volumeRef = useRef<ISeriesApi<'Histogram'> | null>(null)
+  // The main series' last-set data — the logical index space for goToTime on
+  // synthetic-time chart types (bricks/lines, not raw bars).
+  const mainDataRef = useRef<{ time: number }[]>([])
   // Every indicator series (overlay or lower-pane), rebuilt from the registry.
   // Composite indicators contribute several series (lines + histograms).
   const indicatorSeriesRef = useRef<ISeriesApi<'Line' | 'Histogram'>[]>([])
@@ -108,6 +115,8 @@ export function Chart({
   // Latest props for imperative subscriptions/handlers, without re-subscribing.
   const toolRef = useRef(tool)
   toolRef.current = tool
+  const chartTypeRef = useRef(chartType)
+  chartTypeRef.current = chartType
   const barsRef = useRef(bars)
   barsRef.current = bars
   const paletteRef = useRef(palette)
@@ -244,9 +253,15 @@ export function Chart({
     const vp = buildViewport()
     if (!overlay || !ctx || !vp) return
     ctx.clearRect(0, 0, vp.width, vp.height)
+    // Synthetic-time types: the viewport's time↔logical mapping is keyed to
+    // raw bars, but the axis is brick/line positions — every drawing would
+    // render (and hit-test) at the wrong x. Suppressed until the synthetic
+    // index axis lands; the hint chip in the JSX says so.
+    if (chartTypeById(chartTypeRef.current).syntheticTime) return
     if (togglesRef.current.hidden) return
     const edit = editRef.current
     for (const d of drawingsRef.current) {
+      if (d.hidden) continue
       // While dragging, draw the live preview in place of the committed drawing.
       const shown = edit && edit.preview && edit.id === d.id ? edit.preview : d
       renderDrawing(ctx, shown, vp, shown.id === selectedRef.current)
@@ -285,8 +300,25 @@ export function Chart({
     })
     chartRef.current = chart
 
-    const findBar = (t: unknown): Bar | undefined =>
-      typeof t === 'number' ? barsRef.current.find((b) => b.time === t) : undefined
+    // Exact match for time-true types; for synthetic-time types (Renko's
+    // nudged brick times match no raw bar) fall back to the latest bar at or
+    // before the hovered time, so the Data Window shows the completing bar
+    // instead of going blank.
+    const findBar = (t: unknown): Bar | undefined => {
+      if (typeof t !== 'number') return undefined
+      const bs = barsRef.current
+      const exact = bs.find((b) => b.time === t)
+      if (exact || !chartTypeById(chartTypeRef.current).syntheticTime) return exact
+      let lo = 0
+      let hi = bs.length - 1
+      if (hi < 0 || bs[0].time > t) return undefined
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1
+        if (bs[mid].time <= t) lo = mid
+        else hi = mid - 1
+      }
+      return bs[lo]
+    }
 
     chart.subscribeCrosshairMove((param: MouseEventParams) => {
       if (!onCrosshair) return
@@ -352,6 +384,9 @@ export function Chart({
     }
 
     const onDown = (e: MouseEvent) => {
+      // No drawing on synthetic-time types — anchors would capture wrong times
+      // (see redraw's guard); the hint chip explains the suppression.
+      if (chartTypeById(chartTypeRef.current).syntheticTime) return
       const t = toolRef.current
       const kind = kindFor(t)
       if (!kind) return
@@ -442,7 +477,9 @@ export function Chart({
 
     const onDown = (e: MouseEvent) => {
       // Only when a cursor tool is active (not while placing a new drawing), and
-      // never when drawings are locked or hidden.
+      // never when drawings are locked or hidden — or on synthetic-time types,
+      // where drawings are suppressed entirely (hit-tests would be offset).
+      if (chartTypeById(chartTypeRef.current).syntheticTime) return
       if (anchorsFor(toolRef.current) > 0 || togglesRef.current.locked || togglesRef.current.hidden)
         return
       if (e.button !== 0) return
@@ -689,16 +726,47 @@ export function Chart({
     }
   }, [settings, chartType])
 
-  // Go-to-date: center the chart on the bar nearest the requested time.
+  // Snapshot: expose a composite of the chart render + the drawings overlay.
+  // Both canvases are device-pixel sized against the same container, so the
+  // overlay maps onto the screenshot 1:1 (stretched defensively to its dims).
+  useEffect(() => {
+    if (!screenshotRef) return
+    screenshotRef.current = () => {
+      const chart = chartRef.current
+      if (!chart) return null
+      const shot = chart.takeScreenshot()
+      const overlay = overlayRef.current
+      if (!overlay || overlay.width === 0) return shot
+      const out = document.createElement('canvas')
+      out.width = shot.width
+      out.height = shot.height
+      const ctx = out.getContext('2d')
+      if (!ctx) return shot
+      ctx.drawImage(shot, 0, 0)
+      ctx.drawImage(overlay, 0, 0, out.width, out.height)
+      return out
+    }
+    return () => {
+      screenshotRef.current = null
+    }
+  }, [screenshotRef])
+
+  // Go-to-date: center the chart on the point nearest the requested time.
+  // The logical index space is the MAIN SERIES' data — for synthetic-time
+  // types (Renko/Line Break) that is bricks/lines, not raw bars, so the
+  // search runs over what the series actually shows (searching raw bars gave
+  // a raw-bar index applied as a brick index: wrong region or blank view).
   useEffect(() => {
     const chart = chartRef.current
     if (!chart || goToTime == null) return
-    const bs = barsRef.current
-    if (bs.length < 2) return
+    const pts = chartTypeById(chartTypeRef.current).syntheticTime
+      ? mainDataRef.current
+      : barsRef.current
+    if (pts.length < 2) return
     let idx = 0
     let best = Infinity
-    for (let i = 0; i < bs.length; i++) {
-      const d = Math.abs(bs[i].time - goToTime)
+    for (let i = 0; i < pts.length; i++) {
+      const d = Math.abs(pts[i].time - goToTime)
       if (d < best) {
         best = d
         idx = i
@@ -730,16 +798,27 @@ export function Chart({
     // Main series — the registry owns each type's data mapping (OHLC passthrough,
     // close-only value, or the Heikin Ashi transform) and any post-set tuning.
     const def = chartTypeById(chartType)
+    // seriesKey identifies this venue:symbol:timeframe, so synthetic-time types
+    // (Renko) can freeze per-series parameters like the box across polls.
+    const data = def.toData(bars, seriesKey)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    main.setData(def.toData(bars) as any)
+    main.setData(data as any)
     def.onData?.(main, bars)
+    mainDataRef.current = data as { time: number }[]
+
+    // Price-derived types (Renko / Line Break) put the main series on
+    // synthetic/sparse times. Any other series added at raw bar times would
+    // land at different x-positions AND distort the shared axis's logical
+    // space — so volume and indicators are suppressed until the synthetic
+    // index axis lands (see chartTypeRegistry's caveat + the F6 plan).
+    const synthetic = def.syntheticTime === true
 
     // Volume.
     if (volumeRef.current) {
       chart.removeSeries(volumeRef.current)
       volumeRef.current = null
     }
-    if (indicators.showVolume) {
+    if (indicators.showVolume && !synthetic) {
       const vol = chart.addSeries(HistogramSeries, {
         priceFormat: { type: 'volume' },
         priceScaleId: '',
@@ -764,6 +843,8 @@ export function Chart({
     indicatorSeriesRef.current = []
     let lowerPane = 0
     for (const item of indicators.items) {
+      if (synthetic) break // suppressed on synthetic-time types (see above)
+      if (item.hidden) continue
       const iDef = indicatorById(item.defId)
       if (!iDef) continue
       const paneIndex = iDef.pane === 'lower' ? ++lowerPane : 0
@@ -816,9 +897,15 @@ export function Chart({
   }
 
   const menuCtx = ctxMenu ? menuContext() : null
+  const synthetic = chartTypeById(chartType).syntheticTime === true
   return (
     <div ref={containerRef} className="chart-canvas" onContextMenu={onContextMenu}>
       <canvas ref={overlayRef} className="draw-overlay" />
+      {synthetic && (
+        <div className="synthetic-hint" title="Renko / Line Break re-time the x-axis, so bar-anchored overlays would render at wrong positions. A synthetic index axis is planned (F6).">
+          price-derived chart — drawings, volume &amp; indicators hidden
+        </div>
+      )}
       {ctxMenu && menuCtx && (
         <ChartContextMenu
           x={ctxMenu.x}

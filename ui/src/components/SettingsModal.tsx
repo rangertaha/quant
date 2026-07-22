@@ -5,17 +5,34 @@ import type { ThemeControls } from '../lib/useTheme'
 import { SecretsPanel } from './SecretsPanel'
 import { PluginsPanel } from './PluginsPanel'
 import { AppearancePanel } from './AppearancePanel'
+import { AboutPanel } from './AboutPanel'
 
 interface Props {
   connection: Connection
   onSave: (c: Connection) => void
   theme: ThemeControls
   onClose: () => void
+  /** Verified auth state from the AuthProvider, shown beside the form. */
+  authStatus: 'unauthenticated' | 'checking' | 'authenticated' | 'error'
+  authError: string | null
+  /** Drop the token (public-data mode). */
+  onLogout: () => void
+  /** Reset the connection to defaults. */
+  onReset: () => void
 }
 
-type Tab = 'connection' | 'appearance' | 'plugins' | 'secrets'
+type Tab = 'connection' | 'appearance' | 'plugins' | 'secrets' | 'about'
 
-export function SettingsModal({ connection, onSave, theme, onClose }: Props) {
+export function SettingsModal({
+  connection,
+  onSave,
+  theme,
+  onClose,
+  authStatus,
+  authError,
+  onLogout,
+  onReset,
+}: Props) {
   const [tab, setTab] = useState<Tab>('connection')
   const [draft, setDraft] = useState<Connection>(connection)
   const [testMsg, setTestMsg] = useState<string>()
@@ -29,11 +46,24 @@ export function SettingsModal({ connection, onSave, theme, onClose }: Props) {
     [draft.baseUrl, draft.token],
   )
 
+  // Test both layers: server reachability (public /health) and — when a token
+  // is entered — token validity against the cheapest authed route. A green
+  // "Connected" from /health alone was misleading next to a token field: a
+  // wrong token still tested green.
   const test = async () => {
     setTestMsg('Testing…')
     try {
       const ok = await client.health()
-      setTestMsg(`Connected: ${ok}`)
+      if (!draft.token) {
+        setTestMsg(`Server ok: ${ok} — no token entered (public data only)`)
+        return
+      }
+      try {
+        await client.account()
+        setTestMsg(`Server ok: ${ok} — token accepted`)
+      } catch (e) {
+        setTestMsg(`Server ok: ${ok} — token REJECTED: ${String(e)}`)
+      }
     } catch (e) {
       setTestMsg(String(e))
     }
@@ -50,7 +80,7 @@ export function SettingsModal({ connection, onSave, theme, onClose }: Props) {
         </div>
 
         <div className="tabs">
-          {(['connection', 'appearance', 'plugins', 'secrets'] as Tab[]).map((t) => (
+          {(['connection', 'appearance', 'plugins', 'secrets', 'about'] as Tab[]).map((t) => (
             <button key={t} className={`tab ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}>
               {t[0].toUpperCase() + t.slice(1)}
             </button>
@@ -81,9 +111,42 @@ export function SettingsModal({ connection, onSave, theme, onClose }: Props) {
                   onChange={(e) => setDraft({ ...draft, token: e.target.value })}
                 />
               </label>
+              <div className="conn-auth-status">
+                {authStatus === 'authenticated' && <span className="auth-ok">● Signed in — token verified</span>}
+                {authStatus === 'checking' && <span className="auth-checking">● Verifying token…</span>}
+                {authStatus === 'unauthenticated' && (
+                  <span className="auth-none">○ No token — public market data only</span>
+                )}
+                {authStatus === 'error' && (
+                  <span className="auth-err" title={authError ?? undefined}>
+                    ● Token rejected{authError ? ` — ${authError}` : ''}
+                  </span>
+                )}
+              </div>
               <div className="conn-actions">
                 <button className="btn" onClick={test}>
                   Test connection
+                </button>
+                <button
+                  className="btn"
+                  disabled={!connection.token}
+                  title="Drop the token and continue with public data"
+                  onClick={() => {
+                    onLogout()
+                    setDraft((d) => ({ ...d, token: '' }))
+                  }}
+                >
+                  Log out
+                </button>
+                <button
+                  className="btn"
+                  title="Reset server URL and token to defaults"
+                  onClick={() => {
+                    onReset()
+                    onClose()
+                  }}
+                >
+                  Reset
                 </button>
                 <button
                   className="btn primary"
@@ -92,7 +155,7 @@ export function SettingsModal({ connection, onSave, theme, onClose }: Props) {
                     onClose()
                   }}
                 >
-                  Save
+                  Save &amp; sign in
                 </button>
               </div>
               {testMsg && <div className="test-msg">{testMsg}</div>}
@@ -102,6 +165,7 @@ export function SettingsModal({ connection, onSave, theme, onClose }: Props) {
           {tab === 'appearance' && <AppearancePanel theme={theme} />}
           {tab === 'plugins' && <PluginsPanel client={client} />}
           {tab === 'secrets' && <SecretsPanel client={client} />}
+          {tab === 'about' && <AboutPanel />}
         </div>
       </div>
     </div>
