@@ -15,11 +15,14 @@
 //! `NotificationBus` (a [`LogNotifier`] always, plus a [`WebhookNotifier`] when
 //! `QUANT_NOTIFIER_WEBHOOK` holds a POST URL), spawns its worker, and attaches
 //! it to the supervisor via `Supervisor::set_notifier`. Every gate rejection is
-//! then pushed onto the bus, which routes by severity — a routine Warn reject is
-//! dropped below an `error` threshold while a `RISK.DAILY_LOSS_HALT` (Critical)
-//! reaches the webhook. Off by default (`None` sink = no-op). Instantiating a
-//! notifier from `PluginKind::Notifier` config (rather than the env var) remains
-//! a follow-up.
+//! pushed onto the bus, and the account halts that arise off the gate path
+//! (`RISK.UNVALUABLE_MARK`) via `Supervisor::alert`. The bus routes by severity:
+//! every gate reject is Error or Critical, so at the default `critical` threshold
+//! only the halts (`DAILY_LOSS_HALT`, `KILL_SWITCH`, `UNVALUABLE_MARK`) page while
+//! routine Error rejects (rate limit, concentration) stay quiet unless the
+//! threshold is lowered to `error`. Off by default (`None` sink = no-op).
+//! Instantiating a notifier from `PluginKind::Notifier` config (rather than the
+//! env var) remains a follow-up.
 
 pub mod webhook;
 

@@ -162,6 +162,17 @@ impl Supervisor {
         self.notifier = Some(bus);
     }
 
+    /// Push a status-code alert onto the notifier bus, if one is attached
+    /// (a no-op otherwise). For halts that arise OUTSIDE the gate-reject path —
+    /// e.g. an unvaluable mark engaging the kill switch — which would otherwise
+    /// never reach the bus even though `severity_of` marks them Critical. The
+    /// bus filters by severity; `notify` is non-blocking.
+    pub fn alert(&self, code: &'static str, body: impl Into<String>) {
+        if let Some(bus) = &self.notifier {
+            bus.notify(Notification::new(code, "risk halt", body, Utc::now()));
+        }
+    }
+
     pub fn add(&mut self, bot: BotHandle, sleeve: Decimal) -> Result<()> {
         // Reject a duplicate name HERE, where the collision is visible. The
         // allocator is a map keyed by name, so a second bot would silently
@@ -550,10 +561,13 @@ impl Supervisor {
                 }
                 Verdict::Reject(code) => {
                     // Route the rejection to the alert bus (if configured). The
-                    // bus filters by severity, so a routine Warn reject is
-                    // dropped while a Critical halt reaches a webhook; `notify`
-                    // is non-blocking. The alert timestamp is wall-clock (an
-                    // advisory side-effect, not part of the decision trace).
+                    // bus filters by severity: every reject is Error or Critical,
+                    // so at the default `critical` threshold only the halts
+                    // (`KILL_SWITCH`, `DAILY_LOSS_HALT`) page while a routine
+                    // Error reject (rate limit, concentration) is dropped —
+                    // lower the threshold to `error` to alert on those too.
+                    // `notify` is non-blocking; the alert timestamp is wall-clock
+                    // (an advisory side-effect, not part of the decision trace).
                     if let Some(bus) = &self.notifier {
                         bus.notify(Notification::new(
                             code,
@@ -1140,6 +1154,52 @@ mod tests {
             .expect("the notifier is reached within the timeout")
             .expect("a code was forwarded");
         assert_eq!(code, "RISK.KILL_SWITCH");
+    }
+
+    /// **`alert()` pushes an off-gate-path halt to the notifier.** The
+    /// UNVALUABLE_MARK halt arises in the runner, not the gate, so it reaches the
+    /// bus via `alert` rather than a `Verdict::Reject`.
+    #[tokio::test]
+    async fn alert_pushes_an_off_gate_path_halt_to_the_notifier() {
+        use crate::core::status::Severity;
+        use crate::plugins::egress::notifier::{Notification, NotificationBus, Notifier};
+        use std::time::Duration;
+
+        struct Forwarding(tokio::sync::mpsc::UnboundedSender<String>);
+        #[async_trait::async_trait]
+        impl Notifier for Forwarding {
+            fn name(&self) -> &str {
+                "test-forwarding"
+            }
+            fn threshold(&self) -> Severity {
+                Severity::Info
+            }
+            async fn send(&self, n: &Notification) -> Result<()> {
+                let _ = self.0.send(n.code.clone());
+                Ok(())
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (bus, worker) = NotificationBus::new(vec![Box::new(Forwarding(tx))], 16);
+        tokio::spawn(worker);
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.set_notifier(bus);
+
+        sup.alert("RISK.UNVALUABLE_MARK", "cannot value the account");
+
+        let code = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("reached in time")
+            .expect("a code");
+        assert_eq!(code, "RISK.UNVALUABLE_MARK");
+    }
+
+    /// `alert()` with no notifier attached is a no-op (does not panic).
+    #[test]
+    fn alert_without_a_notifier_is_a_noop() {
+        let sup = Supervisor::new(dec!(100000));
+        sup.alert("RISK.UNVALUABLE_MARK", "no sink");
     }
 
     /// With no notifier attached (the default), a rejection still records on the

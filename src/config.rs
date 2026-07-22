@@ -70,6 +70,12 @@ pub struct ObservabilityConfig {
 /// notification bus — a log notifier always, plus a webhook notifier when the
 /// `QUANT_NOTIFIER_WEBHOOK` env var holds a POST URL (read by name, never stored
 /// in this file, so a Slack/Discord webhook token stays out of `config.toml`).
+///
+/// The default threshold is `critical`: every gate rejection is at least
+/// `Error` severity (a routine `RISK.RATE_LIMIT` or `RISK.GLOBAL_CONCENTRATION`
+/// included), so an `error` default would page on ordinary throttling — an alert
+/// storm. `critical` pages only the account-level halts (`DAILY_LOSS_HALT`,
+/// `KILL_SWITCH`, `UNVALUABLE_MARK`); lower it to `error` for verbose alerting.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NotifierConfig {
@@ -79,12 +85,9 @@ pub struct NotifierConfig {
 
 impl Default for NotifierConfig {
     fn default() -> Self {
-        // `error` so the routine Warn-level reject reasons (a bot hitting its own
-        // limit) stay quiet and only the ones worth a human — the Critical halts
-        // and any Error-level condition — page.
         NotifierConfig {
             enabled: false,
-            threshold: "error".into(),
+            threshold: "critical".into(),
         }
     }
 }
