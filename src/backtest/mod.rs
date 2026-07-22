@@ -31,25 +31,27 @@ pub struct BacktestConfig {
     pub limits: GateLimits,
 }
 
-/// Validate a user-supplied `--cash` / `"cash"` amount into an exact starting
-/// balance, shared by the CLI (`quant backtest`) and the HTTP compute job
-/// (`POST /jobs {"type":"backtest"}`) so the two surfaces reject the same
-/// inputs — the CLI-parity invariant.
+/// Validate a user-supplied starting balance (`--cash`, `"cash"`, `--equity`)
+/// into an exact positive `Decimal`. `label` names the offending input in the
+/// error. Shared by the CLI backtest, the HTTP compute job, and `quant serve`
+/// so every starting-balance path rejects the same inputs.
 ///
 /// A present-but-bad value must be a NAMED error, not a silent default: a
-/// non-finite or out-of-`Decimal`-range value would otherwise fall back to the
-/// 10,000 default *invisibly* (10,000 is also the no-arg default), and a
+/// non-finite or out-of-`Decimal`-range value would otherwise fall back to a
+/// default *invisibly* (the default is also the no-arg value), and a
 /// non-positive value — including a tiny positive f64 that rounds to `Decimal`
-/// zero (~≤1e-29) — would feed the engine an unusable balance.
-pub fn validate_cash(cash: f64) -> Result<Decimal> {
-    if !cash.is_finite() || cash <= 0.0 {
+/// zero (~≤1e-29) — would feed the engine an unusable balance. For `serve` a
+/// non-positive equity is worse than unusable: the daily-loss and concentration
+/// checks short-circuit to `Allow` at `equity <= 0`, silently disabling them.
+pub fn validate_starting_balance(amount: f64, label: &str) -> Result<Decimal> {
+    if !amount.is_finite() || amount <= 0.0 {
         return Err(Error::Other(anyhow::anyhow!(
-            "cash must be a positive, finite amount (got {cash})"
+            "{label} must be a positive, finite amount (got {amount})"
         )));
     }
-    let dec = Decimal::try_from(cash).map_err(|_| {
+    let dec = Decimal::try_from(amount).map_err(|_| {
         Error::Other(anyhow::anyhow!(
-            "cash {cash} is out of range for exact decimal arithmetic"
+            "{label} {amount} is out of range for exact decimal arithmetic"
         ))
     })?;
     // A positive f64 can round to Decimal zero (~≤1e-29); reject it — the f64
@@ -57,10 +59,16 @@ pub fn validate_cash(cash: f64) -> Result<Decimal> {
     // function exists to keep out of the engine.
     if dec.is_zero() {
         return Err(Error::Other(anyhow::anyhow!(
-            "cash {cash} rounds to zero at Decimal precision — too small to trade"
+            "{label} {amount} rounds to zero at Decimal precision — too small to trade"
         )));
     }
     Ok(dec)
+}
+
+/// The backtest starting-cash validator — [`validate_starting_balance`] labelled
+/// `"cash"`, shared by `quant backtest` and the HTTP compute job.
+pub fn validate_cash(cash: f64) -> Result<Decimal> {
+    validate_starting_balance(cash, "cash")
 }
 
 impl Default for BacktestConfig {
@@ -279,6 +287,20 @@ mod tests {
             assert!(err.contains("cash"), "names cash for {bad}: {err}");
         }
         assert!(validate_cash(1e-29).is_err(), "rounds-to-zero is rejected");
+    }
+
+    #[test]
+    fn validate_starting_balance_names_the_offending_input() {
+        // The shared validator labels the error so `serve --equity` and
+        // `backtest --cash` each name their own input.
+        let err = validate_starting_balance(-1.0, "--equity")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--equity"), "labelled: {err}");
+        assert_eq!(
+            validate_starting_balance(100_000.0, "--equity").unwrap(),
+            dec!(100000)
+        );
     }
 
     /// Bars where open != close, so a test CAN distinguish filling at the next

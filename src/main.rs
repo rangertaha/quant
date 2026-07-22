@@ -925,7 +925,13 @@ async fn serve(
             generated
         });
 
-    let mut sup = Supervisor::new(Decimal::try_from(equity).unwrap_or(Decimal::from(100_000)));
+    // Validate the starting equity like backtest --cash: a non-positive or
+    // out-of-range --equity must be a named error, never a silent 100,000
+    // default. A non-positive equity is worse than unusable here — the
+    // daily-loss and concentration checks short-circuit to Allow at equity <= 0
+    // (risk/checks.rs), silently disabling them for the whole live session.
+    let sup_equity = quant::backtest::validate_starting_balance(equity, "--equity")?;
+    let mut sup = Supervisor::new(sup_equity);
     for spec in bots {
         let parsed = parse_bot_spec(spec)?;
         let source = std::fs::read_to_string(&parsed.path)?;
