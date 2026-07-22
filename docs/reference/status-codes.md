@@ -205,6 +205,8 @@ straight through to the allocator.
 | `JOB.PARTIAL_RANGE` | no | Completed, but venue had no data for part of the range |
 | `JOB.NO_DATA` | no | Requested range returned nothing |
 | `JOB.INSUFFICIENT_HISTORY` | no | Backtest requested beyond available data |
+| `JOB.NOT_FOUND` | no | `GET /jobs/:id` for an unknown job id |
+| `JOB.PANIC` | no | The job task panicked; caught and recorded as `FAILED` rather than stranding it `RUNNING` |
 
 ### `VENUE.*` — external
 
@@ -237,6 +239,7 @@ silently dropped order is indistinguishable from a bot that chose not to trade.
 | `DATA.PARITY_DIVERGENCE` | Replay produced a different target sequence than the live run |
 | `DATA.SNAPSHOT_MISMATCH` | Snapshot disagrees with replay-from-genesis — **Critical**, blocks truncation |
 | `DATA.SCHEMA_MISMATCH` | A stored parquet (catalogue bars or signals) has an unexpected schema — a truncated, foreign, or version-mismatched file in the directory. Surfaces in the message; its machine code is `INTERNAL.UNEXPECTED` (an `anyhow`-wrapped read error) |
+| `DATA.PRECISION_LOSS` | A stored value needs more than `f64`'s ~15 significant digits — the write path refuses it rather than silently rounding (see the Decimal128 migration) |
 
 ### `COMPARE.*` — `quant compare` gates
 
@@ -258,6 +261,7 @@ exit non-zero so a promotion script stops on them.
 | `COMMAND.INVALID_STATE` | e.g. resume on a `FAILED` bot |
 | `COMMAND.NOT_ACCEPTED` | Script declares no matching `on_command` |
 | `COMMAND.DUPLICATE` | Idempotency key already applied |
+| `COMMAND.IDEMPOTENCY_KEY_REUSED` | The same idempotency key was reused for a *different* command — a `409`, so a new command is never silently no-op'd by replaying the original |
 
 ### `SECRET.*`
 
@@ -317,6 +321,30 @@ candidate for a named code.
 |---|---|
 | `INTERNAL.IO` | An I/O error (missing file, permission, disk) with no domain code |
 | `INTERNAL.UNEXPECTED` | Any other unclassified error (`anyhow`-wrapped) |
+
+### `RUN.*` — run-artifact reads
+
+| Code | Meaning |
+|---|---|
+| `RUN.NOT_FOUND` | `GET /runs/:id` (or `quant run show`) for an unknown run id |
+
+### `AUTH.*` — control-plane authentication
+
+| Code | Meaning |
+|---|---|
+| `AUTH.INVALID_TOKEN` | Missing or invalid bearer token on a protected route (`401`) |
+
+### `STORE.*` — event store
+
+| Code | Meaning |
+|---|---|
+| `STORE.CORRUPT_PAYLOAD` | A persisted event's JSON is unparseable — named with the sequence number (and field) so the bad record is locatable |
+
+### `STATE.*` — state backend
+
+| Code | Meaning |
+|---|---|
+| `STATE.BACKEND_UNAVAILABLE` | Config selects a state backend (e.g. postgres) the binary was built without — rebuild with the matching feature |
 
 ## Rejection payload
 

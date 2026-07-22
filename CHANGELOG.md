@@ -1,0 +1,76 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
+follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Changed
+
+- **Paper trading now fills at the just-closed bar's close**, matching the
+  live/server recorder, instead of deferring to the next bar's open. The backtest
+  deliberately keeps next-open fills (no look-ahead in historical replay); the
+  cross-mode difference is a documented, priced property (`quant compare` reports
+  it as slippage). See `docs/concepts/architecture/parity.md` § "Fill timing by
+  mode".
+- **Relicensed from `MIT OR Apache-2.0` to `GPL-3.0-or-later`.** Added the
+  `LICENSE` file and aligned `Cargo.toml`, `README`, and `CONTRIBUTING`.
+- The catch-all error code `INTERNAL` is now the format-consistent `INTERNAL.IO`
+  and `INTERNAL.UNEXPECTED`, and is documented in the status catalogue.
+
+### Added
+
+- **Bot-to-bot signals now work under `quant serve`.** The server registers each
+  bot's `publish` declarations and rejects a publish/subscribe cycle at boot —
+  previously the whole feature was silently inert (publications dropped,
+  subscriptions read `()`).
+- **Backfill resilience**: a missing range is fetched and persisted in chunks
+  with retry + capped backoff on rate limits, so an interrupted or throttled
+  backfill resumes instead of restarting from scratch.
+- Input validation on `POST /alerts` (positive/finite price, non-blank symbol →
+  `400 VALIDATION.BAD_ALERT`).
+
+### Fixed
+
+- **Risk gate** now enforces the `Reduce` verdict invariant: a malformed reduction
+  (≤ 0, or larger than the order) from a plugin check fails closed as
+  `RISK.INVALID_REDUCE` instead of executing an unexamined order.
+- **`--cash` / `--equity` / job `cash`** are validated (positive, finite,
+  in-range, non-rounds-to-zero) instead of silently defaulting; a bad `--equity`
+  previously ran a live session with the daily-loss and concentration checks
+  disabled (they short-circuit at `equity <= 0`).
+- **Alerts store**: concurrent create/delete no longer lose updates or write torn
+  JSON — mutations are serialized and writes are atomic (temp + fsync + rename).
+- **Signals store** (`batch_to_values`) no longer panics on a truncated, foreign,
+  or version-mismatched parquet; it returns `DATA.SCHEMA_MISMATCH`.
+- **Kraken L2 book** truncates each side to the subscribed depth, so levels pushed
+  out of the window cannot linger as a stale false top-of-book.
+- **Massive feed** surfaces a rejected/expired API key as a named
+  `VENUE.AUTH_FAILED` instead of an eternal silent reconnect.
+- **Webhook signals**: undrained channels are closed at startup when no bot is
+  present, so `POST /signals/:name` fails fast rather than accepting a channel's
+  worth of values into a void.
+- **UI indicators** `atr`, `adx`, and `ultimate` guard against a negative period
+  that previously threw during render and blanked the terminal.
+
+### Security
+
+- **Public read routes** `GET /bars` and `GET /indicators/{kind}` cap the returned
+  series at 50,000 points (default and maximum), closing a memory-exhaustion DoS;
+  internal `500` responses no longer echo backend error detail (e.g. object-store
+  bucket/key/path) to unauthenticated callers.
+- **`Symbol::new`** rejects path-traversal characters (`/`, `\`, `..`) since a
+  symbol is used verbatim as a storage path component (defense-in-depth).
+
+### Documentation
+
+- Corrected the plugin-secrets guarantee to describe what is actually enforced
+  (the `config` map blocks secrets; the `secrets` map holds reference names by
+  operator convention).
+- Status catalogue reconciled with the codes emitted in the source
+  (`RISK.INVALID_REDUCE`, `VALIDATION.BAD_ALERT`, `INTERNAL.*`,
+  `DATA.SCHEMA_MISMATCH`, and previously-undocumented `RUN.*`, `AUTH.*`,
+  `STORE.*`, `STATE.*` codes).
+- Fill-timing, config precedence, `parse_decimal` precision, and the OpenAPI
+  `limit` parameter documentation corrected to match the code.

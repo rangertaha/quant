@@ -223,6 +223,10 @@ worked end to end: `quant backtest` scored a sine wave while real candles sat
 unused in the database, and every strategy order bypassed the risk engine.
 `PLAN.md` has the full post-mortem.
 
+## Changelog
+
+Notable changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 GPL-3.0-or-later — see [LICENSE](LICENSE).
