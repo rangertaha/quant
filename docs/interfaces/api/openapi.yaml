@@ -53,6 +53,26 @@ paths:
             text/plain:
               schema: { type: string, example: ok }
 
+  /metrics:
+    get:
+      tags: [Health]
+      operationId: metrics
+      summary: >-
+        Prometheus text exposition of the money-path counters (orders
+        proposed/approved/rejected-by-code, fills). Authenticated — a scraper
+        sends the bearer via its authorization config. 404 when
+        [observability].metrics is disabled.
+      responses:
+        "200":
+          description: The metrics snapshot in Prometheus text format.
+          content:
+            text/plain:
+              schema: { type: string }
+        "404":
+          description: Metrics are disabled.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /events:
     get:
       tags: [Health]

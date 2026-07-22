@@ -49,8 +49,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6"
 # A lightweight metrics facade — counters are no-ops unless a recorder is
 # installed (only when [observability].metrics is enabled), so it is zero-cost
-# when off. No exporter is pulled in; that is a config-gated follow-up.
+# when off.
 metrics = "0.24"
+# The Prometheus recorder + text-format render handle, installed by `serve` only
+# when [observability].metrics is enabled. `default-features = false` drops the
+# built-in HTTP listener / push-gateway (which pull hyper) — the metrics are
+# served on the existing control-plane router instead.
+metrics-exporter-prometheus = { version = "0.16", default-features = false }
 
 # --- embedded scripting: sandboxed by default, operation limits built in ---
 rhai = { version = "1", features = ["sync", "no_custom_syntax"] }

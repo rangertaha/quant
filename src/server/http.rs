@@ -73,6 +73,10 @@ pub struct AppState {
     /// refetches without polling. A broadcast, so many dashboards can watch one
     /// session, and one with no subscribers simply drops the ping.
     pub events: tokio::sync::broadcast::Sender<String>,
+    /// Prometheus render handle, `Some` only when `[observability].metrics` is
+    /// enabled (the recorder is installed at `serve` startup). `GET /metrics`
+    /// renders it; `None` means metrics are off and that route is a `404`.
+    pub metrics: Option<metrics_exporter_prometheus::PrometheusHandle>,
 }
 
 type Shared = Arc<AppState>;
@@ -161,6 +165,10 @@ pub fn router(state: Shared) -> Router {
         .route("/plugins/{name}/config", put(put_plugin_config))
         .route("/alerts", post(create_alert))
         .route("/alerts/{id}", delete(remove_alert))
+        // Metrics reveal money-path activity (order/fill/reject counts), so the
+        // scrape endpoint is authenticated like every other operational read —
+        // a Prometheus scraper sends the bearer via its `authorization` config.
+        .route("/metrics", get(get_metrics))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     // Public reads: run artifacts, market data, the event stream, the API
@@ -417,6 +425,31 @@ async fn get_bars(
         "venue": venue.as_str(),
         "bars": candles,
     })))
+}
+
+/// `GET /metrics` — the Prometheus text exposition of the money-path counters.
+///
+/// Authenticated (in the protected subtree). `Some` handle only when
+/// `[observability].metrics` is enabled at `serve` startup; otherwise a `404`
+/// so a scraper learns metrics are off rather than silently getting nothing.
+async fn get_metrics(State(state): State<Shared>) -> Response {
+    match &state.metrics {
+        Some(handle) => (
+            StatusCode::OK,
+            // The Prometheus text exposition content type.
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; version=0.0.4",
+            )],
+            handle.render(),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "metrics are disabled — set [observability].metrics = true",
+        )
+            .into_response(),
+    }
 }
 
 /// `GET /quote/{symbol}` — the latest L1 quote cached for a symbol.
@@ -1410,6 +1443,7 @@ mod tests {
             config_dir: std::env::temp_dir(),
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
+            metrics: None,
         })
     }
 
@@ -1596,6 +1630,7 @@ mod tests {
             config_dir: dir.path().to_path_buf(),
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
+            metrics: None,
         });
 
         let submitted = submit_job(
@@ -1680,6 +1715,7 @@ mod tests {
             config_dir: std::env::temp_dir(),
             webhooks,
             events: tokio::sync::broadcast::channel(16).0,
+            metrics: None,
         });
         (s, drain)
     }
@@ -1750,6 +1786,7 @@ mod tests {
             config_dir: dir.to_path_buf(),
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
+            metrics: None,
         })
     }
 
@@ -1846,6 +1883,15 @@ mod tests {
         let bytes = to_bytes(miss.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"], "no quote for ETH-USD yet");
+    }
+
+    #[tokio::test]
+    async fn metrics_route_is_404_when_disabled() {
+        // `state()` builds AppState with `metrics: None` (metrics off), so the
+        // scrape endpoint reports 404 rather than an empty body — a scraper
+        // learns metrics are disabled.
+        let resp = get_metrics(State(state())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
@@ -2018,6 +2064,7 @@ mod tests {
             config_dir: config_dir.to_path_buf(),
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
+            metrics: None,
         })
     }
 

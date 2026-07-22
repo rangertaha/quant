@@ -1109,6 +1109,20 @@ async fn serve(
     let config = quant::config::Config::load(None, &config_dir)?;
     let storage = quant::data::Storage::from_config(&config.storage, &data_dir)?;
 
+    // Install the Prometheus recorder so the money-path counters (turned on in
+    // `main` when [observability].metrics is set) become scrapable at
+    // GET /metrics. Only `serve` does this — a one-shot CLI has nothing to
+    // scrape. `None` leaves that route a 404.
+    let metrics = if quant::observability::is_enabled() {
+        let handle = quant::observability::install_prometheus();
+        if handle.is_some() {
+            println!("  metrics · GET /metrics (Prometheus, authenticated)");
+        }
+        handle
+    } else {
+        None
+    };
+
     let state = Arc::new(AppState {
         supervisor: supervisor.clone(),
         secrets: Mutex::new(SecretStore::new()),
@@ -1124,6 +1138,7 @@ async fn serve(
         config_dir,
         webhooks,
         events: events_tx.clone(),
+        metrics,
     });
 
     // `serve` drives ONE live feed today. A fleet spanning multiple instruments

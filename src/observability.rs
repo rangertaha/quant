@@ -3,9 +3,11 @@
 //! Off by default and near-zero-cost when off: every helper early-returns after
 //! a single relaxed `AtomicBool` load (a cheap, inlined branch), and even when
 //! enabled `metrics::counter!` is a no-op unless a recorder is installed. `main`
-//! flips the flag when `[observability].metrics = true`; **no exporter is
-//! installed yet**, so the counters increment but nothing scrapes them until an
-//! exporter is wired — a deliberate follow-up.
+//! flips the flag when `[observability].metrics = true`, and `serve` then
+//! installs a Prometheus recorder ([`install_prometheus`]) and serves the
+//! snapshot at an authenticated `GET /metrics`. A one-shot CLI command enables
+//! the counters but installs no recorder (nothing to scrape a process that
+//! exits), so its counters stay no-ops — correct, not a gap.
 //!
 //! Counters (all monotonic):
 //! - `quant.orders.proposed` — orders entering the risk gate
@@ -29,6 +31,21 @@ pub fn set_enabled(on: bool) {
 #[inline]
 pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// Install the Prometheus recorder as the process-wide metrics recorder and
+/// return a handle that renders the current snapshot in the text exposition
+/// format (what `GET /metrics` returns).
+///
+/// Call ONCE, at `serve` startup, only when metrics are enabled: it sets the
+/// global recorder via the `metrics` facade, so a second call — or a call after
+/// any other recorder is installed — returns `None`. After it runs, the counters
+/// above flow into this recorder. No HTTP listener is spawned (the metrics ride
+/// the existing control-plane router), so nothing is bound here.
+pub fn install_prometheus() -> Option<metrics_exporter_prometheus::PrometheusHandle> {
+    metrics_exporter_prometheus::PrometheusBuilder::new()
+        .install_recorder()
+        .ok()
 }
 
 /// Count `n` orders entering the risk gate.
@@ -86,6 +103,21 @@ mod tests {
                 _ => None,
             })
             .sum()
+    }
+
+    /// The Prometheus recorder installs and its handle renders the text format.
+    /// This is the ONE test that installs the process-global recorder; it does
+    /// not touch the `ENABLED` flag, so it cannot race the gating test below.
+    #[test]
+    fn prometheus_recorder_installs_and_renders() {
+        let handle = install_prometheus().expect("first install succeeds");
+        // A fresh recorder renders an (empty) exposition without panicking; a
+        // second install fails because the global recorder is already set.
+        let _ = handle.render();
+        assert!(
+            install_prometheus().is_none(),
+            "the global recorder installs at most once"
+        );
     }
 
     /// The counters are OFF by default (nothing recorded), and when enabled they
