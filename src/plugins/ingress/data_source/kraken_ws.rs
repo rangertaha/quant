@@ -6,9 +6,10 @@
 //! `update`s.
 //!
 //! **Numbers, not strings.** Where the REST OHLC feed encodes prices as JSON
-//! strings, the v2 websocket sends `price`/`qty` as JSON *numbers*. They are
-//! still parsed straight through [`Decimal`] (never via `f64`) so no rounding
-//! touches the book.
+//! strings, the v2 websocket sends `price`/`qty` as JSON *numbers*. serde_json
+//! parses those through `f64` (no `arbitrary_precision`), so [`parse_decimal`]
+//! takes the shortest round-trip text — exact for the ≤15 significant digits
+//! Kraken carries; see that function for the precise contract.
 //!
 //! **`BASE/QUOTE`, remapped.** v2 identifies a market as `XBT/USD`, so the engine
 //! `Symbol` (`BTC-USD`) is translated through the same base remap the REST
@@ -93,6 +94,14 @@ impl KrakenBook {
 
     /// Apply an `update`: set each level's resting size, or remove it when `qty`
     /// is 0. Only the named levels change; the rest of the book is untouched.
+    ///
+    /// Then truncate each side back to [`DEPTH`]. Kraken's v2 `book` channel
+    /// maintains a fixed-depth book: when a new level enters the top-`DEPTH`
+    /// window it pushes the worst level *out*, and the venue does **not** send a
+    /// `qty:0` delete for that displaced level — the client must drop it. Without
+    /// this, displaced levels linger with stale sizes and can later resurface as
+    /// a false top-of-book after the real inside levels are cleared (and the map
+    /// grows unbounded over a long session).
     fn apply_update(
         &mut self,
         bids: &[(Decimal, Decimal)],
@@ -105,6 +114,10 @@ impl KrakenBook {
         for &(price, qty) in asks {
             set_level(&mut self.asks, price, qty);
         }
+        // Bids are best at the HIGHEST price, asks best at the LOWEST — keep the
+        // best `DEPTH` of each, discarding levels pushed out of the window.
+        truncate_worst(&mut self.bids, DEPTH as usize, Side::Bid);
+        truncate_worst(&mut self.asks, DEPTH as usize, Side::Ask);
         self.ts = ts;
     }
 
@@ -149,6 +162,30 @@ fn set_level(book: &mut BTreeMap<Decimal, Decimal>, price: Decimal, qty: Decimal
         book.insert(price, qty);
     } else {
         book.remove(&price);
+    }
+}
+
+/// Which side of the book, for choosing which end to keep on truncation.
+#[derive(Clone, Copy)]
+enum Side {
+    /// Best at the highest price — keep the top of the map.
+    Bid,
+    /// Best at the lowest price — keep the bottom of the map.
+    Ask,
+}
+
+/// Drop the levels a fixed-depth Kraken book pushed out of its top-`depth`
+/// window: for bids the lowest prices, for asks the highest. A no-op while the
+/// book is within depth.
+fn truncate_worst(book: &mut BTreeMap<Decimal, Decimal>, depth: usize, side: Side) {
+    while book.len() > depth {
+        let worst = match side {
+            // The lowest bid / the highest ask is the level furthest from the
+            // inside — the one displaced when a better level arrives.
+            Side::Bid => *book.keys().next().expect("len > depth >= 0"),
+            Side::Ask => *book.keys().next_back().expect("len > depth >= 0"),
+        };
+        book.remove(&worst);
     }
 }
 
@@ -276,15 +313,20 @@ fn parse_levels(v: Option<&serde_json::Value>) -> Vec<(Decimal, Decimal)> {
         .collect()
 }
 
-/// Kraken v2 sends prices/sizes as JSON **numbers**. Parse one straight through
-/// [`Decimal`] via its exact literal text (never `f64`), tolerating a
-/// string-encoded value as a fallback.
+/// Kraken v2 sends prices/sizes as JSON **numbers**. Parse one into a
+/// [`Decimal`] via its shortest round-trip text, tolerating a string-encoded
+/// value as a fallback.
 fn parse_decimal(v: &serde_json::Value) -> Option<Decimal> {
     if let Some(s) = v.as_str() {
         s.parse().ok()
     } else if v.is_number() {
-        // `to_string()` is the exact JSON literal (e.g. "50000.5"); parse it
-        // directly so no f64 rounding ever reaches the book.
+        // NOTE: serde_json (no `arbitrary_precision`) has already parsed a
+        // numeric literal into an f64, so `to_string()` is the shortest f64
+        // round-trip, not the original digits. That is exact for the ≤15
+        // significant digits Kraken prices/sizes carry, but is NOT byte-exact
+        // for a hypothetical higher-precision literal. String-encoded values
+        // (the fallback above) avoid the f64 entirely; enable
+        // `arbitrary_precision` if a venue ever needs exact numeric literals.
         v.to_string().parse().ok()
     } else {
         None
@@ -454,6 +496,79 @@ mod tests {
         assert_eq!(s.bids[0].price, Price(dec!(40000)));
         assert_eq!(s.asks.len(), 1);
         assert_eq!(s.asks[0].price, Price(dec!(40001)));
+    }
+
+    #[test]
+    fn an_update_truncates_each_side_to_the_subscribed_depth() {
+        // Kraken maintains a fixed-depth book and sends NO delete for a level
+        // pushed out of the window. Feed more than DEPTH levels per side via
+        // updates: the book must cap at DEPTH, keeping the best (highest bids,
+        // lowest asks) and dropping the displaced worst — not grow unbounded.
+        let mut b = KrakenBook::new(sym());
+        let n = DEPTH as usize + 10;
+        let bids: Vec<(Decimal, Decimal)> = (0..n)
+            .map(|i| (Decimal::from(50_000 + i as i64), Decimal::ONE))
+            .collect();
+        let asks: Vec<(Decimal, Decimal)> = (0..n)
+            .map(|i| (Decimal::from(60_000 + i as i64), Decimal::ONE))
+            .collect();
+        b.apply_update(&bids, &asks, Utc::now());
+
+        let s = b.snapshot();
+        assert_eq!(s.bids.len(), DEPTH as usize, "bids capped at depth");
+        assert_eq!(s.asks.len(), DEPTH as usize, "asks capped at depth");
+        // Best bid is the highest fed; the kept bids are the top DEPTH, so the
+        // lowest surviving bid is 50_000 + (n - DEPTH).
+        assert_eq!(s.bids[0].price, Price(Decimal::from(50_000 + n as i64 - 1)));
+        assert_eq!(
+            s.bids.last().unwrap().price,
+            Price(Decimal::from(50_000 + (n - DEPTH as usize) as i64)),
+            "lowest bids were displaced, not kept"
+        );
+        // Best ask is the lowest fed; the kept asks are the bottom DEPTH.
+        assert_eq!(s.asks[0].price, Price(Decimal::from(60_000)));
+        assert_eq!(
+            s.asks.last().unwrap().price,
+            Price(Decimal::from(60_000 + DEPTH as i64 - 1)),
+            "highest asks were displaced, not kept"
+        );
+    }
+
+    #[test]
+    fn a_displaced_level_cannot_resurface_as_a_false_top_of_book() {
+        // The corruption the truncation prevents: a level pushed out of the
+        // window must be GONE, not linger to become best-of-book after the real
+        // inside levels clear.
+        let mut b = KrakenBook::new(sym());
+        // Start with a full book of asks 60_000..60_000+DEPTH (best = 60_000).
+        let asks: Vec<(Decimal, Decimal)> = (0..DEPTH as usize)
+            .map(|i| (Decimal::from(60_000 + i as i64), Decimal::ONE))
+            .collect();
+        // One bid so a quote exists.
+        b.apply_update(&[(Decimal::from(59_000), Decimal::ONE)], &asks, Utc::now());
+        // A better ask arrives at 59_500, displacing the worst (60_000+DEPTH-1).
+        b.apply_update(&[], &[(Decimal::from(59_500), Decimal::ONE)], Utc::now());
+        // Now clear every ask at/under 60_000+something down to just the top.
+        // Remove the new best 59_500 and 60_000..: if the displaced level had
+        // lingered it would reappear as best ask.
+        let clears: Vec<(Decimal, Decimal)> =
+            std::iter::once((Decimal::from(59_500), Decimal::ZERO))
+                .chain(
+                    (0..DEPTH as usize - 1)
+                        .map(|i| (Decimal::from(60_000 + i as i64), Decimal::ZERO)),
+                )
+                .collect();
+        b.apply_update(&[], &clears, Utc::now());
+        // The only ask left is the last surviving in-window level; the displaced
+        // 60_000+DEPTH-1 must NOT be it.
+        let s = b.snapshot();
+        assert!(
+            s.asks
+                .iter()
+                .all(|l| l.price != Price(Decimal::from(60_000 + DEPTH as i64 - 1))),
+            "the displaced level must not have survived: {:?}",
+            s.asks
+        );
     }
 
     // -- pure: rejection paths ------------------------------------------------
