@@ -23,9 +23,13 @@ use surrealdb::Surreal;
 
 use crate::core::{Error, Result};
 use crate::server::plugins::{PluginConfig, PluginStore};
+use crate::store::secret_crypto::SecretCrypto;
 
 /// The table holding one override document per plugin, keyed by plugin name.
 const OVERRIDE_TABLE: &str = "plugin_override";
+
+/// The table holding one sealed secret per name.
+const SECRET_TABLE: &str = "secret";
 
 /// One stored override: the whole `PluginConfig` as a JSON string.
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,10 +37,23 @@ struct OverrideRecord {
     json: String,
 }
 
-/// Reads file defaults and SurrealDB overrides, and writes overrides.
+/// One sealed secret: the name plus the AEAD nonce and ciphertext (hex). The
+/// plaintext value is NEVER stored — see [`SecretCrypto`].
+#[derive(Debug, Serialize, Deserialize)]
+struct SecretRecord {
+    name: String,
+    nonce: String,
+    ct: String,
+}
+
+/// Reads file defaults and SurrealDB overrides, writes overrides, and seals /
+/// opens secrets at rest.
 pub struct ConfigStore {
     files: PluginStore,
     db: Surreal<Db>,
+    /// The encryption key for secrets, from `QUANT_MASTER_KEY`. `None` disables
+    /// secret storage (a missing key never falls back to plaintext).
+    crypto: Option<SecretCrypto>,
 }
 
 fn surreal_err(e: surrealdb::Error) -> Error {
@@ -63,6 +80,7 @@ impl ConfigStore {
         Ok(ConfigStore {
             files: PluginStore::new(config_dir),
             db,
+            crypto: SecretCrypto::from_env()?,
         })
     }
 
@@ -107,6 +125,78 @@ impl ConfigStore {
             .map_err(surreal_err)?;
         Ok(())
     }
+
+    /// The secret cipher, or a clear error when `QUANT_MASTER_KEY` is unset — the
+    /// store never falls back to plaintext.
+    fn crypto(&self) -> Result<&SecretCrypto> {
+        self.crypto.as_ref().ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "SECRET.NO_MASTER_KEY: set QUANT_MASTER_KEY (base64 of 32 bytes) to manage secrets"
+            ))
+        })
+    }
+
+    /// Whether secret storage is available (a master key is configured).
+    pub fn secrets_enabled(&self) -> bool {
+        self.crypto.is_some()
+    }
+
+    /// Seal `value` under `name` and store it. The plaintext never touches disk in
+    /// the clear (see [`SecretCrypto`]).
+    pub async fn set_secret(&self, name: &str, value: &str) -> Result<()> {
+        let (nonce, ct) = self.crypto()?.seal(name, value)?;
+        let rec = SecretRecord {
+            name: name.to_string(),
+            nonce,
+            ct,
+        };
+        let _: Option<SecretRecord> = self
+            .db
+            .upsert((SECRET_TABLE, name))
+            .content(rec)
+            .await
+            .map_err(surreal_err)?;
+        Ok(())
+    }
+
+    /// Open the secret named `name`, or `None` if it is not stored.
+    pub async fn get_secret(&self, name: &str) -> Result<Option<String>> {
+        let rec: Option<SecretRecord> = self
+            .db
+            .select((SECRET_TABLE, name))
+            .await
+            .map_err(surreal_err)?;
+        match rec {
+            Some(r) => Ok(Some(self.crypto()?.open(name, &r.nonce, &r.ct)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Remove a stored secret.
+    pub async fn remove_secret(&self, name: &str) -> Result<()> {
+        let _: Option<SecretRecord> = self
+            .db
+            .delete((SECRET_TABLE, name))
+            .await
+            .map_err(surreal_err)?;
+        Ok(())
+    }
+
+    /// The names of the stored secrets (no values), for listing.
+    pub async fn list_secret_names(&self) -> Result<Vec<String>> {
+        let recs: Vec<SecretRecord> = self.db.select(SECRET_TABLE).await.map_err(surreal_err)?;
+        Ok(recs.into_iter().map(|r| r.name).collect())
+    }
+
+    /// Every stored secret, decrypted, as `(name, value)` — for `serve` to seed
+    /// its in-memory `SecretStore` at startup. Requires the master key.
+    pub async fn load_all_secrets(&self) -> Result<Vec<(String, String)>> {
+        let recs: Vec<SecretRecord> = self.db.select(SECRET_TABLE).await.map_err(surreal_err)?;
+        let crypto = self.crypto()?;
+        recs.into_iter()
+            .map(|r| crypto.open(&r.name, &r.nonce, &r.ct).map(|v| (r.name, v)))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +212,8 @@ mod tests {
         ConfigStore {
             files: PluginStore::new(config_dir),
             db,
+            // A fixed test key (32 bytes of 0x07) — no real secret.
+            crypto: Some(SecretCrypto::new(&[7u8; 32]).unwrap()),
         }
     }
 
@@ -166,6 +258,32 @@ mod tests {
             !eff.plugin.enabled,
             "the override's enabled replaces the file's"
         );
+    }
+
+    #[tokio::test]
+    async fn a_secret_seals_at_rest_and_opens_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = mem_store(dir.path()).await;
+        assert!(store.get_secret("coinbase.key").await.unwrap().is_none());
+
+        store.set_secret("coinbase.key", "abc123").await.unwrap();
+        assert_eq!(
+            store.get_secret("coinbase.key").await.unwrap().as_deref(),
+            Some("abc123")
+        );
+
+        // Listing shows the name; loading all decrypts every value for serve.
+        assert_eq!(
+            store.list_secret_names().await.unwrap(),
+            vec!["coinbase.key"]
+        );
+        assert_eq!(
+            store.load_all_secrets().await.unwrap(),
+            vec![("coinbase.key".to_string(), "abc123".to_string())]
+        );
+
+        store.remove_secret("coinbase.key").await.unwrap();
+        assert!(store.get_secret("coinbase.key").await.unwrap().is_none());
     }
 
     #[tokio::test]

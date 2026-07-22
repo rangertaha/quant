@@ -24,6 +24,7 @@ pub mod overrides;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod projection;
+pub mod secret_crypto;
 pub mod sqlite;
 
 use std::path::Path;
