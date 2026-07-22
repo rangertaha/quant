@@ -4,7 +4,7 @@
 // output times strictly ascending, no NaN anywhere.
 
 import { describe, expect, it } from 'vitest'
-import { columnsData, highLowData, renkoData } from './chartTransforms'
+import { columnsData, highLowData, hollowData, renkoData } from './chartTransforms'
 import { heikinData } from './chartTypeRegistry'
 import type { Bar } from '../types'
 
@@ -93,6 +93,46 @@ describe('highLowData', () => {
 
   it('keeps times strictly ascending and NaN-free', () => {
     const out = highLowData(BARS, 'U', 'D')
+    expect(out).toHaveLength(BARS.length)
+    expectStrictlyAscending(times(out))
+    expectNoNaN(out)
+  })
+})
+
+describe('hollowData', () => {
+  // The shared BARS fixture happens to agree on same-bar vs prior-close
+  // direction for every bar, so it can't distinguish the fix (close-vs-
+  // PRIOR-close, TradingView's actual convention) from the naive same-bar
+  // close-vs-open lightweight-charts' own candlestick coloring would give.
+  // This fixture is built so they DIVERGE on two bars, on purpose:
+  //   t=100 o=18 h=21 l=17 c=20        (seed: c>=own close → up)
+  //   t=200 o=10 h=16 l=9  c=15        same-bar: 15>=10 → UP.
+  //                                    prior-close: 15<20 (prev c) → DOWN.
+  //   t=300 o=25 h=26 l=14 c=18        same-bar: 18<25 → DOWN.
+  //                                    prior-close: 18>=15 (prev c) → UP.
+  // A same-bar-based implementation would color bar t=200 hollow/up and
+  // bar t=300 filled/down — the exact opposite of the correct answer below.
+  const GAP_BARS: Bar[] = [
+    { time: 100, open: 18, high: 21, low: 17, close: 20, volume: 1 },
+    { time: 200, open: 10, high: 16, low: 9, close: 15, volume: 1 },
+    { time: 300, open: 25, high: 26, low: 14, close: 18, volume: 1 },
+  ]
+
+  it('colors by close-vs-PRIOR-close, not same-bar close-vs-open', () => {
+    const out = hollowData(GAP_BARS, 'U', 'D')
+    expect(out).toEqual([
+      { time: 100, open: 18, high: 21, low: 17, close: 20, color: 'rgba(0,0,0,0)', borderColor: 'U', wickColor: 'U' },
+      { time: 200, open: 10, high: 16, low: 9, close: 15, color: 'D', borderColor: 'D', wickColor: 'D' },
+      { time: 300, open: 25, high: 26, low: 14, close: 18, color: 'rgba(0,0,0,0)', borderColor: 'U', wickColor: 'U' },
+    ])
+  })
+
+  it('omits colors when up/down are not passed', () => {
+    expect(hollowData(GAP_BARS)[1]).toEqual({ time: 200, open: 10, high: 16, low: 9, close: 15 })
+  })
+
+  it('keeps times strictly ascending and NaN-free', () => {
+    const out = hollowData(BARS, 'U', 'D')
     expect(out).toHaveLength(BARS.length)
     expectStrictlyAscending(times(out))
     expectNoNaN(out)
