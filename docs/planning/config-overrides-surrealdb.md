@@ -63,10 +63,15 @@ Delete `POST /secrets` and `DELETE /secrets/{name}` (keep a value-less `GET
 docs. This is the irreversible API change — do it last, after the CLI path fully
 replaces it.
 
-## Risks / decisions to confirm
-- **Secrets in SurrealDB** need real at-rest protection; a gitignored file store
-  may be the safer v1. Confirm before stage 4.
-- Removing the HTTP secret API (stage 5) is a breaking change to any client that
-  set secrets over HTTP — confirm no deployment depends on it.
-- SurrealDB is a heavyweight dep; gating it behind a feature keeps the default
-  build lean.
+## Decisions (confirmed 2026-07-22)
+- **Secret store:** SurrealDB, at-rest — credentials live in SurrealDB with
+  at-rest protection (stage 4 must implement encryption-at-rest, not plaintext).
+- **Dependency:** SurrealDB is a DEFAULT dependency (always compiled in), not a
+  feature flag. Config still falls back to file-only when SurrealDB is unreachable
+  (loud log), so a missing server degrades rather than breaks.
+- **HTTP secret API:** remove `POST /secrets` + `DELETE /secrets/{name}` — do it
+  last (stage 5), once the form path fully replaces it.
+
+## Progress
+- Stage 0 (form UI/validation): DONE (commit e0a0636).
+- Stage 1 (ConfigSource seam, file-backed): in progress.

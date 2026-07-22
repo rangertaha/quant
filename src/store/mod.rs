@@ -20,6 +20,7 @@
 //! prior position against the venue. Both land when a real broker is registered.
 
 pub mod event_store;
+pub mod overrides;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod projection;

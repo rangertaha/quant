@@ -23,6 +23,14 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 # dyn-compatible, and the engine selects a data source by venue at runtime.
 async-trait = "0.1"
 
+# --- config-override + multi-model store ---
+# SurrealDB is the override layer for plugin config (defaults come from conf.d
+# files, overrides live here) and the at-rest store for secrets. Embedded via
+# the pure-Rust SurrealKV engine — no external server for the default deploy —
+# with the in-memory engine for tests. Also the planned home for entities /
+# relations / RAG (docs/planning/data-platform.md, surrealdb-plugin-store).
+surrealdb = { version = "2", features = ["kv-surrealkv", "kv-mem"] }
+
 # --- serialization ---
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
