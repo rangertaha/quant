@@ -594,7 +594,7 @@ fn json_err(e: serde_json::Error) -> Error {
 /// survive a power loss (without it the rename may not be durable, re-opening the
 /// "lists but cannot be opened" window the ordering exists to close). The temp
 /// file sits beside the target so the rename stays within one filesystem.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
     {

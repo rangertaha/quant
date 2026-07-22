@@ -3,7 +3,10 @@
 //! An alert is a standing rule — "notify me when SYMBOL trades above/below a
 //! price". This module is the *definition store*: create, list, and delete
 //! rules, persisted under `<data_dir>/alerts/alerts.json` and reloaded on every
-//! read, exactly as [`crate::server::runs::RunStore`] persists run artifacts.
+//! read. Writes are atomic (the same temp + fsync + rename discipline
+//! [`crate::server::runs::RunStore`] uses) and mutations are serialized by a
+//! process-wide lock, so concurrent handler calls cannot lose updates and a
+//! reader never sees torn JSON.
 //!
 //! NOTE: server-side *firing* — evaluating live quotes against these
 //! definitions and emitting a notification when one crosses — is out of scope
@@ -75,6 +78,24 @@ pub struct AlertStore {
     root: PathBuf,
 }
 
+/// Serializes every alert read-modify-write across the process.
+///
+/// The HTTP handlers construct a fresh `AlertStore` per request, so a lock on
+/// the instance would exclude nothing — two instances over the same file must
+/// still exclude each other, or two concurrent `POST /alerts` both read the
+/// same set and the last writer silently drops the other's alert. One store
+/// per process in practice, so a process-wide lock is coarse but correct.
+static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take the process-wide write lock, surviving a poisoned mutex — the lock
+/// guards no in-memory invariant (the file is the source of truth), so a
+/// panicked earlier holder must not wedge every later alert mutation.
+fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl AlertStore {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         AlertStore {
@@ -100,12 +121,14 @@ impl AlertStore {
         Ok(alerts)
     }
 
-    /// Persist the full set, creating the directory on first write.
+    /// Persist the full set, creating the directory on first write. Atomic
+    /// (temp + fsync + rename, as `RunStore` writes): a crash mid-write or a
+    /// concurrent `list()` sees the old complete file or the new one, never
+    /// torn JSON — a torn file would 500 every alert endpoint until repaired.
     fn save(&self, alerts: &[Alert]) -> Result<()> {
         fs::create_dir_all(&self.root)?;
         let bytes = serde_json::to_vec_pretty(alerts).map_err(json_err)?;
-        fs::write(self.file(), bytes)?;
-        Ok(())
+        crate::server::runs::write_atomic(&self.file(), &bytes)
     }
 
     /// Create and persist an alert, minting its id, `created_at`, and armed
@@ -120,6 +143,7 @@ impl AlertStore {
             active: true,
             created_at: Utc::now(),
         };
+        let _guard = write_lock();
         let mut alerts = self.list()?;
         alerts.push(alert.clone());
         self.save(&alerts)?;
@@ -129,6 +153,7 @@ impl AlertStore {
     /// Delete an alert by id; `true` if one was removed, `false` if the id was
     /// unknown (a delete is idempotent — deleting a gone alert is not an error).
     pub fn delete(&self, id: &str) -> Result<bool> {
+        let _guard = write_lock();
         let mut alerts = self.list()?;
         let before = alerts.len();
         alerts.retain(|a| a.id != id);
@@ -223,6 +248,37 @@ mod tests {
             })
             .unwrap();
         assert_eq!(created.message, None, "whitespace-only message is dropped");
+    }
+
+    #[test]
+    fn concurrent_creates_lose_nothing() {
+        // The handlers construct a fresh AlertStore per request and axum runs
+        // them concurrently — an unserialized read-modify-write here means two
+        // POSTs both read the same set and the last writer drops the other's
+        // alert. Distinct instances over one dir mirror that exactly; the
+        // process-wide write lock is what makes every create survive.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..4 {
+                        AlertStore::new(&path)
+                            .create(new_alert("BTC-USD", AlertOp::Above, (t * 4 + i) as f64))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(
+            AlertStore::new(&path).list().unwrap().len(),
+            32,
+            "every concurrent create must survive"
+        );
     }
 
     #[test]
