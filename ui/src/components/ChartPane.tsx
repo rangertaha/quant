@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { QuantClient } from '../lib/api'
 import { usePolling } from '../lib/usePolling'
 import type { PaneState } from '../lib/layouts'
@@ -44,6 +44,11 @@ export function ChartPane({
   onCreateAlert,
 }: Props) {
   const [hover, setHover] = useState<Crosshair>()
+  // Same fix as App.tsx's active-pane hover: `hover` only updates on an actual
+  // mouse move over this pane's chart, so an imported/switched layout doc or
+  // a pane-level symbol change (F5 groundwork) would otherwise leave the
+  // legend showing the OLD symbol's OHLC under the new symbol's name.
+  useEffect(() => setHover(undefined), [pane.symbol, pane.timeframe, pane.venue])
   const from = useMemo(() => rangeToFrom(pane.range), [pane.range])
   // `client` in the dep array forces an immediate re-poll when the connection
   // changes (App.tsx rebuilds `client` via useMemo on `connection`) — without

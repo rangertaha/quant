@@ -39,7 +39,18 @@ export function Tabs({ tabs, initial, className, active, onActive }: Props) {
           </button>
         ))}
       </div>
-      <div className="tab-content">{current?.content}</div>
+      <div className="tab-content">
+        {/* Every tab's content stays mounted, CSS-hidden when inactive —
+            switching away used to fully unmount it, silently discarding any
+            in-progress state a panel owned (an unsaved Rhai script edit, an
+            alert draft, an order-ticket qty/side) with no warning, since a
+            remount reloads from scratch. */}
+        {tabs.map((t) => (
+          <div key={t.key} className="tab-pane" hidden={t.key !== current?.key}>
+            {t.content}
+          </div>
+        ))}
+      </div>
     </div>
   )
 }
