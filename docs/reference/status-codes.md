@@ -177,10 +177,12 @@ verifies the mandatory set is non-empty.
 `RISK.UNVALUABLE_MARK` is raised when the account cannot be marked to market in
 its base currency — a held position's quote currency has no FX rate, so
 `Portfolio::equity_in` returns `None`. A mark you cannot value must not trade:
-the live loop engages the kill switch (halting opens, still allowing flattens)
-and CLI `paper` stops. Latent while every instrument is base-quoted (`*-USD`);
-it becomes reachable the moment a cross-currency instrument is deployed without
-a rate.
+the live loop engages the kill switch (halting opens, still allowing flattens,
+and pushing the alert onto the notifier) and CLI `paper` stops. The FX table is
+seeded with the USD-pegged stablecoins (`USDT`, `USDC` → USD 1:1), so every
+USD-denominated Coinbase product (`*-USD`, `*-USDT`, `*-USDC`) values without a
+rate feed; this fires only for a genuinely foreign quote (`EUR`, `GBP`, or a
+crypto quote like `ETH-BTC`) held without a rate.
 
 ### `SCRIPT.*` — bot runtime failure
 

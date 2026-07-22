@@ -371,12 +371,9 @@ async fn main() {
 
     if obs.metrics {
         quant::observability::set_enabled(true);
-        // The counters are incremented but no exporter is installed yet, so
-        // nothing is scraped until one lands — say so rather than imply metrics
-        // are being collected.
-        tracing::info!(
-            "observability: engine metrics counters enabled (no exporter installed yet)"
-        );
+        // The counters are live; `serve` installs the Prometheus recorder and
+        // exposes them at GET /metrics. A one-shot CLI has no scrape endpoint.
+        tracing::info!("observability: engine metrics counters enabled");
     }
 
     if let Err(e) = run(cli).await {
@@ -599,13 +596,13 @@ async fn paper(
     // trip's own entry — as the backtest does — not the fixed session start.
     let mut entry_equity: Option<Decimal> = None;
 
-    // Value the account in its base currency for the gate. Empty FX table: right
-    // while every instrument is base-quoted (`*-USD`), where conversion is 1:1
-    // and this equals the plain `equity()`. A held position in an unrateable
-    // quote currency makes `equity_in` `None` — a mark we cannot value must not
-    // trade, so `mark` errors (RISK.UNVALUABLE_MARK) and the session stops rather
-    // than gate on a wrong number. Mirrors the live loop's kill-switch halt.
-    let fx = quant::core::FxRates::new();
+    // Value the account in its base currency for the gate. Seeded with the
+    // USD-pegged stablecoins (USDT/USDC → USD 1:1), so every USD-denominated
+    // Coinbase product (`*-USD`, `*-USDT`, `*-USDC`) values correctly with no
+    // rate feed. A held position in a genuinely foreign quote (EUR, ETH-BTC)
+    // makes `equity_in` `None` — a mark we cannot value must not trade, so `mark`
+    // errors (RISK.UNVALUABLE_MARK) and the session stops. Mirrors the live loop.
+    let fx = quant::core::FxRates::with_usd_pegged();
     let mark = |p: &quant::engine::Portfolio, price: quant::core::Price| -> Result<Decimal> {
         p.equity_in(|_| price, &fx).ok_or_else(|| {
             Error::Other(anyhow::anyhow!(
@@ -1203,9 +1200,10 @@ async fn serve(
         let tf: Timeframe = "1m".parse()?;
         println!("  feed  {instrument} {tf} (one subscription, shared)");
 
-        // L1 quote feed → the cache `GET /quote` serves and server-side alert
-        // evaluation reads. Coinbase is the feed venue (bots are pinned to it);
-        // an unsupported venue logs once and does not retry. A dropped socket
+        // L1 quote feed → the cache `GET /quote` serves (and which server-side
+        // alert-crossing evaluation is planned to read; alerts fire client-side
+        // for now). Coinbase is the feed venue (bots are pinned to it); an
+        // unsupported venue logs once and does not retry. A dropped socket
         // reconnects. Quotes are keyed by uppercased symbol, how `/quote` looks
         // them up.
         let quote_cache = state.latest_quotes.clone();

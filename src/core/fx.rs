@@ -30,6 +30,28 @@ impl FxRates {
         Self::default()
     }
 
+    /// An FX table pre-seeded with the USD-pegged stablecoins Coinbase quotes in
+    /// (`USDT`, `USDC`) at 1:1 to `USD`.
+    ///
+    /// A `*-USDT` / `*-USDC` book then values correctly against a USD base — a
+    /// Coinbase USD stablecoin is a dollar for accounting, the same 1:1 the
+    /// account always applied to it. What this deliberately does NOT seed is a
+    /// genuinely foreign quote (`EUR`, `GBP`, or a crypto quote like `ETH-BTC`):
+    /// those have no rate, so `equity_in` returns `None` and the account halts
+    /// (fail-safe) until a real rate feed exists — rather than silently valuing
+    /// them 1:1, which is wrong by the whole exchange rate.
+    pub fn with_usd_pegged() -> Self {
+        let mut fx = Self::new();
+        if let Ok(usd) = Currency::new("USD") {
+            for peg in ["USDT", "USDC"] {
+                if let Ok(c) = Currency::new(peg) {
+                    fx.set(c, usd.clone(), Decimal::ONE);
+                }
+            }
+        }
+        fx
+    }
+
     /// Record `1 from = rate to` (and the inverse `1 to = 1/rate from`). A
     /// zero or negative rate is meaningless as a price and is ignored — a bad
     /// tick must not poison the table with a rate that would zero out equity.
@@ -78,6 +100,26 @@ mod tests {
             fx.convert(Decimal::from(100), &ccy("USD"), &ccy("USD")),
             Some(Decimal::from(100))
         );
+    }
+
+    #[test]
+    fn usd_pegged_values_stablecoins_at_one_but_not_foreign() {
+        let fx = FxRates::with_usd_pegged();
+        // USDT/USDC value at 1:1 to USD — a USD-denominated Coinbase product.
+        for peg in ["USDT", "USDC"] {
+            assert_eq!(
+                fx.convert(Decimal::from(100), &ccy(peg), &ccy("USD")),
+                Some(Decimal::from(100)),
+                "{peg} is a dollar"
+            );
+        }
+        // A genuinely foreign quote has NO rate — the caller (equity_in) then
+        // returns None and the account halts, rather than value it 1:1.
+        assert_eq!(
+            fx.convert(Decimal::from(100), &ccy("EUR"), &ccy("USD")),
+            None
+        );
+        assert_eq!(fx.convert(Decimal::from(1), &ccy("BTC"), &ccy("USD")), None);
     }
 
     #[test]

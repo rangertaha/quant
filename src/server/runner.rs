@@ -62,11 +62,12 @@ struct LiveRecorder {
     bars_in_market: usize,
     fees: Decimal,
     periods_per_year: f64,
-    /// FX table for valuing the account in its base currency. Empty today (no
-    /// rate feed), which is exactly right while every instrument is base-quoted
-    /// (`*-USD`): same-currency conversion is 1:1 and needs no rate. A held
-    /// position in an unrateable quote currency makes `marked_equity` `None`, and
-    /// the loop halts rather than gate on a wrong number.
+    /// FX table for valuing the account in its base currency. Seeded with the
+    /// USD-pegged stablecoins (`USDT`, `USDC`) at 1:1 to USD, so `*-USD`,
+    /// `*-USDT`, and `*-USDC` books (every USD-denominated Coinbase product)
+    /// value correctly with no rate feed. A held position in a genuinely foreign
+    /// quote (`EUR`, `GBP`, `ETH-BTC`) makes `marked_equity` `None`, and the loop
+    /// halts rather than gate on a wrong number.
     fx: FxRates,
     /// Pinged after each write so `GET /events` subscribers refetch. `None`
     /// when the session is not served over HTTP (nothing to notify).
@@ -107,7 +108,7 @@ impl LiveRecorder {
             // Seconds in a Julian year over the bar length — the backtest's
             // annualiser, so the live Sharpe is computed identically.
             periods_per_year: 31_557_600.0 / tf.seconds() as f64,
-            fx: FxRates::new(),
+            fx: FxRates::with_usd_pegged(),
             events,
         }
     }
@@ -421,6 +422,14 @@ fn marked_or_halt(sup: &mut Supervisor, recorder: Option<&LiveRecorder>, price: 
                      (missing FX rate) — engaging kill switch"
                 );
                 sup.kill_switch = true;
+                // Page it: this Critical halt arises here, not in the gate-reject
+                // path, so without this the notifier never sees it (a flat/idle
+                // account produces no rejection to carry the alert).
+                sup.alert(
+                    "RISK.UNVALUABLE_MARK",
+                    "account cannot be valued at the current mark (missing FX rate) \
+                     — kill switch engaged",
+                );
             }
             sup.equity
         }
@@ -1214,6 +1223,47 @@ mod tests {
         let eq = marked_or_halt(&mut sup, Some(&rec), Price(dec!(100)));
         assert_eq!(eq, dec!(10000), "flat USD book values at starting cash");
         assert!(!sup.kill_switch, "no halt on a valuable mark");
+    }
+
+    /// **A USD-pegged-stablecoin book (e.g. `ETH-USDT`) values without halting.**
+    /// The FX table seeds USDT/USDC at 1:1, so a common USD-denominated Coinbase
+    /// product trades — only a genuinely foreign quote (EUR/BTC) halts.
+    #[test]
+    fn a_usd_stablecoin_book_values_without_halting() {
+        use crate::core::event::{Fill, Side};
+        use crate::core::Quantity;
+        use rust_decimal_macros::dec;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        let mut rec = LiveRecorder::new(
+            store,
+            &sym(),
+            Timeframe::H1,
+            dec!(10000),
+            Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
+            None,
+        );
+        // A USDT-quoted position enters the USD book; USDT is seeded at 1:1.
+        let usdt = Symbol::new("ETH-USDT").unwrap();
+        let mut sig = BarOutcome::default();
+        sig.fills.push(Fill {
+            ts: bar(100.0, 0).ts_close,
+            symbol: usdt,
+            side: Side::Buy,
+            qty: Quantity(dec!(10)),
+            price: Price(dec!(100)),
+            fee: Price(dec!(1)),
+        });
+        rec.on_signal_fills(&sig, Price(dec!(100))).unwrap();
+
+        assert!(
+            rec.marked_equity(Price(dec!(100))).is_some(),
+            "a USDT position values at 1:1, no rate feed needed"
+        );
+        let mut sup = Supervisor::new(dec!(10000));
+        marked_or_halt(&mut sup, Some(&rec), Price(dec!(100)));
+        assert!(!sup.kill_switch, "a USD-stablecoin book does not halt");
     }
 
     /// **A profitable round trip taken while the account is underwater is a win.**
