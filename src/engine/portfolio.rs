@@ -247,6 +247,15 @@ impl Portfolio {
     pub fn equity_in(&self, mark: impl Fn(&Symbol) -> Price, fx: &FxRates) -> Option<Decimal> {
         let mut total = Decimal::ZERO;
         for (currency, amount) in &self.cash {
+            // A zero balance contributes nothing and needs no rate — mirror the
+            // positions loop below, which skips a zero-valued holding. Otherwise a
+            // leftover `EUR = 0` residual (e.g. a round-tripped foreign position
+            // that netted to zero cash) in a currency with no rate feed would make
+            // the WHOLE account unvaluable (`None` → kill switch), even though the
+            // book is trivially valuable in the base currency.
+            if amount.is_zero() {
+                continue;
+            }
             total += fx.convert(*amount, currency, &self.base)?;
         }
         for (symbol, pos) in &self.positions {
@@ -527,6 +536,23 @@ mod tests {
             }
         };
         assert_eq!(p.equity_in(mark, &fx), Some(dec!(10022.00)));
+    }
+
+    #[test]
+    fn equity_in_ignores_a_zero_foreign_cash_residual_with_no_rate() {
+        // Round-trip a EUR-quoted position: buy 1 ETH-EUR @ 100, then sell it @
+        // 100. EUR cash nets to exactly 0 (a residual `EUR = 0` entry lingers in
+        // the map) and the position qty is 0. The USD side is untouched. With NO
+        // EUR->USD rate configured, the book is still trivially valuable — the
+        // zero EUR balance needs no conversion. It must read as the USD equity,
+        // not None (a spurious None would engage the kill switch).
+        let mut p = Portfolio::new(dec!(10000)); // 10000 USD
+        let eth = Symbol::new("ETH-EUR").unwrap();
+        p.apply(&fill_sym(eth.clone(), Side::Buy, dec!(1), dec!(100)));
+        p.apply(&fill_sym(eth.clone(), Side::Sell, dec!(1), dec!(100)));
+        assert_eq!(p.cash_in(&ccy("EUR")), Decimal::ZERO); // residual is present
+        let fx = FxRates::new(); // no EUR->USD rate
+        assert_eq!(p.equity_in(|_| Price(dec!(0)), &fx), Some(dec!(10000)));
     }
 
     #[test]
