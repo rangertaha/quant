@@ -19,12 +19,12 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 
 use crate::backtest::{run as run_backtest, BacktestConfig, Metrics};
-use crate::core::{Bar, Error, Result, Symbol, TimeRange, Timeframe, Venue};
+use crate::core::{Bar, Error, Result, Symbol, Timeframe, Venue};
 use crate::data::{Catalog, Storage};
 use crate::engine::{FillConfig, GateLimits, SizerConfig};
 use crate::plugins::process::strategy::{SmaCross, Strategy};
 use crate::server::jobs::data::{
-    from_field, parse_date, parse_symbol, parse_timeframe, parse_venue, required_str, symbol_field,
+    from_field, parse_symbol, parse_timeframe, parse_venue, required_str, symbol_field,
     timeframe_field, to_field, venue_field,
 };
 use crate::server::jobs::{param, Job, JobCtx, JobOutcome};
@@ -35,11 +35,14 @@ use crate::server::runs::{RunArtifact, RunStore};
 
 /// Read stored bars for the requested market, filtered to the window.
 ///
-/// Mirrors the CLI's `backtest` exactly: a `from` bounds the replay (with `to`
-/// defaulting to now), and a `to` alone is ignored — parity means the same
-/// input yields the same run whichever surface asked for it. An empty result is
-/// `JOB.NO_DATA`, not an empty backtest, so a caller does not read a flat equity
-/// curve as a strategy that never traded.
+/// Mirrors the CLI's `backtest` exactly: the window is applied when EITHER bound
+/// is present — an absent `from` opens at the epoch, an absent `to` closes at now
+/// — via the same [`resolve_window`](crate::cli::resolve_window) the CLI uses, so
+/// the same input yields the same run whichever surface asked for it. Keying only
+/// off `from` (ignoring a `to`-only request) was the bug that made a `to`-alone
+/// run over the whole catalogue; routing through `resolve_window` closes it here
+/// too. An empty result is `JOB.NO_DATA`, not an empty backtest, so a caller does
+/// not read a flat equity curve as a strategy that never traded.
 async fn load_bars(
     catalog: &Catalog,
     venue: Venue,
@@ -48,12 +51,9 @@ async fn load_bars(
     params: &Value,
 ) -> Result<Vec<Bar>> {
     let mut bars = catalog.read(venue, symbol, tf).await?;
-    if let Some(from) = params.get("from").and_then(|v| v.as_str()) {
-        let to = match params.get("to").and_then(|v| v.as_str()) {
-            Some(t) => parse_date(t)?,
-            None => chrono::Utc::now(),
-        };
-        let range = TimeRange::new(parse_date(from)?, to)?;
+    let from = params.get("from").and_then(|v| v.as_str());
+    let to = params.get("to").and_then(|v| v.as_str());
+    if let Some(range) = crate::cli::resolve_window(from, to, chrono::Utc::now())? {
         bars.retain(|b| range.contains(b.ts_open));
     }
     if bars.is_empty() {
@@ -765,6 +765,40 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("job never finished");
+    }
+
+    #[tokio::test]
+    async fn a_to_only_window_scopes_the_backtest_bars() {
+        // Regression: a `to` with no `from` must scope the replay (open at the
+        // epoch, close at `to`) exactly as the CLI's resolve_window does — NOT run
+        // over the whole catalogue, which the old `if let Some(from)` did.
+        let (_dir, catalog) = seeded_catalog().await;
+        let all = load_bars(&catalog, Venue::Coinbase, &sym(), Timeframe::H1, &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 300, "the full catalogue is 300 bars");
+
+        // The bars are hourly from 2024-01-01; cut at 2024-01-06 (~120h in).
+        let scoped = load_bars(
+            &catalog,
+            Venue::Coinbase,
+            &sym(),
+            Timeframe::H1,
+            &json!({ "to": "2024-01-06" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            scoped.len() < all.len(),
+            "a to-only window must exclude later bars, got {} of {}",
+            scoped.len(),
+            all.len()
+        );
+        let cutoff = Utc.with_ymd_and_hms(2024, 1, 6, 0, 0, 0).unwrap();
+        assert!(
+            scoped.iter().all(|b| b.ts_open < cutoff),
+            "every returned bar is before the `to` cutoff"
+        );
     }
 
     #[test]
