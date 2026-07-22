@@ -1,6 +1,18 @@
 import { describe, it, expect } from 'vitest'
 
-import { bollinger, stochastic, cci, williamsR, donchian, stdev, momentum, roc } from './indicators'
+import {
+  bollinger,
+  stochastic,
+  cci,
+  williamsR,
+  donchian,
+  stdev,
+  momentum,
+  roc,
+  atr,
+  adx,
+  ultimate,
+} from './indicators'
 import type { Bar } from '../types'
 
 const bars: Bar[] = Array.from({ length: 30 }, (_, i) => ({
@@ -38,6 +50,15 @@ describe('indicators tolerate an invalid period without throwing', () => {
       expect(() => momentum(bars, p)).not.toThrow()
       expect(() => roc(bars, p)).not.toThrow()
     }
+  })
+  it('atr / adx (a NEGATIVE period dereferences bars[-1].time)', () => {
+    for (const p of bad) {
+      expect(() => atr(bars, p)).not.toThrow()
+      expect(() => adx(bars, p)).not.toThrow()
+    }
+  })
+  it('ultimate (a negative maxP starts the emit loop at a negative index)', () => {
+    for (const p of bad) expect(() => ultimate(bars, p, p, p)).not.toThrow()
   })
 
   it('still produces correct-length output for a valid period', () => {

@@ -189,6 +189,9 @@ export function stochastic(bars: Bar[], kPeriod: number, dPeriod: number): Named
 
 /** Average True Range (Wilder's smoothing). */
 export function atr(bars: Bar[], period: number): LinePoint[] {
+  // A negative period bypassing the input clamp makes `bars[period]` below read
+  // bars[-1] (undefined) and throw — clamp to >= 1 as the other indicators do.
+  period = safePeriod(period)
   if (bars.length <= period) return []
   const tr: number[] = []
   for (let i = 1; i < bars.length; i++) {
@@ -397,6 +400,11 @@ export function awesome(bars: Bar[], fast: number, slow: number): NamedSeries[] 
 
 /** Ultimate Oscillator: buying pressure over three timeframes, weighted 4/2/1. */
 export function ultimate(bars: Bar[], p1: number, p2: number, p3: number): LinePoint[] {
+  // Clamp each period to >= 1: a negative maxP makes the emit loop start at a
+  // negative index and `bars[i].time` throw (same guard as every other one).
+  p1 = safePeriod(p1)
+  p2 = safePeriod(p2)
+  p3 = safePeriod(p3)
   const n = bars.length
   const bp = new Array(n).fill(0)
   const tr = new Array(n).fill(0)
@@ -482,6 +490,9 @@ export function cmf(bars: Bar[], period: number): LinePoint[] {
 
 /** ADX / DMI: directional movement (+DI, −DI) and the trend-strength ADX, all Wilder-smoothed. */
 export function adx(bars: Bar[], period: number): NamedSeries[] {
+  // A negative period bypassing the input clamp makes `emit(period - 1)` below
+  // index bars[-1] and throw — clamp to >= 1 as the other indicators do.
+  period = safePeriod(period)
   const plusDI: LinePoint[] = []
   const minusDI: LinePoint[] = []
   const adxLine: LinePoint[] = []
