@@ -97,8 +97,11 @@ single-threaded-replay property depends on.
 
 Two wrappers compose with any broker:
 
-- **`PaperBroker`** — real prices, simulated fills. A test asserts it produces
-  fills identical to `SimulatedBroker`.
+- **`PaperBroker`** — real prices, simulated fills. A test asserts that, given
+  the same reference price, it produces fills byte-identical to
+  `SimulatedBroker`'s; the mode-level timing difference (paper references the
+  just-closed bar's close, backtest the next bar's open) lives in the runner —
+  see [parity](parity.md#fill-timing-by-mode).
 - **`ScaledBroker<B>`** — multiplies order quantity by a constant. Deliberately
   a *broker* rather than a live-only flag, so "start at 10% size" stays inside
   the clock-plus-broker seam instead of becoming a branch in the engine.
