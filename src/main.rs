@@ -81,6 +81,10 @@ struct Cli {
     #[arg(long, global = true, env = "QUANT_DATA_DIR", value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
+    /// Config file path [default: $QUANT_CONFIG, else <config_dir>/config.toml]
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -354,7 +358,7 @@ async fn main() {
     // EVERY command (not just `serve`, which re-loads with `?`) then defaults
     // are used — so a config typo is never silently dropped, whichever
     // subcommand is run.
-    let obs = match quant::config::Config::load(None, &resolve_config_dir()) {
+    let obs = match quant::config::Config::load(cli.config.as_deref(), &resolve_config_dir()) {
         Ok(cfg) => cfg.observability,
         Err(e) => {
             eprintln!("⚠ config: {e} — using defaults");
@@ -392,6 +396,9 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    // Capture the explicit config path (the `--config` flag) before `cli` is
+    // partially moved below, so every config load in this command sees it.
+    let config_path = cli.config.clone();
     let data_dir = resolve_data_dir(cli.data_dir);
     // Honor [storage] so the CLI catalogue reads and writes the SAME backend
     // `serve` does. Without this an operator with `[storage] backend = "s3"`
@@ -400,7 +407,7 @@ async fn run(cli: Cli) -> Result<()> {
     // layout), so the zero-config path is unchanged; only a cloud config
     // changes behaviour. A storage/config error falls back to a local catalogue
     // (the config parse error, if any, was already reported in `main`).
-    let catalog = match quant::config::Config::load(None, &resolve_config_dir())
+    let catalog = match quant::config::Config::load(config_path.as_deref(), &resolve_config_dir())
         .ok()
         .and_then(|cfg| quant::data::Storage::from_config(&cfg.storage, &data_dir).ok())
     {
@@ -462,6 +469,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &webhook_signals,
                 equity,
                 catalog.root().to_path_buf(),
+                config_path,
             )
             .await
         }
@@ -951,6 +959,7 @@ async fn reconcile_session(
 }
 
 /// Start the control plane.
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     bind: &str,
     bots: &[String],
@@ -959,6 +968,7 @@ async fn serve(
     webhook_signals: &[PathBuf],
     equity: f64,
     data_dir: PathBuf,
+    config_path: Option<PathBuf>,
 ) -> Result<()> {
     print_banner();
 
@@ -1132,7 +1142,7 @@ async fn serve(
     // shared object store. A missing file falls back to the local default rooted
     // at the data dir, so the zero-config run is unchanged.
     let config_dir = resolve_config_dir();
-    let config = quant::config::Config::load(None, &config_dir)?;
+    let config = quant::config::Config::load(config_path.as_deref(), &config_dir)?;
     let storage = quant::data::Storage::from_config(&config.storage, &data_dir)?;
 
     // Wire the alert bus if [notifier] is enabled: gate rejections at/above the
