@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::core::Result;
+use crate::core::{Error, Result};
 
 /// Where a job is in its lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -194,6 +194,24 @@ pub struct Jobs {
     records: Arc<Mutex<BTreeMap<String, Arc<Mutex<JobRecord>>>>>,
 }
 
+/// Whether `e`'s message could carry raw backend detail (a filesystem path, an
+/// S3/GCS bucket/key) that must not be persisted into a job record served back
+/// over `GET /jobs/:id`. `Error::Io` is always a genuine `std::io::Error` (no
+/// hand-authored construction exists anywhere in this crate — see
+/// `core::Error`'s definition). `Error::Other` is used for BOTH that same class
+/// of wrapped foreign error (an `object_store::Error` from a Catalog read/write)
+/// AND ordinary hand-authored validation messages (`JOB.BAD_PARAMS: ...`), so it
+/// is only flagged when the wrapped `anyhow::Error` actually downcasts to a
+/// known backend error type — never by guessing from the code string alone,
+/// which would blank out the common, safe validation-message case too.
+fn leaks_backend_detail(e: &Error) -> bool {
+    match e {
+        Error::Io(_) => true,
+        Error::Other(inner) => inner.is::<object_store::Error>() || inner.is::<std::io::Error>(),
+        _ => false,
+    }
+}
+
 impl Jobs {
     pub fn new() -> Self {
         Self::default()
@@ -243,7 +261,25 @@ impl Jobs {
                 }
                 Ok(Err(e)) => {
                     r.state = JobState::Failed;
-                    r.error = Some(format!("{}: {e}", e.code()));
+                    let code = e.code();
+                    tracing::error!(code = %code, error = %e, "job failed");
+                    r.error = Some(if leaks_backend_detail(&e) {
+                        // `GET /jobs/:id` is reachable by any caller holding the
+                        // bearer token (no per-route privilege tiers). A raw
+                        // io::Error or object_store::Error's Display can carry
+                        // filesystem path or S3/GCS bucket/key detail — the same
+                        // risk http.rs's `internal()` redacts for HTTP routes.
+                        // Job code, unlike those routes, ALSO uses `Error::Other`
+                        // pervasively for hand-authored, safe validation messages
+                        // (`JOB.BAD_PARAMS: bad date '...'`) — redacting on the
+                        // code string alone (as `internal()` does) would blank
+                        // out that common, useful case, so this checks the
+                        // WRAPPED error's actual type instead of guessing from
+                        // the code.
+                        format!("{code}: internal error — see server logs")
+                    } else {
+                        format!("{code}: {e}")
+                    });
                 }
                 Err(panic) => {
                     let msg = panic
@@ -320,6 +356,39 @@ mod tests {
         }
     }
 
+    /// A job whose failure wraps a genuine `std::io::Error` — the shape a real
+    /// Catalog/Storage read/write failure takes, which can carry a filesystem
+    /// path in its Display string.
+    struct IoBoom;
+    #[async_trait]
+    impl Job for IoBoom {
+        fn kind(&self) -> &str {
+            "io-boom"
+        }
+        async fn run(&self, _p: Value, _c: JobCtx) -> Result<JobOutcome> {
+            let io_err = std::io::Error::other("/secret/data/2024.parquet: permission denied");
+            Err(crate::core::Error::Other(io_err.into()))
+        }
+    }
+
+    /// A job whose failure wraps a genuine `object_store::Error` — the shape a
+    /// real cloud (S3/GCS) Catalog read/write failure takes, which can carry
+    /// a bucket/key in its Display string.
+    struct ObjectStoreBoom;
+    #[async_trait]
+    impl Job for ObjectStoreBoom {
+        fn kind(&self) -> &str {
+            "object-store-boom"
+        }
+        async fn run(&self, _p: Value, _c: JobCtx) -> Result<JobOutcome> {
+            let os_err = object_store::Error::NotFound {
+                path: "s3://my-secret-bucket/2024.parquet".into(),
+                source: Box::new(std::io::Error::other("not found")),
+            };
+            Err(crate::core::Error::Other(os_err.into()))
+        }
+    }
+
     /// Poll until the job reaches a terminal state, or fail the test.
     async fn wait_terminal(jobs: &Jobs, id: &str) -> JobRecord {
         for _ in 0..200 {
@@ -360,6 +429,47 @@ mod tests {
         let rec = wait_terminal(&jobs, &id).await;
         assert_eq!(rec.state, JobState::Failed);
         assert!(rec.error.unwrap().contains("JOB.BAD_PARAMS"));
+    }
+
+    /// Regression test: `GET /jobs/:id` is reachable by any caller holding the
+    /// bearer token, so a job failure that wraps a genuine io/object-store
+    /// error must not persist that error's raw Display string (which can carry
+    /// a filesystem path or S3/GCS bucket/key) into the record. A hand-authored
+    /// validation message (the common case — `JOB.BAD_PARAMS: ...`, covered by
+    /// `a_failing_job_is_recorded_not_lost` above) must NOT be redacted, since
+    /// it carries no backend detail and is the normal, useful error a caller
+    /// needs to see.
+    #[tokio::test]
+    async fn a_backend_error_is_redacted_but_a_validation_message_is_not() {
+        let jobs = Jobs::new();
+
+        let id = jobs.submit(Arc::new(IoBoom), json!({}), "io");
+        let rec = wait_terminal(&jobs, &id).await;
+        let msg = rec.error.unwrap();
+        assert!(
+            !msg.contains("/secret/data"),
+            "an io::Error's path must not reach the caller: {msg}"
+        );
+        assert!(
+            msg.contains("INTERNAL.UNEXPECTED"),
+            "code is preserved: {msg}"
+        );
+
+        let id = jobs.submit(Arc::new(ObjectStoreBoom), json!({}), "os");
+        let rec = wait_terminal(&jobs, &id).await;
+        let msg = rec.error.unwrap();
+        assert!(
+            !msg.contains("my-secret-bucket"),
+            "an object_store::Error's bucket/key must not reach the caller: {msg}"
+        );
+
+        // The common case: a hand-authored validation message is unaffected.
+        let id = jobs.submit(Arc::new(Boom), json!({}), "validation");
+        let rec = wait_terminal(&jobs, &id).await;
+        assert!(
+            rec.error.unwrap().contains("JOB.BAD_PARAMS: nope"),
+            "a safe, hand-authored message must not be redacted"
+        );
     }
 
     /// A job that PANICS (not just returns Err) must still reach a terminal
