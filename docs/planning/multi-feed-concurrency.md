@@ -97,6 +97,21 @@ decision). Any change here must keep three invariants:
   instruments through one `serve` with interleaved ticks, asserting no
   cross-instrument routing.
 
+### Stage 0 (config prerequisite) — instance-keyed plugin config
+Multiple instances of one plugin type (two Coinbase feeds, two InfluxDB sinks)
+need config keyed by **instance**, not type. Extend the config layer:
+- Key overrides + `conf.d` by `<type>` (singleton, backward-compatible) or
+  `<type>.<instance>` (named instance). The `ConfigStore`, the form, and
+  `GET/PUT /plugins/{name}/override` (all built for the single-instance case,
+  commit 140f0cd) extend by **resolving the schema from the type** (strip the
+  `.instance` suffix → `descriptor(type)`) while keying storage by the full
+  instance key. `quant plugin config coinbase.backup` already takes a free-form
+  name — it becomes the instance key.
+- Then serve enumerates configured instance keys per type and instantiates one
+  plugin each (stages 1-3 above). Decided (2026-07-22) to do instance-keying HERE,
+  as part of #35, rather than ahead of the runtime that consumes it. See
+  [[config-overrides-surrealdb]].
+
 ## Test strategy
 - Unit: per-instrument aggregation isolation (a tick on X never advances Y's
   buffer); routing (an order from a Y-bot hits Y's broker at Y's price).
