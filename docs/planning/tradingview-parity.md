@@ -20,7 +20,8 @@ principle: **query real data, never hardcode** (see the UI real-data audit).
 | TradingView | Status | Plan |
 |---|---|---|
 | Candles, Hollow candles, Bars, Line, Area, Baseline, Heikin Ashi | ✅ (11 types: + Step, Columns, High-Low, Line-with-markers) | — |
-| Renko, Kagi, Point-and-Figure, Line Break | ⬜ | Add as `chartTypeRegistry` entries. These are **price-derived transforms** (not time-based), so each needs a `toData(bars)` that re-buckets by price/box-size, plus per-type params (box size, reversal, method: ATR/traditional). lightweight-charts renders them as candle/line series over synthesized bars. |
+| Renko, Line Break | ✅ | `chartTypeRegistry` entries (`chartTransforms.ts`): ATR-boxed Renko with a per-series frozen box (polling/replay no longer reshuffles bricks) + N-line-break. Both use a `syntheticTime` flag so drawings/volume/indicators are suppressed on the re-timed axis. A box-size/reversal-method params dialog is still open. |
+| Kagi, Point-and-Figure | ⬜ | Add as `chartTypeRegistry` entries following the Renko/Line Break pattern — a `toData(bars)` that re-buckets by price/box-size, plus per-type params (box size, reversal, method: ATR/traditional). |
 | Symbol comparison (overlay N symbols, session/tz-normalized) | ⬜ | A "compare" overlay: fetch a second symbol's bars, add a normalized (percent or price) line series on the same pane. Needs multi-series-on-one-pane support + a compare menu (mirrors the indicator menu). |
 | Extended hours / session shading | ⬜ | Backend must expose session metadata per instrument (we have none today — crypto is 24/7). Defer until a session-bearing venue lands. |
 
@@ -39,7 +40,7 @@ hide, remove). TradingView ships **110+**. Gaps, by family:
 | Pitchfork | ⬜ | Andrews, Schiff, modified Schiff, inside pitchfork. |
 | Position / projection | ⬜ | **Long/short position** (entry/stop/target with R:R), **forecast, bars-pattern, ghost-feed**, price/date-and-price range variants. |
 | Brushes / shapes | 🟡 | **Brush/highlighter (freehand), polyline, path, arc, curve**, plus signpost/emoji/sticker annotations. |
-| Object tree + templates | ⬜ | A **drawings/studies tree panel** (see §3) + save/apply **drawing templates** (style presets) and **line-tool templates**. |
+| Object tree + templates | 🟡 (tree panel done, templates not started) | A **drawings/studies tree panel** (see §3) — ✅ `ObjectTreePanel.tsx` (select/toggle-visibility/delete; reorder/lock/jump-to not yet) — + save/apply **drawing templates** (style presets) and **line-tool templates** (⬜). |
 
 Machinery to add once, reused by all: multi-anchor drag, per-tool settings
 dialogs (the `DrawStyleBar` covers line style; patterns need more), snapping,
@@ -58,7 +59,7 @@ and template persistence.
 | Watchlist | 🟡 (`Watchlist`, client-derived quotes) | Real-time quotes when `/quote` is populated (backend gap — see §7); add columns, sorting, groups (flagged colors). |
 | Details / symbol info | 🟡 (`DetailsPanel`, client-side aggregates) | Fundamentals/metadata need a backend route; keep client aggregates until then. |
 | News feed | ⬜ | Needs an external news source (keyed) — **blocked** on a data source; leave as an honest placeholder (already dimmed in `RightRail`). |
-| **Object tree** (studies + drawings hierarchy) | ⬜ | New panel: list active indicators and drawings, reorder/toggle/lock/delete, jump-to. Drives off the existing `IndicatorConfig` + drawings state. |
+| **Object tree** (studies + drawings hierarchy) | 🟡 | `ObjectTreePanel.tsx`: list active indicators and drawings, select/toggle-visibility/delete. Drives off the existing `IndicatorConfig` + drawings state. Reorder/lock/jump-to not yet implemented. |
 | Multi-chart layouts (2/3/4-up) | 🟡 (`LayoutMenu`, `ChartPane`) | Add **crosshair/symbol/interval sync** across panes and a linked-group model. |
 | Replay | ✅ (`ReplayBar`) | — |
 | Command palette | ✅ (`CommandPalette`) | — |
@@ -90,8 +91,8 @@ pane/overlay + style). Mechanical to add; prioritize by usage.
 | Capability | Status | Plan |
 |---|---|---|
 | Theming (dark/light, custom) | ✅ (themes + `AppearancePanel`) | — |
-| Save/load chart layout | 🟡 (drawings + watchlist in localStorage) | A **layout document** (symbol, interval, chart type, indicators, drawings, panes, tools) saved to localStorage now, and to a backend `POST/GET /layouts` for cross-device later. Named layouts + default. |
-| Chart snapshot / export (PNG) | ⬜ | Canvas → PNG export button; lightweight-charts `takeScreenshot()` + compose overlay canvas. |
+| Save/load chart layout | ✅ | A named **layout document** (symbol, interval, chart type, indicators, drawings, panes, tools — `lib/layouts.ts`) — save-as/open/rename/delete, autosaved to localStorage, plus native export/import to a standalone `.json` file (`lib/layoutIO.ts`). A backend `POST/GET /layouts` for cross-device sync is still open (B3). |
+| Chart snapshot / export (PNG) | ✅ | Toolbar/palette button; lightweight-charts `takeScreenshot()` composited with the drawings overlay canvas → PNG download. |
 | Custom studies | 🟡 | See §4 custom study editor. |
 | Multi-chart layouts | 🟡 | See §3. |
 | Alerts | 🟡 (`AlertsPanel`, client-side crossing eval) | Server-side alert firing when `/quote` is live (backend gap §7); price/indicator/drawing-cross conditions. |
@@ -123,12 +124,12 @@ the UI work, don't fake it:
 
 ## Roadmap (suggested order, each shippable)
 
-1. **Layout persistence + screenshot export** — pure frontend, high value, no backend.
-2. **Object tree panel** + per-indicator legend rows — organizes what already exists.
-3. **Indicator pack** (Ichimoku, Pivots, ZigZag, Volume Profile, linear-regression) — mechanical registry entries.
+1. ✅ **Layout persistence + screenshot export** — pure frontend, high value, no backend.
+2. 🟡 **Object tree panel** ✅ done; per-indicator legend rows still open — organizes what already exists.
+3. **Indicator pack** (Ichimoku, Pivots, ZigZag ✅ done; Volume Profile, linear-regression still open) — mechanical registry entries.
 4. **Drawing-tool packs** (Fibonacci suite → Gann → pitchfork → patterns → position tools) — build the multi-anchor + template machinery once.
 5. **Symbol comparison** + multi-chart sync — needs multi-series-on-pane + linked groups.
-6. **Renko / Kagi / P&F / Line-break** chart types — price-derived transforms.
+6. 🟡 **Renko / Line-break** ✅ done; **Kagi / P&F** still open — price-derived transforms.
 7. **DOM panel** off the live L2 book (once a book endpoint is exposed).
 8. **Backend-gated** (§7): live quotes → Watchlist/alerts; positions/fills → account manager; paper order ticket. Each is a backend feature tracked on its own.
 

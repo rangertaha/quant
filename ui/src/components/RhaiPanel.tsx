@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Bot } from '../types'
 import { ApiError, QuantClient } from '../lib/api'
 
@@ -23,6 +23,7 @@ export function RhaiPanel({ client, bots, botsError }: Props) {
   const [scripted, setScripted] = useState(true)
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [running, setRunning] = useState(false)
   const [actions, setActions] = useState<string[]>([])
   const [argsText, setArgsText] = useState('')
   const [result, setResult] = useState<string>()
@@ -30,6 +31,12 @@ export function RhaiPanel({ client, bots, botsError }: Props) {
 
   const names = (bots ?? []).map((b) => b.name)
   const active = selected ?? names[0]
+  // Tracks the CURRENT active bot for async continuations below — `active`
+  // itself is a derived value, not stable across an await, so run()/save()
+  // capture the bot they started against and compare against this ref when
+  // they resolve, dropping the update if the user switched bots meanwhile.
+  const activeRef = useRef(active)
+  activeRef.current = active
 
   useEffect(() => {
     if (!active) return
@@ -54,6 +61,7 @@ export function RhaiPanel({ client, bots, botsError }: Props) {
   }, [client, active])
 
   const run = async (action: string) => {
+    if (running) return // one in-flight action at a time — see the `running` guard on the buttons
     // Parse the optional args JSON once, up front — a malformed body should
     // fail here with a clear message, not reach the server.
     let args: unknown
@@ -66,33 +74,39 @@ export function RhaiPanel({ client, bots, botsError }: Props) {
         return
       }
     }
+    const botAtRun = active
+    setRunning(true)
     setResult(`Running ${action}…`)
     try {
-      const r = await client.runBotAction(active!, action, args)
-      setResult(JSON.stringify(r, null, 2))
+      const r = await client.runBotAction(botAtRun!, action, args)
+      if (activeRef.current === botAtRun) setResult(JSON.stringify(r, null, 2))
     } catch (e) {
-      setResult(String(e))
+      if (activeRef.current === botAtRun) setResult(String(e))
+    } finally {
+      if (activeRef.current === botAtRun) setRunning(false)
     }
   }
 
   const save = async () => {
     if (!active) return
+    const botAtSave = active
     setSaving(true)
     setResult('Reloading…')
     try {
-      const r = await client.putBotSource(active, source)
+      const r = await client.putBotSource(botAtSave, source)
+      if (activeRef.current !== botAtSave) return // bot switched mid-save — its own load effect owns the UI now
       if (r.reloaded) {
         setActions(r.actions ?? [])
         setDirty(false)
-        setResult(`✓ Reloaded ${active}`)
+        setResult(`✓ Reloaded ${botAtSave}`)
       } else {
         // Domain no: compile error or contract change — running script untouched.
         setResult(`✗ ${r.code ?? 'REJECTED'}: ${r.message ?? 'reload refused'}`)
       }
     } catch (e) {
-      setResult(String(e))
+      if (activeRef.current === botAtSave) setResult(String(e))
     } finally {
-      setSaving(false)
+      if (activeRef.current === botAtSave) setSaving(false)
     }
   }
 
@@ -117,6 +131,7 @@ export function RhaiPanel({ client, bots, botsError }: Props) {
         <select
           className="input"
           value={active ?? ''}
+          disabled={saving || running}
           onChange={(e) => setSelected(e.target.value)}
         >
           {names.length === 0 && <option value="">no bots</option>}
@@ -138,7 +153,12 @@ export function RhaiPanel({ client, bots, botsError }: Props) {
         )}
         <div className="action-buttons">
           {actions.map((a) => (
-            <button key={a} className="btn small primary" onClick={() => run(a)}>
+            <button
+              key={a}
+              className="btn small primary"
+              disabled={running}
+              onClick={() => void run(a)}
+            >
               ▶ {a}
             </button>
           ))}
@@ -156,9 +176,7 @@ export function RhaiPanel({ client, bots, botsError }: Props) {
         />
       )}
 
-      {authNeeded ? (
-        <div className="panel-note">Set an API token to view bot source and actions.</div>
-      ) : error ? (
+      {error ? (
         <div className="panel-error">{error.message}</div>
       ) : (
         <textarea

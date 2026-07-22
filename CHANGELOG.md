@@ -30,6 +30,24 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   backfill resumes instead of restarting from scratch.
 - Input validation on `POST /alerts` (positive/finite price, non-blank symbol →
   `400 VALIDATION.BAD_ALERT`).
+- **Desktop app (`ui/` + `src-tauri/`)**: named/multi layout documents with
+  native export/import to `.json`, an Object Tree panel (indicators + drawings:
+  select/toggle-visibility/delete), Renko and Line Break chart types, 16 new
+  indicators (DEMA/TEMA/CMO/Bollinger %B+Bandwidth/StochRSI/Fisher/Coppock/
+  Ichimoku/Pivot Points/ZigZag/Aroon/Vortex/TRIX/DPO/Envelopes), an
+  `AuthProvider` (login/logout/reset), an `appEvents` pub-sub bus (typed,
+  cross-window via `BroadcastChannel`), and native Tauri desktop-shell
+  integration: system tray, a native File/View/Help menu, single-instance
+  lock, OS notifications for price alerts, native file dialogs, and an
+  auto-updater scaffold (deliberately left unconfigured — see
+  `docs/desktop-updater-setup.md`).
+
+### Removed
+
+- **The SciChart-based 3D chart view.** Explored as an alternate visualization
+  mode, then removed at the user's request — the desktop app is 2D
+  (`lightweight-charts`) only. Dropped the `scichart` dependency and its WASM
+  static-copy build step along with it.
 
 ### Fixed
 

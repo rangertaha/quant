@@ -75,7 +75,7 @@
 
   <rect class="store" x="576" y="342" width="368" height="72" rx="6"/>
   <text class="name" x="592" y="364">lightweight-charts + overlay canvas ✅</text>
-  <text class="sub" x="592" y="382">our renderer base (+ SciChart 3D); Japanese types,</text>
+  <text class="sub" x="592" y="382">our renderer base (2D only — SciChart 3D was tried, removed); Japanese types,</text>
   <text class="sub" x="592" y="398">8 scales, marks = overlay/transform work above it</text>
 
   <text class="foot" x="40" y="456">Rows and tier boundaries from tradingview.com/free-charting-libraries matrix; Us column tracked in product-tiers.md. See 01-widget/README.md.</text>

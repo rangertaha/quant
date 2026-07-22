@@ -17,11 +17,17 @@ export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
-  // First suites are pure logic (stores/transforms/indicators) — plain node
-  // environment, no jsdom. DOM-needing layers add their own environment later.
+  // The single test config (a separate ui/vitest.config.ts existed briefly —
+  // added independently while this branch still had the SciChart WASM
+  // static-copy step it was trying to avoid dragging into test runs; now that
+  // SciChart is gone entirely, two competing test configs was a pure landmine
+  // — Vitest silently prefers vitest.config.ts over this block, so edits here
+  // did nothing. jsdom (not node) because alerts.test.ts etc. need real DOM
+  // globals (localStorage, Notification) via @testing-library/react.
   test: {
-    environment: 'node',
-    include: ['src/**/*.test.ts'],
+    environment: 'jsdom',
+    globals: true,
+    include: ['src/**/*.test.{ts,tsx}'],
   },
   server: {
     port: 5173,

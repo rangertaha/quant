@@ -10,7 +10,9 @@ Companion docs:
   from live TradingView captures.
 
 This file is the **forward plan**: milestones, dependencies, and done-when
-criteria. Statuses below were re-verified against the code on 2026-07-21.
+criteria. Statuses below were re-verified against the code on 2026-07-22
+(post-merge of the F1/F2/F6/native-shell work — see `desktop-app-plan.md` §6
+and the merge commit for the full list).
 
 ## Architecture principle (non-negotiable)
 
@@ -32,22 +34,31 @@ same shape. No god-components, no hardcoded lists.
 
 ---
 
-## Verified current state (2026-07-21)
+## Verified current state (2026-07-22)
 
 **Frontend (`ui/src`)**
-- **Chart types:** 10 registry entries (candles, hollow, heikin, bars, high-low,
-  line, step, area, baseline, columns). Missing: Renko, Kagi, P&F, Line Break, Range.
-- **Indicators:** 25 built-ins in `indicatorRegistry` (MA family, VWAP, BBands,
-  RSI, MACD, Stoch, ATR, Momentum, ROC, CCI, Williams %R, AO, UO, OBV, MFI, CMF,
-  ADX, SuperTrend, PSAR, Keltner, Donchian, StdDev). TradingView ships ~100.
+- **Chart types:** 12 registry entries (candles, hollow, heikin, bars, high-low,
+  line, step, area, baseline, columns, **Renko, Line Break** — F6). Missing:
+  Kagi, P&F, Range.
+- **Indicators:** 41 built-ins in `indicatorRegistry` (MA family incl. DEMA/TEMA,
+  VWAP, BBands + %B/Bandwidth, RSI + StochRSI, MACD, Stoch, ATR, Momentum, ROC,
+  CCI, Williams %R, AO, UO, OBV, MFI, CMF, ADX, SuperTrend, PSAR, Keltner,
+  Donchian, StdDev, CMO, Fisher, Coppock, Ichimoku, Pivot Points, ZigZag, Aroon,
+  Vortex, TRIX, DPO, Envelopes). TradingView ships ~100.
 - **Drawing tools:** 29 rail entries (~21 drawing tools + cursor/magnet/lock/hide/
   remove modes), with drag-move, endpoint edit, and the `DrawStyleBar` floating
   toolbar. TradingView ships 110+.
 - **Shell:** `TopToolbar`, `ToolRail`, `ChartLegend`, `SymbolSearch`, `RangeBar`,
   `ReplayBar`, `CommandPalette`, `ChartContextMenu`, `ChartSettingsModal`,
-  `LayoutMenu`/`ChartPane` (multi-pane), `DataWindowPanel`, `Watchlist`,
-  `DetailsPanel`, `AlertsPanel` (client-side eval), themes + `AppearancePanel`,
-  `lib/layouts.ts` (localStorage).
+  `LayoutMenu`/`ChartPane` (multi-pane), **named/multi layout documents**
+  (`lib/layouts.ts` — save/open/rename/delete, native export/import via
+  `lib/layoutIO.ts` — F1), **`ObjectTreePanel`** (indicators + drawings,
+  select/toggle-visibility/delete — F2), `DataWindowPanel`, `Watchlist`,
+  `DetailsPanel`, `AlertsPanel` (client-side eval), themes + `AppearancePanel`.
+- **Native desktop shell:** system tray, native File/View/Help menu,
+  single-instance lock, OS notifications, native file dialogs (export/import),
+  an auto-updater scaffold left deliberately unconfigured — see
+  `desktop-app-plan.md` §6.
 - **Our differentiators (done):** bots, runs + SSE, jobs (read-only), plugins,
   secrets, Rhai console, account/kill-switch. (A SciChart-based 3D chart view
   was tried and then removed — the app is 2D-only.)
@@ -82,27 +93,32 @@ on its own.
 
 ### Track F — frontend
 
-**F1. Layout document + export** *(small)*
+**F1. Layout document + export** *(small)* — ✅ **done**
 - Unify per-symbol drawings, indicator sets, chart type, interval, panes, and
   panels into one named **layout document** in `lib/layouts.ts` (localStorage
   now; schema designed to round-trip through the future `PUT /layouts`).
-- Named layouts + default layout + layout switcher in `LayoutMenu`.
+- Named layouts + default layout + layout switcher in `LayoutMenu`, plus native
+  **export/import** to a standalone `.json` file (`lib/layoutIO.ts` — native
+  save/open dialog + filesystem in the desktop build, Blob/file-input in the
+  browser build).
 - **Screenshot export**: lightweight-charts `takeScreenshot()` composited with
   the drawings overlay canvas → PNG download; toolbar button + palette command.
 - **Fullscreen** toggle (Tauri window API / browser fullscreen).
 - Done when: rename/save/load/delete named layouts survives restart; PNG export
-  includes drawings; layout schema documented for B3.
+  includes drawings; layout schema documented for B3. ✅ all met.
 
-**F2. Object tree + templates** *(small-medium)*
+**F2. Object tree + templates** *(small-medium)* — 🟡 **object tree done, templates not started**
 - **Object tree panel** (`panelRegistry` entry): hierarchical list of active
-  indicators and drawings — select, toggle visibility, lock, delete, reorder,
-  jump-to. Drives off existing `IndicatorConfig` + drawings state.
-- Per-indicator **legend rows** in `ChartLegend` (eye / settings / delete).
+  indicators and drawings — select, toggle visibility, delete. ✅ done
+  (`ObjectTreePanel.tsx`); reorder, lock, and jump-to are not yet implemented.
+- Per-indicator **legend rows** in `ChartLegend` (eye / settings / delete): not
+  started.
 - **Drawing templates**: save a tool's style as a named preset; apply on create.
+  Not started.
 - **Indicator templates**: save/apply named indicator sets (persist in the F1
-  layout document).
+  layout document). Not started.
 - Done when: every on-chart object is listed, togglable, and deletable from the
-  tree; templates round-trip.
+  tree (✅); templates round-trip (not yet).
 
 **F3. Indicator pack** *(mechanical; batch by family)*
 - Priority adds toward ~100: **Ichimoku Cloud, Pivot Points (std/Fib/Camarilla/
@@ -164,13 +180,20 @@ component core)*
   (`<DataTable>` core). Catalogue: `tradingview/00-architecture/pro-features.md`;
   framework: `tradingview/10-apps/README.md`.
 
-**F6. Price-derived chart types** *(medium)*
-- **Renko, Kagi, Point & Figure, Line Break, Range** as `chartTypeRegistry`
-  entries with client-side `toData(bars)` re-bucketing transforms + per-type
-  params (box size, reversal, ATR/traditional).
+**F6. Price-derived chart types** *(medium)* — 🟡 **Renko + Line Break done, Kagi/P&F/Range remaining**
+- **Renko, Line Break** ✅ done (`chartTransforms.ts` — ATR-boxed Renko with a
+  per-series frozen box so polling doesn't reshuffle bricks, N-line-break with
+  contiguous bodies through reversals) + **Kagi, Point & Figure, Range**
+  (not started) as `chartTypeRegistry` entries with client-side `toData(bars)`
+  re-bucketing transforms + per-type params (box size, reversal, ATR/traditional).
+- Both shipped types also needed a `syntheticTime` flag on `ChartTypeDef` — their
+  x-axis isn't raw bar time, so drawings/volume/indicators are suppressed and
+  crosshair/go-to-date fall back to a binary search over the rendered series.
+  A params dialog for box size/reversal method is still open for all 5 types.
 - Server-side aggregation is a later optimization, not a blocker.
 - Done when: each renders from real bars with a params dialog; interval/range
-  bar behaves sanely for non-time axes.
+  bar behaves sanely for non-time axes. (Renko/Line Break render correctly;
+  the params dialog is the remaining gap even for the two done types.)
 
 ### Track B — backend
 

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { Action, Bot, Command } from '../types'
 import { ApiError, QuantClient } from '../lib/api'
+import { ALL_BOTS_SENTINEL, decodeTarget, encodeTarget } from '../lib/orderTarget'
 
 // Gate on the bots poll's auth error like AccountPanel does — without it the
 // last authenticated fleet stayed visible after logout (stale poll data).
@@ -20,7 +21,8 @@ const ACTIONS: { action: Action; label: string; danger?: boolean }[] = [
 ]
 
 export function OrderPanel({ client, bots, botsError, onDone }: Props) {
-  const [target, setTarget] = useState<string>('__all__')
+  // null = "all bots"; a non-null value is always an actual bot name.
+  const [target, setTarget] = useState<string | null>(null)
   const [reason, setReason] = useState('')
   const [dryRun, setDryRun] = useState(true)
   const [busy, setBusy] = useState<Action | null>(null)
@@ -51,7 +53,7 @@ export function OrderPanel({ client, bots, botsError, onDone }: Props) {
       action,
       dry_run: dryRun,
       reason: reason.trim() || undefined,
-      select: target === '__all__' ? { all: true } : { bots: [target] },
+      select: target === null ? { all: true } : { bots: [target] },
     }
     setBusy(action)
     setResult(undefined)
@@ -71,10 +73,14 @@ export function OrderPanel({ client, bots, botsError, onDone }: Props) {
       <div className="panel-header">Command</div>
       <label className="field">
         <span>Target</span>
-        <select className="input" value={target} onChange={(e) => setTarget(e.target.value)}>
-          <option value="__all__">All bots</option>
+        <select
+          className="input"
+          value={encodeTarget(target)}
+          onChange={(e) => setTarget(decodeTarget(e.target.value))}
+        >
+          <option value={ALL_BOTS_SENTINEL}>All bots</option>
           {(bots ?? []).map((b) => (
-            <option key={b.name} value={b.name}>
+            <option key={b.name} value={encodeTarget(b.name)}>
               {b.name}
             </option>
           ))}
