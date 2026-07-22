@@ -45,6 +45,7 @@ import {
   fitPanes,
   getLayoutDoc,
   layoutById,
+  listLayoutDocs,
   saveLayoutDoc,
   type LayoutDoc,
   type LayoutId,
@@ -52,6 +53,9 @@ import {
 } from './lib/layouts'
 import type { Timeframe, Venue } from './types'
 import { emit as emitAppEvent } from './lib/appEvents'
+import { exportLayoutDoc, importLayoutDoc } from './lib/layoutIO'
+import { listenNativeMenu, type NativeMenuHandlers } from './lib/nativeMenu'
+import { checkForUpdates } from './lib/updater'
 
 const WATCH_KEY = 'quant.watchlist'
 const DEFAULT_WATCH = ['BTC-USD', 'ETH-USD', 'SOL-USD']
@@ -321,6 +325,77 @@ export default function App() {
   const removeLayoutDoc = (id: string) => {
     if (id !== layoutDoc.id) deleteLayoutDoc(id)
   }
+
+  // Export the open document to a standalone .json file (native save dialog
+  // in the Tauri build, a browser download otherwise) — the live in-memory
+  // workspace, not whatever is last-flushed to storage, so a mid-edit export
+  // never misses the debounced autosave's pending tail.
+  const exportCurrentLayout = () => {
+    void exportLayoutDoc({ ...currentDocBody(), v: 1, updatedAt: new Date().toISOString() })
+  }
+  // Import a document from a .json file and switch the workspace into it — the
+  // same "flush outgoing, then load" sequence as openLayoutDoc, but for a doc
+  // that isn't already in the store. A fresh id sidesteps colliding with any
+  // existing saved doc, and a taken name is disambiguated rather than merged.
+  const importLayoutIntoWorkspace = async () => {
+    const doc = await importLayoutDoc()
+    if (!doc) return
+    const outgoing = currentDocBody()
+    if (JSON.stringify(outgoing) !== lastSavedRef.current) persistDoc(outgoing)
+    const id = crypto.randomUUID()
+    const existingNames = new Set(listLayoutDocs().map((d) => d.name))
+    const name = existingNames.has(doc.name) ? `${doc.name} (imported)` : doc.name
+    const grid = layoutById(doc.grid)
+    const fitted = fitPanes(doc.panes, grid.cells)
+    const ai = doc.activeIndex >= 0 && doc.activeIndex < fitted.length ? doc.activeIndex : 0
+    persistDoc({ id, name, grid: grid.id, activeIndex: ai, panes: fitted })
+    setLayout(grid.id)
+    setPanes(fitted)
+    setActiveIndex(ai)
+    loadPane(fitted[ai])
+    setLayoutDoc({ id, name })
+    setReplay(null)
+  }
+  // Native Help → Check for Updates: informational only (the install action
+  // lives in Settings → About, a deliberate click). Only ever invoked via the
+  // native menu bridge, which is itself a no-op outside the Tauri build.
+  const checkUpdatesFromMenu = async () => {
+    const result = await checkForUpdates()
+    const { message } = await import('@tauri-apps/plugin-dialog')
+    if (result.status === 'up-to-date') await message('Quant Terminal is up to date.', { title: 'Check for Updates' })
+    else if (result.status === 'not-configured')
+      await message('Updates are not configured yet for this build.', { title: 'Check for Updates' })
+    else if (result.status === 'error')
+      await message(`Update check failed: ${result.message}`, { title: 'Check for Updates', kind: 'error' })
+    else if (result.status === 'available')
+      await message(`Update ${result.version} is available — open Settings → About to install.`, {
+        title: 'Update available',
+      })
+  }
+
+  // Native menu handlers go stale if captured once at mount, since the
+  // subscription below only registers a single time; forwarding through a
+  // ref (updated every render, same pattern as alertsRef/drawingsRef) keeps
+  // the callbacks live without re-subscribing on every keystroke.
+  const nativeMenuHandlersRef = useRef<NativeMenuHandlers>({
+    onExportLayout: exportCurrentLayout,
+    onImportLayout: () => void importLayoutIntoWorkspace(),
+    onCheckUpdates: () => void checkUpdatesFromMenu(),
+  })
+  nativeMenuHandlersRef.current = {
+    onExportLayout: exportCurrentLayout,
+    onImportLayout: () => void importLayoutIntoWorkspace(),
+    onCheckUpdates: () => void checkUpdatesFromMenu(),
+  }
+  useEffect(
+    () =>
+      listenNativeMenu({
+        onExportLayout: () => nativeMenuHandlersRef.current.onExportLayout(),
+        onImportLayout: () => nativeMenuHandlersRef.current.onImportLayout(),
+        onCheckUpdates: () => nativeMenuHandlersRef.current.onCheckUpdates(),
+      }),
+    [],
+  )
 
   // Undo/redo history for drawings — snapshots of the whole per-symbol map.
   // Kept in refs so undo/redo are stable and don't re-subscribe the hotkey.
@@ -602,6 +677,8 @@ export default function App() {
         onSaveLayoutAs={saveLayoutAs}
         onRenameLayout={renameLayout}
         onDeleteLayoutDoc={removeLayoutDoc}
+        onExportLayout={exportCurrentLayout}
+        onImportLayout={() => void importLayoutIntoWorkspace()}
         onSnapshot={takeSnapshot}
         onFullscreen={() => void toggleFullscreen()}
       />

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { QuantClient, type AlertDef } from './api'
 import { loadConnection } from './settings'
+import { ensureNotificationPermission, notify as sendNativeNotification } from './nativeNotify'
 
 // Price alerts — a TradingView-style feature. Alert *definitions* are persisted
 // on the server (GET/POST/DELETE /alerts) so they survive a reload and are the
@@ -63,13 +64,9 @@ function fromServer(def: AlertDef, prior?: Alert): Alert {
 function notify(a: Alert, price: number) {
   const arrow = a.condition === 'above' ? '↗' : '↘'
   const body = `${a.symbol} ${arrow} ${a.price} — now ${price}`
-  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-    try {
-      new Notification('Price alert', { body })
-    } catch {
-      // Some webviews reject the constructor form; the in-app row still updates.
-    }
-  }
+  // Native OS notification in the Tauri desktop build, browser Notification
+  // otherwise (see lib/nativeNotify.ts) — fire-and-forget either way.
+  void sendNativeNotification('Price alert', body)
 }
 
 export interface AlertsApi {
@@ -146,9 +143,7 @@ export function useAlerts(client?: QuantClient): AlertsApi {
   const add: AlertsApi['add'] = useCallback(
     (symbol, price, condition, message) => {
       // Ask for notification permission the first time the user commits to alerts.
-      if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-        Notification.requestPermission().catch(() => {})
-      }
+      void ensureNotificationPermission()
       const note = message?.trim() ? message.trim() : undefined
       // Optimistically add a local row with a temporary id so the panel updates
       // instantly; swap in the server id once the create round-trips.

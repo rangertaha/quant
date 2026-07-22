@@ -128,6 +128,53 @@ theme changes). Settings -> Appearance: pick a preset, customize individual swat
 (bg/panel/border/text/accent/up/down) with color pickers, persisted locally. All app
 CSS migrated off hardcoded hex onto the variable palette.
 
+## 6. Native desktop-shell features — ✅ (this pass)
+**Requested:** native Tauri-shell integration, distinct from the web-app
+feature surface above (§1–5) — things that only make sense because this is a
+real OS-level app, not a browser tab.
+- ✅ **System tray** — `src-tauri/src/lib.rs::build_tray`: tray icon (app's
+  default window icon), left-click shows+focuses the main window, right-click
+  context menu (Show/Hide/Quit). `tauri` crate's `tray-icon` feature enabled.
+- ✅ **Native app menu** — File (Export Layout…, Import Layout…, Quit) / View
+  (Toggle Fullscreen, Reload) / Help (About Quant Terminal, Check for
+  Updates…). Quit/Reload/Fullscreen are handled natively (no frontend
+  round-trip); Export/Import/Check-updates emit a `menu://*` event the
+  frontend subscribes to (`ui/src/lib/nativeMenu.ts`) since they need React
+  state (the open layout document, the update flow).
+- ✅ **Single-instance lock** — `tauri-plugin-single-instance`, registered
+  first per the plugin's own requirement; a second launch focuses the
+  existing window instead of opening a duplicate.
+- ✅ **Native OS notifications** — `tauri-plugin-notification` +
+  `ui/src/lib/nativeNotify.ts`; price alerts (`alerts.ts`) now route through
+  the native notification center in the desktop build, falling back to the
+  browser Notification API in plain-browser dev/deploy.
+- ✅ **Native file dialogs for layout import/export** — `tauri-plugin-dialog`
+  + `tauri-plugin-fs` + `ui/src/lib/layoutIO.ts`; "Export Layout…"/"Import
+  Layout…" in the Layout menu and the File native menu. Native save/open
+  dialog + filesystem write/read in the desktop build; Blob download / file
+  `<input>` in the browser build. Imported JSON is validated through the same
+  `isLayoutDoc` guard the store's own load path uses, so a malformed file
+  can't corrupt the workspace.
+- 🟡 **Auto-updater (scaffolded, not configured)** — `tauri-plugin-updater` +
+  `tauri-plugin-process` registered; `ui/src/lib/updater.ts` +
+  Settings → About "Check for Updates" / "Install & Restart". Deliberately
+  **not** wired to a real signing key or release endpoint — see
+  `docs/desktop-updater-setup.md` for the (user-run) setup steps. Until then
+  the check reports "not configured" rather than erroring.
+- Capabilities updated (`src-tauri/capabilities/default.json`):
+  `notification:default`, `dialog:default`, `updater:default`,
+  `process:default`, `fs:allow-read-text-file`/`fs:allow-write-text-file`
+  scoped to `$HOME/**` (the user picks the exact path via the native dialog,
+  so app-wide home-dir scope is the practical equivalent of "wherever the
+  user chose").
+- Verified: `cargo build` + `cargo clippy --all-targets` clean against the
+  real `tauri`/plugin crates (2.9.5+ resolved to 2.11.5); frontend gate green
+  (tsc, 75/75 vitest, build, lint unchanged at 3 pre-existing warnings).
+  **Not yet verified interactively** — this sandbox has no display server, so
+  the tray icon / native menu clicks / file dialogs have not been exercised
+  in a real running window. Needs a manual pass on an actual desktop before
+  calling this fully done.
+
 ## X. Cross-cutting: highly modular, extensible architecture (directive)
 Every feature axis should be a **registry** — adding a capability = adding one entry,
 mirroring the backend (`udwf::registry()`, `server::plugins::registry()`). Targets:

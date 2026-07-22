@@ -2,9 +2,7 @@
 // document fullscreen in the plain browser build. Both paths are async and
 // best-effort — a denied browser request (no user gesture) resolves to no-op.
 
-function isTauri(): boolean {
-  return '__TAURI_INTERNALS__' in window
-}
+import { isTauri } from './tauriEnv'
 
 export async function toggleFullscreen(): Promise<void> {
   if (isTauri()) {

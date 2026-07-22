@@ -27,6 +27,10 @@ interface Props {
   onSaveLayoutAs: (name: string) => void
   onRenameLayout: (name: string) => void
   onDeleteLayoutDoc: (id: string) => void
+  /** Export the open layout document to a standalone .json file. */
+  onExportLayout: () => void
+  /** Import a layout document from a .json file (native/browser file picker). */
+  onImportLayout: () => void
   /** Export the active chart (with drawings) as a PNG. */
   onSnapshot: () => void
   /** Toggle app fullscreen (Tauri window / browser document). */
@@ -57,6 +61,8 @@ export function TopToolbar(props: Props) {
     onSaveLayoutAs,
     onRenameLayout,
     onDeleteLayoutDoc,
+    onExportLayout,
+    onImportLayout,
     onSnapshot,
     onFullscreen,
   } = props
@@ -143,6 +149,8 @@ export function TopToolbar(props: Props) {
         onSaveAs={onSaveLayoutAs}
         onRenameDoc={onRenameLayout}
         onDeleteDoc={onDeleteLayoutDoc}
+        onExport={onExportLayout}
+        onImport={onImportLayout}
       />
 
       <button

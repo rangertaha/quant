@@ -2262,6 +2262,16 @@
   gap: 4px;
   padding-top: 4px;
 }
+.layout-doc-io {
+  display: flex;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+}
+.layout-doc-io .layout-doc-act {
+  flex: 1;
+}
 .layout-doc-input {
   flex: 1;
   min-width: 0;

@@ -5,6 +5,7 @@ import type { ThemeControls } from '../lib/useTheme'
 import { SecretsPanel } from './SecretsPanel'
 import { PluginsPanel } from './PluginsPanel'
 import { AppearancePanel } from './AppearancePanel'
+import { AboutPanel } from './AboutPanel'
 
 interface Props {
   connection: Connection
@@ -20,7 +21,7 @@ interface Props {
   onReset: () => void
 }
 
-type Tab = 'connection' | 'appearance' | 'plugins' | 'secrets'
+type Tab = 'connection' | 'appearance' | 'plugins' | 'secrets' | 'about'
 
 export function SettingsModal({
   connection,
@@ -79,7 +80,7 @@ export function SettingsModal({
         </div>
 
         <div className="tabs">
-          {(['connection', 'appearance', 'plugins', 'secrets'] as Tab[]).map((t) => (
+          {(['connection', 'appearance', 'plugins', 'secrets', 'about'] as Tab[]).map((t) => (
             <button key={t} className={`tab ${tab === t ? 'active' : ''}`} onClick={() => setTab(t)}>
               {t[0].toUpperCase() + t.slice(1)}
             </button>
@@ -164,6 +165,7 @@ export function SettingsModal({
           {tab === 'appearance' && <AppearancePanel theme={theme} />}
           {tab === 'plugins' && <PluginsPanel client={client} />}
           {tab === 'secrets' && <SecretsPanel client={client} />}
+          {tab === 'about' && <AboutPanel />}
         </div>
       </div>
     </div>

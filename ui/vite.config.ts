@@ -1,12 +1,22 @@
 /// <reference types="vitest/config" />
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+
+// package.json is the single source of truth for the app version — read at
+// config-load time and injected as a build-time constant (see the About tab
+// in SettingsModal) rather than duplicated as a hardcoded string.
+const pkg = JSON.parse(readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf-8'))
 
 // Tauri expects a fixed dev-server port and leaves the console for its own logs.
 // https://v2.tauri.app/start/frontend/vite/
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
+  },
   // First suites are pure logic (stores/transforms/indicators) — plain node
   // environment, no jsdom. DOM-needing layers add their own environment later.
   test: {

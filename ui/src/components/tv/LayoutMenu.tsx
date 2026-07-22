@@ -11,6 +11,10 @@ interface Props {
   onSaveAs: (name: string) => void
   onRenameDoc: (name: string) => void
   onDeleteDoc: (id: string) => void
+  /** Export the open document to a standalone .json file. */
+  onExport: () => void
+  /** Import a document from a .json file and switch into it. */
+  onImport: () => void
 }
 
 // Grid icon for a layout id — a tiny schematic of the cell arrangement.
@@ -30,7 +34,18 @@ function LayoutGlyph({ id }: { id: LayoutId }) {
 // grid; below it, saved layout documents can be opened, saved-as, renamed, and
 // deleted (the open one autosaves continuously, so there is no explicit save).
 export function LayoutMenu(props: Props) {
-  const { layout, onLayout, docId, docName, onOpenDoc, onSaveAs, onRenameDoc, onDeleteDoc } = props
+  const {
+    layout,
+    onLayout,
+    docId,
+    docName,
+    onOpenDoc,
+    onSaveAs,
+    onRenameDoc,
+    onDeleteDoc,
+    onExport,
+    onImport,
+  } = props
   const [open, setOpen] = useState(false)
   // Saved docs are read fresh each time the menu opens — the store is the truth.
   const [docs, setDocs] = useState<LayoutDoc[]>([])
@@ -161,6 +176,28 @@ export function LayoutMenu(props: Props) {
                 }}
               >
                 Save as
+              </button>
+            </div>
+            <div className="layout-doc-io">
+              <button
+                className="layout-doc-act"
+                title="Export the open layout to a .json file"
+                onClick={() => {
+                  onExport()
+                  setOpen(false)
+                }}
+              >
+                Export…
+              </button>
+              <button
+                className="layout-doc-act"
+                title="Import a layout from a .json file"
+                onClick={() => {
+                  onImport()
+                  setOpen(false)
+                }}
+              >
+                Import…
               </button>
             </div>
           </div>
