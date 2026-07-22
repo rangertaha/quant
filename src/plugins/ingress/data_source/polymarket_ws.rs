@@ -157,11 +157,21 @@ async fn stream_book_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData>
             continue;
         };
         if apply_message(&mut book, &v, Utc::now()) {
+            let snap = book.snapshot();
+            // A crossed book (best bid >= best ask) means a dropped or mis-ordered
+            // delta desynced the local copy; reconnect for a fresh snapshot rather
+            // than emit or compound it.
+            if snap.is_crossed() {
+                return Err(Error::VenueUnavailable(format!(
+                    "polymarket {} book crossed (best bid >= best ask) — resyncing",
+                    symbol.as_str()
+                )));
+            }
             // Suppress the half-built book during warmup, but once a complete book
             // has been seen, emit EVERY applied change — including one that empties
             // a side — so a consumer never keeps a stale top for a removed level.
-            ready |= book.quote().is_some();
-            if ready && tx.send(MarketData::Book(book.snapshot())).await.is_err() {
+            ready |= snap.to_quote().is_some();
+            if ready && tx.send(MarketData::Book(snap)).await.is_err() {
                 break; // consumer gone
             }
         }

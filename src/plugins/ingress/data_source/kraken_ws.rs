@@ -227,12 +227,24 @@ async fn stream_book_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData>
             continue;
         };
         if apply_message(&mut book, &v, Utc::now()) {
+            let snap = book.snapshot();
+            // A crossed book (best bid >= best ask) means the local copy has
+            // desynced from the venue — a dropped or mis-ordered delta. The only
+            // sound recovery is a fresh snapshot, which a reconnect delivers on
+            // subscribe; surface an error so the resilient driver re-subscribes
+            // rather than emitting (or compounding) a corrupt book.
+            if snap.is_crossed() {
+                return Err(Error::VenueUnavailable(format!(
+                    "kraken {} book crossed (best bid >= best ask) — resyncing",
+                    book.ws_symbol
+                )));
+            }
             // Suppress the half-built book during warmup (wait for a real top on
             // both sides), but once a complete book has been seen, emit EVERY
             // applied change — including one that empties a side — so a consumer
             // never keeps a stale top for a level the venue just removed.
-            ready |= book.quote().is_some();
-            if ready && tx.send(MarketData::Book(book.snapshot())).await.is_err() {
+            ready |= snap.to_quote().is_some();
+            if ready && tx.send(MarketData::Book(snap)).await.is_err() {
                 break; // consumer gone
             }
         }
@@ -765,6 +777,52 @@ mod tests {
         };
         assert!(b2.best_ask().is_none(), "the cleared ask side is empty");
         assert!(b2.best_bid().is_some(), "the bid side is untouched");
+    }
+
+    /// A book that crosses (a delta pushes a bid to or above the best ask)
+    /// signals a desynced local copy. The loop must surface a `VenueUnavailable`
+    /// so the driver reconnects for a fresh snapshot, rather than emitting the
+    /// corrupt book. Snapshot (bid 50000.5 / ask 50001) then an update lifting a
+    /// bid to 50002 (above the ask) must end the stream with a crossed error.
+    #[tokio::test]
+    async fn stream_book_at_resyncs_on_a_crossed_book() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let snap = snapshot_frame().to_string();
+        let cross = serde_json::json!({
+            "channel": "book",
+            "type": "update",
+            "data": [{ "symbol": PAIR, "bids": [
+                { "price": 50002.0, "qty": 1.0 },
+            ], "asks": [] }],
+        })
+        .to_string();
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // subscribe
+            ws.send(Message::Text(snap.into())).await.ok();
+            ws.send(Message::Text(cross.into())).await.ok();
+            ws.flush().await.ok();
+            // Hold the connection open so the loop ends on the crossed book, not
+            // a close.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let url = format!("ws://{addr}");
+        let handle = tokio::spawn(async move { stream_book_at(&url, &sym(), tx).await });
+
+        // The first (valid) book is emitted; the crossing update ends the stream.
+        let _first = rx.recv().await.expect("the initial valid book");
+        let err = handle.await.unwrap().unwrap_err();
+        match err {
+            Error::VenueUnavailable(msg) => {
+                assert!(msg.contains("crossed"), "names the crossed book: {msg}")
+            }
+            other => panic!("expected a crossed-book error, got {other:?}"),
+        }
     }
 
     /// A mid-stream reset (server drops without a close handshake) surfaces as a

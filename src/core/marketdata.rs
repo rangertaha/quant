@@ -121,6 +121,18 @@ impl BookSnapshot {
         self.asks.first()
     }
 
+    /// A crossed (or locked) book: the best bid is at or above the best ask.
+    /// `false` for a one-sided or empty book (nothing to cross). Consistent with
+    /// [`Quote::is_crossed`]; a crossed L2 book signals a desynced or corrupt
+    /// local copy (a dropped delta, a mis-applied snapshot) — the maintainer
+    /// should resync (re-snapshot) rather than trust it.
+    pub fn is_crossed(&self) -> bool {
+        match (self.best_bid(), self.best_ask()) {
+            (Some(bid), Some(ask)) => bid.price.0 >= ask.price.0,
+            _ => false,
+        }
+    }
+
     /// Collapse the top of book into an L1 [`Quote`]. `None` if either side is
     /// empty — a one-sided book has no quote.
     pub fn to_quote(&self) -> Option<Quote> {
@@ -305,6 +317,32 @@ mod tests {
             asks: vec![],
         };
         assert!(book.to_quote().is_none());
+    }
+
+    fn book(best_bid: rust_decimal::Decimal, best_ask: rust_decimal::Decimal) -> BookSnapshot {
+        let lvl = |p| Level {
+            price: Price(p),
+            size: Quantity(dec!(1)),
+        };
+        BookSnapshot {
+            ts: ts(),
+            symbol: sym(),
+            bids: vec![lvl(best_bid)],
+            asks: vec![lvl(best_ask)],
+        }
+    }
+
+    #[test]
+    fn a_crossed_or_locked_book_is_flagged() {
+        assert!(!book(dec!(100), dec!(101)).is_crossed(), "normal book");
+        assert!(book(dec!(101), dec!(100)).is_crossed(), "crossed");
+        assert!(book(dec!(100), dec!(100)).is_crossed(), "locked");
+        // A book missing a side cannot be crossed.
+        let one_sided = BookSnapshot {
+            asks: vec![],
+            ..book(dec!(100), dec!(101))
+        };
+        assert!(!one_sided.is_crossed());
     }
 
     #[test]

@@ -92,6 +92,12 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or version-mismatched parquet; it returns `DATA.SCHEMA_MISMATCH`.
 - **Kraken L2 book** truncates each side to the subscribed depth, so levels pushed
   out of the window cannot linger as a stale false top-of-book.
+- **Crossed-book detection across every L2 feed** (`BookSnapshot::is_crossed`): a
+  best bid at or above the best ask signals a desynced local book. The
+  delta-folded feeds (Kraken, Kalshi, Polymarket) surface a `VENUE.UNAVAILABLE`
+  so the driver reconnects for a fresh snapshot rather than emitting or
+  compounding a corrupt book; the snapshot-per-tick feed (Binance) skips the
+  crossed frame, which the next tick replaces.
 - **Massive feed** surfaces a rejected/expired API key as a named
   `VENUE.AUTH_FAILED` instead of an eternal silent reconnect.
 - **Webhook signals**: undrained channels are closed at startup when no bot is

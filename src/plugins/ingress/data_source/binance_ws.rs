@@ -106,6 +106,12 @@ async fn stream_book_at(base: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData
             continue;
         };
         if let Some(snap) = parse_book(&v, symbol) {
+            // Each frame is a full top-N snapshot (not a fold), so a crossed book
+            // is transient venue noise the next tick replaces — skip it rather
+            // than emit a corrupt top or force a reconnect.
+            if snap.is_crossed() {
+                continue;
+            }
             if tx.send(MarketData::Book(snap)).await.is_err() {
                 break; // consumer gone — stop cleanly
             }
@@ -550,6 +556,46 @@ mod tests {
             other => panic!("expected a Book, got {other:?}"),
         }
         assert!(result.is_ok(), "a clean close ends the loop with Ok(())");
+    }
+
+    /// A crossed frame (best bid at/above best ask) is skipped, not emitted:
+    /// each `@depth20` frame is a full snapshot, so the next clean tick replaces
+    /// it. A crossed frame followed by a valid one emits only the valid book.
+    #[tokio::test]
+    async fn a_crossed_frame_is_skipped_not_emitted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Bid 42002 sits above ask 42001 — a crossed top.
+        let crossed = serde_json::json!({
+            "lastUpdateId": 1,
+            "bids": [["42002.00", "1.0"]],
+            "asks": [["42001.00", "1.0"]],
+        })
+        .to_string();
+        let valid = depth_frame().to_string();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::Text(crossed.into())).await.ok();
+            ws.send(Message::Text(valid.into())).await.ok();
+            ws.close(None).await.ok();
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let result = stream_book_at(&format!("ws://{addr}"), &sym(), tx).await;
+
+        // The first book received is the VALID one — the crossed frame was skipped.
+        let got = rx.recv().await.expect("a book was emitted");
+        let MarketData::Book(snap) = got else {
+            panic!("expected a Book")
+        };
+        assert_eq!(snap.best_bid().expect("a bid").price, Price(dec!(42000.50)));
+        assert!(!snap.is_crossed(), "only an uncrossed book is emitted");
+        assert!(
+            rx.recv().await.is_none(),
+            "no second book — the cross was dropped"
+        );
+        assert!(result.is_ok());
     }
 
     /// A connection reset without a close handshake surfaces as a named
