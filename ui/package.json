@@ -15,8 +15,7 @@
     "@tauri-apps/plugin-http": "^2.5.9",
     "lightweight-charts": "^5.2.0",
     "react": "^19.2.7",
-    "react-dom": "^19.2.7",
-    "scichart": "^5.2.55"
+    "react-dom": "^19.2.7"
   },
   "devDependencies": {
     "@types/node": "^24.13.2",
@@ -26,7 +25,6 @@
     "oxlint": "^1.71.0",
     "typescript": "~6.0.2",
     "vite": "^8.1.1",
-    "vite-plugin-static-copy": "^3.4.0",
     "vitest": "^4.1.10"
   }
 }

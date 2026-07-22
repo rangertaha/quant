@@ -107,8 +107,10 @@ function isPane(p: unknown): p is PaneState {
   )
 }
 
-/** Minimal shape guard: enough to keep a hand-edited value from crashing boot. */
-function isLayoutDoc(d: unknown): d is LayoutDoc {
+/** Minimal shape guard: enough to keep a hand-edited value from crashing boot.
+ * Exported for reuse by import paths (file import, future server sync) that
+ * need to validate an externally-sourced doc before it reaches the store. */
+export function isLayoutDoc(d: unknown): d is LayoutDoc {
   const doc = d as LayoutDoc
   return (
     !!doc &&
