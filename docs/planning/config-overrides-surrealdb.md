@@ -74,4 +74,21 @@ replaces it.
 
 ## Progress
 - Stage 0 (form UI/validation): DONE (commit e0a0636).
-- Stage 1 (ConfigSource seam, file-backed): in progress.
+- Stages 1-2 (SurrealDB dep + ConfigStore, file ⊕ DB overrides): DONE (commit 182635d).
+- Stage 3+ blocked on an access-model decision (below).
+
+## Access model (DECIDED: A — form is a client of `serve`)
+`serve` owns the embedded ConfigStore; the form reads/writes overrides through a
+new authenticated endpoint (`GET/PUT /plugins/{name}/override`) and requires
+`serve` running (like `quant tui`). This avoids the single-process DB lock.
+
+Embedded SurrealKV is single-process. The CLI form and a running `serve` are two
+processes; both opening the same embedded DB contend for the lock. Options:
+- **(A) Form is a client of `serve`.** `serve` owns the embedded DB; the form
+  reads/writes overrides through a new authenticated endpoint (e.g.
+  `GET/PUT /plugins/{name}/override`). No lock conflict; one DB owner. Cost:
+  `quant plugin config` requires `serve` running (like `quant tui`).
+- **(B) Form writes the embedded DB directly.** Works offline; conflicts if
+  `serve` holds the lock. Simpler but the concurrency hole is real.
+- **(C) SurrealDB as a server** (ws/http) both connect to — reintroduces an
+  external server, against the embedded/"part of the program" intent.
