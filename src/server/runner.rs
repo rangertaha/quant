@@ -14,7 +14,7 @@ use crate::backtest::Metrics;
 use crate::core::event::{Side, Tick};
 use crate::core::signal::SignalValue;
 use crate::core::FxRates;
-use crate::core::{Bar, Price, Result, Symbol, Timeframe, Venue};
+use crate::core::{Bar, Error, Price, Result, Symbol, Timeframe, Venue};
 use crate::data::aggregate::aggregate;
 use crate::data::SignalStore;
 use crate::engine::clock::{Clock, LiveClock};
@@ -668,6 +668,74 @@ async fn record_boot_reconciliation(
     }
 }
 
+/// Apply the operator's `[routing]` config to `router`: for each route, resolve
+/// the symbol, policy, and eligible venues and register the route. Any bad name
+/// is a hard error so a misconfiguration fails the session at startup rather than
+/// silently mis-routing (or falling back to the default) at the first order.
+///
+/// A route whose eligible venues include one with no registered broker is NOT an
+/// error here — the router fails over to the next eligible venue at submit time;
+/// only an unknown policy name or unparseable symbol/venue is rejected.
+fn apply_routing(router: &mut BrokerRouter, cfg: &crate::config::RoutingConfig) -> Result<()> {
+    use crate::engine::routing::{RoutingSpec, Weighted, POLICY_NAMES};
+
+    // Configure the `weighted` policy with the operator's per-venue weights (if
+    // any) before wiring routes that name it.
+    if !cfg.weights.is_empty() {
+        let mut weights = std::collections::BTreeMap::new();
+        for (name, w) in &cfg.weights {
+            let venue: Venue = name.parse().map_err(|_| {
+                Error::Other(anyhow::anyhow!(
+                    "ROUTING.BAD_VENUE: unknown venue '{name}' in [routing.weights]"
+                ))
+            })?;
+            weights.insert(venue, *w);
+        }
+        router.set_policy("weighted", Box::new(Weighted::new(weights)));
+    }
+
+    for route in &cfg.route {
+        if !POLICY_NAMES.contains(&route.policy.as_str()) {
+            return Err(Error::Other(anyhow::anyhow!(
+                "ROUTING.UNKNOWN_POLICY: '{}' for {} — known policies: {}",
+                route.policy,
+                route.symbol,
+                POLICY_NAMES.join(", ")
+            )));
+        }
+        let symbol = Symbol::new(&route.symbol).map_err(|e| {
+            Error::Other(anyhow::anyhow!(
+                "ROUTING.BAD_SYMBOL: '{}' — {e}",
+                route.symbol
+            ))
+        })?;
+        let mut eligible = Vec::with_capacity(route.venues.len());
+        for name in &route.venues {
+            let venue: Venue = name.parse().map_err(|_| {
+                Error::Other(anyhow::anyhow!(
+                    "ROUTING.BAD_VENUE: unknown venue '{name}' for {}",
+                    route.symbol
+                ))
+            })?;
+            eligible.push(venue);
+        }
+        if eligible.is_empty() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "ROUTING.NO_VENUES: route for {} lists no venues",
+                route.symbol
+            )));
+        }
+        router.configure_route(
+            symbol,
+            RoutingSpec {
+                policy: route.policy.clone(),
+                eligible,
+            },
+        );
+    }
+    Ok(())
+}
+
 /// Subscribe once and drive the supervisor until the feed closes.
 ///
 /// `signals`, when given, records bot publications forward so their history
@@ -679,6 +747,9 @@ async fn record_boot_reconciliation(
 /// replayed and integrity-verified on boot, a boot reconciliation is recorded so
 /// the log stays coherent across restarts, and every subsequent fill/rejection is
 /// appended (see [`record_money_path`]).
+///
+/// `routing` is the operator's venue load-balancing config (empty = every order
+/// to its own venue); [`apply_routing`] validates and installs it.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     state: Arc<Mutex<Supervisor>>,
@@ -690,6 +761,7 @@ pub async fn run(
     runs: Option<RunStore>,
     events: Option<tokio::sync::broadcast::Sender<String>>,
     state_store: Option<Box<dyn EventStore>>,
+    routing: crate::config::RoutingConfig,
 ) -> Result<()> {
     let clock = LiveClock;
     let mut router = BrokerRouter::new();
@@ -697,6 +769,9 @@ pub async fn run(
         Venue::Coinbase,
         Box::new(PaperBroker::new(FillConfig::default())),
     );
+    // Apply any operator-configured venue load-balancing. Validated here so a bad
+    // policy/venue name fails the session at startup, not at the first order.
+    apply_routing(&mut router, &routing)?;
 
     // If a run store was given, record this session as a live run — the same
     // artifact shape a backtest and a paper run write, so it appears in the
@@ -896,12 +971,94 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{RouteConfig, RoutingConfig};
     use crate::core::{Bar, Quantity};
-    use crate::engine::SimulatedBroker;
+    use crate::engine::{FillConfig, Order, SimulatedBroker};
     use crate::script::RhaiBot;
     use crate::server::supervisor::{BotHandle, BotState};
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
+
+    fn route(symbol: &str, policy: &str, venues: &[&str]) -> RouteConfig {
+        RouteConfig {
+            symbol: symbol.into(),
+            policy: policy.into(),
+            venues: venues.iter().map(|v| v.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn apply_routing_rejects_an_unknown_policy() {
+        let cfg = RoutingConfig {
+            route: vec![route("BTC-USD", "nonsense", &["coinbase"])],
+            weights: Default::default(),
+        };
+        let err = apply_routing(&mut BrokerRouter::new(), &cfg).unwrap_err();
+        assert!(err.to_string().contains("ROUTING.UNKNOWN_POLICY"));
+    }
+
+    #[test]
+    fn apply_routing_rejects_an_unknown_venue() {
+        let cfg = RoutingConfig {
+            route: vec![route("BTC-USD", "round-robin", &["nope"])],
+            weights: Default::default(),
+        };
+        let err = apply_routing(&mut BrokerRouter::new(), &cfg).unwrap_err();
+        assert!(err.to_string().contains("ROUTING.BAD_VENUE"));
+    }
+
+    #[test]
+    fn apply_routing_rejects_a_bad_weight_venue() {
+        let cfg = RoutingConfig {
+            route: vec![],
+            weights: std::collections::BTreeMap::from([("nope".to_string(), 3)]),
+        };
+        let err = apply_routing(&mut BrokerRouter::new(), &cfg).unwrap_err();
+        assert!(err.to_string().contains("ROUTING.BAD_VENUE"));
+    }
+
+    #[test]
+    fn apply_routing_wires_a_weighted_route_end_to_end() {
+        let mut router = BrokerRouter::new();
+        // Coinbase fills at the reference; Kraken 10% higher on a buy, so the fill
+        // price reveals which venue took each order.
+        router.register(
+            Venue::Coinbase,
+            Box::new(SimulatedBroker::new(FillConfig {
+                fee_bps: 0,
+                slippage_bps: 0,
+            })),
+        );
+        router.register(
+            Venue::Kraken,
+            Box::new(SimulatedBroker::new(FillConfig {
+                fee_bps: 0,
+                slippage_bps: 1000,
+            })),
+        );
+        let cfg = RoutingConfig {
+            route: vec![route("BTC-USD", "weighted", &["coinbase", "kraken"])],
+            weights: std::collections::BTreeMap::from([
+                ("coinbase".to_string(), 3),
+                ("kraken".to_string(), 1),
+            ]),
+        };
+        apply_routing(&mut router, &cfg).unwrap();
+
+        let order = Order {
+            venue: Venue::Coinbase,
+            symbol: Symbol::new("BTC-USD").unwrap(),
+            side: Side::Buy,
+            qty: Quantity(dec!(1)),
+        };
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+        let kraken_fills = (0..4)
+            .map(|_| router.submit(&order, Price(dec!(100)), ts).unwrap().price)
+            .filter(|p| *p == Price(dec!(110)))
+            .count();
+        // A 3:1 weight over four orders routes exactly one to Kraken.
+        assert_eq!(kraken_fills, 1);
+    }
 
     const LONG: &str = r#"
         fn config() { #{ instrument: "BTC-USD", timeframe: "1h",

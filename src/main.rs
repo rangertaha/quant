@@ -1348,6 +1348,7 @@ async fn serve(
         };
         let signals = SignalStore::new(data_dir);
         let feed_events = events_tx.clone();
+        let routing_config = config.routing.clone();
         tokio::spawn(async move {
             if let Err(e) = quant::server::runner::run(
                 supervisor,
@@ -1359,6 +1360,7 @@ async fn serve(
                 Some(runs),
                 Some(feed_events),
                 state_store,
+                routing_config,
             )
             .await
             {

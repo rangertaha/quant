@@ -230,6 +230,9 @@ pub fn default_policies() -> BTreeMap<String, Box<dyn RoutingPolicy>> {
 /// The default policy name applied when a route names none.
 pub const DEFAULT_POLICY: &str = "round-robin";
 
+/// Every built-in policy name, for validating operator config at startup.
+pub const POLICY_NAMES: &[&str] = &["round-robin", "weighted", "lowest-cost", "best-price"];
+
 #[cfg(test)]
 mod tests {
     use super::*;

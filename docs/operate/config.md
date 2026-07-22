@@ -256,7 +256,27 @@ backend = "local"              # or "s3" (feature `aws`) / "gcs" (feature `gcp`)
 [observability]
 # log_level = "quant=debug,info"   # else QUANT_LOG, else the built-in default
 metrics   = false                  # enable the engine metrics counters
+
+# [routing] — venue load-balancing (optional; empty = each order to its own venue)
+# [[routing.route]]
+# symbol = "BTC-USD"
+# policy = "weighted"              # round-robin (default) | weighted | lowest-cost | best-price
+# venues = ["coinbase", "kraken"]  # the eligible venues the policy chooses among
+# [routing.weights]                # per-venue weights for the `weighted` policy
+# coinbase = 3
+# kraken   = 1
 ```
+
+> **`[routing]`.** Each `[[routing.route]]` load-balances one symbol's orders
+> across `venues` by the named `policy`, applied to the live order router at
+> startup. `round-robin` spreads evenly; `weighted` follows `[routing.weights]`;
+> `lowest-cost` picks the cheapest fee+slippage; `best-price` picks the best quote
+> (real per-venue quotes arrive with multi-venue feeds — until then every venue
+> quotes the shared reference). The policy and eligible venues come from THIS
+> operator file, never strategy code, so a bot cannot pick its own venue. A route
+> listing a venue with no registered broker fails over to the next eligible one;
+> an unknown policy or venue name fails the session at startup. A bad
+> `symbol`/`venue` or unknown `policy` is rejected loudly, never silently ignored.
 
 > **Not config sections (yet).** Risk limits, the live/dry-run toggle, per-bot
 > allocations, and the server bind/TLS are set via CLI flags and `POST /commands`

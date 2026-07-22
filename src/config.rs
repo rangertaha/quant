@@ -8,9 +8,11 @@
 //! so a cloud backend reads and writes the same store (no split brain). A local
 //! backend delegates to `Catalog::new` (identical layout), so the zero-config
 //! path is unchanged. Run *results* (`RunStore`) remain local by design. Also
-//! consumed: `[observability]` (logging + metrics), and `[state]` (when
+//! consumed: `[observability]` (logging + metrics), `[state]` (when
 //! `enabled`, `serve` opens the durable event store, replays + verifies it on
-//! boot, and records the money path forward — see `store`).
+//! boot, and records the money path forward — see `store`), and `[routing]`
+//! (per-symbol venue load-balancing, applied to the live `BrokerRouter` — see
+//! `engine::routing`; empty by default, so every order goes to its own venue).
 //! `[data].dir` and `[account]` are parsed and validated but **not yet wired** —
 //! reserved for their phases (the data dir is currently resolved from the
 //! `--data-dir` flag / `QUANT_DATA_DIR`, not this file). The plugin `conf.d`
@@ -47,6 +49,52 @@ pub struct Config {
     pub account: AccountConfig,
     pub observability: ObservabilityConfig,
     pub notifier: NotifierConfig,
+    pub routing: RoutingConfig,
+}
+
+/// Order-routing / venue load-balancing. Empty by default: every order goes to
+/// the broker for its own venue (the single-venue path). Each `[[routing.route]]`
+/// makes one symbol's orders load-balance across `venues` by the named `policy`
+/// (`round-robin` default, or `weighted`/`lowest-cost`/`best-price`). The policy
+/// and eligible venues come from THIS operator config, never strategy code, so a
+/// bot still cannot choose its own venue. `weights` configures the `weighted`
+/// policy (per-venue, global across routes). A route referencing a venue with no
+/// registered broker simply fails over to the next eligible one at submit time.
+///
+/// TOML:
+/// ```toml
+/// [[routing.route]]
+/// symbol = "BTC-USD"
+/// policy = "weighted"
+/// venues = ["coinbase", "kraken"]
+/// [routing.weights]
+/// coinbase = 3
+/// kraken = 1
+/// ```
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingConfig {
+    /// One entry per symbol whose orders load-balance across venues.
+    pub route: Vec<RouteConfig>,
+    /// Per-venue weights for the `weighted` policy, keyed by venue name.
+    pub weights: std::collections::BTreeMap<String, u32>,
+}
+
+/// A single symbol's load-balancing route.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConfig {
+    /// The symbol whose orders this route load-balances, e.g. `"BTC-USD"`.
+    pub symbol: String,
+    /// The routing policy name (default `round-robin`).
+    #[serde(default = "default_routing_policy")]
+    pub policy: String,
+    /// The venues the policy may choose among, by venue name.
+    pub venues: Vec<String>,
+}
+
+fn default_routing_policy() -> String {
+    "round-robin".into()
 }
 
 /// Metrics + logging, off by default so a plain run stays quiet.
@@ -372,6 +420,46 @@ mod tests {
         let cfg = Config::load(Some(&f), dir.path()).unwrap();
         assert_eq!(cfg.observability.log_level.as_deref(), Some("quant=debug"));
         assert!(cfg.observability.metrics);
+    }
+
+    #[test]
+    fn routing_defaults_to_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load(None, dir.path()).unwrap();
+        assert!(cfg.routing.route.is_empty());
+        assert!(cfg.routing.weights.is_empty());
+    }
+
+    #[test]
+    fn parses_a_routing_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("config.toml");
+        std::fs::write(
+            &f,
+            r#"
+            [[routing.route]]
+            symbol = "BTC-USD"
+            policy = "weighted"
+            venues = ["coinbase", "kraken"]
+
+            [[routing.route]]
+            symbol = "ETH-USD"
+            venues = ["coinbase", "kraken"]
+
+            [routing.weights]
+            coinbase = 3
+            kraken = 1
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&f), dir.path()).unwrap();
+        assert_eq!(cfg.routing.route.len(), 2);
+        assert_eq!(cfg.routing.route[0].symbol, "BTC-USD");
+        assert_eq!(cfg.routing.route[0].policy, "weighted");
+        assert_eq!(cfg.routing.route[0].venues, vec!["coinbase", "kraken"]);
+        // Policy defaults to round-robin when omitted.
+        assert_eq!(cfg.routing.route[1].policy, "round-robin");
+        assert_eq!(cfg.routing.weights.get("coinbase"), Some(&3));
     }
 
     #[test]
