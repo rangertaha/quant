@@ -509,6 +509,191 @@ export function dpo(bars: Bar[], length: number): LinePoint[] {
   return out
 }
 
+// ── F3 batch 2 ────────────────────────────────────────────────────────────────
+
+/** Nested EMAs of a value array, each level scattered back to source indices so
+ * DEMA/TEMA can combine levels that start at different offsets. `out[0]` is
+ * EMA¹, `out[1]` EMA², … each a bar-index-aligned (number|null)[]. */
+function nestedEmaArrs(vals: number[], period: number, levels: number): (number | null)[][] {
+  const out: (number | null)[][] = []
+  let prevVals = vals
+  let prevIdx = vals.map((_, i) => i)
+  for (let lv = 0; lv < levels; lv++) {
+    const e = emaArr(prevVals, period)
+    const aligned: (number | null)[] = new Array(vals.length).fill(null)
+    const nextVals: number[] = []
+    const nextIdx: number[] = []
+    for (let k = 0; k < e.length; k++) {
+      if (e[k] != null) {
+        aligned[prevIdx[k]] = e[k]!
+        nextVals.push(e[k]!)
+        nextIdx.push(prevIdx[k])
+      }
+    }
+    out.push(aligned)
+    prevVals = nextVals
+    prevIdx = nextIdx
+  }
+  return out
+}
+
+/** Double EMA: 2·EMA − EMA(EMA). Less lag than a single EMA of the same length. */
+export function dema(bars: Bar[], length: number): LinePoint[] {
+  const [e1, e2] = nestedEmaArrs(closes(bars), length, 2)
+  const out: LinePoint[] = []
+  for (let i = 0; i < bars.length; i++) {
+    if (e2[i] != null) out.push({ time: bars[i].time, value: 2 * e1[i]! - e2[i]! })
+  }
+  return out
+}
+
+/** Triple EMA: 3·EMA − 3·EMA(EMA) + EMA(EMA(EMA)). */
+export function tema(bars: Bar[], length: number): LinePoint[] {
+  const [e1, e2, e3] = nestedEmaArrs(closes(bars), length, 3)
+  const out: LinePoint[] = []
+  for (let i = 0; i < bars.length; i++) {
+    if (e3[i] != null) out.push({ time: bars[i].time, value: 3 * e1[i]! - 3 * e2[i]! + e3[i]! })
+  }
+  return out
+}
+
+/** Chande Momentum Oscillator: 100·(ΣUp − ΣDown)/(ΣUp + ΣDown) over `length`. */
+export function cmo(bars: Bar[], length: number): LinePoint[] {
+  const out: LinePoint[] = []
+  for (let i = length; i < bars.length; i++) {
+    let up = 0
+    let dn = 0
+    for (let j = i - length + 1; j <= i; j++) {
+      const d = bars[j].close - bars[j - 1].close
+      if (d > 0) up += d
+      else dn -= d
+    }
+    const denom = up + dn
+    out.push({ time: bars[i].time, value: denom === 0 ? 0 : (100 * (up - dn)) / denom })
+  }
+  return out
+}
+
+/** Bollinger %B: where price sits within the bands — (close−lower)/(upper−lower). */
+export function bollingerPercentB(bars: Bar[], period: number, mult: number): LinePoint[] {
+  const [upper, , lower] = bollinger(bars, period, mult)
+  const out: LinePoint[] = []
+  for (let k = 0; k < upper.points.length; k++) {
+    const i = period - 1 + k // bollinger series start at bars[period-1]
+    const rng = upper.points[k].value - lower.points[k].value
+    out.push({
+      time: upper.points[k].time,
+      value: rng === 0 ? 0 : (bars[i].close - lower.points[k].value) / rng,
+    })
+  }
+  return out
+}
+
+/** Bollinger Bandwidth: (upper−lower)/middle · 100 — band width relative to price. */
+export function bollingerBandwidth(bars: Bar[], period: number, mult: number): LinePoint[] {
+  const [upper, middle, lower] = bollinger(bars, period, mult)
+  const out: LinePoint[] = []
+  for (let k = 0; k < middle.points.length; k++) {
+    const m = middle.points[k].value
+    out.push({
+      time: middle.points[k].time,
+      value: m === 0 ? 0 : ((upper.points[k].value - lower.points[k].value) / m) * 100,
+    })
+  }
+  return out
+}
+
+/** SMA over a LinePoint series (helper for the smoothed StochRSI lines). */
+function smaPoints(pts: LinePoint[], period: number): LinePoint[] {
+  const out: LinePoint[] = []
+  for (let i = period - 1; i < pts.length; i++) {
+    let sum = 0
+    for (let j = i - period + 1; j <= i; j++) sum += pts[j].value
+    out.push({ time: pts[i].time, value: sum / period })
+  }
+  return out
+}
+
+/** Stochastic RSI: a stochastic oscillator computed over the RSI, then smoothed. */
+export function stochRsi(
+  bars: Bar[],
+  rsiLen: number,
+  stochLen: number,
+  smoothK: number,
+  smoothD: number,
+): NamedSeries[] {
+  const r = rsi(bars, rsiLen)
+  const kRaw: LinePoint[] = []
+  for (let i = stochLen - 1; i < r.length; i++) {
+    let hi = -Infinity
+    let lo = Infinity
+    for (let j = i - stochLen + 1; j <= i; j++) {
+      if (r[j].value > hi) hi = r[j].value
+      if (r[j].value < lo) lo = r[j].value
+    }
+    const rng = hi - lo
+    kRaw.push({ time: r[i].time, value: rng === 0 ? 0 : (100 * (r[i].value - lo)) / rng })
+  }
+  const k = smaPoints(kRaw, smoothK)
+  const d = smaPoints(k, smoothD)
+  return [
+    { key: 'k', color: '#4c9aff', points: k },
+    { key: 'd', color: '#f0a020', points: d },
+  ]
+}
+
+/** Fisher Transform of hl2, normalized over `length`; trigger = the prior value. */
+export function fisher(bars: Bar[], length: number): NamedSeries[] {
+  const hl2 = bars.map((b) => (b.high + b.low) / 2)
+  const fish: LinePoint[] = []
+  const trigger: LinePoint[] = []
+  let value = 0
+  let fishPrev = 0
+  for (let i = length - 1; i < bars.length; i++) {
+    let hi = -Infinity
+    let lo = Infinity
+    for (let j = i - length + 1; j <= i; j++) {
+      if (hl2[j] > hi) hi = hl2[j]
+      if (hl2[j] < lo) lo = hl2[j]
+    }
+    const rng = hi - lo
+    const norm = rng === 0 ? 0 : 2 * ((hl2[i] - lo) / rng) - 1 // [-1, 1]
+    value = 0.33 * norm + 0.67 * value
+    value = Math.max(-0.999, Math.min(0.999, value))
+    const f = 0.5 * Math.log((1 + value) / (1 - value)) + 0.5 * fishPrev
+    trigger.push({ time: bars[i].time, value: fishPrev }) // prior fisher
+    fish.push({ time: bars[i].time, value: f })
+    fishPrev = f
+  }
+  return [
+    { key: 'fisher', color: '#4c9aff', points: fish },
+    { key: 'trigger', color: '#f0a020', points: trigger },
+  ]
+}
+
+/** Coppock Curve: WMA(`wmaLen`) of ROC(`roc1`) + ROC(`roc2`). */
+export function coppock(bars: Bar[], wmaLen: number, roc1: number, roc2: number): LinePoint[] {
+  const r1v: (number | null)[] = new Array(bars.length).fill(null)
+  const r2v: (number | null)[] = new Array(bars.length).fill(null)
+  const a = roc(bars, roc1)
+  const b = roc(bars, roc2)
+  // roc's k-th point corresponds to bars[period + k] (it emits from i=period).
+  for (let k = 0; k < a.length; k++) r1v[roc1 + k] = a[k].value
+  for (let k = 0; k < b.length; k++) r2v[roc2 + k] = b[k].value
+  const sv: number[] = []
+  const si: number[] = []
+  for (let i = 0; i < bars.length; i++) {
+    if (r1v[i] != null && r2v[i] != null) {
+      sv.push(r1v[i]! + r2v[i]!)
+      si.push(i)
+    }
+  }
+  const w = wmaArr(sv, wmaLen)
+  const out: LinePoint[] = []
+  for (let k = 0; k < sv.length; k++) if (w[k] != null) out.push({ time: bars[si[k]].time, value: w[k]! })
+  return out
+}
+
 // ── Volume ───────────────────────────────────────────────────────────────────
 
 /** On-Balance Volume: running total of volume added on up days, subtracted on down days. */

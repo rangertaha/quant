@@ -3,7 +3,7 @@
 // chosen to be exact binary fractions wherever possible so toEqual is exact.
 
 import { describe, expect, it } from 'vitest'
-import { atr, dpo, ema, rsi, sma, wma, type LinePoint } from './indicators'
+import { atr, bollingerPercentB, cmo, dema, dpo, ema, rsi, sma, tema, wma, type LinePoint } from './indicators'
 import type { Bar } from '../types'
 
 /** Build close-only bars (H/L/O don't matter for close-based helpers). */
@@ -186,5 +186,53 @@ describe('dpo', () => {
 
   it('emits nothing on data too short for the shifted SMA', () => {
     expect(dpo(closeBars([10, 12, 14, 16, 18, 20]), 4)).toEqual([])
+  })
+})
+
+describe('F3 batch 2 golden vectors', () => {
+  // CMO length=2, closes [10,12,11,14,13]. Windows of 2 deltas:
+  //  i=2: +2(up),-1(dn) → 100*(2-1)/(2+1) = 33.333…
+  //  i=3: -1(dn),+3(up) → 100*(3-1)/4 = 50
+  //  i=4: +3(up),-1(dn) → 100*(3-1)/4 = 50
+  it('cmo matches hand-computed values', () => {
+    const pts = cmo(closeBars([10, 12, 11, 14, 13]), 2)
+    expect(pts.map((p) => p.value)).toEqual([100 / 3, 50, 50])
+    expect(pts[0].time).toBe(30) // bars[2]
+    expectAscendingNoNaN(pts)
+  })
+
+  // DEMA length=2, closes [10,20,30,40,50]. EMA1=[_,15,25,35,45];
+  // EMA2 aligned {2:20,3:30,4:40}; DEMA = 2·EMA1 − EMA2:
+  //  i=2: 2·25−20=30, i=3: 2·35−30=40, i=4: 2·45−40=50.
+  it('dema matches hand-computed values', () => {
+    const pts = dema(closeBars([10, 20, 30, 40, 50]), 2)
+    expect(pts.map((p) => p.value)).toEqual([30, 40, 50])
+    expect(pts[0].time).toBe(30)
+    expectAscendingNoNaN(pts)
+  })
+
+  // TEMA length=2, same ramp. EMA3 aligned {3:25,4:35}; TEMA=3·E1−3·E2+E3:
+  //  i=3: 3·35−3·30+25=40, i=4: 3·45−3·40+35=50.
+  it('tema matches hand-computed values', () => {
+    const pts = tema(closeBars([10, 20, 30, 40, 50]), 2)
+    expect(pts.map((p) => p.value)).toEqual([40, 50])
+    expect(pts[0].time).toBe(40)
+    expectAscendingNoNaN(pts)
+  })
+
+  // %B period=2 mult=2, closes [10,20,30,40]. Each window: sd=5, band width 20,
+  // and close sits 15 above the lower band → %B = 15/20 = 0.75 throughout.
+  it('bollingerPercentB matches hand-computed values', () => {
+    const pts = bollingerPercentB(closeBars([10, 20, 30, 40]), 2, 2)
+    expect(pts.map((p) => p.value)).toEqual([0.75, 0.75, 0.75])
+    expect(pts[0].time).toBe(20) // bars[period-1]
+    expectAscendingNoNaN(pts)
+  })
+
+  it('all batch-2 indicators emit nothing on too-short data', () => {
+    expect(cmo(closeBars([10]), 2)).toEqual([])
+    expect(dema(closeBars([10, 20]), 5)).toEqual([])
+    expect(tema(closeBars([10, 20]), 5)).toEqual([])
+    expect(bollingerPercentB(closeBars([10]), 2, 2)).toEqual([])
   })
 })
