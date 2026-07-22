@@ -1,8 +1,8 @@
 //! `quant tui` — a full-screen terminal application over a running `quant serve`.
 //!
-//! Where [`top`](crate::top) is an inline status board that repaints in place,
-//! this takes over the screen: it enters the alternate buffer, lays out a
-//! persistent header / bot table / footer, and — crucially — restores the
+//! Unlike an inline status board that repaints in place, this takes over the
+//! screen: it enters the alternate buffer, lays out a persistent header / bot
+//! table / footer, and — crucially — restores the
 //! terminal exactly on exit, whether that exit is `q`, an error via `?`, or a
 //! panic. That restoration is owned by a [`Screen`] guard, so there is no path
 //! that leaves the user in raw mode with a hidden cursor.
@@ -78,7 +78,16 @@ struct Client {
 impl Client {
     fn new(base: &str) -> Self {
         Client {
-            http: reqwest::Client::new(),
+            // A timeout stops a hung/stalled `serve` from freezing the whole
+            // TUI: `snapshot()` runs at the top of every loop iteration,
+            // BEFORE the key-handling code that recognizes `q`/Ctrl+C, so an
+            // `.await` that never returns leaves no in-app way to quit. 5s is
+            // well short of a poll cycle's patience yet generous for a local
+            // control-plane call.
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("reqwest client builds with valid settings"),
             base: base.trim_end_matches('/').to_string(),
             token: std::env::var("QUANT_TOKEN").ok(),
         }
@@ -384,6 +393,34 @@ fn trunc(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression test: `Client` used to build with `reqwest::Client::new()`,
+    /// no timeout. `snapshot()` runs at the top of every loop iteration in
+    /// `run()`, BEFORE the key-handling code that recognizes `q`/Ctrl+C, so a
+    /// hung/stalled `serve` left no in-app way to quit. A stalled response
+    /// must now fail within the client's own timeout, not hang forever.
+    #[tokio::test]
+    async fn a_stalled_server_times_out_rather_than_hanging_forever() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+
+        let client = Client::new(&server.uri());
+        let started = std::time::Instant::now();
+        let result = client.snapshot().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            result.is_err(),
+            "a stalled response must surface as an error"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "must fail well before the 30s stall completes, got {elapsed:?}"
+        );
+    }
 
     #[test]
     fn trunc_keeps_short_strings_and_marks_long_ones() {
