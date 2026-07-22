@@ -153,6 +153,7 @@ hand-coded at each call site. Adding a code means declaring its policy once.
 | `RISK.BUYING_POWER_CLIPPED` | Warn | no |
 | `RISK.BELOW_MIN_NOTIONAL` | Info | no |
 | `RISK.INVALID_REDUCE` | Error | no |
+| `RISK.UNVALUABLE_MARK` | **Critical** | **all bots** |
 | `RISK.DAILY_LOSS_HALT` | **Critical** | **all bots** |
 | `RISK.KILL_SWITCH` | Critical | all bots |
 
@@ -167,10 +168,19 @@ ever examined the original size. Unlike the routine user-facing reject reasons
 above (a strategy hitting its own notional/sleeve limit), an invalid reduction
 is a *plugin bug*, so it carries the `RISK` family-default `Error` severity from
 `severity_of` — worth an alert, not a quiet warn. (The finer Warn/Info policy
-the other rows document is the design target; `severity_of` names only the two
-halts today and resolves every other `RISK.*` code to that `Error` default.)
+the other rows document is the design target; `severity_of` names only the three
+halts — `DAILY_LOSS_HALT`, `KILL_SWITCH`, `UNVALUABLE_MARK` — as `Critical` and
+resolves every other `RISK.*` code to the `Error` default.)
 `disable_plugin` refuses `kind: RiskCheck` outright, and a startup assertion
 verifies the mandatory set is non-empty.
+
+`RISK.UNVALUABLE_MARK` is raised when the account cannot be marked to market in
+its base currency — a held position's quote currency has no FX rate, so
+`Portfolio::equity_in` returns `None`. A mark you cannot value must not trade:
+the live loop engages the kill switch (halting opens, still allowing flattens)
+and CLI `paper` stops. Latent while every instrument is base-quoted (`*-USD`);
+it becomes reachable the moment a cross-currency instrument is deployed without
+a rate.
 
 ### `SCRIPT.*` — bot runtime failure
 

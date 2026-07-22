@@ -66,6 +66,7 @@ pub fn severity_of(code: &str) -> Severity {
         // Capital or correctness at risk — these page.
         "RISK.DAILY_LOSS_HALT"
         | "RISK.KILL_SWITCH"
+        | "RISK.UNVALUABLE_MARK"
         | "VENUE.RECONCILE_MISMATCH"
         | "VENUE.AUTH_FAILED"
         | "DATA.SNAPSHOT_MISMATCH"

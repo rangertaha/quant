@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use crate::backtest::Metrics;
 use crate::core::event::Tick;
 use crate::core::signal::SignalValue;
+use crate::core::FxRates;
 use crate::core::{Bar, Price, Result, Symbol, Timeframe, Venue};
 use crate::data::aggregate::aggregate;
 use crate::data::SignalStore;
@@ -61,6 +62,12 @@ struct LiveRecorder {
     bars_in_market: usize,
     fees: Decimal,
     periods_per_year: f64,
+    /// FX table for valuing the account in its base currency. Empty today (no
+    /// rate feed), which is exactly right while every instrument is base-quoted
+    /// (`*-USD`): same-currency conversion is 1:1 and needs no rate. A held
+    /// position in an unrateable quote currency makes `marked_equity` `None`, and
+    /// the loop halts rather than gate on a wrong number.
+    fx: FxRates,
     /// Pinged after each write so `GET /events` subscribers refetch. `None`
     /// when the session is not served over HTTP (nothing to notify).
     events: Option<tokio::sync::broadcast::Sender<String>>,
@@ -100,15 +107,22 @@ impl LiveRecorder {
             // Seconds in a Julian year over the bar length — the backtest's
             // annualiser, so the live Sharpe is computed identically.
             periods_per_year: 31_557_600.0 / tf.seconds() as f64,
+            fx: FxRates::new(),
             events,
         }
     }
 
-    /// The account's mark-to-market equity at `price` — cash plus every held
-    /// position at that mark. Fed to the supervisor each bar so the risk gate
-    /// sees live equity instead of a frozen construction value.
-    fn marked_equity(&self, price: Price) -> Decimal {
-        self.folio.equity(|_| price)
+    /// The account's mark-to-market equity at `price`, valued in the base
+    /// currency — cash plus every held position at that mark. Fed to the
+    /// supervisor each bar so the risk gate sees live equity instead of a frozen
+    /// construction value.
+    ///
+    /// `None` when a held position's quote currency has no rate in [`Self::fx`]
+    /// — a mark that cannot be valued. The caller must NOT gate on a substitute:
+    /// it halts. For a base-quoted book (all `*-USD` today) this is always
+    /// `Some` and equals the 1:1 `equity()`.
+    fn marked_equity(&self, price: Price) -> Option<Decimal> {
+        self.folio.equity_in(|_| price, &self.fx)
     }
 
     /// Fold a single fill into the account book and the recorded fills list —
@@ -387,6 +401,33 @@ pub fn drive_signals(
     Ok(outcome)
 }
 
+/// Mark-to-market equity for the risk gate, with a fail-safe on an unvaluable
+/// mark.
+///
+/// Returns the recorder's base-currency equity when it can be valued. When it
+/// cannot — a held position's quote currency has no FX rate, so
+/// [`LiveRecorder::marked_equity`] is `None` — the account cannot be gated on a
+/// real number. A mark you cannot value must not trade, so this engages the kill
+/// switch (halting opens; flattens still pass) and returns the last known equity
+/// so the day-anchor and order-rate windows keep rolling. With no recorder, the
+/// supervisor's current equity is used unchanged.
+fn marked_or_halt(sup: &mut Supervisor, recorder: Option<&LiveRecorder>, price: Price) -> Decimal {
+    match recorder.map(|rec| rec.marked_equity(price)) {
+        Some(Some(eq)) => eq,
+        Some(None) => {
+            if !sup.kill_switch {
+                tracing::error!(
+                    "RISK.UNVALUABLE_MARK: account cannot be valued at the current mark \
+                     (missing FX rate) — engaging kill switch"
+                );
+                sup.kill_switch = true;
+            }
+            sup.equity
+        }
+        None => sup.equity,
+    }
+}
+
 /// Subscribe once and drive the supervisor until the feed closes.
 ///
 /// `signals`, when given, records bot publications forward so their history
@@ -456,10 +497,7 @@ pub async fn run(
             // this on the recorder wedged the rate limit for a `runs = None` run
             // (the counter never reset). Use the recorder's marked equity when it
             // exists, else the supervisor's current equity (equity unchanged).
-            let equity = recorder
-                .as_ref()
-                .map(|rec| rec.marked_equity(price))
-                .unwrap_or(sup.equity);
+            let equity = marked_or_halt(&mut sup, recorder.as_ref(), price);
             sup.mark_to_market(equity, clock.now());
             let outcome = drive_signals(
                 &mut sup,
@@ -504,10 +542,7 @@ pub async fn run(
                 // daily-loss halt and concentration cap see live equity (not a
                 // frozen value), AND so the day-anchor / order-rate window roll on
                 // time regardless of the recorder (see the signal path above).
-                let equity = recorder
-                    .as_ref()
-                    .map(|rec| rec.marked_equity(bar.close))
-                    .unwrap_or(sup.equity);
+                let equity = marked_or_halt(&mut sup, recorder.as_ref(), bar.close);
                 sup.mark_to_market(equity, bar.ts_close);
                 let outcome = drive_bar(&mut sup, &mut router, bar, clock.now(), signals.as_ref());
                 let net_target = sup.bots.iter().filter_map(|b| b.last_target).sum::<f64>();
@@ -1088,7 +1123,9 @@ mod tests {
         // ...and marked equity now includes the signal-driven position: at 110 the
         // 10-unit long is worth 100 more than cost (minus the 1 fee already paid).
         assert!(
-            rec.marked_equity(Price(dec!(110))) > dec!(10000),
+            rec.marked_equity(Price(dec!(110)))
+                .expect("USD book values")
+                > dec!(10000),
             "marked equity reflects the signal-driven long"
         );
 
@@ -1107,6 +1144,76 @@ mod tests {
             "the bar emits exactly one equity point"
         );
         assert_eq!(rec.fills.len(), 1, "the bar added no new fill");
+    }
+
+    /// **An unvaluable mark halts rather than gates on a wrong number.** A held
+    /// position whose quote currency has no FX rate (an `ETH-EUR` position in a
+    /// USD book) cannot be marked to the base currency, so `marked_equity` is
+    /// `None` and `marked_or_halt` engages the kill switch.
+    #[test]
+    fn an_unvaluable_mark_engages_the_kill_switch() {
+        use crate::core::event::{Fill, Side};
+        use crate::core::Quantity;
+        use rust_decimal_macros::dec;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        let mut rec = LiveRecorder::new(
+            store,
+            &sym(),
+            Timeframe::H1,
+            dec!(10000),
+            Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
+            None,
+        );
+
+        // A EUR-quoted position enters the USD book; there is no EUR/USD rate.
+        let eur = Symbol::new("ETH-EUR").unwrap();
+        let mut sig = BarOutcome::default();
+        sig.fills.push(Fill {
+            ts: bar(100.0, 0).ts_close,
+            symbol: eur,
+            side: Side::Buy,
+            qty: Quantity(dec!(10)),
+            price: Price(dec!(100)),
+            fee: Price(dec!(1)),
+        });
+        rec.on_signal_fills(&sig, Price(dec!(100))).unwrap();
+
+        assert!(
+            rec.marked_equity(Price(dec!(100))).is_none(),
+            "a EUR position cannot be valued in USD without a rate"
+        );
+
+        let mut sup = Supervisor::new(dec!(10000));
+        assert!(!sup.kill_switch);
+        let eq = marked_or_halt(&mut sup, Some(&rec), Price(dec!(100)));
+        assert!(
+            sup.kill_switch,
+            "an unvaluable mark engages the kill switch"
+        );
+        assert_eq!(eq, sup.equity, "and returns the last-known equity");
+    }
+
+    /// A base-quoted (USD) book values fine and never halts — `marked_or_halt`
+    /// returns the book's equity and leaves the kill switch off.
+    #[test]
+    fn a_usd_book_values_without_halting() {
+        use rust_decimal_macros::dec;
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        let rec = LiveRecorder::new(
+            store,
+            &sym(),
+            Timeframe::H1,
+            dec!(10000),
+            Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
+            None,
+        );
+        let mut sup = Supervisor::new(dec!(10000));
+        let eq = marked_or_halt(&mut sup, Some(&rec), Price(dec!(100)));
+        assert_eq!(eq, dec!(10000), "flat USD book values at starting cash");
+        assert!(!sup.kill_switch, "no halt on a valuable mark");
     }
 
     /// **A profitable round trip taken while the account is underwater is a win.**

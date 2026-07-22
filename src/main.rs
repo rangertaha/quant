@@ -585,6 +585,22 @@ async fn paper(
     // trip's own entry — as the backtest does — not the fixed session start.
     let mut entry_equity: Option<Decimal> = None;
 
+    // Value the account in its base currency for the gate. Empty FX table: right
+    // while every instrument is base-quoted (`*-USD`), where conversion is 1:1
+    // and this equals the plain `equity()`. A held position in an unrateable
+    // quote currency makes `equity_in` `None` — a mark we cannot value must not
+    // trade, so `mark` errors (RISK.UNVALUABLE_MARK) and the session stops rather
+    // than gate on a wrong number. Mirrors the live loop's kill-switch halt.
+    let fx = quant::core::FxRates::new();
+    let mark = |p: &quant::engine::Portfolio, price: quant::core::Price| -> Result<Decimal> {
+        p.equity_in(|_| price, &fx).ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "RISK.UNVALUABLE_MARK: cannot value the account at the current mark \
+                 (missing FX rate)"
+            ))
+        })
+    };
+
     while let Some(tick) = rx.recv().await {
         if seen == 0 {
             println!(
@@ -610,7 +626,7 @@ async fn paper(
             // anchors at the day's first open instead).
             let day = bar.ts_close.date_naive();
             if current_day != Some(day) {
-                day_start_equity = portfolio.equity(|_| bar.close);
+                day_start_equity = mark(&portfolio, bar.close)?;
                 current_day = Some(day);
             }
 
@@ -637,7 +653,7 @@ async fn paper(
                     // apply. Reduce resizes; Reject drops the order (surfaced) so
                     // paper never reaches the broker by an ungated path.
                     let mut state = ProvisionalState {
-                        equity: portfolio.equity(|_| bar.close),
+                        equity: mark(&portfolio, bar.close)?,
                         day_start_equity,
                         exposure: [(
                             bar.symbol.as_str().to_string(),
@@ -712,8 +728,9 @@ async fn paper(
             }
 
             // Mark-to-market at the close, one point per bar — the curve the
-            // metrics and the dashboard both read.
-            let eq = portfolio.equity(|_| bar.close);
+            // metrics and the dashboard both read. Same base-currency valuation
+            // as the gate above (halts on an unvaluable mark).
+            let eq = mark(&portfolio, bar.close)?;
             equity_curve.push(eq);
             equity.push(EquityPoint {
                 ts: bar.ts_close,
