@@ -82,8 +82,17 @@ struct LiveRecorder {
     /// state is always authoritative; a throttled bar's data is written by the
     /// next due persist or the session-end flush (`persist(true)`).
     persist_interval: std::time::Duration,
-    /// When the last full-artifact write happened, for the throttle above.
+    /// When the header was last (re)written, for the throttle above.
     last_persisted: Option<std::time::Instant>,
+    /// Whether the initial full artifact has been written (sidecars + header). The
+    /// first persist writes it in full so the run is discoverable; later persists
+    /// only APPEND the new rows.
+    wrote_once: bool,
+    /// How many rows of each growing array are already on disk, so a persist
+    /// appends only the tail (`self.equity[persisted_equity..]`, etc.).
+    persisted_equity: usize,
+    persisted_fills: usize,
+    persisted_decisions: usize,
 }
 
 impl LiveRecorder {
@@ -126,6 +135,10 @@ impl LiveRecorder {
             // every bar; long enough to cap a fast replay's write amplification.
             persist_interval: std::time::Duration::from_secs(1),
             last_persisted: None,
+            wrote_once: false,
+            persisted_equity: 0,
+            persisted_fills: 0,
+            persisted_decisions: 0,
         }
     }
 
@@ -254,23 +267,79 @@ impl LiveRecorder {
     /// Recompute metrics from the current session state and write the artifact,
     /// then ping any dashboards. Shared by every path that mutates the session.
     ///
-    /// `force` bypasses the [`Self::persist_interval`] throttle — used for the
-    /// session-end flush so the final artifact is always complete on disk. A
-    /// throttled (non-forced) call that falls inside the interval is a no-op: the
-    /// in-memory session state is untouched, so the next due or forced persist
-    /// writes it in full.
+    /// The growing history rows are APPENDED to the run's sidecars every call
+    /// (O(new)) so a watching dashboard sees fresh history without the whole
+    /// artifact being rewritten. Only the small header (summary + metrics — and
+    /// metrics is O(bars) to *compute*) is throttled by [`Self::persist_interval`];
+    /// `force` bypasses that throttle for the session-end flush so the final
+    /// metrics are exact. The first persist writes the full artifact so the run is
+    /// discoverable from the first bar.
     fn persist(&mut self, force: bool) -> Result<()> {
+        if !self.wrote_once {
+            // First write: the full artifact (sidecars + header), establishing the
+            // run on disk. Cheap — only what has accrued so far (usually one bar).
+            let metrics = self.metrics();
+            let artifact = RunArtifact::from_session(
+                &self.id,
+                RunKind::Live,
+                &self.symbol,
+                &self.timeframe,
+                self.created,
+                self.equity.clone(),
+                self.fills.clone(),
+                self.decisions.clone(),
+                &metrics,
+            );
+            self.store.write(&artifact)?;
+            self.wrote_once = true;
+            self.mark_persisted();
+            self.last_persisted = Some(std::time::Instant::now());
+            self.ping();
+            return Ok(());
+        }
+
+        // Append only the new tail of each array — O(new), the point of the split.
+        self.store.append_rows(
+            &self.id,
+            &self.equity[self.persisted_equity..],
+            &self.fills[self.persisted_fills..],
+            &self.decisions[self.persisted_decisions..],
+        )?;
+        self.mark_persisted();
+
+        // Rewrite the header (recomputed metrics) — throttled, since metrics is
+        // O(bars) to compute. `force` (session end) always writes exact metrics.
         let now = std::time::Instant::now();
-        if !force {
-            if let Some(last) = self.last_persisted {
-                if now.duration_since(last) < self.persist_interval {
-                    return Ok(());
-                }
-            }
+        let due = force
+            || self
+                .last_persisted
+                .is_none_or(|last| now.duration_since(last) >= self.persist_interval);
+        if !due {
+            return Ok(());
         }
         self.last_persisted = Some(now);
+        let metrics = self.metrics();
+        // The header needs only summary + metrics; pass empty vecs to avoid an
+        // O(bars) clone of the full history (`write_header` ignores the arrays).
+        let header = RunArtifact::from_session(
+            &self.id,
+            RunKind::Live,
+            &self.symbol,
+            &self.timeframe,
+            self.created,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &metrics,
+        );
+        self.store.write_header(&header)?;
+        self.ping();
+        Ok(())
+    }
 
-        let metrics = Metrics::compute(
+    /// Recompute the run metrics from the current session state.
+    fn metrics(&self) -> Metrics {
+        Metrics::compute(
             &self.equity_curve,
             self.trades,
             self.round_trips,
@@ -278,27 +347,23 @@ impl LiveRecorder {
             self.fees,
             self.bars_in_market,
             self.periods_per_year,
-        );
-        let artifact = RunArtifact::from_session(
-            &self.id,
-            RunKind::Live,
-            &self.symbol,
-            &self.timeframe,
-            self.created,
-            self.equity.clone(),
-            self.fills.clone(),
-            self.decisions.clone(),
-            &metrics,
-        );
-        self.store.write(&artifact)?;
+        )
+    }
 
-        // Ping any dashboards watching. A send error means no subscribers — the
-        // common case for a headless server — and is not a failure: the artifact
-        // is already on disk, so a dashboard that connects later still sees it.
+    /// Record that every accrued row is now on disk.
+    fn mark_persisted(&mut self) {
+        self.persisted_equity = self.equity.len();
+        self.persisted_fills = self.fills.len();
+        self.persisted_decisions = self.decisions.len();
+    }
+
+    /// Ping any dashboards watching. A send error means no subscribers — the
+    /// common case for a headless server — and is not a failure: the artifact is
+    /// already on disk, so a dashboard that connects later still sees it.
+    fn ping(&self) {
         if let Some(tx) = &self.events {
             let _ = tx.send(format!(r#"{{"run":"{}","kind":"live"}}"#, self.id));
         }
-        Ok(())
     }
 }
 
@@ -1457,8 +1522,8 @@ mod tests {
         // Bar 1: no fill, price rises — equity marks up.
         rec.on_bar(&bar(110.0, 1), &BarOutcome::default(), 1.0)
             .unwrap();
-        // Flush the throttled tail, as `run` does when the feed closes, so the
-        // on-disk artifact is complete.
+        // Flush, as `run` does when the feed closes, so the header carries the
+        // final exact metrics (the history rows are already appended each bar).
         rec.persist(true).unwrap();
 
         // The run is on disk, shaped like any other, and marked to market.
@@ -1485,13 +1550,13 @@ mod tests {
         assert!(ping.contains("\"kind\":\"live\""));
     }
 
-    /// The full-artifact write is THROTTLED to bound the O(bars²) amplification:
-    /// two bars within the persist interval write once, so an immediate read is
-    /// stale (the first bar only). The session-end flush (`persist(true)`, as
-    /// `run` does when the feed closes) then writes the COMPLETE artifact — so
-    /// throttling never loses data, it only defers the disk write.
+    /// The growing rows are APPENDED to per-type sidecars every bar — O(new) — so
+    /// the dashboard sees fresh history WITHOUT the whole artifact being rewritten
+    /// each bar (the O(bars²) fix; only the small metrics header is throttled).
+    /// After two bars the reconstructed artifact carries both equity points, and
+    /// the rows live in an append-only sidecar, not the run.json header.
     #[test]
-    fn the_full_artifact_write_is_throttled_then_flushed_complete() {
+    fn history_rows_are_appended_to_sidecars_every_bar() {
         let dir = tempfile::tempdir().unwrap();
         let store = RunStore::new(dir.path());
         let mut rec = LiveRecorder::new(
@@ -1502,7 +1567,6 @@ mod tests {
             Utc.timestamp_opt(1_704_117_600, 0).unwrap(),
             None,
         );
-        // Two bars within the 1s interval → only the first writes to disk.
         rec.on_bar(&bar(100.0, 0), &BarOutcome::default(), 0.0)
             .unwrap();
         rec.on_bar(&bar(101.0, 1), &BarOutcome::default(), 0.0)
@@ -1510,18 +1574,24 @@ mod tests {
 
         let read = RunStore::new(dir.path());
         let id = read.list().unwrap()[0].id.clone();
-        assert_eq!(
-            read.get(&id).unwrap().unwrap().equity.len(),
-            1,
-            "the second bar is throttled — the on-disk artifact lags by up to the interval"
-        );
-
-        // The session-end flush writes the complete artifact — nothing is lost.
-        rec.persist(true).unwrap();
+        // Both bars' equity points are on disk immediately — appended, not deferred.
         assert_eq!(
             read.get(&id).unwrap().unwrap().equity.len(),
             2,
-            "the flush catches the throttled tail up"
+            "each bar appended its row; history is fresh with no whole-artifact rewrite"
+        );
+        // The rows live in the append-only sidecar; the run.json header holds none.
+        let run_dir = dir.path().join("runs").join(&id);
+        assert!(
+            run_dir.join("equity.ndjson").exists(),
+            "equity rows are in the append-only sidecar"
+        );
+        let header: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(run_dir.join("run.json")).unwrap()).unwrap();
+        assert_eq!(
+            header["equity"].as_array().unwrap().len(),
+            0,
+            "the header carries no rows — they are split into the sidecar"
         );
     }
 

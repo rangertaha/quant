@@ -9,12 +9,25 @@
 //! Artifacts are written under `<data_dir>/runs/<id>/`:
 //!
 //! ```text
-//! runs/bt_2024.../meta.json    # the summary, read by the run list
-//! runs/bt_2024.../run.json     # the full artifact, read on demand
+//! runs/bt_2024.../meta.json           # the summary, read by the run list
+//! runs/bt_2024.../run.json            # the header: summary + metrics (arrays empty)
+//! runs/bt_2024.../equity.ndjson       # the growing rows, one JSON object per line
+//! runs/bt_2024.../fills.ndjson
+//! runs/bt_2024.../decisions.ndjson
+//! runs/bt_2024.../rejections.ndjson
 //! ```
 //!
 //! `meta.json` is split out so listing every run does not deserialize every
 //! equity curve — the list view stays cheap no matter how many runs accrue.
+//!
+//! **Append-only rows.** The growing arrays (equity/fills/decisions/rejections)
+//! live in per-type NDJSON sidecars so a LIVE recorder appends only the new rows
+//! each bar — O(new) — instead of rewriting the whole growing artifact every bar
+//! (O(bars) per bar → O(bars²) over a session). Only the small `run.json` header
+//! (summary + metrics) is rewritten. [`RunStore::get`] reconstructs the full
+//! artifact from the header + sidecars, and is BACKWARD-COMPATIBLE: an old
+//! `run.json` that still carries the full arrays (and has no sidecars) reads
+//! exactly as before.
 //!
 //! The store holds no clock: a caller stamps `created` and mints the id. Keeping
 //! ambient time out of here is what lets it be tested deterministically.
@@ -513,7 +526,60 @@ impl RunStore {
     /// half-written `run.json` that `get()` hard-errors on: a reader sees either
     /// the old complete file or the new one.
     pub fn write(&self, artifact: &RunArtifact) -> Result<()> {
-        let id = &artifact.summary.id;
+        let dir = self.checked_dir(&artifact.summary.id)?;
+        // Body (the sidecar rows) BEFORE the index (run.json header + meta.json),
+        // so a crash never leaves a summary pointing at rows that are not there.
+        // One-shot: rewrite each sidecar in full (atomic), replacing any stale copy.
+        write_ndjson(&dir.join("equity.ndjson"), &artifact.equity)?;
+        write_ndjson(&dir.join("fills.ndjson"), &artifact.fills)?;
+        write_ndjson(&dir.join("decisions.ndjson"), &artifact.decisions)?;
+        write_ndjson(&dir.join("rejections.ndjson"), &artifact.rejections)?;
+        self.write_header(artifact)
+    }
+
+    /// Append new history rows to the sidecars — O(new), the live recorder's
+    /// per-bar path. The header must be (re)written separately with
+    /// [`Self::write_header`] once the run is meant to be discoverable.
+    pub fn append_rows(
+        &self,
+        id: &str,
+        equity: &[EquityPoint],
+        fills: &[RunFill],
+        decisions: &[DecisionPoint],
+    ) -> Result<()> {
+        let dir = self.checked_dir(id)?;
+        append_ndjson(&dir.join("equity.ndjson"), equity)?;
+        append_ndjson(&dir.join("fills.ndjson"), fills)?;
+        append_ndjson(&dir.join("decisions.ndjson"), decisions)?;
+        Ok(())
+    }
+
+    /// Write only the small header — `run.json` (summary + metrics, arrays emptied
+    /// because the rows live in the sidecars) and `meta.json` (the list index).
+    /// O(1) regardless of session length.
+    pub fn write_header(&self, artifact: &RunArtifact) -> Result<()> {
+        let dir = self.checked_dir(&artifact.summary.id)?;
+        // The header carries the summary + metrics but NOT the rows.
+        let header = RunArtifact {
+            summary: artifact.summary.clone(),
+            metrics: artifact.metrics.clone(),
+            equity: Vec::new(),
+            fills: Vec::new(),
+            decisions: Vec::new(),
+            rejections: Vec::new(),
+        };
+        let bytes = serde_json::to_vec_pretty(&header).map_err(json_err)?;
+        write_atomic(&dir.join("run.json"), &bytes)?;
+        let meta = serde_json::to_vec_pretty(&artifact.summary).map_err(json_err)?;
+        write_atomic(&dir.join("meta.json"), &meta)?;
+        Ok(())
+    }
+
+    /// Validate the id and prepare the run directory. `write_atomic` fsyncs each
+    /// file's parent (this dir), but not `root`, so a power loss right after the
+    /// file writes could lose the whole dir even though the files were durable —
+    /// fsync `root` here so the new directory entry survives.
+    fn checked_dir(&self, id: &str) -> Result<PathBuf> {
         if !is_safe_id(id) {
             return Err(Error::Other(anyhow::anyhow!(
                 "refusing to write run with unsafe id {id:?} (must be one path component)"
@@ -521,18 +587,8 @@ impl RunStore {
         }
         let dir = self.dir(id);
         fs::create_dir_all(&dir)?;
-        // Persist the new run directory's own entry in `root`. write_atomic fsyncs
-        // each file's parent (this dir), but not `root`, so without this a power
-        // loss right after the file writes could lose the whole dir even though the
-        // files inside were durable.
         fsync_dir(&self.root);
-
-        let full = serde_json::to_vec_pretty(artifact).map_err(json_err)?;
-        write_atomic(&dir.join("run.json"), &full)?;
-
-        let meta = serde_json::to_vec_pretty(&artifact.summary).map_err(json_err)?;
-        write_atomic(&dir.join("meta.json"), &meta)?;
-        Ok(())
+        Ok(dir)
     }
 
     /// Every run's summary, newest first.
@@ -571,15 +627,87 @@ impl RunStore {
         if !is_safe_id(id) {
             return Ok(None);
         }
-        let path = self.dir(id).join("run.json");
-        let bytes = match fs::read(&path) {
+        let dir = self.dir(id);
+        let bytes = match fs::read(dir.join("run.json")) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let artifact = serde_json::from_slice(&bytes).map_err(json_err)?;
+        let mut artifact: RunArtifact = serde_json::from_slice(&bytes).map_err(json_err)?;
+        // Reconstruct the growing arrays from the sidecars. A present sidecar
+        // OVERRIDES the (empty, in the split format) run.json array. Its ABSENCE —
+        // an old run.json that still carries the full arrays — leaves them as read,
+        // so old runs stay readable unchanged.
+        if let Some(v) = read_ndjson(&dir.join("equity.ndjson"))? {
+            artifact.equity = v;
+        }
+        if let Some(v) = read_ndjson(&dir.join("fills.ndjson"))? {
+            artifact.fills = v;
+        }
+        if let Some(v) = read_ndjson(&dir.join("decisions.ndjson"))? {
+            artifact.decisions = v;
+        }
+        if let Some(v) = read_ndjson(&dir.join("rejections.ndjson"))? {
+            artifact.rejections = v;
+        }
         Ok(Some(artifact))
     }
+}
+
+/// Write `rows` as NDJSON (one JSON object per line) atomically — a full rewrite,
+/// for the one-shot path.
+fn write_ndjson<T: Serialize>(path: &Path, rows: &[T]) -> Result<()> {
+    let mut buf = Vec::new();
+    for row in rows {
+        buf.append(&mut serde_json::to_vec(row).map_err(json_err)?);
+        buf.push(b'\n');
+    }
+    write_atomic(path, &buf)
+}
+
+/// Append `rows` as NDJSON lines to `path` (creating it), fsync'd so earlier bars'
+/// rows survive a crash. Not atomic-whole-file like [`write_atomic`], but the run
+/// artifact is a display record (the event store is the durable money log), and a
+/// crash can only tear the final line — which [`read_ndjson`] skips.
+fn append_ndjson<T: Serialize>(path: &Path, rows: &[T]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    use std::io::Write;
+    let mut buf = Vec::new();
+    for row in rows {
+        buf.append(&mut serde_json::to_vec(row).map_err(json_err)?);
+        buf.push(b'\n');
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    f.write_all(&buf)?;
+    f.sync_data()?;
+    Ok(())
+}
+
+/// Read an NDJSON sidecar into a vector, or `None` if the file does not exist (an
+/// old run with no sidecars). A line that fails to parse — a torn final line from
+/// a crash mid-append — is skipped, not fatal.
+fn read_ndjson<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<Vec<T>>> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_slice(line) {
+            Ok(row) => out.push(row),
+            Err(e) => tracing::warn!(?path, "skipping unparseable run row (torn line?): {e}"),
+        }
+    }
+    Ok(Some(out))
 }
 
 fn json_err(e: serde_json::Error) -> Error {
@@ -690,6 +818,78 @@ mod tests {
         store.write(&run).unwrap();
         let read = store.get("bt_1").unwrap().unwrap();
         assert_eq!(read, run);
+    }
+
+    /// BACKWARD COMPATIBILITY: a run written in the OLD format — the full arrays
+    /// inside `run.json`, no sidecars — still reads correctly. `get` keeps the
+    /// run.json arrays when a sidecar is absent.
+    #[test]
+    fn an_old_full_array_run_json_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        let run = artifact("bt_old", RunKind::Backtest, 1_000);
+        // Old layout: the whole artifact serialized into run.json, and NO sidecars.
+        let run_dir = dir.path().join("runs").join("bt_old");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("run.json"),
+            serde_json::to_vec_pretty(&run).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("meta.json"),
+            serde_json::to_vec_pretty(&run.summary).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(store.get("bt_old").unwrap().unwrap(), run);
+    }
+
+    /// A torn final sidecar line — what a crash mid-append leaves — is skipped, not
+    /// fatal: `get` returns the valid rows.
+    #[test]
+    fn a_torn_sidecar_line_is_skipped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        let run = artifact("live_torn", RunKind::Live, 2_000); // 2 equity points
+        store.write(&run).unwrap();
+
+        // Append a truncated JSON fragment (no newline), as a crash mid-append would.
+        use std::io::Write;
+        let eq = dir
+            .path()
+            .join("runs")
+            .join("live_torn")
+            .join("equity.ndjson");
+        let mut f = fs::OpenOptions::new().append(true).open(&eq).unwrap();
+        f.write_all(b"{\"ts\":\"brok").unwrap();
+
+        assert_eq!(
+            store.get("live_torn").unwrap().unwrap().equity.len(),
+            2,
+            "the torn line is skipped; the valid rows survive"
+        );
+    }
+
+    /// `append_rows` extends the sidecars; `get` reconstructs the combined artifact
+    /// — the incremental (live) write path.
+    #[test]
+    fn append_rows_extends_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::new(dir.path());
+        let mut run = artifact("live_app", RunKind::Live, 3_000);
+        store.write(&run).unwrap();
+
+        let extra = EquityPoint {
+            ts: t(3_000 + 7200),
+            equity: 11_000.0,
+        };
+        store
+            .append_rows("live_app", std::slice::from_ref(&extra), &[], &[])
+            .unwrap();
+        run.equity.push(extra);
+
+        assert_eq!(store.get("live_app").unwrap().unwrap(), run);
     }
 
     #[test]

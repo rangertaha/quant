@@ -8,14 +8,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **The live run recorder throttles its full-artifact writes** (was O(bars²)).
-  `serve`'s `LiveRecorder` rewrote the entire, growing run artifact (equity curve
-  + all fills + decisions) on every bar — O(bars) per bar, O(bars²) per session.
-  It now writes at most once per wall-clock second, so a real-time live session
-  (bars ≥ 1s apart) still persists every bar with zero staleness, while a fast
-  replay or sub-second-bar burst is capped to one write per second. The in-memory
-  state is authoritative; the session-end flush writes the complete artifact, so
-  no data is lost. (`paper`/backtest already write once, at the end.)
+- **Run artifacts are now append-only** (was an O(bars²) rewrite). `serve`'s
+  `LiveRecorder` rewrote the *entire*, growing run artifact (equity curve + all
+  fills + decisions) on every bar — O(bars) per bar, **O(bars²) per session**. The
+  growing arrays now live in per-type NDJSON **sidecar** files (`equity.ndjson`,
+  `fills.ndjson`, …), so the recorder **appends only the new rows each bar** —
+  O(new). `run.json` holds just the small header (summary + metrics); only that
+  header is rewritten (and its metrics recompute is throttled to once per second).
+  `GET /runs/{id}` reconstructs the full artifact from the header + sidecars, and
+  is **backward-compatible** — an old `run.json` with the full arrays and no
+  sidecars reads unchanged. A torn final sidecar line (a crash mid-append) is
+  skipped. (`paper`/backtest still write the artifact once, at the end.)
 - **The sweep grid search now runs in parallel** (`rayon`). Each `(fast, slow)`
   combo is an independent backtest over the same shared, read-only bars, so the
   grid is embarrassingly parallel — it now uses every core (near-linear speedup)
