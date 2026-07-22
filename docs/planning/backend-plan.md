@@ -16,7 +16,8 @@ real broker registered, which is deliberately not done yet (see Phase 5).
 
 **HTTP API** — the control plane is built: bots, account, commands
 (pause/resume/flatten/kill, idempotency-keyed), jobs, secrets, plugins, alerts
-(definitions), runs, bars, indicators, symbols/search, SSE events, an
+(definitions, now fired server-side on a live crossing), runs, bars, indicators,
+symbols/search, SSE events, an
 authenticated `GET /metrics` (Prometheus), the live L1 `GET /quote/{symbol}`
 (Phase 3 item 5), and docs. One route remains a stub:
 `POST /secrets/{name}/test` (shape-only — see Phase 5).
@@ -67,17 +68,21 @@ Confirmed by zero-production-caller inventory. Ordered by value and dependency.
    `GET /quote/{symbol}` serves live bid/ask/mid/spread (404 until the first
    quote). This is the cache **server-side alert firing** will read.
 
-6. **L2 book feeds** — `stream_book` is built for several venues but internal-only
+6. ✅ **Server-side alert crossing evaluation** — `serve` evaluates stored alerts
+   against the live quote cache and fires on a crossing (the first quote only
+   sets a per-symbol baseline, so a rule never fires on the stale price it was
+   created at). A fired alert is disarmed once and stamped `triggered_at`, and an
+   `events` refresh is pushed. Decoupled from the notifier bus on purpose: its
+   per-code cooldown is for repeating system codes and would collapse distinct
+   price alerts. Owner: `src/server/alerts.rs`, `src/main.rs`.
+
+7. **L2 book feeds** — `stream_book` is built for several venues but internal-only
    and unwired; it needs **sequence-gap resync + crossed-book flagging** before
    wiring. (Independent of the L1 route above.) *Remaining.*
 
-   Also remaining from Phase 3: **server-side alert crossing evaluation** over
-   the now-populated quote cache (fires `list_alerts` server-side instead of only
-   the client).
-
 ### Phase 4 — Durability
 
-7. **Wire the event store** — `src/store/` (event log + projection, SQLite/PG) is
+8. **Wire the event store** — `src/store/` (event log + projection, SQLite/PG) is
    built and tested but the live path uses `RunStore`; there is no
    replay-on-boot. Wiring it is the M3 "log is not wired in" gap: append the
    engine's events, and reconstruct state on restart by replaying then
@@ -86,7 +91,7 @@ Confirmed by zero-production-caller inventory. Ordered by value and dependency.
 
 ### Phase 5 — Live execution (deliberately gated, safety-critical)
 
-8. **Register a real broker** — `CoinbaseBroker`/`PolymarketBroker` are built
+9. **Register a real broker** — `CoinbaseBroker`/`PolymarketBroker` are built
    (HMAC/L2 signing, balances) but never registered; `serve` runs `PaperBroker`.
    Arming is intentionally hard: `kill_switch` engaged, `live_enabled` off,
    `dry_run` on, `credentials_tested` false by default. Registering a real
@@ -94,7 +99,7 @@ Confirmed by zero-production-caller inventory. Ordered by value and dependency.
    with the notifier (Phase 2) and event store (Phase 4) in place. Owner:
    `src/plugins/egress/broker/`, `src/server/runner.rs`.
 
-9. **`POST /secrets/{name}/test` real probe** — currently shape-only; a real
+10. **`POST /secrets/{name}/test` real probe** — currently shape-only; a real
    authenticated venue probe pairs with Phase 5 arming (`credentials_tested`).
 
 ## Out of scope

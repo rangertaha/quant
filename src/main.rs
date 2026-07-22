@@ -1200,22 +1200,81 @@ async fn serve(
         let tf: Timeframe = "1m".parse()?;
         println!("  feed  {instrument} {tf} (one subscription, shared)");
 
-        // L1 quote feed → the cache `GET /quote` serves (and which server-side
-        // alert-crossing evaluation is planned to read; alerts fire client-side
-        // for now). Coinbase is the feed venue (bots are pinned to it); an
-        // unsupported venue logs once and does not retry. A dropped socket
-        // reconnects. Quotes are keyed by uppercased symbol, how `/quote` looks
-        // them up.
+        // L1 quote feed → the cache `GET /quote` serves and which server-side
+        // alert-crossing evaluation reads. Coinbase is the feed venue (bots are
+        // pinned to it); an unsupported venue logs once and does not retry. A
+        // dropped socket reconnects. Quotes are keyed by uppercased symbol, how
+        // `/quote` looks them up.
         let quote_cache = state.latest_quotes.clone();
         let quote_symbol = instrument.clone();
+        let alert_store = quant::server::alerts::AlertStore::new(data_dir.clone());
+        let alert_events = events_tx.clone();
         tokio::spawn(async move {
             let (qtx, mut qrx) = tokio::sync::mpsc::channel::<quant::core::Quote>(256);
             tokio::spawn(async move {
+                use quant::server::alerts::AlertMonitor;
+                let mut monitor = AlertMonitor::new();
+                // Alert definitions change over HTTP rarely and quotes arrive
+                // often, so evaluate against a cached list refreshed every N
+                // quotes (and immediately after a fire, to drop the now-disarmed
+                // rule) rather than re-reading the file per quote.
+                let mut alerts = alert_store.list().unwrap_or_default();
+                let mut since_reload: u32 = 0;
                 while let Some(q) = qrx.recv().await {
+                    let key = q.symbol.as_str().to_uppercase();
+                    let mid = q.mid();
                     quote_cache
                         .lock()
                         .expect("quotes lock")
-                        .insert(q.symbol.as_str().to_uppercase(), q);
+                        .insert(key, q.clone());
+
+                    since_reload += 1;
+                    if since_reload >= 32 {
+                        since_reload = 0;
+                        if let Ok(a) = alert_store.list() {
+                            alerts = a;
+                        }
+                    }
+
+                    // Owned copies so the `alerts` borrow is released before we
+                    // reload it below.
+                    let price = rust_decimal::prelude::ToPrimitive::to_f64(&mid.0);
+                    let Some(price) = price else { continue };
+                    let fired: Vec<(String, String, Option<String>)> = monitor
+                        .observe(q.symbol.as_str(), price, &alerts)
+                        .into_iter()
+                        .map(|a| {
+                            (
+                                a.id.clone(),
+                                format!("{} {} {}", a.symbol, a.op.as_str(), a.price),
+                                a.message.clone(),
+                            )
+                        })
+                        .collect();
+                    if fired.is_empty() {
+                        continue;
+                    }
+                    for (id, desc, message) in &fired {
+                        // Fire-once: disarm and stamp. A lost write just means the
+                        // rule may re-fire on a later crossing — never a panic.
+                        match alert_store.mark_triggered(id, chrono::Utc::now()) {
+                            Ok(true) => match message {
+                                Some(m) => {
+                                    tracing::info!(alert = %id, "price alert fired: {desc} — {m}")
+                                }
+                                None => tracing::info!(alert = %id, "price alert fired: {desc}"),
+                            },
+                            Ok(false) => {} // already disarmed by a concurrent fire
+                            Err(e) => {
+                                tracing::warn!(alert = %id, "alert fired but could not be recorded: {e}")
+                            }
+                        }
+                    }
+                    // Drop the disarmed rules and nudge any dashboard to refetch.
+                    if let Ok(a) = alert_store.list() {
+                        alerts = a;
+                    }
+                    let _ = alert_events.send(String::from("alerts"));
                 }
             });
             quant::plugins::ingress::data_source::stream_quotes_resilient(

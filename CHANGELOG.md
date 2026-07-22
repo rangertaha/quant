@@ -41,6 +41,13 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Live L1 quotes** — `serve` runs a resilient Coinbase quote feed, so
   `GET /quote/{symbol}` serves live bid/ask/mid/spread (404 until the first
   quote) instead of always 404-ing.
+- **Server-side price-alert firing** — `serve` now evaluates stored alerts
+  against the live quote feed and fires on a *crossing* (a transition through
+  the level, not a level-satisfied state; the first quote only sets a baseline,
+  so an alert never fires on the stale price it was created at). A fired alert is
+  disarmed once and stamped with `triggered_at` (visible via `GET /alerts`), and
+  an `events` refresh is pushed. Previously alerts fired only client-side, so a
+  headless `serve` never triggered them.
 - **Desktop app (`ui/` + `src-tauri/`)**: named/multi layout documents with
   native export/import to `.json`, an Object Tree panel (indicators + drawings:
   select/toggle-visibility/delete), Renko and Line Break chart types, 16 new

@@ -52,9 +52,58 @@ pub struct Alert {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// Whether the alert is armed. Kept for a future enable/disable toggle; new
-    /// alerts are created active.
+    /// alerts are created active. Server-side firing disarms an alert when it
+    /// triggers (fire-once), recording `triggered_at`.
     pub active: bool,
     pub created_at: DateTime<Utc>,
+    /// When the alert last fired (server-side crossing evaluation), or `None` if
+    /// it has not. Distinguishes a *fired* alert from one merely disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triggered_at: Option<DateTime<Utc>>,
+}
+
+/// Whether `now` crossed `level` in the direction `op` requires, given the
+/// previous price `prev`.
+///
+/// A crossing is a transition THROUGH the level, not a level-satisfied state: an
+/// `above 70k` alert set while the market is already at 71k does not fire until
+/// the price dips below 70k and rises back through it. The first observation
+/// (`prev` is `None`) only establishes a baseline and never fires — so an alert
+/// cannot fire on the stale price it happened to be created at.
+pub fn crossed(prev: Option<f64>, now: f64, op: AlertOp, level: f64) -> bool {
+    let Some(prev) = prev else { return false };
+    match op {
+        AlertOp::Above => prev < level && now >= level,
+        AlertOp::Below => prev > level && now <= level,
+    }
+}
+
+/// Tracks the last price per symbol so live prices can be evaluated against
+/// alert definitions for *crossings* (see [`crossed`]) rather than a
+/// level-satisfied state. Server-side; the CLI/backtest paths never build one.
+#[derive(Default)]
+pub struct AlertMonitor {
+    /// Last price seen per uppercased symbol.
+    last_price: std::collections::HashMap<String, f64>,
+}
+
+impl AlertMonitor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed a fresh `price` for `symbol` and return the alerts in `alerts` that
+    /// crossed on this observation — active, matching the symbol, and whose level
+    /// the price just transitioned through. Updates the per-symbol baseline.
+    pub fn observe<'a>(&mut self, symbol: &str, price: f64, alerts: &'a [Alert]) -> Vec<&'a Alert> {
+        let key = symbol.to_uppercase();
+        let prev = self.last_price.insert(key.clone(), price);
+        alerts
+            .iter()
+            .filter(|a| a.active && a.symbol.to_uppercase() == key)
+            .filter(|a| crossed(prev, price, a.op, a.price))
+            .collect()
+    }
 }
 
 /// The fields a client supplies to create an alert. The id, `active`, and
@@ -162,12 +211,29 @@ impl AlertStore {
             message: new.message.filter(|m| !m.trim().is_empty()),
             active: true,
             created_at: Utc::now(),
+            triggered_at: None,
         };
         let _guard = write_lock();
         let mut alerts = self.list()?;
         alerts.push(alert.clone());
         self.save(&alerts)?;
         Ok(alert)
+    }
+
+    /// Mark an alert as fired: record `ts` and disarm it (fire-once), so it does
+    /// not re-fire on every subsequent quote past the level. `true` if an active
+    /// alert with that id was found and updated, `false` otherwise (unknown id,
+    /// or already fired). Serialized like the other mutations.
+    pub fn mark_triggered(&self, id: &str, ts: DateTime<Utc>) -> Result<bool> {
+        let _guard = write_lock();
+        let mut alerts = self.list()?;
+        let Some(alert) = alerts.iter_mut().find(|a| a.id == id && a.active) else {
+            return Ok(false);
+        };
+        alert.active = false;
+        alert.triggered_at = Some(ts);
+        self.save(&alerts)?;
+        Ok(true)
     }
 
     /// Delete an alert by id; `true` if one was removed, `false` if the id was
@@ -200,6 +266,98 @@ mod tests {
             price,
             message: None,
         }
+    }
+
+    #[test]
+    fn crossing_needs_a_transition_through_the_level() {
+        // Above: fires only when the price rises FROM below TO at/through 100.
+        assert!(
+            crossed(Some(99.0), 100.0, AlertOp::Above, 100.0),
+            "99 -> 100 up"
+        );
+        assert!(
+            crossed(Some(99.0), 101.0, AlertOp::Above, 100.0),
+            "99 -> 101 up"
+        );
+        assert!(
+            !crossed(Some(101.0), 102.0, AlertOp::Above, 100.0),
+            "already above"
+        );
+        assert!(
+            !crossed(Some(99.0), 99.5, AlertOp::Above, 100.0),
+            "still below"
+        );
+        // Below: fires on a downward crossing.
+        assert!(
+            crossed(Some(101.0), 100.0, AlertOp::Below, 100.0),
+            "101 -> 100 down"
+        );
+        assert!(
+            !crossed(Some(99.0), 98.0, AlertOp::Below, 100.0),
+            "already below"
+        );
+        // First observation establishes a baseline and never fires — an alert
+        // does not fire on the stale price it was created at.
+        assert!(
+            !crossed(None, 200.0, AlertOp::Above, 100.0),
+            "no prev, no fire"
+        );
+    }
+
+    #[test]
+    fn monitor_fires_active_matching_alerts_on_a_crossing() {
+        let mut mon = AlertMonitor::new();
+        let a = Alert {
+            id: "a".into(),
+            symbol: "BTC-USD".into(),
+            op: AlertOp::Above,
+            price: 70_000.0,
+            message: None,
+            active: true,
+            created_at: Utc::now(),
+            triggered_at: None,
+        };
+        let inactive = Alert {
+            id: "b".into(),
+            active: false,
+            ..a.clone()
+        };
+        let other_symbol = Alert {
+            id: "c".into(),
+            symbol: "ETH-USD".into(),
+            ..a.clone()
+        };
+        let alerts = vec![a.clone(), inactive, other_symbol];
+
+        // Baseline below the level: no fire yet.
+        assert!(mon.observe("BTC-USD", 69_000.0, &alerts).is_empty());
+        // Rise through 70k: only the active BTC-USD alert fires.
+        let fired = mon.observe("btc-usd", 70_500.0, &alerts); // case-insensitive
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].id, "a");
+        // Still above: no re-fire (no new crossing).
+        assert!(mon.observe("BTC-USD", 71_000.0, &alerts).is_empty());
+    }
+
+    #[test]
+    fn mark_triggered_disarms_and_stamps_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AlertStore::new(dir.path());
+        let a = store
+            .create(new_alert("BTC-USD", AlertOp::Above, 70_000.0))
+            .unwrap();
+        let ts = t(1_704_117_600);
+        assert!(store.mark_triggered(&a.id, ts).unwrap(), "fired");
+        let stored = &store.list().unwrap()[0];
+        assert!(!stored.active, "a fired alert is disarmed");
+        assert_eq!(stored.triggered_at, Some(ts));
+        // A second fire is a no-op — the alert is no longer active.
+        assert!(!store.mark_triggered(&a.id, ts).unwrap(), "fire-once");
+        assert!(!store.mark_triggered("nope", ts).unwrap(), "unknown id");
+    }
+
+    fn t(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
     }
 
     #[test]
