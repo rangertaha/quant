@@ -200,6 +200,13 @@ impl CommandResult {
     pub fn is_mixed(&self) -> bool {
         !self.all_ok() && self.results.iter().any(|r| r.ok)
     }
+
+    /// Whether any item failed — a partial (mixed) OR a total failure. Drives the
+    /// non-200 status: a fully-failed command (every item rejected) must not read
+    /// as success at the status line any more than a mixed one may.
+    pub fn any_failed(&self) -> bool {
+        self.results.iter().any(|r| !r.ok)
+    }
 }
 
 #[cfg(test)]
@@ -323,5 +330,37 @@ mod tests {
         };
         assert!(!r.all_ok());
         assert!(r.is_mixed(), "must be reportable as 207 Multi-Status");
+        assert!(r.any_failed());
+    }
+
+    #[test]
+    fn a_fully_failed_command_is_not_success() {
+        // Every item rejected (e.g. pausing bots that are all already paused).
+        // is_mixed is false (nothing succeeded), but any_failed must be true so
+        // the handler returns 207, not a 200 that reads as full success.
+        let r = CommandResult {
+            command_id: "c1".into(),
+            dry_run: false,
+            results: vec![
+                ItemResult {
+                    bot: "a".into(),
+                    ok: false,
+                    status: None,
+                    code: Some("COMMAND.INVALID_STATE".into()),
+                },
+                ItemResult {
+                    bot: "b".into(),
+                    ok: false,
+                    status: None,
+                    code: Some("COMMAND.INVALID_STATE".into()),
+                },
+            ],
+        };
+        assert!(!r.all_ok());
+        assert!(!r.is_mixed(), "nothing succeeded, so it is not 'mixed'");
+        assert!(
+            r.any_failed(),
+            "but a total failure must not read as success"
+        );
     }
 }

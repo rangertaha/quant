@@ -1106,8 +1106,8 @@ async fn run_command(
             }
             // Same command retried: replay the ORIGINAL status, not a blanket 200
             // — a mixed-outcome flatten was 207, and downgrading the retry to 200
-            // reads as full success on a command that only partly applied.
-            let status = if prior.is_mixed() {
+            // reads as full success on a command that only partly (or fully) failed.
+            let status = if prior.any_failed() {
                 StatusCode::MULTI_STATUS
             } else {
                 StatusCode::OK
@@ -1220,9 +1220,10 @@ async fn run_command(
         }
     }
 
-    // 207 when outcomes are mixed. A blanket 200 hiding a failed flatten is
-    // discovered later, holding a position believed closed.
-    let status = if result.is_mixed() {
+    // 207 when ANY item failed — mixed OR fully failed. A blanket 200 hiding a
+    // failed flatten (position believed closed) or an all-rejected pause/resume is
+    // discovered later; the caller must inspect the per-item results either way.
+    let status = if result.any_failed() {
         StatusCode::MULTI_STATUS
     } else {
         StatusCode::OK
