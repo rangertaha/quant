@@ -89,6 +89,10 @@ rand = "0.8"
 # (24-byte nonce, so random per-message nonces are safe) under a master key read
 # from QUANT_MASTER_KEY. The credential material is never stored in plaintext.
 chacha20poly1305 = "0.10"
+# JWT session tokens (HS256) for the multi-user control plane: login exchanges a
+# user's secret for a short-lived JWT; the middleware verifies signature + expiry
+# and resolves fresh permissions from the auth store per request.
+jsonwebtoken = "9"
 uuid = { version = "1", features = ["v4"] }
 crossterm = "0.29.0"
 

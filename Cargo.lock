@@ -4735,6 +4735,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hmac",
+ "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",

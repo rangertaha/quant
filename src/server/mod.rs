@@ -7,6 +7,7 @@ pub mod commands;
 pub mod docs;
 pub mod http;
 pub mod jobs;
+pub mod jwt;
 pub mod plugins;
 pub mod runner;
 pub mod runs;
