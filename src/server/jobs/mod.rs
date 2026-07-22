@@ -23,7 +23,7 @@ mod data;
 pub use backtest::{BacktestJob, CompareJob, ParityJob, SweepJob};
 pub use data::{build_job, BackfillJob, VerifyJob};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -183,15 +183,61 @@ pub const JOB_KINDS: &[&str] = &[
     "parity",
 ];
 
+/// How many job records `Jobs` retains before evicting the oldest terminal ones.
+/// A 24/7 `serve` with scheduled jobs would otherwise grow `records` — each
+/// holding a full result Value (equity curves, fills) — for its whole process
+/// lifetime. The cap is generous: a completed job stays fetchable long past any
+/// realistic poll window, and only records well beyond it are reclaimed.
+const MAX_JOB_RECORDS: usize = 1024;
+
+/// The id→record map plus an insertion-order queue, so eviction is oldest-first.
+#[derive(Default)]
+struct Registry {
+    by_id: BTreeMap<String, Arc<Mutex<JobRecord>>>,
+    /// Submission order of the ids in `by_id`, front = oldest. Drives eviction.
+    order: VecDeque<String>,
+}
+
+impl Registry {
+    /// Reclaim the oldest *terminal* records once over the cap. A still-running
+    /// or queued job is never evicted — its task holds the same `Arc` and a
+    /// poller must still find it — so the cap is soft under a burst of many
+    /// concurrently-running jobs, and hard once they finish.
+    fn evict_over_cap(&mut self) {
+        while self.by_id.len() > MAX_JOB_RECORDS {
+            let by_id = &self.by_id;
+            let victim = self
+                .order
+                .iter()
+                .find(|id| {
+                    by_id
+                        .get(*id)
+                        .is_some_and(|r| r.lock().expect("uncontended").state.is_terminal())
+                })
+                .cloned();
+            match victim {
+                Some(id) => {
+                    self.by_id.remove(&id);
+                    self.order.retain(|x| x != &id);
+                }
+                // Every remaining record is still active — stop rather than
+                // strand a running job's record; the next submit retries.
+                None => break,
+            }
+        }
+    }
+}
+
 /// The registry of submitted jobs and their live state.
 ///
 /// A job runs on its own task; this holds the shared record each task updates
-/// and each `GET /jobs/:id` reads. Records are retained for the process
-/// lifetime — a completed job's result must remain fetchable, since the
-/// submitter may be a script that polls after the fact.
+/// and each `GET /jobs/:id` reads. Records are retained so a completed job's
+/// result stays fetchable (the submitter may be a script that polls after the
+/// fact), but bounded to [`MAX_JOB_RECORDS`]: the oldest terminal records evict
+/// first, so a long-lived server does not grow this map without limit.
 #[derive(Clone, Default)]
 pub struct Jobs {
-    records: Arc<Mutex<BTreeMap<String, Arc<Mutex<JobRecord>>>>>,
+    records: Arc<Mutex<Registry>>,
 }
 
 /// Whether `e`'s message could carry raw backend detail (a filesystem path, an
@@ -225,10 +271,12 @@ impl Jobs {
     pub fn submit(&self, job: Arc<dyn Job>, params: Value, id_seed: &str) -> String {
         let id = format!("job_{id_seed}");
         let record = Arc::new(Mutex::new(JobRecord::new(id.clone(), job.kind().into())));
-        self.records
-            .lock()
-            .expect("uncontended")
-            .insert(id.clone(), record.clone());
+        {
+            let mut reg = self.records.lock().expect("uncontended");
+            reg.by_id.insert(id.clone(), record.clone());
+            reg.order.push_back(id.clone());
+            reg.evict_over_cap();
+        }
 
         let ctx = JobCtx {
             record: record.clone(),
@@ -300,6 +348,7 @@ impl Jobs {
         self.records
             .lock()
             .expect("uncontended")
+            .by_id
             .get(id)
             .map(|r| r.lock().expect("uncontended").clone())
     }
@@ -310,6 +359,7 @@ impl Jobs {
         self.records
             .lock()
             .expect("uncontended")
+            .by_id
             .values()
             .map(|r| r.lock().expect("uncontended").clone())
             .collect()
@@ -320,6 +370,57 @@ impl Jobs {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Insert an id into a `Registry` in one call, as `submit` does, in `state`.
+    fn seed(reg: &mut Registry, id: &str, state: JobState) {
+        let rec = Arc::new(Mutex::new(JobRecord::new(id.into(), "counter".into())));
+        rec.lock().unwrap().state = state;
+        reg.by_id.insert(id.into(), rec);
+        reg.order.push_back(id.into());
+    }
+
+    #[test]
+    fn registry_evicts_the_oldest_terminal_record_over_cap() {
+        let mut reg = Registry::default();
+        for i in 0..MAX_JOB_RECORDS {
+            seed(&mut reg, &format!("job_{i:05}"), JobState::Succeeded);
+        }
+        reg.evict_over_cap();
+        assert_eq!(
+            reg.by_id.len(),
+            MAX_JOB_RECORDS,
+            "exactly at cap, no eviction"
+        );
+
+        // One more over the cap reclaims the oldest and keeps the newest.
+        seed(&mut reg, "job_newest", JobState::Succeeded);
+        reg.evict_over_cap();
+        assert_eq!(reg.by_id.len(), MAX_JOB_RECORDS);
+        assert!(!reg.by_id.contains_key("job_00000"), "oldest evicted");
+        assert!(reg.by_id.contains_key("job_newest"), "newest retained");
+        // The order queue stays in sync with the map (no dangling id).
+        assert_eq!(reg.order.len(), reg.by_id.len());
+    }
+
+    #[test]
+    fn registry_never_evicts_an_active_record() {
+        let mut reg = Registry::default();
+        // The oldest is still running; everything after it is terminal.
+        seed(&mut reg, "job_00000", JobState::Running);
+        for i in 1..=MAX_JOB_RECORDS {
+            seed(&mut reg, &format!("job_{i:05}"), JobState::Succeeded);
+        }
+        reg.evict_over_cap();
+        assert_eq!(reg.by_id.len(), MAX_JOB_RECORDS);
+        assert!(
+            reg.by_id.contains_key("job_00000"),
+            "running job is protected"
+        );
+        assert!(
+            !reg.by_id.contains_key("job_00001"),
+            "the oldest terminal record is evicted instead"
+        );
+    }
 
     /// A job that reports progress then returns a value.
     struct Counter {

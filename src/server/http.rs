@@ -30,6 +30,40 @@ use crate::server::jobs::{build_job, Jobs};
 use crate::server::secrets::SecretStore;
 use crate::server::supervisor::Supervisor;
 
+/// Idempotency-key store with a bounded FIFO cap. A 24/7 `serve` taking
+/// idempotent commands would otherwise accumulate one entry per key forever.
+/// Oldest keys evict first once over [`Applied::CAP`]; a retry of an evicted key
+/// re-executes — an accepted tradeoff, since the cap is far larger than any
+/// realistic retry window, so only keys long past reuse are ever dropped.
+#[derive(Default)]
+pub struct Applied {
+    map: std::collections::BTreeMap<String, (String, CommandResult)>,
+    /// Insertion order of the keys in `map`, front = oldest. Drives eviction.
+    order: std::collections::VecDeque<String>,
+}
+
+impl Applied {
+    const CAP: usize = 4096;
+
+    /// The recorded (fingerprint, result) for `key`, if still retained.
+    fn get(&self, key: &str) -> Option<&(String, CommandResult)> {
+        self.map.get(key)
+    }
+
+    /// Record `key`'s outcome, evicting the oldest keys once over the cap. A
+    /// re-insert of an existing key updates in place without touching the order.
+    fn insert(&mut self, key: String, value: (String, CommandResult)) {
+        if self.map.insert(key.clone(), value).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > Self::CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
 pub struct AppState {
     /// Shared with the feed runner: HTTP commands and market data drive the
     /// same supervisor, so a `flatten` lands against live positions.
@@ -39,11 +73,12 @@ pub struct AppState {
     /// would be a circular dependency that locks you out.
     pub token: String,
     /// Applied idempotency keys, so a retried flatten is a no-op rather than a
-    /// second market sell.
-    /// Applied idempotency keys → (request fingerprint, result). The fingerprint
-    /// is the action + selector, so a key reused for a *different* command is
-    /// rejected rather than silently replaying the original's result.
-    pub applied: Mutex<std::collections::BTreeMap<String, (String, CommandResult)>>,
+    /// second market sell. Maps a key → (request fingerprint, result); the
+    /// fingerprint is the action + selector, so a key reused for a *different*
+    /// command is rejected rather than silently replaying the original's result.
+    /// Bounded (see [`Applied`]) so a long-lived `serve` does not grow it for the
+    /// whole process lifetime.
+    pub applied: Mutex<Applied>,
     pub last_price: Arc<Mutex<Decimal>>,
     /// Latest L1 quote per (uppercased) symbol, served by `GET /quote/{symbol}`.
     /// Populated by `serve`'s L1 quote feed (`stream_quotes_resilient`, Coinbase)
@@ -1438,6 +1473,55 @@ impl CommandResult {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    fn command_result(id: &str) -> CommandResult {
+        CommandResult {
+            command_id: id.into(),
+            results: vec![],
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn applied_evicts_oldest_keys_over_the_cap() {
+        let mut applied = Applied::default();
+        for i in 0..Applied::CAP {
+            applied.insert(
+                format!("key_{i:06}"),
+                (format!("fp_{i}"), command_result("c")),
+            );
+        }
+        assert_eq!(applied.map.len(), Applied::CAP);
+        assert!(
+            applied.get("key_000000").is_some(),
+            "still at cap, none dropped"
+        );
+
+        // One past the cap evicts the oldest key, keeps the newest, stays bounded.
+        applied.insert("key_newest".into(), ("fp".into(), command_result("c")));
+        assert_eq!(applied.map.len(), Applied::CAP);
+        assert!(applied.get("key_000000").is_none(), "oldest key evicted");
+        assert!(applied.get("key_newest").is_some(), "newest key retained");
+        assert_eq!(
+            applied.order.len(),
+            applied.map.len(),
+            "order stays in sync"
+        );
+    }
+
+    #[test]
+    fn applied_reinsert_updates_in_place_without_growing_order() {
+        let mut applied = Applied::default();
+        applied.insert("k".into(), ("fp1".into(), command_result("first")));
+        applied.insert("k".into(), ("fp2".into(), command_result("second")));
+        assert_eq!(applied.map.len(), 1);
+        assert_eq!(
+            applied.order.len(),
+            1,
+            "a re-insert does not duplicate the key"
+        );
+        assert_eq!(applied.get("k").unwrap().0, "fp2", "value updated in place");
+    }
 
     fn state() -> Shared {
         state_with_token("test-token")
