@@ -765,6 +765,50 @@ mod tests {
         assert!(missing.is_empty(), "nothing to fetch, got {missing:?}");
     }
 
+    /// `missing_ranges` is scoped to the QUERIED range: a gap OUTSIDE it is
+    /// ignored. This is what lets the backfill job report a fully-stored requested
+    /// range as DONE even when the symbol has a pre-existing gap elsewhere (an old
+    /// venue outage) — a whole-series `verify` would instead flag every backfill of
+    /// that symbol as PARTIAL.
+    #[tokio::test]
+    async fn missing_ranges_ignores_a_gap_outside_the_queried_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::new(dir.path());
+        // Two stored blocks with a hole between them: [T0, T0+5H) and [T0+10H, T0+15H).
+        let block: Vec<_> = (0..5).chain(10..15).map(|i| bar_at(T0 + i * H)).collect();
+        cat.write(&block).await.unwrap();
+
+        // Query only the first, fully-stored block — the hole at [5H, 10H) is OUTSIDE it.
+        let missing = cat
+            .missing_ranges(
+                Venue::Coinbase,
+                &sym(),
+                Timeframe::H1,
+                range(T0, T0 + 5 * H),
+            )
+            .await
+            .unwrap();
+        assert!(
+            missing.is_empty(),
+            "an out-of-range gap must not count: {missing:?}"
+        );
+
+        // Query ACROSS the hole — now it is reported.
+        let spanning = cat
+            .missing_ranges(
+                Venue::Coinbase,
+                &sym(),
+                Timeframe::H1,
+                range(T0, T0 + 15 * H),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !spanning.is_empty(),
+            "a gap inside the queried range is reported"
+        );
+    }
+
     /// A value needing more precision than f64 can hold is rejected on write
     /// rather than silently corrupted — a realistic market price (≤15 sig digits)
     /// round-trips exactly and stores fine.

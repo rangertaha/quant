@@ -233,10 +233,14 @@ impl Job for BackfillJob {
             |frac, msg| ctx.progress(frac * 0.95, &msg),
         )
         .await?;
-        // Always verify: fetched == 0 with no gaps means the range was already
-        // stored (done), but fetched == 0 WITH gaps means the venue could not fill
-        // them (partial) — the verify below distinguishes the two.
         ctx.progress(0.95, "verifying");
+        // Scope the completeness check to the REQUESTED range. `missing_ranges`
+        // (range-aware) reports only gaps still open in [from, to] after the fetch;
+        // `verify` scans the WHOLE stored series, so a pre-existing gap elsewhere
+        // (an old venue outage the caller never asked about) would make EVERY
+        // backfill of this symbol report PARTIAL even when the requested range was
+        // filled completely. `verify.bars` is still fine as the informational total.
+        let remaining = catalog.missing_ranges(venue, &symbol, tf, range).await?;
         let report = catalog.verify(venue, &symbol, tf).await?;
         let value = json!({
             "venue": venue.as_str(),
@@ -244,12 +248,13 @@ impl Job for BackfillJob {
             "timeframe": tf.as_str(),
             "fetched": fetched,
             "stored": report.bars,
-            "gaps_remaining": report.gaps.len(),
+            "gaps_remaining": remaining.len(),
         });
 
-        // A gap the venue could not fill means the range is not fully available
-        // upstream — PARTIAL, so the caller does not backtest a hole.
-        Ok(if report.gaps.is_empty() {
+        // A gap in the REQUESTED range the venue could not fill means it is not
+        // fully available upstream — PARTIAL, so the caller does not backtest a
+        // hole. (fetched == 0 with no remaining gaps = already stored = done.)
+        Ok(if remaining.is_empty() {
             JobOutcome::done(value)
         } else {
             JobOutcome::partial(value)
