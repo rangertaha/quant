@@ -30,6 +30,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   backfill resumes instead of restarting from scratch.
 - Input validation on `POST /alerts` (positive/finite price, non-blank symbol →
   `400 VALIDATION.BAD_ALERT`).
+- **Prometheus metrics** — `serve` installs a recorder when
+  `[observability].metrics` is enabled and exposes the money-path counters
+  (orders proposed/approved/rejected-by-code, fills) at an authenticated
+  `GET /metrics`; 404 when disabled.
+- **Alert notifier wired into `serve`** — `[notifier].enabled` routes gate
+  rejections (and the off-gate `RISK.UNVALUABLE_MARK` halt) to a log notifier and
+  an optional webhook (`QUANT_NOTIFIER_WEBHOOK`, read by name), filtered by
+  severity (default `critical`) and edge-triggered so a stuck halt does not storm.
+- **Live L1 quotes** — `serve` runs a resilient Coinbase quote feed, so
+  `GET /quote/{symbol}` serves live bid/ask/mid/spread (404 until the first
+  quote) instead of always 404-ing.
 - **Desktop app (`ui/` + `src-tauri/`)**: named/multi layout documents with
   native export/import to `.json`, an Object Tree panel (indicators + drawings:
   select/toggle-visibility/delete), Renko and Line Break chart types, 16 new
@@ -51,6 +62,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Gate equity is valued in the base currency** (`Portfolio::equity_in`) instead
+  of an implicit 1:1 sum: a held position whose quote currency has no FX rate
+  halts (`RISK.UNVALUABLE_MARK`) rather than silently misreporting the daily-loss
+  anchor and concentration denominator. The FX table seeds the USD-pegged
+  stablecoins (USDT/USDC → USD), so every USD-denominated Coinbase product still
+  values with no rate feed; only a genuinely foreign quote (EUR, ETH-BTC) halts.
+- **Storage `[storage]` is honored on every catalogue path** — the CLI commands
+  and `serve`'s background jobs now read/write the configured backend (not just
+  serve's HTTP reads), fixing a cloud split-brain; and the cloud `Query::open`
+  path no longer doubles the object-store prefix.
 - **Risk gate** now enforces the `Reduce` verdict invariant: a malformed reduction
   (≤ 0, or larger than the order) from a plugin check fails closed as
   `RISK.INVALID_REDUCE` instead of executing an unexamined order.

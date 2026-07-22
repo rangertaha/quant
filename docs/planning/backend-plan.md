@@ -16,8 +16,9 @@ real broker registered, which is deliberately not done yet (see Phase 5).
 
 **HTTP API** — the control plane is built: bots, account, commands
 (pause/resume/flatten/kill, idempotency-keyed), jobs, secrets, plugins, alerts
-(definitions), runs, bars, indicators, symbols/search, SSE events, docs. Two
-routes are stubs: `GET /quote/{symbol}` (always 404 — see Phase 3) and
+(definitions), runs, bars, indicators, symbols/search, SSE events, an
+authenticated `GET /metrics` (Prometheus), the live L1 `GET /quote/{symbol}`
+(Phase 3 item 5), and docs. One route remains a stub:
 `POST /secrets/{name}/test` (shape-only — see Phase 5).
 
 **Backend** — the money path (feed → aggregate → decide → gate → fill → record)

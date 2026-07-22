@@ -73,6 +73,39 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /quote/{symbol}:
+    get:
+      tags: [Market data]
+      operationId: quote
+      summary: >-
+        Latest L1 quote (best bid/ask, mid, spread) for a symbol, from serve's
+        live Coinbase quote feed. Public market data. 404 until the feed has seen
+        the first quote for the symbol.
+      security: []
+      parameters:
+        - name: symbol
+          in: path
+          required: true
+          schema: { type: string, example: BTC-USD }
+      responses:
+        "200":
+          description: The latest quote. Decimals are strings (exact).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  symbol: { type: string }
+                  ts: { type: string, format: date-time }
+                  bid: { type: string }
+                  ask: { type: string }
+                  bid_size: { type: string }
+                  ask_size: { type: string }
+                  mid: { type: string }
+                  spread: { type: string }
+        "404":
+          description: No quote for the symbol yet.
+
   /events:
     get:
       tags: [Health]
