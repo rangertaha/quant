@@ -293,7 +293,9 @@ exit non-zero so a promotion script stops on them.
 | `LIVE.GATES_NOT_CLEARED` | Config has not passed its promotion gates |
 | `LIVE.NO_CREDENTIALS` | Venue credentials absent or untested |
 | `LIVE.DRY_RUN` | `live.dry_run` is set — order simulated, nothing sent |
-| `LIVE.NOT_IMPLEMENTED` | Every gate passed, but armed submission is deliberately unbuilt |
+| `LIVE.NOT_IMPLEMENTED` | Armed, but the venue's order placement is unbuilt (Polymarket: needs EIP-712 signing) |
+| `LIVE.NOT_WIRED` | Armed, but the engine's `submit` deliberately does not auto-place — the live path (`place_order`) is opt-in |
+| `LIVE.NOT_FILLED` | An order response reports no executed fill (pending/rejected, or needs settlement polling) |
 
 The first four `LIVE.*` codes above are the [arming gates](../operate/security.md#arming-gates),
 checked in a fixed order; only the first failing gate is reported.

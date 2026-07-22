@@ -369,11 +369,21 @@ impl CoinbaseBroker {
         Self::fill_from_order(order, ts, &v)
     }
 
-    /// Parse a Coinbase order response into a [`Fill`]. A market order fills on
-    /// submission, so `filled_size` / `executed_value` / `fill_fees` are the
-    /// executed truth and the average price is value / size. Zero filled means a
-    /// rejected or uncrossed order — an error, not a phantom zero fill that would
-    /// tell the engine a trade happened when none did.
+    /// Parse a *settled* Coinbase order response into a [`Fill`]: qty =
+    /// `filled_size`, price = `executed_value` / `filled_size`, fee = `fill_fees`.
+    ///
+    /// **Requires a settled response.** Coinbase Exchange fills a market order
+    /// ASYNCHRONOUSLY — the `POST /orders` response is commonly `status: "pending"`
+    /// with `filled_size: "0"`, and the executed values land afterward. So before
+    /// `submit` is ever wired to `place_order`, `place_order` must poll
+    /// `GET /orders/{id}` until `settled: true` and parse THAT — otherwise an
+    /// accepted, filling order reads back here as `LIVE.NOT_FILLED`. Parsing the
+    /// immediate response is only correct against a mock/settled body today.
+    ///
+    /// Both `filled_size` AND `executed_value` must be positive: a zero on either
+    /// axis is a rejected / not-yet-executed / malformed response, surfaced as an
+    /// error — never a phantom fill (`filled` 0 would claim a trade that did not
+    /// happen; `value` 0 would record a fill at price 0, corrupting P&L).
     fn fill_from_order(order: &Order, ts: DateTime<Utc>, v: &serde_json::Value) -> Result<Fill> {
         let field = |k: &str| -> Decimal {
             v.get(k)
@@ -384,9 +394,11 @@ impl CoinbaseBroker {
         let filled = field("filled_size");
         let value = field("executed_value");
         let fee = field("fill_fees");
-        if filled <= Decimal::ZERO {
+        if filled <= Decimal::ZERO || value <= Decimal::ZERO {
             return Err(Error::Other(anyhow::anyhow!(
-                "LIVE.NOT_FILLED: order reported zero filled size: {v}"
+                "LIVE.NOT_FILLED: order response reports no executed fill \
+                 (filled_size={filled}, executed_value={value}) — pending/rejected or \
+                 needs settlement polling: {v}"
             )));
         }
         Ok(Fill {
@@ -954,6 +966,30 @@ mod tests {
         let body = serde_json::json!({
             "id": "o2", "status": "rejected",
             "filled_size": "0", "executed_value": "0", "fill_fees": "0",
+        });
+        Mock::given(method("POST"))
+            .and(path("/orders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let broker = CoinbaseBroker::new()
+            .with_base(server.uri())
+            .with_credentials(creds());
+        let err = broker.place_order(&order(), ts()).await.unwrap_err();
+        assert!(err.to_string().contains("LIVE.NOT_FILLED"), "got {err}");
+    }
+
+    /// A filled_size > 0 but a missing/zero executed_value must be an error, NOT a
+    /// fill recorded at price 0 (which would corrupt P&L). The zero-guard covers
+    /// the value axis, not just the size axis.
+    #[tokio::test]
+    async fn place_order_zero_value_is_not_a_price_zero_fill() {
+        let server = MockServer::start().await;
+        // filled_size present and positive, but executed_value absent.
+        let body = serde_json::json!({
+            "id": "o3", "status": "done",
+            "filled_size": "0.01", "fill_fees": "0",
         });
         Mock::given(method("POST"))
             .and(path("/orders"))

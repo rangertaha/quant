@@ -115,7 +115,11 @@ Confirmed by zero-production-caller inventory. Ordered by value and dependency.
    market order, parses the executed fill), but the engine's `submit` dispatch
    still does NOT call it — arming the gates alone cannot trade.** What *remains*:
    (a) wire `submit` → `place_order` (needs the async dispatch path, since `submit`
-   is sync); (b) register the broker in `serve`; (c) **Polymarket EIP-712 signing**
+   is sync) — and `place_order` must first **poll `GET /orders/{id}` to settlement**,
+   because Coinbase Exchange fills a market order asynchronously (the immediate
+   POST response is usually `pending`/`filled_size: 0`), so parsing the immediate
+   response reads an accepted order back as `LIVE.NOT_FILLED`; (b) register the
+   broker in `serve`; (c) **Polymarket EIP-712 signing**
    — needs secp256k1/EIP-712 crypto deps (none in the workspace) + the CLOB order
    hash to spec + sandbox validation, deliberately not implemented blind; and
    (d) seed recovered state + append-before-dispatch (Phase 4 item 8). Do this
