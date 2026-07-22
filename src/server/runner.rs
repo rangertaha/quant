@@ -282,6 +282,13 @@ pub struct BarOutcome {
     /// Signals bots published this bar, already persisted (if a store was
     /// given) and observed forward. Surfaced for logging and tests.
     pub published: Vec<SignalValue>,
+    /// A bot whose order failed to submit this bar/signal (venue error, not a
+    /// risk rejection — see `rejected` for those). Orders before the failure in
+    /// submission order have already been applied to `filled`/`fills` above and
+    /// mutated the bot's live position; dispatch stops at the first failure
+    /// rather than continuing to submit into a possibly-broken venue, but what
+    /// already executed is never discarded (see `dispatch_orders`).
+    pub dispatch_errors: Vec<(String, String)>,
 }
 
 /// Feed one closed bar to every bot, then execute what risk allowed.
@@ -322,7 +329,7 @@ pub fn drive_bar(
         bar.close,
         now,
         &mut outcome,
-    )?;
+    );
     Ok(outcome)
 }
 
@@ -332,6 +339,17 @@ pub fn drive_bar(
 /// silently dropping, because a dropped order is indistinguishable from a
 /// strategy that chose not to trade. Shared by the bar and signal paths so both
 /// execute identically.
+///
+/// Does not propagate a submit failure via `Result` — a prior order in the same
+/// batch may have already filled and been applied to the bot's live position
+/// via `supervisor.apply_fill` before a later order fails; bailing with `?`
+/// would discard the whole `BarOutcome` at the caller, losing the record of a
+/// fill that genuinely happened (never folded into equity, never appended to
+/// the durable log) while the position mutation itself stands. Instead, a
+/// failure is recorded in `outcome.dispatch_errors` and dispatch stops (an
+/// unconfigured/erroring venue is unlikely to succeed for the remaining orders
+/// either), so everything applied before the failure is still returned to the
+/// caller for recording.
 fn dispatch_orders(
     supervisor: &mut Supervisor,
     router: &mut BrokerRouter,
@@ -339,9 +357,16 @@ fn dispatch_orders(
     price: crate::core::Price,
     now: chrono::DateTime<chrono::Utc>,
     outcome: &mut BarOutcome,
-) -> Result<()> {
+) {
     for (bot, order) in orders {
-        let fill = router.submit(&order, price, now)?;
+        let fill = match router.submit(&order, price, now) {
+            Ok(fill) => fill,
+            Err(e) => {
+                tracing::error!(bot = %bot, "order submit failed: {e}");
+                outcome.dispatch_errors.push((bot, e.to_string()));
+                break;
+            }
+        };
         let signed = match fill.side {
             crate::core::event::Side::Buy => fill.qty.0,
             crate::core::event::Side::Sell => -fill.qty.0,
@@ -350,7 +375,6 @@ fn dispatch_orders(
         outcome.filled.push((bot, signed));
         outcome.fills.push(fill);
     }
-    Ok(())
 }
 
 /// Poll external signal sources, react to each value, and record it.
@@ -391,7 +415,7 @@ pub fn drive_signals(
         // on_signal observes the value and fires the immediate handlers.
         let tick = supervisor.on_signal(&value, price);
         outcome.rejected.extend(tick.rejections);
-        dispatch_orders(supervisor, router, tick.orders, price, now, &mut outcome)?;
+        dispatch_orders(supervisor, router, tick.orders, price, now, &mut outcome);
         accepted.push(value);
     }
 
@@ -459,14 +483,18 @@ async fn record_money_path(
     ts: chrono::DateTime<chrono::Utc>,
 ) {
     // `filled` and `fills` are pushed in lockstep by `dispatch_orders`, so index
-    // i in one matches i in the other; assert it so a future refactor that pushes
-    // one without the other trips a test rather than silently zip-truncating the
-    // durable log.
-    debug_assert_eq!(
-        outcome.filled.len(),
-        outcome.fills.len(),
-        "filled/fills must stay 1:1 for the durable log"
-    );
+    // i in one matches i in the other. A `debug_assert_eq!` here would compile out
+    // in the release profile actually used for live trading — the exact build
+    // where a silent zip-truncation of the durable log matters most — so this is
+    // a real runtime check, loud but non-fatal (a desync log entry is better than
+    // a crashed live session).
+    if outcome.filled.len() != outcome.fills.len() {
+        tracing::error!(
+            filled = outcome.filled.len(),
+            fills = outcome.fills.len(),
+            "filled/fills desynced — durable log will be incomplete for this bar/signal"
+        );
+    }
     for ((bot, _signed), fill) in outcome.filled.iter().zip(&outcome.fills) {
         let coid = format!("co_{}", uuid::Uuid::new_v4());
         let side = match fill.side {
@@ -678,6 +706,9 @@ pub async fn run(
                     for (bot, qty) in &outcome.filled {
                         tracing::info!(bot = %bot, qty = %qty, "signal fill");
                     }
+                    for (bot, e) in &outcome.dispatch_errors {
+                        tracing::error!(bot = %bot, error = %e, "order submit failed");
+                    }
                     if let Some(rec) = recorder.as_mut() {
                         if let Err(e) = rec.on_signal_fills(&outcome, price) {
                             tracing::warn!("could not record signal fills: {e}");
@@ -721,6 +752,9 @@ pub async fn run(
                     for (bot, code) in &outcome.rejected {
                         tracing::warn!(bot = %bot, code = %code, "order refused");
                     }
+                    for (bot, e) in &outcome.dispatch_errors {
+                        tracing::error!(bot = %bot, error = %e, "order submit failed");
+                    }
                     if let Some(rec) = recorder.as_mut() {
                         if let Err(e) = rec.on_bar(bar, &outcome, net_target) {
                             tracing::warn!("could not record live run: {e}");
@@ -759,7 +793,7 @@ mod tests {
     use crate::core::{Bar, Quantity};
     use crate::engine::SimulatedBroker;
     use crate::script::RhaiBot;
-    use crate::server::supervisor::BotHandle;
+    use crate::server::supervisor::{BotHandle, BotState};
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
 
@@ -931,7 +965,10 @@ mod tests {
 
     /// **Many brokers, one engine.** A venue with no broker registered ERRORS
     /// rather than silently dropping the order — a dropped order is
-    /// indistinguishable from a strategy that chose not to trade.
+    /// indistinguishable from a strategy that chose not to trade. The error
+    /// surfaces via `outcome.dispatch_errors`, not a bailed-out `Result::Err`,
+    /// so a bar/signal outcome is never discarded wholesale (see
+    /// `a_dispatch_failure_does_not_discard_prior_fills_in_the_same_batch`).
     #[test]
     fn an_order_for_an_unconfigured_venue_is_refused() {
         let mut sup = supervisor_with(1, dec!(0.05));
@@ -939,11 +976,101 @@ mod tests {
 
         let mut failed = false;
         for i in 0..4 {
-            if drive_bar(&mut sup, &mut empty, &bar(100.0, i), Utc::now(), None).is_err() {
+            let out = drive_bar(&mut sup, &mut empty, &bar(100.0, i), Utc::now(), None).unwrap();
+            if !out.dispatch_errors.is_empty() {
                 failed = true;
             }
         }
-        assert!(failed, "an unrouted order must surface as an error");
+        assert!(failed, "an unrouted order must surface as a dispatch error");
+    }
+
+    /// A later order's dispatch failure must not discard an earlier order's
+    /// already-applied fill in the same bar. Regression test for a bug where
+    /// `dispatch_orders` propagated the failure with `?`, and the caller's
+    /// `Result<BarOutcome>` discarded the WHOLE outcome on `Err` — including
+    /// fills already folded into `supervisor.apply_fill` — so a real position
+    /// mutation would exist with no corresponding fill ever recorded/folded
+    /// into equity or the durable log.
+    ///
+    /// A bot's own `venue` only drives routing on the flatten path (the normal
+    /// decision path routes by the bar's venue, since one process fans one
+    /// venue's feed out to every bot on that instrument) — so `broken_bot` is
+    /// put in `Flattening` state with a position and a venue nothing is
+    /// registered for, which sorts after (name-wise: `ok_bot` < the flatten
+    /// group is appended after `running`) the normally-dispatched `ok_bot`.
+    #[test]
+    fn a_dispatch_failure_does_not_discard_prior_fills_in_the_same_batch() {
+        let mut sup = Supervisor::new(dec!(100000));
+        sup.add(
+            BotHandle::new(
+                "ok_bot",
+                sym(),
+                Box::new(RhaiBot::compile("ok_bot", LONG).unwrap()),
+            ),
+            dec!(0.05),
+        )
+        .unwrap();
+        sup.add(
+            BotHandle::on_venue(
+                "zz_broken_bot",
+                Venue::Kraken,
+                sym(),
+                Box::new(RhaiBot::compile("zz_broken_bot", LONG).unwrap()),
+            ),
+            dec!(0.05),
+        )
+        .unwrap();
+        {
+            let broken = sup
+                .bots
+                .iter_mut()
+                .find(|b| b.name == "zz_broken_bot")
+                .unwrap();
+            broken.state = BotState::Flattening;
+            broken.position = dec!(1);
+        }
+
+        // Only Coinbase (ok_bot's venue, from the bar) is registered; Kraken
+        // (broken_bot's own venue, used on the flatten path) is not, so its
+        // close order fails to submit.
+        let mut router = router_with_sim();
+
+        // zz_broken_bot's flatten order re-proposes (and fails) every bar since
+        // its position is never cleared by a failed dispatch; ok_bot needs a
+        // sma(2) warmup bar first. Loop until ok_bot ALSO fills, so both land
+        // in the same outcome — the scenario the fix is for.
+        let mut out = None;
+        for i in 0..4 {
+            let o = drive_bar(&mut sup, &mut router, &bar(100.0, i), Utc::now(), None).unwrap();
+            if !o.filled.is_empty() {
+                out = Some(o);
+                break;
+            }
+        }
+        let out = out.expect("ok_bot must fill within 4 bars");
+
+        assert_eq!(
+            out.filled
+                .iter()
+                .map(|(b, _)| b.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ok_bot"],
+            "ok_bot's already-applied fill must survive zz_broken_bot's later failure"
+        );
+        assert_eq!(out.fills.len(), 1, "filled/fills must stay 1:1");
+        assert_eq!(
+            out.dispatch_errors
+                .iter()
+                .map(|(b, _)| b.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zz_broken_bot"]
+        );
+        let ok_bot = sup.bots.iter().find(|b| b.name == "ok_bot").unwrap();
+        assert_ne!(
+            ok_bot.position,
+            Decimal::ZERO,
+            "ok_bot's position mutation from apply_fill must not be rolled back"
+        );
     }
 
     #[test]
