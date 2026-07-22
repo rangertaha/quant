@@ -16,9 +16,17 @@
 //! `docs/planning/data-platform.md` and `docs/operate/config.md`.
 //!
 //! **Precedence** (lowest to highest): built-in defaults ⊕ the file ⊕
-//! environment overrides. CLI flags apply last, in `main.rs`, since they are
-//! parsed there. A missing file is not an error — defaults stand, so the
-//! zero-config local run is unchanged.
+//! environment overrides (the `apply_env` layer — `QUANT_DATA_DIR` and friends).
+//! CLI flags apply last, in `main.rs`, since they are parsed there. A missing
+//! file is not an error — defaults stand, so the zero-config local run is
+//! unchanged.
+//!
+//! One deliberate exception: the tracing filter. `[observability].log_level`
+//! from the file wins over the `QUANT_LOG` environment variable (which itself
+//! wins over the `quant=info` default) — `QUANT_LOG` is tracing's own env layer,
+//! not part of `apply_env`, so an operator who pins `log_level` in the file is
+//! not silently overridden by a stray `QUANT_LOG` in the shell. See
+//! `ObservabilityConfig::log_level`.
 
 use std::path::{Path, PathBuf};
 
