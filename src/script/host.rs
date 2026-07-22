@@ -144,6 +144,23 @@ impl RhaiBot {
         engine.set_max_string_size(8 * 1024);
         engine.set_max_array_size(4096);
         engine.set_max_map_size(1024);
+        // `eval` is a core-language keyword, not a registered function, so it
+        // isn't caught by a "no filesystem/network function is registered"
+        // check; it grants a script no capability beyond what it can already
+        // write directly (still bound by the limits above), but disabling it
+        // keeps the audit surface for any future script-source review minimal.
+        engine.disable_symbol("eval");
+        // Rhai's default print/debug handlers write straight to stdout with no
+        // rate limit. A script looping `print()` inside `on_bar` is bounded by
+        // `max_operations`/`max_string_size` per call, but `on_bar` runs every
+        // bar forever — and the event loop is single-threaded (see below), so
+        // a blocking, backpressured stdout (piped to a slow log collector, a
+        // full disk) would stall bar processing for every bot, not just the
+        // noisy one. Silently discarding output is the deliberate design here
+        // — a bot's own event-store/signal-store trail is the audit log, not
+        // console output.
+        engine.on_print(|_| {});
+        engine.on_debug(|_, _, _| {});
 
         // Indicator constructors, usable only inside config().
         for kind in ["sma", "ema"] {
@@ -1087,6 +1104,46 @@ mod tests {
         "#;
         let mut bot = RhaiBot::compile("t", src).unwrap();
         assert_eq!(bot.on_bar(&bar(100.0, 0)), None, "no such function exists");
+    }
+
+    /// `eval` is a core-language keyword, not a registered function, so it
+    /// isn't caught by the "no such function exists" check above — it must be
+    /// disabled explicitly (`disable_symbol`), which rejects it at COMPILE
+    /// time (even earlier than a runtime "no such function" failure would).
+    #[test]
+    fn eval_is_disabled() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) } } }
+            fn on_bar(ctx) { eval("1 + 1"); 0.0 }
+        "#;
+        let err = RhaiBot::compile("t", src).err().expect("should fail");
+        assert!(
+            err.to_string().contains("eval") && err.to_string().contains("disabled"),
+            "got {err}"
+        );
+    }
+
+    /// Rhai's default `print`/`debug` handlers write straight to stdout with
+    /// no rate limit — a script looping print() inside `on_bar` runs every
+    /// bar forever, and a backpressured stdout would stall bar processing for
+    /// every bot (the event loop is single-threaded). `on_print`/`on_debug`
+    /// are overridden to discard output; this only proves the override
+    /// doesn't break otherwise-valid scripts (`print`/`debug` are still
+    /// callable, just silently discarded) — verified by code inspection, not
+    /// a stdout-capture assertion, since redirecting process-wide stdout in a
+    /// parallel test suite is its own source of flakiness.
+    #[test]
+    fn print_and_debug_do_not_break_a_script() {
+        let src = r#"
+            fn config() { #{ indicators: #{ a: sma(1) } } }
+            fn on_bar(ctx) {
+                print("noisy");
+                debug("also noisy");
+                1.0
+            }
+        "#;
+        let mut bot = RhaiBot::compile("t", src).unwrap();
+        assert_eq!(bot.on_bar(&bar(100.0, 0)), Some(1.0));
     }
 
     // -- signals -----------------------------------------------------------
