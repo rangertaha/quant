@@ -64,7 +64,8 @@ one:
 | `SimulatedBroker` | backtest | next bar's open + `FillConfig` slippage & fee | none | ✅ built |
 | `PaperBroker` | dry-run on a live feed | wraps `SimulatedBroker` — same slippage/fee model, but referenced to the just-closed bar's close (the live timing) | none | ✅ built |
 | `ScaledBroker<B>` | wrapper | delegates, scaling order qty by a constant | inherits inner | ✅ built |
-| `CoinbaseBroker` | live | dry-run: synthetic fill at reference; armed: REST | signed REST **when armed** | ⚠️ armed placement unbuilt |
+| `CoinbaseBroker` | live | dry-run: synthetic fill at reference; armed: REST | signed REST **when armed** | ⚠️ built (HMAC signing, balances), never *registered* on the live path — `serve` uses `PaperBroker` |
+| `PolymarketBroker` | live (CLOB) | signed REST | signed REST | ⚠️ built (L2-auth signing), armed submission unbuilt; not registered |
 | Kalshi | live (CLOB) | — | — | ✗ planned |
 
 - **`SimulatedBroker`** — the one place a backtest can lie, so its `FillConfig`

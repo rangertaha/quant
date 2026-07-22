@@ -9,11 +9,11 @@ enforce, and the one convention that keeps the documentation honest.
 git clone https://github.com/Rangertaha/quant
 cd quant
 cargo build
-make test        # 204 tests
+make test        # the full test suite
 ```
 
 You need Rust 1.85 or newer. There are no other required services — the whole
-system runs in one process. See [docs/quickstart.md](docs/quickstart.md) to go
+system runs in one process. See [docs/build/guide/quickstart.md](docs/build/guide/quickstart.md) to go
 from here to a backtest.
 
 ## The gate
@@ -31,7 +31,7 @@ It is the sum of these, each runnable on its own:
 | `make fmt-check` | `cargo fmt` leaves nothing to change |
 | `make clippy` | zero clippy warnings (`-D warnings`) |
 | `make test` | the full test suite passes |
-| `make coverage-check` | the tiered thresholds in [docs/testing.md](docs/testing.md) |
+| `make coverage-check` | the tiered thresholds in [docs/operate/testing.md](docs/operate/testing.md) |
 | `make docs-check` | the four documentation checks below |
 
 `make help` lists every target.
@@ -58,7 +58,7 @@ It runs four checks:
 
 - `docs-fences` — every ` ``` ` fence is closed
 - `docs-codes` — every `NAMESPACE.CODE` referenced anywhere exists in
-  [docs/status-codes.md](docs/status-codes.md)
+  [docs/reference/status-codes.md](docs/reference/status-codes.md)
 - `docs-links` — every internal `.md` link resolves
 - `docs-stale` — no references to renamed or removed surfaces
 
@@ -73,7 +73,7 @@ check that compares docs to `src/` is open, welcome work.
 - One logical change per commit; a message that says *why*, not just *what*.
 - If a change touches a public surface, it touches the docs for it too.
 - New behaviour ships with a test. The project's history is a series of "done
-  when" milestones ([docs/roadmap.md](docs/roadmap.md)) — a milestone is done
+  when" milestones ([docs/planning/roadmap.md](docs/planning/roadmap.md)) — a milestone is done
   when its criterion is *checkable*, not when the code merely exists.
 
 ## License

@@ -29,7 +29,7 @@ machinery), where it lands, and its data dependency.
 
 | Feature | From | Composed of | Lands in |
 |---|---|---|---|
-| **Order chains / OCO / brackets as a sequence** — "if filled → place next / cancel sibling" chains, **paper-only through the risk gate** | TT order chains (the gif) | chain builder = `<SchemaForm>` steps + a small DAG view; engine = paper order `parentType:'chain'` state machine server-side; ties to the [[dag-bot-orchestration]] backlog | 08 (extends B5) |
+| **Order chains / OCO / brackets as a sequence** — "if filled → place next / cancel sibling" chains, **paper-only through the risk gate** | TT order chains (the gif) | chain builder = `<SchemaForm>` steps + a small DAG view; engine = paper order `parentType:'chain'` state machine server-side | 08 (extends B5) |
 | **Hotkey trading presets** — per-instrument qty/offset presets on keys, armed-mode guard | TT ladder ergonomics | `commandRegistry` bindings + `AppConfig` presets + risk-gate arming | 08 |
 | **Basket / multi-leg tickets** | institutional | deferred to the [[arbitrage-support]] multi-leg work — noted, not scheduled | ⏸ |
 | **Audio/squawk alerts** — sound + TTS on alert fire | thinkorswim squawk | notifier plugin + `appEvents` sound hook | 08 alerts (B2) |

@@ -17,7 +17,7 @@ reached**, and it comes before any server, plugin registry, or scripting layer.
 | M4 | Live feed + paper | ● paper, `compare`, `verify-parity`, and official-candle reconciliation all done |
 | M5 | Server | ◐ supervisor, commands, secrets, **jobs** done; no watched directory, no `POST /bots` |
 | M6 | Live | ◐ signing and arming done; **submission deliberately unbuilt** |
-| M7 | Signals & plugins | ● done — sources, point-in-time history, notifiers, second venue, jobs |
+| M7 | Signals & plugins | ◐ sources, point-in-time history, second venue, jobs, and bot-to-bot signals done; the **notifier** subsystem is built + tested but **not wired** into any run mode |
 | M8–M9 | UI / desktop | ◐ desktop app (Tauri) in progress; the built-in HTML dashboard was retired in favour of it |
 
 Each milestone below carries the same marker, with the specific gaps named. A
