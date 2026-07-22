@@ -447,6 +447,12 @@ fn marked_or_halt(sup: &mut Supervisor, recorder: Option<&LiveRecorder>, price: 
 /// for a real broker (a network order that could outlive a crash) and lands with
 /// Phase 5. An append failure is logged loudly (the durable log is then
 /// incomplete) but does not abort the already-executed paper session.
+///
+/// The submit + fill appends are two separate commits, not one atomic write, so a
+/// mid-pair failure diverges the log from the engine until the next restart's boot
+/// reconciliation resets it — tolerable for paper (which re-establishes positions
+/// each session) but a real corruption source once the log is the reconciliation
+/// truth (Phase 5), where these need a single atomic (batched) append.
 async fn record_money_path(
     store: &dyn EventStore,
     outcome: &BarOutcome,
@@ -571,11 +577,31 @@ pub async fn run(
     // reconciles to the venue's reported position via this same mechanism, and
     // seeds the running engine from it (the per-bot restore is that step's work).
     if let Some(store) = state_store.as_deref() {
+        // NOTE (bounded recovery, deferred to Phase 5): `restore_verified` folds
+        // from genesis to PROVE the log, so boot is O(log length) and grows with
+        // account age. Nothing writes snapshots yet, so `restore`'s snapshot
+        // fast-path is inert. Bounding recovery needs a live projection folded as
+        // events are appended + a snapshot cadence + trusting the snapshot on boot
+        // (plain `restore`, not `restore_verified`) — a safety/speed policy that
+        // pairs with the real-broker recovery (fast crash recovery matters then,
+        // not for a rare paper restart of a small log). Kept verified + O(history)
+        // deliberately for now: correctness over boot speed on the money path.
         let recovered = Projection::restore_verified(store).await?;
+        // Report event count, fills, and how many positions are open — NOT
+        // `recovered.cash`: cash accumulates across restarts (the boot
+        // reconciliation below zeroes each position but, like every
+        // `PositionAdjusted`, leaves the cash that funded it), so a cumulative
+        // cash figure is a phantom that would misreport session P&L. Cash is
+        // never seeded back into the engine, so this is only a log concern.
+        let open_positions = recovered
+            .positions
+            .values()
+            .filter(|q| **q != Decimal::ZERO)
+            .count();
         tracing::info!(
             events = recovered.seq,
-            cash = %recovered.cash,
             filled = recovered.orders_filled,
+            open_positions,
             "event store: replayed and integrity-verified the durable log"
         );
         record_boot_reconciliation(store, &recovered, clock.now()).await;

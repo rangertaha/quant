@@ -95,10 +95,15 @@ Confirmed by zero-production-caller inventory. Ordered by value and dependency.
    every fill + gate rejection** forward. What *remains* — deliberately with the
    real broker (Phase 5), because it only matters then: the **append happens
    after the paper fill, not before dispatch** (crash-safety ordering matters
-   only for a network order that can outlive a crash), and **recovered state is
+   only for a network order that can outlive a crash); **recovered state is
    not seeded back into the running engine** (the `Projection` is per-symbol, the
    supervisor per-bot; a real recovery resumes the venue-held position rather
-   than resetting to flat). Owner: `src/store/`, `src/server/runner.rs`.
+   than resetting to flat); **boot recovery is O(log length)** (nothing writes
+   snapshots yet — bounding it needs a live projection + snapshot cadence +
+   trusting the snapshot on boot, a money-path safety/speed policy); and the
+   **submit + fill appends are not atomic** (a mid-pair failure self-heals for
+   paper at the next boot reconciliation, but needs a batched append once the log
+   is the reconciliation truth). Owner: `src/store/`, `src/server/runner.rs`.
 
 ### Phase 5 — Live execution (deliberately gated, safety-critical)
 
