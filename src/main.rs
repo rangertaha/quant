@@ -932,20 +932,35 @@ async fn serve(
     // (risk/checks.rs), silently disabling them for the whole live session.
     let sup_equity = quant::backtest::validate_starting_balance(equity, "--equity")?;
     let mut sup = Supervisor::new(sup_equity);
+    // Each bot's (name, published specs, subscribed names) — collected so the
+    // signal contract can be registered and cycle-checked once, after every bot
+    // is added.
+    let mut bot_contracts: Vec<(
+        String,
+        Vec<quant::core::SignalSpec>,
+        Vec<quant::core::SignalName>,
+    )> = Vec::new();
     for spec in bots {
         let parsed = parse_bot_spec(spec)?;
         let source = std::fs::read_to_string(&parsed.path)?;
         let bot = quant::script::RhaiBot::compile(&parsed.name, &source)?;
         let instrument = Symbol::new(bot.config().instrument.clone())?;
+        // Capture the signal contract before the bot moves into its handle.
+        let publishes = bot.config().publishes.clone();
+        let subscribes = bot.config().subscribe.clone();
         sup.add(
             BotHandle::new(&parsed.name, instrument, Box::new(bot)),
             parsed.sleeve,
         )?;
+        bot_contracts.push((parsed.name.clone(), publishes, subscribes));
         println!(
             "  bot {} · sleeve {} · {}",
             parsed.name, parsed.sleeve, parsed.path
         );
     }
+    // Register what each bot PUBLISHES and reject a publish/subscribe cycle
+    // before any tick flows. (See `wire_bot_signals`.)
+    wire_bot_signals(&mut sup, &bot_contracts)?;
 
     // External signal sources, one TOML file each (docs/operate/config.md conf.d). Each
     // becomes a producer task feeding a channel the runner drains. A disabled
@@ -1507,6 +1522,37 @@ fn resolve_config_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("./config"))
 }
 
+/// Register every bot's published-signal specs on `sup` and reject a
+/// publish/subscribe cycle across the deployed set — the signal wiring `serve`
+/// performs at boot, extracted so it is unit-testable without booting the server.
+///
+/// Both halves are load-bearing and coupled. Without registration the bot-to-bot
+/// signal feature is silently dead: a publication is dropped as an unknown signal
+/// (never entering the book or persisting) and a subscription reads `()` forever.
+/// But registering *without* the cycle check would turn a cyclic config (A
+/// publishes what B subscribes and vice-versa) from silently-inert into
+/// silently-live — the startup-order-dependent nondeterminism `SignalGraph`
+/// exists to reject. `contracts` is `(bot name, published specs, subscribed names)`.
+fn wire_bot_signals(
+    sup: &mut quant::server::supervisor::Supervisor,
+    contracts: &[(
+        String,
+        Vec<quant::core::SignalSpec>,
+        Vec<quant::core::SignalName>,
+    )],
+) -> Result<()> {
+    use quant::plugins::ingress::signal_source::published::SignalGraph;
+    let mut graph = SignalGraph::new();
+    for (name, publishes, subscribes) in contracts {
+        // A second bot publishing an already-claimed name is an error here
+        // (fail-fast at boot) rather than two silently-dropped publications.
+        sup.register_signal_specs(publishes)?;
+        let publish_names: Vec<_> = publishes.iter().map(|s| s.name.clone()).collect();
+        graph.add_bot(name.clone(), &publish_names, subscribes);
+    }
+    graph.validate()
+}
+
 /// Bars per fetch-and-write chunk. A missing range is subdivided into windows of
 /// this many bars so progress is persisted incrementally (see `backfill`). Large
 /// enough that the per-write overhead is negligible, small enough that an
@@ -1739,9 +1785,57 @@ async fn bars(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quant::core::{Bar, Price, Quantity};
+    use quant::core::signal::SignalName;
+    use quant::core::{Bar, Price, Quantity, SignalSpec};
     use quant::plugins::ingress::data_source::DataSource;
+    use quant::server::supervisor::Supervisor;
+    use rust_decimal_macros::dec;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn spec(name: &str) -> SignalSpec {
+        SignalSpec::text(name, chrono::Duration::hours(6)).unwrap()
+    }
+    fn sig(name: &str) -> SignalName {
+        SignalName::new(name).unwrap()
+    }
+
+    #[test]
+    fn wire_bot_signals_registers_publishes_and_accepts_an_acyclic_set() {
+        // A publishes "regime", B subscribes to it — a valid one-way contract.
+        let mut sup = Supervisor::new(dec!(100000));
+        let contracts = vec![
+            ("A".to_string(), vec![spec("regime")], vec![]),
+            ("B".to_string(), vec![], vec![sig("regime")]),
+        ];
+        wire_bot_signals(&mut sup, &contracts).expect("acyclic contract wires cleanly");
+        // The published spec is now registered, so an observed value validates
+        // instead of being dropped as unknown — the exact gap serve left open.
+        let v = quant::core::signal::SignalValue::immediate(
+            sig("regime"),
+            chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
+            quant::core::signal::SignalDatum::Text("risk_off".into()),
+        )
+        .unwrap();
+        assert!(
+            sup.validate_signal(&v).is_ok(),
+            "the published signal is registered and validates"
+        );
+    }
+
+    #[test]
+    fn wire_bot_signals_rejects_a_publish_subscribe_cycle() {
+        // A publishes x & subscribes y; B publishes y & subscribes x — a cycle,
+        // which must be refused at boot rather than run nondeterministically.
+        let mut sup = Supervisor::new(dec!(100000));
+        let contracts = vec![
+            ("A".to_string(), vec![spec("x")], vec![sig("y")]),
+            ("B".to_string(), vec![spec("y")], vec![sig("x")]),
+        ];
+        assert!(
+            wire_bot_signals(&mut sup, &contracts).is_err(),
+            "a two-bot cycle is rejected"
+        );
+    }
 
     /// A data source that fails with a retryable error the first `fail_n` calls,
     /// then returns a single bar — so a test can prove `fetch_candles_resilient`
