@@ -80,7 +80,16 @@ export interface AlertsApi {
    * still work via the localStorage fallback, but aren't reaching the server,
    * so they won't sync across devices until the user signs in. Unlike
    * AccountPanel/OrderPanel/RhaiPanel/TradingPanel, this never gates the whole
-   * panel: alerts remain genuinely usable without a token, just local-only. */
+   * panel: alerts remain genuinely usable without a token, just local-only.
+   *
+   * DELIBERATELY one-way (nothing ever sets it back to false): `api` above is
+   * frozen at mount from whatever connection existed then (the same
+   * self-sourced-client tradeoff `JobsPanel`/`SymbolSearch` accept — "a
+   * mid-session server switch is a reload anyway"), so a later successful
+   * login doesn't change what THIS hook is actually talking to; auto-clearing
+   * the flag here would claim a sync is working again when the frozen client
+   * would still fail the exact same way. AlertsPanel's copy tells the user to
+   * reload instead. */
   authError: boolean
 }
 

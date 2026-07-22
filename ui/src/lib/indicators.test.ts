@@ -18,6 +18,7 @@ import {
   dpo,
   ema,
   fisher,
+  macd,
   mfi,
   momentum,
   psar,
@@ -30,6 +31,7 @@ import {
   supertrend,
   tema,
   ultimate,
+  vwap,
   williamsR,
   wma,
   type LinePoint,
@@ -216,6 +218,109 @@ describe('dpo', () => {
 
   it('emits nothing on data too short for the shifted SMA', () => {
     expect(dpo(closeBars([10, 12, 14, 16, 18, 20]), 4)).toEqual([])
+  })
+})
+
+describe('bollinger (golden vector)', () => {
+  // Same fixture as the %B/Bandwidth tests: closes [10,20,30,40], period=2,
+  // mult=2. Every 2-bar window has population sd=5 (mean±5·2=±10 from mean).
+  it('matches the hand-computed mean ± mult·populationSD', () => {
+    const [upper, middle, lower] = bollinger(closeBars([10, 20, 30, 40]), 2, 2)
+    expect(middle.points).toEqual([
+      { time: 20, value: 15 },
+      { time: 30, value: 25 },
+      { time: 40, value: 35 },
+    ])
+    expect(upper.points.map((p) => p.value)).toEqual([25, 35, 45])
+    expect(lower.points.map((p) => p.value)).toEqual([5, 15, 25])
+    expectAscendingNoNaN(middle.points)
+  })
+})
+
+describe('macd (golden vector)', () => {
+  // fast=2 (k=2/3), slow=3 (k=2/4=0.5), signal=2, closes [10,20,...,70] (7
+  // bars, times 10..70, a pure linear ramp of step 10).
+  // EMA(2) valid from bar1: 15, then 30·⅔+15·⅓=25, 40·⅔+25·⅓=35, 45, 55, 65.
+  // EMA(3) valid from bar2: 20, then 40·½+20·½=30, 40, 50, 60.
+  // macd = fast−slow, valid from bar2: a CONSTANT 5 at every point — a known
+  // property of EMA on a linear ramp (each EMA settles to a fixed lag behind
+  // the ramp; the difference between two different-period EMAs' lags is
+  // itself constant once both are past their seed). This isn't a degenerate
+  // test: a sign-flip (fast/slow swapped) would flip it to −5, and a wrong k
+  // formula (e.g. 2/period instead of 2/(period+1)) would break the constancy
+  // entirely — both are exactly the bug classes worth guarding against here.
+  // signal = EMA(2) of a constant series is that same constant (5); hist
+  // (macd−signal) is therefore exactly 0 throughout.
+  it('matches the hand-computed EMA-difference and its signal/histogram', () => {
+    const closes = [10, 20, 30, 40, 50, 60, 70]
+    const [hist, macdLine, signal] = macd(closeBars(closes), 2, 3, 2)
+    expect(macdLine.points).toEqual([
+      { time: 30, value: 5 },
+      { time: 40, value: 5 },
+      { time: 50, value: 5 },
+      { time: 60, value: 5 },
+      { time: 70, value: 5 },
+    ])
+    expect(signal.points).toEqual([
+      { time: 40, value: 5 },
+      { time: 50, value: 5 },
+      { time: 60, value: 5 },
+      { time: 70, value: 5 },
+    ])
+    expect(hist.points).toEqual([
+      { time: 40, value: 0 },
+      { time: 50, value: 0 },
+      { time: 60, value: 0 },
+      { time: 70, value: 0 },
+    ])
+    expectAscendingNoNaN(macdLine.points)
+  })
+})
+
+describe('stochastic (golden vector)', () => {
+  // kPeriod=2, dPeriod=2. Every bar shares the SAME high=20/low=0, so every
+  // 2-bar window's range is fixed at 20 regardless of which bars it spans —
+  // %K collapses to exactly 5·close, letting each bar's %K be chosen directly
+  // via its close: 10→50, 20→100, 0→0, 15→75.
+  const BARS: Bar[] = [
+    { time: 10, open: 10, high: 20, low: 0, close: 10, volume: 1 },
+    { time: 20, open: 10, high: 20, low: 0, close: 10, volume: 1 },
+    { time: 30, open: 20, high: 20, low: 0, close: 20, volume: 1 },
+    { time: 40, open: 0, high: 20, low: 0, close: 0, volume: 1 },
+    { time: 50, open: 15, high: 20, low: 0, close: 15, volume: 1 },
+  ]
+
+  it('matches the hand-computed %K/%D', () => {
+    const [k, d] = stochastic(BARS, 2, 2)
+    expect(k.points).toEqual([
+      { time: 20, value: 50 },
+      { time: 30, value: 100 },
+      { time: 40, value: 0 },
+      { time: 50, value: 75 },
+    ])
+    expect(d.points).toEqual([
+      { time: 30, value: 75 }, // (50+100)/2
+      { time: 40, value: 50 }, // (100+0)/2
+      { time: 50, value: 37.5 }, // (0+75)/2
+    ])
+    expectAscendingNoNaN(k.points)
+  })
+})
+
+describe('vwap (golden vector)', () => {
+  // h=l=c so typical price = close directly; volumes chosen for exact
+  // cumulative averages: 10, (100+200)/20=15, (300+600)/40=22.5.
+  it('matches the hand-computed cumulative volume-weighted average', () => {
+    const BARS: Bar[] = [
+      { time: 10, open: 10, high: 10, low: 10, close: 10, volume: 10 },
+      { time: 20, open: 20, high: 20, low: 20, close: 20, volume: 10 },
+      { time: 30, open: 30, high: 30, low: 30, close: 30, volume: 20 },
+    ]
+    expect(vwap(BARS)).toEqual([
+      { time: 10, value: 10 },
+      { time: 20, value: 15 },
+      { time: 30, value: 22.5 },
+    ])
   })
 })
 

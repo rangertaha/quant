@@ -17,6 +17,19 @@ export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
+  build: {
+    // The main chunk is React + React-DOM + lightweight-charts (the app's
+    // core charting dependency) — investigated and confirmed necessary
+    // weight, not bloat: every optional/native-shell import already goes
+    // through a dynamic `import()` (updater.ts, layoutIO.ts, nativeNotify.ts,
+    // nativeMenu.ts, fullscreen.ts), and this is a Tauri desktop build loaded
+    // once from local disk into the webview, not fetched over a network per
+    // session, so the gzip-over-the-wire framing behind Vite's default
+    // warning doesn't apply. Raised rather than chasing a manualChunks split
+    // that would add complexity purely to silence a message with no real
+    // load-time consequence here.
+    chunkSizeWarningLimit: 600,
+  },
   // The single test config (a separate ui/vitest.config.ts existed briefly —
   // added independently while this branch still had the SciChart WASM
   // static-copy step it was trying to avoid dragging into test runs; now that

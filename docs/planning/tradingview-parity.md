@@ -56,7 +56,7 @@ and template persistence.
 | Data window (values at crosshair) | ✅ (`DataWindowPanel`) | — (already real-bar-derived). |
 | Symbol search / selection | ✅ (`SymbolSearch`) | — (queries `/search`). Add exchange/type facets when the catalogue carries metadata. |
 | Interval/timeframe picker + range bar | ✅ (`RangeBar` + toolbar) | — |
-| Watchlist | 🟡 (`Watchlist`, client-derived quotes) | Real-time quotes when `/quote` is populated (backend gap — see §7); add columns, sorting, groups (flagged colors). |
+| Watchlist | 🟡 (`Watchlist`, client-derived quotes) | `/quote` now serves live L1 bid/ask/mid/spread (§7) — wire the Watchlist onto it instead of client-derived daily-bar quotes; add columns, sorting, groups (flagged colors). |
 | Details / symbol info | 🟡 (`DetailsPanel`, client-side aggregates) | Fundamentals/metadata need a backend route; keep client aggregates until then. |
 | News feed | ⬜ | Needs an external news source (keyed) — **blocked** on a data source; leave as an honest placeholder (already dimmed in `RightRail`). |
 | **Object tree** (studies + drawings hierarchy) | 🟡 | `ObjectTreePanel.tsx`: list active indicators and drawings, select/toggle-visibility/delete. Drives off the existing `IndicatorConfig` + drawings state. Reorder/lock/jump-to not yet implemented. |
@@ -68,15 +68,16 @@ and template persistence.
 
 ## 4. Technical indicators / studies
 
-Have **27** (SMA/EMA/WMA/HMA, VWAP, BBands, RSI, MACD, Stoch, ATR, Momentum,
-ROC, CCI, WilliamsR, AO, UO, OBV, MFI, CMF, ADX, SuperTrend, PSAR, Keltner,
-Donchian, StdDev). TradingView ships **100+**. High-value gaps:
+Have **41** (SMA/EMA/WMA/HMA/DEMA/TEMA, VWAP, BBands + %B/Bandwidth, RSI,
+StochRSI, MACD, Stoch, ATR, Momentum, ROC, CCI, WilliamsR, AO, UO, OBV, MFI,
+CMF, ADX, SuperTrend, PSAR, Keltner, Donchian, StdDev, CMO, Fisher, Coppock,
+Ichimoku, Pivot Points, ZigZag, Aroon, Vortex, TRIX, DPO, Envelopes).
+TradingView ships **100+**. Remaining high-value gaps:
 
-- **Ichimoku Cloud**, **Volume Profile / VPVR**, **Pivot Points** (standard/
-  Fibonacci/Camarilla/Woodie), **Parabolic**, **DMI**, **TRIX**, **KST**,
-  **Aroon**, **Elder-Ray/Force Index**, **Chaikin Osc**, **Ease of Movement**,
-  **Vortex**, **ZigZag**, **linear regression channel**, **standard-error bands**,
-  **volume-weighted variants**, **moving-average envelopes/ribbons**.
+- **Volume Profile / VPVR**, **KST**, **Elder-Ray/Force Index**, **Chaikin
+  Osc**, **Ease of Movement**, **linear regression channel**,
+  **standard-error bands**, **volume-weighted variants**,
+  **moving-average ribbons** (multiple MAs — distinct from Envelopes, done).
 - **Custom study editor**: TradingView lets users write JS studies. We already
   have the Rhai script host (server-side indicators). Plan: surface a **custom
   indicator** path — either compute client-side from a small DSL, or add a
@@ -95,7 +96,7 @@ pane/overlay + style). Mechanical to add; prioritize by usage.
 | Chart snapshot / export (PNG) | ✅ | Toolbar/palette button; lightweight-charts `takeScreenshot()` composited with the drawings overlay canvas → PNG download. |
 | Custom studies | 🟡 | See §4 custom study editor. |
 | Multi-chart layouts | 🟡 | See §3. |
-| Alerts | 🟡 (`AlertsPanel`, client-side crossing eval) | Server-side alert firing when `/quote` is live (backend gap §7); price/indicator/drawing-cross conditions. |
+| Alerts | 🟡 (`AlertsPanel`, client-side crossing eval) | `/quote` is live now (§7) — the remaining backend gap is server-side alert *firing* off it (today the client evaluates crossings itself); price/indicator/drawing-cross conditions. |
 | Trading terminal / order ticket / DOM / account manager | 🟡 (`TradingPanel` disabled, `AccountPanel`, `OrderPanel`) | Order ticket needs a safe execution path (paper via the risk gate) — a real backend feature, tracked separately; DOM needs L2 quote streaming (we now have keyless L2 books for Coinbase-less venues — wire a DOM panel off `MarketData::Book`). Account manager = positions/fills/balances endpoints (backend gap §7). |
 
 ## 6. Datafeed
@@ -111,8 +112,10 @@ SSE; a true streaming bars/quote/book channel is the backend gap in §7).
 Several TradingView features need data the server doesn't serve yet — track with
 the UI work, don't fake it:
 
-- **Live L1 quotes** — `/quote` route exists but its cache is unpopulated
-  (returns 404). Populate from the keyless feeds → Watchlist, DOM, alert firing.
+- ✅ **Live L1 quotes** — `serve` runs a resilient quote feed populating
+  `/quote/{symbol}` (bid/ask/mid/spread; 404 only until the first tick).
+  Remaining UI wiring: Watchlist and alert-firing still use client-derived
+  daily-bar quotes/crossing-eval rather than this live feed.
 - **L2 depth over HTTP/WS to the UI** — we now stream `MarketData::Book` for
   Kraken/Binance/Polymarket/Kalshi internally; expose a book endpoint/stream →
   DOM panel.

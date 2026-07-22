@@ -62,6 +62,26 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Notifier alert dedup is now time-based, not order-flow-based**: the prior
+  edge-trigger (cleared when the previous realize's reject set differed) was
+  defeated by any allowed-only realize — including deliberately-allowed
+  exposure-reducing orders during a persistent halt — silently resuming the
+  per-bar webhook storm. `Supervisor` now throttles each alert code to at most
+  once per 5-minute cooldown, immune to what a given realize's order flow does.
+- **Desktop app (`ui/`)**: right-click "Create alert"/"Copy price" produced a
+  meaningless price when clicked inside a lower indicator pane (RSI/MACD/etc.)
+  — bounded against the main pane's own height instead of the whole
+  container. Hollow candles colored by same-bar close-vs-open instead of
+  TradingView's close-vs-prior-close (wrong on gaps/dojis). The chart legend
+  showed stale OHLC under the new symbol's name after switching symbols
+  without moving the mouse. Switching tabs discarded any in-progress panel
+  state (an unsaved Rhai script edit, a draft alert) — tabs now stay mounted,
+  hidden rather than unmounted. Alert sync had two races: deleting an alert
+  while the initial hydration fetch was in flight could resurrect it, and
+  removing one before its create round-tripped could leave an orphaned
+  "ghost" alert on the server. `AlertsPanel` had no double-submit guard,
+  accepted non-positive prices, and gave no indication when signed-out alerts
+  had silently stopped syncing.
 - **Gate equity is valued in the base currency** (`Portfolio::equity_in`) instead
   of an implicit 1:1 sum: a held position whose quote currency has no FX rate
   halts (`RISK.UNVALUABLE_MARK`) rather than silently misreporting the daily-loss
