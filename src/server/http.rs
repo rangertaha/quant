@@ -1178,7 +1178,9 @@ async fn get_plugin(
 
 /// Body of `PUT /plugins/:name/config` — a partial override. Absent keys keep
 /// their stored value; `config` sets non-secret fields, `secrets` binds secret
-/// fields to names in the `SecretStore` (never values).
+/// fields to `SecretStore` reference *names* — the caller must supply a name,
+/// not the credential material (the store persists the string verbatim and
+/// cannot tell the two apart; see `plugins.rs`).
 #[derive(Deserialize)]
 struct PluginConfigUpdate {
     enabled: Option<bool>,

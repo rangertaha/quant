@@ -2,10 +2,20 @@
 //!
 //! Realizes the model in [docs/operate/config.md](../../docs/operate/config.md): every plugin
 //! declares its config as a [`FieldSpec`] list; values default from the plugin's
-//! `conf.d/<name>.toml` drop-in and are overridable via the API. Credentials are
-//! **never** stored here — a `Secret` field holds the *name* of an entry in the
-//! [`SecretStore`](super::secrets), resolved by name at construction, so
-//! `config.toml`/`conf.d` stay safe to paste into an issue.
+//! `conf.d/<name>.toml` drop-in and are overridable via the API. A `Secret`
+//! field holds the *name* of an entry in the [`SecretStore`](super::secrets),
+//! resolved by name at construction — the credential material lives only in the
+//! secret store, never in `conf.d`.
+//!
+//! This is enforced on the `config` map: [`validate`] rejects any secret-typed
+//! key there (`FieldKind::Secret` never `accepts` a config value), and
+//! `descriptor_json` echoes only the reference name and a `secretSet` boolean,
+//! never material. It is NOT enforced on the `secrets` map, whose values are
+//! opaque operator-supplied strings *intended* to be reference names: the store
+//! cannot tell a name from a pasted credential, and binding a name whose secret
+//! is not set yet is a supported state (surfaced as `requiredUnset`). So
+//! "`conf.d` is safe to paste into an issue" holds only when the operator
+//! follows the convention of supplying names, not material.
 //!
 //! This is the first slice: the schema, validation (unknown/typed/enum), and a
 //! read/write conf.d store behind `GET/PUT /plugins`. Startup fail-fast wiring,
