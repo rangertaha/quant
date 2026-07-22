@@ -441,9 +441,13 @@ pub async fn run(
         ticks.push(tick);
 
         // React to external signals before deciding on bars, so a value that
-        // arrived since the last tick is acted on immediately and is in the book
-        // for the next `on_bar`. Priced at the last trade — a signal arrives
-        // between bars, so there is no bar close to size against.
+        // arrived since the last tick is acted on ahead of the next bar and is
+        // in the book for the next `on_bar`. Priced at the last trade — a
+        // signal arrives between bars, so there is no bar close to size
+        // against. NOTE the latency contract this loop shape implies: signals
+        // are drained only when a trade print arrives, so in a quiet market or
+        // a reconnect window a queued "act now" signal waits for the next
+        // trade (tracked as a possible select!-over-channels improvement).
         if !sources.is_empty() {
             let price = crate::core::Price(*last_price.lock().expect("price lock"));
             let mut sup = state.lock().expect("supervisor lock");

@@ -41,12 +41,23 @@ price* a fill is computed against follows the mode's time-domain:
 
 The consequence is deliberate and measured, not hidden: `quant compare` between
 a backtest and a paper/live run of the same strategy reports the close→next-open
-move as slippage. `verify-parity` byte-diffs the *decision* sequence, which does
-not depend on fill prices directly — but a bot that branches on
-`ctx.position()` or equity sees state that updates a bar earlier in real time
-than in replay, and `verify-parity` surfaces exactly that divergence (see
-below). "Same code, same decisions" stays a checked property; the fill-timing
-difference stays a *priced* one.
+move as slippage. Decisions are unaffected: bots today are pure functions of the
+bar stream — the host exposes no position or equity accessor — so the *decision*
+sequence cannot depend on when fills land. "Same code, same decisions" stays a
+checked property; the fill-timing difference stays a *priced* one.
+
+Two edges of that guarantee are worth knowing:
+
+- **A decision on the session's final bar** fills in paper/live (same-bar close)
+  but is dropped by the backtest — its order sits in the `pending` slot and no
+  next bar ever arrives to fill it. `quant compare` on such a pair reports a
+  fill-count mismatch (`Diverged`), not slippage, even though the decision
+  traces are identical. Compare over a range that does not end on a
+  position-changing decision, or expect that one-fill discrepancy.
+- **If the bot API ever grows position/equity access**, decisions stop being
+  fill-timing-independent (state would update same-bar in real time but
+  next-bar in replay), and the replay diff below becomes the guard that
+  surfaces it.
 
 ### Bar construction is the same code in all modes
 
@@ -93,34 +104,29 @@ backtest than in live. Nothing asserted that property, so principle 2 was
 unverifiable — and an unverifiable principle is not a principle.
 
 Every run records a **decision trace**: the ordered `(bar, target)` sequence
-each bot produced. Then:
+each bot produced.
+
+**What runs today:**
 
 ```bash
-quant verify-parity <live-run>
+quant verify-parity --ticks ticks.jsonl --bot strategies/btc_sma.rhai
 ```
 
-replays that run's recorded ticks through `TestClock` + `SimulatedBroker` and
-**byte-diffs the target sequence** against what the live run produced. A diff,
-not a statistic:
+takes the ticks a paper session recorded (`quant paper --record`), aggregates
+them into bars, replays them **twice** through the backtest runner, and
+byte-diffs the two decision traces. A diff, not a statistic — it exits non-zero
+with `DATA.PARITY_DIVERGENCE` on any mismatch. This pins *scripted determinism
+over real recorded data*: the same ticks must produce the same decisions, every
+time, or replay-based validation means nothing.
 
-```
-$ quant verify-parity 2026-07-19T14:22-a3f9
-
-  8,760 bars · 247 decisions
-  ✓ bar sequence      identical
-  ✗ target sequence   1 divergence
-
-    bar 4,102  2023-06-14T08:00Z
-      live      target 1.0
-      replay    target 0.0
-      cause     ema_fast 61,204.11 vs 61,198.72  (DATA.BAR_MISMATCH at 07:00)
-```
-
-This is the test that makes "same code, three modes" a checked property. It
-also catches fill-timing divergence — a simulated fill arriving at the next bar
-open while a live fill arrives mid-bar changes what `ctx.position()` returns,
-and a bot branching on position would double-enter in one mode and not the
-other.
+**The designed extension** is to diff the replay against the *session's own
+recorded decision trace* (runs already persist `DecisionPoint`s, so the data
+exists — the wiring does not yet): that is the check that would make "same
+code, same decisions across modes" a directly asserted property, and — should
+bots ever gain position/equity access — the guard that catches a
+position-branching bot double-entering in one mode and not the other. Because
+bots today are pure functions of the bar stream, the two-replay determinism
+check plus identical aggregation is what makes the property hold structurally.
 
 ### Verifying the risk gate — principle 1
 

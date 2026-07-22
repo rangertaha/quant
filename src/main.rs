@@ -222,11 +222,13 @@ enum Command {
         interval: f64,
     },
 
-    /// Replay recorded ticks and diff the decision trace against a fresh run.
+    /// Replay recorded ticks twice and diff the two decision traces.
     ///
     /// `compare` measures outcomes (slippage, P&L); this measures DECISIONS —
-    /// the byte-for-byte target sequence. It is the test that makes "same code,
-    /// three modes" a checked property rather than an aspiration.
+    /// the byte-for-byte target sequence must replay identically over the same
+    /// recorded ticks, or replay-based validation means nothing. (Diffing the
+    /// replay against the recorded session's own trace is the designed next
+    /// step — see docs/concepts/architecture/parity.md.)
     #[command(
         visible_alias = "parity",
         after_help = "EXAMPLE:\n\
@@ -249,7 +251,7 @@ enum Command {
     ///
     /// A is the baseline (typically the backtest), B the candidate (a paper or
     /// live run); slippage is B measured against A. Where `verify-parity` checks
-    /// the two made the same decisions, this checks the outcomes are close
+    /// decisions replay deterministically, this checks the outcomes are close
     /// enough to promote — it exits non-zero if mean slippage exceeds the
     /// tolerance, so it gates a promotion in a script.
     #[command(after_help = "EXAMPLE:\n\
@@ -1129,12 +1131,20 @@ async fn serve(
              the feed that drains them will not start",
             sources.len()
         );
+        // And CLOSE the channels by dropping the receiving halves: otherwise
+        // `POST /signals/:name` happily returns `accepted: true` for the first
+        // 256 pushes (the channel capacity) that nothing will ever read, and
+        // only then starts failing. Dropped, the very first push gets an honest
+        // 503 DATA.SINK_UNAVAILABLE.
+        drop(sources);
     }
 
     http_serve(state, addr, false).await
 }
 
-/// Replay recorded ticks through the same runner and diff the decisions.
+/// Replay recorded ticks twice through the backtest runner and diff the two
+/// decision traces — determinism over real recorded data. Diffing against the
+/// session's own recorded trace is the designed next step (parity.md).
 fn verify_parity(
     ticks_path: &std::path::Path,
     bot_path: &std::path::Path,

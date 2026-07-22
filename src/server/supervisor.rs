@@ -395,9 +395,14 @@ impl Supervisor {
         out
     }
 
-    /// React to a signal the instant it arrives, at `price`.
+    /// React to a signal without waiting for a bar close, at `price`.
     ///
-    /// The immediate path. Each running bot subscribed to the signal has its
+    /// The between-bars path. "Without waiting for a bar" is not "instantly":
+    /// the runner drains signal channels from inside its tick loop, so a
+    /// queued signal executes when the next trade print arrives on the feed —
+    /// in a quiet market or during a reconnect window that can be well after
+    /// the webhook was accepted, priced at whatever that next trade's
+    /// last-price is. Each running bot subscribed to the signal has its
     /// `on_signal(ctx, sig)` handler fired with the value directly — a bot that
     /// defines no such handler does nothing (the trait default). Any target it
     /// returns is sized and risk-gated exactly as a bar's would be, so an

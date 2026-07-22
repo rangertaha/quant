@@ -803,6 +803,11 @@ async fn list_job_schemas(State(state): State<Shared>) -> Json<serde_json::Value
 /// `VALIDATION.UNKNOWN_SIGNAL`, a wrong-typed body is `DATA.BAD_SIGNAL`, both
 /// client errors. `try_send` never blocks the handler: a full or closed channel
 /// means the runner is not draining, reported as `503` rather than hanging.
+/// (`serve` drops the receiving halves at startup when no bot names an
+/// instrument, so "configured but undrained" fails on the FIRST push rather
+/// than accepting a channel's worth of values into a void.) An accepted signal
+/// is processed when the feed loop next drains it — on the next trade print —
+/// not synchronously with this request.
 async fn receive_signal(
     State(state): State<Shared>,
     Path(name): Path<String>,
