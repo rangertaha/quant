@@ -928,8 +928,19 @@
   border-left: 1px solid var(--border);
   background: var(--bg);
   min-height: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
+  /* Hard containment boundary: nothing inside this panel (the tab strip in
+     particular — see .tab-strip below) should ever be able to overflow past
+     the document root. A prior live-testing pass reproduced this for real:
+     the tab strip's 7 labels are wider than the panel, and with no
+     overflow-x boundary anywhere in the chain, that overflow silently leaked
+     all the way up to `#root` (which IS horizontally scrollable), so any
+     horizontal scroll of the page — e.g. Tab-key focus navigation through
+     the tab buttons — shifted the whole fixed-width app layout and pushed
+     the left toolbar/drawing rail off-screen. */
+  overflow-x: hidden;
 }
 
 /* Tabs (generic) */
@@ -937,6 +948,8 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0; /* a flex child otherwise grows to its content's intrinsic
+                   width instead of respecting the box it was given */
   flex: 1 1 auto;
 }
 .tab-strip {
@@ -944,8 +957,17 @@
   background: var(--bg-2);
   border-bottom: 1px solid var(--border);
   flex: 0 0 auto;
+  /* More tabs than fit (7 labels in a ~300px dock) scroll horizontally
+     WITHIN the strip — TradingView's own tab bars do the same — rather than
+     overflowing into the page (see the containment comment on .tv-right). */
+  overflow-x: auto;
+  scrollbar-width: none; /* Firefox: keep the strip visually clean */
+}
+.tab-strip::-webkit-scrollbar {
+  display: none; /* Chrome/Safari/Tauri's webview: same, no visible scrollbar */
 }
 .tab-btn {
+  flex: 0 0 auto; /* never shrink-squash a label into wrapped/clipped text */
   background: transparent;
   border: none;
   border-bottom: 2px solid transparent;
