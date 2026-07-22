@@ -302,6 +302,20 @@ receive it. See the [roadmap](../planning/roadmap.md) for when this closes.
 | `PLUGIN.IN_USE` | Disable refused — running bots depend on it (use `force`) |
 | `PLUGIN.RESTART_REQUIRED` | Applied, but a field with `apply: Restart` changed |
 
+### `INTERNAL.*` — uncategorized host failure
+
+The catch-all for a failure that is not a domain condition: an underlying
+`std::io::Error` or an `anyhow`-wrapped error with no more specific code. These
+carry the `INTERNAL` family-default `Error` severity. Reaching one is not a bug
+in itself — it is the honest bucket for "something failed that we did not model
+as a typed condition" — but a code path that hits `INTERNAL.*` often is a
+candidate for a named code.
+
+| Code | Meaning |
+|---|---|
+| `INTERNAL.IO` | An I/O error (missing file, permission, disk) with no domain code |
+| `INTERNAL.UNEXPECTED` | Any other unclassified error (`anyhow`-wrapped) |
+
 ## Rejection payload
 
 Never a bare string. Always code + message + context:

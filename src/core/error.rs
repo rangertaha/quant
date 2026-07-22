@@ -97,7 +97,8 @@ impl Error {
             Error::InsufficientSignalHistory { .. } => "VALIDATION.INSUFFICIENT_HISTORY",
             Error::SignalLookahead { .. } | Error::BadSignalValue { .. } => "DATA.BAD_SIGNAL",
             Error::StaleSignal { .. } => "DATA.SIGNAL_STALE",
-            Error::Io(_) | Error::Other(_) => "INTERNAL",
+            Error::Io(_) => "INTERNAL.IO",
+            Error::Other(_) => "INTERNAL.UNEXPECTED",
         }
     }
 
