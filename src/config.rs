@@ -8,8 +8,10 @@
 //! so a cloud backend reads and writes the same store (no split brain). A local
 //! backend delegates to `Catalog::new` (identical layout), so the zero-config
 //! path is unchanged. Run *results* (`RunStore`) remain local by design. Also
-//! consumed: `[observability]` (logging + metrics).
-//! `[data].dir`, `[state]`, and `[account]` are parsed and validated but **not yet wired** —
+//! consumed: `[observability]` (logging + metrics), and `[state]` (when
+//! `enabled`, `serve` opens the durable event store, replays + verifies it on
+//! boot, and records the money path forward — see `store`).
+//! `[data].dir` and `[account]` are parsed and validated but **not yet wired** —
 //! reserved for their phases (the data dir is currently resolved from the
 //! `--data-dir` flag / `QUANT_DATA_DIR`, not this file). The plugin `conf.d`
 //! drop-ins (`server/plugins.rs`) stay as they are. See

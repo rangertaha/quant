@@ -4,14 +4,20 @@
 //! from `[state]` config — [`sqlite::EventLog`] by default, or
 //! [`postgres::PgEventLog`] behind the `postgres` feature.
 //!
-//! **Status: built and tested, NOT yet wired into the live path.** The
-//! `serve`/`paper` runner persists via `server::runs::RunStore` (a whole-artifact
-//! JSON rewrite per bar), and nothing on startup calls [`Projection::restore`] to
-//! reconstruct state from the log. So the "append-only log = source of truth /
-//! crash-only recovery / replay reconstructs state" guarantees below hold of this
-//! subsystem *in isolation* but are not yet the running system's recovery story —
-//! wiring the live executor to `append` before the broker and to restore on boot
-//! is a tracked follow-up.
+//! **Status: wired into `serve` behind `[state].enabled` (default off), for the
+//! paper path.** When enabled, `server::runner::run` opens the store, replays and
+//! integrity-verifies the log on boot ([`Projection::restore_verified`]), records
+//! a boot reconciliation so the log stays coherent across restarts (a restarted
+//! paper session is flat, so each recovered position is reset to flat via a
+//! `PositionAdjusted`), and appends every fill (`OrderSubmitted` + `OrderFilled`)
+//! and gate rejection forward. `RunStore` still holds the dashboard artifact.
+//!
+//! **Still deferred (Phase 5, with the real broker):** the append happens *after*
+//! the paper fill, not *before* dispatch — the crash-safety ordering only matters
+//! for a network order that can outlive a crash; and the recovered state is not
+//! yet SEEDED back into the running engine (the `Projection` is per-symbol, the
+//! supervisor per-bot), so recovery reconciles to flat rather than resuming the
+//! prior position against the venue. Both land when a real broker is registered.
 
 pub mod event_store;
 #[cfg(feature = "postgres")]

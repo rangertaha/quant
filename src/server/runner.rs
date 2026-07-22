@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use tokio::sync::mpsc;
 
 use crate::backtest::Metrics;
-use crate::core::event::Tick;
+use crate::core::event::{Side, Tick};
 use crate::core::signal::SignalValue;
 use crate::core::FxRates;
 use crate::core::{Bar, Price, Result, Symbol, Timeframe, Venue};
@@ -22,6 +22,7 @@ use crate::engine::{BrokerRouter, FillConfig, PaperBroker, Portfolio};
 use crate::plugins::ingress::signal_source::SignalSource;
 use crate::server::runs::{DecisionPoint, EquityPoint, RunArtifact, RunFill, RunKind, RunStore};
 use crate::server::supervisor::Supervisor;
+use crate::store::{EventStore, Projection, Record};
 
 /// Accumulates a live session into the same run-artifact SHAPE a backtest and a
 /// paper session produce, and rewrites it each bar so the dashboard shows the
@@ -437,12 +438,101 @@ fn marked_or_halt(sup: &mut Supervisor, recorder: Option<&LiveRecorder>, price: 
     }
 }
 
+/// Append a bar/signal outcome's money-path events to the durable log.
+///
+/// Records each fill as an `OrderSubmitted` + `OrderFilled` pair sharing a minted
+/// client-order id, and each gate rejection as an `OrderRejected`, attributed to
+/// the originating bot. NOTE: this appends *after* the (paper) fill, not before
+/// dispatch — the append-before-dispatch crash-safety ordering is only meaningful
+/// for a real broker (a network order that could outlive a crash) and lands with
+/// Phase 5. An append failure is logged loudly (the durable log is then
+/// incomplete) but does not abort the already-executed paper session.
+async fn record_money_path(
+    store: &dyn EventStore,
+    outcome: &BarOutcome,
+    ts: chrono::DateTime<chrono::Utc>,
+) {
+    for ((bot, _signed), fill) in outcome.filled.iter().zip(&outcome.fills) {
+        let coid = format!("co_{}", uuid::Uuid::new_v4());
+        let side = match fill.side {
+            Side::Buy => "Buy",
+            Side::Sell => "Sell",
+        };
+        let submitted = Record::OrderSubmitted {
+            client_order_id: coid.clone(),
+            symbol: fill.symbol.as_str().to_string(),
+            side: side.to_string(),
+            qty: fill.qty.0.to_string(),
+        };
+        let filled = Record::OrderFilled {
+            client_order_id: coid,
+            symbol: fill.symbol.as_str().to_string(),
+            side: side.to_string(),
+            qty: fill.qty.0.to_string(),
+            price: fill.price.0.to_string(),
+            fee: fill.fee.0.to_string(),
+        };
+        for rec in [&submitted, &filled] {
+            if let Err(e) = store.append(ts, Some(bot), rec).await {
+                tracing::error!(bot = %bot, "event store: append failed, durable log now incomplete: {e}");
+            }
+        }
+    }
+    for (bot, code) in &outcome.rejected {
+        let rejected = Record::OrderRejected {
+            client_order_id: format!("co_{}", uuid::Uuid::new_v4()),
+            code: code.to_string(),
+            reason: bot.clone(),
+        };
+        if let Err(e) = store.append(ts, Some(bot), &rejected).await {
+            tracing::error!(bot = %bot, "event store: rejection append failed: {e}");
+        }
+    }
+}
+
+/// Record the boot reconciliation into the durable log.
+///
+/// For each non-flat position the replay recovered, append a
+/// `PositionAdjusted(-> 0)`: the live engine resumes flat, so without recording
+/// the reset a later replay would sum this session's fills onto the previous
+/// session's stale position. Paper's honest reconciliation target is flat (a
+/// restarted paper session holds no venue position); a real broker (Phase 5)
+/// reconciles to the venue's reported position via this same record.
+async fn record_boot_reconciliation(
+    store: &dyn EventStore,
+    recovered: &Projection,
+    ts: chrono::DateTime<chrono::Utc>,
+) {
+    for (sym, qty) in &recovered.positions {
+        if *qty == Decimal::ZERO {
+            continue;
+        }
+        let reconcile = Record::PositionAdjusted {
+            symbol: sym.clone(),
+            from_qty: qty.to_string(),
+            to_qty: "0".to_string(),
+            reason: "paper session restart: live engine reset to flat".to_string(),
+        };
+        match store.append(ts, None, &reconcile).await {
+            Ok(_) => {
+                tracing::warn!(symbol = %sym, from = %qty, "event store: prior position reset to flat on restart")
+            }
+            Err(e) => tracing::error!("event store: could not record boot reconciliation: {e}"),
+        }
+    }
+}
+
 /// Subscribe once and drive the supervisor until the feed closes.
 ///
 /// `signals`, when given, records bot publications forward so their history
 /// accrues live — the same store a later backtest reads point-in-time.
 /// `sources` are external signal feeds (see [`drive_signals`]); their
 /// producers run on their own tasks and hand values over channels drained here.
+///
+/// `state_store`, when given (`[state].enabled`), is the durable event log: it is
+/// replayed and integrity-verified on boot, a boot reconciliation is recorded so
+/// the log stays coherent across restarts, and every subsequent fill/rejection is
+/// appended (see [`record_money_path`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     state: Arc<Mutex<Supervisor>>,
@@ -453,6 +543,7 @@ pub async fn run(
     mut sources: Vec<Box<dyn SignalSource>>,
     runs: Option<RunStore>,
     events: Option<tokio::sync::broadcast::Sender<String>>,
+    state_store: Option<Box<dyn EventStore>>,
 ) -> Result<()> {
     let clock = LiveClock;
     let mut router = BrokerRouter::new();
@@ -469,6 +560,26 @@ pub async fn run(
         let starting = state.lock().expect("supervisor lock").equity;
         LiveRecorder::new(store, &symbol, tf, starting, clock.now(), events)
     });
+
+    // Durable event store, when [state].enabled. Replay + integrity-verify any
+    // prior log on boot (a corrupt or forked log fails the session loudly rather
+    // than trading on unknown state), then record a boot reconciliation so the
+    // log stays COHERENT across restarts: the live engine starts flat, and paper's
+    // honest reconciliation is "flat" — a restarted paper session holds no venue
+    // position — recorded as PositionAdjusted(-> 0) so a later replay reflects the
+    // reset instead of summing this session onto the last. A real broker (Phase 5)
+    // reconciles to the venue's reported position via this same mechanism, and
+    // seeds the running engine from it (the per-bot restore is that step's work).
+    if let Some(store) = state_store.as_deref() {
+        let recovered = Projection::restore_verified(store).await?;
+        tracing::info!(
+            events = recovered.seq,
+            cash = %recovered.cash,
+            filled = recovered.orders_filled,
+            "event store: replayed and integrity-verified the durable log"
+        );
+        record_boot_reconciliation(store, &recovered, clock.now()).await;
+    }
 
     let (tx, mut rx) = mpsc::channel::<Tick>(4096);
     let feed_symbol = symbol.clone();
@@ -500,27 +611,30 @@ pub async fn run(
         // trade (tracked as a possible select!-over-channels improvement).
         if !sources.is_empty() {
             let price = crate::core::Price(*last_price.lock().expect("price lock"));
-            let mut sup = state.lock().expect("supervisor lock");
-            // Mark to market unconditionally so the day-anchor and per-second
-            // order-rate window roll on time even without a recorder — gating
-            // this on the recorder wedged the rate limit for a `runs = None` run
-            // (the counter never reset). Use the recorder's marked equity when it
-            // exists, else the supervisor's current equity (equity unchanged).
-            let equity = marked_or_halt(&mut sup, recorder.as_ref(), price);
-            sup.mark_to_market(equity, clock.now());
-            let outcome = drive_signals(
-                &mut sup,
-                &mut router,
-                &mut sources,
-                price,
-                signals.as_ref(),
-                clock.now(),
-            );
-            // The recorder holds the account book, so fold signal-driven fills in
-            // while the supervisor is still locked — before the bar path reads
-            // `marked_equity` — so its equity, fills, and metrics stay in step
-            // with what actually executed (and a replay reproduces this run).
-            drop(sup);
+            // Hold the supervisor lock only for the decision, in its own scope, so
+            // the guard is structurally gone before the awaits below (the durable
+            // append) — a guard alive across an await would make this future
+            // non-Send. The recorder fold and append then run lock-free, still
+            // before the bar path reads `marked_equity`, so equity/fills/metrics
+            // stay in step with what executed (and a replay reproduces this run).
+            let outcome = {
+                let mut sup = state.lock().expect("supervisor lock");
+                // Mark to market unconditionally so the day-anchor and per-second
+                // order-rate window roll on time even without a recorder — gating
+                // this on the recorder wedged the rate limit for a `runs = None`
+                // run (the counter never reset). Use the recorder's marked equity
+                // when it exists, else the supervisor's current equity.
+                let equity = marked_or_halt(&mut sup, recorder.as_ref(), price);
+                sup.mark_to_market(equity, clock.now());
+                drive_signals(
+                    &mut sup,
+                    &mut router,
+                    &mut sources,
+                    price,
+                    signals.as_ref(),
+                    clock.now(),
+                )
+            };
             match outcome {
                 Ok(outcome) => {
                     for (bot, qty) in &outcome.filled {
@@ -530,6 +644,9 @@ pub async fn run(
                         if let Err(e) = rec.on_signal_fills(&outcome, price) {
                             tracing::warn!("could not record signal fills: {e}");
                         }
+                    }
+                    if let Some(store) = state_store.as_deref() {
+                        record_money_path(store, &outcome, clock.now()).await;
                     }
                 }
                 Err(e) => tracing::error!("signal drive failed: {e}"),
@@ -570,6 +687,9 @@ pub async fn run(
                         if let Err(e) = rec.on_bar(bar, &outcome, net_target) {
                             tracing::warn!("could not record live run: {e}");
                         }
+                    }
+                    if let Some(store) = state_store.as_deref() {
+                        record_money_path(store, &outcome, bar.ts_close).await;
                     }
                 }
                 Err(e) => tracing::error!("bar failed: {e}"),
@@ -1378,5 +1498,110 @@ mod tests {
             "the flip closes the long and opens a short"
         );
         assert_eq!(rec.folio.position(&sym()).qty, dec!(-10));
+    }
+
+    // ---- event-store wiring ----
+
+    use crate::store::EventLog;
+
+    fn ts0() -> chrono::DateTime<Utc> {
+        Utc.timestamp_opt(1_704_117_600, 0).unwrap()
+    }
+
+    /// A real bar drive produces fills, and recording them logs an
+    /// OrderSubmitted + OrderFilled pair per fill that replays back to the exact
+    /// net position the fills produced — the append path is a faithful mirror.
+    #[tokio::test]
+    async fn recording_a_bar_outcome_logs_submit_and_fill_and_replays_to_position() {
+        let mut sup = supervisor_with(1, dec!(0.05));
+        let mut broker = router_with_sim();
+        // The bot's sma(2) indicator warms up over the first bars; drive until the
+        // long target produces a fill, then record that outcome.
+        let mut outcome = None;
+        for i in 0..4 {
+            let o = drive_bar(&mut sup, &mut broker, &bar(100.0, i), ts0(), None).unwrap();
+            if !o.fills.is_empty() {
+                outcome = Some(o);
+                break;
+            }
+        }
+        let outcome = outcome.expect("the long bot should fill within a few bars");
+
+        let log = EventLog::in_memory().await.unwrap();
+        record_money_path(&log, &outcome, ts0()).await;
+
+        // Two records per fill (submitted + filled), and replay reconstructs the
+        // net position and counters.
+        assert_eq!(
+            log.len().await.unwrap() as usize,
+            outcome.fills.len() * 2,
+            "a submit + a fill per fill"
+        );
+        let p = Projection::replay(&log).await.unwrap();
+        assert_eq!(p.orders_submitted as usize, outcome.fills.len());
+        assert_eq!(p.orders_filled as usize, outcome.fills.len());
+        let signed: Decimal = outcome.filled.iter().map(|(_, q)| *q).sum();
+        assert_eq!(
+            p.position("BTC-USD"),
+            signed,
+            "replay equals the summed fills"
+        );
+    }
+
+    /// A gate rejection is recorded as an OrderRejected the replay counts.
+    #[tokio::test]
+    async fn recording_a_rejection_logs_it() {
+        let outcome = BarOutcome {
+            rejected: vec![("bot0".to_string(), "RISK.RATE_LIMIT")],
+            ..Default::default()
+        };
+        let log = EventLog::in_memory().await.unwrap();
+        record_money_path(&log, &outcome, ts0()).await;
+        let p = Projection::replay(&log).await.unwrap();
+        assert_eq!(p.orders_rejected, 1);
+        assert_eq!(p.orders_filled, 0);
+    }
+
+    /// The boot reconciliation records a PositionAdjusted(-> 0) for each recovered
+    /// position, so a replay after a flat restart is coherent (does not sum the
+    /// new session onto the prior one).
+    #[tokio::test]
+    async fn boot_reconciliation_resets_recovered_positions_to_flat() {
+        let log = EventLog::in_memory().await.unwrap();
+        // A prior session bought 2 BTC and left the log holding that position.
+        log.append(
+            ts0(),
+            Some("bot0"),
+            &Record::OrderFilled {
+                client_order_id: "o1".into(),
+                symbol: "BTC-USD".into(),
+                side: "Buy".into(),
+                qty: "2".into(),
+                price: "100".into(),
+                fee: "0".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let recovered = Projection::replay(&log).await.unwrap();
+        assert_eq!(recovered.position("BTC-USD"), dec!(2));
+
+        record_boot_reconciliation(&log, &recovered, ts0()).await;
+
+        let after = Projection::replay(&log).await.unwrap();
+        assert_eq!(
+            after.position("BTC-USD"),
+            dec!(0),
+            "the reset to flat is recorded, so replay is flat"
+        );
+    }
+
+    /// Nothing is recorded when the recovered state is already flat — a fresh
+    /// serve does not litter the log with no-op reconciliations.
+    #[tokio::test]
+    async fn boot_reconciliation_is_a_noop_when_flat() {
+        let log = EventLog::in_memory().await.unwrap();
+        record_boot_reconciliation(&log, &Projection::default(), ts0()).await;
+        assert_eq!(log.len().await.unwrap(), 0);
     }
 }

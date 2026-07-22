@@ -41,6 +41,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Live L1 quotes** — `serve` runs a resilient Coinbase quote feed, so
   `GET /quote/{symbol}` serves live bid/ask/mid/spread (404 until the first
   quote) instead of always 404-ing.
+- **Durable event store wired into `serve`** (behind `[state].enabled`, default
+  off) — when enabled, `serve` opens the append-only event log, replays and
+  integrity-verifies it on boot (a corrupt or forked log fails the session
+  loudly rather than trading on unknown state), records a boot reconciliation so
+  the log stays coherent across restarts (a restarted paper session is flat, so
+  each recovered position is reset to flat via a `PositionAdjusted`), and appends
+  every fill (`OrderSubmitted` + `OrderFilled`) and gate rejection forward. The
+  append-before-dispatch crash-safety ordering and seeding recovered state back
+  into the running engine land with the real broker (they only matter for a
+  network order and a venue-held position). `RunStore` still holds the dashboard
+  artifact.
 - **Server-side price-alert firing** — `serve` now evaluates stored alerts
   against the live quote feed and fires on a *crossing* (a transition through
   the level, not a level-satisfied state; the first quote only sets a baseline,

@@ -88,12 +88,17 @@ Confirmed by zero-production-caller inventory. Ordered by value and dependency.
 
 ### Phase 4 — Durability
 
-8. **Wire the event store** — `src/store/` (event log + projection, SQLite/PG) is
-   built and tested but the live path uses `RunStore`; there is no
-   replay-on-boot. Wiring it is the M3 "log is not wired in" gap: append the
-   engine's events, and reconstruct state on restart by replaying then
-   reconciling against the venue. Larger, and touches the append-before-dispatch
-   durability invariant. Owner: `src/store/`, `src/server/runner.rs`.
+8. **Wire the event store** — 🟡 PARTIAL. Behind `[state].enabled`, `serve` now
+   opens the event log, **replays + integrity-verifies it on boot**, records a
+   **boot reconciliation** (paper resets each recovered position to flat via a
+   `PositionAdjusted`, keeping the log coherent across restarts), and **appends
+   every fill + gate rejection** forward. What *remains* — deliberately with the
+   real broker (Phase 5), because it only matters then: the **append happens
+   after the paper fill, not before dispatch** (crash-safety ordering matters
+   only for a network order that can outlive a crash), and **recovered state is
+   not seeded back into the running engine** (the `Projection` is per-symbol, the
+   supervisor per-bot; a real recovery resumes the venue-held position rather
+   than resetting to flat). Owner: `src/store/`, `src/server/runner.rs`.
 
 ### Phase 5 — Live execution (deliberately gated, safety-critical)
 

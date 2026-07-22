@@ -1306,6 +1306,16 @@ async fn serve(
         // Bot publications are recorded forward into the same catalogue a
         // backtest reads, so a signal published live accrues history.
         let runs = quant::server::runs::RunStore::new(data_dir.clone());
+        // Durable event store, opened only when [state] is enabled (default off).
+        // Enabling it but failing to open is a hard error — an operator who asked
+        // for durability must not silently run without it.
+        let state_store = if config.state.enabled() {
+            let store = quant::store::open_event_store(&config.state, &data_dir).await?;
+            println!("  state  durable event store enabled");
+            Some(store)
+        } else {
+            None
+        };
         let signals = SignalStore::new(data_dir);
         let feed_events = events_tx.clone();
         tokio::spawn(async move {
@@ -1318,6 +1328,7 @@ async fn serve(
                 sources,
                 Some(runs),
                 Some(feed_events),
+                state_store,
             )
             .await
             {
