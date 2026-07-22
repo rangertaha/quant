@@ -19,6 +19,7 @@
 //! supervisor per-bot), so recovery reconciles to flat rather than resuming the
 //! prior position against the venue. Both land when a real broker is registered.
 
+pub mod auth;
 pub mod event_store;
 pub mod overrides;
 #[cfg(feature = "postgres")]
