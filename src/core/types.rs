@@ -64,6 +64,14 @@ impl Symbol {
         if !paired || s.len() < 3 {
             return Err(Error::InvalidSymbol(s));
         }
+        // Defense-in-depth: a Symbol is used verbatim as a path component (the
+        // catalogue and object-store directories key on it), so reject
+        // path-traversal characters at the boundary even though the object-store
+        // layer normalizes too. No real BASE-QUOTE instrument contains `/`, `\`,
+        // or `..`, so this constrains nothing legitimate.
+        if s.contains('/') || s.contains('\\') || s.contains("..") {
+            return Err(Error::InvalidSymbol(s));
+        }
         Ok(Symbol(s))
     }
 
@@ -409,6 +417,17 @@ mod tests {
             Symbol::new("INXD-23DEC29-B5000").is_ok(),
             "a multi-dash prediction-market ticker still has non-empty sides"
         );
+    }
+
+    #[test]
+    fn symbol_rejects_path_traversal() {
+        // A Symbol is a path component, so `/`, `\`, and `..` must not survive
+        // the constructor even though they satisfy the BASE-QUOTE shape.
+        assert!(Symbol::new("AB/../CD-USD").is_err(), "slash + dot-dot");
+        assert!(Symbol::new("../ETH-USD").is_err(), "leading traversal");
+        assert!(Symbol::new("BTC-..").is_err(), "dot-dot quote");
+        assert!(Symbol::new("BTC-US/D").is_err(), "embedded slash");
+        assert!(Symbol::new("BTC\\-USD").is_err(), "backslash");
     }
 
     #[test]
