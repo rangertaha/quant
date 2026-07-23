@@ -36,6 +36,7 @@
 pub mod builtin;
 pub mod event;
 pub mod graph;
+pub mod mutate;
 pub mod node;
 pub mod reconcile;
 pub mod registry;
@@ -45,8 +46,10 @@ pub mod spec;
 
 pub use event::{Event, Value};
 pub use graph::{BuildError, Graph, GraphBuilder};
+pub use mutate::{apply_changeset, validate_only};
 pub use node::{Node, Ports};
 pub use reconcile::{reconcile, ReconcileError, Reconciled};
 pub use registry::Registry;
-pub use runtime::Runtime;
+pub use runtime::{Mutator, Runtime};
 pub use service::{Service, Supervisor};
+pub use spec::{config_hash, ChangeSet, GraphSpec, NodeSpec};

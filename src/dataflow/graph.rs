@@ -138,8 +138,10 @@ impl GraphBuilder {
         }
 
         let ports: Vec<Ports> = self.specs.iter().map(|s| s.ports.clone()).collect();
+        let ids: Vec<String> = self.specs.iter().map(|s| s.id.clone()).collect();
         let nodes: Vec<Box<dyn Node>> = self.specs.into_iter().map(|s| s.node).collect();
         Ok(Graph {
+            ids,
             nodes,
             ports,
             adj,
@@ -150,6 +152,8 @@ impl GraphBuilder {
 
 /// A validated, runnable dataflow graph.
 pub struct Graph {
+    /// Node ids, parallel to `nodes` — the identity live mutation keys on.
+    ids: Vec<String>,
     nodes: Vec<Box<dyn Node>>,
     ports: Vec<Ports>,
     /// Out-neighbours by node index.
@@ -223,6 +227,35 @@ impl Graph {
     /// Whether the graph has no nodes.
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// The ids of every node, in insertion order.
+    pub fn node_ids(&self) -> &[String] {
+        &self.ids
+    }
+
+    /// `(id, Ports)` for every node — what mutation validation dry-runs against.
+    pub fn ids_and_ports(&self) -> Vec<(String, Ports)> {
+        self.ids.iter().cloned().zip(self.ports.clone()).collect()
+    }
+
+    /// The wiring as `(from, to)` id pairs — the edge half of this graph's spec.
+    pub fn edges_by_id(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (i, outs) in self.adj.iter().enumerate() {
+            for &j in outs {
+                out.push((self.ids[i].clone(), self.ids[j].clone()));
+            }
+        }
+        out
+    }
+
+    /// Dismantle the graph into its named nodes — **states intact**. Live
+    /// mutation rebuilds a new graph from surviving nodes (keeping their
+    /// warmed-up state: an SMA's window survives a rewire) plus freshly built
+    /// ones.
+    pub fn into_nodes(self) -> Vec<(String, Box<dyn Node>)> {
+        self.ids.into_iter().zip(self.nodes).collect()
     }
 }
 

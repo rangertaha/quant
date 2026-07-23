@@ -18,17 +18,55 @@
 
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::dataflow::event::Event;
-use crate::dataflow::graph::Graph;
+use crate::dataflow::graph::{BuildError, Graph};
+use crate::dataflow::mutate::{apply_changeset, validate_only};
+use crate::dataflow::node::Node;
 use crate::dataflow::service::{Service, Supervisor};
+use crate::dataflow::spec::ChangeSet;
+
+/// One requested live mutation: the diff, the freshly built instances for every
+/// add/replace, and where to send the verdict.
+struct MutationRequest {
+    cs: ChangeSet,
+    built: Vec<(String, Box<dyn Node>)>,
+    ack: oneshot::Sender<Result<(), BuildError>>,
+}
+
+/// A handle for mutating the live DAG while it runs. Cheap to clone.
+#[derive(Clone)]
+pub struct Mutator {
+    tx: mpsc::Sender<MutationRequest>,
+}
+
+impl Mutator {
+    /// Apply a [`ChangeSet`] to the running graph, providing a fresh instance
+    /// per added/replaced node. Resolves once the runtime has validated and —
+    /// only if valid — swapped the graph at a batch boundary. On `Err`, the old
+    /// graph is untouched and still running.
+    pub async fn apply(
+        &self,
+        cs: ChangeSet,
+        built: Vec<(String, Box<dyn Node>)>,
+    ) -> Result<(), BuildError> {
+        let (ack, done) = oneshot::channel();
+        self.tx
+            .send(MutationRequest { cs, built, ack })
+            .await
+            .expect("runtime alive while mutating");
+        done.await.expect("runtime acks every mutation")
+    }
+}
 
 /// A running slice: services + graph, driven until the sources finish.
 pub struct Runtime {
     supervisor: Supervisor,
     rx: mpsc::Receiver<Event>,
-    graph: Graph,
+    graph: Option<Graph>,
+    ctrl_tx: mpsc::Sender<MutationRequest>,
+    ctrl_rx: mpsc::Receiver<MutationRequest>,
 }
 
 impl Runtime {
@@ -36,16 +74,58 @@ impl Runtime {
     /// [`run_to_completion`](Self::run_to_completion) drives it.
     pub fn start(services: Vec<(String, Box<dyn Service>)>, graph: Graph) -> Self {
         let (supervisor, rx) = Supervisor::start(services);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
         Runtime {
             supervisor,
             rx,
-            graph,
+            graph: Some(graph),
+            ctrl_tx,
+            ctrl_rx,
+        }
+    }
+
+    /// A handle for mutating the live DAG while it runs.
+    pub fn mutator(&self) -> Mutator {
+        Mutator {
+            tx: self.ctrl_tx.clone(),
         }
     }
 
     /// `(id, finished)` for every service.
     pub fn statuses(&self) -> Vec<(&str, bool)> {
         self.supervisor.statuses()
+    }
+
+    /// Process pending mutation requests — called only at batch boundaries, so
+    /// no Event is mid-flight across a swap. Validation runs against a Ports
+    /// dry-run FIRST; only a validated ChangeSet dismantles the live graph, so
+    /// surviving node state is never lost to a doomed attempt.
+    fn apply_pending_mutations(&mut self) {
+        while let Ok(req) = self.ctrl_rx.try_recv() {
+            let graph = self.graph.as_ref().expect("graph present");
+            let built_ports: Vec<_> = req
+                .built
+                .iter()
+                .map(|(id, n)| (id.clone(), n.ports()))
+                .collect();
+            let verdict = validate_only(
+                &graph.ids_and_ports(),
+                &req.cs,
+                &built_ports,
+                &graph.edges_by_id(),
+            );
+            let result = match verdict {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    let old = self.graph.take().expect("graph present");
+                    let (new_graph, res) = apply_changeset(old, &req.cs, req.built);
+                    self.graph = Some(new_graph);
+                    res
+                }
+            };
+            // A dropped ack receiver just means the caller stopped waiting.
+            let _ = req.ack.send(result);
+        }
     }
 
     /// Drive the graph until every service has finished and the channel is
@@ -57,6 +137,9 @@ impl Runtime {
     pub async fn run_to_completion(mut self) -> Vec<Event> {
         let mut log = Vec::new();
         loop {
+            // Mutations apply between batches — never mid-flight.
+            self.apply_pending_mutations();
+
             let mut batch = Vec::new();
             while let Ok(ev) = self.rx.try_recv() {
                 batch.push(ev);
@@ -80,7 +163,7 @@ impl Runtime {
             // equal timestamps keep arrival order.
             batch.sort_by_key(|e| e.ts);
             log.extend(batch.iter().cloned());
-            log.extend(self.graph.run(batch));
+            log.extend(self.graph.as_mut().expect("graph present").run(batch));
         }
         self.supervisor.shutdown().await;
         log
@@ -124,6 +207,162 @@ mod tests {
         assert_eq!(log.len(), 5);
         assert_eq!(log.iter().filter(|e| e.measurement == "tick").count(), 3);
         assert_eq!(log.iter().filter(|e| e.measurement == "sma").count(), 2);
+    }
+
+    /// A source that emits a first wave, waits for the test's signal, then
+    /// emits a second — so a mutation can be applied strictly BETWEEN waves.
+    struct Gated {
+        first: Vec<Event>,
+        second: Vec<Event>,
+        gate: std::sync::Arc<tokio::sync::Notify>,
+    }
+    impl crate::dataflow::service::Service for Gated {
+        fn ports(&self) -> crate::dataflow::node::Ports {
+            crate::dataflow::node::Ports::new(&[], &["tick"])
+        }
+        fn spawn(
+            self: Box<Self>,
+            tx: tokio::sync::mpsc::Sender<Event>,
+            _shutdown: tokio::sync::watch::Receiver<bool>,
+        ) -> tokio::task::JoinHandle<()> {
+            tokio::spawn(async move {
+                for ev in self.first {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+                self.gate.notified().await;
+                for ev in self.second {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+            })
+        }
+    }
+
+    async fn wait_until(lines: &crate::dataflow::builtin::SharedLog, n: usize) {
+        while lines.lock().unwrap().len() < n {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
+    /// LIVE MUTATION: while the runtime is running, a ChangeSet adds a second
+    /// pipeline (sma2 → sink2) — validated, applied at a batch boundary, no
+    /// restart — and the next wave of ticks flows through BOTH pipelines.
+    #[tokio::test]
+    async fn a_changeset_mutates_the_dag_while_it_runs() {
+        use crate::dataflow::spec::{ChangeSet, NodeSpec};
+
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let src = Gated {
+            first: vec![tick(100, 1), tick(200, 2)],
+            second: vec![tick(300, 3)],
+            gate: gate.clone(),
+        };
+
+        let sink1 = EventLogSink::new(&["sma"], None);
+        let lines1 = sink1.lines();
+        let graph = GraphBuilder::new()
+            .node("sma1", Sma::new("tick", "sma", "px", 1))
+            .node("sink1", sink1)
+            .edge("sma1", "sink1")
+            .build()
+            .unwrap();
+
+        let rt = Runtime::start(vec![("gated".into(), Box::new(src))], graph);
+        let mutator = rt.mutator();
+        let done = tokio::spawn(rt.run_to_completion());
+
+        // Wave 1 flows through the original pipeline.
+        wait_until(&lines1, 2).await;
+
+        // Mutate live: add sma2 (fed by external ticks) and its own sink.
+        let sink2 = EventLogSink::new(&["sma2"], None);
+        let lines2 = sink2.lines();
+        let cs = ChangeSet {
+            add_nodes: vec![
+                NodeSpec {
+                    id: "sma2".into(),
+                    type_name: "sma".into(),
+                    config_hash: 0,
+                },
+                NodeSpec {
+                    id: "sink2".into(),
+                    type_name: "event_log".into(),
+                    config_hash: 0,
+                },
+            ],
+            add_edges: vec![("sma2".into(), "sink2".into())],
+            ..Default::default()
+        };
+        let built: Vec<(String, Box<dyn crate::dataflow::node::Node>)> = vec![
+            ("sma2".into(), Box::new(Sma::new("tick", "sma2", "px", 1))),
+            ("sink2".into(), Box::new(sink2)),
+        ];
+        mutator.apply(cs, built).await.unwrap();
+
+        // Wave 2: both pipelines see it.
+        gate.notify_one();
+        let log = done.await.unwrap();
+
+        assert_eq!(lines1.lock().unwrap().len(), 3, "old pipeline kept running");
+        assert_eq!(
+            lines2.lock().unwrap().as_slice(),
+            ["sma2 sma=300i 3"],
+            "the live-added pipeline processed the post-mutation wave"
+        );
+        assert_eq!(log.iter().filter(|e| e.measurement == "tick").count(), 3);
+    }
+
+    /// An INVALID mutation is refused with the old graph untouched — the
+    /// running slice never pays for a doomed change.
+    #[tokio::test]
+    async fn an_invalid_mutation_is_refused_and_the_dag_keeps_running() {
+        use crate::dataflow::spec::{ChangeSet, NodeSpec};
+
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let src = Gated {
+            first: vec![tick(100, 1)],
+            second: vec![tick(200, 2)],
+            gate: gate.clone(),
+        };
+        let sink = EventLogSink::new(&["sma"], None);
+        let lines = sink.lines();
+        let graph = GraphBuilder::new()
+            .node("sma1", Sma::new("tick", "sma", "px", 1))
+            .node("sink1", sink)
+            .edge("sma1", "sink1")
+            .build()
+            .unwrap();
+
+        let rt = Runtime::start(vec![("gated".into(), Box::new(src))], graph);
+        let mutator = rt.mutator();
+        let done = tokio::spawn(rt.run_to_completion());
+        wait_until(&lines, 1).await;
+
+        // sma1 emits "sma"; the new node consumes "other" — a type mismatch.
+        let cs = ChangeSet {
+            add_nodes: vec![NodeSpec {
+                id: "bad".into(),
+                type_name: "sma".into(),
+                config_hash: 0,
+            }],
+            add_edges: vec![("sma1".into(), "bad".into())],
+            ..Default::default()
+        };
+        let built: Vec<(String, Box<dyn crate::dataflow::node::Node>)> =
+            vec![("bad".into(), Box::new(Sma::new("other", "x", "px", 1)))];
+        let err = mutator.apply(cs, built).await.unwrap_err();
+        assert!(
+            matches!(err, crate::dataflow::graph::BuildError::TypeMismatch { .. }),
+            "{err:?}"
+        );
+
+        // The untouched pipeline still processes wave 2 (state intact).
+        gate.notify_one();
+        done.await.unwrap();
+        assert_eq!(lines.lock().unwrap().len(), 2, "old graph survived intact");
     }
 
     /// Determinism, within the stage-B contract: ONE source, ts-ordered
