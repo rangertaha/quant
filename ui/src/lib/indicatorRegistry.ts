@@ -362,8 +362,8 @@ export const INDICATORS: IndicatorDef[] = [
     pane: 'overlay',
     color: '#e06c75',
     params: [
-      { key: 'step', label: 'Step', default: 0.02, min: 0.001, max: 1 },
-      { key: 'max', label: 'Max Step', default: 0.2, min: 0.01, max: 1 },
+      { key: 'step', label: 'Step', default: 0.02, min: 0.001, max: 1, float: true },
+      { key: 'max', label: 'Max Step', default: 0.2, min: 0.01, max: 1, float: true },
     ],
     compute: (bars, p) => oneLine('#e06c75', psar(bars, p.step, p.max)),
   },
@@ -433,7 +433,7 @@ export const INDICATORS: IndicatorDef[] = [
     description: 'Swing line connecting pivots beyond a deviation %',
     pane: 'overlay',
     color: '#f0a020',
-    params: [{ key: 'deviation', label: 'Deviation %', default: 5, min: 0.1, max: 50 }],
+    params: [{ key: 'deviation', label: 'Deviation %', default: 5, min: 0.1, max: 50, float: true }],
     compute: (bars, p) => oneLine('#f0a020', zigzag(bars, p.deviation)),
   },
   {

@@ -60,6 +60,29 @@ describe('computeIndicator param sanitizing', () => {
     expect(upperWide[last].value).toBeGreaterThan(upperTight[last].value)
   })
 
+  it('every param with a fractional default is marked float (never floored)', () => {
+    // A param whose own DEFAULT is fractional (PSAR step 0.02 / max 0.2, envelopes
+    // percent 2.5, ...) must be marked `float`, or computeIndicator would floor
+    // even its default to a wrong value (0.02 -> 0 breaks PSAR for everyone).
+    // This catches a newly-added fractional param that forgets the flag.
+    for (const def of INDICATORS) {
+      for (const p of def.params) {
+        if (!Number.isInteger(p.default)) {
+          expect(p.float, `${def.id}.${p.key} default ${p.default} must be float`).toBe(true)
+        }
+      }
+    }
+  })
+
+  it('a fractional value in a float param reaches the math intact (PSAR)', () => {
+    // Direct proof the float params are not floored: PSAR with a floored step of 0
+    // would never move the SAR, so its output would differ from step 0.02.
+    const def = indicatorById('psar')!
+    const real = computeIndicator(def, data, { step: 0.02, max: 0.2 })
+    const flooredWouldBe = def.compute(data, { step: 0, max: 0 })
+    expect(real[0].points).not.toEqual(flooredWouldBe[0].points)
+  })
+
   it('a non-finite param falls back to the spec default', () => {
     const def = indicatorById('sma')!
     expect(computeIndicator(def, data, { period: NaN })).toEqual(
