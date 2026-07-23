@@ -248,9 +248,15 @@ enum Command {
 /// `quant plugin ...` subcommands.
 #[derive(Subcommand, Debug)]
 enum PluginCmd {
-    /// List the plugins available to configure (local).
-    /// reads the compiled-in plugin registry, no server needed.
-    List,
+    /// List every plugin, grouped by direction, with live status from a server.
+    ///
+    /// Reads the compiled-in registry (no server needed to list); STATUS/ITEMS
+    /// are filled in from a running `quant server` when one is reachable.
+    List {
+        /// Server URL [default: local session, else http://127.0.0.1:8088].
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+    },
     /// Show a plugin's schema, config, and instances.
     ///
     /// Talks to a running `quant server` for the config — needs `QUANT_TOKEN`.
@@ -842,7 +848,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Tui { url, interval } => tui::run(url.as_deref(), interval).await,
         Command::Plugin { cmd } => match cmd {
-            PluginCmd::List => tui_plugin::list(),
+            PluginCmd::List { url } => tui_plugin::list(url.as_deref()).await,
             PluginCmd::Get { plugin, url } => tui_plugin::show(&plugin, url.as_deref()).await,
             PluginCmd::Config { plugin, url } => {
                 tui_plugin::run(plugin.as_deref(), url.as_deref()).await

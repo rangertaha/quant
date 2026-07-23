@@ -41,10 +41,29 @@ pub enum PluginKind {
     Broker,
     SignalSource,
     Notifier,
+    /// A telemetry egress sink (e.g. InfluxDB) — pushes account/order/metric
+    /// series out to an external time-series store.
+    Telemetry,
     Strategy,
     RiskCheck,
     Job,
     Indicator,
+}
+
+impl PluginKind {
+    /// Which direction data flows for this kind — the axis the console and
+    /// `plugin list` group by. Ingress brings data in; egress sends it out;
+    /// process kinds run inside the engine.
+    pub fn direction(self) -> &'static str {
+        match self {
+            PluginKind::DataSource | PluginKind::News | PluginKind::SignalSource => "ingress",
+            PluginKind::Broker | PluginKind::Notifier | PluginKind::Telemetry => "egress",
+            PluginKind::Strategy
+            | PluginKind::RiskCheck
+            | PluginKind::Job
+            | PluginKind::Indicator => "process",
+        }
+    }
 }
 
 impl PluginKind {
@@ -55,6 +74,7 @@ impl PluginKind {
             PluginKind::Broker => "broker",
             PluginKind::SignalSource => "signal_source",
             PluginKind::Notifier => "notifier",
+            PluginKind::Telemetry => "telemetry",
             PluginKind::Strategy => "strategy",
             PluginKind::RiskCheck => "risk_check",
             PluginKind::Job => "job",
@@ -641,6 +661,47 @@ pub fn registry() -> Vec<PluginDescriptor> {
                     required: false,
                     default: Some(json!("warn")),
                     help: "Minimum severity to deliver.",
+                },
+            ],
+        },
+        PluginDescriptor {
+            name: "influxdb",
+            kind: PluginKind::Telemetry,
+            fields: vec![
+                FieldSpec {
+                    key: "enabled",
+                    kind: FieldKind::Boolean,
+                    required: false,
+                    default: Some(json!(false)),
+                    help: "Mirror live telemetry (account, orders, metrics) to InfluxDB.",
+                },
+                FieldSpec {
+                    key: "url",
+                    kind: FieldKind::String,
+                    required: false,
+                    default: Some(json!("http://localhost:8086")),
+                    help: "InfluxDB v2 server root.",
+                },
+                FieldSpec {
+                    key: "org",
+                    kind: FieldKind::String,
+                    required: false,
+                    default: None,
+                    help: "The InfluxDB v2 organization.",
+                },
+                FieldSpec {
+                    key: "bucket",
+                    kind: FieldKind::String,
+                    required: false,
+                    default: Some(json!("quant")),
+                    help: "Bucket telemetry is written to.",
+                },
+                FieldSpec {
+                    key: "token",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the write token (also QUANT_INFLUXDB_TOKEN).",
                 },
             ],
         },

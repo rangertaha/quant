@@ -176,27 +176,85 @@ fn kind_label(kind: quant::server::plugins::PluginKind) -> String {
     format!("{kind:?}").to_lowercase()
 }
 
-/// `quant plugin list` — the plugins available to configure, from the compiled-in
-/// registry. Local; no server needed.
-pub fn list() -> Result<()> {
+/// `quant plugin list` — every plugin in the registry, grouped by data-flow
+/// direction (ingress / egress / process), with live status pulled from a
+/// running server when one is reachable.
+///
+/// Columns: PLUGIN, KIND, DIR, INSTANCES, STATUS (enabled/disabled), ITEMS
+/// (lifetime items processed). Instances is 1 today (multi-instance is task
+/// #35); ITEMS is a live per-plugin counter, shown as `-` until that telemetry
+/// is wired. STATUS is `-` when no server is reachable.
+pub async fn list(url: Option<&str>) -> Result<()> {
     let mut plugins = registry();
     plugins.sort_by(|a, b| {
-        kind_label(a.kind)
-            .cmp(&kind_label(b.kind))
+        a.kind
+            .direction()
+            .cmp(b.kind.direction())
+            .then(a.kind.as_str().cmp(b.kind.as_str()))
             .then(a.name.cmp(b.name))
     });
-    println!("Plugins available to configure:\n");
-    println!("  {:<18} {:<12} FIELDS", "NAME", "KIND");
+
+    // Live status (enabled per plugin) from the server, if reachable.
+    let client = Client::resolve(url);
+    let live = client.get_json("/plugins").await.ok();
+    let online = live.is_some();
+    let enabled = |name: &str| -> Option<bool> {
+        live.as_ref()?
+            .get("plugins")?
+            .as_array()?
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|p| p.get("enabled").and_then(Value::as_bool))
+    };
+
+    // Column widths sized to the data.
+    let name_w = plugins
+        .iter()
+        .map(|d| d.name.len())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    let kind_w = plugins
+        .iter()
+        .map(|d| d.kind.as_str().replace('_', " ").len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+
+    println!(
+        "  {:<nw$}  {:<kw$}  {:<7}  {:<9}  {:<8}  ITEMS",
+        "PLUGIN",
+        "KIND",
+        "DIR",
+        "INSTANCES",
+        "STATUS",
+        nw = name_w,
+        kw = kind_w,
+    );
     for d in &plugins {
+        let status = match enabled(d.name) {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "-",
+        };
+        // ITEMS is a per-plugin items-processed counter — a telemetry follow-up,
+        // shown as `-` until wired.
         println!(
-            "  {:<18} {:<12} {}",
+            "  {:<nw$}  {:<kw$}  {:<7}  {:<9}  {:<8}  -",
             d.name,
-            kind_label(d.kind),
-            d.fields.len()
+            d.kind.as_str().replace('_', " "),
+            d.kind.direction(),
+            1, // single-instance today; multi-instance is task #35
+            status,
+            nw = name_w,
+            kw = kind_w,
         );
     }
+    if !online {
+        println!("\n  (no server reached — STATUS/ITEMS need a running `quant server`)");
+    }
     println!("\nInspect:   quant plugin get <name>");
-    println!("Configure: quant plugin config <name>");
+    println!("Configure: quant plugin config [name]");
     Ok(())
 }
 
