@@ -152,9 +152,9 @@ enum Command {
         \x20 QUANT_TOKEN=secret quant tui --url http://127.0.0.1:8088\n\n\
         KEYS: ↑/↓ select · p pause · u resume · r refresh · q quit")]
     Tui {
-        /// Base URL of the running server.
-        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
-        url: String,
+        /// Server URL [default: local session, else http://127.0.0.1:8088].
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
         /// Seconds between refreshes.
         #[arg(long, default_value_t = 2.0, value_name = "SECS")]
         interval: f64,
@@ -174,9 +174,9 @@ enum Command {
         /// Your username.
         #[arg(value_name = "USERNAME")]
         username: String,
-        /// Base URL of the running server.
-        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
-        url: String,
+        /// Server URL [default: local session, else http://127.0.0.1:8088].
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
     },
 
     /// Run an MCP server — placeholder for future work.
@@ -214,9 +214,9 @@ enum Command {
 
     /// Show a quick status snapshot from a server.
     Status {
-        /// Base URL of the running server.
-        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
-        url: String,
+        /// Server URL [default: local session, else http://127.0.0.1:8088].
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
     },
 
     /// Log out — forget the local session token (placeholder).
@@ -257,9 +257,9 @@ enum PluginCmd {
     Get {
         /// The plugin name (see `quant plugin list`).
         plugin: String,
-        /// Base URL of the running server.
-        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
-        url: String,
+        /// Server URL [default: local session, else http://127.0.0.1:8088].
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
     },
     /// Edit a plugin's config in an interactive terminal form driven by its
     /// schema (`quant plugin config <plugin>`). Talks to a running `quant server`,
@@ -267,9 +267,9 @@ enum PluginCmd {
     Config {
         /// The plugin name (as listed in the plugin registry).
         plugin: String,
-        /// Base URL of the running server.
-        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
-        url: String,
+        /// Server URL [default: local session, else http://127.0.0.1:8088].
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
     },
 }
 
@@ -410,8 +410,8 @@ enum TasksCmd {
     Status { id: String },
     /// Submit a job to a running server.
     Exec {
-        #[arg(long, default_value = "http://127.0.0.1:8088", value_name = "URL")]
-        url: String,
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
     },
 }
 
@@ -680,21 +680,23 @@ fn bot_cmd(cmd: BotCmd) -> Result<()> {
 }
 
 /// `quant status` — a quick account snapshot from a running server.
-async fn status_cmd(url: &str) -> Result<()> {
-    let base = url.trim_end_matches('/');
-    let token = std::env::var("QUANT_TOKEN").ok().filter(|t| !t.is_empty());
+async fn status_cmd(url: Option<&str>) -> Result<()> {
+    // Discover the endpoint + token (flag → QUANT_SERVER → session → default).
+    let ep = quant::paths::resolve_client(url);
+    let base = ep.base;
     let mut req = reqwest::Client::new().get(format!("{base}/account"));
-    if let Some(t) = &token {
+    if let Some(t) = &ep.token {
         req = req.bearer_auth(t);
     }
     let resp = req.send().await.map_err(|e| {
         Error::Other(anyhow::anyhow!(
-            "status request failed: {e} (is `quant server` running at {url}?)"
+            "status request failed: {e} (is `quant server` running at {base}?)"
         ))
     })?;
     if !resp.status().is_success() {
         return Err(Error::Other(anyhow::anyhow!(
-            "status: {} — set QUANT_TOKEN to the server's bearer token",
+            "status: {} — no valid credential. A local server publishes one \
+             automatically; otherwise set QUANT_TOKEN or pass --url",
             resp.status()
         )));
     }
@@ -752,10 +754,13 @@ async fn tasks_cmd(catalog: &Catalog, cmd: TasksCmd) -> Result<()> {
                 "no run '{id}' — try `quant tasks list`"
             ))),
         },
-        TasksCmd::Exec { url } => Err(Error::Other(anyhow::anyhow!(
-            "TASKS.NOT_IMPLEMENTED: submit a job via POST {url}/jobs — CLI job \
-             submission is not wired yet"
-        ))),
+        TasksCmd::Exec { url } => {
+            let base = quant::paths::resolve_client(url.as_deref()).base;
+            Err(Error::Other(anyhow::anyhow!(
+                "TASKS.NOT_IMPLEMENTED: submit a job via POST {base}/jobs — CLI job \
+                 submission is not wired yet"
+            )))
+        }
     }
 }
 
@@ -835,13 +840,13 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Tui { url, interval } => tui::run(&url, interval).await,
+        Command::Tui { url, interval } => tui::run(url.as_deref(), interval).await,
         Command::Plugin { cmd } => match cmd {
             PluginCmd::List => tui_plugin::list(),
-            PluginCmd::Get { plugin, url } => tui_plugin::show(&plugin, &url).await,
-            PluginCmd::Config { plugin, url } => tui_plugin::run(&plugin, &url).await,
+            PluginCmd::Get { plugin, url } => tui_plugin::show(&plugin, url.as_deref()).await,
+            PluginCmd::Config { plugin, url } => tui_plugin::run(&plugin, url.as_deref()).await,
         },
-        Command::Login { username, url } => tui_plugin::login(&username, &url).await,
+        Command::Login { username, url } => tui_plugin::login(&username, url.as_deref()).await,
         Command::Mcp => Err(Error::Other(anyhow::anyhow!(
             "MCP.NOT_IMPLEMENTED: the MCP server is a placeholder for future work \
              (exposing the control plane to AI agents/tools over MCP)."
@@ -906,7 +911,7 @@ async fn run(cli: Cli) -> Result<()> {
         ))),
         Command::User { cmd } => user_cmd(&auth_dir, cmd).await,
         Command::Group { cmd } => group_cmd(&auth_dir, cmd).await,
-        Command::Status { url } => status_cmd(&url).await,
+        Command::Status { url } => status_cmd(url.as_deref()).await,
         Command::Logout => {
             println!(
                 "Logout: session tokens are not stored locally yet. Clear your \

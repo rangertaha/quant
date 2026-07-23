@@ -40,14 +40,19 @@ struct Client {
 }
 
 impl Client {
-    fn new(base: &str) -> Self {
+    /// Resolve the endpoint the same way every client does: an explicit `--url`,
+    /// then `QUANT_SERVER`, then a locally published session, then the default;
+    /// the bearer comes from `QUANT_TOKEN` or the session. So `quant plugin
+    /// config` "just works" against a server this user is running.
+    fn resolve(url_flag: Option<&str>) -> Self {
+        let ep = quant::paths::resolve_client(url_flag);
         Client {
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .expect("reqwest client builds with valid settings"),
-            base: base.trim_end_matches('/').to_string(),
-            token: std::env::var("QUANT_TOKEN").ok().filter(|t| !t.is_empty()),
+            base: ep.base,
+            token: ep.token,
         }
     }
 
@@ -62,7 +67,8 @@ impl Client {
         let resp = req.send().await.map_err(oops)?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(Error::Other(anyhow::anyhow!(
-                "401 — set QUANT_TOKEN to the server's bearer token"
+                "401 — no valid credential. A local server publishes one \
+                 automatically; otherwise set QUANT_TOKEN to the server's bearer token"
             )));
         }
         if !resp.status().is_success() {
@@ -180,7 +186,7 @@ fn render_value(v: &Value) -> String {
 /// `quant plugin get <plugin>` — the plugin's details: schema, current effective
 /// config (file defaults ⊕ overrides, fetched from a running server), instances,
 /// and which secrets are set. Talks to `quant server`; needs `QUANT_TOKEN`.
-pub async fn show(name: &str, url: &str) -> Result<()> {
+pub async fn show(name: &str, url: Option<&str>) -> Result<()> {
     let Some(desc) = descriptor(name) else {
         let known: Vec<&str> = registry().iter().map(|d| d.name).collect();
         return Err(Error::Other(anyhow::anyhow!(
@@ -188,9 +194,11 @@ pub async fn show(name: &str, url: &str) -> Result<()> {
             known.join(", ")
         )));
     };
-    let cfg = Client::new(url).get_override(name).await.map_err(|e| {
+    let client = Client::resolve(url);
+    let base = client.base.clone();
+    let cfg = client.get_override(name).await.map_err(|e| {
         Error::Other(anyhow::anyhow!(
-            "{e} (is `quant server` running at {url} with QUANT_TOKEN set?)"
+            "{e} (is `quant server` running at {base}? start it, or pass --url / QUANT_TOKEN)"
         ))
     })?;
 
@@ -231,9 +239,11 @@ pub async fn show(name: &str, url: &str) -> Result<()> {
 /// Prompts for the secret (masked so it is not echoed or left in shell history),
 /// POSTs it to the public `/login`, and prints the returned token to use as the
 /// bearer.
-pub async fn login(username: &str, url: &str) -> Result<()> {
+pub async fn login(username: &str, url: Option<&str>) -> Result<()> {
     let secret = read_secret(&format!("Secret for {username}: "))?;
-    let base = url.trim_end_matches('/');
+    // Discover the endpoint like every other client (flag → QUANT_SERVER →
+    // session → default). Login itself is public, so only the base is needed.
+    let base = quant::paths::resolve_client(url).base;
     let resp = reqwest::Client::new()
         .post(format!("{base}/login"))
         .json(&serde_json::json!({ "username": username, "secret": secret }))
@@ -499,7 +509,7 @@ impl Form {
 ///
 /// Fetches the effective config over HTTP, runs the form, and `PUT`s the override
 /// back on a valid save. Needs `serve` running and `QUANT_TOKEN` set.
-pub async fn run(name: &str, url: &str) -> Result<()> {
+pub async fn run(name: &str, url: Option<&str>) -> Result<()> {
     let Some(desc) = descriptor(name) else {
         let known: Vec<&str> = registry().iter().map(|d| d.name).collect();
         return Err(Error::Other(anyhow::anyhow!(
@@ -515,10 +525,11 @@ pub async fn run(name: &str, url: &str) -> Result<()> {
 
     // Fetch the current effective config from serve BEFORE entering raw mode, so a
     // connection/auth error prints normally instead of inside the alt-screen.
-    let client = Client::new(url);
+    let client = Client::resolve(url);
+    let base = client.base.clone();
     let cfg = client.get_override(name).await.map_err(|e| {
         Error::Other(anyhow::anyhow!(
-            "{e} (is `quant serve` running at {url} with QUANT_TOKEN set?)"
+            "{e} (is `quant server` running at {base}? start it, or pass --url / QUANT_TOKEN)"
         ))
     })?;
     let mut form = Form::build(&desc, &cfg);

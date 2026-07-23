@@ -76,7 +76,10 @@ struct Client {
 }
 
 impl Client {
-    fn new(base: &str) -> Self {
+    fn resolve(url_flag: Option<&str>) -> Self {
+        // Endpoint + token discovery shared with every client (flag →
+        // QUANT_SERVER → published session → default).
+        let ep = quant::paths::resolve_client(url_flag);
         Client {
             // A timeout stops a hung/stalled `serve` from freezing the whole
             // TUI: `snapshot()` runs at the top of every loop iteration,
@@ -88,8 +91,8 @@ impl Client {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .expect("reqwest client builds with valid settings"),
-            base: base.trim_end_matches('/').to_string(),
-            token: std::env::var("QUANT_TOKEN").ok(),
+            base: ep.base,
+            token: ep.token,
         }
     }
 
@@ -180,14 +183,17 @@ fn oops(e: impl std::fmt::Display) -> Error {
 
 /// Run the full-screen monitor against `url`, refreshing every `interval`
 /// seconds (or immediately on a keystroke).
-pub async fn run(url: &str, interval: f64) -> Result<()> {
+pub async fn run(url: Option<&str>, interval: f64) -> Result<()> {
     if !stdout().is_terminal() {
         return Err(Error::Other(anyhow::anyhow!(
             "quant tui needs an interactive terminal (stdout is not a tty)"
         )));
     }
 
-    let client = Client::new(url);
+    let client = Client::resolve(url);
+    // The resolved endpoint the header shows (may have come from a session, not
+    // the flag), so what the user sees is what they are actually talking to.
+    let shown_url = client.base.clone();
     let poll = Duration::from_millis((interval.max(0.25) * 1000.0) as u64);
     let mut screen = Screen::enter()?;
     let mut sel = 0usize;
@@ -205,7 +211,7 @@ pub async fn run(url: &str, interval: f64) -> Result<()> {
         };
 
         let footer = err.as_deref().unwrap_or(&status);
-        render(&mut screen.out, url, &bots, &account, sel, footer)?;
+        render(&mut screen.out, &shown_url, &bots, &account, sel, footer)?;
 
         if event::poll(poll).map_err(oops)? {
             let Event::Key(k) = event::read().map_err(oops)? else {
@@ -411,7 +417,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = Client::new(&server.uri());
+        // The explicit URL wins the endpoint resolution, pointing the client at
+        // the stalling mock regardless of env/session.
+        let client = Client::resolve(Some(&server.uri()));
         let started = std::time::Instant::now();
         let result = client.snapshot().await;
         let elapsed = started.elapsed();

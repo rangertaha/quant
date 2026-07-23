@@ -113,6 +113,56 @@ pub struct Session {
     pub token: String,
 }
 
+/// The control-plane endpoint a client falls back to when neither a `--url`
+/// flag, `QUANT_SERVER`, nor a published session names one.
+pub const DEFAULT_CLIENT_URL: &str = "http://127.0.0.1:8088";
+
+/// A resolved client endpoint: where to connect and the bearer to present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientEndpoint {
+    /// Base URL, trailing slash trimmed.
+    pub base: String,
+    /// Bearer token, if one was found.
+    pub token: Option<String>,
+}
+
+/// Resolve how a same-host client should reach the server.
+///
+/// URL precedence: an explicit `--url` flag, then `QUANT_SERVER`, then a locally
+/// published [`Session`], then [`DEFAULT_CLIENT_URL`]. Token precedence:
+/// `QUANT_TOKEN`, then the published session's token. So a client "just works"
+/// against a server running for this user, while an explicit flag or env var
+/// always overrides the auto-discovered value.
+pub fn resolve_client(url_flag: Option<&str>) -> ClientEndpoint {
+    resolve_client_with(
+        url_flag,
+        std::env::var("QUANT_SERVER").ok().filter(|s| !s.is_empty()),
+        std::env::var("QUANT_TOKEN").ok().filter(|t| !t.is_empty()),
+        Session::read(&session_path()),
+    )
+}
+
+/// The pure precedence logic behind [`resolve_client`], with the env vars and
+/// session read out so it is deterministic to test.
+fn resolve_client_with(
+    url_flag: Option<&str>,
+    env_server: Option<String>,
+    env_token: Option<String>,
+    session: Option<Session>,
+) -> ClientEndpoint {
+    let base = url_flag
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .or(env_server)
+        .or_else(|| session.as_ref().map(|s| s.url.clone()))
+        .unwrap_or_else(|| DEFAULT_CLIENT_URL.to_string());
+    let token = env_token.or_else(|| session.as_ref().map(|s| s.token.clone()));
+    ClientEndpoint {
+        base: base.trim_end_matches('/').to_string(),
+        token,
+    }
+}
+
 /// What `serve` needs to publish a session once it knows its bound address: the
 /// file path to write and the named-admin token to advertise. The URL is filled
 /// in by the server from the actual listener address (so a `:0` ephemeral port
@@ -216,6 +266,50 @@ mod tests {
         Session::remove(&path);
         assert!(Session::read(&path).is_none(), "removed session is gone");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_resolution_follows_precedence() {
+        let sess = Some(Session {
+            url: "http://sess:9".into(),
+            token: "sesstok".into(),
+        });
+
+        // Explicit flag wins the URL over everything; QUANT_TOKEN wins the token.
+        let e = resolve_client_with(
+            Some("http://flag:1/"),
+            Some("http://server:2".into()),
+            Some("envtok".into()),
+            sess.clone(),
+        );
+        assert_eq!(
+            e.base, "http://flag:1",
+            "flag wins + trailing slash trimmed"
+        );
+        assert_eq!(e.token.as_deref(), Some("envtok"), "QUANT_TOKEN wins");
+
+        // No flag: QUANT_SERVER beats the session URL.
+        let e = resolve_client_with(None, Some("http://server:2".into()), None, sess.clone());
+        assert_eq!(e.base, "http://server:2");
+        assert_eq!(
+            e.token.as_deref(),
+            Some("sesstok"),
+            "token falls back to session"
+        );
+
+        // No flag, no env: the published session is used for both.
+        let e = resolve_client_with(None, None, None, sess.clone());
+        assert_eq!(e.base, "http://sess:9");
+        assert_eq!(e.token.as_deref(), Some("sesstok"));
+
+        // Nothing at all: the built-in default, no token.
+        let e = resolve_client_with(None, None, None, None);
+        assert_eq!(e.base, DEFAULT_CLIENT_URL);
+        assert_eq!(e.token, None);
+
+        // An empty flag is treated as unset (a common shell mistake).
+        let e = resolve_client_with(Some(""), None, None, sess);
+        assert_eq!(e.base, "http://sess:9");
     }
 
     #[test]
