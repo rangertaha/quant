@@ -644,9 +644,11 @@ impl Supervisor {
         }
         // Roll the order-rate window when the second changes, so the count that
         // `realize` seeds into the gate spans a real second rather than a single
-        // batch. On the bar path `ts` is the bar close (one window per bar); on
-        // the signal path it is wall-clock, so rapid between-bars signals in one
-        // second accumulate toward the cap.
+        // batch. The live loop feeds `ts` from ONE clock (wall time) on both the
+        // signal and bar paths, so within a real second every order — from
+        // signals AND bar closes — accumulates toward the same cap; feeding two
+        // clocks (wall + bar-close event time) reset this twice per iteration and
+        // roughly doubled the effective cap.
         let sec = ts.timestamp();
         if self.rate_second != Some(sec) {
             self.orders_this_second = 0;
@@ -773,6 +775,39 @@ mod tests {
     use crate::core::{Quantity, Timeframe};
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn mark_to_market_rolls_the_rate_window_and_day_anchor_once_per_second_and_day() {
+        let mut sup = Supervisor::new(dec!(100_000));
+        let t = |secs: i64| Utc.timestamp_opt(1_704_117_600 + secs, 0).unwrap();
+
+        // First mark stamps the day anchor and rate second.
+        sup.mark_to_market(dec!(100_000), t(0));
+        assert_eq!(sup.day_start_equity, dec!(100_000));
+        // Simulate orders approved this second.
+        sup.orders_this_second = 7;
+
+        // A SECOND mark in the SAME wall-second (as the live loop now does on both
+        // the signal and bar paths) must NOT reset the window — the 7 already
+        // approved still count toward the cap. Equity/day anchor are unchanged.
+        sup.mark_to_market(dec!(99_000), t(0));
+        assert_eq!(sup.orders_this_second, 7, "same second: window not reset");
+        assert_eq!(sup.day_start_equity, dec!(100_000), "same day: anchor held");
+
+        // A new second rolls the window (fresh count) but the same day keeps the
+        // anchor — so the daily-loss halt still measures drawdown from day start.
+        sup.mark_to_market(dec!(98_000), t(1));
+        assert_eq!(sup.orders_this_second, 0, "new second: window reset");
+        assert_eq!(
+            sup.day_start_equity,
+            dec!(100_000),
+            "same day: anchor still held"
+        );
+
+        // A new day re-anchors to the current equity.
+        sup.mark_to_market(dec!(95_000), t(86_400));
+        assert_eq!(sup.day_start_equity, dec!(95_000), "new day: anchor re-set");
+    }
 
     /// A strategy that never trades — enough to stand up a bot in a test.
     struct NoOp;

@@ -1081,7 +1081,13 @@ pub async fn run(
                 // frozen value), AND so the day-anchor / order-rate window roll on
                 // time regardless of the recorder (see the signal path above).
                 let equity = marked_or_halt(&mut sup, recorder.as_ref(), bar.close);
-                sup.mark_to_market(equity, bar.ts_close);
+                // Mark with WALL time (clock.now()), the same domain the signal
+                // path uses — NOT bar.ts_close (event time). Feeding two clocks
+                // reset the per-second order-rate window twice per iteration
+                // (~2x the intended cap) and flip-flopped the daily-loss day
+                // anchor between the wall date and the bar's date. Recording still
+                // uses bar.ts_close below; only the risk-window clock is unified.
+                sup.mark_to_market(equity, clock.now());
                 let outcome = drive_bar(&mut sup, &mut router, bar, clock.now(), signals.as_ref());
                 let net_target = sup.bots.iter().filter_map(|b| b.last_target).sum::<f64>();
                 (outcome, net_target, equity)
