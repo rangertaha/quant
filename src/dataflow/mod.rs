@@ -41,6 +41,7 @@ pub mod reconcile;
 pub mod registry;
 pub mod runtime;
 pub mod service;
+pub mod spec;
 
 pub use event::{Event, Value};
 pub use graph::{BuildError, Graph, GraphBuilder};
