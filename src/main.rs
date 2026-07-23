@@ -1719,7 +1719,7 @@ async fn serve(
     // Local session discovery: publish a named-admin token to the per-user
     // session file so a same-host client connects without the operator copying a
     // token by hand. Seeds/rotates the OS-username admin (see the helper).
-    let session_publish = publish_local_session(&auth).await;
+    let session_publish = publish_local_session(&auth, addr).await;
 
     let state = Arc::new(AppState {
         supervisor: supervisor.clone(),
@@ -1948,11 +1948,21 @@ async fn serve(
 /// untouched). The minted token lives only in the session file and memory.
 async fn publish_local_session(
     auth: &Option<std::sync::Arc<quant::store::auth::AuthStore>>,
+    addr: std::net::SocketAddr,
 ) -> Option<quant::paths::SessionPublish> {
     if quant::paths::is_superuser() {
         return None;
     }
     let auth = auth.as_ref()?;
+    // Fail fast if the address is already taken (typically a server already
+    // running for this user). Seeding/rotating the token here — which bumps the
+    // epoch and thus revokes the running server's outstanding JWTs — before we
+    // know we can bind would silently break that healthy server. If the probe
+    // cannot bind, publish nothing and let `serve`'s own bind surface the error.
+    match std::net::TcpListener::bind(addr) {
+        Ok(probe) => drop(probe),
+        Err(_) => return None,
+    }
     let username = quant::paths::os_username();
     let token = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
