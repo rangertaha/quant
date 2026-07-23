@@ -53,12 +53,16 @@ const DATE_HELP: &str = "Date as YYYY-MM-DD";
     name = "quant",
     version,
     before_help = WORDMARK,
-    about = "An event-driven algorithmic trading system",
-    long_about = "quant — an event-driven algorithmic trading system.\n\n\
-        One binary takes a strategy from historical backtest, to paper trading \
-        on the live feed, to a supervised control plane — the same script \
-        unchanged in every mode. Market data lives in a local Parquet \
-        catalogue; no server is required for backtesting or paper trading.",
+    about = concat!("v", env!("CARGO_PKG_VERSION"), " · event-driven algorithmic trading"),
+    long_about = concat!(
+        "quant v",
+        env!("CARGO_PKG_VERSION"),
+        " — an event-driven algorithmic trading platform.\n\n",
+        "One binary takes a strategy from historical backtest, to paper trading ",
+        "on the live feed, to a supervised control plane — the same script ",
+        "unchanged in every mode. Market data lives in a local Parquet ",
+        "catalogue; no server is required for backtesting or paper trading."
+    ),
     propagate_version = true,
     arg_required_else_help = true,
     after_help = "ENVIRONMENT:\n\
@@ -68,7 +72,7 @@ const DATE_HELP: &str = "Date as YYYY-MM-DD";
         Run `quant <command> --help` for the details of any command."
 )]
 struct Cli {
-    /// Catalogue + state directory [default: platform data dir]
+    /// Platform data directory
     #[arg(long, global = true, env = "QUANT_DATA_DIR", value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
@@ -76,7 +80,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Print a shell completion script and exit, e.g. `--completions bash`.
+    /// Shell completions
     #[arg(long, value_enum, value_name = "SHELL")]
     completions: Option<clap_complete::Shell>,
 
@@ -156,7 +160,7 @@ enum Command {
         interval: f64,
     },
 
-    /// Configure plugins.
+    /// Manage plugins, configurations, and credentials.
     Plugin {
         #[command(subcommand)]
         cmd: PluginCmd,

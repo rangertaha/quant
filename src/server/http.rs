@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
@@ -269,6 +269,35 @@ impl Identity {
     /// Whether this caller holds `perm`.
     pub fn can(&self, perm: crate::store::auth::Permission) -> bool {
         self.permissions.contains(&perm)
+    }
+
+    /// Enforce that this caller holds `perm`, else a `403`.
+    fn require(&self, perm: crate::store::auth::Permission) -> std::result::Result<(), ApiError> {
+        if self.can(perm) {
+            Ok(())
+        } else {
+            Err(ApiError {
+                status: StatusCode::FORBIDDEN,
+                code: "AUTH.FORBIDDEN",
+                message: format!(
+                    "the '{}' permission is required for this operation",
+                    perm.as_str()
+                ),
+            })
+        }
+    }
+}
+
+/// Append an audit record (who did what) into the always-on auth store, if one is
+/// configured. Best-effort — a failed audit warns but does not fail the request.
+async fn audit(state: &Shared, identity: &Identity, action: &str, detail: Option<&str>) {
+    if let Some(auth) = &state.auth {
+        if let Err(e) = auth
+            .audit(chrono::Utc::now(), Some(&identity.username), action, detail)
+            .await
+        {
+            tracing::warn!(action, user = %identity.username, "audit append failed: {e}");
+        }
     }
 }
 
@@ -1063,8 +1092,10 @@ async fn list_brokers(
 /// there is no such operation to run.
 async fn submit_job(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Json(body): Json<serde_json::Value>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::RunCommands)?;
     let kind = body.get("type").and_then(|v| v.as_str()).ok_or(ApiError {
         status: StatusCode::BAD_REQUEST,
         code: "JOB.BAD_PARAMS",
@@ -1205,8 +1236,24 @@ fn command_fingerprint(cmd: &Command) -> String {
 
 async fn run_command(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Json(cmd): Json<Command>,
 ) -> std::result::Result<Response, ApiError> {
+    use crate::store::auth::Permission;
+    // RBAC: the action decides the permission. flatten/kill are safety-critical
+    // (2FA-flagged); pause/resume/release are ordinary run commands.
+    let (perm, action_name) = match cmd.action {
+        Action::Flatten => (Permission::Flatten, "flatten"),
+        Action::Kill => (Permission::Kill, "kill"),
+        Action::Release => (Permission::RunCommands, "release"),
+        Action::Pause => (Permission::RunCommands, "pause"),
+        Action::Resume => (Permission::RunCommands, "resume"),
+    };
+    identity.require(perm)?;
+    // Audit who invoked it, before the mutation (and before the sync lock, since
+    // the audit append is async). `dry_run` commands are recorded too.
+    audit(&state, &identity, action_name, cmd.reason.as_deref()).await;
+
     // A timeout leaves you unsure whether a flatten applied. With a key the
     // retry is safe; without one, retrying risks a second market sell.
     //
@@ -1389,8 +1436,11 @@ struct SetSecret {
 
 async fn set_secret(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Json(body): Json<SetSecret>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ManageSecrets)?;
+    audit(&state, &identity, "secret-set", Some(&body.name)).await;
     // NOTE: this handler must never log its body. Rotation is audited by NAME
     // and fingerprint, never by value.
     //
@@ -1429,8 +1479,11 @@ async fn set_secret(
 
 async fn remove_secret(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ManageSecrets)?;
+    audit(&state, &identity, "secret-remove", Some(&name)).await;
     // Remove from the durable store too, so a restart does not resurrect it.
     if let Some(store) = &state.config_store {
         if store.secrets_enabled() {
@@ -1524,9 +1577,12 @@ struct PluginConfigUpdate {
 /// `PUT /plugins/:name/config` — validate and persist an override to `conf.d`.
 async fn put_plugin_config(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Path(name): Path<String>,
     Json(body): Json<PluginConfigUpdate>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ConfigGlobal)?;
+    audit(&state, &identity, "plugin-config", Some(&name)).await;
     let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
 
     // A bad field/type is a malformed request (400), consistent with a bad date.
@@ -1594,9 +1650,14 @@ async fn get_plugin_override(
 /// default rather than pinning a stale override value.
 async fn put_plugin_override(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Path(name): Path<String>,
     Json(body): Json<PluginConfigUpdate>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    // The GLOBAL override layer is admin-scoped (per-user config is the deferred
+    // multi-user config work; see docs/planning/config-overrides-surrealdb.md).
+    identity.require(crate::store::auth::Permission::ConfigGlobal)?;
+    audit(&state, &identity, "plugin-override", Some(&name)).await;
     let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
     crate::server::plugins::validate(&desc, &body.config, &body.secrets).map_err(|e| ApiError {
         status: StatusCode::BAD_REQUEST,
@@ -1671,9 +1732,12 @@ struct SourceUpdate {
 /// bot is not scripted, so a `PUT` against it is refused the same way.
 async fn put_bot_source(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Path(name): Path<String>,
     Json(body): Json<SourceUpdate>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::RunCommands)?;
+    audit(&state, &identity, "bot-source", Some(&name)).await;
     let mut sup = state.supervisor.lock().expect("supervisor lock");
     if sup.get(&name).is_none() {
         return Err(bot_not_found(&name));
@@ -1724,9 +1788,11 @@ struct ActionArgs {
 /// a domain `no` — `200` with a `{code, message}` body — not a transport error.
 async fn run_bot_action(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Path((name, action)): Path<(String, String)>,
     body: Option<Json<ActionArgs>>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::RunCommands)?;
     let args = body.map(|b| b.0.args).unwrap_or(serde_json::Value::Null);
     let mut sup = state.supervisor.lock().expect("supervisor lock");
     if sup.get(&name).is_none() {
@@ -1939,16 +2005,24 @@ mod tests {
 
         // First Kill with key K1 records the fingerprint (Kill/Release need no
         // selector match, so they always record).
-        let r1 = run_command(State(s.clone()), Json(cmd(Action::Kill)))
-            .await
-            .unwrap();
+        let r1 = run_command(
+            State(s.clone()),
+            Extension(Identity::bootstrap()),
+            Json(cmd(Action::Kill)),
+        )
+        .await
+        .unwrap();
         assert!(r1.status().is_success());
 
         // Reuse K1 for Release (a different command) -> 409, and the kill switch
         // stays engaged (the new command did NOT apply).
-        let r2 = run_command(State(s.clone()), Json(cmd(Action::Release)))
-            .await
-            .unwrap();
+        let r2 = run_command(
+            State(s.clone()),
+            Extension(Identity::bootstrap()),
+            Json(cmd(Action::Release)),
+        )
+        .await
+        .unwrap();
         assert_eq!(r2.status(), StatusCode::CONFLICT);
         assert!(
             s.supervisor.lock().unwrap().kill_switch,
@@ -1956,9 +2030,13 @@ mod tests {
         );
 
         // Reuse K1 for the SAME command (Kill) -> replays as success, no conflict.
-        let r3 = run_command(State(s), Json(cmd(Action::Kill)))
-            .await
-            .unwrap();
+        let r3 = run_command(
+            State(s),
+            Extension(Identity::bootstrap()),
+            Json(cmd(Action::Kill)),
+        )
+        .await
+        .unwrap();
         assert!(r3.status().is_success());
     }
 
@@ -1979,7 +2057,13 @@ mod tests {
             idempotency_key: None,
             dry_run: true,
         };
-        let resp = run_command(State(s.clone()), Json(cmd)).await.unwrap();
+        let resp = run_command(
+            State(s.clone()),
+            Extension(Identity::bootstrap()),
+            Json(cmd),
+        )
+        .await
+        .unwrap();
         assert!(resp.status().is_success());
         assert!(
             !s.supervisor.lock().unwrap().kill_switch,
@@ -2196,6 +2280,7 @@ mod tests {
 
         let submitted = submit_job(
             State(s.clone()),
+            Extension(Identity::bootstrap()),
             Json(json!({ "type": "verify", "symbol": "BTC-USD", "timeframe": "1h" })),
         )
         .await
@@ -2212,9 +2297,13 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_job_type_is_a_client_error() {
         let s = state();
-        let err = submit_job(State(s), Json(json!({ "type": "teleport" })))
-            .await
-            .expect_err("unknown type");
+        let err = submit_job(
+            State(s),
+            Extension(Identity::bootstrap()),
+            Json(json!({ "type": "teleport" })),
+        )
+        .await
+        .expect_err("unknown type");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.code, "JOB.UNKNOWN_TYPE");
     }
@@ -2239,6 +2328,48 @@ mod tests {
         assert!(authenticate(&s, "wrong").await.is_none());
         assert!(authenticate(&s, "").await.is_none());
         assert!(authenticate(&s, "test-token").await.is_some());
+    }
+
+    /// RBAC: a viewer (Read only) is forbidden from the kill switch; the bootstrap
+    /// admin holds every permission and may engage it.
+    #[tokio::test]
+    async fn rbac_forbids_a_viewer_from_the_kill_switch() {
+        use crate::server::commands::Selector;
+        use crate::store::auth::Permission;
+        use std::collections::BTreeSet;
+        let s = state();
+        let kill = || Command {
+            action: Action::Kill,
+            select: Selector::default(),
+            reason: None,
+            idempotency_key: None,
+            dry_run: false,
+        };
+
+        let viewer = Identity {
+            username: "v".into(),
+            permissions: BTreeSet::from([Permission::Read]),
+            yubikeys: vec![],
+        };
+        let err = run_command(State(s.clone()), Extension(viewer), Json(kill()))
+            .await
+            .expect_err("a viewer cannot kill");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "AUTH.FORBIDDEN");
+        assert!(
+            !s.supervisor.lock().unwrap().kill_switch,
+            "the forbidden kill must not have applied"
+        );
+
+        let ok = run_command(
+            State(s.clone()),
+            Extension(Identity::bootstrap()),
+            Json(kill()),
+        )
+        .await
+        .expect("admin may kill");
+        assert!(ok.status().is_success());
+        assert!(s.supervisor.lock().unwrap().kill_switch);
     }
 
     // -- webhook signal ingress -------------------------------------------
@@ -2655,6 +2786,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = put_plugin_config(
             State(state_cfg(dir.path())),
+            Extension(Identity::bootstrap()),
             Path("coinbase".into()),
             Json(PluginConfigUpdate {
                 enabled: None,
@@ -2679,6 +2811,7 @@ mod tests {
 
         let _ = put_plugin_config(
             State(s.clone()),
+            Extension(Identity::bootstrap()),
             Path("coinbase".into()),
             Json(PluginConfigUpdate {
                 enabled: Some(false),
@@ -2756,6 +2889,7 @@ mod tests {
     async fn put_source_on_unknown_bot_is_404() {
         let err = put_bot_source(
             State(state()),
+            Extension(Identity::bootstrap()),
             Path("nope".into()),
             Json(SourceUpdate {
                 source: scripted_source("ping"),
@@ -2772,6 +2906,7 @@ mod tests {
         // Reload with a script that renames the action ping -> pong.
         let res = put_bot_source(
             State(s.clone()),
+            Extension(Identity::bootstrap()),
             Path("btc".into()),
             Json(SourceUpdate {
                 source: scripted_source("pong"),
@@ -2798,6 +2933,7 @@ mod tests {
         let s = state_with_scripted_bot();
         let res = put_bot_source(
             State(s.clone()),
+            Extension(Identity::bootstrap()),
             Path("btc".into()),
             Json(SourceUpdate {
                 source: "fn on_bar(ctx) { syntax ! error".into(),
@@ -2823,6 +2959,7 @@ mod tests {
         let changed = scripted_source("ping").replace("BTC-USD", "ETH-USD");
         let res = put_bot_source(
             State(s.clone()),
+            Extension(Identity::bootstrap()),
             Path("btc".into()),
             Json(SourceUpdate { source: changed }),
         )
@@ -2848,6 +2985,7 @@ mod tests {
             .to_string();
         let res = put_bot_source(
             State(s.clone()),
+            Extension(Identity::bootstrap()),
             Path("btc".into()),
             Json(SourceUpdate {
                 source: with_publish,
