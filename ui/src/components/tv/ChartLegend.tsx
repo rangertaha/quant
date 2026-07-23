@@ -1,5 +1,6 @@
 import type { BarsResponse, Timeframe, Venue } from '../../types'
 import type { Crosshair } from '../../lib/chartConfig'
+import { changePctSuffix } from '../../lib/changeFormat'
 
 interface Props {
   symbol: string
@@ -53,8 +54,8 @@ export function ChartLegend({ symbol, timeframe, venue, data, hover }: Props) {
         {changeAbs != null && (
           <span className={chgUp ? 'chg-up' : 'chg-down'}>
             {chgUp ? '+' : ''}
-            {fmt(changeAbs)} ({chgUp ? '+' : ''}
-            {changePct?.toFixed(2)}%)
+            {fmt(changeAbs)}
+            {changePctSuffix(changePct)}
           </span>
         )}
       </div>

@@ -1,5 +1,6 @@
 import type { Crosshair } from '../../lib/chartConfig'
 import type { BarsResponse, Venue } from '../../types'
+import { changePctSuffix } from '../../lib/changeFormat'
 
 interface Props {
   symbol: string
@@ -62,8 +63,8 @@ export function DetailsPanel({ symbol, venue, data, hover }: Props) {
           {changeAbs !== undefined && (
             <span className={`details-change ${up ? 'up' : 'down'}`}>
               {up ? '▲' : '▼'} {up ? '+' : ''}
-              {fmt(changeAbs)} ({up ? '+' : ''}
-              {changePct?.toFixed(2)}%)
+              {fmt(changeAbs)}
+              {changePctSuffix(changePct)}
             </span>
           )}
         </div>

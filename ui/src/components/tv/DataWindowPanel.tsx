@@ -3,6 +3,7 @@ import type { Crosshair, IndicatorConfig } from '../../lib/chartConfig'
 import { indicatorById, instanceLabel } from '../../lib/indicatorRegistry'
 import type { LinePoint } from '../../lib/indicators'
 import type { BarsResponse, Timeframe } from '../../types'
+import { changePctSuffix } from '../../lib/changeFormat'
 
 interface Props {
   symbol: string
@@ -90,7 +91,7 @@ export function DataWindowPanel({ symbol, timeframe, data, hover, indicators }: 
         label="Change"
         value={
           changeAbs != null
-            ? `${up ? '+' : ''}${fmt(changeAbs)} (${up ? '+' : ''}${changePct?.toFixed(2)}%)`
+            ? `${up ? '+' : ''}${fmt(changeAbs)}${changePctSuffix(changePct)}`
             : '—'
         }
         tone={changeAbs != null ? (up ? 'up' : 'down') : undefined}
