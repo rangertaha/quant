@@ -14,6 +14,7 @@ pub mod runs;
 pub mod secrets;
 pub mod supervisor;
 pub mod symbols;
+pub mod yubico;
 
 pub use commands::{Command, CommandResult, Selector};
 pub use jobs::{Job, JobCtx, JobOutcome, JobRecord, JobState, Jobs};

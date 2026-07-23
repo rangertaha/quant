@@ -80,6 +80,8 @@ futures-util = "0.3"
 flate2 = "1"
 axum = "0.8"
 sha2 = "0.10"
+# Yubico OTP validation uses HMAC-SHA1 for the request/response signature.
+sha1 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
 # Kalshi API request signing (RSA-PSS over SHA-256).
