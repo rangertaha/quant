@@ -1949,7 +1949,14 @@ fn apply_states(applied: Vec<(String, bool)>, ok_status: &str) -> Vec<ItemResult
 
 async fn list_secrets(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    // Reading which secrets exist, and their fingerprints, is a manage-secrets
+    // capability — not something every authenticated principal may enumerate.
+    // Mirror the /users reads (which require ManageUsers): gate on the permission
+    // but not 2FA, since a read taps nothing. set/remove additionally enforce()
+    // the second factor because they mutate.
+    identity.require(crate::store::auth::Permission::ManageSecrets)?;
     // Names and fingerprints only. Never values.
     let listed = state.secrets.lock().expect("secrets lock").list();
     Ok(Json(json!({ "secrets": listed })))
@@ -2038,8 +2045,12 @@ async fn remove_secret(
 /// material.
 async fn test_secret(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    // Probing a secret reveals its fingerprint and whether it is set/plausible —
+    // a manage-secrets capability, gated like list_secrets (permission, no 2FA).
+    identity.require(crate::store::auth::Permission::ManageSecrets)?;
     let store = state.secrets.lock().expect("secrets lock");
     match store.get(&name) {
         None => Ok(Json(json!({
@@ -3360,6 +3371,52 @@ mod tests {
             .await
             .expect_err("gone");
         assert_eq!(err.code, "AUTH.USER_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn reading_secrets_requires_manage_secrets_not_just_authentication() {
+        // Regression: list_secrets and test_secret used to be gated only by the
+        // shared bearer-auth layer, so ANY authenticated principal could
+        // enumerate secret names, read their fingerprints, and probe them —
+        // while set/remove correctly required ManageSecrets. A read is a
+        // manage-secrets capability too (mirrors the /users reads).
+        let s = build_state("test-token", None, None);
+        s.secrets
+            .lock()
+            .unwrap()
+            .set("coinbase_key", "NOT-A-REAL-secret-value");
+
+        // A viewer (Read only) is refused both the list and the probe.
+        let err = list_secrets(State(s.clone()), Extension(viewer_identity()))
+            .await
+            .expect_err("a viewer may not enumerate secrets");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "AUTH.FORBIDDEN");
+        let err = test_secret(
+            State(s.clone()),
+            Extension(viewer_identity()),
+            Path("coinbase_key".into()),
+        )
+        .await
+        .expect_err("a viewer may not probe a secret");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        // A manage-secrets principal (bootstrap admin) still can.
+        let list = list_secrets(State(s.clone()), Extension(admin()))
+            .await
+            .expect("admin lists secrets");
+        assert!(
+            list.0["secrets"].to_string().contains("coinbase_key"),
+            "the set secret is listed for a manage-secrets principal"
+        );
+        let probe = test_secret(
+            State(s.clone()),
+            Extension(admin()),
+            Path("coinbase_key".into()),
+        )
+        .await
+        .expect("admin probes a secret");
+        assert_eq!(probe.0["ok"], true, "an 8+ char value probes as plausible");
     }
 
     #[tokio::test]
