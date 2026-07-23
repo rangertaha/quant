@@ -112,6 +112,13 @@ fn parse_xt(v: &serde_json::Value, symbol: &Symbol) -> Option<Tick> {
     let ts = DateTime::from_timestamp_millis(v.get("t")?.as_i64()?)?;
     let price = Decimal::try_from(v.get("p")?.as_f64()?).ok()?;
     let size = Decimal::try_from(v.get("s")?.as_f64()?).ok()?;
+    // A non-positive price (or negative size) is malformed feed data. This stream
+    // is wired — trades aggregate into OHLCV bars strategies act on — so a
+    // 0/negative price must not become a bar's open/close. Mirrors the Coinbase
+    // adapter's parse_match guard.
+    if price <= Decimal::ZERO || size < Decimal::ZERO {
+        return None;
+    }
     Some(Tick {
         ts,
         symbol: symbol.clone(),
@@ -139,6 +146,23 @@ mod tests {
         assert_eq!(tick.price, Price(dec!(42000.5)));
         assert_eq!(tick.size, Quantity(dec!(0.01)));
         assert_eq!(tick.ts.timestamp(), 1_704_067_200);
+    }
+
+    #[test]
+    fn a_nonpositive_price_or_negative_size_xt_is_dropped() {
+        // A malformed trade must not become a bar's OHLC. A zero-size but
+        // positively-priced print is still kept (degenerate, not invalid).
+        for bad in [
+            r#"{"ev":"XT","p":0,"s":1,"t":1704067200000}"#,
+            r#"{"ev":"XT","p":-5,"s":1,"t":1704067200000}"#,
+            r#"{"ev":"XT","p":100,"s":-1,"t":1704067200000}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(bad).unwrap();
+            assert!(parse_xt(&v, &sym()).is_none(), "should drop: {bad}");
+        }
+        let ok: serde_json::Value =
+            serde_json::from_str(r#"{"ev":"XT","p":100,"s":0,"t":1704067200000}"#).unwrap();
+        assert_eq!(parse_xt(&ok, &sym()).unwrap().price, Price(dec!(100)));
     }
 
     #[test]
