@@ -770,6 +770,34 @@ async fn tasks_cmd(catalog: &Catalog, cmd: TasksCmd) -> Result<()> {
     }
 }
 
+/// Choose the CLI catalogue backend from an optional loaded config.
+///
+/// The CLI must read/write the SAME storage backend `serve` does — otherwise an
+/// operator with `[storage] backend = "s3"` backfills to the local data dir while
+/// `serve` reads an empty cloud store, a split brain. A LOCAL backend delegates to
+/// `Catalog::new` (identical layout), so the zero-config path is unchanged.
+///
+/// Crucially, a CONFIGURED backend that fails to build — a cloud backend missing
+/// its feature (`requires building with --features aws`) or a bad bucket/region —
+/// is a HARD error, never a silent fall back to the local dir: that fallback
+/// reintroduces the split brain while reporting success, and `serve` errors loudly
+/// on the identical failure. `Storage::from_config` for a local backend always
+/// builds, so the `?` only fires on a real cloud misconfiguration.
+fn catalog_from_config(
+    cfg: Option<quant::config::Config>,
+    data_dir: std::path::PathBuf,
+) -> Result<Catalog> {
+    match cfg {
+        Some(cfg) => Ok(Catalog::with_storage(&quant::data::Storage::from_config(
+            &cfg.storage,
+            &data_dir,
+        )?)),
+        // No usable config (absent, or a parse error already reported in `main`):
+        // the zero-config local default.
+        None => Ok(Catalog::new(data_dir)),
+    }
+}
+
 async fn run(cli: Cli) -> Result<()> {
     // `--completions` short-circuits: print the script and exit, no command or
     // catalogue needed.
@@ -793,19 +821,9 @@ async fn run(cli: Cli) -> Result<()> {
     // catalogue storage is cloud), captured before `data_dir` may move below.
     let auth_dir = data_dir.clone();
     // Honor [storage] so the CLI catalogue reads and writes the SAME backend
-    // `serve` does. Without this an operator with `[storage] backend = "s3"`
-    // backfills to the local data dir while `serve` reads an empty cloud store —
-    // a split brain. A local backend delegates to `Catalog::new` (identical
-    // layout), so the zero-config path is unchanged; only a cloud config
-    // changes behaviour. A storage/config error falls back to a local catalogue
-    // (the config parse error, if any, was already reported in `main`).
-    let catalog = match quant::config::Config::load(config_path.as_deref(), &resolve_config_dir())
-        .ok()
-        .and_then(|cfg| quant::data::Storage::from_config(&cfg.storage, &data_dir).ok())
-    {
-        Some(storage) => Catalog::with_storage(&storage),
-        None => Catalog::new(data_dir),
-    };
+    // `serve` does (see `catalog_from_config`).
+    let cfg = quant::config::Config::load(config_path.as_deref(), &resolve_config_dir()).ok();
+    let catalog = catalog_from_config(cfg, data_dir)?;
 
     match command {
         Command::Data { what } => match what {
@@ -2384,6 +2402,47 @@ mod tests {
     use quant::core::signal::SignalName;
     use quant::core::SignalSpec;
     use quant::server::supervisor::Supervisor;
+
+    /// Regression: a CONFIGURED cloud backend that cannot build must ERROR, not
+    /// silently fall back to the local data dir — otherwise the CLI writes to a
+    /// different backend than `serve` reads (split brain) while reporting success.
+    #[test]
+    fn a_configured_cloud_backend_that_cannot_build_errors_instead_of_falling_back_to_local() {
+        use quant::config::{Config, StorageConfig};
+        // The default test build has neither the `aws` nor `gcp` feature, so an
+        // s3 backend cannot build.
+        let cfg = Config {
+            storage: StorageConfig::S3 {
+                bucket: "some-bucket".into(),
+                region: None,
+                prefix: None,
+                endpoint: None,
+            },
+            ..Default::default()
+        };
+        let err = match catalog_from_config(Some(cfg), std::env::temp_dir()) {
+            Ok(_) => {
+                panic!("a configured-but-unbuildable cloud backend must not fall back to local")
+            }
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("--features aws"),
+            "the real cloud misconfiguration is surfaced, got: {err}"
+        );
+
+        // No config → the zero-config local default still works.
+        assert!(catalog_from_config(None, std::env::temp_dir()).is_ok());
+        // A local backend always builds (never errors).
+        assert!(catalog_from_config(
+            Some(Config {
+                storage: StorageConfig::Local { path: None },
+                ..Default::default()
+            }),
+            std::env::temp_dir()
+        )
+        .is_ok());
+    }
     use rust_decimal_macros::dec;
 
     fn spec(name: &str) -> SignalSpec {
