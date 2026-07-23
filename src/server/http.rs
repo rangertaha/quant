@@ -400,11 +400,16 @@ async fn authenticate(state: &Shared, bearer: &str) -> Option<Identity> {
         return Some(Identity::bootstrap());
     }
     // 2. JWT session token: verify signature + expiry, then resolve the subject to
-    //    a live user so permissions are current, not baked into the claim.
+    //    a live user so permissions are current, not baked into the claim. The
+    //    token's epoch must still match the user's — a token rotation / revoke
+    //    bumps the stored epoch, so a stale (e.g. stolen) JWT is rejected before
+    //    its TTL rather than lingering as a valid session.
     if let (Some(jwt), Some(auth)) = (&state.jwt, &state.auth) {
         if let Ok(claims) = jwt.verify(bearer) {
             if let Ok(Some(user)) = auth.get(&claims.sub).await {
-                return Some(Identity::from_user(user));
+                if claims.epoch >= user.epoch {
+                    return Some(Identity::from_user(user));
+                }
             }
         }
     }
@@ -446,8 +451,10 @@ async fn login(
     // The secret must resolve to a user, and that user must be the named one.
     match auth.get_by_token(&body.secret).await.map_err(internal)? {
         Some(user) if user.username == body.username => {
+            // Stamp the user's CURRENT epoch so the token is invalidated by a
+            // later rotation/revoke (which bumps the stored epoch past this).
             let token = jwt
-                .issue(&user.username, 0, chrono::Utc::now())
+                .issue(&user.username, user.epoch, chrono::Utc::now())
                 .map_err(internal)?;
             Ok(Json(json!({ "token": token, "username": user.username })))
         }
@@ -2925,6 +2932,58 @@ mod tests {
 
         // A bogus credential is refused.
         assert!(authenticate(&s, "nonsense").await.is_none());
+    }
+
+    /// A JWT is revoked before its TTL once the user's token is rotated: the
+    /// stored epoch advances past the epoch stamped in the outstanding token.
+    #[tokio::test]
+    async fn rotating_a_token_revokes_outstanding_jwts() {
+        use crate::store::auth::AuthStore;
+        let auth = AuthStore::in_memory(b"pep".to_vec()).await.unwrap();
+        auth.create_user(chrono::Utc::now(), "alice", "api-tok", &["operators"])
+            .await
+            .unwrap();
+        let auth = Arc::new(auth);
+        let jwt = Arc::new(crate::server::jwt::Jwt::new(b"jwt-secret", 3600));
+        let base = state_with_token("test-token");
+        let s: Shared = Arc::new(AppState {
+            supervisor: base.supervisor.clone(),
+            secrets: Mutex::new(SecretStore::new()),
+            token: "test-token".into(),
+            applied: Mutex::new(Default::default()),
+            bars_cache: Mutex::new(BarsCache::default()),
+            last_price: base.last_price.clone(),
+            latest_quotes: base.latest_quotes.clone(),
+            jobs: Jobs::new(),
+            data_dir: std::env::temp_dir(),
+            storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
+            config_dir: std::env::temp_dir(),
+            config_store: None,
+            auth: Some(auth.clone()),
+            jwt: Some(jwt.clone()),
+            yubico: None,
+            webhooks: HashMap::new(),
+            events: tokio::sync::broadcast::channel(16).0,
+            metrics: None,
+        });
+
+        // A JWT issued at the user's current epoch (0) authenticates.
+        let epoch0 = auth.get("alice").await.unwrap().unwrap().epoch;
+        let token = jwt.issue("alice", epoch0, chrono::Utc::now()).unwrap();
+        assert!(authenticate(&s, &token).await.is_some(), "fresh JWT works");
+
+        // An admin rotates alice's token → her epoch advances.
+        auth.set_token("alice", "new-tok").await.unwrap();
+        assert_eq!(auth.get("alice").await.unwrap().unwrap().epoch, epoch0 + 1);
+
+        // The OLD JWT is now rejected (stale epoch) even though it has not expired.
+        assert!(
+            authenticate(&s, &token).await.is_none(),
+            "a rotation revokes the outstanding JWT before its TTL"
+        );
+        // A JWT stamped with the NEW epoch works again.
+        let fresh = jwt.issue("alice", epoch0 + 1, chrono::Utc::now()).unwrap();
+        assert!(authenticate(&s, &fresh).await.is_some());
     }
 
     /// Secrets over plain HTTP are plaintext on the wire. This is the one

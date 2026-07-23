@@ -116,6 +116,11 @@ pub struct User {
     pub permissions: BTreeSet<Permission>,
     /// Enrolled YubiKey public IDs (the first 12 chars of an OTP).
     pub yubikeys: Vec<String>,
+    /// Token revocation epoch. A JWT is rejected once the user's stored epoch
+    /// exceeds the epoch stamped in the token — rotating the token (or an
+    /// explicit revoke) bumps it, invalidating every outstanding session token
+    /// at once despite JWT being otherwise self-contained.
+    pub epoch: i64,
 }
 
 impl User {
@@ -179,7 +184,8 @@ impl AuthStore {
             "CREATE TABLE IF NOT EXISTS users (
                  username   TEXT PRIMARY KEY,
                  token_hash TEXT NOT NULL,
-                 created_ns INTEGER NOT NULL
+                 created_ns INTEGER NOT NULL,
+                 epoch      INTEGER NOT NULL DEFAULT 0
              )",
             "CREATE UNIQUE INDEX IF NOT EXISTS users_token ON users(token_hash)",
             "CREATE TABLE IF NOT EXISTS groups (name TEXT PRIMARY KEY)",
@@ -208,6 +214,12 @@ impl AuthStore {
         ] {
             sqlx::query(ddl).execute(&pool).await.map_err(db)?;
         }
+        // Migrate a pre-epoch users table (created before token revocation). A
+        // duplicate-column error means it is already present — swallow it so the
+        // migration is idempotent.
+        let _ = sqlx::query("ALTER TABLE users ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0")
+            .execute(&pool)
+            .await;
 
         let store = AuthStore { pool, pepper };
         store.seed_builtin_groups().await?;
@@ -354,11 +366,18 @@ impl AuthStore {
         .await
         .map_err(db)?;
 
+        let epoch: i64 = sqlx::query_scalar("SELECT epoch FROM users WHERE username = ?1")
+            .bind(username)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)?;
+
         Ok(User {
             username: username.to_string(),
             groups,
             permissions,
             yubikeys,
+            epoch,
         })
     }
 
@@ -400,12 +419,16 @@ impl AuthStore {
 
     /// Rotate a user's token (stored hashed). Errors if the user is gone.
     pub async fn set_token(&self, username: &str, token: &str) -> Result<()> {
-        let res = sqlx::query("UPDATE users SET token_hash = ?1 WHERE username = ?2")
-            .bind(self.hash_token(token))
-            .bind(username)
-            .execute(&self.pool)
-            .await
-            .map_err(db)?;
+        // Bump the epoch alongside the token: rotating a user's opaque token also
+        // revokes every outstanding JWT session for that user (a stolen or
+        // otherwise-compromised session cannot outlive the rotation to its TTL).
+        let res =
+            sqlx::query("UPDATE users SET token_hash = ?1, epoch = epoch + 1 WHERE username = ?2")
+                .bind(self.hash_token(token))
+                .bind(username)
+                .execute(&self.pool)
+                .await
+                .map_err(db)?;
         self.require_affected(res.rows_affected(), username)
     }
 
