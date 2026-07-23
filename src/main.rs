@@ -1703,6 +1703,10 @@ async fn serve(
     if yubico.is_some() {
         println!("  auth · 2FA enabled (YubiKey OTP on safety-critical operations)");
     }
+    // Local session discovery: publish a named-admin token to the per-user
+    // session file so a same-host client connects without the operator copying a
+    // token by hand. Seeds/rotates the OS-username admin (see the helper).
+    let session_publish = publish_local_session(&auth).await;
 
     let state = Arc::new(AppState {
         supervisor: supervisor.clone(),
@@ -1916,7 +1920,57 @@ async fn serve(
         drop(sources);
     }
 
-    http_serve(state, addr, false).await
+    http_serve(state, addr, false, session_publish).await
+}
+
+/// Publish a local session so a same-host client auto-discovers this server
+/// without the operator copying a bearer token by hand.
+///
+/// Named-admin only (the token honors RBAC + 2FA): this needs the multi-user
+/// auth store, so without `QUANT_AUTH_PEPPER` it returns `None` and the operator
+/// uses `QUANT_TOKEN` manually as before. A superuser also gets `None` — root
+/// runs from explicit config, not auto-seeded magic. On first run (empty store)
+/// the OS-username user is seeded as an admin; on later runs its token is rotated
+/// if it exists, else nothing is published (explicit user management is left
+/// untouched). The minted token lives only in the session file and memory.
+async fn publish_local_session(
+    auth: &Option<std::sync::Arc<quant::store::auth::AuthStore>>,
+) -> Option<quant::paths::SessionPublish> {
+    if quant::paths::is_superuser() {
+        return None;
+    }
+    let auth = auth.as_ref()?;
+    let username = quant::paths::os_username();
+    let token = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now();
+    match auth.count_users().await {
+        Ok(0) => {
+            if let Err(e) = auth.create_user(now, &username, &token, &["admins"]).await {
+                eprintln!("⚠ could not seed local admin '{username}': {e}");
+                return None;
+            }
+            println!("  auth · seeded local admin '{username}' (member of admins)");
+        }
+        Ok(_) => match auth.get(&username).await {
+            Ok(Some(_)) => {
+                if let Err(e) = auth.set_token(&username, &token).await {
+                    eprintln!("⚠ could not rotate token for '{username}': {e}");
+                    return None;
+                }
+            }
+            // The store has other users but not this OS user: respect explicit
+            // user management and publish nothing.
+            _ => return None,
+        },
+        Err(e) => {
+            eprintln!("⚠ could not read auth store: {e}");
+            return None;
+        }
+    }
+    Some(quant::paths::SessionPublish {
+        path: quant::paths::session_path(),
+        token,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

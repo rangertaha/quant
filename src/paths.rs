@@ -113,6 +113,18 @@ pub struct Session {
     pub token: String,
 }
 
+/// What `serve` needs to publish a session once it knows its bound address: the
+/// file path to write and the named-admin token to advertise. The URL is filled
+/// in by the server from the actual listener address (so a `:0` ephemeral port
+/// resolves correctly).
+#[derive(Debug, Clone)]
+pub struct SessionPublish {
+    /// Where to write the session file ([`session_path`]).
+    pub path: PathBuf,
+    /// The named-admin bearer token to advertise.
+    pub token: String,
+}
+
 impl Session {
     /// Write the session atomically to `path` (creating parent dirs), restricting
     /// it to the owner (`0600`) on Unix. Overwrites any prior session — a server

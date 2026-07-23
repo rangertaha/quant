@@ -1926,7 +1926,17 @@ async fn run_bot_action(
 /// `tls_configured` is the seam for future in-process TLS; it is always `false`
 /// today (no TLS termination is built), so the only accepted public exposure is
 /// a loopback bind behind a TLS-terminating reverse proxy.
-pub async fn serve(state: Shared, addr: SocketAddr, tls_configured: bool) -> Result<()> {
+///
+/// `session`, when set, publishes a local session file (endpoint + named-admin
+/// token) once the real bound address is known, so a same-host client
+/// auto-discovers this server. The file is removed on graceful shutdown so a dead
+/// server leaves no live-looking token behind.
+pub async fn serve(
+    state: Shared,
+    addr: SocketAddr,
+    tls_configured: bool,
+    session: Option<crate::paths::SessionPublish>,
+) -> Result<()> {
     if !addr.ip().is_loopback() && !tls_configured {
         return Err(Error::Other(anyhow::anyhow!(
             "refusing to bind {addr} without TLS — this API manages credentials, and \
@@ -1939,10 +1949,65 @@ pub async fn serve(state: Shared, addr: SocketAddr, tls_configured: bool) -> Res
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| Error::Other(e.into()))?;
-    tracing::info!(%addr, "control plane listening");
-    axum::serve(listener, router(state))
+    // The real bound address — resolves a `:0` ephemeral port to its actual value
+    // so the published URL is dialable.
+    let local = listener.local_addr().map_err(|e| Error::Other(e.into()))?;
+    tracing::info!(addr = %local, "control plane listening");
+
+    // Publish the session AFTER binding (URL is now accurate). The scheme is
+    // http: in-process TLS is not built, so exposure is loopback-only.
+    if let Some(pub_) = &session {
+        let s = crate::paths::Session {
+            url: format!("http://{local}"),
+            token: pub_.token.clone(),
+        };
+        if let Err(e) = s.write(&pub_.path) {
+            tracing::warn!("could not publish session file {:?}: {e}", pub_.path);
+        } else {
+            println!(
+                "  session · published to {} (clients auto-discover)",
+                pub_.path.display()
+            );
+        }
+    }
+
+    let result = axum::serve(listener, router(state))
+        .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| Error::Other(e.into()))
+        .map_err(|e| Error::Other(e.into()));
+
+    // Tear down the published session so a stopped server does not advertise a
+    // token that no longer authenticates anywhere.
+    if let Some(pub_) = &session {
+        crate::paths::Session::remove(&pub_.path);
+    }
+    result
+}
+
+/// Resolve when the OS asks the server to stop, so `with_graceful_shutdown` can
+/// run the session-file cleanup on the way out. Catches Ctrl-C everywhere and,
+/// on Unix, also SIGTERM (how systemd and `kill` stop a daemon) — otherwise a
+/// service-managed server would leave a stale session token behind.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(_) => return ctrl_c.await,
+            };
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ctrl_c.await;
+    }
 }
 
 impl CommandResult {
@@ -2313,7 +2378,9 @@ mod tests {
     #[tokio::test]
     async fn binding_publicly_without_tls_is_refused() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let err = serve(state(), addr, false).await.expect_err("must refuse");
+        let err = serve(state(), addr, false, None)
+            .await
+            .expect_err("must refuse");
         assert!(err.to_string().contains("without TLS"));
     }
 
@@ -2322,9 +2389,44 @@ mod tests {
         // Bind on an ephemeral port and immediately drop; we only need to know
         // the guard let it through.
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let fut = serve(state(), addr, false);
+        let fut = serve(state(), addr, false, None);
         let timed = tokio::time::timeout(std::time::Duration::from_millis(80), fut).await;
         assert!(timed.is_err(), "should still be serving, not rejected");
+    }
+
+    /// Once bound, serve publishes a session whose URL is the *actual* listener
+    /// address (a `:0` ephemeral port resolved to its real value) and whose token
+    /// is the one handed in — that is what a same-host client reads to connect.
+    #[tokio::test]
+    async fn serve_publishes_a_session_after_binding() {
+        let dir = std::env::temp_dir().join(format!("quant-serve-session-{}", std::process::id()));
+        let path = dir.join("session.json");
+        let _ = std::fs::remove_file(&path);
+        let publish = crate::paths::SessionPublish {
+            path: path.clone(),
+            token: "named-admin-tok".into(),
+        };
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let handle = tokio::spawn(async move { serve(state(), addr, false, Some(publish)).await });
+
+        let mut found = None;
+        for _ in 0..100 {
+            if let Some(s) = crate::paths::Session::read(&path) {
+                found = Some(s);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let s = found.expect("serve must publish the session once bound");
+        assert_eq!(s.token, "named-admin-tok");
+        assert!(
+            s.url.starts_with("http://127.0.0.1:") && !s.url.ends_with(":0"),
+            "url resolves to the real bound port, not :0 — got {}",
+            s.url
+        );
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- jobs over HTTP ---------------------------------------------------
