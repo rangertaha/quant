@@ -1411,6 +1411,24 @@ mod tests {
         );
     }
 
+    /// The shipped Polymarket MVP bot must compile and take the band positions
+    /// it documents: long when the mid probability is cheap, half in the band,
+    /// flat when expensive. Binding to the real file (not an inline copy) means
+    /// an edit that breaks the strategy fails the suite, not production.
+    #[test]
+    fn the_polymarket_threshold_bot_takes_band_positions() {
+        let src = include_str!("../../strategies/polymarket_threshold.rhai");
+        let mut bot = RhaiBot::compile("pm", src).unwrap();
+        // No indicators, so on_bar fires from the first bar on ctx.close (the mid).
+        assert_eq!(bot.on_bar(&bar(0.30, 0)), Some(1.0), "cheap -> fully long");
+        assert_eq!(bot.on_bar(&bar(0.50, 1)), Some(0.5), "in the band -> half");
+        assert_eq!(bot.on_bar(&bar(0.70, 2)), Some(0.0), "expensive -> flat");
+        // Exactly on a boundary stays inside the band (strict < / >).
+        assert_eq!(bot.on_bar(&bar(0.40, 3)), Some(0.5), "0.40 is not < 0.40");
+        // The dedup swallows an unchanged target; 0.60 is still the band's 0.5.
+        assert_eq!(bot.on_bar(&bar(0.60, 4)), None, "0.60 -> 0.5, unchanged");
+    }
+
     // -- on_signal ---------------------------------------------------------
 
     fn name(s: &str) -> SignalName {
