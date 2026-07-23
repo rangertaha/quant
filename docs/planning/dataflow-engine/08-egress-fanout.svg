@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 470" role="img" aria-label="The Egress Controller routes approved orders to broker instances by policy; fills fan back in as Events on the event log.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .actor{fill:#ffffff;stroke:#3b6ea5;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .bandlbl{fill:#93a0b2;font-size:9.5px;font-weight:700;letter-spacing:1.3px}
+      .flow{fill:#3b6ea5;font-size:10px;font-weight:600}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .lgd{fill:#66707d;font-size:10px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      .feed{stroke:#7ba7d4;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah2)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .actor{fill:#0e1319;stroke:#6ea3d8}.api{fill:#152130;stroke:#3a5878}
+        .planned{fill:#241f16;stroke:#d8ab52}.title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}
+        .name{fill:#e6eaf0}.sub{fill:#8b95a3}.tag{fill:#d8ab52}.bandlbl{fill:#5f6b7a}.flow{fill:#6ea3d8}
+        .foot{fill:#5a6472}.lgd{fill:#8b95a3}.arrow{stroke:#6ea3d8}.feed{stroke:#4d7bb0}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+    <marker id="ah2" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#7ba7d4"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="470"/>
+  <text class="eyebrow" x="40" y="42">QUANT ▸ ENGINE ▸ EGRESS · FAN-OUT</text>
+  <text class="title" x="40" y="70">Policy router to broker instances</text>
+  <text class="lead" x="40" y="92">The Egress Controller routes orders to broker instances by policy; fills fan back in as Events.</text>
+
+  <!-- Left: approved orders -->
+  <rect class="comp" x="40" y="210" width="140" height="64" rx="10"/>
+  <text class="name" x="110" y="240" text-anchor="middle">approved</text>
+  <text class="name" x="110" y="256" text-anchor="middle">orders</text>
+
+  <line class="arrow" x1="180" y1="242" x2="298" y2="242"/>
+  <text class="flow" x="240" y="234" text-anchor="middle">ApprovedOrder</text>
+
+  <!-- Central: Egress Controller -->
+  <rect class="api" x="300" y="197" width="210" height="90" rx="10"/>
+  <text class="name" x="405" y="230" text-anchor="middle">Egress Controller — policy</text>
+  <text class="sub"  x="405" y="252" text-anchor="middle">round-robin · weighted</text>
+  <text class="sub"  x="405" y="268" text-anchor="middle">lowest-cost · best-price</text>
+
+  <!-- Three broker instances -->
+  <rect class="comp" x="660" y="140" width="170" height="54" rx="10"/>
+  <text class="name" x="745" y="166" text-anchor="middle">Broker instance</text>
+  <text class="sub"  x="745" y="182" text-anchor="middle">venue A</text>
+
+  <rect class="comp" x="660" y="215" width="170" height="54" rx="10"/>
+  <text class="name" x="745" y="241" text-anchor="middle">Broker instance</text>
+  <text class="sub"  x="745" y="257" text-anchor="middle">venue B</text>
+
+  <rect class="comp" x="660" y="290" width="170" height="54" rx="10"/>
+  <text class="name" x="745" y="316" text-anchor="middle">Broker instance</text>
+  <text class="sub"  x="745" y="332" text-anchor="middle">venue C</text>
+
+  <!-- Controller -> B1 : L (vertical connector, then horizontal arrow) -->
+  <line class="arrow" x1="480" y1="197" x2="480" y2="167" style="marker-end:none"/>
+  <line class="arrow" x1="480" y1="167" x2="660" y2="167"/>
+  <text class="flow" x="565" y="160" text-anchor="middle">Order</text>
+
+  <!-- Controller -> B2 : straight horizontal -->
+  <line class="arrow" x1="510" y1="242" x2="660" y2="242"/>
+  <text class="flow" x="585" y="234" text-anchor="middle">Order</text>
+
+  <!-- Controller -> B3 : L (vertical connector, then horizontal arrow) -->
+  <line class="arrow" x1="480" y1="287" x2="480" y2="317" style="marker-end:none"/>
+  <line class="arrow" x1="480" y1="317" x2="660" y2="317"/>
+  <text class="flow" x="565" y="310" text-anchor="middle">Order</text>
+
+  <!-- Fills: dashed feed from each broker to the shared bus, then down to EventLog -->
+  <line class="feed" x1="830" y1="167" x2="880" y2="167" style="marker-end:none"/>
+  <line class="feed" x1="830" y1="242" x2="880" y2="242" style="marker-end:none"/>
+  <line class="feed" x1="830" y1="317" x2="880" y2="317" style="marker-end:none"/>
+  <line class="feed" x1="880" y1="167" x2="880" y2="372"/>
+  <text class="flow" x="864" y="132" text-anchor="middle">fill</text>
+
+  <!-- EventLog re-entry -->
+  <rect class="store" x="560" y="372" width="340" height="56" rx="10"/>
+  <text class="name" x="730" y="398" text-anchor="middle">→ EventLog</text>
+  <text class="sub"  x="730" y="414" text-anchor="middle">re-enter stream</text>
+
+  <text class="foot" x="40" y="452">One order path; instances are chosen by policy, never by a strategy.</text>
+</svg>

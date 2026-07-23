@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 460" role="img" aria-label="The live trading system drawn as a wiring graph: News and Signals fan into Ingress, a linear stage row runs to Egress, Egress fans out to two Broker instances that converge on the EventLog, and fills feed back.">
+  <defs>
+    <style>
+      text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
+      .bg{fill:#fbfcfd}
+      .band{fill:#f1f4f8}
+      .comp{fill:#ffffff;stroke:#c9d3e0;stroke-width:1.5}
+      .store{fill:#e9eef5;stroke:#b9c6d8;stroke-width:1.5}
+      .actor{fill:#ffffff;stroke:#3b6ea5;stroke-width:1.5}
+      .api{fill:#e7f0f9;stroke:#7ba7d4;stroke-width:1.5}
+      .planned{fill:#fbf4e6;stroke:#c79436;stroke-width:1.5;stroke-dasharray:5 4}
+      .title{fill:#141a22;font-size:22px;font-weight:700;letter-spacing:-.2px}
+      .eyebrow{fill:#3b6ea5;font-size:10.5px;font-weight:700;letter-spacing:1.4px}
+      .lead{fill:#5b6675;font-size:12.5px}
+      .name{fill:#1b2330;font-size:13.5px;font-weight:600}
+      .sub{fill:#66707d;font-size:10.5px}
+      .tag{fill:#c79436;font-size:8px;font-weight:700;letter-spacing:.6px}
+      .bandlbl{fill:#93a0b2;font-size:9.5px;font-weight:700;letter-spacing:1.3px}
+      .flow{fill:#3b6ea5;font-size:10px;font-weight:600}
+      .foot{fill:#98a2b0;font-size:9.5px}
+      .lgd{fill:#66707d;font-size:10px}
+      .arrow{stroke:#3b6ea5;stroke-width:2;fill:none;marker-end:url(#ah)}
+      .feed{stroke:#7ba7d4;stroke-width:1.6;fill:none;stroke-dasharray:5 4;marker-end:url(#ah2)}
+      @media (prefers-color-scheme:dark){
+        .bg{fill:#0e1319}.band{fill:#151d27}.comp{fill:#131a23;stroke:#2b3644}.store{fill:#1b2531;stroke:#38455a}
+        .actor{fill:#0e1319;stroke:#6ea3d8}.api{fill:#152130;stroke:#3a5878}
+        .planned{fill:#241f16;stroke:#d8ab52}.title{fill:#eef1f5}.eyebrow{fill:#6ea3d8}.lead{fill:#93a0b2}
+        .name{fill:#e6eaf0}.sub{fill:#8b95a3}.tag{fill:#d8ab52}.bandlbl{fill:#5f6b7a}.flow{fill:#6ea3d8}
+        .foot{fill:#5a6472}.lgd{fill:#8b95a3}.arrow{stroke:#6ea3d8}.feed{stroke:#4d7bb0}
+      }
+    </style>
+    <marker id="ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#3b6ea5"/></marker>
+    <marker id="ah2" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto"><path d="M0,0 L6.5,3 L0,6 Z" fill="#7ba7d4"/></marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="460"/>
+  <text class="eyebrow" x="40" y="42">QUANT ▸ ENGINE ▸ THE LIVE DAG</text>
+  <text class="title" x="40" y="70">The trading system is a wiring graph</text>
+  <text class="lead" x="40" y="92">News, Signals, Ingress, Indicators, Strategies, Risk, Egress, Brokers, EventLog — instances wired by dependency, all data.</text>
+
+  <!-- FAN-IN: News + Signals feed Ingress -->
+  <text class="bandlbl" x="40" y="130">FAN-IN</text>
+  <rect class="comp" x="30" y="140" width="104" height="54" rx="10"/>
+  <text class="name" x="82" y="164" text-anchor="middle">News</text>
+  <text class="sub"  x="82" y="181" text-anchor="middle">RSS → Event</text>
+
+  <rect class="comp" x="30" y="272" width="104" height="54" rx="10"/>
+  <text class="name" x="82" y="296" text-anchor="middle">Signals</text>
+  <text class="sub"  x="82" y="313" text-anchor="middle">ext → Event</text>
+
+  <!-- News L: vertical down then horizontal into Ingress left edge -->
+  <line class="arrow" x1="82" y1="194" x2="82" y2="220"/>
+  <line class="arrow" x1="82" y1="220" x2="168" y2="220"/>
+  <text class="flow" x="150" y="212" text-anchor="middle">Event</text>
+  <!-- Signals L: vertical up then horizontal into Ingress left edge -->
+  <line class="arrow" x1="82" y1="272" x2="82" y2="246"/>
+  <line class="arrow" x1="82" y1="246" x2="168" y2="246"/>
+  <text class="flow" x="150" y="262" text-anchor="middle">Event</text>
+
+  <!-- Middle row core stages: 5 boxes, w=108, pitch=142. starts 170,312,454,596,738 -->
+  <rect class="comp" x="170" y="206" width="108" height="54" rx="10"/>
+  <text class="name" x="224" y="230" text-anchor="middle">Ingress</text>
+  <text class="sub"  x="224" y="247" text-anchor="middle">normalize</text>
+
+  <rect class="comp" x="312" y="206" width="108" height="54" rx="10"/>
+  <text class="name" x="366" y="230" text-anchor="middle">Indicators</text>
+  <text class="sub"  x="366" y="247" text-anchor="middle">EMA · MACD</text>
+
+  <rect class="comp" x="454" y="206" width="108" height="54" rx="10"/>
+  <text class="name" x="508" y="230" text-anchor="middle">Strategies</text>
+  <text class="sub"  x="508" y="247" text-anchor="middle">Rhai bots</text>
+
+  <rect class="comp" x="596" y="206" width="108" height="54" rx="10"/>
+  <text class="name" x="650" y="230" text-anchor="middle">Risk</text>
+  <text class="sub"  x="650" y="247" text-anchor="middle">gate</text>
+
+  <rect class="comp" x="738" y="206" width="108" height="54" rx="10"/>
+  <text class="name" x="792" y="230" text-anchor="middle">Egress</text>
+  <text class="sub"  x="792" y="247" text-anchor="middle">route</text>
+
+  <!-- Core-row Event arrows in the 4 gaps at y=233; label above at y=196 -->
+  <line class="arrow" x1="278" y1="233" x2="310" y2="233"/>
+  <text class="flow" x="294" y="196" text-anchor="middle">Event</text>
+  <line class="arrow" x1="420" y1="233" x2="452" y2="233"/>
+  <text class="flow" x="436" y="196" text-anchor="middle">Event</text>
+  <line class="arrow" x1="562" y1="233" x2="594" y2="233"/>
+  <text class="flow" x="578" y="196" text-anchor="middle">Event</text>
+  <line class="arrow" x1="704" y1="233" x2="736" y2="233"/>
+  <text class="flow" x="720" y="196" text-anchor="middle">Event</text>
+
+  <!-- FAN-OUT: Egress → two Broker instances → EventLog -->
+  <text class="bandlbl" x="742" y="112">FAN-OUT</text>
+  <rect class="comp" x="740" y="120" width="120" height="48" rx="10"/>
+  <text class="name" x="800" y="141" text-anchor="middle">Broker instance</text>
+  <text class="sub"  x="800" y="158" text-anchor="middle">venue adapter</text>
+
+  <rect class="comp" x="740" y="300" width="120" height="48" rx="10"/>
+  <text class="name" x="800" y="321" text-anchor="middle">Broker instance</text>
+  <text class="sub"  x="800" y="338" text-anchor="middle">venue adapter</text>
+
+  <!-- Egress fans out: straight verticals up/down to the two broker instances -->
+  <line class="arrow" x1="800" y1="206" x2="800" y2="170"/>
+  <text class="flow" x="820" y="192" text-anchor="start">Event</text>
+  <line class="arrow" x1="800" y1="260" x2="800" y2="298"/>
+  <text class="flow" x="820" y="284" text-anchor="start">Event</text>
+
+  <!-- EventLog store, far right on the middle row -->
+  <rect class="store" x="856" y="206" width="110" height="54" rx="10"/>
+  <text class="name" x="911" y="230" text-anchor="middle">EventLog</text>
+  <text class="sub"  x="911" y="247" text-anchor="middle">append-only</text>
+
+  <!-- Both broker instances converge on EventLog via L-connectors -->
+  <line class="arrow" x1="860" y1="144" x2="911" y2="144"/>
+  <line class="arrow" x1="911" y1="144" x2="911" y2="204"/>
+  <line class="arrow" x1="860" y1="324" x2="911" y2="324"/>
+  <line class="arrow" x1="911" y1="324" x2="911" y2="262"/>
+
+  <!-- Fills feed back to Ingress (dashed, single straight segment) -->
+  <line class="feed" x1="800" y1="392" x2="224" y2="392"/>
+  <text class="flow" x="512" y="384" text-anchor="middle">fill — fills re-enter the graph as Events</text>
+
+  <text class="foot" x="40" y="440">One graph; instances and edges are data in SurrealDB.</text>
+</svg>
