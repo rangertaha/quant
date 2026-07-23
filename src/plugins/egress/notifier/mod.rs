@@ -207,10 +207,22 @@ impl NotificationBus {
         match self.tx.try_send(n) {
             Ok(()) => true,
             Err(tokio::sync::mpsc::error::TrySendError::Full(dropped)) => {
-                tracing::warn!(
-                    code = %dropped.code,
-                    "notification queue full; dropping alert rather than blocking the loop"
-                );
+                // A dropped page loses only the notification, never a trading
+                // action (the halt already happened in the gate). But dropping a
+                // CRITICAL page — the one that must reach an operator — is logged
+                // at ERROR so it is not buried among routine warns; a burst of
+                // lower-severity alerts filling this shared FIFO is what causes it.
+                if dropped.severity >= Severity::Critical {
+                    tracing::error!(
+                        code = %dropped.code,
+                        "CRITICAL alert dropped: notification queue full"
+                    );
+                } else {
+                    tracing::warn!(
+                        code = %dropped.code,
+                        "notification queue full; dropping alert rather than blocking the loop"
+                    );
+                }
                 false
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(dropped)) => {

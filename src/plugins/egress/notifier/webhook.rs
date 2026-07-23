@@ -77,7 +77,14 @@ impl Notifier for WebhookNotifier {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| Error::VenueUnavailable(format!("webhook POST failed: {e}")))?;
+            // `without_url()` strips the URL from the error before it is formatted
+            // into the message the bus logs: a webhook URL (Slack/Discord/Telegram)
+            // carries its secret in the path, and reqwest's error Display appends
+            // the full URL — so a plain `{e}` would leak that secret to the logs on
+            // any timeout/connect failure.
+            .map_err(|e| {
+                Error::VenueUnavailable(format!("webhook POST failed: {}", e.without_url()))
+            })?;
 
         // A non-2xx from the endpoint is a real delivery failure, surfaced as
         // an error so the bus logs it — but, being returned rather than
@@ -124,6 +131,25 @@ mod tests {
 
         assert!(!hook.wants(&warn), "a warning is below a phone's threshold");
         assert!(hook.wants(&crit));
+    }
+
+    /// A webhook URL carries its secret in the path (Slack/Discord/Telegram). A
+    /// transport failure must not spill it into the error the bus logs.
+    #[tokio::test]
+    async fn a_transport_failure_does_not_leak_the_secret_webhook_url() {
+        // A fake token stand-in — never a real credential.
+        let secret = "NOT-A-REAL-token-abc123";
+        let hook = WebhookNotifier::new(
+            "phone",
+            format!("http://127.0.0.1:1/{secret}"), // port 1 → connection refused
+            Severity::Info,
+        );
+        let n = Notification::new("X", "t", "b", now());
+        let err = hook.send(&n).await.expect_err("connect to port 1 fails");
+        assert!(
+            !err.to_string().contains(secret),
+            "the secret URL must not appear in the logged error: {err}"
+        );
     }
 
     // -- the delivered POST, against a mock endpoint (wiremock) ----------------

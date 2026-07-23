@@ -59,8 +59,18 @@ impl Point {
     }
 
     /// Add a floating-point field (the common case: equity, price, qty).
+    ///
+    /// A NON-FINITE value (NaN/±inf) is DROPPED rather than added: `NaN`/`inf` are
+    /// invalid line protocol, and InfluxDB rejects the ENTIRE write body for one
+    /// bad field — which, because [`super::TelemetryBus`] coalesces up to
+    /// `MAX_BATCH` points per request, would silently lose hundreds of good points
+    /// for a single degenerate mark (a `x/0` net-target, a Decimal→f64 overflow).
+    /// Dropping just the bad field keeps the point (with its other fields) and the
+    /// batch valid.
     pub fn field_f64(mut self, key: impl Into<String>, value: f64) -> Self {
-        self.fields.push((key.into(), FieldValue::Float(value)));
+        if value.is_finite() {
+            self.fields.push((key.into(), FieldValue::Float(value)));
+        }
         self
     }
 
@@ -114,13 +124,22 @@ impl Point {
 }
 
 /// Escape a measurement (`with_equals=false`) or a tag/field key or tag value
-/// (`with_equals=true`) for line protocol: `,` and space always, `=` for the
-/// key/tag case.
+/// (`with_equals=true`) for line protocol.
+///
+/// Escapes `,` and space always, `=` for the key/tag case, and — critically — a
+/// backslash (a trailing `\` in a value would otherwise escape the delimiter that
+/// follows, merging two tags) and any CR/LF (a raw newline splits the line,
+/// injecting or corrupting a point). A venue symbol or operator bot-name is
+/// untrusted input, so these must not reach the wire unescaped.
 fn escape_key(s: &str, with_equals: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            ',' | ' ' => {
+            // A literal newline has no line-protocol escape and would break the
+            // record; replace with a space (itself then escaped below is fine —
+            // here we just neutralize the line break).
+            '\n' | '\r' => out.push(' '),
+            '\\' | ',' | ' ' => {
                 out.push('\\');
                 out.push(c);
             }
@@ -135,14 +154,20 @@ fn escape_key(s: &str, with_equals: bool) -> String {
 }
 
 /// Render a field value: numbers bare (ints get the `i` suffix), strings quoted
-/// with `"` and `\` escaped, bools as `true`/`false`.
+/// with `"` and `\` escaped, bools as `true`/`false`. A non-finite float cannot
+/// occur here — [`Point::field_f64`] drops it before it becomes a field.
 fn render_field(v: &FieldValue) -> String {
     match v {
         FieldValue::Float(f) => format!("{f}"),
         FieldValue::Int(i) => format!("{i}i"),
         FieldValue::Bool(b) => b.to_string(),
         FieldValue::Str(s) => {
-            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+            // A raw newline in a string field terminates the record; neutralize it
+            // along with the quote/backslash escapes.
+            let escaped = s
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace(['\n', '\r'], " ");
             format!("\"{escaped}\"")
         }
     }
@@ -346,6 +371,46 @@ mod tests {
         assert_eq!(body, "equity equity=1 1704117600");
         // A batch of only-invalid points encodes to nothing at all.
         assert!(encode_batch(&[empty]).is_none());
+    }
+
+    #[test]
+    fn a_non_finite_float_field_is_dropped_not_written() {
+        // A NaN/inf field would make the whole write body invalid — InfluxDB
+        // rejects the entire batch. It is dropped; the point's other field remains.
+        let p = Point::new("m", ts())
+            .field_f64("bad", f64::NAN)
+            .field_f64("worse", f64::INFINITY)
+            .field_f64("ok", 2.5);
+        assert_eq!(
+            p.to_line(),
+            "m ok=2.5 1704117600",
+            "only the finite field is written"
+        );
+        // A point whose ONLY field was non-finite has no fields → skipped.
+        let all_bad = Point::new("m", ts()).field_f64("x", f64::NAN);
+        assert!(encode_batch(&[all_bad]).is_none());
+    }
+
+    #[test]
+    fn a_backslash_or_newline_in_a_tag_or_field_cannot_break_the_line() {
+        // A trailing backslash would escape the following delimiter (merging tags);
+        // a newline would split the record and inject a fabricated point.
+        let p = Point::new("m", ts())
+            .tag("sym", "BTC\\")
+            .tag("evil", "x\ny=z")
+            .field_str("note", "line1\nline2")
+            .field_f64("f", 1.0);
+        let line = p.to_line();
+        assert_eq!(
+            line.lines().count(),
+            1,
+            "still exactly one line — no injection"
+        );
+        assert!(
+            line.contains(r"sym=BTC\\"),
+            "trailing backslash escaped: {line}"
+        );
+        assert!(!line.contains('\n'), "no raw newline reaches the wire");
     }
 
     #[test]
