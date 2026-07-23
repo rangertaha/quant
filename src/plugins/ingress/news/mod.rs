@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, Int64Array, StringArray};
+use arrow::array::{Array, ArrayRef, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Datelike, Utc};
@@ -28,24 +28,49 @@ use parquet::file::properties::WriterProperties;
 
 use crate::core::{Error, Result};
 
-/// One normalized news article from a feed entry. `url` is the identity — items
-/// dedup on it across feeds and re-crawls.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One normalized news article. `url` is the identity — items dedup on it across
+/// feeds and re-crawls.
+#[derive(Debug, Clone, PartialEq)]
 pub struct NewsItem {
     /// Canonical link to the article (the identity key).
     pub url: String,
     /// Headline.
     pub title: String,
-    /// Summary/description (may contain HTML from the feed, kept verbatim).
+    /// Summary/description (from the feed or the page's og:description).
     pub description: String,
-    /// Author(s), comma-joined, or empty when the feed named none.
+    /// Main article text, boilerplate removed (from a crawled HTML page; empty
+    /// when the source is a feed that carried no full content).
+    pub body: String,
+    /// Author(s), comma-joined, or empty when the source named none.
     pub author: String,
-    /// The feed's title, or the feed URL's host when it has none.
+    /// VADER compound sentiment over the headline + description, in `[-1, 1]`
+    /// (negative … positive); `0.0` when there was no text to score.
+    pub sentiment: f64,
+    /// The feed's/site's title, or the URL host when it has none.
     pub source: String,
-    /// Publication time, if the feed carried one.
+    /// Publication time, if the source carried one.
     pub pubdate: Option<DateTime<Utc>>,
-    /// Last-modified time (`updated`), if the feed carried one.
+    /// Last-modified time, if the source carried one.
     pub moddate: Option<DateTime<Utc>>,
+}
+
+/// The process-wide VADER analyzer (loads its lexicon once).
+fn analyzer() -> &'static vader_sentiment::SentimentIntensityAnalyzer<'static> {
+    use std::sync::OnceLock;
+    static A: OnceLock<vader_sentiment::SentimentIntensityAnalyzer<'static>> = OnceLock::new();
+    A.get_or_init(vader_sentiment::SentimentIntensityAnalyzer::new)
+}
+
+/// The VADER compound sentiment of `text`, in `[-1, 1]`; `0.0` for empty text.
+fn score_sentiment(text: &str) -> f64 {
+    if text.trim().is_empty() {
+        return 0.0;
+    }
+    analyzer()
+        .polarity_scores(text)
+        .get("compound")
+        .copied()
+        .unwrap_or(0.0)
 }
 
 /// A news data source: a set of feed URLs, fetched and parsed into items.
@@ -72,11 +97,12 @@ impl NewsSource {
         &self.feeds
     }
 
-    /// Fetch and parse ONE feed URL into items. Errors on a transport failure or
-    /// a body that is not a recognizable feed (e.g. a plain HTML page that
-    /// carries no feed).
-    pub async fn fetch_feed(&self, url: &str) -> Result<Vec<NewsItem>> {
-        let bytes = self
+    /// Crawl ONE configured URL. It may be a feed (RSS/Atom/JSON) or a news-site
+    /// article page: the body is parsed as a feed first, and if that is not a
+    /// feed it is treated as an HTML article and its metadata + main text
+    /// extracted. Errors only on a transport failure or unparseable content.
+    pub async fn crawl(&self, url: &str) -> Result<Vec<NewsItem>> {
+        let body = self
             .http
             .get(url)
             .send()
@@ -87,21 +113,120 @@ impl NewsSource {
             .bytes()
             .await
             .map_err(|e| Error::Other(anyhow::anyhow!("NEWS.BODY {url}: {e}")))?;
-        parse_feed(&bytes, url)
+        // A feed if it parses as one; otherwise a single HTML article.
+        match parse_feed(&body, url) {
+            Ok(items) if !items.is_empty() => Ok(items),
+            _ => {
+                let html = String::from_utf8_lossy(&body);
+                Ok(vec![extract_article(&html, url)?])
+            }
+        }
     }
 
-    /// Fetch every configured feed, aggregate, dedup by URL, newest first. A feed
-    /// that fails is logged and skipped — one broken URL never sinks the batch.
+    /// Crawl every configured URL, aggregate, dedup by URL, newest first. A URL
+    /// that fails is logged and skipped — one broken source never sinks the batch.
     pub async fn fetch_all(&self) -> Vec<NewsItem> {
         let mut items = Vec::new();
         for url in &self.feeds {
-            match self.fetch_feed(url).await {
+            match self.crawl(url).await {
                 Ok(mut v) => items.append(&mut v),
-                Err(e) => tracing::warn!("skipping news feed: {e}"),
+                Err(e) => tracing::warn!("skipping news source: {e}"),
             }
         }
         dedup_newest_first(items)
     }
+}
+
+/// Extract a single [`NewsItem`] from a news-site HTML page — the Rust-native
+/// equivalent of Trafilatura: `scraper` reads the Open Graph / `article:` /
+/// standard meta tags for the metadata, and `readability` extracts the main
+/// article text (boilerplate removed). Sentiment is scored over title +
+/// description. `page_url` is the fetched URL, used when the page names no
+/// canonical one.
+fn extract_article(html: &str, page_url: &str) -> Result<NewsItem> {
+    use scraper::{Html, Selector};
+
+    let doc = Html::parse_document(html);
+    // `<meta property=..>`/`<meta name=..>` content, first match.
+    let meta = |key: &str| -> Option<String> {
+        for attr in ["property", "name", "itemprop"] {
+            let sel = Selector::parse(&format!("meta[{attr}=\"{key}\"]")).ok()?;
+            if let Some(v) = doc.select(&sel).find_map(|e| e.value().attr("content")) {
+                if !v.trim().is_empty() {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    };
+    let first = |keys: &[&str]| keys.iter().find_map(|k| meta(k));
+
+    let doc_title = Selector::parse("title")
+        .ok()
+        .and_then(|s| doc.select(&s).next().map(|e| e.text().collect::<String>()))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let canonical = Selector::parse("link[rel=\"canonical\"]")
+        .ok()
+        .and_then(|s| {
+            doc.select(&s)
+                .find_map(|e| e.value().attr("href").map(String::from))
+        });
+
+    let title = first(&["og:title", "twitter:title"])
+        .or(doc_title)
+        .unwrap_or_default();
+    let url = first(&["og:url"])
+        .or(canonical)
+        .unwrap_or_else(|| page_url.to_string());
+    let description =
+        first(&["og:description", "description", "twitter:description"]).unwrap_or_default();
+    let author = first(&[
+        "author",
+        "article:author",
+        "og:article:author",
+        "dc.creator",
+    ])
+    .unwrap_or_default();
+    let pubdate = first(&[
+        "article:published_time",
+        "og:article:published_time",
+        "date",
+        "dc.date",
+    ])
+    .and_then(|s| parse_dt(&s));
+    let moddate = first(&["article:modified_time", "og:updated_time"]).and_then(|s| parse_dt(&s));
+    let source = first(&["og:site_name"]).unwrap_or_else(|| host_of(page_url));
+
+    // Main article text (boilerplate removed). A failure here is non-fatal — we
+    // still have the metadata — so the body just stays empty.
+    let body = reqwest::Url::parse(page_url)
+        .ok()
+        .and_then(|u| readability::extractor::extract(&mut html.as_bytes(), &u).ok())
+        .map(|p| p.text)
+        .unwrap_or_default();
+
+    let sentiment = score_sentiment(&format!("{title}. {description}"));
+    Ok(NewsItem {
+        url,
+        title,
+        description,
+        body,
+        author,
+        sentiment,
+        source,
+        pubdate,
+        moddate,
+    })
+}
+
+/// Parse a feed/meta timestamp: RFC 3339 first (the common `article:*` form),
+/// then RFC 2822 (`pubDate`).
+fn parse_dt(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s.trim())
+        .or_else(|_| DateTime::parse_from_rfc2822(s.trim()))
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
 }
 
 /// Parse feed bytes into items, tagging `source` from the feed title (falling
@@ -127,11 +252,18 @@ fn parse_feed(bytes: &[u8], url: &str) -> Result<Vec<NewsItem>> {
                 .filter(|n| !n.is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let title = e.title.map(|t| t.content).unwrap_or_default();
+            let description = e.summary.map(|t| t.content).unwrap_or_default();
+            // Some feeds embed the full article; others only a summary.
+            let body = e.content.and_then(|c| c.body).unwrap_or_default();
+            let sentiment = score_sentiment(&format!("{title}. {description}"));
             Some(NewsItem {
                 url: link,
-                title: e.title.map(|t| t.content).unwrap_or_default(),
-                description: e.summary.map(|t| t.content).unwrap_or_default(),
+                title,
+                description,
+                body,
                 author,
+                sentiment,
                 source: source.clone(),
                 pubdate: e.published,
                 moddate: e.updated,
@@ -287,7 +419,9 @@ fn news_schema() -> SchemaRef {
         Field::new("url", DataType::Utf8, false),
         Field::new("title", DataType::Utf8, false),
         Field::new("description", DataType::Utf8, false),
+        Field::new("body", DataType::Utf8, false),
         Field::new("author", DataType::Utf8, false),
+        Field::new("sentiment", DataType::Float64, false),
         Field::new("source", DataType::Utf8, false),
         Field::new("pubdate_ms", DataType::Int64, true),
         Field::new("moddate_ms", DataType::Int64, true),
@@ -298,7 +432,9 @@ fn items_to_batch(items: &[NewsItem]) -> Result<RecordBatch> {
     let url: Vec<&str> = items.iter().map(|i| i.url.as_str()).collect();
     let title: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
     let desc: Vec<&str> = items.iter().map(|i| i.description.as_str()).collect();
+    let body: Vec<&str> = items.iter().map(|i| i.body.as_str()).collect();
     let author: Vec<&str> = items.iter().map(|i| i.author.as_str()).collect();
+    let sentiment: Vec<f64> = items.iter().map(|i| i.sentiment).collect();
     let source: Vec<&str> = items.iter().map(|i| i.source.as_str()).collect();
     let pubdate: Vec<Option<i64>> = items
         .iter()
@@ -312,7 +448,9 @@ fn items_to_batch(items: &[NewsItem]) -> Result<RecordBatch> {
         Arc::new(StringArray::from(url)),
         Arc::new(StringArray::from(title)),
         Arc::new(StringArray::from(desc)),
+        Arc::new(StringArray::from(body)),
         Arc::new(StringArray::from(author)),
+        Arc::new(Float64Array::from(sentiment)),
         Arc::new(StringArray::from(source)),
         Arc::new(Int64Array::from(pubdate)),
         Arc::new(Int64Array::from(moddate)),
@@ -344,17 +482,23 @@ fn batch_to_items(batch: &RecordBatch) -> Result<Vec<NewsItem>> {
             .downcast_ref::<Int64Array>()
             .ok_or_else(schema_err)
     };
-    if batch.num_columns() != 7 {
+    if batch.num_columns() != 9 {
         return Err(schema_err());
     }
-    let (url, title, desc, author, source) = (
+    let (url, title, desc, body, author, source) = (
         str_col(0)?,
         str_col(1)?,
         str_col(2)?,
         str_col(3)?,
         str_col(4)?,
+        str_col(6)?,
     );
-    let (pubdate, moddate) = (i64_col(5)?, i64_col(6)?);
+    let sentiment = batch
+        .column(5)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or_else(schema_err)?;
+    let (pubdate, moddate) = (i64_col(7)?, i64_col(8)?);
     let ms = |a: &Int64Array, r: usize| {
         if a.is_null(r) {
             None
@@ -367,7 +511,9 @@ fn batch_to_items(batch: &RecordBatch) -> Result<Vec<NewsItem>> {
             url: url.value(r).to_string(),
             title: title.value(r).to_string(),
             description: desc.value(r).to_string(),
+            body: body.value(r).to_string(),
             author: author.value(r).to_string(),
+            sentiment: sentiment.value(r),
             source: source.value(r).to_string(),
             pubdate: ms(pubdate, r),
             moddate: ms(moddate, r),
@@ -435,12 +581,77 @@ mod tests {
         assert!(err.to_string().contains("NEWS.PARSE"), "{err}");
     }
 
+    const ARTICLE: &str = r#"<!doctype html><html><head>
+      <title>Fallback Title</title>
+      <meta property="og:title" content="Chip maker soars on record demand">
+      <meta property="og:description" content="Shares jump after a stellar outlook.">
+      <meta property="og:url" content="https://news.example/story-1">
+      <meta property="og:site_name" content="Example News">
+      <meta name="author" content="Jane Reporter">
+      <meta property="article:published_time" content="2026-07-21T14:30:00Z">
+      <meta property="article:modified_time" content="2026-07-21T16:00:00Z">
+      </head><body>
+      <article><p>The company reported blowout earnings and raised guidance,
+      delighting investors across the sector.</p></article>
+      </body></html>"#;
+
+    #[test]
+    fn extract_article_reads_meta_and_scores_sentiment() {
+        let it = extract_article(ARTICLE, "https://news.example/story-1?utm=x").unwrap();
+        assert_eq!(
+            it.title, "Chip maker soars on record demand",
+            "og:title wins over <title>"
+        );
+        assert_eq!(it.url, "https://news.example/story-1");
+        assert_eq!(it.description, "Shares jump after a stellar outlook.");
+        assert_eq!(it.author, "Jane Reporter");
+        assert_eq!(it.source, "Example News");
+        assert_eq!(
+            it.pubdate,
+            Some(
+                DateTime::parse_from_rfc3339("2026-07-21T14:30:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
+        );
+        assert!(it.moddate.is_some());
+        // A clearly positive headline scores positive.
+        assert!(
+            it.sentiment > 0.2,
+            "positive sentiment, got {}",
+            it.sentiment
+        );
+    }
+
+    #[test]
+    fn extract_article_falls_back_to_the_page_url_and_title() {
+        let it = extract_article(
+            "<html><head><title>Bare</title></head><body>x</body></html>",
+            "https://x/z",
+        )
+        .unwrap();
+        assert_eq!(it.title, "Bare");
+        assert_eq!(
+            it.url, "https://x/z",
+            "no og:url/canonical → the fetched URL"
+        );
+    }
+
+    #[test]
+    fn sentiment_is_signed_and_bounded() {
+        assert!(score_sentiment("great wonderful excellent rally") > 0.3);
+        assert!(score_sentiment("terrible crash disaster losses") < -0.3);
+        assert_eq!(score_sentiment("   "), 0.0);
+    }
+
     fn item(url: &str, ts: Option<&str>) -> NewsItem {
         NewsItem {
             url: url.into(),
             title: url.into(),
             description: String::new(),
+            body: String::new(),
             author: String::new(),
+            sentiment: 0.0,
             source: "s".into(),
             pubdate: ts.map(|t| DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&Utc)),
             moddate: None,

@@ -1,6 +1,6 @@
 [package]
 name = "quant"
-version = "0.2.0"
+version = "0.0.0"
 edition = "2021"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
@@ -44,6 +44,13 @@ chrono = { version = "0.4", features = ["serde"] }
 # Unified RSS / Atom / JSON-feed parser for the news data source (handles the
 # format zoo — RSS 0.9x/1.0/2.0, Atom, JSON Feed — and date normalization).
 feed-rs = "2"
+# News-article crawling: `scraper` reads Open Graph / article: meta tags, and
+# `readability` (Mozilla Readability port) extracts the main body from an HTML
+# news page — the pure-Rust equivalent of Python's Trafilatura. `vader-sentiment`
+# scores headline/description sentiment (lexicon-based, no model download).
+scraper = "0.21"
+readability = "0.3"
+vader_sentiment = "0.1"
 
 # --- storage: Parquet catalogue + query engine ---
 arrow = "58"
