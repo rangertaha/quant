@@ -113,12 +113,15 @@ impl NewsSource {
             .bytes()
             .await
             .map_err(|e| Error::Other(anyhow::anyhow!("NEWS.BODY {url}: {e}")))?;
-        // A feed if it parses as one; otherwise a single HTML article.
+        // If it parses as a feed it IS a feed — return its items (even zero: a
+        // feed whose entries lack links is still a feed, not an HTML article to
+        // scrape). Only a genuine parse failure falls through to article
+        // extraction.
         match parse_feed(&body, url) {
-            Ok(items) if !items.is_empty() => Ok(items),
-            _ => {
+            Ok(items) => Ok(items),
+            Err(_) => {
                 let html = String::from_utf8_lossy(&body);
-                Ok(vec![extract_article(&html, url)?])
+                Ok(extract_article(&html, url)?.into_iter().collect())
             }
         }
     }
@@ -143,7 +146,7 @@ impl NewsSource {
 /// article text (boilerplate removed). Sentiment is scored over title +
 /// description. `page_url` is the fetched URL, used when the page names no
 /// canonical one.
-fn extract_article(html: &str, page_url: &str) -> Result<NewsItem> {
+fn extract_article(html: &str, page_url: &str) -> Result<Option<NewsItem>> {
     use scraper::{Html, Selector};
 
     let doc = Html::parse_document(html);
@@ -206,8 +209,15 @@ fn extract_article(html: &str, page_url: &str) -> Result<NewsItem> {
         .map(|p| p.text)
         .unwrap_or_default();
 
+    // A page with no headline AND no extractable body is not an article (a
+    // paywall stub, a JS shell, a redirect) — drop it rather than persist a
+    // contentless row keyed by the fetched URL.
+    if title.trim().is_empty() && body.trim().is_empty() {
+        return Ok(None);
+    }
+
     let sentiment = score_sentiment(&format!("{title}. {description}"));
-    Ok(NewsItem {
+    Ok(Some(NewsItem {
         url,
         title,
         description,
@@ -217,7 +227,7 @@ fn extract_article(html: &str, page_url: &str) -> Result<NewsItem> {
         source,
         pubdate,
         moddate,
-    })
+    }))
 }
 
 /// Parse a feed/meta timestamp: RFC 3339 first (the common `article:*` form),
@@ -334,11 +344,41 @@ impl NewsStore {
         }
     }
 
-    /// Persist `items`, merging with what is already stored. Incoming rows win a
-    /// URL collision, so a re-crawl refreshes an article (e.g. an updated
-    /// `moddate`/`description`) instead of duplicating it. Returns the number of
-    /// distinct articles now stored across the touched partitions.
+    /// Persist `items`, merging with what is already stored. A re-crawl refreshes
+    /// an article (updated `moddate`/`description`) instead of duplicating it,
+    /// even if its `pubdate` — and thus its partition — changed between crawls.
+    /// Returns the number of distinct articles now stored across all partitions.
     pub fn write(&self, items: &[NewsItem]) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(self.read()?.len());
+        }
+        let incoming_urls: std::collections::HashSet<&str> =
+            items.iter().map(|i| i.url.as_str()).collect();
+
+        // STEP 1 — evict every incoming URL from ALL existing partitions. An
+        // article whose pubdate year changed would otherwise leave a stale copy
+        // in its old partition; on read, dedup-by-newest-pubdate could then keep
+        // the STALE row and shadow this refresh. So a URL lives in exactly one
+        // partition — the one its current pubdate selects below.
+        for path in self.partitions()? {
+            let existing = self.read_file(&path)?;
+            let kept: Vec<NewsItem> = existing
+                .iter()
+                .filter(|i| !incoming_urls.contains(i.url.as_str()))
+                .cloned()
+                .collect();
+            if kept.len() != existing.len() {
+                if kept.is_empty() {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    self.write_file(&path, &kept)?;
+                }
+            }
+        }
+
+        // STEP 2 — insert each incoming item into its current pubdate-year
+        // partition (now free of that URL), incoming-first so a within-batch
+        // duplicate keeps the first occurrence.
         let mut by_year: BTreeMap<Option<i32>, Vec<NewsItem>> = BTreeMap::new();
         for it in items {
             by_year
@@ -346,24 +386,20 @@ impl NewsStore {
                 .or_default()
                 .push(it.clone());
         }
-        let mut written = 0;
         for (year, incoming) in by_year {
             let path = self.file(year);
-            // INCOMING FIRST so a re-crawl of the same url replaces the stored
-            // row; dedup keeps the first occurrence of each url.
             let mut merged = incoming;
             merged.extend(self.read_file(&path)?);
             let mut seen = std::collections::HashSet::new();
             merged.retain(|i| seen.insert(i.url.clone()));
             std::fs::create_dir_all(path.parent().expect("file has a parent"))?;
             self.write_file(&path, &merged)?;
-            written += merged.len();
         }
-        Ok(written)
+        Ok(self.read()?.len())
     }
 
-    /// Every stored article, newest first.
-    pub fn read(&self) -> Result<Vec<NewsItem>> {
+    /// The parquet partition files, sorted.
+    fn partitions(&self) -> Result<Vec<PathBuf>> {
         if !self.root.exists() {
             return Ok(Vec::new());
         }
@@ -372,8 +408,13 @@ impl NewsStore {
             .filter(|p| p.extension().is_some_and(|e| e == "parquet"))
             .collect();
         files.sort();
+        Ok(files)
+    }
+
+    /// Every stored article, newest first.
+    pub fn read(&self) -> Result<Vec<NewsItem>> {
         let mut out = Vec::new();
-        for path in files {
+        for path in self.partitions()? {
             out.extend(self.read_file(&path)?);
         }
         Ok(dedup_newest_first(out))
@@ -597,7 +638,9 @@ mod tests {
 
     #[test]
     fn extract_article_reads_meta_and_scores_sentiment() {
-        let it = extract_article(ARTICLE, "https://news.example/story-1?utm=x").unwrap();
+        let it = extract_article(ARTICLE, "https://news.example/story-1?utm=x")
+            .unwrap()
+            .expect("a titled article is kept");
         assert_eq!(
             it.title, "Chip maker soars on record demand",
             "og:title wins over <title>"
@@ -629,11 +672,50 @@ mod tests {
             "<html><head><title>Bare</title></head><body>x</body></html>",
             "https://x/z",
         )
-        .unwrap();
+        .unwrap()
+        .expect("has a title");
         assert_eq!(it.title, "Bare");
         assert_eq!(
             it.url, "https://x/z",
             "no og:url/canonical → the fetched URL"
+        );
+    }
+
+    #[test]
+    fn extract_article_drops_a_titleless_bodyless_page() {
+        // A JS shell / paywall stub with no title and nothing readable is not an
+        // article — it must not produce a contentless row.
+        let it =
+            extract_article("<html><head></head><body></body></html>", "https://x/stub").unwrap();
+        assert!(it.is_none(), "a contentless page is dropped");
+    }
+
+    #[test]
+    fn store_write_moves_an_article_across_partitions_on_a_pubdate_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = NewsStore::new(dir.path());
+        // First crawl: pubdate in 2026.
+        let mut a = item("https://x/a", Some("2026-03-01T00:00:00Z"));
+        a.title = "original".into();
+        store.write(&[a.clone()]).unwrap();
+        assert!(store.root().join("2026.parquet").exists());
+
+        // Re-crawl: the feed CORRECTED the date back to 2025 and revised the
+        // title. The article must move partitions AND refresh — not leave a
+        // stale 2026 copy that shadows it on read.
+        let mut a2 = item("https://x/a", Some("2025-12-31T00:00:00Z"));
+        a2.title = "revised".into();
+        store.write(&[a2]).unwrap();
+
+        let all = store.read().unwrap();
+        assert_eq!(all.len(), 1, "still exactly one article, no stale copy");
+        assert_eq!(
+            all[0].title, "revised",
+            "the refresh won, not the stale row"
+        );
+        assert!(
+            !store.root().join("2026.parquet").exists(),
+            "empty old partition removed"
         );
     }
 

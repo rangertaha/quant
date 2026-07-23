@@ -623,7 +623,7 @@ pub fn registry() -> Vec<PluginDescriptor> {
                     kind: FieldKind::StringList,
                     required: false,
                     default: None,
-                    help: "RSS / Atom feed URLs (and news-site feed URLs), comma-separated.",
+                    help: "RSS / Atom feed URLs and news-site article URLs to crawl.",
                 },
                 FieldSpec {
                     key: "poll_secs",
