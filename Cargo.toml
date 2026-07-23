@@ -41,6 +41,9 @@ toml = "1"
 # Base-10 fixed point. NEVER f64 for money — see docs/rust.md.
 rust_decimal = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+# Unified RSS / Atom / JSON-feed parser for the news data source (handles the
+# format zoo — RSS 0.9x/1.0/2.0, Atom, JSON Feed — and date normalization).
+feed-rs = "2"
 
 # --- storage: Parquet catalogue + query engine ---
 arrow = "58"

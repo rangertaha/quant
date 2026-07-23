@@ -5,4 +5,5 @@
 
 pub mod data_source;
 pub mod influxdb;
+pub mod news;
 pub mod signal_source;

@@ -35,6 +35,9 @@ use crate::core::{Error, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginKind {
     DataSource,
+    /// A news feed source (RSS / Atom / news-site feeds) — a data source of a
+    /// different shape than market OHLCV/book data.
+    News,
     Broker,
     SignalSource,
     Notifier,
@@ -48,6 +51,7 @@ impl PluginKind {
     pub fn as_str(self) -> &'static str {
         match self {
             PluginKind::DataSource => "data_source",
+            PluginKind::News => "news",
             PluginKind::Broker => "broker",
             PluginKind::SignalSource => "signal_source",
             PluginKind::Notifier => "notifier",
@@ -590,6 +594,26 @@ pub fn registry() -> Vec<PluginDescriptor> {
                     required: false,
                     default: None,
                     help: "Secret name for the Polygon.io API key (bearer).",
+                },
+            ],
+        },
+        PluginDescriptor {
+            name: "news",
+            kind: PluginKind::News,
+            fields: vec![
+                FieldSpec {
+                    key: "feeds",
+                    kind: FieldKind::StringList,
+                    required: false,
+                    default: None,
+                    help: "RSS / Atom feed URLs (and news-site feed URLs), comma-separated.",
+                },
+                FieldSpec {
+                    key: "poll_secs",
+                    kind: FieldKind::Integer,
+                    required: false,
+                    default: Some(json!(300)),
+                    help: "How often to poll each feed, in seconds.",
                 },
             ],
         },
