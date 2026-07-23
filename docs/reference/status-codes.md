@@ -293,7 +293,8 @@ exit non-zero so a promotion script stops on them.
 | `LIVE.GATES_NOT_CLEARED` | Config has not passed its promotion gates |
 | `LIVE.NO_CREDENTIALS` | Venue credentials absent or untested |
 | `LIVE.DRY_RUN` | `live.dry_run` is set — order simulated, nothing sent |
-| `LIVE.NOT_IMPLEMENTED` | Armed, but the venue's order placement is unbuilt (Polymarket: needs EIP-712 signing) |
+| `LIVE.NOT_IMPLEMENTED` | Armed, but the venue's order placement is unbuilt |
+| `LIVE.SANDBOX_VALIDATION_REQUIRED` | Armed; Polymarket order was EIP-712 **signed** but deliberately not sent — sending is gated on operator sandbox validation of the order schema + verifying contract |
 | `LIVE.NOT_WIRED` | Armed, but the engine's `submit` deliberately does not auto-place — the live path (`place_order`) is opt-in |
 | `LIVE.NOT_FILLED` | An order response reports no executed fill (pending/rejected, or needs settlement polling) |
 | `LIVE.MALFORMED_FILL` | An order response is missing or has an unparseable `filled_size`/`executed_value`/`fill_fees` field |
@@ -306,10 +307,13 @@ recorded, a synthetic fill at the reference price (zero fee) is returned, and
 the engine proceeds exactly as it would live. That is what makes dry-run a
 faithful rehearsal rather than a separate code path.
 
-`LIVE.NOT_IMPLEMENTED` is returned when all four gates pass. The armed submit
-path is intentionally unbuilt — the error carries the JSON body that *would*
-have been sent, so the request can be inspected without a venue existing to
-receive it. See the [roadmap](../planning/roadmap.md) for when this closes.
+`LIVE.NOT_IMPLEMENTED` / `LIVE.NOT_WIRED` are returned when all four gates pass
+but the venue's send path is intentionally not auto-wired. `LIVE.SANDBOX_VALIDATION_REQUIRED`
+is the Polymarket case: the order IS built and EIP-712 signed (the crypto path is
+real and vector-verified), but it is deliberately not POSTed — a subtly-wrong
+`verifyingContract` or order-schema constant would be silently rejected by the
+venue, so sending stays gated until an operator validates a signed order against
+the CLOB sandbox. See the [roadmap](../planning/roadmap.md) for when this closes.
 
 ### `PLUGIN.*`
 

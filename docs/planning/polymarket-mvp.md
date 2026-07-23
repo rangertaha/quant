@@ -97,8 +97,21 @@
     `ArmingGates`; disarmed submit remains a dry-run.
   - **Residual for the operator:** validate a signed order against the CLOB sandbox
     before arming; revisit [[book-feed-hardening]] Polymarket seq/one-sided-snapshot.
-- **E — operator arms live.** [real $] The operator supplies the wallet key by name
-  and runs the acknowledged live command. Assistant does NOT perform this step.
+
+  **DONE (6232cd3).** `src/plugins/egress/broker/eip712.rs` implements the pure-Rust
+  (k256 + sha3) EIP-712 signing — keccak256, domain separator, the CTF-Exchange
+  `Order` typed-data + struct hash, the `0x1901` digest, low-S recoverable signing,
+  and address derivation — with every primitive VERIFIED against published vectors
+  (the EIP-712 spec's Ether Mail domain separator and full message digest, the
+  privkey→address vectors, and a sign→recover round-trip). The broker reads the
+  wallet key + EIP-712 domain BY NAME (operator-configurable). Even fully armed,
+  `submit` signs but returns `LIVE.SANDBOX_VALIDATION_REQUIRED` — **it does not POST**.
+- **E — operator arms live.** [real $] **Operator-only; the assistant does NOT perform
+  this.** The operator: (1) validates a signed order's schema + `verifyingContract`
+  against the CLOB sandbox, (2) wires the actual POST into `submit` (or has it wired
+  after validation), (3) supplies the wallet key by name and runs the acknowledged
+  live command (`quant bot live --i_understand_real_money`). Arming real-money
+  execution is the operator's explicit action — never the assistant's.
 
 ## Notes
 
