@@ -2233,6 +2233,7 @@ async fn get_plugin_override(
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
     // `name` may be an instance key (`coinbase.backup`); the schema resolves from
     // its type, while config is keyed by the full instance key.
+    valid_name_or_400(&name)?;
     let _desc =
         crate::server::plugins::resolve_descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
     // The user layer only applies when reading the user scope; the global view
@@ -2276,6 +2277,7 @@ async fn put_plugin_override(
     )
     .await;
     // Instance key → validate against the TYPE's schema, store under the full key.
+    valid_name_or_400(&name)?;
     let desc =
         crate::server::plugins::resolve_descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
     crate::server::plugins::validate(&desc, &body.config, &body.secrets).map_err(|e| ApiError {
@@ -2283,22 +2285,45 @@ async fn put_plugin_override(
         code: e.code,
         message: e.message,
     })?;
-    let cfg = crate::server::plugins::PluginConfig {
-        plugin: crate::server::plugins::PluginSection {
-            enabled: body.enabled.unwrap_or(true),
-        },
+    // Store an override LAYER: `enabled` stays optional (None = inherit), so a
+    // user editing only a field never re-enables a plugin a lower layer disabled.
+    let over = crate::store::overrides::Override {
+        enabled: body.enabled,
         config: body.config,
         secrets: body.secrets,
     };
     config_store(&state)?
-        .save_override(&scope, &name, &cfg)
+        .save_override(&scope, &name, &over)
         .await
         .map_err(internal)?;
+    // Echo the saved layer back (enabled shown as its effective default).
+    let cfg = crate::server::plugins::PluginConfig {
+        plugin: crate::server::plugins::PluginSection {
+            enabled: over.enabled.unwrap_or(true),
+        },
+        config: over.config,
+        secrets: over.secrets,
+    };
     let secrets = state.secrets.lock().expect("secrets lock");
     let present = |n: &str| secrets.get(n).is_some();
     Ok(Json(crate::server::plugins::descriptor_json(
         &desc, &cfg, present,
     )))
+}
+
+/// A `400` for a plugin/instance name outside the allowlist — caught before the
+/// store so a bad name (e.g. one with a `:`) never produces a write-only override
+/// the read path then rejects.
+fn valid_name_or_400(name: &str) -> std::result::Result<(), ApiError> {
+    if crate::server::plugins::valid_plugin_name(name) {
+        Ok(())
+    } else {
+        Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            code: "CONFIG.BAD_NAME",
+            message: format!("invalid plugin/instance name '{name}'"),
+        })
+    }
 }
 
 fn plugin_not_found(name: &str) -> ApiError {

@@ -17,15 +17,35 @@
 //! If SurrealDB is unreachable the caller falls back to file-only with a loud log
 //! (see the wiring), so a missing database degrades rather than breaks.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use surrealdb::engine::local::Db;
 use surrealdb::Surreal;
 
 use crate::core::{Error, Result};
 use crate::server::plugins::{PluginConfig, PluginStore};
 use crate::store::secret_crypto::SecretCrypto;
+
+/// One stored override **layer**. Unlike a full [`PluginConfig`], `enabled` is
+/// optional: a layer may leave the plugin's enabled state to be inherited from
+/// the layer below. This is what keeps a user who edits only `base_url` from
+/// silently re-enabling a plugin an admin disabled deployment-wide — the user
+/// layer carries `enabled: None` and the global `false` survives.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Override {
+    /// The plugin's enabled state, or `None` to inherit it from below.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Non-secret config field overrides.
+    #[serde(default)]
+    pub config: BTreeMap<String, Value>,
+    /// Secret-reference (name) overrides.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
+}
 
 /// The table holding one override document per plugin, keyed by plugin name.
 const OVERRIDE_TABLE: &str = "plugin_override";
@@ -100,17 +120,33 @@ fn json_err(e: serde_json::Error) -> Error {
     Error::Other(anyhow::anyhow!("override json: {e}"))
 }
 
-/// Merge `over` onto `base` in place: each override field wins, and the
-/// override's `enabled`/secret references replace the base's. Used to fold each
-/// config layer (global, then user) onto the file defaults.
-fn merge_override(base: &mut PluginConfig, over: PluginConfig) {
+/// Reject a plugin/instance name the DB override path must not store — the same
+/// allowlist the `conf.d` filesystem store enforces, so a name (e.g. one with a
+/// `:` or a trailing `.`) can never be written to a record id that the read path
+/// then rejects, producing a write-only/orphan override.
+fn check_name(name: &str) -> Result<()> {
+    if crate::server::plugins::valid_plugin_name(name) {
+        Ok(())
+    } else {
+        Err(Error::Other(anyhow::anyhow!(
+            "CONFIG.BAD_NAME: invalid plugin/instance name '{name}'"
+        )))
+    }
+}
+
+/// Merge override layer `over` onto `base` in place: each present field wins.
+/// `enabled` is applied ONLY when the layer set it (`Some`) — an override that
+/// leaves `enabled` unset inherits the state below rather than forcing it on.
+fn merge_override(base: &mut PluginConfig, over: Override) {
     for (k, v) in over.config {
         base.config.insert(k, v);
     }
     for (k, v) in over.secrets {
         base.secrets.insert(k, v);
     }
-    base.plugin = over.plugin;
+    if let Some(enabled) = over.enabled {
+        base.plugin.enabled = enabled;
+    }
 }
 
 impl ConfigStore {
@@ -154,8 +190,9 @@ impl ConfigStore {
         Ok(cfg)
     }
 
-    /// The override document for `name` in `scope`, if one has been saved.
-    pub async fn load_override(&self, scope: &Scope, name: &str) -> Result<Option<PluginConfig>> {
+    /// The override layer for `name` in `scope`, if one has been saved.
+    pub async fn load_override(&self, scope: &Scope, name: &str) -> Result<Option<Override>> {
+        check_name(name)?;
         let rec: Option<OverrideRecord> = self
             .db
             .select((OVERRIDE_TABLE, scope.record_id(name)))
@@ -165,12 +202,13 @@ impl ConfigStore {
             .transpose()
     }
 
-    /// Persist `cfg` as the override for `name` in `scope`, replacing any prior
+    /// Persist `over` as the override for `name` in `scope`, replacing any prior
     /// override in that scope. Other scopes are untouched — an admin editing the
     /// global layer never disturbs a user's personal override, and vice versa.
-    pub async fn save_override(&self, scope: &Scope, name: &str, cfg: &PluginConfig) -> Result<()> {
+    pub async fn save_override(&self, scope: &Scope, name: &str, over: &Override) -> Result<()> {
+        check_name(name)?;
         let rec = OverrideRecord {
-            json: serde_json::to_string(cfg).map_err(json_err)?,
+            json: serde_json::to_string(over).map_err(json_err)?,
         };
         let _: Option<OverrideRecord> = self
             .db
@@ -289,8 +327,10 @@ mod tests {
         assert_eq!(eff.config.get("base_url"), Some(&json!("https://default")));
 
         // Save a global override that changes base_url and disables the plugin.
-        let mut over = PluginConfig::default();
-        over.plugin.enabled = false;
+        let mut over = Override {
+            enabled: Some(false),
+            ..Default::default()
+        };
         over.config
             .insert("base_url".into(), json!("https://override"));
         store
@@ -345,7 +385,7 @@ mod tests {
     async fn a_saved_override_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let store = mem_store(dir.path()).await;
-        let mut over = PluginConfig::default();
+        let mut over = Override::default();
         over.config.insert("n".into(), json!(42));
         over.config.insert("tags".into(), json!(["a", "b"]));
         store
@@ -361,7 +401,7 @@ mod tests {
         assert_eq!(got.config.get("n"), Some(&json!(42)));
         assert_eq!(got.config.get("tags"), Some(&json!(["a", "b"])));
         // Re-saving replaces rather than appends.
-        let mut over2 = PluginConfig::default();
+        let mut over2 = Override::default();
         over2.config.insert("n".into(), json!(7));
         store
             .save_override(&Scope::Global, "kraken", &over2)
@@ -391,13 +431,13 @@ mod tests {
         let store = mem_store(dir.path()).await;
         // Global override changes region; a user override changes region again
         // and adds depth.
-        let mut global = PluginConfig::default();
+        let mut global = Override::default();
         global.config.insert("region".into(), json!("global"));
         store
             .save_override(&Scope::Global, "coinbase", &global)
             .await
             .unwrap();
-        let mut personal = PluginConfig::default();
+        let mut personal = Override::default();
         personal.config.insert("region".into(), json!("alice"));
         personal.config.insert("depth".into(), json!(50));
         store
@@ -436,6 +476,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_user_override_without_enabled_does_not_re_enable_a_disabled_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        PluginStore::new(dir.path())
+            .save("coinbase", &PluginConfig::default())
+            .unwrap();
+        let store = mem_store(dir.path()).await;
+
+        // Admin disables the plugin deployment-wide.
+        let global = Override {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        store
+            .save_override(&Scope::Global, "coinbase", &global)
+            .await
+            .unwrap();
+
+        // A user tweaks only base_url (enabled left unset → inherit).
+        let mut personal = Override::default();
+        personal
+            .config
+            .insert("base_url".into(), json!("https://mine"));
+        store
+            .save_override(&Scope::User("alice".into()), "coinbase", &personal)
+            .await
+            .unwrap();
+
+        // Alice's effective view keeps the plugin DISABLED (the global false
+        // survives) while still seeing her base_url.
+        let eff = store
+            .load_effective("coinbase", Some("alice"))
+            .await
+            .unwrap();
+        assert!(
+            !eff.plugin.enabled,
+            "user layer must not silently re-enable it"
+        );
+        assert_eq!(eff.config.get("base_url"), Some(&json!("https://mine")));
+
+        // An explicit enabled=true in the user layer DOES win.
+        let personal_on = Override {
+            enabled: Some(true),
+            ..Default::default()
+        };
+        store
+            .save_override(&Scope::User("alice".into()), "coinbase", &personal_on)
+            .await
+            .unwrap();
+        let eff = store
+            .load_effective("coinbase", Some("alice"))
+            .await
+            .unwrap();
+        assert!(eff.plugin.enabled, "an explicit enabled=true wins");
+    }
+
+    #[tokio::test]
+    async fn a_bad_name_is_refused_on_both_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = mem_store(dir.path()).await;
+        // A `:` in the name would produce a record id the filesystem read path
+        // rejects — refuse it at the DB path too, so no write-only override forms.
+        for bad in ["coinbase.a:b", "coinbase.", "../x", "a b"] {
+            assert!(
+                store
+                    .save_override(&Scope::Global, bad, &Override::default())
+                    .await
+                    .is_err(),
+                "save must reject '{bad}'"
+            );
+            assert!(
+                store.load_override(&Scope::Global, bad).await.is_err(),
+                "load must reject '{bad}'"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn scopes_are_isolated() {
         let dir = tempfile::tempdir().unwrap();
         PluginStore::new(dir.path())
@@ -443,7 +560,7 @@ mod tests {
             .unwrap();
         let store = mem_store(dir.path()).await;
 
-        let mut personal = PluginConfig::default();
+        let mut personal = Override::default();
         personal.config.insert("k".into(), json!("alice"));
         store
             .save_override(&Scope::User("alice".into()), "kraken", &personal)

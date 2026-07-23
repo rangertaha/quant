@@ -291,23 +291,13 @@ impl PluginStore {
     /// `:name` straight through to `load`/`save`. A bare `[A-Za-z0-9_-]` name
     /// cannot contain `/`, `\`, or `..`.
     fn checked(name: &str) -> Result<()> {
-        // A `.` separates an instance key (`coinbase.backup` → conf.d/
-        // coinbase.backup.toml). Allow it, but never a leading/trailing dot or a
-        // `..` segment — those, together with the alnum/_/-/. allowlist (which
-        // already excludes `/`), keep the name from escaping conf.d.
-        let ok = !name.is_empty()
-            && !name.starts_with('.')
-            && !name.ends_with('.')
-            && !name.contains("..")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
-        if !ok {
-            return Err(Error::Other(anyhow::anyhow!(
+        if valid_plugin_name(name) {
+            Ok(())
+        } else {
+            Err(Error::Other(anyhow::anyhow!(
                 "PLUGIN.BAD_CONFIG: invalid plugin name '{name}'"
-            )));
+            )))
         }
-        Ok(())
     }
 
     /// Load a plugin's saved config, or defaults if it has no drop-in yet. A
@@ -741,6 +731,23 @@ pub fn instance_type(instance_key: &str) -> &str {
         .split_once('.')
         .map(|(ty, _)| ty)
         .unwrap_or(instance_key)
+}
+
+/// Whether `name` is a valid plugin / instance key. A `.` separates an instance
+/// (`coinbase.backup`), but a leading/trailing dot or a `..` segment is refused,
+/// and the allowlist is `[A-Za-z0-9_.-]` — which also excludes `/`, `:`, and
+/// whitespace. This is the ONE gate every storage path (the `conf.d` filesystem
+/// store AND the SurrealDB override store) must run so a name can never escape
+/// its directory or produce a record id that reads back differently than it was
+/// written.
+pub fn valid_plugin_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
 #[cfg(test)]
