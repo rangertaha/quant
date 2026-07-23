@@ -12,14 +12,13 @@
 //! wiring (storing items, deriving sentiment signals) is a follow-up — this
 //! module is the fetch+parse core, unit-tested against static feed bodies.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Utc};
 use feed_rs::parser;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
@@ -308,18 +307,18 @@ fn dedup_newest_first(mut items: Vec<NewsItem>) -> Vec<NewsItem> {
 
 // -- persistence: a DataFusion-queryable Parquet store ------------------------
 
-/// The Parquet news store, laid out beside the bar catalogue and the signal
-/// store so the DataFusion query layer can read it:
+/// The Parquet news store, laid out beside the bar catalogue for the DataFusion
+/// query layer: a single file `data/news/news.parquet`.
 ///
-/// ```text
-/// data/news/2026.parquet
-/// data/news/undated.parquet
-/// ```
-///
-/// Partitioned by the `pubdate` year (undated items in their own file), so a
-/// re-crawl rewrites only the current year. Articles are keyed by `url`: a
-/// re-crawl of the same article replaces the stored row (its `moddate` may have
-/// advanced) rather than duplicating it.
+/// One file — not year partitions — on purpose. A news article's `pubdate` is
+/// mutable (a feed can correct it), so partitioning by it means a re-crawl could
+/// have to MOVE a row between files; doing that non-transactionally across
+/// separate parquet files risks either a stale copy shadowing the refresh or,
+/// worse, losing the row if the second write fails. A single read → merge → one
+/// atomic write keeps the store always consistent: a URL appears exactly once,
+/// a re-crawl refreshes it in place, and a crash mid-write leaves the old
+/// complete file (temp + rename), never a torn or half-updated store. News
+/// volume is modest, so the whole-file rewrite is a non-issue.
 pub struct NewsStore {
     root: PathBuf,
 }
@@ -337,94 +336,46 @@ impl NewsStore {
         &self.root
     }
 
-    fn file(&self, year: Option<i32>) -> PathBuf {
-        match year {
-            Some(y) => self.root.join(format!("{y}.parquet")),
-            None => self.root.join("undated.parquet"),
-        }
+    /// The single parquet file.
+    fn file(&self) -> PathBuf {
+        self.root.join("news.parquet")
     }
 
-    /// Persist `items`, merging with what is already stored. A re-crawl refreshes
-    /// an article (updated `moddate`/`description`) instead of duplicating it,
-    /// even if its `pubdate` — and thus its partition — changed between crawls.
-    /// Returns the number of distinct articles now stored across all partitions.
+    /// Persist `items`, merging with what is already stored: read the whole store,
+    /// prepend the incoming (so a re-crawl of a URL refreshes it — an advanced
+    /// `moddate`/`description` wins), dedup by URL keeping the first occurrence,
+    /// and rewrite the single file atomically. Returns the distinct article count.
     pub fn write(&self, items: &[NewsItem]) -> Result<usize> {
         if items.is_empty() {
             return Ok(self.read()?.len());
         }
-        let incoming_urls: std::collections::HashSet<&str> =
-            items.iter().map(|i| i.url.as_str()).collect();
+        // INCOMING FIRST so a re-crawl (same url) replaces the stored row; the
+        // retain keeps the first occurrence of each url across the whole store,
+        // so a url can never be duplicated — not even two batch items sharing a
+        // url with different pubdate years.
+        let mut merged: Vec<NewsItem> = items.to_vec();
+        merged.extend(self.read_raw()?);
+        let mut seen = std::collections::HashSet::new();
+        merged.retain(|i| seen.insert(i.url.clone()));
 
-        // STEP 1 — evict every incoming URL from ALL existing partitions. An
-        // article whose pubdate year changed would otherwise leave a stale copy
-        // in its old partition; on read, dedup-by-newest-pubdate could then keep
-        // the STALE row and shadow this refresh. So a URL lives in exactly one
-        // partition — the one its current pubdate selects below.
-        for path in self.partitions()? {
-            let existing = self.read_file(&path)?;
-            let kept: Vec<NewsItem> = existing
-                .iter()
-                .filter(|i| !incoming_urls.contains(i.url.as_str()))
-                .cloned()
-                .collect();
-            if kept.len() != existing.len() {
-                if kept.is_empty() {
-                    let _ = std::fs::remove_file(&path);
-                } else {
-                    self.write_file(&path, &kept)?;
-                }
-            }
-        }
-
-        // STEP 2 — insert each incoming item into its current pubdate-year
-        // partition (now free of that URL), incoming-first so a within-batch
-        // duplicate keeps the first occurrence.
-        let mut by_year: BTreeMap<Option<i32>, Vec<NewsItem>> = BTreeMap::new();
-        for it in items {
-            by_year
-                .entry(it.pubdate.map(|d| d.year()))
-                .or_default()
-                .push(it.clone());
-        }
-        for (year, incoming) in by_year {
-            let path = self.file(year);
-            let mut merged = incoming;
-            merged.extend(self.read_file(&path)?);
-            let mut seen = std::collections::HashSet::new();
-            merged.retain(|i| seen.insert(i.url.clone()));
-            std::fs::create_dir_all(path.parent().expect("file has a parent"))?;
-            self.write_file(&path, &merged)?;
-        }
-        Ok(self.read()?.len())
+        std::fs::create_dir_all(&self.root)?;
+        self.write_file(&self.file(), &merged)?;
+        Ok(merged.len())
     }
 
-    /// The parquet partition files, sorted.
-    fn partitions(&self) -> Result<Vec<PathBuf>> {
-        if !self.root.exists() {
-            return Ok(Vec::new());
-        }
-        let mut files: Vec<_> = std::fs::read_dir(&self.root)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "parquet"))
-            .collect();
-        files.sort();
-        Ok(files)
-    }
-
-    /// Every stored article, newest first.
+    /// Every stored article, newest first (deduped for safety, though the store
+    /// holds one row per URL by construction).
     pub fn read(&self) -> Result<Vec<NewsItem>> {
-        let mut out = Vec::new();
-        for path in self.partitions()? {
-            out.extend(self.read_file(&path)?);
-        }
-        Ok(dedup_newest_first(out))
+        Ok(dedup_newest_first(self.read_raw()?))
     }
 
-    fn read_file(&self, path: &Path) -> Result<Vec<NewsItem>> {
+    /// The stored rows in file order (no sort/dedup) — the merge basis for write.
+    fn read_raw(&self) -> Result<Vec<NewsItem>> {
+        let path = self.file();
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let file = std::fs::File::open(path)?;
+        let file = std::fs::File::open(&path)?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(file)
             .map_err(|e| Error::Other(e.into()))?
             .build()
@@ -447,8 +398,8 @@ impl NewsStore {
             .map_err(|e| Error::Other(e.into()))?;
         writer.write(&batch).map_err(|e| Error::Other(e.into()))?;
         writer.close().map_err(|e| Error::Other(e.into()))?;
-        // Atomic temp+rename, like the signal store, so a crash mid-write never
-        // leaves a torn parquet that would make the whole partition unreadable.
+        // Atomic temp+rename, so a crash mid-write leaves the old complete file,
+        // never a torn parquet that would make the whole store unreadable.
         crate::server::runs::write_atomic(path, &buf)
     }
 }
@@ -691,18 +642,17 @@ mod tests {
     }
 
     #[test]
-    fn store_write_moves_an_article_across_partitions_on_a_pubdate_change() {
+    fn store_refreshes_a_url_even_when_its_pubdate_changes() {
         let dir = tempfile::tempdir().unwrap();
         let store = NewsStore::new(dir.path());
         // First crawl: pubdate in 2026.
         let mut a = item("https://x/a", Some("2026-03-01T00:00:00Z"));
         a.title = "original".into();
         store.write(&[a.clone()]).unwrap();
-        assert!(store.root().join("2026.parquet").exists());
 
         // Re-crawl: the feed CORRECTED the date back to 2025 and revised the
-        // title. The article must move partitions AND refresh — not leave a
-        // stale 2026 copy that shadows it on read.
+        // title. The single-file store refreshes in place — no stale copy can
+        // shadow it (the whole store is one atomic file, keyed by url).
         let mut a2 = item("https://x/a", Some("2025-12-31T00:00:00Z"));
         a2.title = "revised".into();
         store.write(&[a2]).unwrap();
@@ -713,10 +663,22 @@ mod tests {
             all[0].title, "revised",
             "the refresh won, not the stale row"
         );
-        assert!(
-            !store.root().join("2026.parquet").exists(),
-            "empty old partition removed"
-        );
+    }
+
+    #[test]
+    fn store_dedups_a_repeated_url_within_one_write_batch() {
+        // Two batch items share a url but differ in pubdate year — a case that
+        // duplicated across partition files under the old layout. One row now.
+        let dir = tempfile::tempdir().unwrap();
+        let store = NewsStore::new(dir.path());
+        let mut first = item("https://x/dup", Some("2026-01-01T00:00:00Z"));
+        first.title = "kept".into();
+        let mut second = item("https://x/dup", Some("2025-01-01T00:00:00Z"));
+        second.title = "shadow".into();
+        store.write(&[first, second]).unwrap();
+        let all = store.read().unwrap();
+        assert_eq!(all.len(), 1, "one row per url even within a batch");
+        assert_eq!(all[0].title, "kept", "the first occurrence wins");
     }
 
     #[test]
@@ -786,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn store_partitions_dated_and_undated() {
+    fn store_holds_dated_and_undated_in_one_file() {
         let dir = tempfile::tempdir().unwrap();
         let store = NewsStore::new(dir.path());
         store
@@ -795,9 +757,11 @@ mod tests {
                 item("https://x/u", None),
             ])
             .unwrap();
-        assert!(store.root().join("2026.parquet").exists());
-        assert!(store.root().join("undated.parquet").exists());
-        assert_eq!(store.read().unwrap().len(), 2);
+        assert!(store.root().join("news.parquet").exists());
+        // Both round-trip; the undated one sorts last (newest-first).
+        let all = store.read().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.last().unwrap().url, "https://x/u", "undated last");
     }
 
     #[tokio::test]
