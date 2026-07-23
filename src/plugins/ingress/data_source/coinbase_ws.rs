@@ -104,6 +104,14 @@ fn parse_ticker(v: &serde_json::Value, symbol: &Symbol) -> Option<Quote> {
     let ts: DateTime<Utc> = v.get("time")?.as_str()?.parse().ok()?;
     let bid: Decimal = v.get("best_bid")?.as_str()?.parse().ok()?;
     let ask: Decimal = v.get("best_ask")?.as_str()?.parse().ok()?;
+    // Drop a non-positive or CROSSED (best_bid > best_ask) ticker. This is the
+    // one WIRED quote path — it feeds the `/quote` cache and server-side alert
+    // evaluation — so a crossed/locked print would otherwise put a `mid()`
+    // outside the spread in front of the operator (the L2 book paths already
+    // guard this; the L1 ticker did not).
+    if bid <= Decimal::ZERO || ask <= Decimal::ZERO || bid > ask {
+        return None;
+    }
     // Sizes are present on the exchange feed; default to zero if a variant omits
     // them rather than dropping an otherwise-valid quote.
     let bid_size: Decimal = v
@@ -239,6 +247,35 @@ mod tests {
         )
         .unwrap();
         assert!(parse_ticker(&v, &sym()).is_none(), "no ask -> no quote");
+    }
+
+    #[test]
+    fn a_crossed_or_nonpositive_ticker_is_dropped() {
+        let tick = |bid: &str, ask: &str| -> serde_json::Value {
+            serde_json::from_str(&format!(
+                r#"{{"type":"ticker","best_bid":"{bid}","best_ask":"{ask}","time":"2024-01-01T00:00:00Z"}}"#
+            ))
+            .unwrap()
+        };
+        // best_bid > best_ask is a crossed book → a mid outside the spread.
+        assert!(
+            parse_ticker(&tick("100.5", "100.0"), &sym()).is_none(),
+            "crossed dropped"
+        );
+        // Non-positive prices are invalid.
+        assert!(
+            parse_ticker(&tick("0", "100"), &sym()).is_none(),
+            "zero bid dropped"
+        );
+        assert!(
+            parse_ticker(&tick("100", "0"), &sym()).is_none(),
+            "zero ask dropped"
+        );
+        // A locked book (bid == ask) is valid — mid is that price.
+        assert!(
+            parse_ticker(&tick("100", "100"), &sym()).is_some(),
+            "locked kept"
+        );
     }
 
     #[test]
