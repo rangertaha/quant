@@ -61,6 +61,14 @@ export interface IndicatorParamSpec {
   default: number
   min?: number
   max?: number
+  /**
+   * True for a genuinely fractional param (a band multiplier, a percent, a PSAR
+   * acceleration factor) that must NOT be floored. Everything else is a
+   * period/length count that indexes bars by an integer offset — see
+   * `computeIndicator` — so it is floored to keep a fractional value from
+   * indexing at `bars[19.5]` and crashing the chart.
+   */
+  float?: boolean
 }
 
 export interface IndicatorDef {
@@ -83,6 +91,37 @@ export interface IndicatorDef {
 
 /** Wrap a single-line result as the one-series shape `compute` returns. */
 const oneLine = (color: string, points: LinePoint[]): NamedSeries[] => [{ key: 'line', color, points }]
+
+/**
+ * Compute an indicator's series with its numeric params sanitized.
+ *
+ * Indicator math indexes bars and value arrays by integer offsets derived from a
+ * period/length (e.g. `bars[period - 1].close`, `sum -= bars[i - period].close`).
+ * A fractional period would index at a fractional offset — `bars[19.5]` is
+ * `undefined`, so `undefined.close` throws and, via the root ErrorBoundary,
+ * blanks the entire terminal (and recurs on reload, since the study's params are
+ * persisted in the layout). The menu clamps live input, but a persisted or
+ * programmatic value bypasses it, so this is where every compute is funnelled:
+ * floor each param to an integer except those the spec marks `float` (band
+ * multipliers, percents, PSAR factors). A too-small floored count still yields an
+ * empty series via each indicator's own `period < 1` guard — never a crash.
+ *
+ * Both render paths (Chart and the data window) MUST go through here rather than
+ * calling `def.compute` directly, so neither can reintroduce the crash.
+ */
+export function computeIndicator(
+  def: IndicatorDef,
+  bars: Bar[],
+  params: Record<string, number>,
+): NamedSeries[] {
+  const safe: Record<string, number> = { ...params }
+  for (const spec of def.params) {
+    if (spec.float) continue
+    const v = safe[spec.key] ?? spec.default
+    safe[spec.key] = Number.isFinite(v) ? Math.floor(v) : spec.default
+  }
+  return def.compute(bars, safe)
+}
 
 export const INDICATORS: IndicatorDef[] = [
   {
@@ -124,7 +163,7 @@ export const INDICATORS: IndicatorDef[] = [
     color: '#f0a020',
     params: [
       { key: 'period', label: 'Period', default: 20, min: 2, max: 200 },
-      { key: 'mult', label: 'StdDev', default: 2, min: 1, max: 5 },
+      { key: 'mult', label: 'StdDev', default: 2, min: 1, max: 5, float: true },
     ],
     compute: (bars, p) => bollinger(bars, p.period, p.mult),
   },
@@ -311,7 +350,7 @@ export const INDICATORS: IndicatorDef[] = [
     color: '#26a69a',
     params: [
       { key: 'period', label: 'ATR Period', default: 10, min: 1, max: 100 },
-      { key: 'mult', label: 'Multiplier', default: 3, min: 1, max: 10 },
+      { key: 'mult', label: 'Multiplier', default: 3, min: 1, max: 10, float: true },
     ],
     compute: (bars, p) => oneLine('#26a69a', supertrend(bars, p.period, p.mult)),
   },
@@ -337,7 +376,7 @@ export const INDICATORS: IndicatorDef[] = [
     color: '#26a69a',
     params: [
       { key: 'period', label: 'Period', default: 20, min: 2, max: 200 },
-      { key: 'mult', label: 'ATR Mult', default: 2, min: 1, max: 5 },
+      { key: 'mult', label: 'ATR Mult', default: 2, min: 1, max: 5, float: true },
     ],
     compute: (bars, p) => keltner(bars, p.period, p.mult),
   },
@@ -446,7 +485,7 @@ export const INDICATORS: IndicatorDef[] = [
     color: '#4c9aff',
     params: [
       { key: 'period', label: 'Period', default: 20, min: 1, max: 500 },
-      { key: 'percent', label: 'Percent', default: 2.5, min: 0.1, max: 50 },
+      { key: 'percent', label: 'Percent', default: 2.5, min: 0.1, max: 50, float: true },
     ],
     compute: (bars, p) => envelopes(bars, p.period, p.percent),
   },
@@ -514,7 +553,7 @@ export const INDICATORS: IndicatorDef[] = [
     color: '#61afef',
     params: [
       { key: 'period', label: 'Period', default: 20, min: 1, max: 200 },
-      { key: 'mult', label: 'Mult', default: 2, min: 0.1, max: 10 },
+      { key: 'mult', label: 'Mult', default: 2, min: 0.1, max: 10, float: true },
     ],
     compute: (bars, p) => oneLine('#61afef', bollingerPercentB(bars, p.period, p.mult)),
   },
@@ -527,7 +566,7 @@ export const INDICATORS: IndicatorDef[] = [
     color: '#e06c75',
     params: [
       { key: 'period', label: 'Period', default: 20, min: 1, max: 200 },
-      { key: 'mult', label: 'Mult', default: 2, min: 0.1, max: 10 },
+      { key: 'mult', label: 'Mult', default: 2, min: 0.1, max: 10, float: true },
     ],
     compute: (bars, p) => oneLine('#e06c75', bollingerBandwidth(bars, p.period, p.mult)),
   },

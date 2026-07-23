@@ -24,7 +24,7 @@ import type {
   IndicatorConfig,
 } from '../lib/chartConfig'
 import type { LinePoint } from '../lib/indicators'
-import { indicatorById, instanceLabel } from '../lib/indicatorRegistry'
+import { computeIndicator, indicatorById, instanceLabel } from '../lib/indicatorRegistry'
 import { anchorsFor, crosshairModeFor, kindFor } from '../lib/drawToolRegistry'
 import { chartTypeById } from '../lib/chartTypeRegistry'
 import { buildContextMenu, type CtxMenuContext } from '../lib/contextMenuRegistry'
@@ -880,7 +880,7 @@ export function Chart({
       const iDef = indicatorById(item.defId)
       if (!iDef) continue
       const paneIndex = iDef.pane === 'lower' ? ++lowerPane : 0
-      const seriesList = iDef.compute(bars, item.params)
+      const seriesList = computeIndicator(iDef, bars, item.params)
       seriesList.forEach((s, i) => {
         const title = i === 0 ? instanceLabel(iDef, item.params) : ''
         if (s.style === 'histogram') {

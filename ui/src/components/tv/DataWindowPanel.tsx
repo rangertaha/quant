@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import type { Crosshair, IndicatorConfig } from '../../lib/chartConfig'
-import { indicatorById, instanceLabel } from '../../lib/indicatorRegistry'
+import { computeIndicator, indicatorById, instanceLabel } from '../../lib/indicatorRegistry'
 import type { LinePoint } from '../../lib/indicators'
 import type { BarsResponse, Timeframe } from '../../types'
 import { changePctSuffix } from '../../lib/changeFormat'
@@ -62,7 +62,7 @@ export function DataWindowPanel({ symbol, timeframe, data, hover, indicators }: 
     return indicators.items.flatMap((item) => {
       const def = indicatorById(item.defId)
       if (!def) return []
-      const series = def.compute(bars, item.params)
+      const series = computeIndicator(def, bars, item.params)
       const base = instanceLabel(def, item.params)
       return series.map((s) => ({
         key: `${item.instanceId}:${s.key}`,
