@@ -1700,6 +1700,12 @@ async fn receive_signal(
     // read-only viewer cannot push signals into live bots.
     identity.require(crate::store::auth::Permission::RunCommands)?;
     let name = SignalName::new(&name).map_err(bad_request)?;
+    // Injecting a signal steers a live bot's positions, so — like run_command and
+    // put_bot_source — it must leave a who/when/what trail. Recorded by signal
+    // name (never the value), before the send, so the attempt is attributable even
+    // if the queue is full. Without this, position-steering via /signals is the
+    // one money-path mutation absent from the audit log.
+    audit(&state, &identity, "signal-inject", Some(name.as_str())).await;
     let sink = state.webhooks.get(&name).ok_or_else(|| {
         not_found(
             "VALIDATION.UNKNOWN_SIGNAL",
@@ -2455,6 +2461,17 @@ async fn run_bot_action(
     body: Option<Json<ActionArgs>>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
     identity.require(crate::store::auth::Permission::RunCommands)?;
+    // A custom action runs script code that can publish signals other bots read,
+    // so it is a bot mutation, not a read — audit it (by bot/action, never the
+    // args) like the other RunCommands operations. Before the sync supervisor
+    // lock, since the audit append is async.
+    audit(
+        &state,
+        &identity,
+        "bot-action",
+        Some(&format!("{name}/{action}")),
+    )
+    .await;
     let args = body.map(|b| b.0.args).unwrap_or(serde_json::Value::Null);
     let mut sup = state.supervisor.lock().expect("supervisor lock");
     if sup.get(&name).is_none() {
@@ -3371,6 +3388,33 @@ mod tests {
             .await
             .expect_err("gone");
         assert_eq!(err.code, "AUTH.USER_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn injecting_a_signal_is_audited() {
+        // Regression: POST /signals/:name steers a live bot's positions but wrote
+        // no audit record, unlike every other RunCommands mutation — so
+        // position-steering was unattributable. Attribution happens before the
+        // sink lookup (like run_command), so even an inject to an unconfigured
+        // signal (which 404s) is recorded by name.
+        let (auth, s) = state_with_auth().await;
+        let err = receive_signal(
+            State(s.clone()),
+            Extension(admin()),
+            Path("my_signal".into()),
+            Json(json!({ "value": 1.0 })),
+        )
+        .await
+        .expect_err("no webhook sink is configured");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+        let recent = auth.recent_audit(10).await.unwrap();
+        assert!(
+            recent
+                .iter()
+                .any(|e| e.action == "signal-inject" && e.detail.as_deref() == Some("my_signal")),
+            "the signal injection must leave a who/what audit trail: {recent:?}"
+        );
     }
 
     #[tokio::test]
