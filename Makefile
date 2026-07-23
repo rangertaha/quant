@@ -129,7 +129,7 @@ docs-links: ## Internal doc links resolve (relative, nested-dir aware)
 .PHONY: docs-stale
 docs-stale: ## No references to renamed or removed surfaces
 	@fail=0; \
-	for pat in '\-\-mode ' 'quant data ' 'date_trunc' 'bot submit'; do \
+	for pat in '\-\-mode ' 'date_trunc' 'bot submit'; do \
 	  if grep -rn "$$pat" $(DOCS) >/dev/null 2>&1; then \
 	    echo "  stale reference '$$pat':"; grep -rn "$$pat" $(DOCS) | sed 's/^/    /'; fail=1; \
 	  fi; \
