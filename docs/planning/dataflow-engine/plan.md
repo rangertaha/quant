@@ -117,6 +117,15 @@ The money-path blocks (Strategies/Risk/Egress/Brokers) reconcile **safely**:
 drain in-flight work, atomic swap, never interrupt an open order — the same
 reason the supervisor takes a lock today.
 
+**Status: BUILT for nodes.** `GraphSpec::diff` → `ChangeSet`; the runtime's
+`Mutator` validates against a Ports dry-run and swaps at a batch boundary
+(survivor state intact, invalid changes refused with the old graph untouched);
+`EntityStore::watch_changes` (SurrealDB live queries, proven on Mem *and*
+SurrealKv) drives the level-triggered watcher, which re-reads desired state,
+diffs, builds instances, and applies — end-to-end tested: records written to the
+database mid-run become a working pipeline on the next wave of Events. Live
+*service*-set changes still need supervisor add/remove + the drain discipline.
+
 ## Ingress — fan-in, and replay is just a source
 
 ![Fan-in — and replay is just a source](07-ingress-replay.svg)
