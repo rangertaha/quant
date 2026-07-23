@@ -34,7 +34,7 @@ use crate::store::secret_crypto::SecretCrypto;
 /// the layer below. This is what keeps a user who edits only `base_url` from
 /// silently re-enabling a plugin an admin disabled deployment-wide — the user
 /// layer carries `enabled: None` and the global `false` survives.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
 pub struct Override {
     /// The plugin's enabled state, or `None` to inherit it from below.
     #[serde(default)]
@@ -45,6 +45,43 @@ pub struct Override {
     /// Secret-reference (name) overrides.
     #[serde(default)]
     pub secrets: BTreeMap<String, String>,
+}
+
+// Deserialize is hand-written for backward compatibility: overrides written
+// before the flat `Override` schema stored the enabled flag NESTED under
+// `plugin: { enabled }` (they serialized a whole `PluginConfig`). Reading such a
+// record with a plain derive would miss the top-level `enabled`, default it to
+// `None`, and silently drop a deployment-wide disable on upgrade. Here a legacy
+// nested `plugin.enabled` is folded in when the flat `enabled` is absent.
+impl<'de> Deserialize<'de> for Override {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct LegacyPlugin {
+            #[serde(default)]
+            enabled: Option<bool>,
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            enabled: Option<bool>,
+            /// The pre-flat-schema nesting; ignored when `enabled` is present.
+            #[serde(default)]
+            plugin: Option<LegacyPlugin>,
+            #[serde(default)]
+            config: BTreeMap<String, Value>,
+            #[serde(default)]
+            secrets: BTreeMap<String, String>,
+        }
+        let w = Wire::deserialize(deserializer)?;
+        Ok(Override {
+            enabled: w.enabled.or_else(|| w.plugin.and_then(|p| p.enabled)),
+            config: w.config,
+            secrets: w.secrets,
+        })
+    }
 }
 
 /// The table holding one override document per plugin, keyed by plugin name.
@@ -87,7 +124,9 @@ impl std::fmt::Display for Scope {
     }
 }
 
-/// One stored override: the whole `PluginConfig` as a JSON string.
+/// One stored override layer, as a JSON string (an [`Override`]). Records written
+/// before the flat schema hold a whole `PluginConfig` shape; [`Override`]'s
+/// hand-written `Deserialize` reads both.
 #[derive(Debug, Serialize, Deserialize)]
 struct OverrideRecord {
     json: String,
@@ -529,6 +568,35 @@ mod tests {
             .await
             .unwrap();
         assert!(eff.plugin.enabled, "an explicit enabled=true wins");
+    }
+
+    #[test]
+    fn legacy_override_json_preserves_a_nested_enabled_false() {
+        // A record written by the previous version (whole PluginConfig, enabled
+        // nested under `plugin`). Its disable MUST survive deserialization into
+        // the flat Override — not silently drop to None and re-enable the plugin.
+        let legacy = r#"{"plugin":{"enabled":false},"config":{"base_url":"x"},"secrets":{}}"#;
+        let over: Override = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            over.enabled,
+            Some(false),
+            "nested enabled=false is folded in"
+        );
+        assert_eq!(over.config.get("base_url"), Some(&json!("x")));
+
+        // A new flat record round-trips, and an unset enabled stays None.
+        let flat = serde_json::to_string(&Override {
+            enabled: None,
+            config: Default::default(),
+            secrets: Default::default(),
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Override>(&flat).unwrap().enabled,
+            None
+        );
+        let on: Override = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(on.enabled, Some(true));
     }
 
     #[tokio::test]
