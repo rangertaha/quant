@@ -150,13 +150,29 @@ fn resolve_client_with(
     env_token: Option<String>,
     session: Option<Session>,
 ) -> ClientEndpoint {
-    let base = url_flag
+    // Base URL precedence: an explicit --url, then QUANT_SERVER, then the
+    // published session, then the default. Track whether the base came FROM the
+    // session: the session's token is scoped to the session's own server and must
+    // never ride to a flag/env-chosen (possibly remote) URL.
+    let explicit = url_flag
         .map(str::to_string)
         .filter(|s| !s.is_empty())
-        .or(env_server)
-        .or_else(|| session.as_ref().map(|s| s.url.clone()))
-        .unwrap_or_else(|| DEFAULT_CLIENT_URL.to_string());
-    let token = env_token.or_else(|| session.as_ref().map(|s| s.token.clone()));
+        .or(env_server);
+    let (base, from_session) = match explicit {
+        Some(b) => (b, false),
+        None => match session
+            .as_ref()
+            .map(|s| s.url.clone())
+            .filter(|u| !u.is_empty())
+        {
+            Some(u) => (u, true),
+            None => (DEFAULT_CLIENT_URL.to_string(), false),
+        },
+    };
+    // Token: QUANT_TOKEN always wins (the operator set it deliberately); otherwise
+    // the session token, but ONLY when we are actually talking to the server that
+    // published it — never leak a local admin token to a --url/QUANT_SERVER host.
+    let token = env_token.or_else(|| session.filter(|_| from_session).map(|s| s.token));
     ClientEndpoint {
         base: base.trim_end_matches('/').to_string(),
         token,
@@ -187,10 +203,12 @@ impl Session {
         let body = serde_json::to_vec_pretty(self)
             .map_err(|e| Error::Other(anyhow::anyhow!("serialize session: {e}")))?;
         // Write to a temp sibling then rename, so a reader never sees a half-file.
+        // The temp is created owner-only (0600) FROM THE START on Unix — a plain
+        // create + later chmod would leave the token bytes world-readable in the
+        // window between, and for a superuser server the file sits in a 0755
+        // /run/quant, so that window is a real local-token leak.
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &body)
-            .map_err(|e| Error::Other(anyhow::anyhow!("write {tmp:?}: {e}")))?;
-        restrict_to_owner(&tmp)?;
+        write_owner_only(&tmp, &body)?;
         std::fs::rename(&tmp, path)
             .map_err(|e| Error::Other(anyhow::anyhow!("rename {tmp:?} -> {path:?}: {e}")))?;
         Ok(())
@@ -210,18 +228,29 @@ impl Session {
     }
 }
 
-/// Restrict `path` to owner read/write (`0600`) on Unix. A no-op elsewhere, where
-/// the containing per-user profile directory carries the access control instead.
-fn restrict_to_owner(path: &Path) -> Result<()> {
+/// Write `body` to `path`, creating it owner-only (`0600`) from the first byte on
+/// Unix so the token is never briefly world-readable. Off Unix the per-user
+/// profile directory's ACL provides the isolation and a plain write suffices.
+fn write_owner_only(path: &Path, body: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| Error::Other(anyhow::anyhow!("chmod 600 {path:?}: {e}")))?;
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Remove any stale temp so the mode on create applies to a fresh file.
+        let _ = std::fs::remove_file(path);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| Error::Other(anyhow::anyhow!("create {path:?}: {e}")))?;
+        f.write_all(body)
+            .map_err(|e| Error::Other(anyhow::anyhow!("write {path:?}: {e}")))?;
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        std::fs::write(path, body)
+            .map_err(|e| Error::Other(anyhow::anyhow!("write {path:?}: {e}")))?;
     }
     Ok(())
 }
@@ -288,19 +317,33 @@ mod tests {
         );
         assert_eq!(e.token.as_deref(), Some("envtok"), "QUANT_TOKEN wins");
 
-        // No flag: QUANT_SERVER beats the session URL.
+        // No flag: QUANT_SERVER beats the session URL — and the session token must
+        // NOT ride to that (different) server; only QUANT_TOKEN would.
         let e = resolve_client_with(None, Some("http://server:2".into()), None, sess.clone());
         assert_eq!(e.base, "http://server:2");
         assert_eq!(
-            e.token.as_deref(),
-            Some("sesstok"),
-            "token falls back to session"
+            e.token, None,
+            "session token must not leak to a non-session URL"
         );
+        // A --url host likewise does not receive the session token.
+        let e = resolve_client_with(Some("http://flag:1"), None, None, sess.clone());
+        assert_eq!(e.token, None, "session token must not leak to a --url host");
 
-        // No flag, no env: the published session is used for both.
+        // No flag, no env: the published session is used for BOTH url and token
+        // (we are talking to the server that published it).
         let e = resolve_client_with(None, None, None, sess.clone());
         assert_eq!(e.base, "http://sess:9");
         assert_eq!(e.token.as_deref(), Some("sesstok"));
+
+        // A session with an empty URL falls through to the default, and its token
+        // is not used (we are not talking to it).
+        let empty_url = Some(Session {
+            url: String::new(),
+            token: "t".into(),
+        });
+        let e = resolve_client_with(None, None, None, empty_url);
+        assert_eq!(e.base, DEFAULT_CLIENT_URL);
+        assert_eq!(e.token, None);
 
         // Nothing at all: the built-in default, no token.
         let e = resolve_client_with(None, None, None, None);

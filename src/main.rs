@@ -1965,14 +1965,18 @@ async fn publish_local_session(
             println!("  auth · seeded local admin '{username}' (member of admins)");
         }
         Ok(_) => match auth.get(&username).await {
-            Ok(Some(_)) => {
+            // Only rotate/publish for an actual ADMIN matching the OS user. A
+            // non-admin user who merely shares the login name (e.g. a limited
+            // `deploy` account) must not have their token silently rotated every
+            // boot, nor be advertised as a session that cannot do admin work.
+            Ok(Some(user)) if user.groups.iter().any(|g| g == "admins") => {
                 if let Err(e) = auth.set_token(&username, &token).await {
                     eprintln!("⚠ could not rotate token for '{username}': {e}");
                     return None;
                 }
             }
-            // The store has other users but not this OS user: respect explicit
-            // user management and publish nothing.
+            // No matching admin (other users only, or a non-admin namesake):
+            // respect explicit user management and publish nothing.
             _ => return None,
         },
         Err(e) => {
