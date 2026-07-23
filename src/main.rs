@@ -2072,22 +2072,20 @@ async fn backtest(
 
 /// Platform data directory (bars, runs, state), per docs/operate/config.md.
 fn resolve_data_dir(flag: Option<PathBuf>) -> PathBuf {
-    flag.unwrap_or_else(|| {
-        directories::ProjectDirs::from("", "", "quant")
-            .map(|d| d.data_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("./data"))
-    })
+    // Platform- and scope-aware (quant::paths): `--data-dir`/`QUANT_DATA_DIR`
+    // wins; else a superuser gets the system dir (`/var/lib/quant`) and every
+    // other user their per-user dir. Windows/macOS are always per-user.
+    quant::paths::data_dir(flag)
 }
 
 /// Platform **config** directory (`config.toml`, `conf.d/` drop-ins), per
 /// docs/operate/config.md — distinct from the data dir (XDG_CONFIG_HOME vs
 /// XDG_DATA_HOME on Linux). Config lives here; passing the data dir instead
 /// silently ignored an operator's `config.toml` at the documented location.
-/// `QUANT_CONFIG` still overrides the file path inside `Config::load`.
+/// `QUANT_CONFIG` still overrides the file path inside `Config::load`. A
+/// superuser gets `/etc/quant`; every other user the per-user config dir.
 fn resolve_config_dir() -> PathBuf {
-    directories::ProjectDirs::from("", "", "quant")
-        .map(|d| d.config_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("./config"))
+    quant::paths::config_dir()
 }
 
 /// Register every bot's published-signal specs on `sup` and reject a

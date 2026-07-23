@@ -4736,6 +4736,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "jsonwebtoken",
+ "libc",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",

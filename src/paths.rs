@@ -1,0 +1,239 @@
+//! Platform-aware directory resolution and the local **session file** that lets a
+//! client on the same machine auto-discover a running server.
+//!
+//! ## Scope follows who runs the server
+//! A server run by the system superuser (Unix uid 0) owns **system** locations;
+//! any other user owns **per-user** locations under their profile. This keeps a
+//! non-root server entirely inside the user's own directories — it never writes
+//! to `/etc` or `/var/lib`, and its admin token never lands in a shared path.
+//!
+//! | | config | data | session (url + token) |
+//! |---|---|---|---|
+//! | superuser (Unix) | `/etc/quant` | `/var/lib/quant` | `/run/quant/session.json` |
+//! | per-user | `ProjectDirs` config | `ProjectDirs` data | runtime dir → local data |
+//!
+//! ## Portability
+//! Windows has no uid-0 concept, so [`is_superuser`] is always `false` there and
+//! every path is per-user (`%APPDATA%` / `%LOCALAPPDATA%`, via `directories`).
+//! The session file prefers an OS runtime dir (Linux tmpfs, wiped on logout) and
+//! falls back to the per-user *local* data dir on Windows and macOS, where
+//! `directories` exposes no runtime dir — so the server rotates it on startup and
+//! removes it on shutdown rather than relying on the OS to clear it. The `0600`
+//! mode is applied on Unix only; on other platforms the file's per-user profile
+//! directory ACL provides the isolation.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::{Error, Result};
+
+/// True when the process runs as the system superuser (Unix uid 0). Always
+/// `false` off Unix — Windows has no uid-0 concept and this module falls back to
+/// per-user paths there (elevation is intentionally not detected).
+pub fn is_superuser() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` is a pure syscall with no arguments that cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// The OS login name (`USER`, then `LOGNAME`, then `USERNAME` on Windows), or
+/// `"user"` if the environment names none — used to seed the first local admin.
+pub fn os_username() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "user".to_string())
+}
+
+/// The catalogue + state directory. `flag` (the `--data-dir` / `QUANT_DATA_DIR`
+/// override) always wins; otherwise a superuser gets `/var/lib/quant` and every
+/// other user gets the per-user data dir.
+pub fn data_dir(flag: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = flag {
+        return dir;
+    }
+    #[cfg(unix)]
+    if is_superuser() {
+        return PathBuf::from("/var/lib/quant");
+    }
+    directories::ProjectDirs::from("", "", "quant")
+        .map(|d| d.data_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("./data"))
+}
+
+/// The configuration directory holding `config.toml` and the `conf.d/` plugin
+/// drop-ins. A superuser gets `/etc/quant`; every other user the per-user config
+/// dir.
+pub fn config_dir() -> PathBuf {
+    #[cfg(unix)]
+    if is_superuser() {
+        return PathBuf::from("/etc/quant");
+    }
+    directories::ProjectDirs::from("", "", "quant")
+        .map(|d| d.config_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("./config"))
+}
+
+/// The path of the local session file. A superuser writes `/run/quant`; a
+/// per-user server prefers an OS runtime dir (Linux tmpfs) and otherwise its
+/// per-user local data dir (Windows/macOS, where no runtime dir exists).
+pub fn session_path() -> PathBuf {
+    #[cfg(unix)]
+    if is_superuser() {
+        return PathBuf::from("/run/quant/session.json");
+    }
+    let proj = directories::ProjectDirs::from("", "", "quant");
+    let base = proj
+        .as_ref()
+        .and_then(|d| d.runtime_dir().map(Path::to_path_buf))
+        .or_else(|| proj.as_ref().map(|d| d.data_local_dir().to_path_buf()))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("session.json")
+}
+
+/// A running server's endpoint and bearer token, published to [`session_path`]
+/// so a client on the same host connects without the operator copying a token by
+/// hand. The token is a real credential — the file is created `0600` on Unix and
+/// lives in a per-user directory everywhere.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Session {
+    /// The base URL a client should connect to, e.g. `http://127.0.0.1:8088`.
+    pub url: String,
+    /// The bearer token to authenticate with — a named-admin API token (RBAC and
+    /// 2FA still apply), never the break-glass `QUANT_TOKEN`.
+    pub token: String,
+}
+
+impl Session {
+    /// Write the session atomically to `path` (creating parent dirs), restricting
+    /// it to the owner (`0600`) on Unix. Overwrites any prior session — a server
+    /// restart rotates the published token, so a stale one cannot linger.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Error::Other(anyhow::anyhow!("session dir {parent:?}: {e}")))?;
+        }
+        let body = serde_json::to_vec_pretty(self)
+            .map_err(|e| Error::Other(anyhow::anyhow!("serialize session: {e}")))?;
+        // Write to a temp sibling then rename, so a reader never sees a half-file.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &body)
+            .map_err(|e| Error::Other(anyhow::anyhow!("write {tmp:?}: {e}")))?;
+        restrict_to_owner(&tmp)?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| Error::Other(anyhow::anyhow!("rename {tmp:?} -> {path:?}: {e}")))?;
+        Ok(())
+    }
+
+    /// Read a session from `path`, or `None` if it is absent or unreadable — a
+    /// missing session simply means "no local server published one".
+    pub fn read(path: &Path) -> Option<Session> {
+        let body = std::fs::read(path).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    /// Remove the session file, ignoring a missing one. Called on server
+    /// shutdown so a dead server does not leave a live-looking token behind.
+    pub fn remove(path: &Path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Restrict `path` to owner read/write (`0600`) on Unix. A no-op elsewhere, where
+/// the containing per-user profile directory carries the access control instead.
+fn restrict_to_owner(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| Error::Other(anyhow::anyhow!("chmod 600 {path:?}: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_username_falls_back_to_a_default() {
+        // We cannot safely mutate process env in parallel tests; just assert the
+        // function returns a non-empty name (real env or the "user" default).
+        assert!(!os_username().is_empty());
+    }
+
+    #[test]
+    fn a_non_root_data_dir_flag_always_wins() {
+        let explicit = PathBuf::from("/tmp/quant-explicit");
+        assert_eq!(data_dir(Some(explicit.clone())), explicit);
+    }
+
+    #[test]
+    fn session_round_trips_through_a_file() {
+        let dir = std::env::temp_dir().join(format!("quant-session-test-{}", std::process::id()));
+        let path = dir.join("session.json");
+        let s = Session {
+            url: "http://127.0.0.1:8088".into(),
+            token: "tok-abc".into(),
+        };
+        s.write(&path).expect("write session");
+
+        let read = Session::read(&path).expect("read back");
+        assert_eq!(read, s);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "session file is owner-only");
+        }
+
+        Session::remove(&path);
+        assert!(Session::read(&path).is_none(), "removed session is gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reading_an_absent_session_is_none() {
+        let path = std::env::temp_dir().join("quant-nonexistent-session-xyz.json");
+        let _ = std::fs::remove_file(&path);
+        assert!(Session::read(&path).is_none());
+    }
+
+    #[test]
+    fn a_rewrite_replaces_the_prior_session() {
+        let dir = std::env::temp_dir().join(format!("quant-session-rot-{}", std::process::id()));
+        let path = dir.join("session.json");
+        Session {
+            url: "u1".into(),
+            token: "t1".into(),
+        }
+        .write(&path)
+        .unwrap();
+        Session {
+            url: "u2".into(),
+            token: "t2".into(),
+        }
+        .write(&path)
+        .unwrap();
+        assert_eq!(
+            Session::read(&path).unwrap().token,
+            "t2",
+            "restart rotates the token"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

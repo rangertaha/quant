@@ -98,6 +98,11 @@ jsonwebtoken = "9"
 uuid = { version = "1", features = ["v4"] }
 crossterm = "0.29.0"
 
+# Superuser (uid 0) detection for platform-aware path resolution — Unix only;
+# Windows has no uid concept and falls back to per-user paths.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = []
 # Cloud object-store backends — kept off by default so the base build stays light
