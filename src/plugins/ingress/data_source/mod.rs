@@ -35,6 +35,12 @@ pub async fn stream_trades(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Tick>
         Venue::Coinbase => coinbase_ws::stream_trades(symbol, tx).await,
         Venue::Binance => binance_ws::stream_trades(symbol, tx).await,
         Venue::Massive => massive_ws::stream_trades(symbol, tx).await,
+        // Polymarket is book-only, so its "trades" are synthesized ticks at the
+        // top-of-book mid — this is what drives the bar-based loop on a prediction
+        // market (see polymarket_ws::stream_trades). Both regions share the feed.
+        Venue::PolymarketUs | Venue::PolymarketIntl => {
+            polymarket_ws::stream_trades(symbol, tx).await
+        }
         Venue::Kraken => Err(Error::VenueUnavailable(
             "kraken has no live trade feed — use --venue coinbase, binance, or massive".into(),
         )),
@@ -49,7 +55,14 @@ pub async fn stream_trades(venue: Venue, symbol: &Symbol, tx: mpsc::Sender<Tick>
 /// "is a reconnect worth attempting" — a venue with no feed is a structural
 /// error that retrying can never fix.
 pub fn supports_trades(venue: Venue) -> bool {
-    matches!(venue, Venue::Coinbase | Venue::Binance | Venue::Massive)
+    matches!(
+        venue,
+        Venue::Coinbase
+            | Venue::Binance
+            | Venue::Massive
+            | Venue::PolymarketUs
+            | Venue::PolymarketIntl
+    )
 }
 
 /// Whether a venue has a live L1 quote feed ([`stream_quotes`] serves it). Only
@@ -184,15 +197,17 @@ mod tests {
     /// decide whether a reconnect can ever succeed.
     #[tokio::test]
     async fn supports_trades_matches_the_dispatch() {
-        for v in [Venue::Coinbase, Venue::Binance, Venue::Massive] {
-            assert!(supports_trades(v), "{v} has a wired trade feed");
-        }
         for v in [
-            Venue::Kraken,
-            Venue::Kalshi,
+            Venue::Coinbase,
+            Venue::Binance,
+            Venue::Massive,
+            // Polymarket is served via synthesized book-mid ticks (both regions).
             Venue::PolymarketUs,
             Venue::PolymarketIntl,
         ] {
+            assert!(supports_trades(v), "{v} has a wired trade feed");
+        }
+        for v in [Venue::Kraken, Venue::Kalshi] {
             assert!(!supports_trades(v), "{v} has no trade feed");
             // ...and the dispatch refuses it, so the two never disagree.
             let (tx, _rx) = mpsc::channel(1);
@@ -256,10 +271,11 @@ mod tests {
         }
     }
 
-    /// Any other unwired venue (a prediction market here) is refused generically.
+    /// Any other unwired venue (Kalshi, book-only with no synthesized-tick feed) is
+    /// refused generically. Polymarket is NOT here — it now has a synthesized feed.
     #[tokio::test]
     async fn stream_trades_refuses_other_venues_generically() {
-        for v in [Venue::Kalshi, Venue::PolymarketUs, Venue::PolymarketIntl] {
+        for v in [Venue::Kalshi] {
             let (tx, _rx) = mpsc::channel(1);
             let err = stream_trades(v, &sym(), tx).await.unwrap_err();
             match err {

@@ -33,6 +33,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::polymarket::token_id;
+use crate::core::event::Tick;
 use crate::core::{BookSnapshot, Error, Level, MarketData, Price, Quantity, Quote, Result, Symbol};
 
 /// The public CLOB *market* websocket endpoint. Overridable with
@@ -137,6 +138,60 @@ pub async fn stream_book(symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Resul
 /// The body of [`stream_book`] with the endpoint injected, so a test can point it
 /// at an in-process server. Production callers go through `stream_book`.
 async fn stream_book_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Result<()> {
+    drive_book(url, symbol, |snap| {
+        let tx = tx.clone();
+        async move { tx.send(MarketData::Book(snap)).await.is_ok() }
+    })
+    .await
+}
+
+/// Stream one Polymarket token as synthesized TICKS for the bar-driven live/paper
+/// loop.
+///
+/// Polymarket is book-only — its market websocket carries no trade prints, so
+/// there is nothing to aggregate into bars directly. Instead, on each book update
+/// we emit ONE tick at the top-of-book MID (a probability in `(0, 1)`), with size
+/// zero (there is no traded quantity). The existing bar aggregation then builds
+/// OHLC bars from that mid, and a bar-driven bot trades on it exactly as it would
+/// on any trade-fed venue. This is what wires Polymarket into the loop for the MVP.
+pub async fn stream_trades(symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()> {
+    let url = std::env::var("POLYMARKET_WS_URL").unwrap_or_else(|_| WS_URL.to_string());
+    stream_trades_at(&url, symbol, tx).await
+}
+
+/// [`stream_trades`] with the endpoint injected, for the in-process-server tests.
+async fn stream_trades_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()> {
+    drive_book(url, symbol, |snap| {
+        let tx = tx.clone();
+        async move {
+            // A ready snapshot has both sides, so `to_quote` is `Some`; a later
+            // update that empties a side has no mid to synthesize — skip it (return
+            // `true`) rather than end the stream.
+            let Some(q) = snap.to_quote() else {
+                return true;
+            };
+            let tick = Tick {
+                ts: q.ts,
+                symbol: q.symbol.clone(),
+                price: q.mid(),
+                size: Quantity(Decimal::ZERO),
+            };
+            tx.send(tick).await.is_ok()
+        }
+    })
+    .await
+}
+
+/// Connect (keyless), subscribe, and maintain the book, invoking `emit` with each
+/// ready [`BookSnapshot`]. `emit` returns `false` when its consumer is gone, ending
+/// the loop `Ok`. Shared by [`stream_book_at`] and [`stream_trades_at`] so the
+/// handshake, the token subscribe frame, the crossed-book resync, and the warmup
+/// gating live in exactly one place regardless of what the caller emits.
+async fn drive_book<F, Fut>(url: &str, symbol: &Symbol, mut emit: F) -> Result<()>
+where
+    F: FnMut(BookSnapshot) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     // Resolve the token up front so a malformed symbol fails before connecting.
     let token = token_id(symbol)?;
 
@@ -168,10 +223,10 @@ async fn stream_book_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData>
                 )));
             }
             // Suppress the half-built book during warmup, but once a complete book
-            // has been seen, emit EVERY applied change — including one that empties
-            // a side — so a consumer never keeps a stale top for a removed level.
+            // has been seen, hand EVERY applied change to `emit` — including one
+            // that empties a side — so a consumer never keeps a stale top.
             ready |= snap.to_quote().is_some();
-            if ready && tx.send(MarketData::Book(snap)).await.is_err() {
+            if ready && !emit(snap).await {
                 break; // consumer gone
             }
         }
@@ -625,6 +680,45 @@ mod tests {
         let sub: serde_json::Value = serde_json::from_str(&sub_rx.await.unwrap()).unwrap();
         assert_eq!(sub["type"], "market");
         assert_eq!(sub["assets_ids"][0], TOKEN, "subscribe names the token");
+        assert!(
+            handle.await.unwrap().is_ok(),
+            "a clean close ends the loop Ok"
+        );
+    }
+
+    /// The trade loop (the MVP seam): a `book` frame becomes ONE synthesized
+    /// `Tick` at the top-of-book mid (bid 0.52 / ask 0.55 → 0.535) with size 0,
+    /// which the bar aggregation then turns into bars a bot can trade on.
+    #[tokio::test]
+    async fn stream_trades_at_emits_a_mid_price_tick() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let frame = book_frame().to_string();
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // read the subscribe frame
+            ws.send(Message::Text(frame.into())).await.ok();
+            ws.flush().await.ok();
+            ws.close(None).await.ok();
+        });
+
+        let (tx, mut rx) = test_mpsc::channel(4);
+        let url = format!("ws://{addr}");
+        let handle = tokio::spawn(async move { stream_trades_at(&url, &sym(), tx).await });
+
+        let tick = rx.recv().await.expect("a tick was emitted");
+        assert_eq!(
+            tick.price,
+            Price(dec!(0.535)),
+            "mid of best bid 0.52 / ask 0.55"
+        );
+        assert_eq!(
+            tick.size,
+            Quantity(dec!(0)),
+            "a book feed carries no traded quantity"
+        );
         assert!(
             handle.await.unwrap().is_ok(),
             "a clean close ends the loop Ok"
