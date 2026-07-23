@@ -1,0 +1,394 @@
+//! The kernel: wire a set of [`Node`]s into a typed DAG, then stream Events
+//! through it.
+//!
+//! [`GraphBuilder::build`] is the whole safety story in one place. It:
+//!   1. **type-checks every edge** — an edge `from → to` is legal only if a Type
+//!      `from` emits is a Type `to` accepts, so an illegal wire (a strategy
+//!      straight to a broker) is rejected here, before anything runs;
+//!   2. **rejects cycles** — the graph must be acyclic;
+//!   3. **topologically sorts** — giving the deterministic execution order.
+//!
+//! [`Graph::run`] then pushes a batch of external Events in and returns the
+//! **EventLog**: every Event that flowed, in order. That log is the system's
+//! source of truth — replaying it reproduces the run exactly.
+
+use std::collections::VecDeque;
+
+use crate::dataflow::event::Event;
+use crate::dataflow::node::{Node, Ports};
+
+/// Why a graph would not wire up.
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum BuildError {
+    #[error("GRAPH.DUPLICATE_NODE: '{0}' is defined twice")]
+    DuplicateNode(String),
+    #[error("GRAPH.UNKNOWN_NODE: edge references '{0}', which is not a node")]
+    UnknownNode(String),
+    /// The load-bearing check: `from` emits nothing `to` accepts. This is what
+    /// keeps a `Target` from ever reaching a node that consumes `ApprovedOrder`.
+    #[error(
+        "GRAPH.TYPE_MISMATCH: edge '{from}' → '{to}' — '{from}' emits {from_outputs:?} \
+         but '{to}' accepts {to_inputs:?}; no Type in common"
+    )]
+    TypeMismatch {
+        from: String,
+        to: String,
+        from_outputs: Vec<String>,
+        to_inputs: Vec<String>,
+    },
+    #[error("GRAPH.CYCLE: the wiring is not acyclic ({0} node(s) could not be ordered)")]
+    Cycle(usize),
+}
+
+struct Spec {
+    id: String,
+    node: Box<dyn Node>,
+    ports: Ports,
+}
+
+/// Declaratively assemble nodes and the edges between them, then [`build`] a
+/// validated [`Graph`]. In the full system these specs are reconciled from the
+/// entity DB; here they are added in code.
+///
+/// [`build`]: GraphBuilder::build
+#[derive(Default)]
+pub struct GraphBuilder {
+    specs: Vec<Spec>,
+    edges: Vec<(String, String)>,
+}
+
+impl GraphBuilder {
+    pub fn new() -> Self {
+        GraphBuilder::default()
+    }
+
+    /// Add a node under a unique `id`.
+    pub fn node(mut self, id: impl Into<String>, node: impl Node + 'static) -> Self {
+        let ports = node.ports();
+        self.specs.push(Spec {
+            id: id.into(),
+            node: Box::new(node),
+            ports,
+        });
+        self
+    }
+
+    /// Declare that `to` depends on `from` (an edge `from → to`).
+    pub fn edge(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
+        self.edges.push((from.into(), to.into()));
+        self
+    }
+
+    /// Validate (types + acyclicity) and produce a runnable [`Graph`].
+    pub fn build(self) -> Result<Graph, BuildError> {
+        let n = self.specs.len();
+
+        // id -> index, rejecting duplicates.
+        let mut index = std::collections::HashMap::new();
+        for (i, s) in self.specs.iter().enumerate() {
+            if index.insert(s.id.clone(), i).is_some() {
+                return Err(BuildError::DuplicateNode(s.id.clone()));
+            }
+        }
+
+        // Resolve + dedupe edges; type-check each.
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut in_deg = vec![0usize; n];
+        let mut seen = std::collections::HashSet::new();
+        for (from, to) in &self.edges {
+            let fi = *index
+                .get(from)
+                .ok_or_else(|| BuildError::UnknownNode(from.clone()))?;
+            let ti = *index
+                .get(to)
+                .ok_or_else(|| BuildError::UnknownNode(to.clone()))?;
+            if !seen.insert((fi, ti)) {
+                continue; // a duplicate edge is a no-op, not a second dependency
+            }
+            // THE type check: some Type `from` emits must be a Type `to` accepts.
+            let fp = &self.specs[fi].ports;
+            let tp = &self.specs[ti].ports;
+            if !fp.outputs.iter().any(|m| tp.accepts(m)) {
+                return Err(BuildError::TypeMismatch {
+                    from: from.clone(),
+                    to: to.clone(),
+                    from_outputs: fp.outputs.clone(),
+                    to_inputs: tp.inputs.clone(),
+                });
+            }
+            adj[fi].push(ti);
+            in_deg[ti] += 1;
+        }
+
+        // Kahn's algorithm — topological order, or a cycle.
+        let mut queue: VecDeque<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+        let mut order = Vec::with_capacity(n);
+        let mut deg = in_deg.clone();
+        while let Some(u) = queue.pop_front() {
+            order.push(u);
+            for &v in &adj[u] {
+                deg[v] -= 1;
+                if deg[v] == 0 {
+                    queue.push_back(v);
+                }
+            }
+        }
+        if order.len() != n {
+            return Err(BuildError::Cycle(n - order.len()));
+        }
+
+        let ports: Vec<Ports> = self.specs.iter().map(|s| s.ports.clone()).collect();
+        let nodes: Vec<Box<dyn Node>> = self.specs.into_iter().map(|s| s.node).collect();
+        Ok(Graph {
+            nodes,
+            ports,
+            adj,
+            entries: (0..n).filter(|&i| in_deg[i] == 0).collect(),
+            order,
+        })
+    }
+}
+
+/// A validated, runnable dataflow graph.
+pub struct Graph {
+    nodes: Vec<Box<dyn Node>>,
+    ports: Vec<Ports>,
+    /// Out-neighbours by node index.
+    adj: Vec<Vec<usize>>,
+    /// Nodes with no inbound edge — where external Events enter.
+    entries: Vec<usize>,
+    /// Topological execution order.
+    order: Vec<usize>,
+}
+
+impl std::fmt::Debug for Graph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `dyn Node` is not Debug; summarise the structure instead.
+        f.debug_struct("Graph")
+            .field("nodes", &self.nodes.len())
+            .field("order", &self.order)
+            .finish()
+    }
+}
+
+impl Graph {
+    /// Push a batch of external Events in and return the **EventLog** — every
+    /// Event emitted by any node, in execution order.
+    ///
+    /// Each input is delivered to every entry node that accepts its measurement
+    /// (e.g. a `"pulse"` drives the sources); outputs then flow downstream along
+    /// the edges, each node running once its inputs are queued. Deterministic:
+    /// topological order + FIFO queues, no clock, no concurrency.
+    pub fn run(&mut self, inputs: Vec<Event>) -> Vec<Event> {
+        let n = self.nodes.len();
+        let mut queues: Vec<VecDeque<Event>> = vec![VecDeque::new(); n];
+
+        // Seed: external Events enter at the entry nodes that accept them.
+        for ev in inputs {
+            for &i in &self.entries {
+                if self.ports[i].accepts(&ev.measurement) {
+                    queues[i].push_back(ev.clone());
+                }
+            }
+        }
+
+        let mut log = Vec::new();
+        let order = self.order.clone();
+        for i in order {
+            // Drain everything queued for this node (populated by upstream nodes,
+            // which come earlier in topological order).
+            let batch: Vec<Event> = queues[i].drain(..).collect();
+            for ev in &batch {
+                let mut out = Vec::new();
+                self.nodes[i].handle(ev, &mut out);
+                for oev in out {
+                    // Route to every downstream node that accepts this Type.
+                    for &j in &self.adj[i] {
+                        if self.ports[j].accepts(&oev.measurement) {
+                            queues[j].push_back(oev.clone());
+                        }
+                    }
+                    log.push(oev);
+                }
+            }
+        }
+        log
+    }
+
+    /// The number of nodes in the graph.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the graph has no nodes.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataflow::event::Value;
+
+    // -- test nodes ------------------------------------------------------------
+
+    /// A source: on each `pulse`, emits `count` events of `out`, one per unit.
+    struct Source {
+        out: String,
+        count: i64,
+    }
+    impl Node for Source {
+        fn ports(&self) -> Ports {
+            Ports::new(&["pulse"], &[&self.out])
+        }
+        fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+            for k in 0..self.count {
+                out.push(Event::new(self.out.clone(), ev.ts + k).field("n", Value::Int(k)));
+            }
+        }
+    }
+
+    /// A function operator: maps `in_m` → `out_m`, scaling field `n` by 10.
+    struct Scale {
+        in_m: String,
+        out_m: String,
+    }
+    impl Node for Scale {
+        fn ports(&self) -> Ports {
+            Ports::new(&[&self.in_m], &[&self.out_m])
+        }
+        fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+            let n = ev.get_int("n").unwrap_or(0);
+            out.push(Event::new(self.out_m.clone(), ev.ts).field("n", Value::Int(n * 10)));
+        }
+    }
+
+    /// A node with declared ports but no output — a sink shape (used for wiring).
+    struct Sink {
+        in_m: String,
+    }
+    impl Node for Sink {
+        fn ports(&self) -> Ports {
+            Ports::new(&[&self.in_m], &[])
+        }
+        fn handle(&mut self, _ev: &Event, _out: &mut Vec<Event>) {}
+    }
+
+    fn src(out: &str, count: i64) -> Source {
+        Source {
+            out: out.into(),
+            count,
+        }
+    }
+    fn scale(i: &str, o: &str) -> Scale {
+        Scale {
+            in_m: i.into(),
+            out_m: o.into(),
+        }
+    }
+
+    // -- the kernel proof ------------------------------------------------------
+
+    #[test]
+    fn a_three_node_dag_streams_events_source_to_sink() {
+        let mut g = GraphBuilder::new()
+            .node("source", src("tick", 3))
+            .node("op", scale("tick", "scaled"))
+            .node(
+                "sink",
+                Sink {
+                    in_m: "scaled".into(),
+                },
+            )
+            .edge("source", "op")
+            .edge("op", "sink")
+            .build()
+            .unwrap();
+        assert_eq!(g.len(), 3);
+
+        // One pulse drives the source → 3 ticks → 3 scaled events.
+        let log = g.run(vec![Event::new("pulse", 100)]);
+        let scaled: Vec<i64> = log
+            .iter()
+            .filter(|e| e.measurement == "scaled")
+            .filter_map(|e| e.get_int("n"))
+            .collect();
+        assert_eq!(scaled, vec![0, 10, 20], "source→op produced scaled ticks");
+        // The log is the EventLog: 3 ticks + 3 scaled = 6 events.
+        assert_eq!(log.len(), 6);
+    }
+
+    #[test]
+    fn the_money_path_wires_when_types_line_up() {
+        // strategy emits Target → risk mints ApprovedOrder → broker consumes it.
+        let g = GraphBuilder::new()
+            .node("strategy", scale("bar", "target"))
+            .node("risk", scale("target", "approved_order"))
+            .node(
+                "broker",
+                Sink {
+                    in_m: "approved_order".into(),
+                },
+            )
+            .edge("strategy", "risk")
+            .edge("risk", "broker")
+            .build();
+        assert!(g.is_ok(), "the legal money path type-checks");
+    }
+
+    #[test]
+    fn a_strategy_cannot_wire_straight_to_a_broker() {
+        // The safety invariant, as a type rule: strategy emits `target`, broker
+        // accepts only `approved_order`, so the edge is rejected AT BUILD TIME.
+        let err = GraphBuilder::new()
+            .node("strategy", scale("bar", "target"))
+            .node(
+                "broker",
+                Sink {
+                    in_m: "approved_order".into(),
+                },
+            )
+            .edge("strategy", "broker")
+            .build()
+            .unwrap_err();
+        match err {
+            BuildError::TypeMismatch { from, to, .. } => {
+                assert_eq!((from.as_str(), to.as_str()), ("strategy", "broker"));
+            }
+            other => panic!("expected a type mismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cycle_is_rejected() {
+        let err = GraphBuilder::new()
+            .node("a", scale("y", "x"))
+            .node("b", scale("x", "y"))
+            .edge("a", "b")
+            .edge("b", "a")
+            .build()
+            .unwrap_err();
+        assert!(matches!(err, BuildError::Cycle(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn an_edge_to_an_unknown_node_is_rejected() {
+        let err = GraphBuilder::new()
+            .node("a", src("x", 1))
+            .edge("a", "ghost")
+            .build()
+            .unwrap_err();
+        assert_eq!(err, BuildError::UnknownNode("ghost".into()));
+    }
+
+    #[test]
+    fn a_duplicate_node_id_is_rejected() {
+        let err = GraphBuilder::new()
+            .node("a", src("x", 1))
+            .node("a", src("y", 1))
+            .build()
+            .unwrap_err();
+        assert_eq!(err, BuildError::DuplicateNode("a".into()));
+    }
+}

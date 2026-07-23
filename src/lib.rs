@@ -8,6 +8,7 @@ pub mod cli;
 pub mod config;
 pub mod core;
 pub mod data;
+pub mod dataflow;
 pub mod engine;
 pub mod observability;
 pub mod paths;
