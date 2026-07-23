@@ -261,12 +261,12 @@ enum PluginCmd {
         #[arg(long, value_name = "URL")]
         url: Option<String>,
     },
-    /// Edit a plugin's config in an interactive terminal form driven by its
-    /// schema (`quant plugin config <plugin>`). Talks to a running `quant server`,
-    /// which owns the config-override store — needs `QUANT_TOKEN` set.
+    /// Open the two-pane admin console: a left tree of plugins, users, and
+    /// groups; the selected item's form on the right. An optional plugin name
+    /// pre-selects it. Talks to a running `quant server`.
     Config {
-        /// The plugin name (as listed in the plugin registry).
-        plugin: String,
+        /// A plugin name to pre-select (optional; the console lists everything).
+        plugin: Option<String>,
         /// Server URL [default: local session, else http://127.0.0.1:8088].
         #[arg(long, value_name = "URL")]
         url: Option<String>,
@@ -844,7 +844,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Plugin { cmd } => match cmd {
             PluginCmd::List => tui_plugin::list(),
             PluginCmd::Get { plugin, url } => tui_plugin::show(&plugin, url.as_deref()).await,
-            PluginCmd::Config { plugin, url } => tui_plugin::run(&plugin, url.as_deref()).await,
+            PluginCmd::Config { plugin, url } => {
+                tui_plugin::run(plugin.as_deref(), url.as_deref()).await
+            }
         },
         Command::Login { username, url } => tui_plugin::login(&username, url.as_deref()).await,
         Command::Mcp => Err(Error::Other(anyhow::anyhow!(

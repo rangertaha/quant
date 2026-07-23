@@ -1,19 +1,22 @@
-//! `quant plugin config <plugin>` — an interactive terminal form to edit a
-//! plugin's config from its declared schema.
+//! `quant plugin config` — a two-pane terminal admin console: a left navigation
+//! tree of PLUGINS / USERS / GROUPS, and the selected item's form or detail on
+//! the right.
 //!
-//! The plugin registry declares each field's [`FieldKind`]; this renders one
-//! widget per kind — a text input (`String`), a textbox (`Text`), a number input
-//! (`Integer`/`Float`), a checkbox (`Boolean`), a dropdown (`Enum`), and a
-//! comma-separated list (`StringList`) — plus the `enabled` toggle. A `Secret`
-//! field is shown read-only here (secrets are edited separately; they never
-//! travel through the plaintext config path).
+//! **Plugins** open an editable form driven by the registry schema — one widget
+//! per [`FieldKind`] (text `String`, textbox `Text`, number `Integer`/`Float`,
+//! checkbox `Boolean`, dropdown `Enum`, comma list `StringList`) plus the
+//! `enabled` toggle and Cancel / SAVE buttons; a `Secret` field is shown
+//! read-only (secrets are edited separately, never through the plaintext config
+//! path). **Users** and **Groups** show a read detail (their editing is a
+//! follow-up stage).
 //!
-//! The form is a CLIENT of a running `quant serve`, which owns the embedded
-//! config-override database: it `GET`s the effective config (file defaults ⊕
-//! SurrealDB overrides) from `/plugins/{name}/override` on open and `PUT`s the
-//! override back on a valid save. So it needs `serve` running and `QUANT_TOKEN`
-//! set — the same as `quant tui`. The [`Screen`] guard restores the terminal on
-//! every exit path — quit, error, or panic.
+//! It is a CLIENT of a running `quant server`, which owns the embedded
+//! config-override database and the auth store: it `GET`s the effective config
+//! (file defaults ⊕ global ⊕ user overrides) from `/plugins/{name}/override` and
+//! `PUT`s it back on save, and reads `/users` + `/groups` for the tree. The
+//! endpoint + token are auto-discovered (see [`quant::paths::resolve_client`]),
+//! so it "just works" against a server running for this user. The [`Screen`]
+//! guard restores the terminal on every exit path — quit, error, or panic.
 
 use std::collections::BTreeMap;
 use std::io::{stdout, IsTerminal, Stdout, Write};
@@ -79,6 +82,52 @@ impl Client {
             )));
         }
         resp.json::<PluginConfig>().await.map_err(oops)
+    }
+
+    /// An authenticated GET returning the parsed JSON body, with the shared 401
+    /// hint. Used by the user/group admin panes.
+    async fn get_json(&self, path: &str) -> Result<Value> {
+        let mut req = self.http.get(format!("{}{path}", self.base));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await.map_err(oops)?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(Error::Other(anyhow::anyhow!(
+                "401 — no valid credential. A local server publishes one \
+                 automatically; otherwise set QUANT_TOKEN to the server's bearer token"
+            )));
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(Error::Other(anyhow::anyhow!(
+                "GET {path} failed: {status} {body}"
+            )));
+        }
+        resp.json::<Value>().await.map_err(oops)
+    }
+
+    /// The usernames known to the server, sorted.
+    async fn list_users(&self) -> Result<Vec<String>> {
+        let v = self.get_json("/users").await?;
+        Ok(string_list(&v, "users"))
+    }
+
+    /// The group names known to the server, sorted.
+    async fn list_groups(&self) -> Result<Vec<String>> {
+        let v = self.get_json("/groups").await?;
+        Ok(string_list(&v, "groups"))
+    }
+
+    /// One user's detail (groups, permissions, yubikeys).
+    async fn get_user(&self, name: &str) -> Result<Value> {
+        self.get_json(&format!("/users/{name}")).await
+    }
+
+    /// One group's granted permissions.
+    async fn get_group(&self, name: &str) -> Result<Value> {
+        self.get_json(&format!("/groups/{name}")).await
     }
 
     /// PUT `cfg` as the override for `name`. `Err(message)` is operator-facing
@@ -342,7 +391,6 @@ impl Row {
 /// The whole form: the enabled toggle plus one row per schema field.
 struct Form {
     name: String,
-    kind_label: String,
     enabled: bool,
     rows: Vec<Row>,
     /// Focus position: 0 is the `enabled` toggle, then the focusable rows in order.
@@ -412,7 +460,6 @@ impl Form {
 
         Form {
             name: desc.name.to_string(),
-            kind_label: format!("{:?}", desc.kind).to_lowercase(),
             enabled: cfg.plugin.enabled,
             rows,
             focus: 0,
@@ -505,87 +552,331 @@ impl Form {
     }
 }
 
-/// Run the interactive form for `name` against a running `serve` at `url`.
-///
-/// Fetches the effective config over HTTP, runs the form, and `PUT`s the override
-/// back on a valid save. Needs `serve` running and `QUANT_TOKEN` set.
-pub async fn run(name: &str, url: Option<&str>) -> Result<()> {
-    let Some(desc) = descriptor(name) else {
-        let known: Vec<&str> = registry().iter().map(|d| d.name).collect();
-        return Err(Error::Other(anyhow::anyhow!(
-            "PLUGIN.UNKNOWN: no plugin named '{name}' — known: {}",
-            known.join(", ")
-        )));
-    };
+/// Pull `key`'s array-of-strings out of a JSON object, sorted. Missing/mistyped
+/// yields an empty list — a server without multi-user auth simply lists nothing.
+fn string_list(v: &Value, key: &str) -> Vec<String> {
+    let mut out: Vec<String> = v
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// A selectable leaf in the left navigation tree.
+#[derive(Clone, PartialEq)]
+enum Node {
+    Plugin(String),
+    User(String),
+    Group(String),
+}
+
+/// The right-pane content loaded for the selected node.
+enum Pane {
+    /// An editable plugin config form.
+    Plugin { desc: PluginDescriptor, form: Form },
+    /// A user's detail (read view): groups, permissions, enrolled keys.
+    User(Value),
+    /// A group's granted permissions (read view).
+    Group(Value),
+    /// A load error or empty-state note.
+    Message(String),
+}
+
+/// The two-pane admin console: a left tree of plugins / users / groups, and the
+/// selected item's form or detail on the right.
+struct Console {
+    client: Client,
+    nodes: Vec<Node>,
+    n_plugins: usize,
+    n_users: usize,
+    sel: usize,
+    /// Focus is in the right pane (vs the left tree)?
+    in_pane: bool,
+    pane: Pane,
+    scroll: usize,
+    status: String,
+    /// Only a plugin form can be dirty; set while editing, cleared on save.
+    dirty: bool,
+    /// Esc on a dirty form warns once before discarding.
+    pending_cancel: bool,
+}
+
+impl Console {
+    /// The section a display index falls in, for the left-pane headers.
+    fn n_groups(&self) -> usize {
+        self.nodes.len() - self.n_plugins - self.n_users
+    }
+
+    /// (Re)load the right pane for the current selection. Synchronous over the
+    /// async client via `block_in_place`, like the save path.
+    fn load_pane(&mut self) {
+        self.scroll = 0;
+        self.dirty = false;
+        self.pending_cancel = false;
+        let Some(node) = self.nodes.get(self.sel).cloned() else {
+            self.pane = Pane::Message("nothing to configure".into());
+            return;
+        };
+        let client = &self.client;
+        let pane = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                match &node {
+                    Node::Plugin(name) => match descriptor(name) {
+                        Some(desc) => match client.get_override(name).await {
+                            Ok(cfg) => {
+                                let form = Form::build(&desc, &cfg);
+                                Ok(Pane::Plugin { desc, form })
+                            }
+                            Err(e) => Err(e.to_string()),
+                        },
+                        None => Err(format!("unknown plugin '{name}'")),
+                    },
+                    Node::User(name) => client
+                        .get_user(name)
+                        .await
+                        .map(Pane::User)
+                        .map_err(|e| e.to_string()),
+                    Node::Group(name) => client
+                        .get_group(name)
+                        .await
+                        .map(Pane::Group)
+                        .map_err(|e| e.to_string()),
+                }
+            })
+        });
+        self.pane = pane.unwrap_or_else(Pane::Message);
+    }
+
+    /// Move the tree selection by `delta`, clamped, then reload the pane.
+    fn move_sel(&mut self, delta: isize) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let last = self.nodes.len() - 1;
+        let next = (self.sel as isize + delta).clamp(0, last as isize) as usize;
+        if next != self.sel {
+            self.sel = next;
+            self.load_pane();
+        }
+    }
+
+    /// The number of focus stops in the right pane: a plugin form's fields plus
+    /// its two buttons (Cancel, Save); other panes have none.
+    fn pane_focus_count(&self) -> usize {
+        match &self.pane {
+            Pane::Plugin { form, .. } => form.focus_count() + 2,
+            _ => 0,
+        }
+    }
+
+    /// The current focus index within the right pane (a plugin form's focus).
+    fn focused_field(&self) -> usize {
+        match &self.pane {
+            Pane::Plugin { form, .. } => form.focus,
+            _ => 0,
+        }
+    }
+
+    /// The help text for the focused field, shown in the footer while editing.
+    fn focused_help(&self) -> Option<&str> {
+        if !self.in_pane {
+            return None;
+        }
+        let Pane::Plugin { form, .. } = &self.pane else {
+            return None;
+        };
+        if form.focus == 0 {
+            return Some("whether serve loads this plugin");
+        }
+        let rows = form.focus_rows();
+        form.focus
+            .checked_sub(1)
+            .and_then(|f| rows.get(f))
+            .and_then(|&i| form.rows.get(i))
+            .map(|r| r.help.as_str())
+    }
+}
+
+/// Open the two-pane admin console against a running server. `preselect` names a
+/// plugin to start on; otherwise it opens on the first plugin. Needs the server
+/// running (for the config store, and for the users/groups sections).
+pub async fn run(preselect: Option<&str>, url: Option<&str>) -> Result<()> {
+    if let Some(name) = preselect {
+        if descriptor(name).is_none() {
+            let known: Vec<&str> = registry().iter().map(|d| d.name).collect();
+            return Err(Error::Other(anyhow::anyhow!(
+                "PLUGIN.UNKNOWN: no plugin named '{name}' — known: {}",
+                known.join(", ")
+            )));
+        }
+    }
     if !stdout().is_terminal() {
         return Err(Error::Other(anyhow::anyhow!(
-            "plugin config needs an interactive terminal (stdout is not a TTY)"
+            "the config console needs an interactive terminal (stdout is not a TTY)"
         )));
     }
 
-    // Fetch the current effective config from serve BEFORE entering raw mode, so a
-    // connection/auth error prints normally instead of inside the alt-screen.
     let client = Client::resolve(url);
     let base = client.base.clone();
-    let cfg = client.get_override(name).await.map_err(|e| {
-        Error::Other(anyhow::anyhow!(
-            "{e} (is `quant server` running at {base}? start it, or pass --url / QUANT_TOKEN)"
-        ))
-    })?;
-    let mut form = Form::build(&desc, &cfg);
+
+    // Plugins come from the compiled-in registry (no server needed to list them);
+    // users and groups are fetched. A server without multi-user auth simply
+    // returns none for those, leaving the sections empty.
+    let mut plugins: Vec<String> = registry().iter().map(|d| d.name.to_string()).collect();
+    plugins.sort();
+    let users = client.list_users().await.unwrap_or_default();
+    let groups = client.list_groups().await.unwrap_or_default();
+
+    let mut nodes: Vec<Node> = Vec::new();
+    nodes.extend(plugins.iter().cloned().map(Node::Plugin));
+    nodes.extend(users.iter().cloned().map(Node::User));
+    nodes.extend(groups.iter().cloned().map(Node::Group));
+
+    let sel = preselect
+        .and_then(|p| nodes.iter().position(|n| n == &Node::Plugin(p.to_string())))
+        .unwrap_or(0);
+
+    let mut console = Console {
+        client,
+        nodes,
+        n_plugins: plugins.len(),
+        n_users: users.len(),
+        sel,
+        in_pane: false,
+        pane: Pane::Message("select an item".into()),
+        scroll: 0,
+        status: String::new(),
+        dirty: false,
+        pending_cancel: false,
+    };
 
     let mut screen = Screen::enter()?;
-    let mut dirty = false;
-    let mut pending_cancel = false;
+    // First paint needs the pane loaded; do it after the connection is known good
+    // (get failures surface as a Message pane, not a hard error, since the tree is
+    // still navigable). `base` is captured for the empty-state hint.
+    console.load_pane();
+    if console.nodes.is_empty() {
+        console.pane = Pane::Message(format!("no plugins, users, or groups (server: {base})"));
+    }
+
     loop {
-        render(&mut screen, &form)?;
+        render_console(&mut screen, &console)?;
         let Event::Key(k) = event::read().map_err(oops)? else {
             continue;
         };
         if k.kind == KeyEventKind::Release {
             continue;
         }
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        // Any key other than a second Esc clears a pending-cancel warning.
-        if k.code != KeyCode::Esc {
-            pending_cancel = false;
+        if console_key(&mut console, k) {
+            return Ok(());
         }
-        // Cancel (Esc or Ctrl-C) — the only way to leave with invalid input. A
-        // dirty form asks once so a stray Esc does not silently discard edits.
-        let is_cancel = k.code == KeyCode::Esc || (ctrl && k.code == KeyCode::Char('c'));
-        if is_cancel {
-            if !dirty || pending_cancel {
-                return Ok(());
-            }
-            pending_cancel = true;
-            form.status = "unsaved changes — press Esc again to discard, or Ctrl-S to save".into();
-            continue;
-        }
+    }
+}
+
+/// Handle one key. Returns `true` when the console should exit.
+fn console_key(c: &mut Console, k: crossterm::event::KeyEvent) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    if k.code != KeyCode::Esc {
+        c.pending_cancel = false;
+    }
+    if ctrl && k.code == KeyCode::Char('c') {
+        return true;
+    }
+
+    if !c.in_pane {
+        // --- left tree focused ---
         match k.code {
-            // Save. Validate locally; only a VALID form is PUT and closes the UI.
-            // An invalid form (or a server rejection) shows feedback and stays open.
-            KeyCode::Char('s') if ctrl => match form.validated(&desc) {
-                Err(msg) => form.status = msg,
-                Ok(cfg) => {
-                    // The interactive loop is sync; run the one async PUT on the
-                    // current multi-thread runtime without blocking the reactor.
-                    let result = tokio::task::block_in_place(|| {
-                        tokio::runtime::Handle::current().block_on(client.put_override(name, &cfg))
-                    });
-                    match result {
-                        Ok(()) => return Ok(()),
-                        Err(msg) => form.status = msg,
-                    }
+            KeyCode::Esc | KeyCode::Char('q') => return true,
+            KeyCode::Up => c.move_sel(-1),
+            KeyCode::Down => c.move_sel(1),
+            KeyCode::Enter | KeyCode::Tab | KeyCode::Right if c.pane_focus_count() > 0 => {
+                c.in_pane = true;
+                if let Pane::Plugin { form, .. } = &mut c.pane {
+                    form.focus = 0;
                 }
-            },
-            KeyCode::Up => form.focus = form.focus.saturating_sub(1),
-            KeyCode::Down | KeyCode::Tab => {
-                form.focus = (form.focus + 1).min(form.focus_count().saturating_sub(1))
             }
-            other => {
-                if handle_edit(&mut form, other) {
-                    dirty = true;
+            _ => {}
+        }
+        return false;
+    }
+
+    // --- right pane focused ---
+    // Leaving the pane: Esc/Left. A dirty plugin form warns once, then discards.
+    let leave = k.code == KeyCode::Esc || k.code == KeyCode::Left;
+    if leave {
+        if c.dirty && !c.pending_cancel {
+            c.pending_cancel = true;
+            c.status = "unsaved changes — Esc again to discard, or Ctrl-S to save".into();
+            return false;
+        }
+        if c.dirty {
+            c.load_pane(); // discard by reloading fresh from the server
+        }
+        c.in_pane = false;
+        c.status.clear();
+        return false;
+    }
+
+    let count = c.pane_focus_count();
+    let Pane::Plugin { desc, form } = &mut c.pane else {
+        // User/Group/Message panes are read-only in this stage.
+        return false;
+    };
+    let save_idx = count - 1;
+    let cancel_idx = count - 2;
+
+    // Ctrl-S saves from anywhere in the pane.
+    if ctrl && k.code == KeyCode::Char('s') {
+        save_plugin(c);
+        return false;
+    }
+    match k.code {
+        KeyCode::Up => form.focus = form.focus.saturating_sub(1),
+        KeyCode::Down | KeyCode::Tab => form.focus = (form.focus + 1).min(count - 1),
+        KeyCode::Enter | KeyCode::Char(' ') if form.focus == cancel_idx => {
+            // Cancel: discard edits, back to the tree.
+            c.load_pane();
+            c.in_pane = false;
+        }
+        KeyCode::Enter | KeyCode::Char(' ') if form.focus == save_idx => save_plugin(c),
+        other => {
+            // A field edit. desc is unused here but kept for future validation.
+            let _ = desc;
+            if form.focus < count - 2 && handle_edit(form, other) {
+                c.dirty = true;
+            }
+        }
+    }
+    false
+}
+
+/// Validate and PUT the focused plugin form. Stays in the console on success
+/// (status "saved"); shows the rejection and stays open otherwise.
+fn save_plugin(c: &mut Console) {
+    let Pane::Plugin { desc, form } = &mut c.pane else {
+        return;
+    };
+    let name = form.name.clone();
+    match form.validated(desc) {
+        Err(msg) => c.status = msg,
+        Ok(cfg) => {
+            let result = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(c.client.put_override(&name, &cfg))
+            });
+            match result {
+                Ok(()) => {
+                    c.dirty = false;
+                    c.pending_cancel = false;
+                    c.status = format!("saved {name}");
                 }
+                Err(msg) => c.status = msg,
             }
         }
     }
@@ -671,69 +962,197 @@ impl Form {
 
 // -- rendering ---------------------------------------------------------------
 
-fn render(screen: &mut Screen, form: &Form) -> Result<()> {
-    let out = &mut screen.out;
-    queue!(out, Clear(ClearType::All), cursor::MoveTo(0, 0)).map_err(oops)?;
+/// One line of right-pane content.
+struct PaneLine {
+    text: String,
+    /// The focus stop this line represents, for highlight + auto-scroll.
+    focus: Option<usize>,
+    /// Render dimmed (titles, help, non-focusable detail).
+    dim: bool,
+}
 
-    let title = format!(" plugin config · {} ({}) ", form.name, form.kind_label);
+impl PaneLine {
+    fn plain(text: impl Into<String>) -> Self {
+        PaneLine {
+            text: text.into(),
+            focus: None,
+            dim: false,
+        }
+    }
+    fn dim(text: impl Into<String>) -> Self {
+        PaneLine {
+            text: text.into(),
+            focus: None,
+            dim: true,
+        }
+    }
+    fn focusable(text: impl Into<String>, idx: usize) -> Self {
+        PaneLine {
+            text: text.into(),
+            focus: Some(idx),
+            dim: false,
+        }
+    }
+}
+
+/// Truncate `s` to `max` characters (char-based; fine for our ASCII-plus-box
+/// content) and print it at `(x, y)`.
+fn put(out: &mut Stdout, x: u16, y: u16, s: &str, max: usize) -> Result<()> {
+    let shown: String = s.chars().take(max).collect();
+    queue!(out, cursor::MoveTo(x, y), Print(shown)).map_err(oops)
+}
+
+/// Build the scrollable body lines for the current pane (everything above the
+/// fixed button row).
+fn pane_body(c: &Console) -> Vec<PaneLine> {
+    match &c.pane {
+        Pane::Plugin { desc, form } => {
+            let mut lines = vec![
+                PaneLine::dim(format!("{} ({})", form.name, kind_label(desc.kind))),
+                PaneLine::plain(String::new()),
+                PaneLine::focusable(
+                    format!("[{}] enabled", if form.enabled { 'x' } else { ' ' }),
+                    0,
+                ),
+            ];
+            let focus_of = form.focus_rows();
+            for (i, row) in form.rows.iter().enumerate() {
+                let idx = focus_of.iter().position(|&r| r == i).map(|p| p + 1);
+                let text = format!(
+                    "{:<16} {}{}",
+                    row.key,
+                    widget_str(row),
+                    if row.required { "  *required" } else { "" }
+                );
+                lines.push(match idx {
+                    Some(f) => PaneLine::focusable(text, f),
+                    None => PaneLine::dim(text), // secret rows: shown, not editable
+                });
+            }
+            lines
+        }
+        Pane::User(v) => {
+            let g = string_list(v, "groups").join(", ");
+            let p = string_list(v, "permissions").join(", ");
+            let y = string_list(v, "yubikeys");
+            let name = v.get("username").and_then(Value::as_str).unwrap_or("?");
+            let mut lines = vec![
+                PaneLine::dim(format!("user · {name}")),
+                PaneLine::plain(String::new()),
+                PaneLine::plain(format!("groups:       {g}")),
+                PaneLine::plain(format!(
+                    "permissions:  {}",
+                    if p.is_empty() { "(none)".into() } else { p }
+                )),
+            ];
+            if y.is_empty() {
+                lines.push(PaneLine::plain("yubikeys:     (none enrolled)"));
+            } else {
+                lines.push(PaneLine::plain("yubikeys:"));
+                for k in y {
+                    lines.push(PaneLine::plain(format!("  {k}")));
+                }
+            }
+            lines
+        }
+        Pane::Group(v) => {
+            let name = v.get("group").and_then(Value::as_str).unwrap_or("?");
+            let perms = string_list(v, "permissions");
+            let mut lines = vec![
+                PaneLine::dim(format!("group · {name}")),
+                PaneLine::plain(String::new()),
+            ];
+            if perms.is_empty() {
+                lines.push(PaneLine::plain("(no permissions granted)"));
+            } else {
+                lines.push(PaneLine::plain("permissions:"));
+                for p in perms {
+                    lines.push(PaneLine::plain(format!("  {p}")));
+                }
+            }
+            lines
+        }
+        Pane::Message(m) => vec![PaneLine::dim(m.clone())],
+    }
+}
+
+/// The two-pane admin console: a left tree, a right form/detail, buttons, status.
+fn render_console(screen: &mut Screen, c: &Console) -> Result<()> {
+    let out = &mut screen.out;
+    let (cols_u, rows_u) = crossterm::terminal::size().map_err(oops)?;
+    let (cols, rows) = (cols_u as usize, rows_u as usize);
+    queue!(out, Clear(ClearType::All)).map_err(oops)?;
+
+    if rows < 8 || cols < 40 {
+        put(out, 0, 0, "terminal too small — enlarge the window", cols)?;
+        out.flush().map_err(oops)?;
+        return Ok(());
+    }
+
+    // Title bar.
+    let title = " quant admin console ";
     queue!(
         out,
+        cursor::MoveTo(0, 0),
         SetForegroundColor(Color::Black),
         crossterm::style::SetBackgroundColor(Color::Cyan),
         Print(title),
         ResetColor,
-        Print(format!("   conf.d/{}.toml", form.name)),
-        cursor::MoveToNextLine(2),
     )
     .map_err(oops)?;
 
-    // The enabled toggle is focus 0.
-    render_line(
-        out,
-        form.focus == 0,
-        &format!("[{}] enabled", if form.enabled { 'x' } else { ' ' }),
-        "whether serve loads this plugin",
-    )?;
-    queue!(out, cursor::MoveToNextLine(1)).map_err(oops)?;
+    let left_w = (cols / 3).clamp(14, 26);
+    let div_x = left_w as u16;
+    let right_x = left_w as u16 + 2;
+    let right_w = cols.saturating_sub(right_x as usize + 1); // leave a scrollbar col
+    let body_top: u16 = 2;
+    let buttons_y = rows as u16 - 3;
+    let hints_y = rows as u16 - 2;
+    let status_y = rows as u16 - 1;
+    let body_h = (buttons_y - 1).saturating_sub(body_top) as usize; // rows for content
 
-    let focus_rows = form.focus_rows();
-    let focused_idx = form
-        .focus
-        .checked_sub(1)
-        .and_then(|f| focus_rows.get(f))
-        .copied();
-    for (i, row) in form.rows.iter().enumerate() {
-        let focused = Some(i) == focused_idx;
-        let label = format!(
-            "{:<16} {}{}",
-            row.key,
-            widget_str(row),
-            if row.required { "  *required" } else { "" }
-        );
-        render_line(out, focused, &label, &row.help)?;
+    // Vertical divider.
+    for y in body_top..status_y {
+        put(out, div_x, y, "│", 1)?;
     }
 
-    // Footer.
-    queue!(out, cursor::MoveToNextLine(2)).map_err(oops)?;
+    render_left(out, c, left_w, body_top, body_h)?;
+    render_right(out, c, right_x, right_w, body_top, body_h, buttons_y)?;
+
+    // Key hints, plus the focused field's help while editing.
+    let keys = if c.in_pane {
+        "↑/↓ move · type/space edit · ←/→ dropdown · Ctrl-S save · ←/Esc back"
+    } else {
+        "↑/↓ select · ↵/→ open · q/Esc quit"
+    };
+    let hints = match c.focused_help() {
+        Some(h) => format!("  {keys} · {h}"),
+        None => format!("  {keys}"),
+    };
     queue!(
         out,
+        cursor::MoveTo(0, hints_y),
         SetForegroundColor(Color::DarkGrey),
-        Print("  ↑/↓ move · type to edit · space toggle · ←/→ dropdown · Ctrl-S save · Esc quit"),
+        Print(hints.chars().take(cols).collect::<String>()),
         ResetColor,
-        cursor::MoveToNextLine(1),
     )
     .map_err(oops)?;
-    if !form.status.is_empty() {
-        let color = if form.status == "saved" {
+    if !c.status.is_empty() {
+        let color = if c.status.starts_with("saved") {
             Color::Green
         } else {
             Color::Yellow
         };
         queue!(
             out,
-            cursor::MoveToNextLine(1),
+            cursor::MoveTo(0, status_y),
             SetForegroundColor(color),
-            Print(format!("  {}", form.status)),
+            Print(
+                format!("  {}", c.status)
+                    .chars()
+                    .take(cols)
+                    .collect::<String>()
+            ),
             ResetColor,
         )
         .map_err(oops)?;
@@ -742,24 +1161,160 @@ fn render(screen: &mut Screen, form: &Form) -> Result<()> {
     Ok(())
 }
 
-/// One field/label line, highlighting the focused row and dimming the help.
-fn render_line(out: &mut Stdout, focused: bool, label: &str, help: &str) -> Result<()> {
-    let marker = if focused { "> " } else { "  " };
-    if focused {
-        queue!(out, SetAttribute(Attribute::Reverse)).map_err(oops)?;
+/// The left navigation tree: PLUGINS / USERS / GROUPS section headers and their
+/// items, with the selected leaf highlighted (brightly when the tree has focus).
+fn render_left(out: &mut Stdout, c: &Console, width: usize, top: u16, height: usize) -> Result<()> {
+    // Flatten to display rows, tracking which node each maps to.
+    let mut rows: Vec<(String, Option<usize>)> = Vec::new();
+    let push_section =
+        |label: &str, range: std::ops::Range<usize>, rows: &mut Vec<(String, Option<usize>)>| {
+            rows.push((label.to_string(), None));
+            for i in range {
+                let name = match &c.nodes[i] {
+                    Node::Plugin(n) | Node::User(n) | Node::Group(n) => n.clone(),
+                };
+                rows.push((format!("  {name}"), Some(i)));
+            }
+        };
+    push_section("PLUGINS", 0..c.n_plugins, &mut rows);
+    push_section("USERS", c.n_plugins..c.n_plugins + c.n_users, &mut rows);
+    push_section(
+        "GROUPS",
+        c.n_plugins + c.n_users..c.n_plugins + c.n_users + c.n_groups(),
+        &mut rows,
+    );
+
+    // Scroll so the selected row stays visible.
+    let sel_row = rows
+        .iter()
+        .position(|(_, n)| *n == Some(c.sel))
+        .unwrap_or(0);
+    let scroll = sel_row.saturating_sub(height.saturating_sub(1));
+
+    for (vy, (text, node)) in rows.iter().skip(scroll).take(height).enumerate() {
+        let y = top + vy as u16;
+        let selected = *node == Some(c.sel);
+        if node.is_none() {
+            queue!(
+                out,
+                cursor::MoveTo(0, y),
+                SetForegroundColor(Color::DarkGrey),
+                SetAttribute(Attribute::Bold)
+            )
+            .map_err(oops)?;
+            put(out, 0, y, text, width)?;
+            queue!(out, SetAttribute(Attribute::Reset), ResetColor).map_err(oops)?;
+        } else if selected {
+            // Bright reverse when the tree is focused; dim marker when the pane is.
+            if c.in_pane {
+                put(out, 0, y, &format!("› {}", text.trim_start()), width)?;
+            } else {
+                queue!(out, cursor::MoveTo(0, y), SetAttribute(Attribute::Reverse))
+                    .map_err(oops)?;
+                put(out, 0, y, &format!(" {text} "), width)?;
+                queue!(out, SetAttribute(Attribute::Reset)).map_err(oops)?;
+            }
+        } else {
+            put(out, 0, y, text, width)?;
+        }
     }
-    queue!(out, Print(format!("{marker}{label}"))).map_err(oops)?;
-    if focused {
-        queue!(out, SetAttribute(Attribute::Reset)).map_err(oops)?;
+    Ok(())
+}
+
+/// The right pane: the scrollable body (fields/detail) with a scrollbar, then the
+/// fixed Cancel / SAVE buttons for a plugin form.
+#[allow(clippy::too_many_arguments)]
+fn render_right(
+    out: &mut Stdout,
+    c: &Console,
+    x: u16,
+    width: usize,
+    top: u16,
+    height: usize,
+    buttons_y: u16,
+) -> Result<()> {
+    let lines = pane_body(c);
+
+    // Auto-scroll so the focused field is visible (buttons live in the fixed
+    // footer, so only field focus drives the body scroll).
+    let focus_line = if c.in_pane {
+        lines
+            .iter()
+            .position(|l| l.focus == Some(c.focused_field()))
+    } else {
+        None
+    };
+    let max_scroll = lines.len().saturating_sub(height);
+    let scroll = focus_line
+        .map(|f| f.saturating_sub(height.saturating_sub(1)))
+        .unwrap_or(0)
+        .min(max_scroll);
+
+    for (vy, line) in lines.iter().skip(scroll).take(height).enumerate() {
+        let y = top + vy as u16;
+        let focused = c.in_pane && line.focus.is_some() && line.focus == Some(c.focused_field());
+        if focused {
+            queue!(out, cursor::MoveTo(x, y), SetAttribute(Attribute::Reverse)).map_err(oops)?;
+            put(out, x, y, &format!(" {} ", line.text), width)?;
+            queue!(out, SetAttribute(Attribute::Reset)).map_err(oops)?;
+        } else if line.dim {
+            queue!(
+                out,
+                cursor::MoveTo(x, y),
+                SetForegroundColor(Color::DarkGrey)
+            )
+            .map_err(oops)?;
+            put(out, x, y, &line.text, width)?;
+            queue!(out, ResetColor).map_err(oops)?;
+        } else {
+            put(out, x, y, &line.text, width)?;
+        }
     }
-    queue!(
-        out,
-        SetForegroundColor(Color::DarkGrey),
-        Print(format!("   — {help}")),
-        ResetColor,
-        cursor::MoveToNextLine(1),
-    )
-    .map_err(oops)?;
+
+    // Scrollbar in the far-right column when the body overflows.
+    if lines.len() > height {
+        let bar_x = x + width as u16 + 1;
+        let thumb = top as usize + scroll * height / lines.len().max(1);
+        for vy in 0..height {
+            let yy = top + vy as u16;
+            let ch = if yy as usize == thumb { "█" } else { "░" };
+            queue!(
+                out,
+                cursor::MoveTo(bar_x, yy),
+                SetForegroundColor(Color::DarkGrey),
+                Print(ch),
+                ResetColor
+            )
+            .map_err(oops)?;
+        }
+    }
+
+    // Buttons (plugin panes only), fixed at the bottom of the right pane.
+    if let Pane::Plugin { .. } = &c.pane {
+        let count = c.pane_focus_count();
+        let cancel_focused = c.in_pane && c.focused_field() == count - 2;
+        let save_focused = c.in_pane && c.focused_field() == count - 1;
+        queue!(out, cursor::MoveTo(x, buttons_y)).map_err(oops)?;
+        render_button(out, "  Cancel  ", cancel_focused)?;
+        queue!(out, Print("   ")).map_err(oops)?;
+        render_button(out, "   SAVE   ", save_focused)?;
+    }
+    Ok(())
+}
+
+fn render_button(out: &mut Stdout, label: &str, focused: bool) -> Result<()> {
+    if focused {
+        queue!(
+            out,
+            SetForegroundColor(Color::Black),
+            crossterm::style::SetBackgroundColor(Color::Cyan),
+            Print(format!("[{label}]")),
+            ResetColor,
+        )
+        .map_err(oops)?;
+    } else {
+        queue!(out, Print(format!("[{label}]"))).map_err(oops)?;
+    }
     Ok(())
 }
 
@@ -809,6 +1364,16 @@ fn oops(e: impl std::fmt::Display) -> Error {
 mod tests {
     use super::*;
 
+    #[test]
+    fn string_list_extracts_sorts_and_tolerates_missing() {
+        let v = serde_json::json!({ "users": ["carol", "alice", "bob"] });
+        assert_eq!(string_list(&v, "users"), vec!["alice", "bob", "carol"]);
+        // A missing or mistyped key yields an empty list (a server without
+        // multi-user auth simply lists nothing).
+        assert!(string_list(&v, "groups").is_empty());
+        assert!(string_list(&serde_json::json!({ "users": 3 }), "users").is_empty());
+    }
+
     /// Pick a plugin that has a rich field mix for the form tests.
     fn some_plugin() -> PluginDescriptor {
         // The registry always has at least one broker with typed fields.
@@ -846,7 +1411,6 @@ mod tests {
         // A synthetic form with one integer field exercises the parse path.
         let form = Form {
             name: "x".into(),
-            kind_label: "broker".into(),
             enabled: true,
             rows: vec![Row {
                 key: "n".into(),
@@ -879,7 +1443,6 @@ mod tests {
     fn to_config_omits_blank_text_and_joins_lists() {
         let form = Form {
             name: "x".into(),
-            kind_label: "broker".into(),
             enabled: false,
             rows: vec![
                 Row {
