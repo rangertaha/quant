@@ -156,6 +156,19 @@ fn surreal_err(e: surrealdb::Error) -> Error {
     Error::Other(anyhow::anyhow!("entity store: {e}"))
 }
 
+/// The bare record key of an entity id — `entity:<uuid>` → `<uuid>`. Tolerant of
+/// an already-bare key so callers can pass either form.
+fn key_of(id: &str) -> &str {
+    id.strip_prefix("entity:").unwrap_or(id)
+}
+
+/// The `entity` [`RecordId`](surrealdb::RecordId) for an id, to bind as a query
+/// parameter. Built as a bound value rather than interpolated: `RELATE`'s parser
+/// treats a bare `type::thing(...)` as ambiguous, and binding is injection-safe.
+fn thing(id: &str) -> surrealdb::RecordId {
+    surrealdb::RecordId::from_table_key(ENTITY_TABLE, key_of(id))
+}
+
 /// Reject a type or property key that is not a safe identifier. Names become part
 /// of record ids and edge names, so — like the config store's `check_name` — an
 /// unsafe name must never be written where a stricter read path would then reject
@@ -281,7 +294,7 @@ impl EntityStore {
 
     /// One entity by its full record id (`entity:<uuid>`).
     pub async fn get_entity(&self, id: &str) -> Result<Option<Entity>> {
-        let key = id.strip_prefix("entity:").unwrap_or(id);
+        let key = key_of(id);
         let row: Option<EntityRow> = self
             .db
             .select((ENTITY_TABLE, key))
@@ -302,7 +315,7 @@ impl EntityStore {
             .ok_or_else(|| Error::Other(anyhow::anyhow!("ENTITY.NOT_FOUND: {id}")))?;
         let def = self.require_type(&existing.type_name).await?;
         self.validate_props(&def, &props).await?;
-        let key = id.strip_prefix("entity:").unwrap_or(id);
+        let key = key_of(id);
         let updated: Option<EntityRow> = self
             .db
             .upsert((ENTITY_TABLE, key))
@@ -319,7 +332,7 @@ impl EntityStore {
 
     /// Delete an entity by record id.
     pub async fn delete_entity(&self, id: &str) -> Result<()> {
-        let key = id.strip_prefix("entity:").unwrap_or(id);
+        let key = key_of(id);
         let _: Option<EntityRow> = self
             .db
             .delete((ENTITY_TABLE, key))
@@ -333,7 +346,108 @@ impl EntityStore {
         Ok(self.list_entities(type_name).await?.len())
     }
 
+    // -- relationships (graph edges) ------------------------------------------
+
+    /// Create a relationship edge `from -[edge]-> to`, validated against the FROM
+    /// entity type's [`RelationDef`]: the edge must be declared, the target entity
+    /// must exist and be of the declared `target_type`, and a `One` cardinality
+    /// permits at most one edge of that name. Idempotent — relating an already
+    /// related pair is a no-op, not a duplicate edge.
+    pub async fn relate(&self, from_id: &str, edge: &str, to_id: &str) -> Result<()> {
+        check_ident("relation edge", edge)?;
+        let from = self.require_entity(from_id).await?;
+        let def = self.require_type(&from.type_name).await?;
+        let rel = def
+            .relations
+            .iter()
+            .find(|r| r.edge == edge)
+            .ok_or_else(|| {
+                Error::Other(anyhow::anyhow!(
+                    "ENTITY.UNKNOWN_RELATION: type '{}' declares no edge '{edge}'",
+                    from.type_name
+                ))
+            })?;
+
+        let to = self.require_entity(to_id).await?;
+        if to.type_name != rel.target_type {
+            return Err(Error::Other(anyhow::anyhow!(
+                "ENTITY.BAD_RELATION_TARGET: edge '{edge}' points to '{}', but {to_id} is '{}'",
+                rel.target_type,
+                to.type_name
+            )));
+        }
+
+        // Idempotent, and enforce `One` against a DIFFERENT existing target.
+        let existing = self.related_ids(from_id, edge).await?;
+        if existing.iter().any(|id| id == &to.id) {
+            return Ok(());
+        }
+        if rel.cardinality == Cardinality::One && !existing.is_empty() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "ENTITY.CARDINALITY: edge '{edge}' is one-to-one and already set; \
+                 unrelate the existing target first"
+            )));
+        }
+
+        // The edge name is a validated identifier, so interpolating it as the
+        // RELATE edge table is injection-safe; the ids bind as record params.
+        let q = format!("RELATE $from->{edge}->$to");
+        self.db
+            .query(q)
+            .bind(("from", thing(from_id)))
+            .bind(("to", thing(to_id)))
+            .await
+            .map_err(surreal_err)?;
+        Ok(())
+    }
+
+    /// The entities reachable from `from_id` along `edge`.
+    pub async fn list_related(&self, from_id: &str, edge: &str) -> Result<Vec<Entity>> {
+        check_ident("relation edge", edge)?;
+        let ids = self.related_ids(from_id, edge).await?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(e) = self.get_entity(&id).await? {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remove the `from -[edge]-> to` edge. A no-op if it does not exist.
+    pub async fn unrelate(&self, from_id: &str, edge: &str, to_id: &str) -> Result<()> {
+        check_ident("relation edge", edge)?;
+        let q = format!("DELETE {edge} WHERE in = $from AND out = $to");
+        self.db
+            .query(q)
+            .bind(("from", thing(from_id)))
+            .bind(("to", thing(to_id)))
+            .await
+            .map_err(surreal_err)?;
+        Ok(())
+    }
+
+    /// The `out` record ids of every `edge` from `from_id`, as `entity:<uuid>`
+    /// strings. A non-existent edge table reads as empty.
+    async fn related_ids(&self, from_id: &str, edge: &str) -> Result<Vec<String>> {
+        let q = format!("SELECT VALUE out FROM {edge} WHERE in = $from");
+        let mut res = self
+            .db
+            .query(q)
+            .bind(("from", thing(from_id)))
+            .await
+            .map_err(surreal_err)?;
+        let ids: Vec<surrealdb::RecordId> = res.take(0).map_err(surreal_err)?;
+        Ok(ids.into_iter().map(|r| r.to_string()).collect())
+    }
+
     // -- validation -----------------------------------------------------------
+
+    async fn require_entity(&self, id: &str) -> Result<Entity> {
+        self.get_entity(id)
+            .await?
+            .ok_or_else(|| Error::Other(anyhow::anyhow!("ENTITY.NOT_FOUND: {id}")))
+    }
 
     async fn require_type(&self, name: &str) -> Result<TypeDef> {
         self.get_type(name).await?.ok_or_else(|| {
@@ -604,6 +718,119 @@ mod tests {
         s.delete_entity(&e.id).await.unwrap();
         assert!(s.get_entity(&e.id).await.unwrap().is_none());
         assert_eq!(s.count_entities("Trader").await.unwrap(), 0);
+    }
+
+    /// A Group type with two relations to `Trader`: `employs` (Many) and
+    /// `led_by` (One).
+    fn fund_type() -> TypeDef {
+        TypeDef {
+            name: "Fund".into(),
+            kind: EntityKind::Group,
+            properties: vec![],
+            relations: vec![
+                RelationDef {
+                    edge: "employs".into(),
+                    target_type: "Trader".into(),
+                    cardinality: Cardinality::Many,
+                },
+                RelationDef {
+                    edge: "led_by".into(),
+                    target_type: "Trader".into(),
+                    cardinality: Cardinality::One,
+                },
+            ],
+        }
+    }
+
+    async fn fund_with_two_traders() -> (EntityStore, String, String, String) {
+        let s = store().await;
+        s.define_type(&person_type()).await.unwrap();
+        s.define_type(&fund_type()).await.unwrap();
+        let fund = s.create_entity("Fund", BTreeMap::new()).await.unwrap();
+        let ada = s
+            .create_entity("Trader", BTreeMap::from([("name".into(), json!("Ada"))]))
+            .await
+            .unwrap();
+        let bob = s
+            .create_entity("Trader", BTreeMap::from([("name".into(), json!("Bob"))]))
+            .await
+            .unwrap();
+        (s, fund.id, ada.id, bob.id)
+    }
+
+    #[tokio::test]
+    async fn a_many_edge_relates_lists_and_unrelates() {
+        let (s, fund, ada, bob) = fund_with_two_traders().await;
+
+        s.relate(&fund, "employs", &ada).await.unwrap();
+        s.relate(&fund, "employs", &bob).await.unwrap();
+        let mut names: Vec<String> = s
+            .list_related(&fund, "employs")
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.props["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["Ada", "Bob"]);
+
+        // Relating the same pair again is idempotent — still two, not three.
+        s.relate(&fund, "employs", &ada).await.unwrap();
+        assert_eq!(s.list_related(&fund, "employs").await.unwrap().len(), 2);
+
+        s.unrelate(&fund, "employs", &ada).await.unwrap();
+        let left = s.list_related(&fund, "employs").await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].props["name"], json!("Bob"));
+    }
+
+    #[tokio::test]
+    async fn a_one_edge_rejects_a_second_target() {
+        let (s, fund, ada, bob) = fund_with_two_traders().await;
+        s.relate(&fund, "led_by", &ada).await.unwrap();
+        // A One edge is already set → a different target is refused...
+        let err = s.relate(&fund, "led_by", &bob).await.unwrap_err();
+        assert!(err.to_string().contains("ENTITY.CARDINALITY"), "{err}");
+        // ...but re-relating the SAME lead is still idempotent.
+        s.relate(&fund, "led_by", &ada).await.unwrap();
+        // And after unrelating, a new lead can be set.
+        s.unrelate(&fund, "led_by", &ada).await.unwrap();
+        s.relate(&fund, "led_by", &bob).await.unwrap();
+        assert_eq!(s.list_related(&fund, "led_by").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn relating_an_undeclared_edge_is_refused() {
+        let (s, fund, ada, _bob) = fund_with_two_traders().await;
+        let err = s.relate(&fund, "sponsors", &ada).await.unwrap_err();
+        assert!(err.to_string().contains("ENTITY.UNKNOWN_RELATION"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn relating_a_wrong_typed_target_is_refused() {
+        let (s, fund, _ada, _bob) = fund_with_two_traders().await;
+        // A Fund employs Traders, not other Funds.
+        let other = s.create_entity("Fund", BTreeMap::new()).await.unwrap();
+        let err = s.relate(&fund, "employs", &other.id).await.unwrap_err();
+        assert!(
+            err.to_string().contains("ENTITY.BAD_RELATION_TARGET"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relating_a_missing_entity_is_refused() {
+        let (s, fund, ada, _bob) = fund_with_two_traders().await;
+        let err = s
+            .relate(&fund, "employs", "entity:missing")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ENTITY.NOT_FOUND"), "{err}");
+        let err = s
+            .relate("entity:missing", "employs", &ada)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ENTITY.NOT_FOUND"), "{err}");
     }
 
     #[tokio::test]
