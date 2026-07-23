@@ -78,6 +78,7 @@ quant panic                          # kill + flatten
 
 # data / backfills
 quant backfill BTC-USD --tf 1h --from 2020-01-01   # the operation
+quant data fill --bot strategies/btc_sma.rhai --from 2024-01-01  # what a bot needs (symbol+tf from its config)
 quant backfill status                              # what exists, with gaps
 quant backfill verify                              # duplicates, gaps, bad OHLC
 quant backfill gaps BTC-USD

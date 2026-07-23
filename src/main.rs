@@ -426,16 +426,23 @@ enum Backfill {
     /// Fetch candles for an instrument, filling only what is missing.
     #[command(
         name = "run",
-        visible_alias = "fetch",
+        visible_aliases = ["fetch", "fill"],
         after_help = "EXAMPLE:\n\
         \x20 quant data run BTC-USD --from 2023-01-01 --to 2024-01-01\n\
-        \x20 quant data run BTC-USD --venue kraken --from 2024-01-01"
+        \x20 quant data run BTC-USD --venue kraken --from 2024-01-01\n\
+        \x20 quant data fill --bot strategies/btc_sma.rhai --from 2024-01-01"
     )]
     Run {
+        /// Instrument to fetch. Omit when `--bot` supplies it from the script.
         #[arg(value_name = "SYMBOL", help = SYMBOL_HELP)]
-        symbol: String,
-        #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
-        tf: String,
+        symbol: Option<String>,
+        /// Download exactly what this bot needs: its `instrument` and `timeframe`
+        /// come from the script's `config()`, so the historical data matches what
+        /// it will trade. `--tf`/SYMBOL override the script if also given.
+        #[arg(long, value_name = "FILE")]
+        bot: Option<PathBuf>,
+        #[arg(long, value_name = "TF", help = TF_HELP)]
+        tf: Option<String>,
         /// Candle source: coinbase | kraken | binance | massive.
         #[arg(long, default_value = "coinbase", value_name = "VENUE")]
         venue: String,
@@ -829,11 +836,28 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Data { what } => match what {
             Backfill::Run {
                 symbol,
+                bot,
                 tf,
                 venue,
                 from,
                 to,
-            } => backfill(&catalog, &symbol, &tf, &venue, &from, to.as_deref()).await,
+            } => {
+                // Resolve the instrument + timeframe, letting a bot's config supply
+                // them so `data fill --bot foo.rhai` downloads exactly what foo
+                // trades. Explicit SYMBOL / --tf still win over the script.
+                let (bot_symbol, bot_tf) = match &bot {
+                    Some(path) => {
+                        let src = std::fs::read_to_string(path)?;
+                        let cfg = quant::script::RhaiBot::compile("bot", &src)?
+                            .config()
+                            .clone();
+                        (Some(cfg.instrument), Some(cfg.timeframe))
+                    }
+                    None => (None, None),
+                };
+                let (symbol, tf) = resolve_fill_target(symbol, tf, bot_symbol, bot_tf)?;
+                backfill(&catalog, &symbol, &tf, &venue, &from, to.as_deref()).await
+            }
             Backfill::Status => status(&catalog).await,
             Backfill::Verify => verify(&catalog).await,
             Backfill::Bars {
@@ -2234,6 +2258,26 @@ fn wire_bot_signals(
     graph.validate()
 }
 
+/// Resolve the (instrument, timeframe) a backfill targets, letting a bot's
+/// config supply what the CLI omits so `data fill --bot foo.rhai` fetches exactly
+/// what `foo` trades. An explicit SYMBOL / `--tf` still wins over the script; the
+/// timeframe defaults to `1h` when neither the CLI nor a bot names one. Errors if
+/// no instrument can be determined at all.
+fn resolve_fill_target(
+    symbol: Option<String>,
+    tf: Option<String>,
+    bot_symbol: Option<String>,
+    bot_tf: Option<String>,
+) -> Result<(String, String)> {
+    let symbol = symbol.or(bot_symbol).ok_or_else(|| {
+        quant::core::Error::Other(anyhow::anyhow!(
+            "no instrument: pass a SYMBOL or --bot <script> whose config names one"
+        ))
+    })?;
+    let tf = tf.or(bot_tf).unwrap_or_else(|| "1h".to_string());
+    Ok((symbol, tf))
+}
+
 async fn backfill(
     catalog: &Catalog,
     symbol: &str,
@@ -2402,6 +2446,33 @@ mod tests {
     use quant::core::signal::SignalName;
     use quant::core::SignalSpec;
     use quant::server::supervisor::Supervisor;
+
+    /// `data fill` resolves the instrument/timeframe from the CLI first, then a
+    /// bot's config, then the `1h` default — and errors when nothing names one.
+    #[test]
+    fn fill_target_resolves_cli_over_bot_over_default() {
+        // Explicit SYMBOL + --tf win over the bot's config.
+        let (s, tf) = resolve_fill_target(
+            Some("BTC-USD".into()),
+            Some("5m".into()),
+            Some("ETH-USD".into()),
+            Some("1h".into()),
+        )
+        .unwrap();
+        assert_eq!((s.as_str(), tf.as_str()), ("BTC-USD", "5m"));
+
+        // Bot supplies both when the CLI omits them.
+        let (s, tf) =
+            resolve_fill_target(None, None, Some("ETH-USD".into()), Some("15m".into())).unwrap();
+        assert_eq!((s.as_str(), tf.as_str()), ("ETH-USD", "15m"));
+
+        // Timeframe falls back to 1h when neither CLI nor bot names one.
+        let (_, tf) = resolve_fill_target(Some("BTC-USD".into()), None, None, None).unwrap();
+        assert_eq!(tf, "1h");
+
+        // No instrument anywhere is an error, not a silent empty symbol.
+        assert!(resolve_fill_target(None, Some("1h".into()), None, None).is_err());
+    }
 
     /// Regression: a CONFIGURED cloud backend that cannot build must ERROR, not
     /// silently fall back to the local data dir — otherwise the CLI writes to a
