@@ -147,17 +147,40 @@ impl FieldSpec {
     }
 }
 
-/// A plugin and its declared config schema.
+/// A plugin and its declared config schema. A plugin may fill several roles —
+/// a venue is typically both a `DataSource` (ingress) and a `Broker` (egress),
+/// sharing one credential config — so `kinds` is a list, the first being primary.
 #[derive(Debug, Clone)]
 pub struct PluginDescriptor {
     pub name: &'static str,
-    pub kind: PluginKind,
+    pub kinds: &'static [PluginKind],
     pub fields: Vec<FieldSpec>,
 }
 
 impl PluginDescriptor {
     fn field(&self, key: &str) -> Option<&FieldSpec> {
         self.fields.iter().find(|f| f.key == key)
+    }
+
+    /// The primary (first-declared) kind — used where a single label is needed.
+    pub fn primary_kind(&self) -> PluginKind {
+        self.kinds
+            .first()
+            .copied()
+            .unwrap_or(PluginKind::DataSource)
+    }
+
+    /// The distinct data-flow directions this plugin spans (a data-source+broker
+    /// venue spans both `ingress` and `egress`).
+    pub fn directions(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        for k in self.kinds {
+            let d = k.direction();
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+        out
     }
 }
 
@@ -385,7 +408,8 @@ pub fn descriptor_json(
 
     json!({
         "name": desc.name,
-        "kind": desc.kind.as_str(),
+        "kind": desc.primary_kind().as_str(),
+        "kinds": desc.kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
         "enabled": cfg.plugin.enabled,
         "fields": fields,
     })
@@ -426,7 +450,7 @@ pub fn registry() -> Vec<PluginDescriptor> {
     vec![
         PluginDescriptor {
             name: "coinbase",
-            kind: PluginKind::DataSource,
+            kinds: &[PluginKind::DataSource, PluginKind::Broker],
             fields: vec![
                 FieldSpec {
                     key: "base_url",
@@ -467,7 +491,7 @@ pub fn registry() -> Vec<PluginDescriptor> {
         },
         PluginDescriptor {
             name: "kraken",
-            kind: PluginKind::DataSource,
+            kinds: &[PluginKind::DataSource],
             fields: vec![
                 FieldSpec {
                     key: "base_url",
@@ -494,7 +518,7 @@ pub fn registry() -> Vec<PluginDescriptor> {
         },
         PluginDescriptor {
             name: "binance",
-            kind: PluginKind::DataSource,
+            kinds: &[PluginKind::DataSource],
             fields: vec![
                 FieldSpec {
                     key: "base_url",
@@ -528,7 +552,7 @@ pub fn registry() -> Vec<PluginDescriptor> {
         },
         PluginDescriptor {
             name: "polymarket",
-            kind: PluginKind::DataSource,
+            kinds: &[PluginKind::DataSource, PluginKind::Broker],
             fields: vec![
                 FieldSpec {
                     key: "base_url",
@@ -569,7 +593,7 @@ pub fn registry() -> Vec<PluginDescriptor> {
         },
         PluginDescriptor {
             name: "kalshi",
-            kind: PluginKind::DataSource,
+            kinds: &[PluginKind::DataSource],
             fields: vec![
                 FieldSpec {
                     key: "base_url",
@@ -596,7 +620,7 @@ pub fn registry() -> Vec<PluginDescriptor> {
         },
         PluginDescriptor {
             name: "massive",
-            kind: PluginKind::DataSource,
+            kinds: &[PluginKind::DataSource],
             fields: vec![
                 FieldSpec {
                     key: "base_url",
@@ -616,7 +640,7 @@ pub fn registry() -> Vec<PluginDescriptor> {
         },
         PluginDescriptor {
             name: "news",
-            kind: PluginKind::News,
+            kinds: &[PluginKind::News],
             fields: vec![
                 FieldSpec {
                     key: "feeds",
@@ -636,7 +660,7 @@ pub fn registry() -> Vec<PluginDescriptor> {
         },
         PluginDescriptor {
             name: "webhook",
-            kind: PluginKind::Notifier,
+            kinds: &[PluginKind::Notifier],
             fields: vec![
                 FieldSpec {
                     key: "url",
@@ -663,7 +687,7 @@ pub fn registry() -> Vec<PluginDescriptor> {
         },
         PluginDescriptor {
             name: "influxdb",
-            kind: PluginKind::Telemetry,
+            kinds: &[PluginKind::Telemetry],
             fields: vec![
                 FieldSpec {
                     key: "enabled",

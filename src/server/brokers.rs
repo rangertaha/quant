@@ -92,7 +92,8 @@ pub fn enumerate(
     let mut out = vec![BrokerView::paper_default()];
 
     for desc in registry() {
-        let is_broker = desc.kind == PluginKind::Broker || LIVE_BROKER_PLUGINS.contains(&desc.name);
+        let is_broker =
+            desc.kinds.contains(&PluginKind::Broker) || LIVE_BROKER_PLUGINS.contains(&desc.name);
         if !is_broker {
             continue;
         }

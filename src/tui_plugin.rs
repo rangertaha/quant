@@ -172,9 +172,23 @@ impl Client {
     }
 }
 
-/// The plugin's kind as a lowercase label (`broker`, `notifier`, …).
-fn kind_label(kind: quant::server::plugins::PluginKind) -> String {
-    format!("{kind:?}").to_lowercase()
+/// A short kind label for the `plugin list` TYPE column: `data_source` collapses
+/// to `DS`; the rest use their spaced name (`signal source`, `telemetry`, …).
+fn kind_short(kind: quant::server::plugins::PluginKind) -> String {
+    use quant::server::plugins::PluginKind;
+    match kind {
+        PluginKind::DataSource => "DS".to_string(),
+        other => other.as_str().replace('_', " "),
+    }
+}
+
+/// A plugin's kinds joined for display (`DS, broker` for a venue).
+fn kinds_label(desc: &PluginDescriptor) -> String {
+    desc.kinds
+        .iter()
+        .map(|k| kind_short(*k))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `quant plugin list` — every plugin in the registry, grouped by data-flow
@@ -188,10 +202,10 @@ fn kind_label(kind: quant::server::plugins::PluginKind) -> String {
 pub async fn list(url: Option<&str>) -> Result<()> {
     let mut plugins = registry();
     plugins.sort_by(|a, b| {
-        a.kind
+        a.primary_kind()
             .direction()
-            .cmp(b.kind.direction())
-            .then(a.kind.as_str().cmp(b.kind.as_str()))
+            .cmp(b.primary_kind().direction())
+            .then(a.primary_kind().as_str().cmp(b.primary_kind().as_str()))
             .then(a.name.cmp(b.name))
     });
 
@@ -208,29 +222,48 @@ pub async fn list(url: Option<&str>) -> Result<()> {
             .and_then(|p| p.get("enabled").and_then(Value::as_bool))
     };
 
-    // Column widths sized to the data.
+    // A plugin's TYPE is its kinds joined (a venue is "DS, broker"); DIRECTION is
+    // its distinct data-flow directions.
+    let type_of = |d: &PluginDescriptor| {
+        d.kinds
+            .iter()
+            .map(|k| kind_short(*k))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let dir_of = |d: &PluginDescriptor| d.directions().join(", ");
+
+    // Column widths sized to the data (character counts, not bytes).
+    let chars = |s: &str| s.chars().count();
     let name_w = plugins
         .iter()
-        .map(|d| d.name.len())
+        .map(|d| chars(d.name))
         .max()
         .unwrap_or(6)
         .max(6);
-    let kind_w = plugins
+    let type_w = plugins
         .iter()
-        .map(|d| d.kind.as_str().replace('_', " ").len())
+        .map(|d| chars(&type_of(d)))
         .max()
         .unwrap_or(4)
         .max(4);
+    let dir_w = plugins
+        .iter()
+        .map(|d| chars(&dir_of(d)))
+        .max()
+        .unwrap_or(9)
+        .max("DIRECTION".len());
 
     println!(
-        "  {:<nw$}  {:<kw$}  {:<7}  {:<9}  {:<8}  ITEMS",
+        "  {:<nw$}  {:<tw$}  {:<dw$}  {:<9}  {:<8}  ITEMS",
         "PLUGIN",
-        "KIND",
-        "DIR",
+        "TYPE",
+        "DIRECTION",
         "INSTANCES",
         "STATUS",
         nw = name_w,
-        kw = kind_w,
+        tw = type_w,
+        dw = dir_w,
     );
     for d in &plugins {
         let status = match enabled(d.name) {
@@ -241,14 +274,15 @@ pub async fn list(url: Option<&str>) -> Result<()> {
         // ITEMS is a per-plugin items-processed counter — a telemetry follow-up,
         // shown as `-` until wired.
         println!(
-            "  {:<nw$}  {:<kw$}  {:<7}  {:<9}  {:<8}  -",
+            "  {:<nw$}  {:<tw$}  {:<dw$}  {:<9}  {:<8}  -",
             d.name,
-            d.kind.as_str().replace('_', " "),
-            d.kind.direction(),
+            type_of(d),
+            dir_of(d),
             1, // single-instance today; multi-instance is task #35
             status,
             nw = name_w,
-            kw = kind_w,
+            tw = type_w,
+            dw = dir_w,
         );
     }
     if !online {
@@ -312,7 +346,7 @@ pub async fn show(name: &str, url: Option<&str>) -> Result<()> {
         ))
     })?;
 
-    println!("Plugin:    {} ({})", desc.name, kind_label(desc.kind));
+    println!("Plugin:    {} ({})", desc.name, kinds_label(&desc));
     println!("Enabled:   {}", cfg.plugin.enabled);
     // Multi-instance is task #35; today each plugin is a single instance.
     println!("Instances: 1 (single-instance; multiple instances are task #35)");
@@ -844,7 +878,10 @@ pub async fn run(preselect: Option<&str>, url: Option<&str>) -> Result<()> {
 /// Handle one key. Returns `true` when the console should exit.
 fn console_key(c: &mut Console, k: crossterm::event::KeyEvent) -> bool {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-    if k.code != KeyCode::Esc {
+    // Both leave keys (Esc and Left) drive the discard confirmation, so neither
+    // may clear the pending-cancel flag — else a second Left resets it and the
+    // form soft-locks, re-warning instead of discarding.
+    if !matches!(k.code, KeyCode::Esc | KeyCode::Left) {
         c.pending_cancel = false;
     }
     if ctrl && k.code == KeyCode::Char('c') {
@@ -1069,7 +1106,7 @@ fn pane_body(c: &Console) -> Vec<PaneLine> {
     match &c.pane {
         Pane::Plugin { desc, form } => {
             let mut lines = vec![
-                PaneLine::dim(format!("{} ({})", form.name, kind_label(desc.kind))),
+                PaneLine::dim(format!("{} ({})", form.name, kinds_label(desc))),
                 PaneLine::plain(String::new()),
                 PaneLine::focusable(
                     format!("[{}] enabled", if form.enabled { 'x' } else { ' ' }),
@@ -1334,7 +1371,9 @@ fn render_right(
 
     // Scrollbar in the far-right column when the body overflows.
     if lines.len() > height {
-        let bar_x = x + width as u16 + 1;
+        // The reserved scrollbar column is the one just past the text area (the
+        // `+ 1` this code used landed one column off-screen, so it never showed).
+        let bar_x = x + width as u16;
         let thumb = top as usize + scroll * height / lines.len().max(1);
         for vy in 0..height {
             let yy = top + vy as u16;
