@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: quant control-plane API
-  version: 0.2.0
+  version: 0.0.0
   description: |
     The REST control plane for `quant serve` — an event-driven algorithmic
     trading engine.
