@@ -30,6 +30,17 @@ fn db<E: std::error::Error + Send + Sync + 'static>(e: E) -> Error {
     Error::Other(e.into())
 }
 
+/// Whether `name` is an acceptable username. Letters/digits and `._-@`; never a
+/// `:` (the per-user config record-id delimiter), whitespace, or a control char —
+/// so `user:<name>:<plugin>` stays a unique key.
+fn valid_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+}
+
 /// A capability a permission grants. Route → required permission is enforced by
 /// the auth middleware (a later stage); this type carries the grant and whether
 /// exercising it additionally requires a second factor (YubiKey OTP).
@@ -286,6 +297,15 @@ impl AuthStore {
         token: &str,
         groups: &[&str],
     ) -> Result<()> {
+        // A username becomes part of the per-user config record id
+        // (`user:<name>:<plugin>`), so a `:` (or whitespace/control char) would
+        // make that key non-injective. Constrain it to a sane charset at the one
+        // creation point.
+        if !valid_username(username) {
+            return Err(Error::Other(anyhow::anyhow!(
+                "AUTH.BAD_USERNAME: '{username}' — use letters, digits, and ._-@ (no ':' or spaces)"
+            )));
+        }
         let existed =
             sqlx::query("INSERT INTO users (username, token_hash, created_ns) VALUES (?1, ?2, ?3)")
                 .bind(username)
@@ -667,6 +687,23 @@ mod tests {
         s.create_user(ts(), "dup", "t1", &[]).await.unwrap();
         let err = s.create_user(ts(), "dup", "t2", &[]).await.unwrap_err();
         assert!(err.to_string().contains("AUTH.USER_EXISTS"));
+    }
+
+    #[tokio::test]
+    async fn a_username_with_a_delimiter_is_rejected() {
+        let s = store().await;
+        // A `:` would break the per-user config record-id `user:<name>:<plugin>`.
+        for bad in ["ali:ce", "has space", "", "x".repeat(65).as_str()] {
+            assert!(
+                s.create_user(ts(), bad, "t", &[]).await.is_err(),
+                "must reject username {bad:?}"
+            );
+        }
+        // A normal name with the allowed punctuation is fine.
+        assert!(s
+            .create_user(ts(), "svc.deploy-1@ci", "t", &[])
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
