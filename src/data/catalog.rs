@@ -185,6 +185,17 @@ impl Catalog {
         let venue = bars[0].venue;
         let symbol = bars[0].symbol.clone();
         let tf = bars[0].timeframe;
+        // The whole slice is keyed by bars[0]'s (venue, symbol, tf) and later
+        // deduped on ts_open alone, so a MIXED-series slice would misfile every
+        // bar under bars[0]'s path AND silently drop one of any two bars sharing a
+        // ts_open across series. `aggregate` guards this same hazard; mirror it
+        // here (defense-in-depth for the multi-instrument work) so a mixed slice
+        // fails loudly in debug rather than corrupting the catalogue silently.
+        debug_assert!(
+            bars.iter()
+                .all(|b| b.venue == venue && b.symbol == symbol && b.timeframe == tf),
+            "Catalog::write requires a single (venue, symbol, timeframe) series"
+        );
 
         let mut by_year: std::collections::BTreeMap<i32, Vec<Bar>> = Default::default();
         for bar in bars {

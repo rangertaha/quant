@@ -259,6 +259,47 @@ mod tests {
         assert_eq!(fill.price, Price(dec!(100)));
     }
 
+    /// A weighted route must not charge an eligible-but-UNREGISTERED venue: its
+    /// served-count must stay at zero while it cannot execute, so once it
+    /// registers the distribution catches up correctly instead of being skewed by
+    /// phantom charges.
+    #[test]
+    fn weighted_routing_does_not_charge_an_unregistered_venue() {
+        use crate::engine::routing::RoutingSpec;
+        use chrono::TimeZone;
+        let mut router = BrokerRouter::new();
+        // Only Kraken (fills at 110) is registered at first; Coinbase (would fill
+        // at 100) is eligible but not yet wired.
+        router.register(Venue::Kraken, broker_with_slippage(1000));
+        router.configure_route(
+            btc(),
+            RoutingSpec {
+                policy: "weighted".into(),
+                eligible: vec![Venue::Coinbase, Venue::Kraken],
+            },
+        );
+        let ts = Utc.timestamp_opt(0, 0).unwrap();
+
+        // Four orders while only Kraken is registered — all land on Kraken, and
+        // Coinbase's served count must NOT advance (it is not a candidate).
+        for _ in 0..4 {
+            let f = router
+                .submit(&order_for(Venue::Coinbase, dec!(1)), Price(dec!(100)), ts)
+                .unwrap();
+            assert_eq!(f.price, Price(dec!(110)), "only Kraken can execute");
+        }
+
+        // Now wire Coinbase. Kraken has served 4, Coinbase 0 — so Coinbase is far
+        // behind its 1:1 share and the next order must go to it (fill at 100). With
+        // the pre-filter bug it would have been phantom-charged during the 4 and
+        // wrongly starved here.
+        router.register(Venue::Coinbase, broker_with_slippage(0));
+        let f = router
+            .submit(&order_for(Venue::Coinbase, dec!(1)), Price(dec!(100)), ts)
+            .unwrap();
+        assert_eq!(f.price, Price(dec!(100)), "Coinbase catches up, not skewed");
+    }
+
     #[test]
     fn lowest_cost_routing_picks_the_cheaper_venue() {
         use crate::engine::routing::RoutingSpec;
@@ -600,10 +641,17 @@ impl BrokerRouter {
             None => return Ok(vec![order.venue]),
             Some(spec) => (spec.policy.clone(), spec.eligible.clone()),
         };
-        // Gather each eligible venue's facts BEFORE borrowing the policy mutably:
-        // the venue's price/health from the source, and its cost from its broker.
+        // Rank ONLY over venues with a registered broker. `rank` commits a side
+        // effect (Weighted increments the served count, RoundRobin advances its
+        // cursor), so ranking an eligible-but-unregistered venue would charge a
+        // venue that then fails over to a different one — skewing the distribution
+        // away from the configured ratio — or advance the cursor for an order that
+        // no venue executes. Filtering to registered venues keeps "charged ==
+        // executed": the winner always has a broker. If none is registered, error
+        // before touching the policy so no state moves.
         let candidates: Vec<VenueQuote> = eligible
             .iter()
+            .filter(|&&venue| self.brokers.contains_key(&venue))
             .map(|&venue| {
                 let (price, healthy) = self.source.quote(venue, &order.symbol, reference);
                 let cost = self
@@ -618,6 +666,9 @@ impl BrokerRouter {
                 }
             })
             .collect();
+        if candidates.is_empty() {
+            return Err(Self::not_configured(&eligible, &order.symbol));
+        }
         let policy = self.policies.get_mut(&policy_name).ok_or_else(|| {
             crate::core::Error::Other(anyhow::anyhow!(
                 "ROUTING.UNKNOWN_POLICY: no routing policy named '{policy_name}' for {}",
