@@ -472,6 +472,128 @@ pub fn registry() -> Vec<PluginDescriptor> {
             ],
         },
         PluginDescriptor {
+            name: "binance",
+            kind: PluginKind::DataSource,
+            fields: vec![
+                FieldSpec {
+                    key: "base_url",
+                    kind: FieldKind::String,
+                    required: false,
+                    default: Some(json!("https://data-api.binance.vision")),
+                    help: "REST base URL for klines and instruments.",
+                },
+                FieldSpec {
+                    key: "rate_limit_rps",
+                    kind: FieldKind::Integer,
+                    required: false,
+                    default: Some(json!(20)),
+                    help: "Client-side request cap, requests per second.",
+                },
+                FieldSpec {
+                    key: "api_key",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the API key (live/broker only).",
+                },
+                FieldSpec {
+                    key: "api_secret",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the API secret.",
+                },
+            ],
+        },
+        PluginDescriptor {
+            name: "polymarket",
+            kind: PluginKind::DataSource,
+            fields: vec![
+                FieldSpec {
+                    key: "base_url",
+                    kind: FieldKind::String,
+                    required: false,
+                    default: Some(json!("https://clob.polymarket.com")),
+                    help: "Polymarket CLOB REST base URL.",
+                },
+                FieldSpec {
+                    key: "api_key",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the CLOB API key (trading only).",
+                },
+                FieldSpec {
+                    key: "api_secret",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the CLOB API secret.",
+                },
+                FieldSpec {
+                    key: "passphrase",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the CLOB API passphrase.",
+                },
+                FieldSpec {
+                    key: "address",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the funder/proxy wallet address.",
+                },
+            ],
+        },
+        PluginDescriptor {
+            name: "kalshi",
+            kind: PluginKind::DataSource,
+            fields: vec![
+                FieldSpec {
+                    key: "base_url",
+                    kind: FieldKind::String,
+                    required: false,
+                    default: Some(json!("https://api.elections.kalshi.com")),
+                    help: "Kalshi REST base URL (the websocket book feed is fixed).",
+                },
+                FieldSpec {
+                    key: "api_key_id",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the Kalshi API key id (RSA signing).",
+                },
+                FieldSpec {
+                    key: "private_key",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the RSA private key (PEM).",
+                },
+            ],
+        },
+        PluginDescriptor {
+            name: "massive",
+            kind: PluginKind::DataSource,
+            fields: vec![
+                FieldSpec {
+                    key: "base_url",
+                    kind: FieldKind::String,
+                    required: false,
+                    default: Some(json!("https://api.polygon.io")),
+                    help: "Polygon.io REST base URL (the 'massive' aggregator).",
+                },
+                FieldSpec {
+                    key: "api_key",
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default: None,
+                    help: "Secret name for the Polygon.io API key (bearer).",
+                },
+            ],
+        },
+        PluginDescriptor {
             name: "webhook",
             kind: PluginKind::Notifier,
             fields: vec![
