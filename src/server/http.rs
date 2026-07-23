@@ -943,6 +943,14 @@ async fn require_auth(
         .filter(|s| !s.is_empty());
     match authenticate(&state, &bearer).await {
         Some(mut identity) => {
+            // Read is the floor for the entire authenticated surface: a valid
+            // token is NOT enough on its own — every protected route reads or
+            // mutates operational state, so a principal with zero permissions
+            // (e.g. an admin-created user with no groups) is refused here rather
+            // than silently reading account equity, secret names, or plugin
+            // config. Routes that mutate additionally require their specific
+            // permission (RunCommands / Kill / ManageSecrets / …) in-handler.
+            identity.require(crate::store::auth::Permission::Read)?;
             identity.otp = otp;
             // Attach the caller so handlers can enforce per-route permissions and
             // the 2FA gate, and attribute audit records.
@@ -1046,8 +1054,11 @@ async fn list_alerts(
 /// could never fire correctly is refused rather than stored.
 async fn create_alert(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Json(body): Json<crate::server::alerts::NewAlert>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    // Writing a persisted alert is a mutation — a read-only viewer must not.
+    identity.require(crate::store::auth::Permission::RunCommands)?;
     body.validate().map_err(|reason| ApiError {
         status: StatusCode::BAD_REQUEST,
         code: "VALIDATION.BAD_ALERT",
@@ -1066,8 +1077,11 @@ async fn create_alert(
 /// either way.
 async fn remove_alert(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    // Deleting a persisted alert is a mutation — a read-only viewer must not.
+    identity.require(crate::store::auth::Permission::RunCommands)?;
     let store = crate::server::alerts::AlertStore::new(&state.data_dir);
     let removed = store.delete(&id).map_err(internal)?;
     Ok(Json(json!({ "id": id, "removed": removed })))
@@ -1670,9 +1684,14 @@ async fn list_job_schemas(State(state): State<Shared>) -> Json<serde_json::Value
 /// not synchronously with this request.
 async fn receive_signal(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Path(name): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    // Injecting a signal drives a bot's decision logic and thus its positions —
+    // a money-path write, not a read. Gate it like the other run commands so a
+    // read-only viewer cannot push signals into live bots.
+    identity.require(crate::store::auth::Permission::RunCommands)?;
     let name = SignalName::new(&name).map_err(bad_request)?;
     let sink = state.webhooks.get(&name).ok_or_else(|| {
         not_found(
@@ -3099,6 +3118,31 @@ mod tests {
         assert!(s.supervisor.lock().unwrap().kill_switch);
     }
 
+    /// A read-only viewer cannot inject a signal into live bots (money-path write).
+    #[tokio::test]
+    async fn a_viewer_cannot_post_a_signal() {
+        use crate::store::auth::Permission;
+        use std::collections::BTreeSet;
+        let (s, _drain) = state_with_webhook();
+        let viewer = Identity {
+            username: "v".into(),
+            permissions: BTreeSet::from([Permission::Read]),
+            yubikeys: vec![],
+            otp: None,
+            is_bootstrap: false,
+        };
+        let err = receive_signal(
+            State(s),
+            Extension(viewer),
+            Path("tv_alert".into()),
+            Json(json!({ "value": 0.5 })),
+        )
+        .await
+        .expect_err("a viewer cannot post signals");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "AUTH.FORBIDDEN");
+    }
+
     // --- per-user config scope resolution ----------------------------------
 
     #[test]
@@ -3562,6 +3606,7 @@ mod tests {
         let (s, mut drain) = state_with_webhook();
         let resp = receive_signal(
             State(s),
+            Extension(Identity::bootstrap()),
             Path("tv_alert".into()),
             Json(json!({ "value": 0.75 })),
         )
@@ -3581,6 +3626,7 @@ mod tests {
         let (s, _drain) = state_with_webhook();
         let err = receive_signal(
             State(s),
+            Extension(Identity::bootstrap()),
             Path("nonexistent".into()),
             Json(json!({ "value": 1.0 })),
         )
@@ -3595,6 +3641,7 @@ mod tests {
         let (s, _drain) = state_with_webhook();
         let err = receive_signal(
             State(s),
+            Extension(Identity::bootstrap()),
             Path("tv_alert".into()),
             Json(json!({ "value": "not_a_number" })),
         )
