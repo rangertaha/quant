@@ -841,6 +841,73 @@ fn apply_routing(router: &mut BrokerRouter, cfg: &crate::config::RoutingConfig) 
 ///
 /// `routing` is the operator's venue load-balancing config (empty = every order
 /// to its own venue); [`apply_routing`] validates and installs it.
+/// Accumulates trade ticks into closed bars for the live/paper loop, with two
+/// jobs the naive `aggregate(&all_ticks)` cannot do alone:
+///
+/// 1. **Bound memory.** Once a bar's bucket closes, its ticks are pruned so
+///    `aggregate` does not re-run over the whole session (a linear RAM leak and
+///    O(n²) CPU otherwise).
+/// 2. **Reject stragglers.** Pruning drops closed-bucket ticks and re-bases the
+///    emit counter, so de-duplication rests on those ticks being gone. An
+///    out-of-order tick for an already-emitted bucket (routine on a websocket
+///    reorder or after a reconnect) would otherwise be re-admitted, let
+///    `aggregate` re-materialize that closed bucket, and **re-drive an already
+///    closed bar** — bots re-deciding on a bogus one-tick OHLC and emitting real
+///    duplicate orders/fills. A `watermark` (the last emitted bar's `ts_close`)
+///    drops any tick belonging to a bucket at or before it.
+struct BarStream {
+    tf: Timeframe,
+    venue: Venue,
+    ticks: Vec<Tick>,
+    emitted: usize,
+    /// `ts_close` of the last emitted bar. A tick with `ts < watermark` belongs to
+    /// an already-closed bucket and is refused.
+    watermark: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl BarStream {
+    fn new(tf: Timeframe, venue: Venue) -> Self {
+        BarStream {
+            tf,
+            venue,
+            ticks: Vec::new(),
+            emitted: 0,
+            watermark: None,
+        }
+    }
+
+    /// Admit a tick, or return `false` if it is an out-of-order straggler for an
+    /// already-emitted bucket (the caller must then NOT update last-price or react
+    /// to it — it is a stale print for a closed period).
+    fn accept(&mut self, tick: &Tick) -> bool {
+        if self.watermark.is_some_and(|wm| tick.ts < wm) {
+            return false;
+        }
+        self.ticks.push(tick.clone());
+        true
+    }
+
+    /// The bars that have closed since the last call (as of `now`), then prune the
+    /// now-closed buckets' ticks and advance the watermark. Empty when the newest
+    /// bucket is still forming.
+    fn drain_closed(&mut self, now: chrono::DateTime<chrono::Utc>) -> Vec<Bar> {
+        let bars = aggregate(&self.ticks, self.tf, self.venue, now);
+        if bars.len() <= self.emitted {
+            return Vec::new();
+        }
+        let new = bars[self.emitted..].to_vec();
+        // A closed bar's ticks are never needed again; drop everything before the
+        // last closed bar's end and re-base — the retained ticks form no closed
+        // bar yet, so aggregation restarts from zero next call. The watermark then
+        // guards those closed buckets against a re-admitted straggler.
+        let cutoff = bars.last().expect("non-empty: len > emitted >= 0").ts_close;
+        self.ticks.retain(|t| t.ts >= cutoff);
+        self.emitted = 0;
+        self.watermark = Some(cutoff);
+        new
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     state: Arc<Mutex<Supervisor>>,
@@ -927,12 +994,17 @@ pub async fn run(
         .await;
     });
 
-    let mut ticks: Vec<Tick> = Vec::new();
-    let mut emitted = 0usize;
+    let mut stream = BarStream::new(tf, Venue::Coinbase);
 
     while let Some(tick) = rx.recv().await {
+        // Refuse an out-of-order straggler for an already-closed bucket: it must
+        // not update last-price, fire the signal path, or (via re-aggregation)
+        // re-drive a bar that already closed.
+        if !stream.accept(&tick) {
+            tracing::debug!(ts = %tick.ts, "dropping out-of-order tick for a closed bar");
+            continue;
+        }
         *last_price.lock().expect("price lock") = tick.price.0;
-        ticks.push(tick);
 
         // React to external signals before deciding on bars, so a value that
         // arrived since the last tick is acted on ahead of the next bar and is
@@ -992,13 +1064,14 @@ pub async fn run(
             }
         }
 
-        // Only CLOSED buckets are visible; the in-progress bar is withheld.
-        let bars = aggregate(&ticks, tf, Venue::Coinbase, clock.now());
-        if bars.len() <= emitted {
+        // Only CLOSED buckets are visible; the in-progress bar is withheld. This
+        // also prunes closed-bucket ticks and advances the straggler watermark.
+        let bars = stream.drain_closed(clock.now());
+        if bars.is_empty() {
             continue;
         }
 
-        for bar in &bars[emitted..] {
+        for bar in &bars {
             // Drive the bar and read the portfolio-level target in one lock, so
             // the recorded decision reflects the state that produced the fills.
             let (outcome, net_target, equity) = {
@@ -1039,21 +1112,6 @@ pub async fn run(
                 }
                 Err(e) => tracing::error!("bar failed: {e}"),
             }
-        }
-        emitted = bars.len();
-
-        // Bound memory and cost. Otherwise `ticks` grows for the entire session
-        // and `aggregate(&ticks, …)` re-runs over the whole history on every
-        // trade — a linear RAM leak and O(n²) CPU that degrades a long-running
-        // live/paper session and eventually OOMs. Once a bar is emitted its
-        // bucket is closed and its ticks are never needed again; only the
-        // still-forming bucket's ticks matter for the next close. Drop everything
-        // before the last closed bar's end and re-base `emitted` — the retained
-        // ticks form no closed bar yet, so aggregation restarts from zero.
-        if let Some(last) = bars.last() {
-            let cutoff = last.ts_close;
-            ticks.retain(|t| t.ts >= cutoff);
-            emitted = 0;
         }
     }
     // The feed closed. Flush the final artifact unconditionally so the on-disk run
@@ -1285,38 +1343,69 @@ mod tests {
             tick(10900, 45.0), // bucket 3 (closes bucket 2)
         ];
 
-        // Replay the emit logic exactly as the live loop, with pruning on/off.
-        let run = |prune: bool| -> Vec<Bar> {
-            let mut ticks: Vec<Tick> = Vec::new();
-            let mut emitted = 0usize;
-            let mut out: Vec<Bar> = Vec::new();
+        // The pruning BarStream must emit the same sequence as a naive
+        // aggregate-over-all-history (no prune).
+        let pruned = {
+            let mut bs = BarStream::new(tf, Venue::Coinbase);
+            let mut out = Vec::new();
             for t in &stream {
-                ticks.push(t.clone());
-                let now = t.ts; // wall clock tracks the latest trade
-                let bars = aggregate(&ticks, tf, Venue::Coinbase, now);
-                if bars.len() > emitted {
-                    out.extend_from_slice(&bars[emitted..]);
-                    emitted = bars.len();
-                    if prune {
-                        if let Some(last) = bars.last() {
-                            let cutoff = last.ts_close;
-                            ticks.retain(|x| x.ts >= cutoff);
-                            emitted = 0;
-                        }
-                    }
-                }
+                assert!(bs.accept(t), "in-order ticks are always accepted");
+                out.extend(bs.drain_closed(t.ts));
             }
             out
         };
-
-        let pruned = run(true);
-        let full = run(false);
+        let full = {
+            let mut ticks = Vec::new();
+            let mut emitted = 0;
+            let mut out: Vec<Bar> = Vec::new();
+            for t in &stream {
+                ticks.push(t.clone());
+                let bars = aggregate(&ticks, tf, Venue::Coinbase, t.ts);
+                out.extend_from_slice(&bars[emitted..]);
+                emitted = bars.len();
+            }
+            out
+        };
         assert_eq!(pruned, full, "pruning must emit the identical bar sequence");
         assert_eq!(
             pruned.len(),
             3,
             "buckets 0,1,2 close and emit; bucket 3 still forming"
         );
+    }
+
+    #[test]
+    fn an_out_of_order_straggler_does_not_re_drive_a_closed_bar() {
+        let tf = Timeframe::H1;
+        let base = 1_704_117_600i64; // hour-aligned
+        let tick = |sec: i64, px: f64| Tick {
+            ts: Utc.timestamp_opt(base + sec, 0).unwrap(),
+            symbol: sym(),
+            price: Price(Decimal::try_from(px).unwrap()),
+            size: Quantity(Decimal::ONE),
+        };
+        let mut bs = BarStream::new(tf, Venue::Coinbase);
+        let mut emitted = Vec::new();
+
+        // Bucket 0 fills, then a bucket-1 tick closes it → bar 0 emitted, bucket 0
+        // ticks pruned, watermark = 3600.
+        for t in [tick(10, 10.0), tick(1800, 20.0), tick(3700, 30.0)] {
+            assert!(bs.accept(&t));
+            emitted.extend(bs.drain_closed(t.ts));
+        }
+        assert_eq!(emitted.len(), 1, "bucket 0 closed");
+
+        // A straggler for bucket 0 arrives out of order (a post-reconnect reorder).
+        // It MUST be refused — re-admitting it would re-materialize and re-drive
+        // the already-closed bucket 0.
+        let straggler = tick(1500, 99.0);
+        assert!(
+            !bs.accept(&straggler),
+            "straggler for a closed bucket is refused"
+        );
+        let re = bs.drain_closed(straggler.ts);
+        assert!(re.is_empty(), "no bar is re-emitted for the straggler");
+        assert_eq!(emitted.len(), 1, "still exactly one emitted bar, not two");
     }
 
     fn router_with_sim() -> BrokerRouter {
