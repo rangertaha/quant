@@ -570,14 +570,20 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
     if n <= 0 {
         return Err(bad_duration(s));
     }
+    // Use the fallible `try_*` constructors: the plain `Duration::seconds/…`
+    // PANIC when the value overflows chrono's internal range, and `s` is
+    // attacker-controlled (a bot's `staleness`/`poll` config, reached from
+    // compile, the PUT bot-source reload — which holds the supervisor lock — and
+    // signal-source configs). An out-of-range magnitude is a clean rejection,
+    // never a host panic.
     let dur = match unit {
-        "s" => Duration::seconds(n),
-        "m" => Duration::minutes(n),
-        "h" => Duration::hours(n),
-        "d" => Duration::days(n),
+        "s" => Duration::try_seconds(n),
+        "m" => Duration::try_minutes(n),
+        "h" => Duration::try_hours(n),
+        "d" => Duration::try_days(n),
         _ => return Err(bad_duration(s)),
     };
-    Ok(dur)
+    dur.ok_or_else(|| bad_duration(s))
 }
 
 fn bad_duration(s: &str) -> Error {
@@ -1498,6 +1504,22 @@ mod tests {
         assert!(parse_duration("0h").is_err(), "must be positive");
         assert!(parse_duration("h").is_err(), "needs a number");
         assert!(parse_duration("5").is_err(), "needs a unit");
+    }
+
+    #[test]
+    fn an_overflowing_duration_is_rejected_not_panicked() {
+        // A config-controlled magnitude beyond chrono's range must be a clean
+        // error, never a host panic (the plain Duration::* constructors panic).
+        for s in [
+            "9999999999999999s",
+            "99999999999999999d",
+            "9223372036854775807h",
+        ] {
+            assert!(
+                parse_duration(s).is_err(),
+                "'{s}' must be refused, not panic"
+            );
+        }
     }
 }
 
