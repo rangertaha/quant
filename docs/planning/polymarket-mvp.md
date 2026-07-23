@@ -68,10 +68,35 @@
   This connects to the Polymarket CLOB market socket, synthesizes mid-ticks, builds
   bars, runs the threshold bot through the sizer + gate, simulates fills, and writes
   a run artifact (`quant tasks list`).
-- **D — real EIP-712 CLOB order placement.** [no $, gated] All-Rust signing
-  (alloy/k256 — matches the everything-in-Rust constraint): build the CLOB order
-  struct, EIP-712 sign with the wallet key READ BY NAME, POST to the CLOB order
-  endpoint. Behind the acknowledged-arming gate; still can't trade without the key.
+- **D — real EIP-712 CLOB order placement.** [no $, gated] **Scoped, NOT yet built.**
+  Replaces the armed branch of `PolymarketBroker::submit` (today `LIVE.NOT_IMPLEMENTED`,
+  polymarket.rs:227) with real signing. Design:
+  - **Deps (pure-Rust, fits the everything-in-Rust constraint):** `k256` (secp256k1
+    ECDSA, RFC-6979 deterministic sign + recovery id) + a keccak256 (`sha3`/
+    `tiny-keccak`, already transitively present). NOT `alloy`/`ethers` — those pull a
+    heavy Ethereum tree; the minimal RustCrypto path signs one known struct.
+  - **Order struct + EIP-712:** the CLOB `Order` typed-data —
+    `Order(uint256 salt,address maker,address signer,address taker,uint256 tokenId,
+    uint256 makerAmount,uint256 takerAmount,uint256 expiration,uint256 nonce,
+    uint256 feeRateBps,uint8 side,uint8 signatureType)`; domain `{name:"Polymarket
+    CTF Exchange", version:"1", chainId, verifyingContract}`. side 0=BUY/1=SELL;
+    signatureType 0=EOA/1=POLY_PROXY/2=POLY_GNOSIS_SAFE.
+  - **HAZARD (why the author left it unbuilt):** the exact chainId + verifyingContract
+    (there are separate CTF-Exchange and Neg-Risk-Exchange addresses) and struct
+    encoding decide whether a signature is ACCEPTED or SILENTLY REJECTED. These MUST be
+    VERIFIED against Polymarket's authoritative docs/py-clob-client, not recalled, and
+    made **operator-configurable** (config-driven, so a wrong baked constant can't
+    strand orders). The signing cannot be end-to-end validated without a live wallet
+    key — an OPERATOR sandbox-validation step, not something the assistant can do.
+  - **Key by name:** read `POLYMARKET_WALLET_PRIVATE_KEY` (or a keystore ref) into a
+    `Secret`; NEVER written to a file/test/log. Assistant builds the read-by-name seam;
+    the operator supplies the value.
+  - **Verifiable now (safe to build):** the EIP-712 domain separator + struct hash +
+    secp256k1 signing PRIMITIVES, unit-tested against PUBLISHED Ethereum test vectors
+    (known privkey→address; a known typed-data digest→signature). Stays fully behind
+    `ArmingGates`; disarmed submit remains a dry-run.
+  - **Residual for the operator:** validate a signed order against the CLOB sandbox
+    before arming; revisit [[book-feed-hardening]] Polymarket seq/one-sided-snapshot.
 - **E — operator arms live.** [real $] The operator supplies the wallet key by name
   and runs the acknowledged live command. Assistant does NOT perform this step.
 
