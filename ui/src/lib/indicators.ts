@@ -618,6 +618,12 @@ export function cmo(bars: Bar[], length: number): LinePoint[] {
 
 /** Bollinger %B: where price sits within the bands — (close−lower)/(upper−lower). */
 export function bollingerPercentB(bars: Bar[], period: number, mult: number): LinePoint[] {
+  // Floor/clamp the period the SAME way bollinger() does internally, then use it
+  // to index `bars`. A raw fractional period (e.g. 20.5 typed into the indicator
+  // menu) made `i` fractional, so `bars[i]` was `undefined` and `bars[i].close`
+  // threw — propagating to the root ErrorBoundary and blanking the whole
+  // terminal (and, being persisted in the layout, recurring on reload).
+  period = safePeriod(period)
   const [upper, , lower] = bollinger(bars, period, mult)
   const out: LinePoint[] = []
   for (let k = 0; k < upper.points.length; k++) {

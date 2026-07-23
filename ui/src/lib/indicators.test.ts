@@ -245,6 +245,22 @@ describe('bollinger (golden vector)', () => {
   })
 })
 
+describe('bollingerPercentB period safety', () => {
+  // A fractional period (e.g. 20.5 typed into the indicator menu) must NOT index
+  // bars at a fractional offset and throw — it must floor like bollinger() does,
+  // so the compute cannot crash the whole terminal via the root ErrorBoundary.
+  it('floors a fractional period instead of throwing', () => {
+    const bars = closeBars([10, 20, 30, 40])
+    expect(() => bollingerPercentB(bars, 2.9, 2)).not.toThrow()
+    // Same result as the floored integer period.
+    expect(bollingerPercentB(bars, 2.9, 2)).toEqual(bollingerPercentB(bars, 2, 2))
+    // No NaN/undefined values leak out.
+    for (const p of bollingerPercentB(bars, 2.9, 2)) {
+      expect(Number.isFinite(p.value)).toBe(true)
+    }
+  })
+})
+
 describe('macd (golden vector)', () => {
   // fast=2 (k=2/3), slow=3 (k=2/4=0.5), signal=2, closes [10,20,...,70] (7
   // bars, times 10..70, a pure linear ramp of step 10).

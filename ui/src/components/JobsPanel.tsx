@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import type { Poll } from '../lib/usePolling'
 import { ApiError, QuantClient } from '../lib/api'
 import { loadConnection } from '../lib/settings'
@@ -35,9 +35,11 @@ const JOB_FORMS: { type: string; label: string; fields: JobField[] }[] = [
 
 // Bottom-panel Jobs tab: the running/finished jobs plus a launcher that submits
 // typed background operations (POST /jobs — backfill/verify/reconcile/backtest/
-// sweep). The client is self-sourced from the saved connection.
+// sweep). The client is sourced fresh from the saved connection AT SUBMIT time
+// (not memoized at mount) — JobsPanel is always mounted, so a mount-frozen client
+// would keep the tokenless connection from first launch and reject the submit
+// with NO_TOKEN even after the user signs in via Settings without a reload.
 export function JobsPanel({ jobs }: Props) {
-  const client = useMemo(() => new QuantClient(loadConnection()), [])
   const [open, setOpen] = useState(false)
   const [type, setType] = useState(JOB_FORMS[0].type)
   const [values, setValues] = useState<Record<string, string>>({ symbol: 'BTC-USD' })
@@ -56,6 +58,8 @@ export function JobsPanel({ jobs }: Props) {
         if (v) body[f.key] = v
         else if (!f.optional) throw new Error(`${f.label} is required`)
       }
+      // Fresh client each submit, so a token saved in Settings after mount is used.
+      const client = new QuantClient(loadConnection())
       const res = await client.submitJob(body)
       setNote(`Queued ${type} (${res.id.slice(0, 8)})`)
       jobs.refresh()
