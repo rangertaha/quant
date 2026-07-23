@@ -145,6 +145,14 @@ fn parse_match(v: &serde_json::Value, symbol: &Symbol) -> Option<Tick> {
     let price: Decimal = v.get("price")?.as_str()?.parse().ok()?;
     let size: Decimal = v.get("size")?.as_str()?.parse().ok()?;
 
+    // A trade print at a non-positive price (or a negative size) is malformed feed
+    // data — the exchange never sends it, but this stream is wired (trades
+    // aggregate into OHLCV bars that strategies act on), so a 0/negative price
+    // must not become a bar's open/close. Same defensive stance as the L1 ticker.
+    if price <= Decimal::ZERO || size < Decimal::ZERO {
+        return None;
+    }
+
     Some(Tick {
         ts,
         symbol: symbol.clone(),
@@ -197,6 +205,27 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(text).unwrap();
             assert!(parse_match(&v, &sym()).is_none());
         }
+    }
+
+    #[test]
+    fn a_nonpositive_price_or_negative_size_match_is_dropped() {
+        // Malformed trade prints must not become a bar's OHLC. A locked-in valid
+        // print (positive price, zero size) is still accepted — only price<=0 and
+        // negative size are dropped.
+        for bad in [
+            r#"{"type":"match","price":"0","size":"1","time":"2024-01-01T00:00:00Z"}"#,
+            r#"{"type":"match","price":"-5","size":"1","time":"2024-01-01T00:00:00Z"}"#,
+            r#"{"type":"match","price":"100","size":"-1","time":"2024-01-01T00:00:00Z"}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(bad).unwrap();
+            assert!(parse_match(&v, &sym()).is_none(), "should drop: {bad}");
+        }
+        // A zero-size (but positively-priced) print is kept — degenerate, not invalid.
+        let ok: serde_json::Value = serde_json::from_str(
+            r#"{"type":"match","price":"100","size":"0","time":"2024-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_match(&ok, &sym()).unwrap().price, Price(dec!(100)));
     }
 
     #[test]
