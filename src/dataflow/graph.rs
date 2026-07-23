@@ -143,7 +143,6 @@ impl GraphBuilder {
             nodes,
             ports,
             adj,
-            entries: (0..n).filter(|&i| in_deg[i] == 0).collect(),
             order,
         })
     }
@@ -155,8 +154,6 @@ pub struct Graph {
     ports: Vec<Ports>,
     /// Out-neighbours by node index.
     adj: Vec<Vec<usize>>,
-    /// Nodes with no inbound edge — where external Events enter.
-    entries: Vec<usize>,
     /// Topological execution order.
     order: Vec<usize>,
 }
@@ -175,19 +172,22 @@ impl Graph {
     /// Push a batch of external Events in and return the **EventLog** — every
     /// Event emitted by any node, in execution order.
     ///
-    /// Each input is delivered to every entry node that accepts its measurement
-    /// (e.g. a `"pulse"` drives the sources); outputs then flow downstream along
-    /// the edges, each node running once its inputs are queued. Deterministic:
-    /// topological order + FIFO queues, no clock, no concurrency.
+    /// Each input is delivered to **every node whose Ports accept its
+    /// measurement** — not just in-degree-0 entries. A node may consume a
+    /// service's Type *and* have upstream edges (an SMA fed live ticks plus a
+    /// script's synthetic ticks); keying delivery on in-degree would silently
+    /// starve it of the external feed. Outputs then flow downstream along the
+    /// edges. Deterministic: topological order + FIFO queues, no clock, no
+    /// concurrency.
     pub fn run(&mut self, inputs: Vec<Event>) -> Vec<Event> {
         let n = self.nodes.len();
         let mut queues: Vec<VecDeque<Event>> = vec![VecDeque::new(); n];
 
-        // Seed: external Events enter at the entry nodes that accept them.
+        // Seed: an external Event enters at every node that accepts its Type.
         for ev in inputs {
-            for &i in &self.entries {
-                if self.ports[i].accepts(&ev.measurement) {
-                    queues[i].push_back(ev.clone());
+            for (queue, ports) in queues.iter_mut().zip(&self.ports) {
+                if ports.accepts(&ev.measurement) {
+                    queue.push_back(ev.clone());
                 }
             }
         }
@@ -358,6 +358,34 @@ mod tests {
             }
             other => panic!("expected a type mismatch, got {other:?}"),
         }
+    }
+
+    /// Regression: external delivery keys on `Ports::accepts`, NOT in-degree.
+    /// A node that consumes a service's Type but also has an upstream edge must
+    /// still receive the external events — in-degree-based "entry" delivery
+    /// silently starved it.
+    #[test]
+    fn a_node_with_upstream_edges_still_receives_external_events() {
+        // aux emits ticks into scaler; scaler ALSO consumes external ticks.
+        let mut g = GraphBuilder::new()
+            .node("aux", src("tick", 1)) // pulse -> 1 synthetic tick
+            .node("scaler", scale("tick", "scaled"))
+            .edge("aux", "scaler")
+            .build()
+            .unwrap();
+        // One pulse (drives aux) + one EXTERNAL tick (must reach scaler too).
+        let log = g.run(vec![
+            Event::new("pulse", 1),
+            Event::new("tick", 2).field("n", Value::Int(7)),
+        ]);
+        let scaled: Vec<i64> = log
+            .iter()
+            .filter(|e| e.measurement == "scaled")
+            .filter_map(|e| e.get_int("n"))
+            .collect();
+        // The external tick (7 -> 70) AND aux's synthetic tick (0 -> 0).
+        assert!(scaled.contains(&70), "external tick reached the wired node");
+        assert_eq!(scaled.len(), 2, "both the edge and the external delivered");
     }
 
     #[test]

@@ -1,0 +1,215 @@
+//! The plugin registry — type name → factory.
+//!
+//! A factory turns one enabled config record (an [`Entity`] from the entity DB)
+//! into a running plugin: a function [`Node`] or a long-lived [`Service`]. The
+//! registry is where **compiled built-ins and directory-loaded script plugins
+//! meet**: `with_builtins` registers the compiled ones, and the `rhai_node`
+//! factory loads a `.rhai` file from a path named in the config — so a plugin
+//! does not have to be compiled in, and both kinds coexist in one graph.
+
+use std::collections::HashMap;
+
+use crate::dataflow::builtin::{EventLogSink, ReplaySource, ScriptNode, Sma};
+use crate::dataflow::node::Node;
+use crate::dataflow::service::Service;
+use crate::store::entity::Entity;
+
+/// Why a config record would not become a plugin instance.
+#[derive(Debug, thiserror::Error)]
+pub enum FactoryError {
+    #[error("PLUGIN.BAD_CONFIG: {id}: {msg}")]
+    BadConfig { id: String, msg: String },
+}
+
+fn bad(ent: &Entity, msg: impl Into<String>) -> FactoryError {
+    FactoryError::BadConfig {
+        id: ent.id.clone(),
+        msg: msg.into(),
+    }
+}
+
+/// Read a text property.
+fn text(ent: &Entity, key: &str) -> Option<String> {
+    ent.props
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(String::from)
+}
+
+/// Read a numeric property as usize.
+fn num(ent: &Entity, key: &str) -> Option<usize> {
+    ent.props
+        .get(key)
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+}
+
+/// Split a comma-separated Types list ("tick,sma") into owned names.
+fn types_list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+type NodeFactory = Box<dyn Fn(&Entity) -> Result<Box<dyn Node>, FactoryError> + Send + Sync>;
+type ServiceFactory = Box<dyn Fn(&Entity) -> Result<Box<dyn Service>, FactoryError> + Send + Sync>;
+
+/// Plugin factories by schema (type) name.
+#[derive(Default)]
+pub struct Registry {
+    nodes: HashMap<String, NodeFactory>,
+    services: HashMap<String, ServiceFactory>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Registry::default()
+    }
+
+    /// The stage-B built-ins:
+    ///
+    /// - `replay_source` (service) — `events`: JSON array of Events.
+    /// - `sma` (node) — `window`; optional `input`/`output`/`field`.
+    /// - `event_log` (node) — optional `accepts` ("tick,sma"), optional `path`.
+    /// - `rhai_node` (node) — `path` to a `.rhai` file, `inputs`, `outputs`:
+    ///   the directory-loaded plugin.
+    pub fn with_builtins() -> Self {
+        let mut r = Registry::new();
+
+        r.register_service("replay_source", |ent| {
+            let json = text(ent, "events").ok_or_else(|| bad(ent, "missing 'events'"))?;
+            let replay = ReplaySource::from_json(&json)
+                .map_err(|e| bad(ent, format!("bad 'events' JSON: {e}")))?;
+            Ok(Box::new(replay))
+        });
+
+        r.register_node("sma", |ent| {
+            let window = num(ent, "window").ok_or_else(|| bad(ent, "missing 'window'"))?;
+            let input = text(ent, "input").unwrap_or_else(|| "tick".into());
+            let output = text(ent, "output").unwrap_or_else(|| "sma".into());
+            let field = text(ent, "field").unwrap_or_else(|| "px".into());
+            Ok(Box::new(Sma::new(&input, &output, &field, window)))
+        });
+
+        r.register_node("event_log", |ent| {
+            let accepts = text(ent, "accepts").unwrap_or_else(|| "tick,sma".into());
+            let accepts = types_list(&accepts);
+            let refs: Vec<&str> = accepts.iter().map(String::as_str).collect();
+            let path = text(ent, "path").map(std::path::PathBuf::from);
+            Ok(Box::new(EventLogSink::new(&refs, path)))
+        });
+
+        r.register_node("rhai_node", |ent| {
+            let path = text(ent, "path").ok_or_else(|| bad(ent, "missing 'path'"))?;
+            let inputs = types_list(&text(ent, "inputs").unwrap_or_default());
+            let outputs = types_list(&text(ent, "outputs").unwrap_or_default());
+            if inputs.is_empty() || outputs.is_empty() {
+                return Err(bad(ent, "a rhai_node needs 'inputs' and 'outputs'"));
+            }
+            let i: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            let o: Vec<&str> = outputs.iter().map(String::as_str).collect();
+            let node = ScriptNode::load(std::path::Path::new(&path), &i, &o)
+                .map_err(|e| bad(ent, e.to_string()))?;
+            Ok(Box::new(node))
+        });
+
+        r
+    }
+
+    /// Register a function-node factory under a schema name.
+    pub fn register_node<F>(&mut self, type_name: &str, f: F)
+    where
+        F: Fn(&Entity) -> Result<Box<dyn Node>, FactoryError> + Send + Sync + 'static,
+    {
+        self.nodes.insert(type_name.into(), Box::new(f));
+    }
+
+    /// Register a service factory under a schema name.
+    pub fn register_service<F>(&mut self, type_name: &str, f: F)
+    where
+        F: Fn(&Entity) -> Result<Box<dyn Service>, FactoryError> + Send + Sync + 'static,
+    {
+        self.services.insert(type_name.into(), Box::new(f));
+    }
+
+    pub fn has_node(&self, type_name: &str) -> bool {
+        self.nodes.contains_key(type_name)
+    }
+
+    pub fn has_service(&self, type_name: &str) -> bool {
+        self.services.contains_key(type_name)
+    }
+
+    /// Build a function node from its config record.
+    pub fn build_node(&self, type_name: &str, ent: &Entity) -> Result<Box<dyn Node>, FactoryError> {
+        (self.nodes[type_name])(ent)
+    }
+
+    /// Build a service from its config record.
+    pub fn build_service(
+        &self,
+        type_name: &str,
+        ent: &Entity,
+    ) -> Result<Box<dyn Service>, FactoryError> {
+        (self.services[type_name])(ent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn entity(type_name: &str, props: &[(&str, serde_json::Value)]) -> Entity {
+        Entity {
+            id: format!("entity:{type_name}-test"),
+            type_name: type_name.into(),
+            props: props
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect::<BTreeMap<_, _>>(),
+        }
+    }
+
+    #[test]
+    fn builtins_build_from_config_records() {
+        let r = Registry::with_builtins();
+        assert!(r.has_service("replay_source"));
+        assert!(r.has_node("sma") && r.has_node("event_log") && r.has_node("rhai_node"));
+
+        let sma = r
+            .build_node("sma", &entity("sma", &[("window", json!(3))]))
+            .unwrap();
+        assert!(sma.ports().accepts("tick"));
+
+        let sink = r
+            .build_node("event_log", &entity("event_log", &[]))
+            .unwrap();
+        assert!(sink.ports().accepts("tick") && sink.ports().accepts("sma"));
+
+        let svc = r
+            .build_service(
+                "replay_source",
+                &entity("replay_source", &[("events", json!("[]"))]),
+            )
+            .unwrap();
+        assert!(
+            svc.ports().outputs.is_empty(),
+            "empty recording emits nothing"
+        );
+    }
+
+    #[test]
+    fn a_bad_config_is_a_named_error() {
+        let r = Registry::with_builtins();
+        let err = r
+            .build_node("sma", &entity("sma", &[]))
+            .err()
+            .expect("missing window must fail")
+            .to_string();
+        assert!(err.contains("PLUGIN.BAD_CONFIG"), "{err}");
+        assert!(err.contains("window"), "{err}");
+    }
+}

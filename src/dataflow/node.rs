@@ -53,3 +53,14 @@ pub trait Node: Send {
     /// React to one input Event, appending any output Events to `out`.
     fn handle(&mut self, ev: &Event, out: &mut Vec<Event>);
 }
+
+/// A boxed node is a node — so factories can hand `Box<dyn Node>` straight to
+/// the graph builder.
+impl Node for Box<dyn Node> {
+    fn ports(&self) -> Ports {
+        (**self).ports()
+    }
+    fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+        (**self).handle(ev, out)
+    }
+}

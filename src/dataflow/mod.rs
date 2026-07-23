@@ -7,10 +7,17 @@
 //! It holds no trading concepts — those arrive later as plugins. Nothing here
 //! touches the existing money path, and no money can move through it.
 //!
-//! What is deliberately NOT here yet (later stages): the async *service*
-//! lifecycle (sources/sinks that own a task), reconciling nodes from the entity
-//! DB, live mutation via SurrealDB live queries, fan-in frontiers, and the
-//! per-node metrics collar. The synchronous kernel proves the shape first.
+//! **Stage B adds the no-money slice**: the [`Service`] archetype + [`Supervisor`]
+//! (long-lived sources with start/stop/health), the [`Runtime`] (fan-in channel →
+//! timestamp-ordered batches → the graph → the EventLog), the [`Registry`] of
+//! plugin factories — compiled built-ins AND Rhai script nodes loaded from a
+//! directory, coexisting — and [`reconcile`]: the entity DB is desired state,
+//! every *enabled* config record becomes a plugin instance, `feeds` relationships
+//! become the wiring, and the same type-checks apply to database-defined edges.
+//!
+//! Deliberately NOT here yet (later stages): live-query-driven mutation of a
+//! running graph, multi-feed frontier merges, the per-node metrics collar, and
+//! anything money-path — strategies/risk/egress arrive in stage C/D, gated.
 //!
 //! ```
 //! use quant::dataflow::{Event, GraphBuilder};
@@ -26,10 +33,19 @@
 //! assert_eq!(log.len(), 1);
 //! ```
 
+pub mod builtin;
 pub mod event;
 pub mod graph;
 pub mod node;
+pub mod reconcile;
+pub mod registry;
+pub mod runtime;
+pub mod service;
 
 pub use event::{Event, Value};
 pub use graph::{BuildError, Graph, GraphBuilder};
 pub use node::{Node, Ports};
+pub use reconcile::{reconcile, ReconcileError, Reconciled};
+pub use registry::Registry;
+pub use runtime::Runtime;
+pub use service::{Service, Supervisor};

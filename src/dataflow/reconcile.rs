@@ -1,0 +1,289 @@
+//! Reconcile: the database is desired state; this builds the running slice.
+//!
+//! "The system loads whatever is in the database, if it's enabled." Plugin
+//! schemas are [`TypeDef`](crate::store::entity::TypeDef) records in the entity
+//! DB; each **enabled** config record ([`Entity`]) of a registered schema
+//! becomes one plugin instance; the DAG's edges come from the records'
+//! **relationships** (`RELATE` edges declared on the schema). The result is a
+//! wired, type-checked [`Graph`] plus the services to drive it — ready for a
+//! [`Runtime`](crate::dataflow::runtime::Runtime).
+//!
+//! Conventions (stage B):
+//! - An `enabled` property of `false` disables a record; absent means enabled.
+//! - The dependency edge is named `feeds`: `relate(a, "feeds", b)` wires a → b.
+//! - Edges from *service* records are informational only — services are not
+//!   graph nodes; their Events enter at whatever entry nodes accept the Types.
+//!
+//! Live-query-driven **mutation** of a running graph is the next stage; this is
+//! the load-at-startup half of the control plane.
+
+use std::collections::HashSet;
+
+use crate::dataflow::graph::{BuildError, Graph, GraphBuilder};
+use crate::dataflow::node::Node;
+use crate::dataflow::registry::{FactoryError, Registry};
+use crate::dataflow::service::Service;
+use crate::store::entity::{Entity, EntityStore};
+
+/// The dependency edge name every plugin schema uses for wiring.
+pub const FEEDS: &str = "feeds";
+
+/// Why the desired state would not reconcile into a runnable slice.
+#[derive(Debug, thiserror::Error)]
+pub enum ReconcileError {
+    #[error("RECONCILE.STORE: {0}")]
+    Store(String),
+    #[error(transparent)]
+    Factory(#[from] FactoryError),
+    #[error(transparent)]
+    Graph(#[from] BuildError),
+}
+
+/// The reconciled desired state: services to spawn and the wired graph.
+pub struct Reconciled {
+    pub services: Vec<(String, Box<dyn Service>)>,
+    pub graph: Graph,
+}
+
+/// Whether a config record is enabled (`enabled != false`; absent = enabled).
+fn enabled(ent: &Entity) -> bool {
+    ent.props
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// Build every enabled plugin instance and the graph between them.
+pub async fn reconcile(
+    store: &EntityStore,
+    registry: &Registry,
+) -> Result<Reconciled, ReconcileError> {
+    let store_err = |e: crate::core::Error| ReconcileError::Store(e.to_string());
+
+    let types = store.list_types().await.map_err(store_err)?;
+
+    let mut services: Vec<(String, Box<dyn Service>)> = Vec::new();
+    let mut nodes: Vec<(String, Box<dyn Node>)> = Vec::new();
+    let mut node_ids: HashSet<String> = HashSet::new();
+    // (from, to) — resolved after every node is known, so ordering of the type
+    // list cannot drop an edge.
+    let mut edges: Vec<(String, String)> = Vec::new();
+
+    for def in &types {
+        let is_node = registry.has_node(&def.name);
+        let is_service = registry.has_service(&def.name);
+        if !is_node && !is_service {
+            continue; // not a plugin schema (profiles etc.) — none of ours
+        }
+        for ent in store.list_entities(&def.name).await.map_err(store_err)? {
+            if !enabled(&ent) {
+                tracing::debug!(id = %ent.id, "reconcile: disabled, skipped");
+                continue;
+            }
+            if is_service {
+                services.push((ent.id.clone(), registry.build_service(&def.name, &ent)?));
+                // A service's outgoing `feeds` edges are informational: its
+                // Events enter the graph by Type at the entry nodes.
+                continue;
+            }
+            node_ids.insert(ent.id.clone());
+            nodes.push((ent.id.clone(), registry.build_node(&def.name, &ent)?));
+            for rel in def.relations.iter().filter(|r| r.edge == FEEDS) {
+                for target in store
+                    .list_related(&ent.id, &rel.edge)
+                    .await
+                    .map_err(store_err)?
+                {
+                    edges.push((ent.id.clone(), target.id));
+                }
+            }
+        }
+    }
+
+    let mut builder = GraphBuilder::new();
+    for (id, node) in nodes {
+        builder = builder.node(id, node);
+    }
+    for (from, to) in edges {
+        // An edge to a non-node (a service, a profile) is not wiring.
+        if node_ids.contains(&to) {
+            builder = builder.edge(from, to);
+        }
+    }
+
+    Ok(Reconciled {
+        services,
+        graph: builder.build()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataflow::event::{Event, Value};
+    use crate::dataflow::runtime::Runtime;
+    use crate::store::entity::{Cardinality, EntityKind, PropDef, PropType, RelationDef, TypeDef};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn prop(key: &str, ptype: PropType) -> PropDef {
+        PropDef {
+            key: key.into(),
+            label: key.into(),
+            ptype,
+            required: false,
+        }
+    }
+
+    fn feeds(target: &str) -> RelationDef {
+        RelationDef {
+            edge: FEEDS.into(),
+            target_type: target.into(),
+            cardinality: Cardinality::Many,
+        }
+    }
+
+    /// Seed the entity DB with the whole no-money slice as DATA: three plugin
+    /// schemas, three enabled configs, and the wiring relationships.
+    async fn seed(store: &EntityStore, sink_accepts: &str, log_path: &str) -> (String, String) {
+        // Schemas — what each plugin "publishes".
+        for def in [
+            TypeDef {
+                name: "replay_source".into(),
+                kind: EntityKind::Thing,
+                properties: vec![
+                    prop("events", PropType::Text),
+                    prop("enabled", PropType::Bool),
+                ],
+                relations: vec![feeds("sma")],
+            },
+            TypeDef {
+                name: "sma".into(),
+                kind: EntityKind::Thing,
+                properties: vec![
+                    prop("window", PropType::Number),
+                    prop("enabled", PropType::Bool),
+                ],
+                relations: vec![feeds("event_log")],
+            },
+            TypeDef {
+                name: "event_log".into(),
+                kind: EntityKind::Thing,
+                properties: vec![
+                    prop("accepts", PropType::Text),
+                    prop("path", PropType::Text),
+                    prop("enabled", PropType::Bool),
+                ],
+                relations: vec![],
+            },
+        ] {
+            store.define_type(&def).await.unwrap();
+        }
+
+        // Configs — a recording, a window-2 SMA, a file sink.
+        let ticks: Vec<Event> = (1..=3)
+            .map(|i| Event::new("tick", i).field("px", Value::Int(i * 100)))
+            .collect();
+        let replay = store
+            .create_entity(
+                "replay_source",
+                BTreeMap::from([(
+                    "events".to_string(),
+                    json!(serde_json::to_string(&ticks).unwrap()),
+                )]),
+            )
+            .await
+            .unwrap();
+        let sma = store
+            .create_entity("sma", BTreeMap::from([("window".to_string(), json!(2))]))
+            .await
+            .unwrap();
+        let sink = store
+            .create_entity(
+                "event_log",
+                BTreeMap::from([
+                    ("accepts".to_string(), json!(sink_accepts)),
+                    ("path".to_string(), json!(log_path)),
+                ]),
+            )
+            .await
+            .unwrap();
+
+        // The wiring, as relationships.
+        store.relate(&replay.id, FEEDS, &sma.id).await.unwrap();
+        store.relate(&sma.id, FEEDS, &sink.id).await.unwrap();
+        (sma.id, sink.id)
+    }
+
+    /// The stage-B proof: the whole slice — plugins, configs, wiring — lives in
+    /// the database, and reconcile + run produces the expected EventLog file.
+    #[tokio::test]
+    async fn the_slice_reconciles_from_the_database_and_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EntityStore::open(dir.path().join("entities.db"))
+            .await
+            .unwrap();
+        let log_path = dir.path().join("events.lp");
+        seed(&store, "sma", log_path.to_str().unwrap()).await;
+
+        let reconciled = reconcile(&store, &Registry::with_builtins()).await.unwrap();
+        assert_eq!(reconciled.services.len(), 1, "one replay service");
+        assert_eq!(reconciled.graph.len(), 2, "sma + sink nodes");
+
+        let log = Runtime::start(reconciled.services, reconciled.graph)
+            .run_to_completion()
+            .await;
+        assert_eq!(log.len(), 5, "3 ticks in + 2 smas emitted");
+
+        // The EventLog file holds the two warm SMA values, as line protocol.
+        let file = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(file, "sma sma=150i 2\nsma sma=250i 3\n");
+    }
+
+    /// "…if it's enabled": a disabled config must not become an instance.
+    #[tokio::test]
+    async fn a_disabled_config_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EntityStore::open(dir.path().join("entities.db"))
+            .await
+            .unwrap();
+        let log_path = dir.path().join("events.lp");
+        let (sma_id, _) = seed(&store, "sma", log_path.to_str().unwrap()).await;
+
+        // Disable the SMA; the graph should reconcile to just the sink.
+        store
+            .update_entity(
+                &sma_id,
+                BTreeMap::from([
+                    ("window".to_string(), json!(2)),
+                    ("enabled".to_string(), json!(false)),
+                ]),
+            )
+            .await
+            .unwrap();
+
+        let reconciled = reconcile(&store, &Registry::with_builtins()).await.unwrap();
+        assert_eq!(reconciled.graph.len(), 1, "only the sink remains");
+    }
+
+    /// The type-check holds for database-defined wiring too: a sink that only
+    /// accepts "tick" cannot be fed by an SMA that emits "sma".
+    #[tokio::test]
+    async fn a_mismatched_database_wiring_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EntityStore::open(dir.path().join("entities.db"))
+            .await
+            .unwrap();
+        let log_path = dir.path().join("events.lp");
+        seed(&store, "tick", log_path.to_str().unwrap()).await;
+
+        let err = reconcile(&store, &Registry::with_builtins())
+            .await
+            .err()
+            .expect("mismatched wiring must fail");
+        assert!(
+            matches!(err, ReconcileError::Graph(BuildError::TypeMismatch { .. })),
+            "got {err:?}"
+        );
+    }
+}

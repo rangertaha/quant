@@ -66,6 +66,15 @@ config**. They come in two archetypes, differing only in lifecycle:
 
 Sources are the DAG's roots, sinks its leaves, functions its interior.
 
+![Built-ins and directory plugins, one registry](12-plugin-loading.svg)
+
+Plugins do **not** all have to be compiled in. Compiled built-ins (the money
+path stays typed Rust) and **script plugins loaded from a directory at runtime**
+(`.rhai` files — sandboxed: no filesystem/network, operation caps, and a script
+may only emit the Types it declared) meet in one **Registry** of factories; the
+graph cannot tell them apart. WASM is the future third tier if sandboxed
+*compiled* plugins are ever wanted.
+
 ## The live DAG — typed wiring
 
 ![Edges are type-checked at wire time](04-typed-dag.svg)
@@ -193,8 +202,15 @@ plane, and the money path — so it is done as a **strangler-fig**: stand the ne
 engine up *beside* the working system and migrate stages inward, money last.
 
 - **A — Kernel.** `Event` + `Node` + reconciler + EventLog. No domain plugins.
+  **DONE** (`src/dataflow/`: event/node/graph — typed edges, cycle rejection,
+  deterministic run; the Strategy→Broker edge is rejected at build time).
 - **B — No-money slice.** `News → Ingress → Indicators → EventLog` through the
-  engine, proving the model with zero money at risk.
+  engine, proving the model with zero money at risk. **DONE** (service archetype
+  + Supervisor, fan-in Runtime, Registry with compiled + directory-loaded Rhai
+  plugins, and `reconcile`: the entity DB's enabled configs + `feeds`
+  relationships become the running slice — proven end-to-end from database
+  records to an EventLog file, deterministic under replay. Determinism is
+  deliberately scoped to a single ts-ordered source until the frontier merge.)
 - **C — Strategies + Risk** on paper/replay, with the `ApprovedOrder` typing rule
   enforced.
 - **D — Egress + Brokers**, gated — signs but does not send (the existing
