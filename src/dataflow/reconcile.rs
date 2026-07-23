@@ -17,12 +17,13 @@
 //! Live-query-driven **mutation** of a running graph is the next stage; this is
 //! the load-at-startup half of the control plane.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::dataflow::graph::{BuildError, Graph, GraphBuilder};
 use crate::dataflow::node::Node;
 use crate::dataflow::registry::{FactoryError, Registry};
 use crate::dataflow::service::Service;
+use crate::dataflow::spec::{config_hash, GraphSpec, NodeSpec};
 use crate::store::entity::{Entity, EntityStore};
 
 /// The dependency edge name every plugin schema uses for wiring.
@@ -45,6 +46,22 @@ pub struct Reconciled {
     pub graph: Graph,
 }
 
+/// The node half of desired state, as data: the [`GraphSpec`] to diff against
+/// what runs, plus each node's config record so add/replace instances can be
+/// built. This is what the live watcher recomputes on every change ping.
+pub struct DesiredNodes {
+    pub spec: GraphSpec,
+    /// id → (schema/type name, config record).
+    pub configs: HashMap<String, (String, Entity)>,
+}
+
+/// Everything gathered from the store in one pass.
+struct Gathered {
+    /// (id, type_name, config record) per enabled service.
+    services: Vec<(String, String, Entity)>,
+    nodes: DesiredNodes,
+}
+
 /// Whether a config record is enabled (`enabled != false`; absent = enabled).
 fn enabled(ent: &Entity) -> bool {
     ent.props
@@ -53,17 +70,14 @@ fn enabled(ent: &Entity) -> bool {
         .unwrap_or(true)
 }
 
-/// Build every enabled plugin instance and the graph between them.
-pub async fn reconcile(
-    store: &EntityStore,
-    registry: &Registry,
-) -> Result<Reconciled, ReconcileError> {
+async fn gather(store: &EntityStore, registry: &Registry) -> Result<Gathered, ReconcileError> {
     let store_err = |e: crate::core::Error| ReconcileError::Store(e.to_string());
 
     let types = store.list_types().await.map_err(store_err)?;
 
-    let mut services: Vec<(String, Box<dyn Service>)> = Vec::new();
-    let mut nodes: Vec<(String, Box<dyn Node>)> = Vec::new();
+    let mut services = Vec::new();
+    let mut node_specs: Vec<NodeSpec> = Vec::new();
+    let mut configs: HashMap<String, (String, Entity)> = HashMap::new();
     let mut node_ids: HashSet<String> = HashSet::new();
     // (from, to) — resolved after every node is known, so ordering of the type
     // list cannot drop an edge.
@@ -81,13 +95,17 @@ pub async fn reconcile(
                 continue;
             }
             if is_service {
-                services.push((ent.id.clone(), registry.build_service(&def.name, &ent)?));
+                services.push((ent.id.clone(), def.name.clone(), ent));
                 // A service's outgoing `feeds` edges are informational: its
                 // Events enter the graph by Type at the entry nodes.
                 continue;
             }
             node_ids.insert(ent.id.clone());
-            nodes.push((ent.id.clone(), registry.build_node(&def.name, &ent)?));
+            node_specs.push(NodeSpec {
+                id: ent.id.clone(),
+                type_name: def.name.clone(),
+                config_hash: config_hash(&ent.props),
+            });
             for rel in def.relations.iter().filter(|r| r.edge == FEEDS) {
                 for target in store
                     .list_related(&ent.id, &rel.edge)
@@ -97,18 +115,61 @@ pub async fn reconcile(
                     edges.push((ent.id.clone(), target.id));
                 }
             }
+            configs.insert(ent.id.clone(), (def.name.clone(), ent));
         }
     }
 
-    let mut builder = GraphBuilder::new();
-    for (id, node) in nodes {
-        builder = builder.node(id, node);
+    // An edge to a non-node (a service, a profile) is not wiring. Sort for a
+    // deterministic spec (diffing depends on set semantics, not order, but a
+    // stable spec makes logs and tests sane).
+    let mut edges: Vec<(String, String)> = edges
+        .into_iter()
+        .filter(|(_, to)| node_ids.contains(to))
+        .collect();
+    edges.sort();
+    edges.dedup();
+    node_specs.sort_by(|a, b| a.id.cmp(&b.id));
+
+    Ok(Gathered {
+        services,
+        nodes: DesiredNodes {
+            spec: GraphSpec {
+                nodes: node_specs,
+                edges,
+            },
+            configs,
+        },
+    })
+}
+
+/// The node half of desired state — what the live watcher diffs against.
+pub async fn desired_nodes(
+    store: &EntityStore,
+    registry: &Registry,
+) -> Result<DesiredNodes, ReconcileError> {
+    Ok(gather(store, registry).await?.nodes)
+}
+
+/// Build every enabled plugin instance and the graph between them.
+pub async fn reconcile(
+    store: &EntityStore,
+    registry: &Registry,
+) -> Result<Reconciled, ReconcileError> {
+    let gathered = gather(store, registry).await?;
+
+    let mut services: Vec<(String, Box<dyn Service>)> = Vec::new();
+    for (id, type_name, ent) in &gathered.services {
+        services.push((id.clone(), registry.build_service(type_name, ent)?));
     }
-    for (from, to) in edges {
-        // An edge to a non-node (a service, a profile) is not wiring.
-        if node_ids.contains(&to) {
-            builder = builder.edge(from, to);
-        }
+
+    let mut builder = GraphBuilder::new();
+    for spec in &gathered.nodes.spec.nodes {
+        let (type_name, ent) = &gathered.nodes.configs[&spec.id];
+        let node: Box<dyn Node> = registry.build_node(type_name, ent)?;
+        builder = builder.node(spec.id.clone(), node);
+    }
+    for (from, to) in &gathered.nodes.spec.edges {
+        builder = builder.edge(from.clone(), to.clone());
     }
 
     Ok(Reconciled {

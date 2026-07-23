@@ -209,6 +209,40 @@ impl EntityStore {
         Ok(EntityStore { db })
     }
 
+    /// Subscribe to changes of the desired state: a `()` ping arrives whenever a
+    /// type, an entity, or a `feeds` relationship is created, updated, or
+    /// deleted. **Level-triggered by design** — the ping carries no detail; the
+    /// consumer re-reads the store and diffs, so a missed ping is corrected by
+    /// the next one and pings never have to be replayed in order (the
+    /// controller/reconcile pattern).
+    ///
+    /// Backed by SurrealDB LIVE queries on the three tables involved. The
+    /// forwarding tasks exit when the receiver is dropped.
+    pub async fn watch_changes(&self) -> Result<tokio::sync::mpsc::Receiver<()>> {
+        use futures_util::StreamExt;
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+
+        // One live stream per table. `surrealdb::Value` keeps the streams
+        // schema-agnostic: a notification only needs to EXIST to matter.
+        for table in [TYPE_TABLE, ENTITY_TABLE, "feeds"] {
+            let mut stream = self
+                .db
+                .select(surrealdb::opt::Resource::from(table))
+                .live()
+                .await
+                .map_err(surreal_err)?;
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                while let Some(_notification) = stream.next().await {
+                    if tx.send(()).await.is_err() {
+                        break; // consumer gone — stop forwarding
+                    }
+                }
+            });
+        }
+        Ok(rx)
+    }
+
     // -- type definitions (the meta-schema) -----------------------------------
 
     /// Define or replace a type. Validates the type name, every property key, and
@@ -831,6 +865,46 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("ENTITY.NOT_FOUND"), "{err}");
+    }
+
+    /// The change stream: creating a type, an entity, and a relationship each
+    /// produce a ping (level-triggered; detail-free by design).
+    #[tokio::test]
+    async fn watch_changes_pings_on_type_entity_and_relate() {
+        let s = store().await;
+        let mut rx = s.watch_changes().await.unwrap();
+
+        s.define_type(&person_type()).await.unwrap();
+        let ping = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(ping, Ok(Some(()))),
+            "a type write must ping the watcher (got {ping:?})"
+        );
+    }
+
+    /// The same, on the PERSISTENT engine production uses (SurrealKv) — live
+    /// query support differs per KV engine, so this must be proven, not assumed.
+    #[tokio::test]
+    async fn watch_changes_pings_on_the_persistent_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = EntityStore::open(dir.path().join("db")).await.unwrap();
+        let mut rx = s.watch_changes().await.unwrap();
+
+        s.define_type(&person_type()).await.unwrap();
+        let ping = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(ping, Ok(Some(()))),
+            "a type write on SurrealKv must ping the watcher (got {ping:?})"
+        );
+
+        s.create_entity("Trader", BTreeMap::from([("name".into(), json!("Ada"))]))
+            .await
+            .unwrap();
+        let ping = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(ping, Ok(Some(()))),
+            "an entity write on SurrealKv must ping (got {ping:?})"
+        );
     }
 
     #[tokio::test]

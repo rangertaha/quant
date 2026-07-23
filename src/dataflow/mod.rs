@@ -43,13 +43,15 @@ pub mod registry;
 pub mod runtime;
 pub mod service;
 pub mod spec;
+pub mod watcher;
 
 pub use event::{Event, Value};
 pub use graph::{BuildError, Graph, GraphBuilder};
 pub use mutate::{apply_changeset, validate_only};
 pub use node::{Node, Ports};
-pub use reconcile::{reconcile, ReconcileError, Reconciled};
+pub use reconcile::{desired_nodes, reconcile, DesiredNodes, ReconcileError, Reconciled};
 pub use registry::Registry;
-pub use runtime::{Mutator, Runtime};
+pub use runtime::{MutateError, Mutator, Runtime};
 pub use service::{Service, Supervisor};
 pub use spec::{config_hash, ChangeSet, GraphSpec, NodeSpec};
+pub use watcher::{spawn_watcher, WatcherHandle};

@@ -35,6 +35,17 @@ struct MutationRequest {
     ack: oneshot::Sender<Result<(), BuildError>>,
 }
 
+/// Why a live mutation did not land.
+#[derive(Debug, thiserror::Error)]
+pub enum MutateError {
+    /// The new wiring failed validation — the old graph is untouched.
+    #[error(transparent)]
+    Build(#[from] BuildError),
+    /// The runtime has shut down; there is no live graph to mutate.
+    #[error("MUTATE.RUNTIME_GONE: the runtime is no longer running")]
+    RuntimeGone,
+}
+
 /// A handle for mutating the live DAG while it runs. Cheap to clone.
 #[derive(Clone)]
 pub struct Mutator {
@@ -44,19 +55,23 @@ pub struct Mutator {
 impl Mutator {
     /// Apply a [`ChangeSet`] to the running graph, providing a fresh instance
     /// per added/replaced node. Resolves once the runtime has validated and —
-    /// only if valid — swapped the graph at a batch boundary. On `Err`, the old
-    /// graph is untouched and still running.
+    /// only if valid — swapped the graph at a batch boundary. On a build error
+    /// the old graph is untouched and still running; [`MutateError::RuntimeGone`]
+    /// means there is nothing left to mutate (a watcher should stop).
     pub async fn apply(
         &self,
         cs: ChangeSet,
         built: Vec<(String, Box<dyn Node>)>,
-    ) -> Result<(), BuildError> {
+    ) -> Result<(), MutateError> {
         let (ack, done) = oneshot::channel();
         self.tx
             .send(MutationRequest { cs, built, ack })
             .await
-            .expect("runtime alive while mutating");
-        done.await.expect("runtime acks every mutation")
+            .map_err(|_| MutateError::RuntimeGone)?;
+        match done.await {
+            Ok(result) => result.map_err(MutateError::Build),
+            Err(_) => Err(MutateError::RuntimeGone),
+        }
     }
 }
 
@@ -355,7 +370,10 @@ mod tests {
             vec![("bad".into(), Box::new(Sma::new("other", "x", "px", 1)))];
         let err = mutator.apply(cs, built).await.unwrap_err();
         assert!(
-            matches!(err, crate::dataflow::graph::BuildError::TypeMismatch { .. }),
+            matches!(
+                err,
+                MutateError::Build(crate::dataflow::graph::BuildError::TypeMismatch { .. })
+            ),
             "{err:?}"
         );
 
