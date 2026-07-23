@@ -2061,9 +2061,11 @@ async fn get_plugin(
     State(state): State<Shared>,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
+    let desc =
+        crate::server::plugins::resolve_descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
     let store = crate::server::plugins::PluginStore::new(&state.config_dir);
-    let cfg = store.load(desc.name).map_err(internal)?;
+    // Config is keyed by the full instance key (`coinbase.backup`), schema by type.
+    let cfg = store.load(&name).map_err(internal)?;
     let secrets = state.secrets.lock().expect("secrets lock");
     let present = |n: &str| secrets.get(n).is_some();
     Ok(Json(crate::server::plugins::descriptor_json(
@@ -2094,7 +2096,8 @@ async fn put_plugin_config(
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
     identity.require(crate::store::auth::Permission::ConfigGlobal)?;
     audit(&state, &identity, "plugin-config", Some(&name)).await;
-    let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
+    let desc =
+        crate::server::plugins::resolve_descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
 
     // A bad field/type is a malformed request (400), consistent with a bad date.
     crate::server::plugins::validate(&desc, &body.config, &body.secrets).map_err(|e| ApiError {
@@ -2104,7 +2107,8 @@ async fn put_plugin_config(
     })?;
 
     let store = crate::server::plugins::PluginStore::new(&state.config_dir);
-    let mut cfg = store.load(desc.name).map_err(internal)?;
+    // Keyed by the full instance key (`coinbase.backup`); schema from the type.
+    let mut cfg = store.load(&name).map_err(internal)?;
     if let Some(enabled) = body.enabled {
         cfg.plugin.enabled = enabled;
     }
@@ -2114,7 +2118,7 @@ async fn put_plugin_config(
     for (k, v) in body.secrets {
         cfg.secrets.insert(k, v);
     }
-    store.save(desc.name, &cfg).map_err(internal)?;
+    store.save(&name, &cfg).map_err(internal)?;
 
     let secrets = state.secrets.lock().expect("secrets lock");
     let present = |n: &str| secrets.get(n).is_some();
@@ -2208,7 +2212,10 @@ async fn get_plugin_override(
     Path(name): Path<String>,
     Query(q): Query<ScopeQuery>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
+    // `name` may be an instance key (`coinbase.backup`); the schema resolves from
+    // its type, while config is keyed by the full instance key.
+    let _desc =
+        crate::server::plugins::resolve_descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
     // The user layer only applies when reading the user scope; the global view
     // is file ⊕ global.
     let user = match read_scope(&identity, q.scope.as_deref())? {
@@ -2216,7 +2223,7 @@ async fn get_plugin_override(
         Scope::User(u) => Some(u),
     };
     let cfg = config_store(&state)?
-        .load_effective(desc.name, user.as_deref())
+        .load_effective(&name, user.as_deref())
         .await
         .map_err(internal)?;
     // The raw effective PluginConfig (enabled + config + secret refs). The form
@@ -2249,7 +2256,9 @@ async fn put_plugin_override(
         Some(&format!("{name} ({scope})")),
     )
     .await;
-    let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
+    // Instance key → validate against the TYPE's schema, store under the full key.
+    let desc =
+        crate::server::plugins::resolve_descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
     crate::server::plugins::validate(&desc, &body.config, &body.secrets).map_err(|e| ApiError {
         status: StatusCode::BAD_REQUEST,
         code: e.code,
@@ -2263,7 +2272,7 @@ async fn put_plugin_override(
         secrets: body.secrets,
     };
     config_store(&state)?
-        .save_override(&scope, desc.name, &cfg)
+        .save_override(&scope, &name, &cfg)
         .await
         .map_err(internal)?;
     let secrets = state.secrets.lock().expect("secrets lock");

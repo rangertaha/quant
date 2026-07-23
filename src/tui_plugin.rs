@@ -31,7 +31,8 @@ use serde_json::Value;
 
 use quant::core::{Error, Result};
 use quant::server::plugins::{
-    descriptor, registry, validate, FieldKind, PluginConfig, PluginDescriptor, PluginSection,
+    descriptor, registry, resolve_descriptor, validate, FieldKind, PluginConfig, PluginDescriptor,
+    PluginSection,
 };
 
 /// A minimal authenticated HTTP client for the override endpoints, mirroring the
@@ -294,7 +295,9 @@ fn render_value(v: &Value) -> String {
 /// config (file defaults ⊕ overrides, fetched from a running server), instances,
 /// and which secrets are set. Talks to `quant server`; needs `QUANT_TOKEN`.
 pub async fn show(name: &str, url: Option<&str>) -> Result<()> {
-    let Some(desc) = descriptor(name) else {
+    // `name` may be an instance key (`coinbase.backup`) — resolve the schema from
+    // its type.
+    let Some(desc) = resolve_descriptor(name) else {
         let known: Vec<&str> = registry().iter().map(|d| d.name).collect();
         return Err(Error::Other(anyhow::anyhow!(
             "PLUGIN.UNKNOWN: no plugin named '{name}' — known: {}",
@@ -767,7 +770,7 @@ impl Console {
 /// running (for the config store, and for the users/groups sections).
 pub async fn run(preselect: Option<&str>, url: Option<&str>) -> Result<()> {
     if let Some(name) = preselect {
-        if descriptor(name).is_none() {
+        if resolve_descriptor(name).is_none() {
             let known: Vec<&str> = registry().iter().map(|d| d.name).collect();
             return Err(Error::Other(anyhow::anyhow!(
                 "PLUGIN.UNKNOWN: no plugin named '{name}' — known: {}",

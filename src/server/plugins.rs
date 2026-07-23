@@ -291,11 +291,18 @@ impl PluginStore {
     /// `:name` straight through to `load`/`save`. A bare `[A-Za-z0-9_-]` name
     /// cannot contain `/`, `\`, or `..`.
     fn checked(name: &str) -> Result<()> {
-        if name.is_empty()
-            || !name
+        // A `.` separates an instance key (`coinbase.backup` → conf.d/
+        // coinbase.backup.toml). Allow it, but never a leading/trailing dot or a
+        // `..` segment — those, together with the alnum/_/-/. allowlist (which
+        // already excludes `/`), keep the name from escaping conf.d.
+        let ok = !name.is_empty()
+            && !name.starts_with('.')
+            && !name.ends_with('.')
+            && !name.contains("..")
+            && name
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+        if !ok {
             return Err(Error::Other(anyhow::anyhow!(
                 "PLUGIN.BAD_CONFIG: invalid plugin name '{name}'"
             )));
@@ -708,9 +715,32 @@ pub fn registry() -> Vec<PluginDescriptor> {
     ]
 }
 
-/// Look up one descriptor by name.
+/// Look up one descriptor by exact name.
 pub fn descriptor(name: &str) -> Option<PluginDescriptor> {
     registry().into_iter().find(|d| d.name == name)
+}
+
+/// Resolve the schema for a plugin **instance key**: an exact type name
+/// (`coinbase`, the singleton instance) or `<type>.<instance>` (a named instance,
+/// e.g. `coinbase.backup`). The schema always comes from the *type* — a second
+/// Coinbase feed validates against the Coinbase schema — while storage keys by
+/// the full instance key. This is the config prerequisite for running multiple
+/// instances of one plugin type (task #35).
+pub fn resolve_descriptor(instance_key: &str) -> Option<PluginDescriptor> {
+    descriptor(instance_key).or_else(|| {
+        instance_key
+            .split_once('.')
+            .and_then(|(ty, _)| descriptor(ty))
+    })
+}
+
+/// The type portion of an instance key (`coinbase.backup` → `coinbase`); an
+/// exact type name returns itself.
+pub fn instance_type(instance_key: &str) -> &str {
+    instance_key
+        .split_once('.')
+        .map(|(ty, _)| ty)
+        .unwrap_or(instance_key)
 }
 
 #[cfg(test)]
@@ -729,6 +759,42 @@ mod tests {
         let before = names.len();
         names.dedup();
         assert_eq!(before, names.len(), "duplicate plugin name in registry");
+    }
+
+    #[test]
+    fn plugin_name_allows_instance_keys_but_blocks_traversal() {
+        // Singletons and instance keys are accepted.
+        assert!(PluginStore::checked("coinbase").is_ok());
+        assert!(PluginStore::checked("coinbase.backup").is_ok());
+        assert!(PluginStore::checked("influxdb.prod-2").is_ok());
+        // Path-traversal shapes are rejected.
+        for bad in [
+            "",
+            ".hidden",
+            "trailing.",
+            "a..b",
+            "../etc",
+            "a/b",
+            "..",
+            ".",
+        ] {
+            assert!(PluginStore::checked(bad).is_err(), "must reject '{bad}'");
+        }
+    }
+
+    #[test]
+    fn instance_keys_resolve_to_the_type_schema() {
+        // An exact type name resolves to itself.
+        assert_eq!(resolve_descriptor("coinbase").unwrap().name, "coinbase");
+        // A named instance resolves to the TYPE's schema (a second Coinbase feed
+        // validates against the Coinbase fields).
+        let d = resolve_descriptor("coinbase.backup").expect("instance resolves to type");
+        assert_eq!(d.name, "coinbase");
+        assert_eq!(instance_type("coinbase.backup"), "coinbase");
+        assert_eq!(instance_type("coinbase"), "coinbase");
+        // An unknown type — even with an instance suffix — is still unknown.
+        assert!(resolve_descriptor("nosuch.instance").is_none());
+        assert!(resolve_descriptor("nosuch").is_none());
     }
 
     #[test]
@@ -852,15 +918,18 @@ mod tests {
     fn a_name_that_could_traverse_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let store = PluginStore::new(dir.path());
-        for bad in ["../evil", "a/b", "..", "foo.bar", ""] {
+        // Traversal shapes stay refused (note: `foo.bar` is now a valid instance
+        // key, so it is NOT in this list — a single interior dot is allowed).
+        for bad in ["../evil", "a/b", "..", ".hidden", "trailing.", "a..b", ""] {
             assert!(store.load(bad).is_err(), "load must reject {bad:?}");
             assert!(
                 store.save(bad, &PluginConfig::default()).is_err(),
                 "save must reject {bad:?}"
             );
         }
-        // A normal registry name is still fine.
+        // A normal registry name and a dotted instance key both load fine.
         assert!(store.load("coinbase").is_ok());
+        assert!(store.load("coinbase.backup").is_ok());
     }
 
     #[test]
