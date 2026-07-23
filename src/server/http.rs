@@ -30,6 +30,7 @@ use crate::server::commands::{Action, Command, CommandResult, ItemResult};
 use crate::server::jobs::{build_job, Jobs};
 use crate::server::secrets::SecretStore;
 use crate::server::supervisor::Supervisor;
+use crate::store::overrides::Scope;
 
 /// Idempotency-key store with a bounded FIFO cap. A 24/7 `serve` taking
 /// idempotent commands would otherwise accumulate one entry per key forever.
@@ -1730,16 +1731,88 @@ fn config_store(
     })
 }
 
-/// `GET /plugins/:name/override` — the EFFECTIVE config (file defaults ⊕ the
-/// SurrealDB override) for `quant plugin config` to edit. serve owns the embedded
-/// override database; the form reaches it here rather than opening it directly.
+/// The optional `?scope=global|user` selector on the override endpoints. Absent,
+/// it defaults per the caller (see [`read_scope`] / [`write_scope`]).
+#[derive(serde::Deserialize)]
+struct ScopeQuery {
+    scope: Option<String>,
+}
+
+/// The layer a READ should reflect. Reading is open to any authenticated caller
+/// (config values carry no secret material), so this never denies — it only picks
+/// a scope: an explicit selector, else the caller's own layer when they can write
+/// it, else the shared global view.
+fn read_scope(
+    identity: &Identity,
+    requested: Option<&str>,
+) -> std::result::Result<Scope, ApiError> {
+    use crate::store::auth::Permission;
+    match requested {
+        Some("global") => Ok(Scope::Global),
+        Some("user") => Ok(Scope::User(identity.username.clone())),
+        Some(other) => Err(bad_scope(other)),
+        // Default mirrors write_scope so a form's GET and PUT agree: an admin
+        // reads the global layer they edit; a plain user reads their own.
+        None if identity.can(Permission::ConfigGlobal) => Ok(Scope::Global),
+        None if identity.can(Permission::ConfigOwn) => Ok(Scope::User(identity.username.clone())),
+        None => Ok(Scope::Global),
+    }
+}
+
+/// The layer a WRITE targets, enforcing the matching permission: `global`
+/// requires `ConfigGlobal`, `user` requires `ConfigOwn`. With no selector an
+/// admin writes global; anyone else writes their own layer (or is denied).
+fn write_scope(
+    identity: &Identity,
+    requested: Option<&str>,
+) -> std::result::Result<Scope, ApiError> {
+    use crate::store::auth::Permission;
+    match requested {
+        Some("global") => {
+            identity.require(Permission::ConfigGlobal)?;
+            Ok(Scope::Global)
+        }
+        Some("user") => {
+            identity.require(Permission::ConfigOwn)?;
+            Ok(Scope::User(identity.username.clone()))
+        }
+        Some(other) => Err(bad_scope(other)),
+        None if identity.can(Permission::ConfigGlobal) => Ok(Scope::Global),
+        None => {
+            identity.require(Permission::ConfigOwn)?;
+            Ok(Scope::User(identity.username.clone()))
+        }
+    }
+}
+
+fn bad_scope(got: &str) -> ApiError {
+    ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "CONFIG.BAD_SCOPE",
+        message: format!("scope must be 'global' or 'user', got '{got}'"),
+    }
+}
+
+/// `GET /plugins/:name/override` — the EFFECTIVE config for `quant plugin config`
+/// to edit: file defaults ⊕ global override, plus the caller's own override when
+/// their scope is `user` (the default for a user who can write their own layer).
+/// serve owns the embedded database; the form reaches it here rather than opening
+/// it directly.
 async fn get_plugin_override(
     State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
     Path(name): Path<String>,
+    Query(q): Query<ScopeQuery>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
     let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
+    // The user layer only applies when reading the user scope; the global view
+    // is file ⊕ global.
+    let user = match read_scope(&identity, q.scope.as_deref())? {
+        Scope::Global => None,
+        Scope::User(u) => Some(u),
+    };
     let cfg = config_store(&state)?
-        .load_effective(desc.name)
+        .load_effective(desc.name, user.as_deref())
         .await
         .map_err(internal)?;
     // The raw effective PluginConfig (enabled + config + secret refs). The form
@@ -1758,12 +1831,20 @@ async fn put_plugin_override(
     State(state): State<Shared>,
     Extension(identity): Extension<Identity>,
     Path(name): Path<String>,
+    Query(q): Query<ScopeQuery>,
     Json(body): Json<PluginConfigUpdate>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    // The GLOBAL override layer is admin-scoped (per-user config is the deferred
-    // multi-user config work; see docs/planning/config-overrides-surrealdb.md).
-    identity.require(crate::store::auth::Permission::ConfigGlobal)?;
-    audit(&state, &identity, "plugin-override", Some(&name)).await;
+    // The layer to write: an admin (ConfigGlobal) writes the deployment-wide
+    // global override; anyone else (ConfigOwn) writes their own personal layer.
+    // An explicit ?scope= selects and enforces the matching permission.
+    let scope = write_scope(&identity, q.scope.as_deref())?;
+    audit(
+        &state,
+        &identity,
+        "plugin-override",
+        Some(&format!("{name} ({scope})")),
+    )
+    .await;
     let desc = crate::server::plugins::descriptor(&name).ok_or_else(|| plugin_not_found(&name))?;
     crate::server::plugins::validate(&desc, &body.config, &body.secrets).map_err(|e| ApiError {
         status: StatusCode::BAD_REQUEST,
@@ -1778,7 +1859,7 @@ async fn put_plugin_override(
         secrets: body.secrets,
     };
     config_store(&state)?
-        .save_override(desc.name, &cfg)
+        .save_override(&scope, desc.name, &cfg)
         .await
         .map_err(internal)?;
     let secrets = state.secrets.lock().expect("secrets lock");
@@ -2587,6 +2668,78 @@ mod tests {
         .expect("admin may kill");
         assert!(ok.status().is_success());
         assert!(s.supervisor.lock().unwrap().kill_switch);
+    }
+
+    // --- per-user config scope resolution ----------------------------------
+
+    #[test]
+    fn config_scope_resolution_by_role_and_selector() {
+        use crate::store::auth::Permission;
+        use std::collections::BTreeSet;
+        let admin = Identity {
+            username: "root".into(),
+            permissions: BTreeSet::from([Permission::ConfigGlobal, Permission::ConfigOwn]),
+            yubikeys: vec![],
+            otp: None,
+            is_bootstrap: false,
+        };
+        let user = Identity {
+            username: "alice".into(),
+            permissions: BTreeSet::from([Permission::ConfigOwn]),
+            yubikeys: vec![],
+            otp: None,
+            is_bootstrap: false,
+        };
+        let viewer = Identity {
+            username: "v".into(),
+            permissions: BTreeSet::from([Permission::Read]),
+            yubikeys: vec![],
+            otp: None,
+            is_bootstrap: false,
+        };
+
+        // Default write scope: admin → global, plain user → own, viewer → 403.
+        assert_eq!(write_scope(&admin, None).unwrap(), Scope::Global);
+        assert_eq!(
+            write_scope(&user, None).unwrap(),
+            Scope::User("alice".into())
+        );
+        assert_eq!(
+            write_scope(&viewer, None).unwrap_err().code,
+            "AUTH.FORBIDDEN"
+        );
+
+        // Default read scope MIRRORS write, so a form's GET and PUT agree.
+        assert_eq!(read_scope(&admin, None).unwrap(), Scope::Global);
+        assert_eq!(
+            read_scope(&user, None).unwrap(),
+            Scope::User("alice".into())
+        );
+        // A viewer may still READ the shared global view (never denied).
+        assert_eq!(read_scope(&viewer, None).unwrap(), Scope::Global);
+
+        // A plain user CANNOT write the global layer, but may read it.
+        assert_eq!(
+            write_scope(&user, Some("global")).unwrap_err().code,
+            "AUTH.FORBIDDEN"
+        );
+        assert_eq!(read_scope(&user, Some("global")).unwrap(), Scope::Global);
+
+        // An explicit user selector targets the caller's own layer.
+        assert_eq!(
+            write_scope(&admin, Some("user")).unwrap(),
+            Scope::User("root".into())
+        );
+
+        // An unknown selector is a 400.
+        assert_eq!(
+            write_scope(&admin, Some("nonsense")).unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            read_scope(&user, Some("bogus")).unwrap_err().code,
+            "CONFIG.BAD_SCOPE"
+        );
     }
 
     // --- Stage 5: the 2FA gate ---------------------------------------------

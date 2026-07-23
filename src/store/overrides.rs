@@ -2,9 +2,11 @@
 //!
 //! The shipped/operator defaults for a plugin live in `conf.d/<name>.toml`
 //! (`PluginStore`); a deployment's *overrides* live in SurrealDB. The effective
-//! config a plugin sees is `file defaults ⊕ overrides` — the override wins per
-//! field. `quant plugin config <plugin>` writes the override layer here; the file
-//! is never rewritten, so the shipped default stays intact and recoverable.
+//! config a plugin sees is `file defaults ⊕ global ⊕ user:<id>` — a later layer
+//! wins per field. The global layer is the operator's deployment-wide override
+//! (admin, `ConfigGlobal`); each user may pin their own on top (`ConfigOwn`). See
+//! [`Scope`]. `quant plugin config <plugin>` writes an override layer here; the
+//! file is never rewritten, so the shipped default stays intact and recoverable.
 //!
 //! SurrealDB is embedded (the pure-Rust SurrealKV engine — no external server for
 //! the default deploy), and the in-memory engine backs the tests. The whole
@@ -30,6 +32,40 @@ const OVERRIDE_TABLE: &str = "plugin_override";
 
 /// The table holding one sealed secret per name.
 const SECRET_TABLE: &str = "secret";
+
+/// Which layer an override belongs to. The effective config a plugin sees is
+/// `file defaults ⊕ global ⊕ user:<id>` — the global layer is the operator's
+/// deployment-wide override, and each user may pin their own on top.
+///
+/// The global layer keeps the bare plugin name as its record id, so overrides
+/// written before per-user scope existed remain valid global overrides (no
+/// migration); a user layer is namespaced under `user:<id>:`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// The deployment-wide override, written by an admin (`ConfigGlobal`).
+    Global,
+    /// A single user's personal override, written by that user (`ConfigOwn`).
+    User(String),
+}
+
+impl Scope {
+    /// The SurrealDB record id for `name` in this scope.
+    fn record_id(&self, name: &str) -> String {
+        match self {
+            Scope::Global => name.to_string(),
+            Scope::User(user) => format!("user:{user}:{name}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Scope::Global => write!(f, "global"),
+            Scope::User(user) => write!(f, "user:{user}"),
+        }
+    }
+}
 
 /// One stored override: the whole `PluginConfig` as a JSON string.
 #[derive(Debug, Serialize, Deserialize)]
@@ -64,6 +100,19 @@ fn json_err(e: serde_json::Error) -> Error {
     Error::Other(anyhow::anyhow!("override json: {e}"))
 }
 
+/// Merge `over` onto `base` in place: each override field wins, and the
+/// override's `enabled`/secret references replace the base's. Used to fold each
+/// config layer (global, then user) onto the file defaults.
+fn merge_override(base: &mut PluginConfig, over: PluginConfig) {
+    for (k, v) in over.config {
+        base.config.insert(k, v);
+    }
+    for (k, v) in over.secrets {
+        base.secrets.insert(k, v);
+    }
+    base.plugin = over.plugin;
+}
+
 impl ConfigStore {
     /// Open the store: file defaults from `config_dir/conf.d`, overrides in a
     /// persistent SurrealKV database under `db_path`. Namespace/database are fixed
@@ -84,42 +133,48 @@ impl ConfigStore {
         })
     }
 
-    /// The effective config for `name`: the file defaults with the SurrealDB
-    /// override merged on top — the override's fields win, and an override's
-    /// `enabled`/secret references replace the file's.
-    pub async fn load_effective(&self, name: &str) -> Result<PluginConfig> {
+    /// The effective config for `name`: the file defaults with the global
+    /// override merged on top and, when `user` is given, that user's personal
+    /// override merged last. Layer order is `file ⊕ global ⊕ user:<id>`, so a
+    /// later layer's fields win and its `enabled`/secret references replace an
+    /// earlier layer's. `user = None` yields the shared (file ⊕ global) view.
+    pub async fn load_effective(&self, name: &str, user: Option<&str>) -> Result<PluginConfig> {
         let mut cfg = self.files.load(name)?;
-        if let Some(over) = self.load_override(name).await? {
-            for (k, v) in over.config {
-                cfg.config.insert(k, v);
+        if let Some(global) = self.load_override(&Scope::Global, name).await? {
+            merge_override(&mut cfg, global);
+        }
+        if let Some(user) = user {
+            if let Some(personal) = self
+                .load_override(&Scope::User(user.to_string()), name)
+                .await?
+            {
+                merge_override(&mut cfg, personal);
             }
-            for (k, v) in over.secrets {
-                cfg.secrets.insert(k, v);
-            }
-            cfg.plugin = over.plugin;
         }
         Ok(cfg)
     }
 
-    /// The override document for `name`, if one has been saved.
-    pub async fn load_override(&self, name: &str) -> Result<Option<PluginConfig>> {
+    /// The override document for `name` in `scope`, if one has been saved.
+    pub async fn load_override(&self, scope: &Scope, name: &str) -> Result<Option<PluginConfig>> {
         let rec: Option<OverrideRecord> = self
             .db
-            .select((OVERRIDE_TABLE, name))
+            .select((OVERRIDE_TABLE, scope.record_id(name)))
             .await
             .map_err(surreal_err)?;
         rec.map(|r| serde_json::from_str(&r.json).map_err(json_err))
             .transpose()
     }
 
-    /// Persist `cfg` as the override for `name`, replacing any prior override.
-    pub async fn save_override(&self, name: &str, cfg: &PluginConfig) -> Result<()> {
+    /// Persist `cfg` as the override for `name` in `scope`, replacing any prior
+    /// override in that scope. Other scopes are untouched — an admin editing the
+    /// global layer never disturbs a user's personal override, and vice versa.
+    pub async fn save_override(&self, scope: &Scope, name: &str, cfg: &PluginConfig) -> Result<()> {
         let rec = OverrideRecord {
             json: serde_json::to_string(cfg).map_err(json_err)?,
         };
         let _: Option<OverrideRecord> = self
             .db
-            .upsert((OVERRIDE_TABLE, name))
+            .upsert((OVERRIDE_TABLE, scope.record_id(name)))
             .content(rec)
             .await
             .map_err(surreal_err)?;
@@ -230,20 +285,20 @@ mod tests {
 
         let store = mem_store(dir.path()).await;
         // No override yet → effective == file defaults.
-        let eff = store.load_effective("coinbase").await.unwrap();
+        let eff = store.load_effective("coinbase", None).await.unwrap();
         assert_eq!(eff.config.get("base_url"), Some(&json!("https://default")));
 
-        // Save an override that changes base_url and disables the plugin.
+        // Save a global override that changes base_url and disables the plugin.
         let mut over = PluginConfig::default();
         over.plugin.enabled = false;
         over.config
             .insert("base_url".into(), json!("https://override"));
         store
-            .save_override("coinbase", &over)
+            .save_override(&Scope::Global, "coinbase", &over)
             .await
             .unwrap_or_else(|e| panic!("{e}"));
 
-        let eff = store.load_effective("coinbase").await.unwrap();
+        let eff = store.load_effective("coinbase", None).await.unwrap();
         assert_eq!(
             eff.config.get("base_url"),
             Some(&json!("https://override")),
@@ -293,20 +348,123 @@ mod tests {
         let mut over = PluginConfig::default();
         over.config.insert("n".into(), json!(42));
         over.config.insert("tags".into(), json!(["a", "b"]));
-        store.save_override("kraken", &over).await.unwrap();
+        store
+            .save_override(&Scope::Global, "kraken", &over)
+            .await
+            .unwrap();
 
-        let got = store.load_override("kraken").await.unwrap().unwrap();
+        let got = store
+            .load_override(&Scope::Global, "kraken")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(got.config.get("n"), Some(&json!(42)));
         assert_eq!(got.config.get("tags"), Some(&json!(["a", "b"])));
         // Re-saving replaces rather than appends.
         let mut over2 = PluginConfig::default();
         over2.config.insert("n".into(), json!(7));
-        store.save_override("kraken", &over2).await.unwrap();
-        let got = store.load_override("kraken").await.unwrap().unwrap();
+        store
+            .save_override(&Scope::Global, "kraken", &over2)
+            .await
+            .unwrap();
+        let got = store
+            .load_override(&Scope::Global, "kraken")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(got.config.get("n"), Some(&json!(7)));
         assert!(
             !got.config.contains_key("tags"),
             "the override was replaced"
         );
+    }
+
+    #[tokio::test]
+    async fn a_user_override_layers_over_the_global_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = PluginStore::new(dir.path());
+        let mut base = PluginConfig::default();
+        base.config.insert("region".into(), json!("file"));
+        base.config.insert("depth".into(), json!(10));
+        files.save("coinbase", &base).unwrap();
+
+        let store = mem_store(dir.path()).await;
+        // Global override changes region; a user override changes region again
+        // and adds depth.
+        let mut global = PluginConfig::default();
+        global.config.insert("region".into(), json!("global"));
+        store
+            .save_override(&Scope::Global, "coinbase", &global)
+            .await
+            .unwrap();
+        let mut personal = PluginConfig::default();
+        personal.config.insert("region".into(), json!("alice"));
+        personal.config.insert("depth".into(), json!(50));
+        store
+            .save_override(&Scope::User("alice".into()), "coinbase", &personal)
+            .await
+            .unwrap();
+
+        // alice sees file ⊕ global ⊕ user: her region wins, her depth wins.
+        let eff = store
+            .load_effective("coinbase", Some("alice"))
+            .await
+            .unwrap();
+        assert_eq!(
+            eff.config.get("region"),
+            Some(&json!("alice")),
+            "user layer wins"
+        );
+        assert_eq!(eff.config.get("depth"), Some(&json!(50)));
+
+        // A different user with no personal override sees file ⊕ global only.
+        let eff = store.load_effective("coinbase", Some("bob")).await.unwrap();
+        assert_eq!(
+            eff.config.get("region"),
+            Some(&json!("global")),
+            "global for bob"
+        );
+        assert_eq!(
+            eff.config.get("depth"),
+            Some(&json!(10)),
+            "file default for bob"
+        );
+
+        // The shared (no-user) view is file ⊕ global.
+        let eff = store.load_effective("coinbase", None).await.unwrap();
+        assert_eq!(eff.config.get("region"), Some(&json!("global")));
+    }
+
+    #[tokio::test]
+    async fn scopes_are_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        PluginStore::new(dir.path())
+            .save("kraken", &PluginConfig::default())
+            .unwrap();
+        let store = mem_store(dir.path()).await;
+
+        let mut personal = PluginConfig::default();
+        personal.config.insert("k".into(), json!("alice"));
+        store
+            .save_override(&Scope::User("alice".into()), "kraken", &personal)
+            .await
+            .unwrap();
+
+        // alice's override does not appear as a global override, and bob has none.
+        assert!(store
+            .load_override(&Scope::Global, "kraken")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .load_override(&Scope::User("bob".into()), "kraken")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .load_override(&Scope::User("alice".into()), "kraken")
+            .await
+            .unwrap()
+            .is_some());
     }
 }
