@@ -92,6 +92,12 @@ axum = "0.8"
 sha2 = "0.10"
 # Yubico OTP validation uses HMAC-SHA1 for the request/response signature.
 sha1 = "0.10"
+# Polymarket CLOB order signing: Keccak-256 (Ethereum's, not NIST SHA3) for the
+# EIP-712 digest, secp256k1 ECDSA (k256) for the wallet signature. Pure-Rust
+# RustCrypto, matching sha2/hmac above — no alloy/ethers Ethereum stack.
+sha3 = "0.10"
+k256 = { version = "0.13", features = ["ecdsa"] }
+hex = "0.4"
 hmac = "0.12"
 base64 = "0.22"
 # Kalshi API request signing (RSA-PSS over SHA-256).

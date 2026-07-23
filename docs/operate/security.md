@@ -22,8 +22,10 @@ implemented.
 > what the adapters actually read: `KALSHI_API_KEY_ID` + `KALSHI_PRIVATE_KEY`;
 > `MASSIVE_API_KEY`; and for Polymarket **all four** of `POLYMARKET_API_KEY`,
 > `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`, `POLYMARKET_WALLET_ADDRESS`
-> (any missing → the broker stays disarmed), plus `POLYMARKET_WALLET_KEY` to place
-> orders (see `polymarket.env.example`). The
+> (any missing → the broker stays disarmed), plus `POLYMARKET_WALLET_PRIVATE_KEY`
+> and the EIP-712 domain (`POLYMARKET_CHAIN_ID`, `POLYMARKET_EXCHANGE_ADDRESS`,
+> `POLYMARKET_SIGNATURE_TYPE`) to SIGN orders — sending is still gated on operator
+> sandbox validation (see `polymarket.env.example`). The
 > `secrets.toml`/deployment examples below describe the intended end state, not
 > current behavior.
 

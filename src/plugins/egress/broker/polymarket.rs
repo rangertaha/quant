@@ -6,11 +6,16 @@
 //! the environment (`from_env`, the `POLYMARKET_*` variables) — and held as
 //! [`Secret`], never hardcoded and never logged.
 //!
-//! **Order placement is intentionally unbuilt.** Polymarket orders are EIP-712
-//! structs signed by the funding wallet's private key; that signing path is a
-//! deliberate, un-armed follow-up. What *is* wired here is CLOB **L2 auth** — the
-//! HMAC scheme that authenticates reads — so `test_credentials` can confirm a
-//! connection without any ability to trade.
+//! **Order SIGNING is built and vector-verified; order SENDING is not.**
+//! Polymarket orders are EIP-712 structs signed by the funding wallet's private
+//! key. That signing path now exists here ([`PolymarketBroker::sign_order`], on
+//! the vector-verified [`super::eip712`] module): even fully armed, `submit`
+//! builds and signs the order but deliberately does NOT POST it, returning
+//! `LIVE.SANDBOX_VALIDATION_REQUIRED`. Sending is gated on an operator validating
+//! the exact CLOB order schema + `verifyingContract` against the venue sandbox —
+//! a wrong constant silently rejects real orders, and it cannot be checked
+//! without a live wallet. CLOB **L2 auth** (the HMAC scheme authenticating reads)
+//! is also wired, so `test_credentials` can confirm a connection without trading.
 //!
 //! Polymarket L2 request auth (per the CLOB docs) sends five headers:
 //! `POLY_ADDRESS`, `POLY_API_KEY`, `POLY_PASSPHRASE`, `POLY_TIMESTAMP`, and
@@ -23,11 +28,12 @@ use hmac::{Hmac, Mac};
 use rust_decimal::Decimal;
 use sha2::Sha256;
 
-use crate::core::event::Fill;
+use crate::core::event::{Fill, Side};
 use crate::core::{Error, Price, Result, Venue};
 use crate::engine::broker::{Broker, Order};
 use crate::server::secrets::Secret;
 
+use super::eip712::{self, ClobOrder, Eip712Domain};
 // The arming gates are the same four switches the Coinbase live broker uses;
 // share the type rather than re-defining it (one place answers "are we armed?").
 use super::coinbase::ArmingGates;
@@ -46,11 +52,56 @@ pub struct Credentials {
     pub address: Secret,
 }
 
+/// Venue-specific EIP-712 constants for order signing — **operator-configurable,
+/// never baked**. A wrong `chain_id` or `verifying_contract` makes the exchange
+/// re-derive a different digest and SILENTLY REJECT the signature, so these are
+/// read by name (env/config) and the operator must confirm them against
+/// Polymarket's authoritative spec. `verifying_contract = None` means "not
+/// configured" → signing refuses, keeping an unconfigured broker disarmed-safe.
+#[derive(Debug, Clone)]
+pub struct OrderDomain {
+    /// Polygon mainnet is 137 (the documented default). Confirm per venue.
+    pub chain_id: u64,
+    /// The CTF-Exchange contract address. There are DISTINCT addresses for the
+    /// standard and neg-risk exchanges — the operator supplies the right one.
+    pub verifying_contract: Option<[u8; 20]>,
+    /// 0 = EOA, 1 = POLY_PROXY, 2 = POLY_GNOSIS_SAFE.
+    pub signature_type: u8,
+}
+
+impl Default for OrderDomain {
+    fn default() -> Self {
+        // chain 137 (Polygon) is Polymarket's documented default; the contract is
+        // deliberately unset so nothing can sign until an operator configures it.
+        OrderDomain {
+            chain_id: 137,
+            verifying_contract: None,
+            signature_type: 0,
+        }
+    }
+}
+
+/// A signed CLOB order: the typed-data order plus its `0x`-hex signature. In this
+/// build it is PRODUCED but NOT sent — sending is gated on operator sandbox
+/// validation (see [`PolymarketBroker::submit`]).
+#[derive(Debug, Clone)]
+pub struct SignedOrder {
+    pub order: ClobOrder,
+    pub signature: String,
+}
+
 pub struct PolymarketBroker {
     http: reqwest::Client,
     base: String,
     venue: Venue,
     credentials: Option<Credentials>,
+    /// The funding wallet's secp256k1 PRIVATE key, read BY NAME
+    /// (`POLYMARKET_WALLET_PRIVATE_KEY`) and held as [`Secret`] — never written to
+    /// a file/test/log. `None` → cannot sign. This is the one secret that lets an
+    /// armed broker place orders; the assistant never supplies its value.
+    wallet_key: Option<Secret>,
+    /// EIP-712 signing constants (operator-configurable).
+    domain: OrderDomain,
     pub gates: ArmingGates,
     /// Orders that would have been sent. In dry-run this is the whole output.
     pub simulated: Vec<Order>,
@@ -67,6 +118,8 @@ impl PolymarketBroker {
             base: BASE.to_string(),
             venue,
             credentials: None,
+            wallet_key: None,
+            domain: OrderDomain::default(),
             gates: ArmingGates::default(),
             simulated: Vec::new(),
         }
@@ -80,6 +133,19 @@ impl PolymarketBroker {
 
     pub fn with_credentials(mut self, credentials: Credentials) -> Self {
         self.credentials = Some(credentials);
+        self
+    }
+
+    /// Set the wallet signing key (held as a [`Secret`]). Tests pass a fabricated
+    /// key; in production it is read by name via [`from_env`](Self::from_env).
+    pub fn with_wallet_key(mut self, key: impl Into<String>) -> Self {
+        self.wallet_key = Some(Secret::new(key.into()));
+        self
+    }
+
+    /// Set the EIP-712 signing domain (chain id, verifying contract, sig type).
+    pub fn with_domain(mut self, domain: OrderDomain) -> Self {
+        self.domain = domain;
         self
     }
 
@@ -109,8 +175,29 @@ impl PolymarketBroker {
             }),
             _ => None,
         };
+        // The wallet signing key + the EIP-712 domain, all read BY NAME. The key
+        // is the one secret that arms real placement; it is never stored back.
+        let wallet_key = var("POLYMARKET_WALLET_PRIVATE_KEY");
+        let chain_id = std::env::var("POLYMARKET_CHAIN_ID")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(137);
+        let verifying_contract = std::env::var("POLYMARKET_EXCHANGE_ADDRESS")
+            .ok()
+            .and_then(|s| eip712::parse_address(&s).ok());
+        let signature_type = std::env::var("POLYMARKET_SIGNATURE_TYPE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
         let mut b = Self::new(venue);
         b.credentials = credentials;
+        b.wallet_key = wallet_key;
+        b.domain = OrderDomain {
+            chain_id,
+            verifying_contract,
+            signature_type,
+        };
         b
     }
 
@@ -191,6 +278,119 @@ impl PolymarketBroker {
             }),
         }
     }
+
+    /// The EIP-712 domain for this broker, erroring if the verifying contract is
+    /// not configured (so an unconfigured broker cannot sign).
+    fn eip712_domain(&self) -> Result<Eip712Domain> {
+        let verifying_contract = self.domain.verifying_contract.ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "LIVE.NO_EXCHANGE_ADDRESS: set POLYMARKET_EXCHANGE_ADDRESS to the \
+                 CTF-Exchange verifying contract (operator must confirm the correct address)"
+            ))
+        })?;
+        Ok(Eip712Domain {
+            name: "Polymarket CTF Exchange".to_string(),
+            version: "1".to_string(),
+            chain_id: self.domain.chain_id,
+            verifying_contract,
+        })
+    }
+
+    /// Map our [`Order`] + reference price into the exchange's [`ClobOrder`].
+    ///
+    /// Amounts are in the venue's 1e6 base units. For a BUY the maker gives USDC
+    /// (`price·qty`) and takes shares (`qty`); a SELL is the mirror. **This
+    /// mapping — rounding, fee handling, and the salt/expiration/nonce policy —
+    /// is exactly what the operator must validate against the CLOB sandbox before
+    /// arming.**
+    fn build_clob_order(
+        &self,
+        order: &Order,
+        reference: Price,
+        ts: DateTime<Utc>,
+        maker: [u8; 20],
+        signer: [u8; 20],
+    ) -> Result<ClobOrder> {
+        let token_id = order
+            .symbol
+            .as_str()
+            .strip_prefix("PM-")
+            .ok_or_else(|| {
+                Error::Other(anyhow::anyhow!(
+                    "symbol is not PM-<tokenId>: {}",
+                    order.symbol.as_str()
+                ))
+            })?
+            .to_string();
+
+        let shares = to_base_units(order.qty.0)?;
+        let usdc = to_base_units(reference.0 * order.qty.0)?;
+        let (side, maker_amount, taker_amount) = match order.side {
+            Side::Buy => (0u8, usdc, shares),
+            Side::Sell => (1u8, shares, usdc),
+        };
+
+        Ok(ClobOrder {
+            // A real placement needs a random salt; deterministic-from-timestamp
+            // is fine here because this order is signed for validation, not sent.
+            salt: ts.timestamp().max(0) as u128,
+            maker,
+            signer,
+            taker: [0u8; 20],
+            token_id,
+            maker_amount,
+            taker_amount,
+            expiration: 0,
+            nonce: 0,
+            fee_rate_bps: 0,
+            side,
+            signature_type: self.domain.signature_type,
+        })
+    }
+
+    /// Build and EIP-712-sign a CLOB order with the wallet key (read by name).
+    /// Errors if the key/credentials/domain are not configured. Does NOT send.
+    pub fn sign_order(
+        &self,
+        order: &Order,
+        reference: Price,
+        ts: DateTime<Utc>,
+    ) -> Result<SignedOrder> {
+        let key = self.wallet_key.as_ref().ok_or_else(|| {
+            Error::Other(anyhow::anyhow!(
+                "LIVE.NO_WALLET_KEY: set POLYMARKET_WALLET_PRIVATE_KEY (read by name, never stored)"
+            ))
+        })?;
+        let private_key = eip712::parse_private_key(key.expose())?;
+        let signer = eip712::address_of(&private_key)?;
+
+        let creds = self
+            .credentials
+            .as_ref()
+            .ok_or_else(|| Error::Other(anyhow::anyhow!("LIVE.NO_CREDENTIALS")))?;
+        let maker = eip712::parse_address(creds.address.expose())?;
+
+        let clob = self.build_clob_order(order, reference, ts, maker, signer)?;
+        let digest = clob.digest(&self.eip712_domain()?)?;
+        let signature = eip712::sig_hex(&eip712::sign_digest(&private_key, &digest)?);
+        Ok(SignedOrder {
+            order: clob,
+            signature,
+        })
+    }
+}
+
+/// Convert a decimal amount to the venue's 1e6 base units (integer), rejecting
+/// negatives and out-of-range magnitudes.
+fn to_base_units(v: Decimal) -> Result<u128> {
+    use rust_decimal::prelude::ToPrimitive;
+    let scaled = (v * Decimal::from(1_000_000u64)).round();
+    if scaled.is_sign_negative() {
+        return Err(Error::Other(anyhow::anyhow!("negative amount: {v}")));
+    }
+    scaled
+        .to_u128()
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("amount out of range: {v}")))
 }
 
 impl Broker for PolymarketBroker {
@@ -216,17 +416,27 @@ impl Broker for PolymarketBroker {
             });
         }
 
-        // Armed. Unlike the Coinbase broker (whose live order logic is built as
-        // the opt-in `place_order`), Polymarket order placement needs EIP-712
-        // typed-data signing with a secp256k1 wallet key — and the workspace has
-        // no secp256k1 / EIP-712 crypto deps. Implementing that hash+signature
-        // blind, with no way to validate it against the venue, is a money-path
-        // hazard (a subtly-wrong signature = rejected orders), so it is a scoped
-        // follow-up: add the crypto deps, implement the CLOB order EIP-712 hash to
-        // spec, and validate against the sandbox before wiring. No trade here.
+        // Armed. The EIP-712 signing path is now BUILT (see `sign_order` and the
+        // vector-verified `eip712` module): we build and sign the order here to
+        // prove the whole path end-to-end. But we deliberately DO NOT POST it. The
+        // exact CLOB order schema + verifyingContract can only be confirmed against
+        // Polymarket's sandbox with a live wallet — an OPERATOR step — and a
+        // subtly-wrong constant silently rejects real orders. So sending stays
+        // gated behind that validation: no byte reaches the venue from here.
+        let signed = self.sign_order(order, reference, ts)?;
+        tracing::warn!(
+            symbol = order.symbol.as_str(),
+            side = ?order.side,
+            qty = %order.qty,
+            "Polymarket order SIGNED but NOT sent — sending is gated on operator sandbox validation"
+        );
+        // Keep the signed order out of logs; the signature and amounts are not
+        // secrets, but they are noise and could leak the wallet address.
+        let _ = signed;
         Err(Error::Other(anyhow::anyhow!(
-            "LIVE.NOT_IMPLEMENTED: Polymarket order placement needs EIP-712 signing \
-             (secp256k1) — crypto deps + venue validation required, deliberately unbuilt"
+            "LIVE.SANDBOX_VALIDATION_REQUIRED: the order was EIP-712 signed, but sending is \
+             gated until the CLOB order schema + verifyingContract are validated against the \
+             venue sandbox (an operator step). No order was sent."
         )))
     }
 }
@@ -280,6 +490,114 @@ mod tests {
         assert_eq!(fill.price, Price(dec!(0.52)));
         assert_eq!(fill.qty, Quantity(dec!(10)));
         assert_eq!(b.simulated.len(), 1, "the order was recorded, not sent");
+    }
+
+    /// A 32-byte secp256k1 key (privkey = 1) whose address is the canonical
+    /// `0x7e5f…395bdf`. Fabricated — never a real funding key.
+    const TEST_WALLET_KEY: &str =
+        "0x0000000000000000000000000000000000000000000000000000000000000001";
+
+    fn signing_broker() -> PolymarketBroker {
+        PolymarketBroker::new(Venue::PolymarketUs)
+            .with_credentials(creds())
+            .with_wallet_key(TEST_WALLET_KEY)
+            .with_domain(OrderDomain {
+                chain_id: 137,
+                verifying_contract: Some([0x11; 20]),
+                signature_type: 0,
+            })
+    }
+
+    fn fully_armed() -> ArmingGates {
+        ArmingGates {
+            kill_switch: false,
+            live_enabled: true,
+            dry_run: false,
+            credentials_tested: true,
+        }
+    }
+
+    #[test]
+    fn sign_order_signs_with_the_wallet_and_maps_a_buy() {
+        let signed = signing_broker()
+            .sign_order(&order(), Price(dec!(0.52)), ts())
+            .unwrap();
+
+        // The signer field is the wallet's derived address (privkey 1).
+        let mut pk1 = [0u8; 32];
+        pk1[31] = 1;
+        assert_eq!(signed.order.signer, eip712::address_of(&pk1).unwrap());
+
+        // A 65-byte signature → `0x` + 130 hex chars.
+        assert!(signed.signature.starts_with("0x"));
+        assert_eq!(signed.signature.len(), 2 + 130);
+
+        // BUY: side 0; maker gives USDC (0.52·10 = 5.2 → 5_200_000), takes shares
+        // (10 → 10_000_000). tokenId is the symbol minus the PM- prefix.
+        assert_eq!(signed.order.side, 0);
+        assert_eq!(signed.order.maker_amount, 5_200_000);
+        assert_eq!(signed.order.taker_amount, 10_000_000);
+        assert_eq!(signed.order.token_id, "71321045");
+    }
+
+    #[test]
+    fn a_sell_mirrors_the_amounts() {
+        let mut o = order();
+        o.side = Side::Sell;
+        let signed = signing_broker()
+            .sign_order(&o, Price(dec!(0.52)), ts())
+            .unwrap();
+        assert_eq!(signed.order.side, 1);
+        assert_eq!(signed.order.maker_amount, 10_000_000, "gives shares");
+        assert_eq!(signed.order.taker_amount, 5_200_000, "takes USDC");
+    }
+
+    #[test]
+    fn signing_requires_the_wallet_key() {
+        let b = PolymarketBroker::new(Venue::PolymarketUs)
+            .with_credentials(creds())
+            .with_domain(OrderDomain {
+                chain_id: 137,
+                verifying_contract: Some([0x11; 20]),
+                signature_type: 0,
+            });
+        let err = b
+            .sign_order(&order(), Price(dec!(0.52)), ts())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NO_WALLET_KEY"), "got: {err}");
+    }
+
+    #[test]
+    fn signing_requires_the_exchange_address() {
+        // Default domain leaves verifying_contract unset.
+        let b = PolymarketBroker::new(Venue::PolymarketUs)
+            .with_credentials(creds())
+            .with_wallet_key(TEST_WALLET_KEY);
+        let err = b
+            .sign_order(&order(), Price(dec!(0.52)), ts())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NO_EXCHANGE_ADDRESS"), "got: {err}");
+    }
+
+    /// The safety property: even FULLY ARMED, submit signs but never sends — it
+    /// returns the sandbox-validation gate and records no fill.
+    #[test]
+    fn an_armed_submit_signs_but_never_sends() {
+        let mut b = signing_broker();
+        b.gates = fully_armed();
+        assert!(b.gates.is_armed(), "the test broker is armed");
+
+        let err = b
+            .submit(&order(), Price(dec!(0.52)), ts())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SANDBOX_VALIDATION_REQUIRED"), "got: {err}");
+        assert!(
+            b.simulated.is_empty(),
+            "armed path sends nothing and records no simulated fill"
+        );
     }
 
     #[test]
