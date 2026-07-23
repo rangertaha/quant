@@ -37,7 +37,7 @@ to its components.
 | **Egress** | orders/alerts out — `Broker` / `Notifier` ports; fills return | [17](diagrams/17-broker-port.svg) | **[egress components](concepts/architecture/egress.md)** |
 | **Secrets** | shared `SecretStore` — names in config, values `0600`/keyring | — | [operate/config](operate/config.md) |
 | **Market Data store** | Parquet catalogue + DataFusion over a pluggable object store | [10](diagrams/10-market-data-db.svg) | **[stores components](concepts/architecture/stores.md)** |
-| **Analysis store** | *(planned)* SurrealDB — entities · relations · news · RAG | [11](diagrams/11-analysis-db.svg) | [stores components](concepts/architecture/stores.md) |
+| **Analysis store** | *(partly built)* SurrealDB — entities · relations · news · config · secrets built; RAG planned | [11](diagrams/11-analysis-db.svg) | [stores components](concepts/architecture/stores.md) |
 | **Orders store** | append-only event store (SQLite \| PostgreSQL) → projections | [12](diagrams/12-orders-db.svg) | [stores components](concepts/architecture/stores.md) |
 | **Desktop UI** | a consumer, not a stage — registry-driven TradingView-style client over the API | [18](diagrams/18-ui-registries.svg) · [19](diagrams/19-ui-shell.svg) | [ui architecture](concepts/architecture/ui.md) · [ui components](concepts/architecture/ui-components.md) |
 
@@ -129,8 +129,19 @@ severity-routed notifiers, jobs (`backfill`/`verify`/`reconcile`/`backtest`/`swe
 `POST /jobs`, the `backtest` job recording a dashboard-renderable run artifact),
 and all three signal transports — an HTTP poller (`--signal-source`), a websocket
 (`--ws-signal-source`), and a webhook received at `POST /signals/:name`
-(`--webhook-signal`). What does not: general config files (`config.toml`), the
-event log wired into any runnable command, and live order submission.
+(`--webhook-signal`).
+
+Built since then: a `config.toml` plus a pluggable object store (local · S3 · GCS);
+the durable event log wired into `serve` (append + verified replay-on-boot behind
+`[state].enabled`); a **SurrealDB analysis store** — runtime config overrides,
+at-rest-encrypted secrets, an RSS/Atom **news** feed with sentiment, and an
+**entity/profile database** (groups · people · places · things · assets) with a
+runtime meta-schema and typed relationships; **multi-user auth** with RBAC and
+YubiKey 2FA on safety-critical operations; Prometheus `/metrics`; smart order
+routing across venues; and **Polymarket** wired for paper trading with gated,
+vector-verified EIP-712 order signing. What still does not exist is **live order
+submission**: every broker either stays disarmed (Coinbase) or signs but
+deliberately refuses to send pending operator sandbox validation (Polymarket).
 
 The full plan, including the v1 post-mortem that motivates these choices, is
 in [../PLAN.md](../PLAN.md).

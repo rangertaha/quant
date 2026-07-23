@@ -42,7 +42,6 @@
   <!-- Legend -->
   <rect class="comp" x="726" y="35" width="14" height="12" rx="2"/><text class="lgd" x="746" y="45">component</text>
   <rect class="store" x="828" y="35" width="14" height="12" rx="2"/><text class="lgd" x="848" y="45">store</text>
-  <rect class="planned" x="912" y="35" width="14" height="12" rx="2"/><text class="lgd" x="932" y="45">planned</text>
 
   <!-- API façade -->
   <rect class="api" x="40" y="118" width="920" height="40" rx="9"/>
@@ -115,11 +114,10 @@
   <text class="sub"  x="180" y="472" text-anchor="middle">Parquet catalogue · bars · ticks</text>
   <text class="sub"  x="180" y="488" text-anchor="middle">L1/L2/L3 · store: local · S3 · GCS</text>
 
-  <rect class="planned" x="360" y="426" width="280" height="76" rx="10"/>
-  <text class="tag"  x="500" y="443" text-anchor="middle">PLANNED</text>
-  <text class="name" x="500" y="461" text-anchor="middle">Analysis DB</text>
-  <text class="sub"  x="500" y="479" text-anchor="middle">entities · relations · news · RAG</text>
-  <text class="sub"  x="500" y="494" text-anchor="middle">SurrealDB</text>
+  <rect class="store" x="360" y="426" width="280" height="76" rx="10"/>
+  <text class="name" x="500" y="455" text-anchor="middle">Analysis DB</text>
+  <text class="sub"  x="500" y="473" text-anchor="middle">entities · relations · news (built)</text>
+  <text class="sub"  x="500" y="488" text-anchor="middle">SurrealDB · RAG planned</text>
 
   <rect class="store" x="680" y="426" width="280" height="76" rx="10"/>
   <text class="name" x="820" y="452" text-anchor="middle">Orders DB</text>
