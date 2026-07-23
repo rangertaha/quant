@@ -1689,6 +1689,20 @@ async fn serve(
     if jwt.is_some() {
         println!("  auth · JWT login at POST /login");
     }
+    // Yubico OTP validator: the second factor for safety-critical ops. `None`
+    // unless QUANT_YUBICO_CLIENT_ID + QUANT_YUBICO_SECRET_KEY are set; the
+    // validator URL is QUANT_YUBICO_VERIFY_URL or the public YubiCloud. A
+    // malformed secret is fatal (fail closed) rather than a silently-absent 2FA.
+    let yubico = {
+        let url = std::env::var("QUANT_YUBICO_VERIFY_URL").ok();
+        match quant::server::yubico::Yubico::from_env(url.as_deref()) {
+            Ok(y) => y.map(Arc::new),
+            Err(e) => return Err(e),
+        }
+    };
+    if yubico.is_some() {
+        println!("  auth · 2FA enabled (YubiKey OTP on safety-critical operations)");
+    }
 
     let state = Arc::new(AppState {
         supervisor: supervisor.clone(),
@@ -1707,6 +1721,7 @@ async fn serve(
         config_store,
         auth,
         jwt,
+        yubico,
         webhooks,
         events: events_tx.clone(),
         metrics,

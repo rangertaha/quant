@@ -166,6 +166,11 @@ pub struct AppState {
     /// The JWT codec for session tokens. `Some` when `QUANT_JWT_SECRET` is set;
     /// `None` disables the `/login` flow (API tokens + bootstrap still work).
     pub jwt: Option<Arc<crate::server::jwt::Jwt>>,
+    /// The Yubico OTP validator client — the second factor for safety-critical
+    /// operations. `Some` when `QUANT_YUBICO_CLIENT_ID` + `QUANT_YUBICO_SECRET_KEY`
+    /// are set. `None` leaves 2FA undeployed: safety-critical routes are governed
+    /// by permission alone (the break-glass admin can always reach them).
+    pub yubico: Option<Arc<crate::server::yubico::Yubico>>,
     /// Webhook signal sinks by name. `POST /signals/:name` parses a body into a
     /// value and feeds it onto the channel the runner drains. Empty unless
     /// `serve` was given `--webhook-signal` configs — a server with no webhooks
@@ -243,6 +248,14 @@ pub struct Identity {
     pub username: String,
     pub permissions: std::collections::BTreeSet<crate::store::auth::Permission>,
     pub yubikeys: Vec<String>,
+    /// The YubiKey OTP presented on this request (the `X-Yubico-OTP` header), if
+    /// any. The 2FA gate ([`enforce`]) consumes it for safety-critical ops; a
+    /// non-2FA request leaves it `None`.
+    pub otp: Option<String>,
+    /// True only for the break-glass [`Identity::bootstrap`] admin, which bypasses
+    /// the second factor — it is the physical `QUANT_TOKEN` and must always reach
+    /// the kill switch even before any YubiKey is enrolled.
+    pub is_bootstrap: bool,
 }
 
 impl Identity {
@@ -255,6 +268,8 @@ impl Identity {
                 .copied()
                 .collect(),
             yubikeys: Vec::new(),
+            otp: None,
+            is_bootstrap: true,
         }
     }
 
@@ -263,6 +278,8 @@ impl Identity {
             username: u.username,
             permissions: u.permissions,
             yubikeys: u.yubikeys,
+            otp: None,
+            is_bootstrap: false,
         }
     }
 
@@ -283,6 +300,73 @@ impl Identity {
                     "the '{}' permission is required for this operation",
                     perm.as_str()
                 ),
+            })
+        }
+    }
+}
+
+/// Authorize `identity` for `perm`: RBAC first, then — for a safety-critical
+/// permission on a non-bootstrap caller when the server has 2FA configured — a
+/// valid YubiKey OTP enrolled to that caller.
+///
+/// Layering: the bootstrap break-glass admin bypasses the second factor (it must
+/// always reach the kill switch); a server with no validator configured governs
+/// by permission alone (2FA is opt-in per deployment, so enabling multi-user does
+/// not silently lock the safety-critical routes). When 2FA *is* configured, a
+/// missing OTP is a `401` (present the second factor), a rejected or foreign OTP
+/// is a `403`, and an unreachable validator is a `503` (fail closed — we never
+/// wave a safety-critical op through on validator error).
+async fn enforce(
+    state: &Shared,
+    identity: &Identity,
+    perm: crate::store::auth::Permission,
+) -> std::result::Result<(), ApiError> {
+    identity.require(perm)?;
+    if !perm.requires_2fa() || identity.is_bootstrap {
+        return Ok(());
+    }
+    let Some(yubico) = &state.yubico else {
+        // 2FA not deployed on this server — the permission check governs.
+        return Ok(());
+    };
+    let otp = identity
+        .otp
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            code: "AUTH.2FA_REQUIRED",
+            message: format!(
+                "the '{}' permission requires a YubiKey OTP (X-Yubico-OTP header)",
+                perm.as_str()
+            ),
+        })?;
+    let nonce = crate::server::yubico::nonce();
+    match yubico.verify(otp, &nonce).await {
+        Ok(crate::server::yubico::Verdict::Ok { public_id }) => {
+            if identity.yubikeys.iter().any(|k| k == &public_id) {
+                Ok(())
+            } else {
+                // A valid OTP from a key that is not this user's is not a second
+                // factor for THIS account.
+                Err(ApiError {
+                    status: StatusCode::FORBIDDEN,
+                    code: "AUTH.2FA_NOT_ENROLLED",
+                    message: "that YubiKey is not enrolled to your account".into(),
+                })
+            }
+        }
+        Ok(crate::server::yubico::Verdict::Rejected { status }) => Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            code: "AUTH.2FA_INVALID",
+            message: format!("the YubiKey OTP was rejected ({status})"),
+        }),
+        Err(e) => {
+            tracing::warn!(user = %identity.username, "2FA validator error: {e}");
+            Err(ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "AUTH.2FA_UNAVAILABLE",
+                message: "the 2FA validator could not be reached".into(),
             })
         }
     }
@@ -443,10 +527,20 @@ async fn require_auth(
     next: Next,
 ) -> std::result::Result<Response, ApiError> {
     let bearer = bearer_of(request.headers()).to_string();
+    // The optional second factor rides alongside the bearer on its own header, so
+    // the same OTP is available to whichever safety-critical handler the request
+    // targets without threading a body field through every route.
+    let otp = request
+        .headers()
+        .get("x-yubico-otp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
     match authenticate(&state, &bearer).await {
-        Some(identity) => {
-            // Attach the caller so handlers can enforce per-route permissions
-            // (the next stage) and attribute audit records.
+        Some(mut identity) => {
+            identity.otp = otp;
+            // Attach the caller so handlers can enforce per-route permissions and
+            // the 2FA gate, and attribute audit records.
             request.extensions_mut().insert(identity);
             Ok(next.run(request).await)
         }
@@ -1249,7 +1343,9 @@ async fn run_command(
         Action::Pause => (Permission::RunCommands, "pause"),
         Action::Resume => (Permission::RunCommands, "resume"),
     };
-    identity.require(perm)?;
+    // RBAC + 2FA: flatten/kill are safety-critical, so when the server has 2FA
+    // configured they additionally require a valid enrolled YubiKey OTP.
+    enforce(&state, &identity, perm).await?;
     // Audit who invoked it, before the mutation (and before the sync lock, since
     // the audit append is async). `dry_run` commands are recorded too.
     audit(&state, &identity, action_name, cmd.reason.as_deref()).await;
@@ -1439,7 +1535,12 @@ async fn set_secret(
     Extension(identity): Extension<Identity>,
     Json(body): Json<SetSecret>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    identity.require(crate::store::auth::Permission::ManageSecrets)?;
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageSecrets,
+    )
+    .await?;
     audit(&state, &identity, "secret-set", Some(&body.name)).await;
     // NOTE: this handler must never log its body. Rotation is audited by NAME
     // and fingerprint, never by value.
@@ -1482,7 +1583,12 @@ async fn remove_secret(
     Extension(identity): Extension<Identity>,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    identity.require(crate::store::auth::Permission::ManageSecrets)?;
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageSecrets,
+    )
+    .await?;
     audit(&state, &identity, "secret-remove", Some(&name)).await;
     // Remove from the durable store too, so a restart does not resurrect it.
     if let Some(store) = &state.config_store {
@@ -1957,6 +2063,10 @@ mod tests {
     }
 
     fn state_with_token(token: &str) -> Shared {
+        build_state(token, None)
+    }
+
+    fn build_state(token: &str, yubico: Option<Arc<crate::server::yubico::Yubico>>) -> Shared {
         Arc::new(AppState {
             supervisor: Arc::new(Mutex::new(Supervisor::new(Decimal::from(100_000)))),
             secrets: Mutex::new(SecretStore::new()),
@@ -1972,6 +2082,7 @@ mod tests {
             config_store: None,
             auth: None,
             jwt: None,
+            yubico,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -2170,6 +2281,7 @@ mod tests {
             config_store: None,
             auth: Some(auth),
             jwt: Some(jwt.clone()),
+            yubico: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -2273,6 +2385,7 @@ mod tests {
             config_store: None,
             auth: None,
             jwt: None,
+            yubico: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -2350,6 +2463,8 @@ mod tests {
             username: "v".into(),
             permissions: BTreeSet::from([Permission::Read]),
             yubikeys: vec![],
+            otp: None,
+            is_bootstrap: false,
         };
         let err = run_command(State(s.clone()), Extension(viewer), Json(kill()))
             .await
@@ -2370,6 +2485,186 @@ mod tests {
         .expect("admin may kill");
         assert!(ok.status().is_success());
         assert!(s.supervisor.lock().unwrap().kill_switch);
+    }
+
+    // --- Stage 5: the 2FA gate ---------------------------------------------
+
+    // A 44-char modhex OTP; its public ID (first 12 chars) is the enrolled key.
+    const TEST_OTP: &str = "ccccccfhcbukdefghijklnrtuvcbdefghijklnrtuvcb";
+    const TEST_PUBLIC_ID: &str = "ccccccfhcbuk";
+    const TEST_YUBICO_SECRET: &[u8] = b"stage5-shared-secret";
+
+    /// A mock validator that behaves like a real one: it reads the request's
+    /// `otp`+`nonce`, and returns a reply signed with the shared secret that
+    /// echoes them back with a fixed `status`. Echoing the *request's* nonce is
+    /// what lets `enforce` (which mints a fresh random nonce per call) round-trip.
+    struct MockValidator {
+        status: &'static str,
+    }
+
+    impl wiremock::Respond for MockValidator {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            use base64::Engine as _;
+            use hmac::{Hmac, Mac};
+            use sha1::Sha1;
+            let q: std::collections::HashMap<_, _> =
+                request.url.query_pairs().into_owned().collect();
+            let otp = q.get("otp").cloned().unwrap_or_default();
+            let nonce = q.get("nonce").cloned().unwrap_or_default();
+            // Sign over the response fields (except h), sorted by key.
+            let mut pairs = [
+                ("nonce", nonce.as_str()),
+                ("otp", otp.as_str()),
+                ("status", self.status),
+            ];
+            pairs.sort_by(|a, b| a.0.cmp(b.0));
+            let canon = pairs
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            let mut mac = Hmac::<Sha1>::new_from_slice(TEST_YUBICO_SECRET).unwrap();
+            mac.update(canon.as_bytes());
+            let h = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+            let body = format!(
+                "otp={otp}\r\nnonce={nonce}\r\nstatus={}\r\nh={h}",
+                self.status
+            );
+            wiremock::ResponseTemplate::new(200).set_body_string(body)
+        }
+    }
+
+    /// Stand up a mock validator with a given verdict `status` and build a state
+    /// whose 2FA is wired to it.
+    async fn state_with_2fa(status: &'static str) -> (wiremock::MockServer, Shared) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(MockValidator { status })
+            .mount(&server)
+            .await;
+
+        let yubico = crate::server::yubico::Yubico::new(
+            "1",
+            TEST_YUBICO_SECRET.to_vec(),
+            format!("{}/wsapi/2.0/verify", server.uri()),
+        );
+        let s = build_state("test-token", Some(Arc::new(yubico)));
+        (server, s)
+    }
+
+    fn identity_with(
+        perms: &[crate::store::auth::Permission],
+        yubikeys: &[&str],
+        otp: Option<&str>,
+    ) -> Identity {
+        Identity {
+            username: "op".into(),
+            permissions: perms.iter().copied().collect(),
+            yubikeys: yubikeys.iter().map(|s| s.to_string()).collect(),
+            otp: otp.map(str::to_string),
+            is_bootstrap: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_safety_critical_op_without_an_otp_demands_the_second_factor() {
+        use crate::store::auth::Permission;
+        let (_srv, s) = state_with_2fa("OK").await;
+        let id = identity_with(&[Permission::ManageSecrets], &[TEST_PUBLIC_ID], None);
+        let err = enforce(&s, &id, Permission::ManageSecrets)
+            .await
+            .expect_err("no OTP presented");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "AUTH.2FA_REQUIRED");
+    }
+
+    #[tokio::test]
+    async fn a_valid_enrolled_otp_passes_the_second_factor() {
+        use crate::store::auth::Permission;
+        let (_srv, s) = state_with_2fa("OK").await;
+        // The enrolled key's public ID matches the OTP's, and the validator (via
+        // the mock echoing enforce's random nonce) says OK — so the gate opens.
+        let id = identity_with(
+            &[Permission::ManageSecrets],
+            &[TEST_PUBLIC_ID],
+            Some(TEST_OTP),
+        );
+        enforce(&s, &id, Permission::ManageSecrets)
+            .await
+            .expect("a valid enrolled OTP passes");
+    }
+
+    #[tokio::test]
+    async fn a_valid_otp_from_an_unenrolled_key_is_forbidden() {
+        use crate::store::auth::Permission;
+        let (_srv, s) = state_with_2fa("OK").await;
+        // The validator accepts the OTP, but the key's public ID is not enrolled
+        // to THIS user, so it is not their second factor.
+        let id = identity_with(
+            &[Permission::ManageSecrets],
+            &["someotherkeyid"],
+            Some(TEST_OTP),
+        );
+        let err = enforce(&s, &id, Permission::ManageSecrets)
+            .await
+            .expect_err("foreign key");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "AUTH.2FA_NOT_ENROLLED");
+    }
+
+    #[tokio::test]
+    async fn a_validator_rejection_is_forbidden() {
+        use crate::store::auth::Permission;
+        let (_srv, s) = state_with_2fa("REPLAYED_OTP").await;
+        let id = identity_with(
+            &[Permission::ManageSecrets],
+            &[TEST_PUBLIC_ID],
+            Some(TEST_OTP),
+        );
+        let err = enforce(&s, &id, Permission::ManageSecrets)
+            .await
+            .expect_err("replayed OTP");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "AUTH.2FA_INVALID");
+    }
+
+    #[tokio::test]
+    async fn the_bootstrap_admin_bypasses_the_second_factor() {
+        use crate::store::auth::Permission;
+        let (_srv, s) = state_with_2fa("OK").await;
+        // Bootstrap holds every permission and no enrolled key, yet passes a
+        // safety-critical op even with 2FA configured — it is the break-glass.
+        enforce(&s, &Identity::bootstrap(), Permission::ManageSecrets)
+            .await
+            .expect("break-glass bypasses 2FA");
+    }
+
+    #[tokio::test]
+    async fn with_no_validator_configured_permission_alone_governs() {
+        use crate::store::auth::Permission;
+        // No yubico on this state: a permitted user passes a safety-critical op
+        // without any OTP (2FA is opt-in per deployment; enabling multi-user
+        // must not silently lock the safety-critical routes).
+        let s = state();
+        let id = identity_with(&[Permission::ManageSecrets], &[], None);
+        enforce(&s, &id, Permission::ManageSecrets)
+            .await
+            .expect("2FA undeployed -> permission governs");
+    }
+
+    #[tokio::test]
+    async fn a_non_safety_critical_permission_skips_2fa_entirely() {
+        use crate::store::auth::Permission;
+        let (_srv, s) = state_with_2fa("OK").await;
+        // RunCommands is not a 2FA permission, so no OTP is required even with a
+        // validator configured.
+        let id = identity_with(&[Permission::RunCommands], &[], None);
+        enforce(&s, &id, Permission::RunCommands)
+            .await
+            .expect("non-2FA permission needs no second factor");
     }
 
     // -- webhook signal ingress -------------------------------------------
@@ -2409,6 +2704,7 @@ mod tests {
             config_store: None,
             auth: None,
             jwt: None,
+            yubico: None,
             webhooks,
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -2484,6 +2780,7 @@ mod tests {
             config_store: None,
             auth: None,
             jwt: None,
+            yubico: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
@@ -2766,6 +3063,7 @@ mod tests {
             config_store: None,
             auth: None,
             jwt: None,
+            yubico: None,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
