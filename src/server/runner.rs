@@ -521,7 +521,19 @@ pub fn drive_signals(
 
     if let Some(store) = signals {
         if !accepted.is_empty() {
-            store.write(&accepted)?;
+            // Signal HISTORY is a best-effort, non-money-path side effect. Its
+            // write happens AFTER on_signal/dispatch have already applied fills to
+            // the supervisor position (line ~516-518), so propagating this error
+            // with `?` would make the caller discard the whole outcome — stranding
+            // those already-applied fills out of the recorder AND the durable
+            // money-path log, diverging recorded equity and log-replay from the
+            // true position for the rest of the session. Log and carry on: the
+            // money path (the returned outcome) must survive a signal-store
+            // failure. (drive_bar writes BEFORE dispatch, so it can abort cleanly;
+            // this path cannot, so it must not abort at all.)
+            if let Err(e) = store.write(&accepted) {
+                tracing::error!("signal history write failed (fills already applied): {e}");
+            }
         }
     }
     Ok(outcome)
@@ -1905,6 +1917,77 @@ mod tests {
             Some(0.0),
             "the channel-fed signal flattened the bot one bar later"
         );
+    }
+
+    /// Regression: a signal-path fill is applied to the supervisor inside
+    /// on_signal/dispatch BEFORE the (best-effort, non-money-path) signal-history
+    /// write. A failed history write must NOT propagate — otherwise the caller
+    /// discards the whole outcome and the already-applied fill never reaches the
+    /// recorder or the durable money-path log, diverging both from the true
+    /// position. drive_signals must return Ok with the fill intact.
+    #[tokio::test]
+    async fn a_signal_history_write_failure_does_not_drop_the_fill() {
+        use crate::plugins::ingress::signal_source::ChannelSignalSource;
+
+        // A bot that opens a position the instant a "go" signal fires.
+        const REACTOR: &str = r#"
+            fn config() { #{ instrument: "BTC-USD", timeframe: "1h",
+                             indicators: #{ a: sma(1) },
+                             subscribe: ["go"] } }
+            fn on_bar(ctx) { 0.0 }
+            fn on_signal(ctx, sig) { 1.0 }
+        "#;
+
+        let mut sup = Supervisor::new(dec!(100000));
+        let spec = SignalSpec::text("go", Duration::hours(6)).unwrap();
+        sup.register_source_signals("feed", std::slice::from_ref(&spec))
+            .unwrap();
+        sup.add(
+            BotHandle::new(
+                "r",
+                sym(),
+                Box::new(RhaiBot::compile("r", REACTOR).unwrap()),
+            ),
+            dec!(0.1),
+        )
+        .unwrap();
+        let mut broker = router_with_sim();
+
+        let (chan, tx) = ChannelSignalSource::new("feed", vec![spec], 8);
+        let mut sources: Vec<Box<dyn SignalSource>> = vec![Box::new(chan)];
+        tx.send(
+            SignalValue::immediate(
+                SignalName::new("go").unwrap(),
+                bar(100.0, 0).ts_close,
+                SignalDatum::Text("now".into()),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // A SignalStore rooted UNDER a regular file: its write does
+        // create_dir_all(<file>/signals/go), which fails because an ancestor is a
+        // file — simulating a disk/IO failure on the history write.
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let failing = SignalStore::new(f.path());
+
+        let outcome = drive_signals(
+            &mut sup,
+            &mut broker,
+            &mut sources,
+            Price(dec!(100)),
+            Some(&failing),
+            Utc::now(),
+        )
+        .expect("a signal-history write failure must not abort the money path");
+        assert!(
+            !outcome.filled.is_empty(),
+            "the fill applied before the failed history write must survive in the outcome"
+        );
+        // The fill also really moved the supervisor position — the outcome and the
+        // live position agree (the divergence this guards against).
+        assert!(!sup.get("r").unwrap().position.is_zero());
     }
 
     // -- live run recording -----------------------------------------------
