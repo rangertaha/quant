@@ -342,7 +342,7 @@ enum BotCmd {
         symbol: String,
         #[arg(long, default_value = "1h", value_name = "TF", help = TF_HELP)]
         tf: String,
-        /// Live feed to trade against: `coinbase` or `binance`.
+        /// Live feed to trade against, e.g. `coinbase`, `binance`, `polymarket_us`.
         #[arg(long, default_value = "coinbase", value_name = "VENUE")]
         venue: String,
         /// Rhai script to paper-trade

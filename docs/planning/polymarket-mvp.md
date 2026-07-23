@@ -37,15 +37,37 @@
 
 ## Stages
 
-- **A — wire Polymarket data into the live/paper loop.** [no $] Derive a
-  quote/tick from the maintained book and feed it through the venue data-source
-  dispatch (today `stream_quotes` is Coinbase-only; Polymarket has `stream_book`).
-  Make one Polymarket market drivable by the loop.
-- **B — the MVP bot.** [no $] A Rhai bot: config `{ market: <token_id>, buy_below,
-  sell_above, size }`; `on_bar` reads the book mid → target. Uses the existing
-  bot/sizer/risk-gate path.
-- **C — end-to-end in DRY-RUN.** [no $] Run data→bot→order with the broker's dry-run
-  submit; validate fills-simulation, recorder, risk gate, and the run artifact.
+- **A — wire Polymarket data into the live/paper loop.** [no $] **DONE (55e9cf5).**
+  `polymarket_ws::stream_trades` maintains the book and synthesizes a tick at the
+  top-of-book MID (a probability, size 0) per update; the dispatch + `supports_trades`
+  serve both Polymarket regions. One Polymarket market is now drivable by the loop.
+- **B — the MVP bot.** [no $] **DONE (82ad078).**
+  `strategies/polymarket_threshold.rhai` — a stateless band bot reading the mid as
+  `ctx.close` (no indicators): `<0.40 → 1.0`, `>0.60 → 0.0`, in-band `→ 0.5`. Returns
+  a target through the existing bot/sizer/risk-gate path. Thresholds are inline
+  literals (config custom keys are not passed to `on_bar`), the way `btc_sma` sets
+  `sma(20)` inline.
+- **C — end-to-end in DRY-RUN.** [no $] **DONE (this stage).** `tests/polymarket_mvp.rs`
+  drives synthesized Polymarket mid-ticks through the SAME pipeline the live/paper
+  runner and a backtest use — `aggregate` → threshold bot → sizer → risk gate →
+  simulated fills → metrics — and asserts the band traverses long→half→flat, trades,
+  completes a round trip, and is deterministic across two runs. Real order placement
+  is Stage D and stays gated. **To run it live-paper** (still zero money — the live
+  runner executes through the built-in paper broker, `src/server/brokers.rs`):
+
+  ```
+  quant bot paper PM-<token_id> \
+    --tf 1m \
+    --venue polymarket_us \
+    --bot strategies/polymarket_threshold.rhai
+  ```
+
+  (`SYMBOL` is positional; the venue string is `polymarket_us` / `polymarket_intl`,
+  underscore not hyphen; `--tf 1m` matches the bot's timeframe — the default is `1h`.)
+
+  This connects to the Polymarket CLOB market socket, synthesizes mid-ticks, builds
+  bars, runs the threshold bot through the sizer + gate, simulates fills, and writes
+  a run artifact (`quant tasks list`).
 - **D — real EIP-712 CLOB order placement.** [no $, gated] All-Rust signing
   (alloy/k256 — matches the everything-in-Rust constraint): build the CLOB order
   struct, EIP-712 sign with the wallet key READ BY NAME, POST to the CLOB order
