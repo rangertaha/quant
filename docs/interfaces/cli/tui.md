@@ -2,7 +2,7 @@
 
 > Part of the [CLI](index.md) section. See the [docs index](../../index.md).
 
-A **full-screen** terminal application for a running `quant serve`. `tui` takes
+A **full-screen** terminal application for a running `quant server`. `tui` takes
 over the whole screen on the alternate buffer — a persistent header, a scrolling
 bot table, and a fixed footer — and reads the same control-plane REST API the
 dashboard uses (`GET /bots` and `GET /account`) on an interval.
@@ -33,7 +33,7 @@ token.
 
 | Source | Default | Notes |
 |---|---|---|
-| `--url <URL>` | `http://127.0.0.1:8088` | matches `quant serve --bind`'s default |
+| `--url <URL>` | `http://127.0.0.1:8088` | matches `quant server --bind`'s default |
 | `QUANT_TOKEN` | *(unset)* | the server's bearer token; the bot and account views are authenticated |
 
 ```bash

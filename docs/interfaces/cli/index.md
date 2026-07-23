@@ -5,64 +5,68 @@
 
 ## What is implemented
 
-This is the entire real surface today, verified against `quant --help`:
+This is the real command surface today, verified against `quant --help`
+(primary names shown; `data` and `server` keep the older `backfill`/`serve`
+aliases):
 
 ```bash
-quant backfill run <SYMBOL> [--tf --from --to --venue]  # fetch candles
-quant backfill status                            # what is stored, and where
-quant backfill verify                            # gaps, duplicates, bad OHLC
-quant backfill bars --sql "<DataFusion SQL>"     # query stored bars
+quant data run <SYMBOL> [--tf --from --to --venue]   # fetch candles (alias: fetch)
+quant data status                            # what is stored, and where
+quant data verify                            # gaps, duplicates, bad OHLC
+quant data bars --sql "<DataFusion SQL>"     # query stored bars
 
 quant backtest <SYMBOL> [--tf --from --to --bot --fast --slow
                          --cash --fee-bps --slippage-bps]
 
-quant paper <SYMBOL> --bot <script> [--tf --venue --bars --record <file>]
+quant server [--bind --bot name=script.rhai:sleeve --equity
+              --signal-source <file.toml>]   # repeatable, one file per source
 
-quant verify-parity --ticks <file> --bot <script> [--symbol --tf]
-
-quant compare <RUN_A> <RUN_B> [--tolerance-bps]  # outcome diff: P&L + slippage
-
-quant serve [--bind --bot name=script.rhai:sleeve --equity
-             --signal-source <file.toml>]   # repeatable, one file per source
+quant plugin list | get <name> | config [name]  # plugins/users/groups console
+quant login <user> · logout · status · tasks    # session + control-plane client
+quant user … · group …                           # multi-user auth (local auth.db)
+quant bot validate|list|log|… <name>             # bot lifecycle (validate is real)
 
 quant tui [--url --interval]                      # full-screen terminal app
-
 quant docs [--bind]                               # serve the OpenAPI reference
-
-quant completions <bash|zsh|fish|...>            # shell completion script
+quant --completions <bash|zsh|fish|...>          # shell completion script (a flag)
 ```
 
-`serve` exposes jobs at `POST /jobs` / `GET /jobs/{id}` (backfill, verify,
-reconcile, backtest, sweep, compare, parity) — API-only, there is no `quant
-jobs` verb. It also serves its API reference at `/docs` and the OpenAPI spec at
-`/openapi.yaml` (or run `quant docs` standalone). Signal sources are
-declared as conf.d-style TOML files: `--signal-source` for an HTTP poller,
-`--ws-signal-source` for a websocket, and `--webhook-signal` for one pushed to
-`POST /signals/:name` (M7).
+`server` exposes jobs at `POST /jobs` / `GET /jobs/{id}` (backfill, verify,
+reconcile, backtest, sweep) — API-only, driven from `quant tasks`. It also
+serves its API reference at `/docs` and the OpenAPI spec at `/openapi.yaml` (or
+run `quant docs` standalone). Signal sources are declared as conf.d-style TOML
+files: `--signal-source` for an HTTP poller, `--ws-signal-source` for a
+websocket, and `--webhook-signal` for one pushed to `POST /signals/:name`.
 
-[`tui`](tui.md) watches a running `serve` as a client of the same REST API: a
+A same-host client (`tui`, `status`, `plugin config`, …) **auto-discovers** a
+running `server`: the server publishes its URL + a named-admin token to a
+per-user session file, so no `--url`/`QUANT_TOKEN` is needed locally. An
+explicit flag or env var always overrides.
+
+[`tui`](tui.md) watches a running `server` as a client of the same REST API: a
 **full-screen** alternate-screen application with a persistent header, bot
 table, and footer that restores the terminal on every exit. It pauses and
 resumes the selected bot; flatten and kill are not bound there.
 
 Every command carries copy-pasteable examples in its `--help`, `--tf`/`--venue`
-list their valid values, and a bare `quant` (or bare `quant backfill`) prints
-help rather than an error. `quant completions <shell>` emits a completion script
-generated from the parser itself, so it cannot drift from the real flags.
+list their valid values, and a bare `quant` (or bare `quant data`) prints
+help rather than an error. `quant --completions <shell>` emits a completion
+script generated from the parser itself, so it cannot drift from the real flags
+(it is a top-level flag, not a subcommand).
 
 The only global flag is `--data-dir` (env `QUANT_DATA_DIR`). Also read:
 `QUANT_LOG`, `QUANT_TOKEN`. `--from`/`--to` accept absolute dates and relative
 offsets like `2y` or `30d` — but **not** `last-monday`, which appears later in
-this document. `backfill run --venue` selects the data source: `coinbase`
+this document. `data run --venue` selects the data source: `coinbase`
 (default), `kraken` (batch candles only, added in M7), or `binance` (batch
 klines plus a live feed — the first pure `DataSource`, keyless off the
 `data-api.binance.vision` host). `paper --venue` instead picks the *live* feed
 and accepts `coinbase` or `binance`; Kraken has no websocket adapter yet, so it
-is backfill-only. `data_source::stream_trades` is the one place a venue maps to its
+is fetch-only. `data_source::stream_trades` is the one place a venue maps to its
 websocket.
 
 Two divergences from what follows: fetching requires the `run` subcommand
-(`quant backfill run BTC-USD`, not `quant backfill BTC-USD`), and `paper` takes
+(`quant data run BTC-USD`, not `quant data BTC-USD`), and `paper` takes
 an instrument with `--bot`, not a bare script path. `gaps` is reserved but
 unimplemented.
 
