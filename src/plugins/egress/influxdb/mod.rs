@@ -87,10 +87,17 @@ impl Point {
         self
     }
 
-    /// Whether the point has at least one field — a point with none is invalid
-    /// line protocol and is skipped by the encoder rather than sent.
+    /// Whether the point is renderable line protocol at all. A point is skipped
+    /// by the encoder — never sent — unless it has a non-empty measurement AND at
+    /// least one field with a non-empty key. Either omission produces a line
+    /// (`" field=1 <ts>"` for an empty measurement, `=1` for an empty field key)
+    /// that InfluxDB rejects, and because points are coalesced into one write, a
+    /// single bad point would take the whole batch (up to MAX_BATCH) down — the
+    /// exact silent-data-loss mode the tag/non-finite guards exist to prevent.
+    /// `to_line` additionally drops the empty-key fields, so a point that still
+    /// has a good field survives with just that field.
     fn is_valid(&self) -> bool {
-        !self.fields.is_empty()
+        !self.measurement.is_empty() && self.fields.iter().any(|(k, _)| !k.is_empty())
     }
 
     /// Render this point as one line of InfluxDB line protocol at second
@@ -114,6 +121,10 @@ impl Point {
         let fields: Vec<String> = self
             .fields
             .iter()
+            // Skip an empty field key for the same reason an empty tag key is
+            // skipped: `=1` is not valid line protocol and would sink the batch.
+            // `is_valid` has already guaranteed at least one good field remains.
+            .filter(|(k, _)| !k.is_empty())
             .map(|(k, v)| format!("{}={}", escape_key(k, true), render_field(v)))
             .collect();
         line.push_str(&fields.join(","));
@@ -421,6 +432,37 @@ mod tests {
             .tag("ok", "yes")
             .field_f64("f", 1.0);
         assert_eq!(p.to_line(), "m,ok=yes f=1 1704117600");
+    }
+
+    #[test]
+    fn an_empty_field_key_is_dropped_but_a_good_field_survives() {
+        // `=1` is not valid line protocol; the empty-key field must be dropped
+        // while the good field still renders, so the point is not lost wholesale.
+        let p = Point::new("m", ts())
+            .field_f64("", 9.9)
+            .field_f64("ok", 1.0);
+        assert_eq!(p.to_line(), "m ok=1 1704117600");
+    }
+
+    #[test]
+    fn a_point_with_no_valid_field_key_or_no_measurement_cannot_poison_the_batch() {
+        // Each of these renders a line InfluxDB rejects, and one bad point in a
+        // coalesced write sinks the whole batch. The encoder must skip them while
+        // still emitting the sibling good point.
+        let only_empty_key = Point::new("m", ts()).field_f64("", 9.9);
+        let empty_measurement = Point::new("", ts()).field_f64("f", 1.0);
+        let good = Point::new("m", ts()).field_f64("f", 2.0);
+
+        assert!(!only_empty_key.is_valid(), "no non-empty field key");
+        assert!(!empty_measurement.is_valid(), "no measurement");
+        assert!(good.is_valid());
+
+        let body = encode_batch(&[only_empty_key, empty_measurement, good])
+            .expect("the good point still produces a batch");
+        assert_eq!(
+            body, "m f=2 1704117600",
+            "only the good point reaches the wire — the batch is not poisoned"
+        );
     }
 
     // -- the delivered write, against a mock InfluxDB (wiremock) ---------------
