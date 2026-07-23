@@ -166,7 +166,7 @@ enum Command {
         cmd: PluginCmd,
     },
 
-    /// Log in to a running server and obtain a session token (JWT).
+    /// Log in to a running server and obtain a session token.
     ///
     /// Prompts for your secret (masked), exchanges it at `POST /login`, and prints
     /// the session token to use as the bearer (`export QUANT_TOKEN=<token>`).

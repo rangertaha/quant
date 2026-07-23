@@ -265,7 +265,7 @@ pub async fn login(username: &str, url: Option<&str>) -> Result<()> {
         .get("token")
         .and_then(|t| t.as_str())
         .ok_or_else(|| Error::Other(anyhow::anyhow!("login response had no token")))?;
-    println!("Logged in as {username}. Session token (JWT):\n\n{token}\n");
+    println!("Logged in as {username}. Session token:\n\n{token}\n");
     println!("Use it as the bearer token:\n  export QUANT_TOKEN={token}");
     Ok(())
 }
