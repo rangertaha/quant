@@ -455,6 +455,393 @@ async fn login(
     }
 }
 
+// --- user & group administration (ManageUsers) -------------------------------
+//
+// The `quant user`/`quant group` CLI works offline against auth.db directly;
+// these endpoints expose the same operations over a running server for a remote
+// admin. Reads require the ManageUsers permission; mutations go through `enforce`
+// so they additionally demand a YubiKey OTP when 2FA is configured (ManageUsers
+// is safety-critical — it can mint an admin).
+
+/// The multi-user auth store, or a `503` when serve started without one
+/// (`QUANT_AUTH_PEPPER` unset — only the break-glass token authenticates).
+fn auth_store(
+    state: &Shared,
+) -> std::result::Result<&Arc<crate::store::auth::AuthStore>, ApiError> {
+    state.auth.as_ref().ok_or_else(|| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "AUTH.DISABLED",
+        message: "multi-user auth is not configured (set QUANT_AUTH_PEPPER)".into(),
+    })
+}
+
+fn user_json(u: &crate::store::auth::User) -> serde_json::Value {
+    json!({
+        "username": u.username,
+        "groups": u.groups,
+        "permissions": u.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+        "yubikeys": u.yubikeys,
+    })
+}
+
+fn user_not_found(username: &str) -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: "AUTH.USER_NOT_FOUND",
+        message: format!("no such user: {username}"),
+    }
+}
+
+/// Map a store-layer error from a create/membership op to a `400` — these fail on
+/// client-fixable causes (a duplicate name, an unknown group/permission), and the
+/// message carries the specific `AUTH.*` code.
+fn auth_bad_request(e: Error) -> ApiError {
+    ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "AUTH.INVALID",
+        message: e.to_string(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CreateUserBody {
+    username: String,
+    #[serde(default)]
+    groups: Vec<String>,
+    /// Optional token; a fresh one is generated and returned when omitted.
+    token: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TokenBody {
+    token: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct GroupMembershipBody {
+    group: String,
+}
+
+#[derive(serde::Deserialize)]
+struct YubikeyBody {
+    public_id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CreateGroupBody {
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct PermissionBody {
+    permission: String,
+}
+
+/// `GET /users` — the usernames known to the auth store.
+async fn list_users(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ManageUsers)?;
+    let users = auth_store(&state)?.list_users().await.map_err(internal)?;
+    Ok(Json(json!({ "users": users })))
+}
+
+/// `GET /users/:username` — a user's groups, effective permissions, and enrolled
+/// YubiKey public IDs.
+async fn get_user(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(username): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ManageUsers)?;
+    let user = auth_store(&state)?
+        .get(&username)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| user_not_found(&username))?;
+    Ok(Json(user_json(&user)))
+}
+
+/// `POST /users` — create a user in the given groups. The bearer token is
+/// generated and RETURNED ONCE when the body omits it (it is only stored hashed,
+/// so this is the sole chance to capture it).
+async fn create_user(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Json(body): Json<CreateUserBody>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageUsers,
+    )
+    .await?;
+    let token = body
+        .token
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let groups: Vec<&str> = body.groups.iter().map(String::as_str).collect();
+    auth_store(&state)?
+        .create_user(chrono::Utc::now(), &body.username, &token, &groups)
+        .await
+        .map_err(auth_bad_request)?;
+    audit(&state, &identity, "user-create", Some(&body.username)).await;
+    Ok(Json(json!({ "username": body.username, "token": token })))
+}
+
+/// `DELETE /users/:username` — remove a user (and their group memberships and
+/// enrolled keys, by cascade).
+async fn delete_user(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(username): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageUsers,
+    )
+    .await?;
+    let deleted = auth_store(&state)?
+        .delete_user(&username)
+        .await
+        .map_err(internal)?;
+    audit(&state, &identity, "user-delete", Some(&username)).await;
+    Ok(Json(json!({ "username": username, "deleted": deleted })))
+}
+
+/// `POST /users/:username/token` — rotate a user's bearer token, returning the
+/// new one once. Any outstanding token for the user stops working.
+async fn rotate_user_token(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(username): Path<String>,
+    Json(body): Json<TokenBody>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageUsers,
+    )
+    .await?;
+    let store = auth_store(&state)?;
+    ensure_user(store, &username).await?;
+    let token = body
+        .token
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    store.set_token(&username, &token).await.map_err(internal)?;
+    audit(&state, &identity, "user-token", Some(&username)).await;
+    Ok(Json(json!({ "username": username, "token": token })))
+}
+
+/// `POST /users/:username/groups` — add the user to a group.
+async fn add_user_group(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(username): Path<String>,
+    Json(body): Json<GroupMembershipBody>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageUsers,
+    )
+    .await?;
+    let store = auth_store(&state)?;
+    ensure_user(store, &username).await?;
+    store
+        .add_to_group(&username, &body.group)
+        .await
+        .map_err(auth_bad_request)?;
+    audit(
+        &state,
+        &identity,
+        "user-group-add",
+        Some(&format!("{username}:{}", body.group)),
+    )
+    .await;
+    Ok(Json(user_json(&reload_user(store, &username).await?)))
+}
+
+/// `DELETE /users/:username/groups/:group` — remove the user from a group.
+async fn remove_user_group(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path((username, group)): Path<(String, String)>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageUsers,
+    )
+    .await?;
+    let store = auth_store(&state)?;
+    ensure_user(store, &username).await?;
+    store
+        .remove_from_group(&username, &group)
+        .await
+        .map_err(internal)?;
+    audit(
+        &state,
+        &identity,
+        "user-group-remove",
+        Some(&format!("{username}:{group}")),
+    )
+    .await;
+    Ok(Json(user_json(&reload_user(store, &username).await?)))
+}
+
+/// `POST /users/:username/yubikeys` — enroll a YubiKey (its public ID) as a
+/// second factor for this user.
+async fn enroll_user_yubikey(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(username): Path<String>,
+    Json(body): Json<YubikeyBody>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageUsers,
+    )
+    .await?;
+    let store = auth_store(&state)?;
+    ensure_user(store, &username).await?;
+    store
+        .enroll_yubikey(&username, &body.public_id)
+        .await
+        .map_err(auth_bad_request)?;
+    audit(&state, &identity, "user-yubikey-enroll", Some(&username)).await;
+    Ok(Json(user_json(&reload_user(store, &username).await?)))
+}
+
+/// `GET /groups` — the group names.
+async fn list_groups(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ManageUsers)?;
+    let groups = auth_store(&state)?.list_groups().await.map_err(internal)?;
+    Ok(Json(json!({ "groups": groups })))
+}
+
+/// `GET /groups/:group` — the permissions a group grants.
+async fn get_group(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(group): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ManageUsers)?;
+    let perms = auth_store(&state)?
+        .group_permissions(&group)
+        .await
+        .map_err(internal)?;
+    Ok(Json(json!({
+        "group": group,
+        "permissions": perms.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+    })))
+}
+
+/// `POST /groups` — create an empty group.
+async fn create_group(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Json(body): Json<CreateGroupBody>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageUsers,
+    )
+    .await?;
+    auth_store(&state)?
+        .create_group(&body.name)
+        .await
+        .map_err(auth_bad_request)?;
+    audit(&state, &identity, "group-create", Some(&body.name)).await;
+    Ok(Json(json!({ "group": body.name })))
+}
+
+/// `POST /groups/:group/permissions` — grant a permission to a group.
+async fn grant_group_permission(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(group): Path<String>,
+    Json(body): Json<PermissionBody>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageUsers,
+    )
+    .await?;
+    let perm: crate::store::auth::Permission = body.permission.parse().map_err(auth_bad_request)?;
+    auth_store(&state)?
+        .grant(&group, perm)
+        .await
+        .map_err(internal)?;
+    audit(
+        &state,
+        &identity,
+        "group-grant",
+        Some(&format!("{group}:{}", perm.as_str())),
+    )
+    .await;
+    Ok(Json(json!({ "group": group, "granted": perm.as_str() })))
+}
+
+/// `DELETE /groups/:group/permissions/:permission` — revoke a permission.
+async fn revoke_group_permission(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path((group, permission)): Path<(String, String)>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    enforce(
+        &state,
+        &identity,
+        crate::store::auth::Permission::ManageUsers,
+    )
+    .await?;
+    let perm: crate::store::auth::Permission = permission.parse().map_err(auth_bad_request)?;
+    auth_store(&state)?
+        .revoke(&group, perm)
+        .await
+        .map_err(internal)?;
+    audit(
+        &state,
+        &identity,
+        "group-revoke",
+        Some(&format!("{group}:{}", perm.as_str())),
+    )
+    .await;
+    Ok(Json(json!({ "group": group, "revoked": perm.as_str() })))
+}
+
+/// 404 unless `username` exists — a clean error for the per-user sub-resource ops
+/// before they touch the store.
+async fn ensure_user(
+    store: &crate::store::auth::AuthStore,
+    username: &str,
+) -> std::result::Result<(), ApiError> {
+    match store.get(username).await.map_err(internal)? {
+        Some(_) => Ok(()),
+        None => Err(user_not_found(username)),
+    }
+}
+
+async fn reload_user(
+    store: &crate::store::auth::AuthStore,
+    username: &str,
+) -> std::result::Result<crate::store::auth::User, ApiError> {
+    store
+        .get(username)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| user_not_found(username))
+}
+
 pub fn router(state: Shared) -> Router {
     // Everything that mutates, or touches bots, the account, secrets, or
     // plugins, sits behind the bearer token — enforced ONCE by a layer, so a
@@ -485,6 +872,23 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/plugins/{name}/override",
             get(get_plugin_override).put(put_plugin_override),
+        )
+        // User & group administration (ManageUsers; mutations 2FA-gated).
+        .route("/users", get(list_users).post(create_user))
+        .route("/users/{username}", get(get_user).delete(delete_user))
+        .route("/users/{username}/token", post(rotate_user_token))
+        .route("/users/{username}/groups", post(add_user_group))
+        .route(
+            "/users/{username}/groups/{group}",
+            delete(remove_user_group),
+        )
+        .route("/users/{username}/yubikeys", post(enroll_user_yubikey))
+        .route("/groups", get(list_groups).post(create_group))
+        .route("/groups/{group}", get(get_group))
+        .route("/groups/{group}/permissions", post(grant_group_permission))
+        .route(
+            "/groups/{group}/permissions/{permission}",
+            delete(revoke_group_permission),
         )
         .route("/alerts", post(create_alert))
         .route("/alerts/{id}", delete(remove_alert))
@@ -2209,10 +2613,14 @@ mod tests {
     }
 
     fn state_with_token(token: &str) -> Shared {
-        build_state(token, None)
+        build_state(token, None, None)
     }
 
-    fn build_state(token: &str, yubico: Option<Arc<crate::server::yubico::Yubico>>) -> Shared {
+    fn build_state(
+        token: &str,
+        yubico: Option<Arc<crate::server::yubico::Yubico>>,
+        auth: Option<Arc<crate::store::auth::AuthStore>>,
+    ) -> Shared {
         Arc::new(AppState {
             supervisor: Arc::new(Mutex::new(Supervisor::new(Decimal::from(100_000)))),
             secrets: Mutex::new(SecretStore::new()),
@@ -2226,13 +2634,25 @@ mod tests {
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
             config_store: None,
-            auth: None,
+            auth,
             jwt: None,
             yubico,
             webhooks: HashMap::new(),
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
         })
+    }
+
+    /// A state wired to a fresh in-memory auth store, for the user/group admin
+    /// endpoint tests. The store seeds the built-in groups but no users.
+    async fn state_with_auth() -> (Arc<crate::store::auth::AuthStore>, Shared) {
+        let auth = Arc::new(
+            crate::store::auth::AuthStore::in_memory("test-pepper")
+                .await
+                .unwrap(),
+        );
+        let s = build_state("test-token", None, Some(auth.clone()));
+        (auth, s)
     }
 
     #[tokio::test]
@@ -2742,6 +3162,164 @@ mod tests {
         );
     }
 
+    // --- Stage 6: user & group admin over HTTP -----------------------------
+
+    fn admin() -> Identity {
+        Identity::bootstrap()
+    }
+
+    fn viewer_identity() -> Identity {
+        use crate::store::auth::Permission;
+        Identity {
+            username: "v".into(),
+            permissions: std::collections::BTreeSet::from([Permission::Read]),
+            yubikeys: vec![],
+            otp: None,
+            is_bootstrap: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_can_create_list_inspect_and_delete_a_user() {
+        let (_auth, s) = state_with_auth().await;
+
+        // Create with no token → one is generated and returned.
+        let created = create_user(
+            State(s.clone()),
+            Extension(admin()),
+            Json(
+                serde_json::from_value(json!({ "username": "alice", "groups": ["operators"] }))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("create");
+        assert_eq!(created.0["username"], "alice");
+        assert!(
+            created.0["token"].as_str().is_some_and(|t| !t.is_empty()),
+            "a fresh token is returned once"
+        );
+
+        // List includes the new user.
+        let list = list_users(State(s.clone()), Extension(admin()))
+            .await
+            .unwrap();
+        let users: Vec<String> = serde_json::from_value(list.0["users"].clone()).unwrap();
+        assert!(users.contains(&"alice".to_string()));
+
+        // Detail shows the operators group's permissions.
+        let got = get_user(State(s.clone()), Extension(admin()), Path("alice".into()))
+            .await
+            .unwrap();
+        let groups: Vec<String> = serde_json::from_value(got.0["groups"].clone()).unwrap();
+        assert!(groups.contains(&"operators".to_string()));
+
+        // Delete removes them.
+        let del = delete_user(State(s.clone()), Extension(admin()), Path("alice".into()))
+            .await
+            .unwrap();
+        assert_eq!(del.0["deleted"], true);
+        let err = get_user(State(s.clone()), Extension(admin()), Path("alice".into()))
+            .await
+            .expect_err("gone");
+        assert_eq!(err.code, "AUTH.USER_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn a_non_admin_cannot_manage_users() {
+        let (_auth, s) = state_with_auth().await;
+        // A read is refused for a viewer (no ManageUsers).
+        let err = list_users(State(s.clone()), Extension(viewer_identity()))
+            .await
+            .expect_err("forbidden");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "AUTH.FORBIDDEN");
+        // A mutation is refused too.
+        let err = create_user(
+            State(s.clone()),
+            Extension(viewer_identity()),
+            Json(serde_json::from_value(json!({ "username": "x" })).unwrap()),
+        )
+        .await
+        .expect_err("forbidden");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_user_is_a_400_not_a_500() {
+        let (_auth, s) = state_with_auth().await;
+        let body = || {
+            Json(serde_json::from_value::<CreateUserBody>(json!({ "username": "dup" })).unwrap())
+        };
+        let _ = create_user(State(s.clone()), Extension(admin()), body())
+            .await
+            .unwrap();
+        let err = create_user(State(s.clone()), Extension(admin()), body())
+            .await
+            .expect_err("duplicate");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_sub_resource_op_on_a_missing_user_is_404() {
+        let (_auth, s) = state_with_auth().await;
+        let err = enroll_user_yubikey(
+            State(s.clone()),
+            Extension(admin()),
+            Path("ghost".into()),
+            Json(serde_json::from_value(json!({ "public_id": "ccccccfhcbuk" })).unwrap()),
+        )
+        .await
+        .expect_err("no such user");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert_eq!(err.code, "AUTH.USER_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn groups_can_be_created_and_granted_permissions() {
+        let (auth, s) = state_with_auth().await;
+        let _ = create_group(
+            State(s.clone()),
+            Extension(admin()),
+            Json(serde_json::from_value(json!({ "name": "traders" })).unwrap()),
+        )
+        .await
+        .unwrap();
+        let _ = grant_group_permission(
+            State(s.clone()),
+            Extension(admin()),
+            Path("traders".into()),
+            Json(serde_json::from_value(json!({ "permission": "run-commands" })).unwrap()),
+        )
+        .await
+        .unwrap();
+        // The store reflects the grant.
+        let perms = auth.group_permissions("traders").await.unwrap();
+        assert!(perms.contains(&crate::store::auth::Permission::RunCommands));
+
+        // An unknown permission name is a 400, not a 500.
+        let err = grant_group_permission(
+            State(s.clone()),
+            Extension(admin()),
+            Path("traders".into()),
+            Json(serde_json::from_value(json!({ "permission": "nonsense" })).unwrap()),
+        )
+        .await
+        .expect_err("bad perm");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn user_admin_is_503_without_an_auth_store() {
+        // No auth store configured → the endpoints report the feature is off.
+        let s = state();
+        let err = list_users(State(s), Extension(admin()))
+            .await
+            .expect_err("no store");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.code, "AUTH.DISABLED");
+    }
+
     // --- Stage 5: the 2FA gate ---------------------------------------------
 
     // A 44-char modhex OTP; its public ID (first 12 chars) is the enrolled key.
@@ -2806,7 +3384,7 @@ mod tests {
             TEST_YUBICO_SECRET.to_vec(),
             format!("{}/wsapi/2.0/verify", server.uri()),
         );
-        let s = build_state("test-token", Some(Arc::new(yubico)));
+        let s = build_state("test-token", Some(Arc::new(yubico)), None);
         (server, s)
     }
 
