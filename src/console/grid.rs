@@ -261,8 +261,7 @@ impl Grid {
     }
 
     /// The key of the row the cursor is on, given the current data — the stable
-    /// selection identity a host can act on (consumed by the visual-mode stage).
-    #[allow(dead_code)]
+    /// selection identity a host can act on (e.g. the records widget's CRUD).
     pub fn selected_key(&self, columns: &[Column], rows: &[GridRow]) -> Option<String> {
         let visible = self.filtered(columns, rows);
         visible

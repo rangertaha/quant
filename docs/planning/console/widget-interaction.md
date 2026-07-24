@@ -77,10 +77,11 @@ layer.
 
 1. **Grid core + normal mode** — scroll / search / columns / highlight +
    viewport plumbing; the `table` widget as the first host. ✅ **Done.**
-2. **Migrate built-ins** — bots / runs / brokers are now Grid adapters (each
-   keeps its own column formatting + semantic tone, and inherits all Grid
-   interaction). ✅ *bots/runs/brokers done; records/alerts next (records keeps
-   its CRUD keys; account/flow stay as small key/value tables).*
+2. **Migrate built-ins** — bots / runs / brokers / alerts / **records** are now
+   Grid adapters (each keeps its own column formatting + semantic tone, and
+   inherits all Grid interaction). Records layers entity CRUD (`n`/`e`/Enter/`r`/
+   `dd`) on the grid cursor. ✅ **Done** (account/flow stay as small key/value
+   tables — not grids).
 3. **Visual mode** — selection + `Submit` request (stub consumer). ✅ **Done.**
 4. **Edit mode** — in-widget config editor, persisted to the layout via a
    `SetConfig` effect the app merges into the focused leaf.

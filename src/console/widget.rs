@@ -580,8 +580,43 @@ impl Widget for FlowWidget {
     }
 }
 
-/// The armed price alerts.
-pub struct AlertsWidget;
+/// The armed price alerts, on the shared Grid.
+pub struct AlertsWidget {
+    grid: Grid,
+}
+
+impl AlertsWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> AlertsWidget {
+        AlertsWidget {
+            grid: Grid::from_config(config),
+        }
+    }
+    fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        let columns = vec![
+            gcol("symbol", "symbol", Align::Left),
+            gcol("op", "op", Align::Left),
+            gcol("price", "price", Align::Right),
+        ];
+        let rows = snap
+            .get("/alerts")
+            .and_then(|v| v.get("alerts"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|a| GridRow {
+                        key: sstr(a, "id"),
+                        cells: vec![
+                            GridCell::text(sstr(a, "symbol")),
+                            GridCell::text(sstr(a, "op")),
+                            GridCell::text(snum(a, "price")),
+                        ],
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (columns, rows)
+    }
+}
 
 impl Widget for AlertsWidget {
     fn meta(&self) -> WidgetMeta {
@@ -594,23 +629,18 @@ impl Widget for AlertsWidget {
         one_route("/alerts")
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let Some(al) = snap
-            .get("/alerts")
-            .and_then(|v| v.get("alerts"))
-            .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
-        al.iter()
-            .map(|a| Row {
-                key: sstr(a, "id"),
-                cells: vec![
-                    Cell::text(sstr(a, "symbol")),
-                    Cell::text(sstr(a, "op")),
-                    Cell::num(snum(a, "price")),
-                ],
-            })
-            .collect()
+        let (c, r) = self.data(snap);
+        self.grid.render(&c, &r)
+    }
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        grid_key(&mut self.grid, key, &c, &r, "alerts")
+    }
+    fn on_area(&mut self, w: u16, h: u16) {
+        self.grid.set_area(w, h);
+    }
+    fn mode(&self) -> Option<&str> {
+        Some(self.grid.mode_str())
     }
 }
 
@@ -635,13 +665,13 @@ pub(crate) fn entity_label(e: &Value) -> String {
         .collect()
 }
 
-/// Browse records of one entity type, with an identity-stable cursor. The type
-/// comes from `config["type"]`. `dd` requests a delete; Enter opens the record.
+/// Browse records of one entity type on the shared Grid (scroll/search for
+/// free), with entity CRUD layered on top: `n` new, `e`/Enter edit, `r`
+/// relations, `dd` delete — all acting on the grid's cursor row. The type comes
+/// from `config["type"]`.
 pub struct RecordsWidget {
     type_name: String,
-    /// Selected row identity (a record id) — NOT an index, so it survives
-    /// refresh (review 8.4 / pattern 5).
-    sel: Option<String>,
+    grid: Grid,
     /// First `d` of a `dd` delete (armed until the next key).
     delete_armed: bool,
 }
@@ -654,7 +684,7 @@ impl RecordsWidget {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-            sel: None,
+            grid: Grid::from_config(config),
             delete_armed: false,
         }
     }
@@ -663,25 +693,26 @@ impl RecordsWidget {
         format!("/entity/of/{}", self.type_name)
     }
 
-    /// The (id, label) of each record, in server order.
-    fn records(&self, snap: &Snapshot) -> Vec<(String, String)> {
-        snap.get(&self.route())
+    fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        let columns = vec![gcol("record", "record", Align::Left)];
+        let rows = snap
+            .get(&self.route())
             .and_then(|v| v.get("entities"))
             .and_then(Value::as_array)
             .map(|es| {
                 es.iter()
-                    .map(|e| {
-                        (
-                            e.get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                            entity_label(e),
-                        )
+                    .map(|e| GridRow {
+                        key: e
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        cells: vec![GridCell::text(entity_label(e))],
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (columns, rows)
     }
 }
 
@@ -696,27 +727,14 @@ impl Widget for RecordsWidget {
         vec![DataKey::Route(self.route())]
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let recs = self.records(snap);
-        if recs.is_empty() {
+        let (c, r) = self.data(snap);
+        if r.is_empty() {
             return vec![Row {
                 key: "empty".into(),
                 cells: vec![Cell::text("no records — n to create").toned(Tone::Muted)],
             }];
         }
-        recs.into_iter()
-            .map(|(id, label)| {
-                let selected = self.sel.as_deref() == Some(id.as_str());
-                Row {
-                    key: id.clone(),
-                    cells: vec![Cell::text(if selected {
-                        format!("▸ {label}")
-                    } else {
-                        format!("  {label}")
-                    })
-                    .toned(if selected { Tone::Ok } else { Tone::Text })],
-                }
-            })
-            .collect()
+        self.grid.render(&c, &r)
     }
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
         // 'n' (create) works even with no records.
@@ -726,57 +744,48 @@ impl Widget for RecordsWidget {
                 type_name: self.type_name.clone(),
             }]);
         }
-        let recs = self.records(snap);
-        if recs.is_empty() {
+        let (columns, rows) = self.data(snap);
+        // While typing a search, every key belongs to the grid.
+        if self.grid.mode_str() == "search" {
             self.delete_armed = false;
-            return KeyOutcome::Ignored;
+            return grid_key(&mut self.grid, key, &columns, &rows, &self.type_name);
         }
-        // Re-anchor the cursor by identity; default to the first record.
-        let cur = self
-            .sel
-            .as_deref()
-            .and_then(|s| recs.iter().position(|(id, _)| id == s))
-            .unwrap_or(0);
-        let mut armed = std::mem::take(&mut self.delete_armed);
-        let outcome = match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.sel = Some(recs[(cur + 1).min(recs.len() - 1)].0.clone());
-                KeyOutcome::Consumed
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.sel = Some(recs[cur.saturating_sub(1)].0.clone());
-                KeyOutcome::Consumed
-            }
-            KeyCode::Enter | KeyCode::Char('e') => KeyOutcome::Effect(vec![Request::Edit {
-                type_name: self.type_name.clone(),
-                id: recs[cur].0.clone(),
-            }]),
-            KeyCode::Char('n') => KeyOutcome::Effect(vec![Request::New {
-                type_name: self.type_name.clone(),
-            }]),
-            KeyCode::Char('r') => KeyOutcome::Effect(vec![Request::Relations {
-                type_name: self.type_name.clone(),
-                id: recs[cur].0.clone(),
-            }]),
-            KeyCode::Char('d') => {
-                if armed {
-                    armed = false;
-                    KeyOutcome::Effect(vec![Request::Delete {
-                        type_name: self.type_name.clone(),
-                        id: recs[cur].0.clone(),
-                    }])
-                } else {
-                    armed = true; // first d: arm
+        let current = self.grid.selected_key(&columns, &rows);
+        let armed = std::mem::take(&mut self.delete_armed);
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('e') => match current {
+                Some(id) => KeyOutcome::Effect(vec![Request::Edit {
+                    type_name: self.type_name.clone(),
+                    id,
+                }]),
+                None => KeyOutcome::Consumed,
+            },
+            KeyCode::Char('r') => match current {
+                Some(id) => KeyOutcome::Effect(vec![Request::Relations {
+                    type_name: self.type_name.clone(),
+                    id,
+                }]),
+                None => KeyOutcome::Consumed,
+            },
+            KeyCode::Char('d') => match (armed, current) {
+                (true, Some(id)) => KeyOutcome::Effect(vec![Request::Delete {
+                    type_name: self.type_name.clone(),
+                    id,
+                }]),
+                _ => {
+                    self.delete_armed = true; // first d: arm
                     KeyOutcome::Consumed
                 }
-            }
-            _ => KeyOutcome::Ignored,
-        };
-        self.delete_armed = armed;
-        if self.sel.is_none() {
-            self.sel = Some(recs[cur].0.clone());
+            },
+            // Navigation + search fall through to the grid.
+            _ => grid_key(&mut self.grid, key, &columns, &rows, &self.type_name),
         }
-        outcome
+    }
+    fn on_area(&mut self, w: u16, h: u16) {
+        self.grid.set_area(w, h);
+    }
+    fn mode(&self) -> Option<&str> {
+        Some(self.grid.mode_str())
     }
 }
 
@@ -1045,7 +1054,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         "brokers" => Some(Box::new(BrokersWidget::new(config))),
         "flow" => Some(Box::new(FlowWidget)),
         "runs" => Some(Box::new(RunsWidget::new(config))),
-        "alerts" => Some(Box::new(AlertsWidget)),
+        "alerts" => Some(Box::new(AlertsWidget::new(config))),
         "records" => Some(Box::new(RecordsWidget::new(config))),
         "table" => Some(Box::new(TableWidget::new(config))),
         "plugins" => Some(Box::new(PluginsWidget::new())),
@@ -1109,6 +1118,7 @@ mod tests {
         let mut cfg = BTreeMap::new();
         cfg.insert("type".into(), json!("trader"));
         let mut w = RecordsWidget::new(&cfg);
+        w.on_area(40, 10);
         let mut snap = Snapshot::default();
         snap.insert(
             "/entity/of/trader",
@@ -1122,13 +1132,17 @@ mod tests {
             ctrl: false,
             alt: false,
         };
-        // first j selects/moves to the second row by IDENTITY
+        // first j moves the grid cursor to the second row (by identity); the
+        // rendered cursor row is the focus bar.
         assert_eq!(w.on_key(ch('j'), &snap), KeyOutcome::Consumed);
-        assert_eq!(w.sel.as_deref(), Some("entity:g1"));
-        // view marks the selected row
         let rows = w.view(&snap);
-        assert!(rows[1].cells[0].text.starts_with("▸"), "{:?}", rows[1]);
-        // dd deletes the selected: first d arms, second d emits Delete
+        // rows[0] = header, rows[1] = Ada, rows[2] = Grace (cursor → Focus).
+        assert!(
+            rows[2].cells.iter().all(|c| c.tone == Tone::Focus),
+            "{:?}",
+            rows[2]
+        );
+        // dd deletes the cursor record: first d arms, second d emits Delete.
         assert_eq!(w.on_key(ch('d'), &snap), KeyOutcome::Consumed);
         assert_eq!(
             w.on_key(ch('d'), &snap),
