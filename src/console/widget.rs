@@ -226,6 +226,11 @@ pub trait Widget {
     fn on_click(&mut self, _dx: u16, _dy: u16, _snap: &Snapshot) -> KeyOutcome {
         KeyOutcome::Ignored
     }
+    /// A mouse wheel notch over the widget (`up` = towards the top). Default:
+    /// ignore. Grids scroll their cursor.
+    fn on_scroll(&mut self, _up: bool, _snap: &Snapshot) -> KeyOutcome {
+        KeyOutcome::Ignored
+    }
 }
 
 /// The system trading mode from the broker state: `Live` if any connected
@@ -435,6 +440,14 @@ impl Widget for BotsWidget {
             KeyOutcome::Ignored
         }
     }
+    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.scroll(up, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
 }
 
 /// The recent runs — id, kind, symbol, return (formatted `+x.xx%`, colored by
@@ -519,6 +532,14 @@ impl Widget for RunsWidget {
     fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
         let (c, r) = self.data(snap);
         if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
+    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.scroll(up, &c, &r) {
             KeyOutcome::Consumed
         } else {
             KeyOutcome::Ignored
@@ -697,6 +718,14 @@ impl Widget for BrokersWidget {
             KeyOutcome::Ignored
         }
     }
+    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.scroll(up, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
 }
 
 /// Order-flow counters parsed from the Prometheus `/metrics` text.
@@ -844,6 +873,14 @@ impl Widget for AlertsWidget {
             KeyOutcome::Ignored
         }
     }
+    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.scroll(up, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
 }
 
 /// Map an alert severity (`low`/`mid`/`high`/`critical`) to a display tone.
@@ -933,6 +970,14 @@ impl Widget for NoticesWidget {
     fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
         let (c, r) = self.data(snap);
         if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
+    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.scroll(up, &c, &r) {
             KeyOutcome::Consumed
         } else {
             KeyOutcome::Ignored
@@ -1089,6 +1134,14 @@ impl Widget for RecordsWidget {
     fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
         let (c, r) = self.data(snap);
         if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
+    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.scroll(up, &c, &r) {
             KeyOutcome::Consumed
         } else {
             KeyOutcome::Ignored
@@ -1360,6 +1413,14 @@ impl Widget for TableWidget {
     fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
         let (c, r) = self.data(snap);
         if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
+    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.scroll(up, &c, &r) {
             KeyOutcome::Consumed
         } else {
             KeyOutcome::Ignored

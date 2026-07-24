@@ -515,6 +515,26 @@ impl Grid {
         self.searching || self.prompt.is_some()
     }
 
+    /// Scroll the cursor by a few rows (mouse wheel). Returns whether it moved.
+    pub fn scroll(&mut self, up: bool, columns: &[Column], rows: &[GridRow]) -> bool {
+        let n = self.filtered(columns, rows).len();
+        if n == 0 {
+            return false;
+        }
+        const STEP: usize = 3;
+        let new = if up {
+            self.cursor.saturating_sub(STEP)
+        } else {
+            (self.cursor + STEP).min(n - 1)
+        };
+        if new != self.cursor {
+            self.cursor = new;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Move the cursor to the data row under a content-relative click `dy`.
     /// Returns whether the cursor moved. No-op in edit mode (whose rows are the
     /// config editor, not data) or on the header/search line.
@@ -1575,6 +1595,31 @@ mod tests {
             }
             other => panic!("expected ConfigChanged, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn scroll_moves_the_cursor_and_clamps() {
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let c = cols(&["name"]);
+        let r = rows(&[
+            ("a", &["A"]),
+            ("b", &["B"]),
+            ("c", &["C"]),
+            ("d", &["D"]),
+            ("e", &["E"]),
+        ]);
+        // Scroll down a notch (3 rows).
+        assert!(g.scroll(false, &c, &r));
+        assert_eq!(g.selected_key(&c, &r).as_deref(), Some("d"));
+        // Down again clamps to the last.
+        assert!(g.scroll(false, &c, &r));
+        assert_eq!(g.selected_key(&c, &r).as_deref(), Some("e"));
+        // At the bottom, no further move.
+        assert!(!g.scroll(false, &c, &r));
+        // Scroll up.
+        assert!(g.scroll(true, &c, &r));
+        assert_eq!(g.selected_key(&c, &r).as_deref(), Some("b"));
     }
 
     #[test]

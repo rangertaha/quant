@@ -932,6 +932,35 @@ impl App {
         }
     }
 
+    /// A mouse wheel notch at `(col, row)`. Over the tab strip it cycles tabs;
+    /// over a widget it scrolls that widget.
+    pub fn handle_scroll(&mut self, col: u16, row: u16, up: bool) {
+        if self
+            .tab_hits
+            .iter()
+            .any(|&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
+        {
+            self.cycle_root_tab(if up { -1 } else { 1 });
+            self.dirty = true;
+            return;
+        }
+        if let Some(hit) = self
+            .leaf_hits
+            .iter()
+            .copied()
+            .find(|h| rect_contains(h.inner, col, row))
+        {
+            self.sync_store();
+            let outcome = self
+                .store
+                .get_mut(&hit.id)
+                .map(|w| w.on_scroll(up, &self.snapshot));
+            if matches!(outcome, Some(super::widget::KeyOutcome::Consumed)) {
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Is the focused widget capturing free text (so it should get raw keys)?
     fn focused_wants_raw(&self) -> bool {
         self.tree
@@ -1836,11 +1865,14 @@ fn event_loop(
         if event::poll(POLL).map_err(oops)? {
             match event::read().map_err(oops)? {
                 Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k),
-                Event::Mouse(m)
-                    if m.kind == event::MouseEventKind::Down(event::MouseButton::Left) =>
-                {
-                    app.handle_mouse(m.column, m.row);
-                }
+                Event::Mouse(m) => match m.kind {
+                    event::MouseEventKind::Down(event::MouseButton::Left) => {
+                        app.handle_mouse(m.column, m.row);
+                    }
+                    event::MouseEventKind::ScrollUp => app.handle_scroll(m.column, m.row, true),
+                    event::MouseEventKind::ScrollDown => app.handle_scroll(m.column, m.row, false),
+                    _ => {}
+                },
                 Event::Resize(..) => app.dirty = true,
                 _ => {}
             }
@@ -2294,6 +2326,26 @@ mod tests {
             kinds.contains(&target.to_string()),
             "placed runs: {kinds:?}"
         );
+    }
+
+    #[test]
+    fn scroll_over_the_tab_strip_cycles_tabs() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::leaf("bots").named("one"),
+                Tile::leaf("runs").named("two"),
+            ],
+        );
+        let mut app = App::new(tree);
+        let _ = frame(&mut app, 80, 12); // populate tab hitboxes
+        assert!(matches!(&app.tree, Tile::Split { focused: 0, .. }));
+        // A wheel-down on the tab strip advances to the next tab.
+        let (x0, _, y, _) = app.tab_hits[0];
+        app.handle_scroll(x0, y, false);
+        assert!(matches!(&app.tree, Tile::Split { focused: 1, .. }));
+        app.handle_scroll(x0, y, true);
+        assert!(matches!(&app.tree, Tile::Split { focused: 0, .. }));
     }
 
     #[test]
