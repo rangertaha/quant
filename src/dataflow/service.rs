@@ -46,24 +46,34 @@ pub trait Service: Send {
     fn spawn(self: Box<Self>, io: ServiceIo, shutdown: watch::Receiver<bool>) -> JoinHandle<()>;
 }
 
-/// One running service, by id.
+/// One running service, by id — with its OWN stop signal, so one service can be
+/// drained and replaced without touching the rest.
 struct Running {
     id: String,
     handle: JoinHandle<()>,
+    stop: watch::Sender<bool>,
 }
 
 /// The runtime's side of input-consuming services: their emissions (one shared
 /// channel — these are frontier-EXEMPT; an idle broker must not stall market
 /// data) and each service's input sender with the Ports that filter it.
+/// `emissions_tx` is retained so services added LIVE share the same channel.
 pub struct IoBridge {
     pub emissions: mpsc::Receiver<Event>,
+    pub emissions_tx: mpsc::Sender<Event>,
     pub inputs: Vec<(String, Ports, mpsc::Sender<Event>)>,
 }
 
-/// Owns every running service: start, health, stop.
+/// What spawning one service produced: a frontier lane (pure source) or an
+/// input registration (IO service).
+pub enum Spawned {
+    Source(mpsc::Receiver<Event>),
+    Io(Ports, mpsc::Sender<Event>),
+}
+
+/// Owns every running service: start, health, stop — one at a time or all.
 pub struct Supervisor {
     running: Vec<Running>,
-    shutdown: watch::Sender<bool>,
 }
 
 impl Supervisor {
@@ -75,34 +85,65 @@ impl Supervisor {
     pub fn start(
         services: Vec<(String, Box<dyn Service>)>,
     ) -> (Self, Vec<(String, mpsc::Receiver<Event>)>, IoBridge) {
-        let (shutdown, _) = watch::channel(false);
         let (emissions_tx, emissions) = mpsc::channel(FAN_IN_CAPACITY);
-        let mut running = Vec::new();
+        let mut sup = Supervisor {
+            running: Vec::new(),
+        };
         let mut lanes = Vec::new();
         let mut inputs = Vec::new();
         for (id, svc) in services {
-            let ports = svc.ports();
-            let (in_tx, in_rx) = mpsc::channel(FAN_IN_CAPACITY);
-            let emit = if ports.inputs.is_empty() {
-                // Source: its own lane, tracked by the frontier.
-                let (tx, rx) = mpsc::channel(FAN_IN_CAPACITY);
-                lanes.push((id.clone(), rx));
-                tx
-            } else {
-                // IO service: frontier-exempt shared emissions.
-                inputs.push((id.clone(), ports, in_tx));
-                emissions_tx.clone()
-            };
-            running.push(Running {
-                id,
-                handle: svc.spawn(ServiceIo { emit, input: in_rx }, shutdown.subscribe()),
-            });
+            match sup.spawn_one(id.clone(), svc, emissions_tx.clone()) {
+                Spawned::Source(rx) => lanes.push((id, rx)),
+                Spawned::Io(ports, in_tx) => inputs.push((id, ports, in_tx)),
+            }
         }
         (
-            Supervisor { running, shutdown },
+            sup,
             lanes,
-            IoBridge { emissions, inputs },
+            IoBridge {
+                emissions,
+                emissions_tx,
+                inputs,
+            },
         )
+    }
+
+    /// Spawn ONE service (live reconcile uses this mid-run). The caller wires
+    /// the returned lane/input into the merge/bridge.
+    pub fn spawn_one(
+        &mut self,
+        id: String,
+        svc: Box<dyn Service>,
+        emissions_tx: mpsc::Sender<Event>,
+    ) -> Spawned {
+        let ports = svc.ports();
+        let (stop, stop_rx) = watch::channel(false);
+        let (in_tx, in_rx) = mpsc::channel(FAN_IN_CAPACITY);
+        let (spawned, emit) = if ports.inputs.is_empty() {
+            let (tx, rx) = mpsc::channel(FAN_IN_CAPACITY);
+            (Spawned::Source(rx), tx)
+        } else {
+            (Spawned::Io(ports, in_tx), emissions_tx)
+        };
+        self.running.push(Running {
+            id,
+            handle: svc.spawn(ServiceIo { emit, input: in_rx }, stop_rx),
+            stop,
+        });
+        spawned
+    }
+
+    /// Stop ONE service and wait for it to exit — the DRAIN half of
+    /// drain-before-swap: an input-consuming service processes what it already
+    /// holds (biased select) before the task ends. Returns false if unknown.
+    pub async fn stop_one(&mut self, id: &str) -> bool {
+        let Some(pos) = self.running.iter().position(|r| r.id == id) else {
+            return false;
+        };
+        let r = self.running.remove(pos);
+        let _ = r.stop.send(true);
+        let _ = r.handle.await;
+        true
     }
 
     /// `(id, finished)` for every service — the health view.
@@ -118,10 +159,11 @@ impl Supervisor {
         self.running.iter().all(|r| r.handle.is_finished())
     }
 
-    /// Signal shutdown and wait for every task to exit.
+    /// Signal shutdown to every service and wait for all tasks to exit.
     pub async fn shutdown(self) {
-        // Receivers may already be gone (services finished) — that's fine.
-        let _ = self.shutdown.send(true);
+        for r in &self.running {
+            let _ = r.stop.send(true);
+        }
         for r in self.running {
             let _ = r.handle.await;
         }

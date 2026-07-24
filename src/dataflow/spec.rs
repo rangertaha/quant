@@ -120,6 +120,36 @@ impl GraphSpec {
     }
 }
 
+/// Diff two id-keyed spec lists (the service half of desired state — services
+/// have no edges): `(add, remove, replace)`, each sorted for determinism. A
+/// same-id entry with a different type or config is a replace — the applier
+/// drains and swaps it.
+pub fn diff_ids(
+    current: &[NodeSpec],
+    desired: &[NodeSpec],
+) -> (Vec<NodeSpec>, Vec<String>, Vec<NodeSpec>) {
+    let cur: BTreeMap<&str, &NodeSpec> = current.iter().map(|n| (n.id.as_str(), n)).collect();
+    let des: BTreeMap<&str, &NodeSpec> = desired.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut add = Vec::new();
+    let mut replace = Vec::new();
+    for (id, want) in &des {
+        match cur.get(id) {
+            None => add.push((*want).clone()),
+            Some(have) if have != want => replace.push((*want).clone()),
+            Some(_) => {}
+        }
+    }
+    let mut remove: Vec<String> = cur
+        .keys()
+        .filter(|id| !des.contains_key(**id))
+        .map(|id| id.to_string())
+        .collect();
+    add.sort_by(|a, b| a.id.cmp(&b.id));
+    replace.sort_by(|a, b| a.id.cmp(&b.id));
+    remove.sort();
+    (add, remove, replace)
+}
+
 /// A stable fingerprint of a config record's properties.
 ///
 /// Hashes the canonical JSON rendering (BTreeMap keys are already sorted) with

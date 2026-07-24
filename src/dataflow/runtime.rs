@@ -35,6 +35,18 @@ struct MutationRequest {
     ack: oneshot::Sender<Result<(), BuildError>>,
 }
 
+/// A control request: mutate the graph, or the service set.
+enum Request {
+    Graph(MutationRequest),
+    Services {
+        /// Freshly built services to spawn (adds + replacement instances).
+        add: Vec<(String, Box<dyn Service>)>,
+        /// Ids to DRAIN and stop first (removals + replaced originals).
+        remove: Vec<String>,
+        ack: oneshot::Sender<()>,
+    },
+}
+
 /// Why a live mutation did not land.
 #[derive(Debug, thiserror::Error)]
 pub enum MutateError {
@@ -49,7 +61,7 @@ pub enum MutateError {
 /// A handle for mutating the live DAG while it runs. Cheap to clone.
 #[derive(Clone)]
 pub struct Mutator {
-    tx: mpsc::Sender<MutationRequest>,
+    tx: mpsc::Sender<Request>,
 }
 
 impl Mutator {
@@ -65,13 +77,30 @@ impl Mutator {
     ) -> Result<(), MutateError> {
         let (ack, done) = oneshot::channel();
         self.tx
-            .send(MutationRequest { cs, built, ack })
+            .send(Request::Graph(MutationRequest { cs, built, ack }))
             .await
             .map_err(|_| MutateError::RuntimeGone)?;
         match done.await {
             Ok(result) => result.map_err(MutateError::Build),
             Err(_) => Err(MutateError::RuntimeGone),
         }
+    }
+
+    /// Mutate the SERVICE set live: `remove` ids are DRAINED and stopped first
+    /// (drain-before-swap — an input-consuming service processes what it holds
+    /// before its task ends), then `add` instances spawn — a source joins the
+    /// frontier at the released watermark, an IO service joins the bridge.
+    pub async fn apply_services(
+        &self,
+        add: Vec<(String, Box<dyn Service>)>,
+        remove: Vec<String>,
+    ) -> Result<(), MutateError> {
+        let (ack, done) = oneshot::channel();
+        self.tx
+            .send(Request::Services { add, remove, ack })
+            .await
+            .map_err(|_| MutateError::RuntimeGone)?;
+        done.await.map_err(|_| MutateError::RuntimeGone)
     }
 }
 
@@ -84,8 +113,8 @@ pub struct Runtime {
     supervisor: Supervisor,
     merge: FrontierMerge,
     graph: Option<Graph>,
-    ctrl_tx: mpsc::Sender<MutationRequest>,
-    ctrl_rx: mpsc::Receiver<MutationRequest>,
+    ctrl_tx: mpsc::Sender<Request>,
+    ctrl_rx: mpsc::Receiver<Request>,
     /// Measurements that RE-ENTER the stream: emitted Events of these Types are
     /// fed back as external inputs on the next round. This is how the loop
     /// closes without a graph cycle — a broker emits `fill`, the fill re-enters,
@@ -161,35 +190,68 @@ impl Runtime {
         self.supervisor.statuses()
     }
 
-    /// Process pending mutation requests — called only at batch boundaries, so
-    /// no Event is mid-flight across a swap. Validation runs against a Ports
-    /// dry-run FIRST; only a validated ChangeSet dismantles the live graph, so
-    /// surviving node state is never lost to a doomed attempt.
-    fn apply_pending_mutations(&mut self) {
+    /// Process pending mutation requests — called only at round boundaries, so
+    /// no Event is mid-flight across a swap. Graph changes validate against a
+    /// Ports dry-run FIRST; service removals DRAIN before anything is spawned.
+    async fn apply_pending_mutations(&mut self) {
         while let Ok(req) = self.ctrl_rx.try_recv() {
-            let graph = self.graph.as_ref().expect("graph present");
-            let built_ports: Vec<_> = req
-                .built
-                .iter()
-                .map(|(id, n)| (id.clone(), n.ports()))
-                .collect();
-            let verdict = validate_only(
-                &graph.ids_and_ports(),
-                &req.cs,
-                &built_ports,
-                &graph.edges_by_id(),
-            );
-            let result = match verdict {
-                Err(e) => Err(e),
-                Ok(()) => {
-                    let old = self.graph.take().expect("graph present");
-                    let (new_graph, res) = apply_changeset(old, &req.cs, req.built);
-                    self.graph = Some(new_graph);
-                    res
+            match req {
+                Request::Graph(req) => {
+                    let graph = self.graph.as_ref().expect("graph present");
+                    let built_ports: Vec<_> = req
+                        .built
+                        .iter()
+                        .map(|(id, n)| (id.clone(), n.ports()))
+                        .collect();
+                    let verdict = validate_only(
+                        &graph.ids_and_ports(),
+                        &req.cs,
+                        &built_ports,
+                        &graph.edges_by_id(),
+                    );
+                    let result = match verdict {
+                        Err(e) => Err(e),
+                        Ok(()) => {
+                            let old = self.graph.take().expect("graph present");
+                            let (new_graph, res) = apply_changeset(old, &req.cs, req.built);
+                            self.graph = Some(new_graph);
+                            res
+                        }
+                    };
+                    // A dropped ack receiver means the caller stopped waiting.
+                    let _ = req.ack.send(result);
                 }
-            };
-            // A dropped ack receiver just means the caller stopped waiting.
-            let _ = req.ack.send(result);
+                Request::Services { add, remove, ack } => {
+                    // DRAIN first: each removed service processes what it holds
+                    // (biased select) before its task ends; then retire its
+                    // lane/bridge entry. Only then do replacements spawn.
+                    for id in &remove {
+                        if self.supervisor.stop_one(id).await {
+                            self.merge.remove_lane(id);
+                            self.bridge.inputs.retain(|(iid, _, _)| iid != id);
+                        } else {
+                            tracing::warn!(id, "RUNTIME.UNKNOWN_SERVICE: remove skipped");
+                        }
+                    }
+                    // Capture anything the drained services emitted on the way
+                    // out, so it is processed as a round, not lost.
+                    while let Ok(ev) = self.bridge.emissions.try_recv() {
+                        self.pending_external.push(ev);
+                    }
+                    for (id, svc) in add {
+                        let emissions_tx = self.bridge.emissions_tx.clone();
+                        match self.supervisor.spawn_one(id.clone(), svc, emissions_tx) {
+                            crate::dataflow::service::Spawned::Source(rx) => {
+                                self.merge.add_lane(id, rx);
+                            }
+                            crate::dataflow::service::Spawned::Io(ports, in_tx) => {
+                                self.bridge.inputs.push((id, ports, in_tx));
+                            }
+                        }
+                    }
+                    let _ = ack.send(());
+                }
+            }
         }
     }
 
@@ -203,7 +265,7 @@ impl Runtime {
         let mut log = Vec::new();
         loop {
             // Mutations apply between rounds — never mid-flight.
-            self.apply_pending_mutations();
+            self.apply_pending_mutations().await;
             // Emissions from IO services (frontier-exempt) queue for a round.
             while let Ok(ev) = self.bridge.emissions.try_recv() {
                 self.pending_external.push(ev);
@@ -540,6 +602,123 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    /// LIVE SERVICE RECONCILE, add: a new source spawned mid-run joins the
+    /// frontier at the released watermark — its events flow without restarting
+    /// anything, and without stalling the stream while it was absent.
+    #[tokio::test]
+    async fn a_source_service_added_live_starts_flowing() {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let src = Gated {
+            first: vec![tick(100, 1), tick(200, 2)],
+            second: vec![tick(300, 3)],
+            gate: gate.clone(),
+        };
+        let sink = EventLogSink::new(&["tick"], None);
+        let lines = sink.lines();
+        let graph = GraphBuilder::new().node("log", sink).build().unwrap();
+
+        let rt = Runtime::start(vec![("gated".into(), Box::new(src))], graph);
+        let mutator = rt.mutator();
+        let done = tokio::spawn(rt.run_to_completion());
+        wait_until(&lines, 1).await; // t1 flowed
+
+        // Add a second source LIVE.
+        mutator
+            .apply_services(
+                vec![(
+                    "late".into(),
+                    Box::new(ReplaySource::new(vec![tick(900, 10), tick(950, 11)]))
+                        as Box<dyn Service>,
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        gate.notify_one();
+        let log = done.await.unwrap();
+        let ticks: Vec<i64> = log
+            .iter()
+            .filter(|e| e.measurement == "tick")
+            .filter_map(|e| e.get_int("px"))
+            .collect();
+        assert!(
+            ticks.contains(&900) && ticks.contains(&950),
+            "the live-added source's events flowed: {ticks:?}"
+        );
+        assert_eq!(ticks.len(), 5, "3 gated + 2 late-added");
+    }
+
+    /// LIVE SERVICE RECONCILE, remove: an IO service is drained and stopped
+    /// mid-run — later events no longer reach it.
+    #[tokio::test]
+    async fn an_io_service_removed_live_stops_receiving() {
+        /// Emits one `probe` per tick it receives.
+        struct Probe;
+        impl Service for Probe {
+            fn ports(&self) -> crate::dataflow::node::Ports {
+                crate::dataflow::node::Ports::new(&["tick"], &["probe"])
+            }
+            fn spawn(
+                self: Box<Self>,
+                io: crate::dataflow::service::ServiceIo,
+                mut shutdown: tokio::sync::watch::Receiver<bool>,
+            ) -> tokio::task::JoinHandle<()> {
+                let crate::dataflow::service::ServiceIo { emit, mut input } = io;
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            maybe = input.recv() => {
+                                let Some(ev) = maybe else { break };
+                                let probe = Event::new("probe", ev.ts);
+                                if emit.send(probe).await.is_err() { break; }
+                            }
+                            _ = shutdown.changed() => break,
+                        }
+                    }
+                })
+            }
+        }
+
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let src = Gated {
+            first: vec![tick(100, 1), tick(200, 2)],
+            second: vec![tick(300, 3), tick(400, 4)],
+            gate: gate.clone(),
+        };
+        let sink = EventLogSink::new(&["probe"], None);
+        let lines = sink.lines();
+        let graph = GraphBuilder::new().node("log", sink).build().unwrap();
+
+        let rt = Runtime::start(
+            vec![
+                ("gated".into(), Box::new(src)),
+                ("probe".into(), Box::new(Probe)),
+            ],
+            graph,
+        );
+        let mutator = rt.mutator();
+        let done = tokio::spawn(rt.run_to_completion());
+        wait_until(&lines, 1).await; // the probe service demonstrably works
+
+        // Remove it LIVE — drained, stopped, retired from the bridge.
+        mutator
+            .apply_services(vec![], vec!["probe".into()])
+            .await
+            .unwrap();
+        let seen = lines.lock().unwrap().len();
+
+        gate.notify_one();
+        let log = done.await.unwrap();
+        let probes = log.iter().filter(|e| e.measurement == "probe").count();
+        assert_eq!(
+            probes, seen,
+            "no probes after removal — later ticks never reached it"
+        );
+        assert!(probes >= 1, "it worked before removal");
     }
 
     /// The money boundary, end to end with zero money: ticks → strategy →

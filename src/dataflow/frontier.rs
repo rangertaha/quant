@@ -42,6 +42,8 @@ struct Lane {
 /// Deterministic fan-in over per-service lanes.
 pub struct FrontierMerge {
     lanes: Vec<Lane>,
+    /// The highest tier ts released so far — where a lane added MID-RUN joins.
+    released: i64,
 }
 
 impl FrontierMerge {
@@ -58,6 +60,33 @@ impl FrontierMerge {
                     done: false,
                 })
                 .collect(),
+            released: i64::MIN,
+        }
+    }
+
+    /// Add a lane MID-RUN (a live-reconciled source). It joins at the released
+    /// watermark, NOT `i64::MIN` — a silent newcomer must not stall the whole
+    /// stream, and it cannot rewind time: anything it emits below the join
+    /// point is late-clamped like any regressing event.
+    pub fn add_lane(&mut self, id: String, rx: mpsc::Receiver<Event>) {
+        self.lanes.push(Lane {
+            id,
+            rx,
+            buf: VecDeque::new(),
+            watermark: self.released,
+            seq: 0,
+            done: false,
+        });
+    }
+
+    /// Retire a lane MID-RUN (a live-reconciled removal): mark it done so it
+    /// stops holding the frontier. Anything still buffered drains through the
+    /// normal tiers.
+    pub fn remove_lane(&mut self, id: &str) {
+        for lane in &mut self.lanes {
+            if lane.id == id {
+                lane.done = true;
+            }
         }
     }
 
@@ -135,6 +164,7 @@ impl FrontierMerge {
             }
         }
         tier.sort_by_key(|(eff, lane, seq, _)| (*eff, *lane, *seq));
+        self.released = self.released.max(tier_ts);
         tier.into_iter().map(|(_, _, _, ev)| ev).collect()
     }
 
