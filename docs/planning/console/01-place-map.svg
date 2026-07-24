@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 404" font-family="ui-monospace,Menlo,monospace">
-<rect width="940" height="404" fill="#090E18"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 423" font-family="ui-monospace,Menlo,monospace">
+<rect width="940" height="423" fill="#090E18"/>
 <text x="24" y="36" fill="#D6E1F0" font-size="17" font-weight="bold">01 · Sections — the numbered menu (as built + planned)</text>
 <text x="32" y="70" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold"> ◆ quant </tspan><tspan fill="#56AAFF" font-weight="bold"> 1 MONITOR </tspan><tspan fill="#6A7E9E"> 2 SETTINGS  3 TYPES  4 OBJECTS  5 PLUGINS </tspan><tspan fill="#40C884">      PAPER · kill:ok · </tspan><tspan fill="#40C884" font-weight="bold">$10412.50 </tspan></text>
 <text x="32" y="89" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
@@ -12,9 +12,10 @@
 <text x="32" y="222" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"> 5 PLUGINS </tspan><tspan fill="#6A7E9E">  descriptor-generated config forms                                  </tspan><tspan fill="#40C884">● built</tspan></text>
 <text x="32" y="241" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"> 6 EVENTS  </tspan><tspan fill="#6A7E9E">  runs · alerts · ops log of every GraphOp issued                    </tspan><tspan fill="#6A7E9E">○ planned</tspan></text>
 <text x="32" y="260" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"> 7 GRAPH   </tspan><tspan fill="#6A7E9E">  the live DAG from types + feeds edges                              </tspan><tspan fill="#6A7E9E">○ planned</tspan></text>
-<text x="32" y="279" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"></tspan></text>
-<text x="32" y="298" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446">view records (decided): may define WHOLE new sections — full hierarchy as data</tspan></text>
-<text x="32" y="317" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
-<text x="32" y="336" font-size="12.5" xml:space="preserve"><tspan fill="#40C884"> ✓ refreshed</tspan><tspan fill="#6A7E9E">                                                                      MONITOR · ▸ live </tspan></text>
-<text x="32" y="355" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E"> ⌕ : search · 1-9 menu</tspan><tspan fill="#6A7E9E">                                             n new · d delete · r relations · ? help </tspan></text>
+<text x="32" y="279" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"> 8 ALERTS  </tspan><tspan fill="#6A7E9E">  arm/edit/delete price alerts (POST /alerts, dd delete)             </tspan><tspan fill="#6A7E9E">○ planned</tspan></text>
+<text x="32" y="298" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"></tspan></text>
+<text x="32" y="317" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446">view records (decided): may define WHOLE new sections — full hierarchy as data</tspan></text>
+<text x="32" y="336" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="32" y="355" font-size="12.5" xml:space="preserve"><tspan fill="#40C884"> ✓ refreshed</tspan><tspan fill="#6A7E9E">                                                                      MONITOR · ▸ live </tspan></text>
+<text x="32" y="374" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E"> ⌕ : search · 1-9 menu</tspan><tspan fill="#6A7E9E">                                             n new · d delete · r relations · ? help </tspan></text>
 </svg>

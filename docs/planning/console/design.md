@@ -75,8 +75,14 @@ SCHEMA    type designer: properties, relations, cardinality         (meta-schema
 GRAPH     the live DAG, rendered from types + feeds edges           (read view of the engine)
 PLUGINS   descriptor-generated config forms                         (exists today)
 EVENTS    live activity: runs, alerts, + the console's own op log   (trust surface)
+ALERTS    price-alert definitions: arm, edit, delete                (POST/DELETE /alerts)
 ADMIN     users, groups, secret names                               (permission-gated)
 ```
+
+ALERTS is its own section (not just a MONITOR panel): defining an alert is a
+write (`POST /alerts {symbol, op, price, message}`, RunCommands permission,
+`dd` delete), while MONITOR only glances at what's armed; fired alerts stream
+into EVENTS via the SSE nudge.
 
 Number keys `1`–`7` jump straight to a place; the tab bar in the header
 shows them in order with the active one lit. The current SETTINGS/TYPES/
