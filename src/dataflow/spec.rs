@@ -5,8 +5,9 @@
 //! [`GraphSpec`] → [`GraphSpec::diff`] against the spec of what is currently
 //! running → a [`ChangeSet`] of adds/removes/replaces the reconciler applies to
 //! the running slice. This file is the pure half: specs and the diff, no async,
-//! no store, no money. Applying a ChangeSet to a live [`Runtime`] — including
-//! the drain-before-swap discipline for money-path nodes — is the next stage.
+//! no store, no money. The applying half lives in [`crate::dataflow::mutate`]
+//! and the runtime's `Mutator`; the drain-before-swap discipline for
+//! money-path nodes arrives with the money-path stages.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};

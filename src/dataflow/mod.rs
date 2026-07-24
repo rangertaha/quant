@@ -15,9 +15,15 @@
 //! every *enabled* config record becomes a plugin instance, `feeds` relationships
 //! become the wiring, and the same type-checks apply to database-defined edges.
 //!
-//! Deliberately NOT here yet (later stages): live-query-driven mutation of a
-//! running graph, multi-feed frontier merges, the per-node metrics collar, and
-//! anything money-path — strategies/risk/egress arrive in stage C/D, gated.
+//! Since then: **live mutation** ([`mutate`] + the runtime's [`Mutator`] —
+//! validate against a Ports dry-run, swap at a tier boundary, survivor state
+//! intact), the **live-query watcher** ([`watcher`] — a database write reshapes
+//! the running DAG, no restart), and the **frontier merge** ([`frontier`] —
+//! deterministic multi-source fan-in, one timestamp tier per round).
+//!
+//! Deliberately NOT here yet (later stages): live *service*-set reconcile with
+//! the drain-before-swap discipline, the per-node metrics collar, and anything
+//! money-path — strategies/risk/egress arrive in stage C/D, gated.
 //!
 //! ```
 //! use quant::dataflow::{Event, GraphBuilder};

@@ -14,8 +14,9 @@
 //! - Edges from *service* records are informational only — services are not
 //!   graph nodes; their Events enter at whatever entry nodes accept the Types.
 //!
-//! Live-query-driven **mutation** of a running graph is the next stage; this is
-//! the load-at-startup half of the control plane.
+//! This is the load-at-startup half of the control plane; the live half — a
+//! database write mutating the RUNNING graph — is [`crate::dataflow::watcher`],
+//! which diffs [`desired_nodes`] against what runs on every change ping.
 
 use std::collections::{HashMap, HashSet};
 

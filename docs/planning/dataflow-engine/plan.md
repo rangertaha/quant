@@ -218,8 +218,9 @@ engine up *beside* the working system and migrate stages inward, money last.
   + Supervisor, fan-in Runtime, Registry with compiled + directory-loaded Rhai
   plugins, and `reconcile`: the entity DB's enabled configs + `feeds`
   relationships become the running slice — proven end-to-end from database
-  records to an EventLog file, deterministic under replay. Determinism is
-  deliberately scoped to a single ts-ordered source until the frontier merge.)
+  records to an EventLog file, deterministic under replay. The **frontier
+  merge** has since landed too: per-service lanes, watermarks, one timestamp
+  tier per round — determinism now holds for any number of sources.)
 - **C — Strategies + Risk** on paper/replay, with the `ApprovedOrder` typing rule
   enforced.
 - **D — Egress + Brokers**, gated — signs but does not send (the existing

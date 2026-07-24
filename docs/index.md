@@ -139,10 +139,15 @@ at-rest-encrypted secrets, an RSS/Atom **news** feed with sentiment, and an
 **entity/profile database** (groups · people · places · things · assets) with a
 runtime meta-schema and typed relationships; **multi-user auth** with RBAC and
 YubiKey 2FA on safety-critical operations; Prometheus `/metrics`; smart order
-routing across venues; and **Polymarket** wired for paper trading with gated,
-vector-verified EIP-712 order signing. What still does not exist is **live order
-submission**: every broker either stays disarmed (Coinbase) or signs but
-deliberately refuses to send pending operator sandbox validation (Polymarket).
+routing across venues; **Polymarket** wired for paper trading with gated,
+vector-verified EIP-712 order signing; and the first stages of the
+**[dataflow engine](planning/dataflow-engine/plan.md)** — a typed live-DAG
+microkernel (`src/dataflow/`): one InfluxDB-shaped Event, plugin nodes
+(compiled and directory-loaded Rhai), reconcile-from-the-entity-DB, live
+mutation via SurrealDB live queries, and a deterministic multi-source frontier
+merge. What still does not exist is **live order submission**: every broker
+either stays disarmed (Coinbase) or signs but deliberately refuses to send
+pending operator sandbox validation (Polymarket).
 
 The full plan, including the v1 post-mortem that motivates these choices, is
 in [../PLAN.md](../PLAN.md).

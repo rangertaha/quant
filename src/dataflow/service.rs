@@ -3,14 +3,16 @@
 //! A [`Service`] is a source (or sink) that owns a background task: a feed
 //! connection, a news crawler, a replay of a recorded log. Unlike a function
 //! [`Node`](crate::dataflow::node::Node) it is not invoked per Event — it *runs*,
-//! pushing the Events it produces into the fan-in channel, until it finishes or
+//! pushing the Events it produces into its own **lane**, until it finishes or
 //! is told to stop. The [`Supervisor`] owns every running service: it starts
 //! them, reports their health, and shuts them down.
 //!
 //! Services live OUTSIDE the [`Graph`](crate::dataflow::graph::Graph): their
-//! Events enter the graph as external inputs, delivered to the entry nodes that
-//! accept each Event's Type. That keeps the graph purely functional and the
-//! lifecycle concerns in one place — here.
+//! lanes are merged deterministically by the
+//! [`FrontierMerge`](crate::dataflow::frontier::FrontierMerge), and each
+//! released Event enters the graph at every node whose Ports accept its Type.
+//! That keeps the graph purely functional and the lifecycle concerns in one
+//! place — here.
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;

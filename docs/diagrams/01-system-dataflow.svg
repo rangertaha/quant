@@ -41,7 +41,6 @@
   <!-- Legend -->
   <rect class="comp" x="726" y="35" width="14" height="12" rx="2"/><text class="lgd" x="746" y="45">component</text>
   <rect class="store" x="828" y="35" width="14" height="12" rx="2"/><text class="lgd" x="848" y="45">store</text>
-  <rect class="planned" x="912" y="35" width="14" height="12" rx="2"/><text class="lgd" x="932" y="45">planned</text>
 
   <!-- API façade -->
   <rect class="api" x="40" y="120" width="920" height="40" rx="9"/>
@@ -54,8 +53,8 @@
   <!-- River: 6 stages, w=132, pitch 150. x = 59,209,359,509,659,809 ; centers 125..875 -->
   <rect class="actor" x="59"  y="224" width="132" height="70" rx="10"/>
   <text class="name" x="125" y="252" text-anchor="middle">Venues</text>
-  <text class="sub"  x="125" y="270" text-anchor="middle">coinbase · kraken</text>
-  <text class="sub"  x="125" y="284" text-anchor="middle">binance · massive</text>
+  <text class="sub"  x="125" y="270" text-anchor="middle">coinbase · kraken · binance</text>
+  <text class="sub"  x="125" y="284" text-anchor="middle">massive · kalshi · polymarket</text>
 
   <rect class="comp" x="209" y="224" width="132" height="70" rx="10"/>
   <text class="name" x="275" y="252" text-anchor="middle">Ingest</text>
@@ -105,11 +104,10 @@
   <line class="arrow" x1="500" y1="390" x2="500" y2="162"/>
   <text class="flow" x="512" y="378" text-anchor="start">HTTP</text>
 
-  <!-- Planned knowledge store → API (vertical through the 791–809 channel) -->
-  <rect class="planned" x="659" y="392" width="282" height="46" rx="10"/>
-  <text class="tag"  x="800" y="385" text-anchor="middle">PLANNED</text>
+  <!-- Knowledge store → API (vertical through the 791–809 channel) -->
+  <rect class="store" x="659" y="392" width="282" height="46" rx="10"/>
   <text class="name" x="800" y="413" text-anchor="middle">Knowledge store · SurrealDB</text>
-  <text class="sub"  x="800" y="429" text-anchor="middle">entities · relations · news · RAG</text>
+  <text class="sub"  x="800" y="429" text-anchor="middle">entities · relations · news (RAG planned)</text>
   <line class="feed" x1="800" y1="390" x2="800" y2="162"/>
 
   <text class="foot" x="40" y="482">Companion to docs/concepts/architecture · straight-arrow, theme-aware · see docs/diagrams/index.md</text>
