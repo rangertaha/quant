@@ -39,6 +39,35 @@ fn layout_path(profile: Option<&str>) -> PathBuf {
     }
 }
 
+/// The layout a fresh profile opens with — a sample workspace so a new console
+/// (or `--profile <new>`) has something to look at and test against instead of a
+/// blank screen. Three tabs of built-in monitors.
+fn default_layout() -> Tile {
+    use SplitLayout::{Cols, Rows, Tabbed};
+    Tile::split(
+        Tabbed,
+        vec![
+            Tile::split(
+                Cols,
+                vec![
+                    Tile::leaf("account"),
+                    Tile::split(Rows, vec![Tile::leaf("bots"), Tile::leaf("brokers")]),
+                ],
+            )
+            .named("monitor"),
+            Tile::split(
+                Cols,
+                vec![
+                    Tile::leaf("runs"),
+                    Tile::split(Rows, vec![Tile::leaf("flow"), Tile::leaf("alerts")]),
+                ],
+            )
+            .named("activity"),
+            Tile::leaf("notices").named("notices"),
+        ],
+    )
+}
+
 /// Reduce a profile name to a single safe path segment; empty → `default`.
 fn sanitize_profile(name: &str) -> String {
     let s: String = name
@@ -1801,13 +1830,20 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    // A brand-new profile (no layout file yet) opens the sample workspace.
+    let first_run = !path.exists();
     let lock = persist::lock_path(&path);
     // Single-instance write-lock PER PROFILE: a second console on the SAME
     // profile runs read-only rather than clobbering its layout; different
     // profiles are independent and both writable (tiling.md §6).
     let have_write = persist::try_acquire(&lock);
     let loaded = persist::load(&path);
-    let mut app = App::new(loaded.tree);
+    let tree = if first_run {
+        default_layout()
+    } else {
+        loaded.tree
+    };
+    let mut app = App::new(tree);
     app.layout_path = path.clone();
     // Overlay the operator's local keybindings (tiling.md §9a).
     let kb_path = quant::paths::config_dir()
@@ -2421,6 +2457,26 @@ mod tests {
         app.handle_key(key(KeyCode::Char('w'), true));
         app.handle_key(key(KeyCode::Char('Q'), false));
         assert!(app.quit, "Ctrl-w Q quits");
+    }
+
+    #[test]
+    fn default_layout_is_a_populated_sample() {
+        let t = default_layout();
+        // A non-blank Tabbed root with the three sample tabs.
+        let Tile::Split {
+            children, layout, ..
+        } = &t
+        else {
+            panic!("root is a split");
+        };
+        assert_eq!(*layout, SplitLayout::Tabbed);
+        assert_eq!(children.len(), 3, "monitor / activity / notices");
+        // It renders widgets, not the splash.
+        let mut app = App::new(t);
+        app.snapshot.insert("/bots", serde_json::json!({"bots":[]}));
+        let f = frame(&mut app, 120, 24);
+        assert!(f.contains("monitor") && f.contains("activity") && f.contains("notices"));
+        assert!(!f.contains("add widget"), "not the blank splash: {f}");
     }
 
     #[test]

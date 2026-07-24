@@ -188,8 +188,7 @@ impl Tile {
         Tile::split(SplitLayout::Tabbed, Vec::new())
     }
 
-    /// Attach a name (fluent, for tabs / test construction).
-    #[cfg(test)]
+    /// Attach a name (fluent, for tabs / the default layout / test construction).
     pub fn named(mut self, name: impl Into<String>) -> Tile {
         let n = name.into();
         match &mut self {
