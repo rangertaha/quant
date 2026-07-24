@@ -34,15 +34,13 @@ pub struct GridRow {
     pub cells: Vec<String>,
 }
 
-/// The interaction mode of a grid (widget-interaction.md). `Edit` is wired in
-/// the edit-mode stage.
+/// The interaction mode of a grid (widget-interaction.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
     /// Row selection: `j`/`k` extend, `y`/`Enter` submit.
     Visual,
-    /// In-widget config editor (wired in the edit-mode stage).
-    #[allow(dead_code)]
+    /// In-widget config editor (column show/hide; more categories to come).
     Edit,
 }
 
@@ -55,6 +53,9 @@ pub enum GridEvent {
     Ignored,
     /// Visual-mode submit: the selected row keys, to hand to a host action.
     Submit(Vec<String>),
+    /// Edit-mode config change: the grid's config keys (`hidden`/`columns`/
+    /// `highlights`) to merge into the widget's persisted config.
+    ConfigChanged(Value),
 }
 
 impl Mode {
@@ -87,6 +88,16 @@ impl Op {
             "lt" | "<" => Op::Lt,
             _ => return None,
         })
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Op::Eq => "eq",
+            Op::Ne => "ne",
+            Op::Contains => "contains",
+            Op::Gt => "gt",
+            Op::Lt => "lt",
+        }
     }
 
     /// Evaluate `cell <op> value`. Numeric when both parse as numbers, else
@@ -136,6 +147,26 @@ fn parse_tone(s: &str) -> Tone {
         "danger" | "bad" | "error" => Tone::Danger,
         _ => Tone::Text,
     }
+}
+
+fn tone_str(tone: Tone) -> &'static str {
+    match tone {
+        Tone::Muted => "muted",
+        Tone::Ok => "ok",
+        Tone::Warn => "warn",
+        Tone::Danger => "danger",
+        _ => "text",
+    }
+}
+
+fn rule_json(rule: &Rule) -> Value {
+    serde_json::json!({
+        "col": rule.col,
+        "op": rule.op.as_str(),
+        "value": rule.value,
+        "tone": tone_str(rule.tone),
+        "target": if rule.whole_row { "row" } else { "cell" },
+    })
 }
 
 /// The grid's persistent interaction + config state.
@@ -252,6 +283,30 @@ impl Grid {
 
     /// Handle a key in the current mode.
     pub fn handle_key(&mut self, chord: Chord, columns: &[Column], rows: &[GridRow]) -> GridEvent {
+        // Edit mode: navigate the column list and toggle visibility.
+        if self.mode == Mode::Edit {
+            let ncols = columns.len();
+            match chord.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.mode = Mode::Normal;
+                    return GridEvent::Consumed;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.col = (self.col + 1).min(ncols.saturating_sub(1));
+                }
+                KeyCode::Char('k') | KeyCode::Up => self.col = self.col.saturating_sub(1),
+                KeyCode::Char(' ') => {
+                    if let Some(c) = columns.get(self.col.min(ncols.saturating_sub(1))) {
+                        if !self.hidden.remove(&c.key) {
+                            self.hidden.insert(c.key.clone());
+                        }
+                        return GridEvent::ConfigChanged(self.config_json());
+                    }
+                }
+                _ => {}
+            }
+            return GridEvent::Consumed;
+        }
         // While typing a search, keys build the query.
         if self.searching {
             match chord.code {
@@ -278,6 +333,11 @@ impl Grid {
             (Mode::Normal, KeyCode::Char('v')) => {
                 self.mode = Mode::Visual;
                 self.anchor = Some(self.cursor);
+                return GridEvent::Consumed;
+            }
+            (Mode::Normal, KeyCode::Char('e')) | (Mode::Normal, KeyCode::Char('i')) => {
+                self.mode = Mode::Edit;
+                self.col = 0;
                 return GridEvent::Consumed;
             }
             (Mode::Visual, KeyCode::Esc) | (Mode::Visual, KeyCode::Char('v')) => {
@@ -362,6 +422,16 @@ impl Grid {
         }
     }
 
+    /// The grid's editable config as JSON, to merge into the widget's persisted
+    /// config (preserving other keys like `type`).
+    fn config_json(&self) -> Value {
+        serde_json::json!({
+            "hidden": self.hidden.iter().cloned().collect::<Vec<String>>(),
+            "columns": self.columns_cfg,
+            "highlights": self.highlights.iter().map(rule_json).collect::<Vec<Value>>(),
+        })
+    }
+
     fn clamp(&mut self, columns: &[Column], rows: &[GridRow]) {
         let n = self.filtered(columns, rows).len();
         self.cursor = self.cursor.min(n.saturating_sub(1));
@@ -372,6 +442,26 @@ impl Grid {
     /// Render the grid to semantic rows: a header, then the visible row window,
     /// with the cursor row toned `Focus` and highlight rules applied elsewhere.
     pub fn render(&self, columns: &[Column], rows: &[GridRow]) -> Vec<Row> {
+        // Edit mode shows the column list (including hidden ones) with toggles.
+        if self.mode == Mode::Edit {
+            let cursor = self.col.min(columns.len().saturating_sub(1));
+            let mut out = vec![row_of(vec![Cell::text(
+                "edit columns · space toggle · esc done",
+            )
+            .toned(Tone::Muted)])];
+            for (i, c) in columns.iter().enumerate() {
+                let mark = if self.hidden.contains(&c.key) {
+                    "[ ]"
+                } else {
+                    "[x]"
+                };
+                let tone = if i == cursor { Tone::Focus } else { Tone::Text };
+                out.push(row_of(vec![
+                    Cell::text(format!("{mark} {}", c.title)).toned(tone)
+                ]));
+            }
+            return out;
+        }
         let vcols = self.visible_columns(columns);
         if vcols.is_empty() {
             return vec![row_of(vec![Cell::text("no columns").toned(Tone::Muted)])];
@@ -690,6 +780,35 @@ mod tests {
             GridEvent::Submit(vec!["a".into(), "b".into(), "c".into()])
         );
         assert_eq!(g.mode_str(), "normal");
+    }
+
+    #[test]
+    fn edit_mode_toggles_columns_and_emits_config() {
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let c = cols(&["name", "state"]);
+        let r = rows(&[("a", &["Ada", "RUN"])]);
+        // e enters edit mode; the column list renders with toggles.
+        assert_eq!(g.handle_key(chord('e'), &c, &r), GridEvent::Consumed);
+        assert_eq!(g.mode_str(), "edit");
+        let out = g.render(&c, &r);
+        assert!(out[1].cells[0].text.starts_with("[x] name"));
+        // Move to 'state' and toggle it hidden → ConfigChanged with hidden set.
+        g.handle_key(chord('j'), &c, &r);
+        let ev = g.handle_key(chord_key(KeyCode::Char(' ')), &c, &r);
+        match ev {
+            GridEvent::ConfigChanged(cfg) => {
+                let hidden = cfg["hidden"].as_array().unwrap();
+                assert_eq!(hidden, &vec![serde_json::json!("state")]);
+            }
+            other => panic!("expected ConfigChanged, got {other:?}"),
+        }
+        // Back to normal; the hidden column is gone from the table.
+        g.handle_key(chord_key(KeyCode::Enter), &c, &r);
+        assert_eq!(g.mode_str(), "normal");
+        let out = g.render(&c, &r);
+        assert_eq!(out[0].cells.len(), 1, "state column hidden: {:?}", out[0]);
+        assert_eq!(out[0].cells[0].text, "name");
     }
 
     #[test]

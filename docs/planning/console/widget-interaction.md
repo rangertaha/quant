@@ -76,12 +76,15 @@ layer.
 ## Staging
 
 1. **Grid core + normal mode** — scroll / search / columns / highlight +
-   viewport plumbing; the `table` widget as the first host.
+   viewport plumbing; the `table` widget as the first host. ✅ **Done.**
 2. **Migrate built-ins** — records / bots / runs / brokers / alerts become Grid
    adapters.
-3. **Visual mode** — selection + `Submit` request (stub consumer).
-4. **Edit mode** — in-widget editor for filters / columns / highlights / alerts,
-   persisted to config.
+3. **Visual mode** — selection + `Submit` request (stub consumer). ✅ **Done.**
+4. **Edit mode** — in-widget config editor, persisted to the layout via a
+   `SetConfig` effect the app merges into the focused leaf.
+   - 4a. Column show/hide + persistence plumbing. ✅ **Done.**
+   - 4b. Filter / highlight-rule / alert-rule editors (each a small in-widget
+     form). *Next.*
 5. **Alerts firing** — matching rows → notifier / Alerts widget.
 
 ## Security

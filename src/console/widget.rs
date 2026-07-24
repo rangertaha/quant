@@ -143,6 +143,9 @@ pub enum Request {
     /// set of actions a selection can drive is defined later; for now the
     /// runtime surfaces it.
     Submit { source: String, keys: Vec<String> },
+    /// Edit-mode config change: merge `config`'s keys into the focused leaf's
+    /// widget config (so it persists to the layout file).
+    SetConfig { config: Value },
 }
 
 /// The result of routing a key to the focused widget.
@@ -898,6 +901,9 @@ impl Widget for TableWidget {
                 source: self.type_name.clone(),
                 keys,
             }]),
+            GridEvent::ConfigChanged(config) => {
+                KeyOutcome::Effect(vec![Request::SetConfig { config }])
+            }
         }
     }
     fn on_area(&mut self, w: u16, h: u16) {

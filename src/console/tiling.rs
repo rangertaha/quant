@@ -802,8 +802,38 @@ impl App {
             .map(|w| w.on_key(chord, &self.snapshot));
         if let Some(super::widget::KeyOutcome::Effect(reqs)) = outcome {
             for req in reqs {
-                self.dispatch_request(req);
+                // A config change targets the focused leaf we just routed to.
+                if let super::widget::Request::SetConfig { config } = req {
+                    self.set_leaf_config(id, &config);
+                } else {
+                    self.dispatch_request(req);
+                }
             }
+        }
+    }
+
+    /// Merge `config`'s keys into the leaf's widget config and persist the tree.
+    /// The live widget instance already reflects the change (it mutated itself);
+    /// this writes it through so it survives a reload.
+    fn set_leaf_config(&mut self, id: u64, config: &serde_json::Value) {
+        fn walk(t: &mut Tile, id: u64, config: &serde_json::Value) -> bool {
+            match t {
+                Tile::Leaf {
+                    id: lid, widget, ..
+                } if *lid == id => {
+                    if let Some(obj) = config.as_object() {
+                        for (k, v) in obj {
+                            widget.config.insert(k.clone(), v.clone());
+                        }
+                    }
+                    true
+                }
+                Tile::Split { children, .. } => children.iter_mut().any(|c| walk(c, id, config)),
+                Tile::Leaf { .. } => false,
+            }
+        }
+        if walk(&mut self.tree, id, config) {
+            self.dirty = true;
         }
     }
 
@@ -1675,9 +1705,12 @@ fn run_effect(
     use super::widget::Request;
     app.dirty = true;
     match req {
-        // New/Edit open the form, Submit sets status — both handled in the app,
-        // never reaching here.
-        Request::New { .. } | Request::Edit { .. } | Request::Submit { .. } => {}
+        // New/Edit open the form, Submit sets status, SetConfig writes the tree
+        // — all handled in the app, never reaching here.
+        Request::New { .. }
+        | Request::Edit { .. }
+        | Request::Submit { .. }
+        | Request::SetConfig { .. } => {}
         Request::Delete { id, .. } => match block_on(client.delete_record(&id)) {
             Ok(()) => {
                 app.status = (format!("deleted {id}"), Severity::Ok);
@@ -2518,6 +2551,47 @@ mod tests {
             app.status.0.contains("submitted 2 record(s) from trader"),
             "submit status: {}",
             app.status.0
+        );
+    }
+
+    #[test]
+    fn table_edit_mode_persists_hidden_column_to_leaf_config() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[
+                {"id":"entity:a1","props":{"name":"Ada","state":"RUN"}}
+            ]}),
+        );
+        app.sync_store();
+        // e (edit) → j (to 'state') → space (hide) writes the leaf config.
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Char(' '), false));
+        // The focused leaf's widget config now carries the hidden column.
+        let Tile::Split { children, .. } = &app.tree else {
+            panic!("root is a split");
+        };
+        let Tile::Leaf { widget, .. } = &children[0] else {
+            panic!("leaf");
+        };
+        let hidden = widget
+            .config
+            .get("hidden")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(hidden, &vec![serde_json::json!("state")]);
+        assert!(
+            app.dirty,
+            "config change marks the tree dirty for persistence"
         );
     }
 
