@@ -143,6 +143,10 @@ pub struct Loaded {
     pub read_only: bool,
     /// A user-facing note (blank start reason / where a bad file went).
     pub note: Option<String>,
+    /// True when a malformed file was set aside — the caller should boot the
+    /// default workspace rather than an empty splash (a one-time corruption
+    /// must not silently erase the layout forever).
+    pub recovered: bool,
 }
 
 /// Load `path` into a normalized tree, degrading safely: a missing file boots
@@ -157,6 +161,7 @@ pub fn load(path: &Path) -> Loaded {
                 tree: blank(),
                 read_only: false,
                 note: None,
+                recovered: false,
             }
         }
     };
@@ -167,6 +172,7 @@ pub fn load(path: &Path) -> Loaded {
                 tree,
                 read_only: false,
                 note: None,
+                recovered: false,
             }
         }
         Err(LoadError::TooNew(v)) => Loaded {
@@ -176,6 +182,7 @@ pub fn load(path: &Path) -> Loaded {
                 "layout file is version {v} (this build knows {VERSION}) — \
                  read-only, not overwritten"
             )),
+            recovered: false,
         },
         Err(LoadError::Parse) => {
             let bad = set_aside(path);
@@ -186,6 +193,7 @@ pub fn load(path: &Path) -> Loaded {
                     Some(p) => format!("unreadable layout set aside as {}", p.display()),
                     None => "layout file was unreadable — started blank".into(),
                 }),
+                recovered: true,
             }
         }
     }
@@ -346,6 +354,9 @@ mod tests {
         assert!(loaded.note.as_deref().unwrap().contains("bad-1"));
         assert!(dir.path().join("tree.json.bad-1").exists());
         assert!(matches!(loaded.tree, Tile::Split { .. }), "blank root");
+        // Flagged as recovered so the caller boots the sample workspace rather
+        // than a permanent blank (a one-time corruption must not erase it).
+        assert!(loaded.recovered, "set-aside file signals recovery");
     }
 
     #[test]

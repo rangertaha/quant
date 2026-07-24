@@ -785,6 +785,19 @@ impl App {
     /// through the trie — an Action drives a tree verb, Pending waits (which-key
     /// shows), None falls through (to the focused widget, once widgets are
     /// stateful).
+    /// Whether any modal overlay owns input right now. While one is open the
+    /// background tree is inert to keyboard AND mouse — otherwise a click could
+    /// drive the tree behind a modal (e.g. open a second modal on top of the
+    /// safety-critical script-write confirm, stranding its y/n keys).
+    fn modal_open(&self) -> bool {
+        self.help
+            || self.cmdline.is_some()
+            || self.form.is_some()
+            || self.relations.is_some()
+            || self.picker.is_some()
+            || self.confirm.is_some()
+    }
+
     pub fn handle_key(&mut self, k: KeyEvent) {
         self.dirty = true;
         if self.help {
@@ -910,9 +923,14 @@ impl App {
             if let Ok(n) = arg.parse::<usize>() {
                 (n >= 1 && n <= children.len()).then_some(n - 1)
             } else {
-                children
-                    .iter()
-                    .position(|c| matches!(c, Tile::Leaf { name: Some(nm), .. } if nm == arg))
+                // Match a named leaf OR a named split — the default layout's
+                // tabs are named splits (monitor/activity), and the tab strip
+                // shows those names, so `:tab <name>` must resolve them too.
+                children.iter().position(|c| {
+                    matches!(c,
+                        Tile::Leaf { name: Some(nm), .. } | Tile::Split { name: Some(nm), .. }
+                        if nm == arg)
+                })
             }
         } else {
             None
@@ -978,6 +996,11 @@ impl App {
     /// A left-click at `(col, row)`: a root tab selects it; a click on a leaf
     /// focuses that pane and, inside its content, moves the widget's cursor.
     pub fn handle_mouse(&mut self, col: u16, row: u16) {
+        // A modal overlay owns all input — the tree behind it is inert (mirrors
+        // `handle_key`'s modal guard), so a stray click can't drive it.
+        if self.modal_open() {
+            return;
+        }
         // 1. The root tab strip.
         if let Some(&(.., idx)) = self
             .tab_hits
@@ -1001,8 +1024,16 @@ impl App {
         else {
             return;
         };
+        // Was this pane already focused? (focus_leaf returns true whenever it
+        // *finds* the leaf, not only when focus changes — so compare explicitly.)
+        let was_focused = self.tree.focused_leaf().map(Tile::id) == Some(hit.id);
         if self.tree.focus_leaf(hit.id) {
             self.dirty = true;
+        }
+        if !was_focused {
+            // Focus moved to this pane — a click here is a fresh first click,
+            // not the tail of a double-click begun on the previously-focused one.
+            self.last_click = None;
         }
         if rect_contains(hit.inner, col, row) {
             self.sync_store();
@@ -1040,6 +1071,9 @@ impl App {
     /// A mouse wheel notch at `(col, row)`. Over the tab strip it cycles tabs;
     /// over a widget it scrolls that widget.
     pub fn handle_scroll(&mut self, col: u16, row: u16, up: bool) {
+        if self.modal_open() {
+            return;
+        }
         if self
             .tab_hits
             .iter()
@@ -1975,7 +2009,10 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     // profiles are independent and both writable (tiling.md §6).
     let have_write = persist::try_acquire(&lock);
     let loaded = persist::load(&path);
-    let tree = if first_run {
+    // The sample workspace opens on a brand-new profile OR when a corrupt file
+    // was set aside — a one-time corruption must not erase the layout forever
+    // (the bad file is preserved as `tree.json.bad-N`; the note explains it).
+    let tree = if first_run || loaded.recovered {
         default_layout()
     } else {
         loaded.tree
@@ -2030,6 +2067,7 @@ fn event_loop(
     let oops = crate::tui_plugin::oops;
     let mut last_refresh = Instant::now() - REFRESH; // fetch immediately
     let mut last_reconnect = Instant::now();
+    let mut reconnecting = false; // showing the "reconnecting…" status
     loop {
         if app.dirty {
             app.refresh_form_refs(); // fill reference pickers from fresh data
@@ -2048,10 +2086,20 @@ fn event_loop(
         if fetcher.drain(&mut app.snapshot) {
             app.dirty = true;
             app.last_ok = Some(Instant::now());
-            // Fresh data: let widgets raise alerts (grid rules), routed as
-            // effects below (console log + notifier).
+            // Fresh data proves we're back — clear the sticky "reconnecting…"
+            // banner (it otherwise lingers after the server returns).
+            if reconnecting {
+                app.status = ("reconnected".into(), Severity::Ok);
+                reconnecting = false;
+            }
+            // Fresh data: let widgets raise effects (grid alert rules, listener
+            // actions). Route each through `dispatch_request` so an alert
+            // becomes a log/notifier effect while a listener `write` opens the
+            // operator confirm — never a silent apply and never a silent drop.
             let raised = app.poll_widgets();
-            app.effects.extend(raised);
+            for req in raised {
+                app.dispatch_request(req);
+            }
         }
         // Reconnect: while unreachable, periodically re-resolve the client so a
         // restarted server (with a fresh session token) is picked up, then
@@ -2066,6 +2114,7 @@ fn event_loop(
             last_refresh = Instant::now() - REFRESH; // fetch now with the fresh client
             last_reconnect = Instant::now();
             app.status = ("reconnecting…".into(), Severity::Warn);
+            reconnecting = true;
             app.dirty = true;
         }
         if event::poll(POLL).map_err(oops)? {
@@ -2640,6 +2689,63 @@ mod tests {
             app.tree.focused_leaf().map(Tile::id),
             first,
             "focus moved to the clicked pane"
+        );
+    }
+
+    #[test]
+    fn a_modal_blocks_background_mouse_input() {
+        // While a modal owns input (here the safety-critical script-write
+        // confirm), a background click must be ignored — otherwise it could
+        // drive the tree or stack a second modal over the confirm.
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::leaf("bots").named("one"),
+                Tile::leaf("runs").named("two"),
+            ],
+        );
+        let mut app = App::new(tree);
+        let _ = frame(&mut app, 80, 12); // populate tab hitboxes
+        app.confirm = Some(Confirm {
+            message: "apply? y / n".into(),
+            on_yes: super::super::widget::Request::Save {
+                type_name: "trader".into(),
+                record_id: None,
+                props: serde_json::Value::Null,
+            },
+        });
+        // Click the second tab — the modal must swallow it.
+        let (x0, _, y, _) = *app.tab_hits.iter().find(|&&(.., i)| i == 1).unwrap();
+        app.handle_mouse(x0, y);
+        assert!(
+            matches!(&app.tree, Tile::Split { focused: 0, .. }),
+            "background tab click ignored while a modal is open"
+        );
+        assert!(app.confirm.is_some(), "the confirm still owns input");
+        assert!(app.form.is_none(), "no second modal was opened underneath");
+    }
+
+    #[test]
+    fn tab_command_selects_a_named_split() {
+        // The default layout's tabs are named SPLITS; `:tab <name>` must
+        // resolve them, not only named leaves.
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::split(SplitLayout::Rows, vec![Tile::leaf("bots")]).named("monitor"),
+                Tile::split(SplitLayout::Rows, vec![Tile::leaf("runs")]).named("activity"),
+            ],
+        );
+        let mut app = App::new(tree);
+        app.cmd_tab(&["activity"]);
+        assert!(
+            matches!(&app.tree, Tile::Split { focused: 1, .. }),
+            "named split tab selected by name"
+        );
+        assert!(
+            !matches!(app.status.1, Severity::Warn),
+            "no 'no tab' warning: {:?}",
+            app.status.0
         );
     }
 

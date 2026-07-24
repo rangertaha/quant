@@ -50,10 +50,12 @@ fn collect(t: &Tile, set: &mut BTreeSet<String>) {
     }
 }
 
-/// One completed fetch.
+/// One completed fetch, tagged with the generation it was spawned under so a
+/// stale result from a pre-reconnect client can be recognized and dropped.
 struct Fetched {
     route: String,
     data: Option<Value>,
+    gen: u64,
 }
 
 /// Runs route fetches off the UI thread and folds results into the snapshot.
@@ -62,6 +64,10 @@ pub struct Fetcher {
     tx: UnboundedSender<Fetched>,
     rx: UnboundedReceiver<Fetched>,
     in_flight: HashSet<String>,
+    /// Bumped on every `set_client` (reconnect). A `Fetched` from an older
+    /// generation is ignored, so an old client's slow response can never
+    /// overwrite fresh data nor corrupt the current in-flight bookkeeping.
+    gen: u64,
 }
 
 impl Fetcher {
@@ -72,15 +78,17 @@ impl Fetcher {
             tx,
             rx,
             in_flight: HashSet::new(),
+            gen: 0,
         }
     }
 
-    /// Spawn a fetch for each route not already in flight (dedup). Never blocks.
-    /// Swap in a freshly-resolved client (after a reconnect) and clear the
-    /// in-flight set so requests re-fire immediately with the new client/token.
-    /// Results from tasks spawned on the OLD client still drain harmlessly.
+    /// Swap in a freshly-resolved client (after a reconnect): bump the
+    /// generation (so any still-running OLD-client tasks are dropped on
+    /// arrival) and clear the in-flight set so requests re-fire immediately
+    /// with the new client/token.
     pub fn set_client(&mut self, client: Client) {
         self.client = client;
+        self.gen += 1;
         self.in_flight.clear();
     }
 
@@ -93,19 +101,25 @@ impl Fetcher {
             let client = self.client.clone();
             let tx = self.tx.clone();
             let route = route.clone();
+            let gen = self.gen;
             tokio::spawn(async move {
                 let data = client.fetch_route(&route).await.ok();
-                let _ = tx.send(Fetched { route, data });
+                let _ = tx.send(Fetched { route, data, gen });
             });
         }
     }
 
     /// Fold every ready result into `snap`; returns whether anything changed
     /// (so the caller can mark the frame dirty). A failed fetch just clears its
-    /// in-flight flag, leaving the last-good value in place.
+    /// in-flight flag, leaving the last-good value in place. A result from a
+    /// superseded generation is discarded without touching `in_flight` or
+    /// `snap` (its route may already have a fresh fetch pending).
     pub fn drain(&mut self, snap: &mut Snapshot) -> bool {
         let mut changed = false;
         while let Ok(f) = self.rx.try_recv() {
+            if f.gen != self.gen {
+                continue;
+            }
             self.in_flight.remove(&f.route);
             if let Some(data) = f.data {
                 snap.insert(f.route, data);
@@ -163,6 +177,7 @@ mod tests {
             .send(Fetched {
                 route: "/bots".into(),
                 data: Some(json!({"bots": []})),
+                gen: 0,
             })
             .unwrap();
         let mut snap = Snapshot::default();
@@ -176,6 +191,7 @@ mod tests {
             .send(Fetched {
                 route: "/runs".into(),
                 data: None,
+                gen: 0,
             })
             .unwrap();
         assert!(!fetcher.drain(&mut snap), "a failed fetch is no change");
@@ -190,5 +206,32 @@ mod tests {
         // so requests re-fire with the new client/token instead of being deduped.
         fetcher.set_client(Client::resolve(Some("http://127.0.0.1:2")));
         assert!(fetcher.in_flight.is_empty());
+    }
+
+    #[test]
+    fn drain_drops_a_stale_generation_result() {
+        // A slow OLD-client task (gen 0) that lands after a reconnect (gen 1)
+        // must not overwrite fresh data nor disturb the current in-flight set.
+        let mut fetcher = Fetcher::new(Client::resolve(Some("http://127.0.0.1:1")));
+        fetcher.set_client(Client::resolve(Some("http://127.0.0.1:2"))); // gen → 1
+        fetcher.in_flight.insert("/bots".to_string()); // a fresh gen-1 fetch is pending
+        fetcher
+            .tx
+            .send(Fetched {
+                route: "/bots".into(),
+                data: Some(json!({"bots": ["stale"]})),
+                gen: 0, // spawned before the reconnect
+            })
+            .unwrap();
+        let mut snap = Snapshot::default();
+        assert!(
+            !fetcher.drain(&mut snap),
+            "a stale-gen result is not applied"
+        );
+        assert!(snap.get("/bots").is_none(), "stale data did not land");
+        assert!(
+            fetcher.in_flight.contains("/bots"),
+            "stale drain left the pending fresh fetch intact"
+        );
     }
 }
