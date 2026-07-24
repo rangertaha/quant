@@ -35,7 +35,15 @@ it is the root container rendering its tabs. Tabs nest anywhere (tabs
 inside tiles inside tabs, exactly i3). Jump keys are just bindings that
 target a name or index (`1`..`9` seeded; `keybinding` records may bind
 any sequence to any named container). Persistence collapses to ONE
-`view` record holding the whole tree; the 8 defaults are seed children.
+`view` record holding the whole tree.
+
+**Blank start (decided 2026-07-29): no seeds.** A fresh store boots to a
+BLANK SCREEN — an empty root container, nothing else, like bare vim/i3.
+A transient splash line ("Ctrl-w n add widget · : search · F1 help")
+shows until the first keypress; after that, everything on screen is
+something the operator placed. The former 8 defaults survive only as an
+optional template (`:tabs default`), never auto-applied. The danger
+banner (kill-trip / live-armed) still overrides blankness.
 Invariants: the root stays Tabbed with ≥1 child; every widget kind stays
 reachable via picker/search. Each container restores its own focus path
 (per-container markers already give this for free).
@@ -54,7 +62,7 @@ No global focused-widget pointer. Every `Split` remembers `focused`
 (index of the last-focused child). The globally focused leaf is the walk
 root→leaf following markers. Consequences we must reproduce exactly:
 
-- Switching Sections lands on that Section's remembered leaf.
+- Switching tabs lands on that container's remembered leaf.
 - `focus <dir>`: ascend until an ancestor's orientation matches the
   direction and a sibling exists that way; step to the sibling; descend
   ITS markers to a leaf. (Never "next in vec order".)
