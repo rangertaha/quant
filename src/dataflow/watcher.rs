@@ -165,7 +165,10 @@ pub fn spawn_watcher(
                 }
             }
 
-            // Phase 2 — the node graph.
+            // Phase 2 — the node graph. A rejected node change must NOT skip
+            // phase 3: a service replaced (stopped) in phase 1 would stay DOWN
+            // indefinitely while an unrelated bad node edge kept failing. The
+            // phases are independent; only the failing one is skipped.
             if !cs.is_empty() {
                 match mutator.apply(cs, built_nodes).await {
                     Ok(()) => {
@@ -175,7 +178,6 @@ pub fn spawn_watcher(
                     Err(MutateError::RuntimeGone) => return,
                     Err(MutateError::Build(e)) => {
                         tracing::warn!("watcher: node mutation rejected, kept: {e}");
-                        continue;
                     }
                 }
             }
@@ -411,6 +413,177 @@ mod tests {
         assert_eq!(
             two, "sma2 sma=200i 2\nsma2 sma=300i 3\n",
             "the database-defined pipeline processed the post-edit wave"
+        );
+        watcher.abort();
+    }
+
+    /// Regression: a rejected NODE change must not starve the service phases —
+    /// a service replaced (stopped) in phase 1 has to respawn in phase 3 even
+    /// when phase 2 keeps failing, or it stays down for as long as the bad
+    /// node edge exists.
+    #[tokio::test]
+    async fn a_replaced_service_respawns_despite_a_failing_node_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            EntityStore::open(dir.path().join("entities.db"))
+                .await
+                .unwrap(),
+        );
+        let registry = Arc::new(Registry::with_builtins());
+
+        for def in [
+            TypeDef {
+                name: "replay_source".into(),
+                kind: EntityKind::Thing,
+                properties: vec![
+                    prop("events", PropType::Text),
+                    prop("enabled", PropType::Bool),
+                ],
+                relations: vec![],
+            },
+            TypeDef {
+                name: "sma".into(),
+                kind: EntityKind::Thing,
+                properties: vec![
+                    prop("window", PropType::Number),
+                    prop("output", PropType::Text),
+                    prop("enabled", PropType::Bool),
+                ],
+                relations: vec![RelationDef {
+                    edge: FEEDS.into(),
+                    target_type: "event_log".into(),
+                    cardinality: Cardinality::Many,
+                }],
+            },
+            TypeDef {
+                name: "event_log".into(),
+                kind: EntityKind::Thing,
+                properties: vec![
+                    prop("accepts", PropType::Text),
+                    prop("path", PropType::Text),
+                    prop("enabled", PropType::Bool),
+                ],
+                relations: vec![],
+            },
+        ] {
+            store.define_type(&def).await.unwrap();
+        }
+        let log_path = dir.path().join("events.lp");
+        // Initial: replay service (recording A) + sma→sink pipeline.
+        let first: Vec<Event> = vec![tick(100_000, 1), tick(200_000, 2)];
+        let replay = store
+            .create_entity(
+                "replay_source",
+                BTreeMap::from([(
+                    "events".to_string(),
+                    json!(serde_json::to_string(&first).unwrap()),
+                )]),
+            )
+            .await
+            .unwrap();
+        let sma = store
+            .create_entity("sma", BTreeMap::from([("window".to_string(), json!(1))]))
+            .await
+            .unwrap();
+        let sink = store
+            .create_entity(
+                "event_log",
+                BTreeMap::from([
+                    ("accepts".to_string(), json!("sma")),
+                    ("path".to_string(), json!(log_path.to_str().unwrap())),
+                ]),
+            )
+            .await
+            .unwrap();
+        store.relate(&sma.id, FEEDS, &sink.id).await.unwrap();
+
+        let reconciled = reconcile(&store, &registry).await.unwrap();
+        let initial = {
+            let d = desired_state(&store, &registry).await.unwrap();
+            AppliedState {
+                nodes: d.nodes.spec,
+                services: d.services_spec,
+            }
+        };
+        // A gated in-code driver keeps the stream open across the DB edits.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut services = reconciled.services;
+        services.push((
+            "gated".into(),
+            Box::new(Gated {
+                first: vec![tick(100_000, 1), tick(200_000, 2)],
+                second: vec![tick(300_000, 4)],
+                gate: gate.clone(),
+            }) as Box<dyn crate::dataflow::service::Service>,
+        ));
+        let rt = Runtime::start(services, reconciled.graph);
+        let mutator = rt.mutator();
+        let changes = store.watch_changes().await.unwrap();
+        let mut watcher = spawn_watcher(store.clone(), registry.clone(), mutator, changes, initial);
+        let done = tokio::spawn(rt.run_to_completion());
+
+        while std::fs::read_to_string(&log_path)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+            < 1
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // ONE round: (a) REPLACE the replay recording, and (b) add a node whose
+        // wiring cannot type-check (sma2 outputs "x", sink accepts "sma").
+        let second: Vec<Event> = vec![tick(900_000, 3)];
+        store
+            .update_entity(
+                &replay.id,
+                BTreeMap::from([(
+                    "events".to_string(),
+                    json!(serde_json::to_string(&second).unwrap()),
+                )]),
+            )
+            .await
+            .unwrap();
+        let sma2 = store
+            .create_entity(
+                "sma",
+                BTreeMap::from([
+                    ("window".to_string(), json!(1)),
+                    ("output".to_string(), json!("x")),
+                ]),
+            )
+            .await
+            .unwrap();
+        store.relate(&sma2.id, FEEDS, &sink.id).await.unwrap();
+
+        // The NODE half will keep failing (type mismatch), so full convergence
+        // never happens — but the SERVICE half must converge: phase 3 ran and
+        // the replacement is up. Wait on exactly that.
+        let desired_services = desired_state(&store, &registry)
+            .await
+            .unwrap()
+            .services_spec;
+        let served = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if watcher.applied.borrow().services == desired_services {
+                    return;
+                }
+                if watcher.applied.changed().await.is_err() {
+                    panic!("watcher exited before the service phase converged");
+                }
+            }
+        })
+        .await;
+        assert!(served.is_ok(), "service phase never converged");
+
+        // Release the driver; the replacement's tick@3 flows once the gated
+        // lane passes it, and drains fully at stream end.
+        gate.notify_one();
+        done.await.unwrap();
+        let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            content.contains("sma sma=900000i 3"),
+            "the replaced service's recording flowed despite the failing node \
+             change; log:\n{content}"
         );
         watcher.abort();
     }

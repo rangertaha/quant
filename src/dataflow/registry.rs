@@ -44,6 +44,21 @@ fn bad(ent: &Entity, msg: impl Into<String>) -> FactoryError {
     }
 }
 
+/// The reserved-Type rule for CONFIG-CHOSEN outputs: any factory that lets a
+/// config record pick an output measurement must refuse the reserved ones —
+/// otherwise "only the gate mints approved_order" is one config away from
+/// false. Compiled nodes with fixed Ports don't need this; every free-form
+/// output does.
+fn check_free_output(ent: &Entity, output: &str) -> Result<(), FactoryError> {
+    if RESERVED_OUTPUT_TYPES.contains(&output) {
+        return Err(FactoryError::ReservedType {
+            id: ent.id.clone(),
+            ty: output.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Read a text property.
 fn text(ent: &Entity, key: &str) -> Option<String> {
     ent.props
@@ -109,6 +124,7 @@ impl Registry {
             let window = num(ent, "window").ok_or_else(|| bad(ent, "missing 'window'"))?;
             let input = text(ent, "input").unwrap_or_else(|| "tick".into());
             let output = text(ent, "output").unwrap_or_else(|| "sma".into());
+            check_free_output(ent, &output)?;
             let field = text(ent, "field").unwrap_or_else(|| "px".into());
             Ok(Box::new(Sma::new(&input, &output, &field, window)))
         });
@@ -181,14 +197,8 @@ impl Registry {
             }
             // THE reserved-Type rule: a config-defined script cannot mint the
             // money Types, no matter what its config claims.
-            if let Some(ty) = outputs
-                .iter()
-                .find(|o| RESERVED_OUTPUT_TYPES.contains(&o.as_str()))
-            {
-                return Err(FactoryError::ReservedType {
-                    id: ent.id.clone(),
-                    ty: ty.clone(),
-                });
+            for o in &outputs {
+                check_free_output(ent, o)?;
             }
             let i: Vec<&str> = inputs.iter().map(String::as_str).collect();
             let o: Vec<&str> = outputs.iter().map(String::as_str).collect();
@@ -282,6 +292,25 @@ mod tests {
             svc.ports().outputs.is_empty(),
             "empty recording emits nothing"
         );
+    }
+
+    /// Regression: EVERY factory with a config-chosen output enforces the
+    /// reserved rule — an `sma` record configured to emit `approved_order`
+    /// was a bypass (only rhai_node checked).
+    #[test]
+    fn no_free_form_output_config_can_claim_a_reserved_type() {
+        let r = Registry::with_builtins();
+        for ty in super::RESERVED_OUTPUT_TYPES {
+            let err = r
+                .build_node(
+                    "sma",
+                    &entity("sma", &[("window", json!(2)), ("output", json!(*ty))]),
+                )
+                .err()
+                .expect("reserved sma output must be refused")
+                .to_string();
+            assert!(err.contains("PLUGIN.RESERVED_TYPE"), "{err}");
+        }
     }
 
     /// The reserved-Type rule: no config can make a script mint the money

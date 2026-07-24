@@ -133,6 +133,11 @@ impl Supervisor {
         spawned
     }
 
+    /// Whether a service with this id is currently running.
+    pub fn has(&self, id: &str) -> bool {
+        self.running.iter().any(|r| r.id == id)
+    }
+
     /// Stop ONE service and wait for it to exit — the DRAIN half of
     /// drain-before-swap: an input-consuming service processes what it already
     /// holds (biased select) before the task ends. Returns false if unknown.

@@ -157,7 +157,10 @@ pub fn diff_ids(
 /// stable across Rust releases; never persist it, only compare within a
 /// process.
 pub fn config_hash(props: &BTreeMap<String, serde_json::Value>) -> u64 {
-    let canonical = serde_json::to_string(props).unwrap_or_default();
+    // serde_json::Value cannot hold NaN/Inf, so this cannot fail today — but a
+    // silent empty-string fallback would make two broken configs hash EQUAL
+    // and mask a replace. Fail loudly if the impossible happens.
+    let canonical = serde_json::to_string(props).expect("serde_json::Value maps always serialize");
     let mut h = std::collections::hash_map::DefaultHasher::new();
     canonical.hash(&mut h);
     h.finish()

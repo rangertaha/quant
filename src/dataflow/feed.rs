@@ -4,8 +4,9 @@
 //! (`data_source::stream_trades_resilient`: reconnects on dropped sockets,
 //! returns immediately for unsupported venues) and maps each core
 //! [`Tick`](crate::core::event::Tick) into a `tick` Event — price and size as
-//! **scaled integers** (×1e6, exact half-up rounding via Decimal, no floats
-//! near money), tagged with the symbol and venue, timestamped in nanoseconds.
+//! **scaled integers** (×1e6, banker's rounding — round-half-to-even, the
+//! Decimal default — no floats near money), tagged with the symbol and venue,
+//! timestamped in nanoseconds.
 //!
 //! This is the LIVE half of "replay is just a source": swap a `replay_source`
 //! record for a `live_feed` record in the database and the same graph runs on
@@ -123,6 +124,28 @@ mod tests {
         assert_eq!(ev.get_int("px"), Some(42_123_456_789));
         assert_eq!(ev.get_int("qty"), Some(250_000));
         assert_eq!(ev.ts, 1_704_117_600_500_000_000, "nanosecond timestamp");
+    }
+
+    /// The rounding is banker's (round-half-to-even) — pinned so the doc
+    /// claim stays true: an exact sub-scale midpoint rounds to the EVEN unit.
+    #[test]
+    fn scaling_uses_bankers_rounding() {
+        let mk = |p: Decimal| Tick {
+            ts: chrono::Utc.timestamp_opt(1, 0).unwrap(),
+            symbol: Symbol::new("BTC-USD").unwrap(),
+            price: Price(p),
+            size: Quantity(dec!(1)),
+        };
+        // 0.0000005 × 1e6 = 0.5 → rounds to 0 (even), not 1.
+        assert_eq!(
+            tick_to_event(&mk(dec!(0.0000005))).unwrap().get_int("px"),
+            Some(0)
+        );
+        // 0.0000015 × 1e6 = 1.5 → rounds to 2 (even).
+        assert_eq!(
+            tick_to_event(&mk(dec!(0.0000015))).unwrap().get_int("px"),
+            Some(2)
+        );
     }
 
     #[test]

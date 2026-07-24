@@ -164,8 +164,13 @@ impl FrontierMerge {
                 return;
             };
             for lane in &mut self.lanes {
+                // NOTE: a lane holding buffered events must ALSO advance — its
+                // own buffered tier pins the frontier at its watermark, which
+                // would otherwise freeze the stream forever (buf stays full
+                // because the tier never releases; lateness skipped because
+                // buf is full). The buffered events keep their effective ts
+                // and release in order once the watermark moves.
                 if !lane.done
-                    && lane.buf.is_empty()
                     && lane.watermark < max_wm
                     && now.duration_since(lane.last_activity) > bound
                 {
@@ -339,6 +344,28 @@ mod tests {
         // a@6 drains, then b@2 — clamped to the advanced watermark (eff 6),
         // ordered after, never rewinding the stream.
         assert_eq!(ts, vec![6, 2], "late revival kept, order never regresses");
+    }
+
+    /// Regression: a lane that emitted ONE event and then stalled froze the
+    /// stream forever — its own buffered tier pinned the frontier, and the old
+    /// `buf.is_empty()` guard skipped it for lateness. The advance must apply
+    /// to buffered lanes too.
+    #[tokio::test(start_paused = true)]
+    async fn a_lane_with_a_buffered_event_unfreezes_under_lateness() {
+        let (txs, m) = lanes(2);
+        let mut m = m.with_lateness(Duration::from_millis(100));
+
+        txs[0].send(ev("a", 5)).await.unwrap(); // then lane0 stalls, holding ts5
+        txs[1].send(ev("b", 100)).await.unwrap();
+        txs[1].send(ev("b", 101)).await.unwrap();
+        assert!(m.next_tier().is_empty(), "strictly held while in the bound");
+
+        tokio::time::advance(Duration::from_millis(150)).await;
+        let tier = m.next_tier();
+        assert_eq!(tier.len(), 1);
+        assert_eq!(tier[0].ts, 5, "the buffered event releases — no freeze");
+        let tier = m.next_tier();
+        assert_eq!(tier.first().map(|e| e.ts), Some(100), "stream proceeds");
     }
 
     #[tokio::test]

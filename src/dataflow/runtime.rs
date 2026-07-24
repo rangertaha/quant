@@ -246,6 +246,13 @@ impl Runtime {
                         self.pending_external.push(ev);
                     }
                     for (id, svc) in add {
+                        // A duplicate id would orphan the original (stop_one
+                        // stops the FIRST match; remove_lane retires ALL) —
+                        // refuse it rather than corrupt the running set.
+                        if self.supervisor.has(&id) {
+                            tracing::warn!(id, "RUNTIME.DUPLICATE_SERVICE: add skipped");
+                            continue;
+                        }
                         let emissions_tx = self.bridge.emissions_tx.clone();
                         match self.supervisor.spawn_one(id.clone(), svc, emissions_tx) {
                             crate::dataflow::service::Spawned::Source(rx) => {
@@ -311,8 +318,12 @@ impl Runtime {
 
             if !already_logged {
                 log.extend(round.iter().cloned());
+                // Fresh tier/external inputs go to IO services here. RE-ENTRY
+                // rounds were already forwarded when the graph emitted them —
+                // forwarding again would deliver every fill to a fill-consuming
+                // service twice.
+                self.forward_to_services(&round);
             }
-            self.forward_to_services(&round);
             let emitted = self.graph.as_mut().expect("graph present").run(round);
             for ev in &emitted {
                 if self.reentry.contains(&ev.measurement) {
@@ -323,12 +334,50 @@ impl Runtime {
             log.extend(emitted);
         }
         // Shutdown: IO services drain their remaining inputs (biased select)
-        // and exit; whatever they emitted on the way out is captured in the
-        // log. Post-shutdown stragglers are LOGGED but no longer run through
-        // the graph — the stream is over.
-        self.supervisor.shutdown().await;
+        // and exit. The emissions channel is pumped CONCURRENTLY while the
+        // tasks join — a broker blocked on a full emissions channel would
+        // otherwise deadlock the join forever.
+        {
+            let mut shutdown = std::pin::pin!(self.supervisor.shutdown());
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    maybe = self.bridge.emissions.recv() => {
+                        if let Some(ev) = maybe {
+                            self.pending_external.push(ev);
+                        }
+                    }
+                }
+            }
+        }
         while let Ok(ev) = self.bridge.emissions.try_recv() {
-            log.push(ev);
+            self.pending_external.push(ev);
+        }
+        // Every service has exited — no new emissions can arrive. PROCESS the
+        // final emissions (and any re-entry cascades) through the graph, so a
+        // fill emitted on the way out still updates positions instead of being
+        // a log-only straggler. No forwarding: the services are gone.
+        self.bridge.inputs.clear();
+        let mut guard = 0u32;
+        while (!self.pending_external.is_empty() || !self.pending.is_empty())
+            && guard < 2 * REENTRY_CASCADE_CAP
+        {
+            guard += 1;
+            let (round, already_logged) = if !self.pending.is_empty() {
+                (std::mem::take(&mut self.pending), true)
+            } else {
+                (std::mem::take(&mut self.pending_external), false)
+            };
+            if !already_logged {
+                log.extend(round.iter().cloned());
+            }
+            let emitted = self.graph.as_mut().expect("graph present").run(round);
+            for ev in &emitted {
+                if self.reentry.contains(&ev.measurement) {
+                    self.pending.push(ev.clone());
+                }
+            }
+            log.extend(emitted);
         }
 
         // The collar's final word: per-node counters as `node_metrics` Events,
@@ -609,6 +658,158 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    /// A per-input counter IO service: consumes `accepts`, emits one `out_m`
+    /// per event received — the probe for delivery-count regressions.
+    struct CountingIo {
+        accepts: &'static str,
+        out_m: &'static str,
+    }
+    impl Service for CountingIo {
+        fn ports(&self) -> crate::dataflow::node::Ports {
+            crate::dataflow::node::Ports::new(&[self.accepts], &[self.out_m])
+        }
+        fn spawn(
+            self: Box<Self>,
+            io: crate::dataflow::service::ServiceIo,
+            mut shutdown: tokio::sync::watch::Receiver<bool>,
+        ) -> tokio::task::JoinHandle<()> {
+            let crate::dataflow::service::ServiceIo { emit, mut input } = io;
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe = input.recv() => {
+                            let Some(ev) = maybe else { break };
+                            let out = Event::new(self.out_m, ev.ts);
+                            if emit.send(out).await.is_err() { break; }
+                        }
+                        _ = shutdown.changed() => {
+                            while let Ok(ev) = input.try_recv() {
+                                let out = Event::new(self.out_m, ev.ts);
+                                if emit.send(out).await.is_err() { return; }
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    /// Regression: a re-entering fill was forwarded to IO services TWICE —
+    /// once when emitted, once again when its re-entry round ran. A
+    /// fill-consuming service must see each fill exactly once.
+    #[tokio::test]
+    async fn a_reentry_event_reaches_an_io_service_exactly_once() {
+        use crate::dataflow::builtin::PaperBroker;
+        // A recorded approved_order replayed into a PaperBroker node → one fill
+        // (which re-enters), watched by a fill-counting IO service.
+        let order = Event::new("approved_order", 1)
+            .field("qty", Value::Int(1_000_000))
+            .field("px", Value::Int(500_000));
+        let graph = GraphBuilder::new()
+            .node("broker", PaperBroker)
+            .build()
+            .unwrap();
+        let rt = Runtime::start(
+            vec![
+                (
+                    "replay".into(),
+                    Box::new(ReplaySource::new(vec![order])) as Box<dyn Service>,
+                ),
+                (
+                    "counter".into(),
+                    Box::new(CountingIo {
+                        accepts: "fill",
+                        out_m: "seen",
+                    }) as Box<dyn Service>,
+                ),
+            ],
+            graph,
+        );
+        let log = rt.run_to_completion().await;
+        let seen = log.iter().filter(|e| e.measurement == "seen").count();
+        assert_eq!(seen, 1, "one fill → exactly one delivery to the service");
+    }
+
+    /// Regression: an IO service's final emissions were logged but never RUN
+    /// through the graph — a last fill could miss the position book. They are
+    /// now processed post-shutdown, every run.
+    #[tokio::test]
+    async fn final_io_emissions_are_processed_through_the_graph() {
+        // tick → (EchoFill IO service) → fill → FillCounter NODE → counted.
+        struct FillCounter;
+        impl crate::dataflow::node::Node for FillCounter {
+            fn ports(&self) -> crate::dataflow::node::Ports {
+                crate::dataflow::node::Ports::new(&["fill"], &["counted"])
+            }
+            fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+                out.push(Event::new("counted", ev.ts));
+            }
+        }
+        let graph = GraphBuilder::new()
+            .node("count", FillCounter)
+            .build()
+            .unwrap();
+        let rt = Runtime::start(
+            vec![
+                (
+                    "replay".into(),
+                    Box::new(ReplaySource::new(vec![tick(100, 1)])) as Box<dyn Service>,
+                ),
+                (
+                    "echo".into(),
+                    Box::new(CountingIo {
+                        accepts: "tick",
+                        out_m: "fill",
+                    }) as Box<dyn Service>,
+                ),
+            ],
+            graph,
+        );
+        let log = rt.run_to_completion().await;
+        assert_eq!(
+            log.iter().filter(|e| e.measurement == "counted").count(),
+            1,
+            "the service's fill was PROCESSED (graph ran it), not just logged"
+        );
+    }
+
+    /// Regression: adding a service under an id that is already running would
+    /// orphan the original — it is refused instead.
+    #[tokio::test]
+    async fn a_duplicate_service_add_is_refused() {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let src = Gated {
+            first: vec![tick(100, 1), tick(150, 2)],
+            second: vec![tick(200, 3)],
+            gate: gate.clone(),
+        };
+        let graph = GraphBuilder::new().build().unwrap();
+        let rt = Runtime::start(vec![("dup".into(), Box::new(src))], graph);
+        let mutator = rt.mutator();
+        let done = tokio::spawn(rt.run_to_completion());
+
+        // Same id, different recording — must be skipped, not spawned.
+        mutator
+            .apply_services(
+                vec![(
+                    "dup".into(),
+                    Box::new(ReplaySource::new(vec![tick(999_000, 10)])) as Box<dyn Service>,
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+        gate.notify_one();
+        let log = done.await.unwrap();
+        assert!(
+            !log.iter().any(|e| e.get_int("px") == Some(999_000)),
+            "the duplicate's events never flowed"
+        );
+        assert_eq!(log.iter().filter(|e| e.measurement == "tick").count(), 3);
     }
 
     /// LIVE SERVICE RECONCILE, add: a new source spawned mid-run joins the

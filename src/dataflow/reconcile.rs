@@ -39,6 +39,11 @@ pub enum ReconcileError {
     Factory(#[from] FactoryError),
     #[error(transparent)]
     Graph(#[from] BuildError),
+    #[error(
+        "RECONCILE.AMBIGUOUS_SCHEMA: '{0}' is registered as BOTH a node and a \
+         service — the reconciler cannot know which to build"
+    )]
+    AmbiguousSchema(String),
 }
 
 /// The reconciled desired state: services to spawn and the wired graph.
@@ -89,6 +94,11 @@ async fn gather(store: &EntityStore, registry: &Registry) -> Result<Gathered, Re
         let is_service = registry.has_service(&def.name);
         if !is_node && !is_service {
             continue; // not a plugin schema (profiles etc.) — none of ours
+        }
+        // A name in BOTH maps would silently lose its node half (the service
+        // branch would win every entity) — refuse loudly instead.
+        if is_node && is_service {
+            return Err(ReconcileError::AmbiguousSchema(def.name.clone()));
         }
         for ent in store.list_entities(&def.name).await.map_err(store_err)? {
             if !enabled(&ent) {
@@ -368,6 +378,43 @@ mod tests {
 
         let reconciled = reconcile(&store, &Registry::with_builtins()).await.unwrap();
         assert_eq!(reconciled.graph.len(), 1, "only the sink remains");
+    }
+
+    /// Regression: a schema registered as BOTH node and service silently lost
+    /// its node half (the service branch won every entity). Now a hard error.
+    #[tokio::test]
+    async fn a_dual_registered_schema_is_refused() {
+        use crate::dataflow::builtin::{ReplaySource, Sma};
+        let dir = tempfile::tempdir().unwrap();
+        let store = EntityStore::open(dir.path().join("entities.db"))
+            .await
+            .unwrap();
+        store
+            .define_type(&TypeDef {
+                name: "both".into(),
+                kind: EntityKind::Thing,
+                properties: vec![prop("enabled", PropType::Bool)],
+                relations: vec![],
+            })
+            .await
+            .unwrap();
+        store
+            .create_entity("both", std::collections::BTreeMap::new())
+            .await
+            .unwrap();
+
+        let mut registry = crate::dataflow::registry::Registry::new();
+        registry.register_node("both", |_| Ok(Box::new(Sma::new("tick", "sma", "px", 1))));
+        registry.register_service("both", |_| Ok(Box::new(ReplaySource::new(vec![]))));
+
+        let err = desired_nodes(&store, &registry)
+            .await
+            .err()
+            .expect("ambiguous schema must be refused");
+        assert!(
+            matches!(err, ReconcileError::AmbiguousSchema(_)),
+            "got {err:?}"
+        );
     }
 
     /// The type-check holds for database-defined wiring too: a sink that only

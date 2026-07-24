@@ -319,7 +319,13 @@ impl Node for RiskGate {
         if delta.abs() <= self.deadband as i128 {
             return; // inside the deadband — not worth an order
         }
-        let delta = delta as i64;
+        // NEVER `as i64` here: with a dust price (px=1) and large equity the
+        // i128 result exceeds i64 and a plain cast would WRAP into a garbage
+        // order size. An unrepresentable delta is refused, loudly.
+        let Ok(delta) = i64::try_from(delta) else {
+            tracing::warn!(%desired, "RISK.OVERSIZED: delta exceeds i64 — refused");
+            return;
+        };
 
         let mut order = Event::new("approved_order", ev.ts)
             .field("qty", Value::Int(delta))
@@ -615,6 +621,23 @@ mod tests {
         // Flat: the exit is the mirror of the position.
         r.handle(&target(0, 500_000, 3), &mut out);
         assert_eq!(out[1].get_int("qty"), Some(-2_000_000_000), "full exit");
+    }
+
+    /// Regression: a dust price with huge equity pushes the sized delta past
+    /// i64 — the old `as i64` cast WRAPPED into a garbage order. It must be
+    /// refused, not wrapped.
+    #[test]
+    fn an_oversized_delta_is_refused_not_wrapped() {
+        let mut r = RiskGate::new(i64::MAX, FRAC_ONE, 0, false);
+        let mut out = Vec::new();
+        // px = 1 (a 0.000001 dust price): desired ≈ i64::MAX × 1e6 ≫ i64::MAX.
+        r.handle(&target(FRAC_ONE, 1, 1), &mut out);
+        assert!(out.is_empty(), "unrepresentable delta refused, no order");
+        // At px 2.0 the same equity sizes to ~i64::MAX/2 — representable, so
+        // the gate still orders once the delta genuinely fits.
+        r.handle(&target(FRAC_ONE, 2_000_000, 2), &mut out);
+        assert_eq!(out.len(), 1, "representable sizing unaffected");
+        assert!(out[0].get_int("qty").unwrap() > 0);
     }
 
     /// In-flight exposure never double-orders: a second target BEFORE the fill
