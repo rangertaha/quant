@@ -34,6 +34,8 @@ pub enum Intent {
     Filter,
     /// Open the bottom search bar — fuzzy jump to any menu node.
     Command,
+    /// Open the traversal deck on the selected record (push/pop columns).
+    Traverse,
     Reload,
     Help,
     Quit,
@@ -79,6 +81,7 @@ impl Intent {
             "focus-pane" => Intent::FocusPane,
             "filter" => Intent::Filter,
             "command" => Intent::Command,
+            "traverse" => Intent::Traverse,
             "reload" => Intent::Reload,
             "help" => Intent::Help,
             "quit" => Intent::Quit,
@@ -102,6 +105,8 @@ pub enum Mode {
     Form,
     Relations,
     Sheet,
+    /// The Miller-column traversal deck: push/pop panels over the entity graph.
+    Deck,
 }
 
 impl Mode {
@@ -112,6 +117,7 @@ impl Mode {
             "form" => Mode::Form,
             "relations" => Mode::Relations,
             "sheet" => Mode::Sheet,
+            "deck" => Mode::Deck,
             _ => return None,
         })
     }
@@ -202,6 +208,11 @@ const RECORDS: &[Binding] = &[
         keys: &[KeyCode::Char('/')],
         intent: Intent::Filter,
         help: "filter",
+    },
+    Binding {
+        keys: &[KeyCode::Char('t')],
+        intent: Intent::Traverse,
+        help: "traverse",
     },
     Binding {
         keys: &[KeyCode::Esc, KeyCode::Left],
@@ -329,6 +340,49 @@ const SHEET: &[Binding] = &[
     },
 ];
 
+const DECK: &[Binding] = &[
+    Binding {
+        keys: &[KeyCode::Char(':')],
+        intent: Intent::Command,
+        help: "search",
+    },
+    Binding {
+        keys: &[KeyCode::Up, KeyCode::Char('k')],
+        intent: Intent::Up,
+        help: "up",
+    },
+    Binding {
+        keys: &[KeyCode::Down, KeyCode::Char('j')],
+        intent: Intent::Down,
+        help: "down",
+    },
+    Binding {
+        keys: &[KeyCode::Enter, KeyCode::Right, KeyCode::Char('l')],
+        intent: Intent::Enter,
+        help: "push ▸",
+    },
+    Binding {
+        keys: &[KeyCode::Left, KeyCode::Char('h')],
+        intent: Intent::Left,
+        help: "◂ pop",
+    },
+    Binding {
+        keys: &[KeyCode::Esc],
+        intent: Intent::Back,
+        help: "◂ pop/exit",
+    },
+    Binding {
+        keys: &[KeyCode::Char('?')],
+        intent: Intent::Help,
+        help: "help",
+    },
+    Binding {
+        keys: &[KeyCode::Char('q')],
+        intent: Intent::Quit,
+        help: "quit",
+    },
+];
+
 /// A database-supplied override: `mode` + `key` → `intent`, from records of
 /// the `keybinding` entity type.
 #[derive(Clone)]
@@ -369,6 +423,7 @@ impl Keymap {
             Mode::Form => FORM,
             Mode::Relations => RELATIONS,
             Mode::Sheet => SHEET,
+            Mode::Deck => DECK,
         }
     }
 
@@ -409,6 +464,7 @@ impl Keymap {
             ("RECORDS", Mode::Records),
             ("FORM", Mode::Form),
             ("RELATIONS", Mode::Relations),
+            ("DECK", Mode::Deck),
         ] {
             out.push(name.to_string());
             for b in Self::table(mode) {

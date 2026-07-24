@@ -77,9 +77,32 @@ pub(crate) struct EdgeView {
     pub sel: usize,
 }
 
-/// The main panel's content — all generated from schema/data.
+/// One column in the traversal deck (the yazi-style Miller columns): a
+/// list of records, or one record's detail with its relation edges.
+pub(crate) enum DeckCol {
+    List {
+        title: String,
+        type_name: String,
+        items: Vec<(String, String)>,
+        sel: usize,
+    },
+    Entity {
+        title: String,
+        id: String,
+        props: Vec<(String, String)>,
+        edges: Vec<(String, String)>,
+        sel: usize,
+    },
+}
+
+/// The main panel's content — all generated from schema/data. Layouts vary
+/// by pane: Monitor is a static Region grid, Deck is a dynamic push/pop
+/// column stack, the rest are single panels — all peers under one chrome.
 pub(crate) enum Pane {
     Monitor(MonitorData),
+    /// The traversal deck: record → relations → related record → … Pushing
+    /// adds a column on the right; popping removes it (Esc at depth 1 exits).
+    Deck(Vec<DeckCol>),
     Sheet(Vec<String>),
     Records {
         type_name: String,
@@ -191,6 +214,7 @@ impl App {
             Pane::Records { .. } => Mode::Records,
             Pane::Form(_) => Mode::Form,
             Pane::Relations { .. } => Mode::Relations,
+            Pane::Deck(_) => Mode::Deck,
             _ => Mode::Sheet,
         }
     }
@@ -412,6 +436,99 @@ impl App {
             sel: 0,
         };
         self.in_pane = true;
+    }
+
+    /// Push the next column onto the deck: a record's detail from a list, or
+    /// the related records behind the selected relation edge.
+    fn deck_push(&mut self) {
+        let Pane::Deck(cols) = &self.pane else {
+            return;
+        };
+        match cols.last() {
+            Some(DeckCol::List {
+                type_name,
+                items,
+                sel,
+                ..
+            }) => {
+                let Some((label, id)) = items.get(*sel).cloned() else {
+                    return;
+                };
+                let tn = type_name.clone();
+                let v = match self.block(self.client.get(&format!("/entity/record/{id}"))) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.status_err(e.to_string());
+                        return;
+                    }
+                };
+                let props: Vec<(String, String)> = v["props"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, val)| {
+                                let shown = val
+                                    .as_str()
+                                    .map(String::from)
+                                    .unwrap_or_else(|| val.to_string());
+                                (k.clone(), shown)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let edges: Vec<(String, String)> = self
+                    .type_def(&tn)
+                    .map(|d| {
+                        d.relations
+                            .iter()
+                            .map(|r| (r.edge.clone(), r.target_type.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Pane::Deck(cols) = &mut self.pane {
+                    cols.push(DeckCol::Entity {
+                        title: label,
+                        id,
+                        props,
+                        edges,
+                        sel: 0,
+                    });
+                }
+            }
+            Some(DeckCol::Entity { id, edges, sel, .. }) => {
+                let Some((edge, target)) = edges.get(*sel).cloned() else {
+                    return;
+                };
+                let id = id.clone();
+                let tdef = self.type_def(&target);
+                let related = match self.block(self.client.related(&id, &edge)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.status_err(e.to_string());
+                        return;
+                    }
+                };
+                let items: Vec<(String, String)> = related
+                    .iter()
+                    .map(|e| {
+                        let label = tdef
+                            .as_ref()
+                            .map(|d| label_of(d, e))
+                            .unwrap_or_else(|| e.id.clone());
+                        (label, e.id.clone())
+                    })
+                    .collect();
+                if let Pane::Deck(cols) = &mut self.pane {
+                    cols.push(DeckCol::List {
+                        title: format!("{edge} → {target}"),
+                        type_name: target,
+                        items,
+                        sel: 0,
+                    });
+                }
+            }
+            None => {}
+        }
     }
 
     fn save_form(&mut self) {
@@ -707,6 +824,16 @@ impl App {
                             self.open_relations(type_name, id, label);
                         }
                     }
+                    Intent::Traverse => {
+                        let at = (*sel).min(visible.len().saturating_sub(1));
+                        self.pane = Pane::Deck(vec![DeckCol::List {
+                            title: type_name.clone(),
+                            type_name,
+                            items: visible,
+                            sel: at,
+                        }]);
+                        self.in_pane = true;
+                    }
                     Intent::Delete => {
                         if let Some((_, id)) = visible.get(*sel).cloned() {
                             if *confirm_delete {
@@ -780,6 +907,37 @@ impl App {
                     _ => {}
                 }
             }
+
+            Mode::Deck => match intent {
+                Intent::Enter => self.deck_push(),
+                Intent::Left | Intent::Back => {
+                    if let Pane::Deck(cols) = &mut self.pane {
+                        if cols.len() > 1 {
+                            cols.pop();
+                            return;
+                        }
+                    }
+                    self.in_pane = false;
+                    self.load_pane();
+                }
+                Intent::Up | Intent::Down => {
+                    let down = intent == Intent::Down;
+                    if let Pane::Deck(cols) = &mut self.pane {
+                        if let Some(col) = cols.last_mut() {
+                            let (sel, n) = match col {
+                                DeckCol::List { sel, items, .. } => (sel, items.len()),
+                                DeckCol::Entity { sel, edges, .. } => (sel, edges.len()),
+                            };
+                            if down {
+                                *sel = (*sel + 1).min(n.saturating_sub(1));
+                            } else {
+                                *sel = sel.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
 
             Mode::Relations => {
                 let Pane::Relations {
@@ -1454,9 +1612,11 @@ pub(crate) fn render(app: &App, f: &mut Frame) {
                 Mode::Form => "FORM",
                 Mode::Relations => "RELATIONS",
                 Mode::Sheet => "SHEET",
+                Mode::Deck => "DECK",
             };
             match &app.pane {
                 Pane::Monitor(_) => "MONITOR ".to_string(),
+                Pane::Deck(cols) => format!("DECK depth {} ", cols.len()),
                 Pane::Records {
                     list, sel, filter, ..
                 } => {
@@ -1622,6 +1782,15 @@ fn render_main(app: &App, f: &mut Frame, area: Rect) {
         } => {
             format!("relations ▸ {record_label} ({} edges)", edges.len())
         }
+        Pane::Deck(cols) => {
+            let names: Vec<&str> = cols
+                .iter()
+                .map(|c| match c {
+                    DeckCol::List { title, .. } | DeckCol::Entity { title, .. } => title.as_str(),
+                })
+                .collect();
+            format!("traverse ▸ {}", names.join(" ▸ "))
+        }
         Pane::Sheet(_) => "details".into(),
         Pane::Message(_) => "—".into(),
     };
@@ -1634,6 +1803,92 @@ fn render_main(app: &App, f: &mut Frame, area: Rect) {
         width: area.width.saturating_sub(1),
         height: area.height,
     };
+    if let Pane::Deck(cols) = &app.pane {
+        let title_style = if app.in_pane { th.focus() } else { th.title() };
+        f.render_widget(
+            Paragraph::new(Line::styled(title, title_style)).style(th.panel()),
+            Rect { height: 1, ..inner },
+        );
+        let body = Rect {
+            y: inner.y + 1,
+            height: inner.height.saturating_sub(1),
+            ..inner
+        };
+        // Show the rightmost columns that fit (≥26 cols each), like yazi;
+        // earlier columns slide off the left, still reachable by popping.
+        let max_cols = ((body.width / 27).max(1) as usize).min(cols.len());
+        let start = cols.len() - max_cols;
+        let visible = &cols[start..];
+        let rects = Layout::horizontal(visible.iter().map(|_| Constraint::Fill(1)))
+            .spacing(1)
+            .split(body);
+        for (i, (rect, col)) in rects.iter().zip(visible).enumerate() {
+            let focused = start + i == cols.len() - 1;
+            let mut lines: Vec<Line> = Vec::new();
+            match col {
+                DeckCol::List {
+                    title, items, sel, ..
+                } => {
+                    lines.push(Line::styled(
+                        format!("{title} ({})", items.len()),
+                        if focused { th.focus() } else { th.header() },
+                    ));
+                    if items.is_empty() {
+                        lines.push(Line::styled("(empty)", th.muted()));
+                    }
+                    for (j, (label, _)) in items.iter().enumerate() {
+                        let here = focused && j == *sel;
+                        let style = if here {
+                            th.focus()
+                        } else {
+                            ratatui::style::Style::default()
+                        };
+                        lines.push(Line::styled(
+                            format!("{}{label}", if here { "▸ " } else { "  " }),
+                            style,
+                        ));
+                    }
+                }
+                DeckCol::Entity {
+                    title,
+                    props,
+                    edges,
+                    sel,
+                    ..
+                } => {
+                    lines.push(Line::styled(
+                        title.clone(),
+                        if focused { th.focus() } else { th.header() },
+                    ));
+                    for (k, v) in props {
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("{k} "), th.muted()),
+                            Span::raw(v.clone()),
+                        ]));
+                    }
+                    lines.push(Line::styled("RELATIONS", th.header()));
+                    if edges.is_empty() {
+                        lines.push(Line::styled("(none)", th.muted()));
+                    }
+                    for (j, (edge, target)) in edges.iter().enumerate() {
+                        let here = focused && j == *sel;
+                        let style = if here {
+                            th.focus()
+                        } else {
+                            ratatui::style::Style::default()
+                        };
+                        lines.push(Line::styled(
+                            format!("{}{edge} → {target}", if here { "▸ " } else { "  " }),
+                            style,
+                        ));
+                    }
+                }
+            }
+            f.render_widget(Paragraph::new(lines), *rect);
+        }
+        return;
+    }
+
     if let Pane::Monitor(d) = &app.pane {
         let title_style = if app.in_pane { th.focus() } else { th.title() };
         f.render_widget(
@@ -1651,7 +1906,7 @@ fn render_main(app: &App, f: &mut Frame, area: Rect) {
 
     let mut lines: Vec<Line> = Vec::new();
     match &app.pane {
-        Pane::Monitor(_) => unreachable!("rendered via the layout tree above"),
+        Pane::Monitor(_) | Pane::Deck(_) => unreachable!("rendered above"),
         Pane::Sheet(sheet) => {
             for (i, l) in sheet.iter().enumerate() {
                 lines.push(if i == 0 {
@@ -2179,5 +2434,103 @@ mod tests {
         let frame = draw(&app, 110, 24);
         assert!(frame.contains("trad▏"), "{frame}");
         assert!(frame.contains("TYPES · trader"), "match preview: {frame}");
+    }
+
+    /// 't' opens the deck on the selected record; Esc at depth 1 exits back
+    /// to the records pane; ↑↓ move; pop never underflows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_deck_opens_pops_and_exits() {
+        use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
+        let key = |code: KeyCode| KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let mut app = test_app(
+            Pane::Records {
+                type_name: "trader".into(),
+                list: vec![
+                    ("Ada".into(), "entity:a1".into()),
+                    ("Grace".into(), "entity:g1".into()),
+                ],
+                sel: 1,
+                filter: String::new(),
+                filtering: false,
+                confirm_delete: false,
+            },
+            true,
+        );
+        app.handle_key(key(KeyCode::Char('t')));
+        let Pane::Deck(cols) = &app.pane else {
+            panic!("t opens the deck");
+        };
+        assert_eq!(cols.len(), 1);
+        assert!(
+            matches!(&cols[0], DeckCol::List { sel: 1, .. }),
+            "keeps the selection"
+        );
+        // ↑ moves within the focused column.
+        app.handle_key(key(KeyCode::Up));
+        let Pane::Deck(cols) = &app.pane else {
+            panic!()
+        };
+        assert!(matches!(&cols[0], DeckCol::List { sel: 0, .. }));
+        // Push against a dead server: status error, deck unchanged.
+        app.handle_key(key(KeyCode::Enter));
+        let Pane::Deck(cols) = &app.pane else {
+            panic!()
+        };
+        assert_eq!(cols.len(), 1);
+        assert_eq!(app.status.1 as u8, Severity::Error as u8);
+        // Esc at depth 1 exits the deck entirely.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!matches!(app.pane, Pane::Deck(_)));
+        assert!(!app.in_pane);
+    }
+
+    /// A deck frame renders columns side by side — detail + pushed list —
+    /// with the rightmost column focused.
+    #[test]
+    fn a_deck_frame_renders_columns_side_by_side() {
+        let deck = Pane::Deck(vec![
+            DeckCol::List {
+                title: "trader".into(),
+                type_name: "trader".into(),
+                items: vec![("Ada".into(), "entity:a1".into())],
+                sel: 0,
+            },
+            DeckCol::Entity {
+                title: "Ada".into(),
+                id: "entity:a1".into(),
+                props: vec![
+                    ("name".into(), "Ada".into()),
+                    ("tier".into(), "gold".into()),
+                ],
+                edges: vec![("mentors".into(), "trader".into())],
+                sel: 0,
+            },
+            DeckCol::List {
+                title: "mentors → trader".into(),
+                type_name: "trader".into(),
+                items: vec![("Grace".into(), "entity:g1".into())],
+                sel: 0,
+            },
+        ]);
+        let app = test_app(deck, true);
+        let frame = draw(&app, 120, 26);
+        assert!(
+            frame.contains("traverse ▸ trader ▸ Ada ▸ mentors → trader"),
+            "{frame}"
+        );
+        assert!(frame.contains("tier gold"), "{frame}");
+        assert!(frame.contains("mentors → trader"), "{frame}");
+        assert!(
+            frame.contains("▸ Grace"),
+            "rightmost column focused: {frame}"
+        );
+        assert!(frame.contains("DECK depth 3"), "{frame}");
+        // Deck keys are pure navigation — the Actions slot offers only help.
+        assert!(frame.contains("? help"), "{frame}");
     }
 }
