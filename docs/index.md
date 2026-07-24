@@ -105,6 +105,7 @@ is reference you reach for when you need it.
 | [planning/desktop-app-plan.md](planning/desktop-app-plan.md) | The Tauri desktop client — phased plan | ○ |
 | [planning/data-platform.md](planning/data-platform.md) | Heterogeneous dimensional storage — InfluxDB model, per-shape stores, entity resolution | ○ |
 | [planning/dataflow-engine/](planning/dataflow-engine/plan.md) | The typed live-DAG microkernel refactor — one Event bus, plugin nodes, reconcile-from-DB, live mutation, frontier merge; 12 diagrams. Kernel + no-money pipeline built | ◐ |
+| [planning/console/](planning/console/design.md) | The operator console's information & experience architecture — 7 places, command-line grammar, friction ladder, schema-generated views; 5 wireframes. Base ratatui console built | ◐ |
 | [planning/multi-asset.md](planning/multi-asset.md) | Multi-asset domain model — Crypto/Forex/Futures/Options; phased | ○ |
 | [planning/market-data-levels.md](planning/market-data-levels.md) | L1/L2/L3 market data — model built, Coinbase L1 live; phased | ◐ |
 | [planning/prediction-markets.md](planning/prediction-markets.md) | Kalshi + Polymarket (US/Intl) venues — Kalshi book engine built; phased | ◐ |

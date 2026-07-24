@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" font-family="ui-monospace,Menlo,monospace">
+<rect width="920" height="560" fill="#090E18"/>
+<text x="24" y="34" fill="#D6E1F0" font-size="17" font-weight="bold">04 · SCHEMA designer + OBJECTS master–detail (all generated from TypeDef)</text>
+<rect x="40" y="60" width="416" height="420" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<text x="56" y="84" fill="#56AAFF" font-size="13" font-weight="bold" text-anchor="start">3 SCHEMA — type designer</text>
+<text x="56" y="108" fill="#6A7E9E" font-size="11" text-anchor="start">types            PUT /entity/types/{name}</text>
+<text x="56" y="132" fill="#56AAFF" font-size="12" font-weight="bold" text-anchor="start">▸ trader (person)</text>
+<text x="56" y="152" fill="#D6E1F0" font-size="12" text-anchor="start">  desk   (group)</text>
+<line x1="56" y1="166" x2="440" y2="166" stroke="#263A5C"/>
+<text x="56" y="188" fill="#D6E1F0" font-size="12" text-anchor="start">name      trader        (letters/digits/_)</text>
+<text x="56" y="208" fill="#D6E1F0" font-size="12" text-anchor="start">kind      ◂ person ▸    (5 fixed kinds)</text>
+<text x="56" y="232" fill="#6A7E9E" font-size="11" text-anchor="start">PROPERTIES                    n add · dd del</text>
+<text x="56" y="254" fill="#D6E1F0" font-size="12" text-anchor="start">name    Text       required</text>
+<text x="56" y="274" fill="#D6E1F0" font-size="12" text-anchor="start">tier    Enum[gold|silver]</text>
+<text x="56" y="294" fill="#D6E1F0" font-size="12" text-anchor="start">desk    Reference → desk</text>
+<text x="56" y="318" fill="#6A7E9E" font-size="11" text-anchor="start">RELATIONS</text>
+<text x="56" y="340" fill="#D6E1F0" font-size="12" text-anchor="start">mentors → trader   Many</text>
+<text x="56" y="364" fill="#F0B446" font-size="12" text-anchor="start">feeds   → sma      Many   ⟳ reshapes the DAG</text>
+<text x="56" y="404" fill="#6A7E9E" font-size="12" text-anchor="start">[ Cancel ]   [  Save  ]</text>
+<text x="56" y="440" fill="#6A7E9E" font-size="11" text-anchor="start">delete-in-use → server 409 ENTITY.IN_USE, shown plainly</text>
+<rect x="472" y="60" width="408" height="420" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<text x="488" y="84" fill="#56AAFF" font-size="13" font-weight="bold" text-anchor="start">2 OBJECTS — browser</text>
+<text x="488" y="108" fill="#6A7E9E" font-size="11" text-anchor="start">records (id-keyed selection)   GET /entity/of/{type}</text>
+<text x="488" y="132" fill="#6A7E9E" font-size="11" text-anchor="start">NAME        ID</text>
+<text x="488" y="154" fill="#56AAFF" font-size="12" font-weight="bold" text-anchor="start">▸ Ada       entity:a1</text>
+<text x="488" y="174" fill="#D6E1F0" font-size="12" text-anchor="start">  Grace     entity:g1</text>
+<line x1="488" y1="190" x2="864" y2="190" stroke="#263A5C"/>
+<text x="488" y="212" fill="#6A7E9E" font-size="11" text-anchor="start">DETAIL — always the selection</text>
+<text x="488" y="236" fill="#D6E1F0" font-size="12" text-anchor="start">name   Ada</text>
+<text x="488" y="256" fill="#D6E1F0" font-size="12" text-anchor="start">tier   gold</text>
+<text x="488" y="280" fill="#6A7E9E" font-size="11" text-anchor="start">RELATIONS</text>
+<text x="488" y="302" fill="#D6E1F0" font-size="12" text-anchor="start">mentors → [Grace]      a link · x unlink</text>
+<text x="488" y="340" fill="#6A7E9E" font-size="12" text-anchor="start">verbs: n new · e edit · dd delete · r relations</text>
+<text x="488" y="364" fill="#6A7E9E" font-size="12" text-anchor="start">/ filter persists across live refresh</text>
+<text x="488" y="404" fill="#56AAFF" font-size="12" text-anchor="start">custom `view` records add scoped tabs here</text>
+</svg>

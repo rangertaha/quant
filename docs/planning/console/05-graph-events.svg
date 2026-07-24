@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" font-family="ui-monospace,Menlo,monospace">
+<rect width="920" height="560" fill="#090E18"/>
+<text x="24" y="34" fill="#D6E1F0" font-size="17" font-weight="bold">05 · GRAPH (desired state from the store) + EVENTS (the trust surface)</text>
+<rect x="40" y="60" width="500" height="420" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<text x="56" y="84" fill="#56AAFF" font-size="13" font-weight="bold" text-anchor="start">4 GRAPH — the engine, visible</text>
+<text x="56" y="106" fill="#6A7E9E" font-size="11" text-anchor="start">computed like the reconciler: types + feeds edges</text>
+<rect x="116" y="130" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<text x="181.0" y="150" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">replay-btc</text>
+<text x="181.0" y="163" fill="#6A7E9E" font-size="9" text-anchor="middle">svc</text>
+<rect x="56" y="194" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<text x="121.0" y="214" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">sma-fast</text>
+<rect x="216" y="194" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<text x="281.0" y="214" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">sma-slow</text>
+<rect x="116" y="258" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<text x="181.0" y="278" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">band1</text>
+<text x="181.0" y="291" fill="#6A7E9E" font-size="9" text-anchor="middle">strategy</text>
+<rect x="116" y="322" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<text x="181.0" y="342" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">risk</text>
+<text x="181.0" y="355" fill="#6A7E9E" font-size="9" text-anchor="middle">gate</text>
+<rect x="116" y="386" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<text x="181.0" y="406" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">paper</text>
+<text x="181.0" y="419" fill="#6A7E9E" font-size="9" text-anchor="middle">broker</text>
+<line x1="181.0" y1="170" x2="121.0" y2="192" stroke="#56AAFF"/>
+<line x1="121.0" y1="192" x2="126.6" y2="185.0" stroke="#56AAFF"/>
+<line x1="121.0" y1="192" x2="129.8" y2="193.7" stroke="#56AAFF"/>
+<line x1="181.0" y1="170" x2="281.0" y2="192" stroke="#56AAFF"/>
+<line x1="281.0" y1="192" x2="272.5" y2="194.9" stroke="#56AAFF"/>
+<line x1="281.0" y1="192" x2="274.5" y2="185.8" stroke="#56AAFF"/>
+<line x1="121.0" y1="234" x2="181.0" y2="256" stroke="#56AAFF"/>
+<line x1="181.0" y1="256" x2="172.2" y2="257.7" stroke="#56AAFF"/>
+<line x1="181.0" y1="256" x2="175.4" y2="249.0" stroke="#56AAFF"/>
+<line x1="281.0" y1="234" x2="181.0" y2="256" stroke="#56AAFF"/>
+<line x1="181.0" y1="256" x2="187.5" y2="249.8" stroke="#56AAFF"/>
+<line x1="181.0" y1="256" x2="189.5" y2="258.9" stroke="#56AAFF"/>
+<line x1="181.0" y1="298" x2="181.0" y2="320" stroke="#56AAFF"/>
+<line x1="181.0" y1="320" x2="176.4" y2="312.3" stroke="#56AAFF"/>
+<line x1="181.0" y1="320" x2="185.6" y2="312.3" stroke="#56AAFF"/>
+<line x1="181.0" y1="362" x2="181.0" y2="384" stroke="#56AAFF"/>
+<line x1="181.0" y1="384" x2="176.4" y2="376.3" stroke="#56AAFF"/>
+<line x1="181.0" y1="384" x2="185.6" y2="376.3" stroke="#56AAFF"/>
+<text x="56" y="466" fill="#6A7E9E" font-size="11" text-anchor="start">Enter on a node → its OBJECTS record · live per-node</text>
+<text x="56" y="482" fill="#F0B446" font-size="11" text-anchor="start">throughput needs GET /graph (server backlog)</text>
+<rect x="556" y="60" width="324" height="420" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<text x="572" y="84" fill="#56AAFF" font-size="13" font-weight="bold" text-anchor="start">6 EVENTS</text>
+<text x="572" y="106" fill="#6A7E9E" font-size="11" text-anchor="start">Activity | Ops log | Runs</text>
+<line x1="572" y1="116" x2="864" y2="116" stroke="#263A5C"/>
+<text x="572" y="138" fill="#F0B446" font-size="11" text-anchor="start">14:32 alert fired BTC&gt;90k</text>
+<text x="572" y="158" fill="#D6E1F0" font-size="11" text-anchor="start">14:31 run 7f2a published</text>
+<text x="572" y="190" fill="#6A7E9E" font-size="11" font-weight="bold" text-anchor="start">OPS LOG — every call issued</text>
+<text x="572" y="212" fill="#40C884" font-size="11" text-anchor="start">14:30 PUT /entity/record/a1 ✓</text>
+<text x="572" y="232" fill="#40C884" font-size="11" text-anchor="start">14:29 POST /entity/relate ✓</text>
+<text x="572" y="252" fill="#EB5A5A" font-size="11" text-anchor="start">14:28 DELETE …/g1  409 IN_USE</text>
+<text x="572" y="286" fill="#6A7E9E" font-size="11" text-anchor="start">lazygit pattern: trust comes from</text>
+<text x="572" y="302" fill="#6A7E9E" font-size="11" text-anchor="start">showing the real commands</text>
+<text x="572" y="336" fill="#D6E1F0" font-size="11" text-anchor="start">RUNS — drill: equity sparkline,</text>
+<text x="572" y="352" fill="#D6E1F0" font-size="11" text-anchor="start">fills, rejections (/runs/{id})</text>
+<text x="572" y="386" fill="#6A7E9E" font-size="11" text-anchor="start">SSE /events nudges: &#x27;alerts&#x27;,</text>
+<text x="572" y="402" fill="#6A7E9E" font-size="11" text-anchor="start">{run,live} → targeted refetch</text>
+</svg>

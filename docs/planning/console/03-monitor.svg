@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" font-family="ui-monospace,Menlo,monospace">
+<rect width="920" height="560" fill="#090E18"/>
+<text x="24" y="34" fill="#D6E1F0" font-size="17" font-weight="bold">03 · MONITOR — the landing screen (every panel names its route)</text>
+<rect x="40" y="60" width="840" height="34" rx="8" fill="#101A2C" stroke="#263A5C"/>
+<text x="56" y="82" fill="#56AAFF" font-size="12" font-weight="bold" text-anchor="start">◆ quant  1 MONITOR</text>
+<text x="700" y="82" fill="#40C884" font-size="12" text-anchor="start">PAPER · kill:ok · $10,412</text>
+<rect x="40" y="104" width="840" height="44" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<text x="56" y="131" fill="#D6E1F0" font-size="13" text-anchor="start">equity $10,412   allocated 62%   exposure $3,120   kill-switch OK</text>
+<text x="864" y="131" fill="#6A7E9E" font-size="11" text-anchor="end">GET /account</text>
+<rect x="40" y="158" width="520" height="200" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<text x="56" y="180" fill="#6A7E9E" font-size="11" font-weight="bold" text-anchor="start">BOTS</text>
+<text x="544" y="180" fill="#6A7E9E" font-size="11" text-anchor="end">GET /bots</text>
+<text x="56" y="202" fill="#6A7E9E" font-size="11" text-anchor="start">NAME     INSTRUMENT   STATE     POS      TARGET</text>
+<text x="56" y="224" fill="#D6E1F0" font-size="12" text-anchor="start">band1    BTC-USD      running   0.0210   0.0210</text>
+<text x="56" y="244" fill="#D6E1F0" font-size="12" text-anchor="start">sma-x    ETH-USD      running   0.0000   0.1500</text>
+<text x="56" y="264" fill="#6A7E9E" font-size="12" text-anchor="start">poly-a   PM-XYZ       paused    —        —</text>
+<rect x="50" y="214" width="500" height="16" rx="3" fill="none" stroke="#56AAFF"/>
+<rect x="572" y="158" width="308" height="96" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<text x="588" y="180" fill="#6A7E9E" font-size="11" font-weight="bold" text-anchor="start">BROKERS</text>
+<text x="864" y="180" fill="#6A7E9E" font-size="11" text-anchor="end">GET /brokers</text>
+<text x="588" y="202" fill="#40C884" font-size="12" text-anchor="start">coinbase   ● connected   paper</text>
+<text x="588" y="222" fill="#6A7E9E" font-size="12" text-anchor="start">polymkt    ○ standby     secrets ok</text>
+<rect x="572" y="264" width="308" height="94" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<text x="588" y="286" fill="#6A7E9E" font-size="11" font-weight="bold" text-anchor="start">ORDER FLOW</text>
+<text x="864" y="286" fill="#6A7E9E" font-size="11" text-anchor="end">GET /metrics</text>
+<text x="588" y="308" fill="#D6E1F0" font-size="12" text-anchor="start">proposed 41 → approved 38 → fills 36</text>
+<text x="588" y="328" fill="#EB5A5A" font-size="12" text-anchor="start">rejected 3 (RISK.MAX_EXPOSURE)</text>
+<rect x="40" y="368" width="840" height="110" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<text x="56" y="390" fill="#6A7E9E" font-size="11" font-weight="bold" text-anchor="start">RECENT ACTIVITY</text>
+<text x="864" y="390" fill="#6A7E9E" font-size="11" text-anchor="end">GET /runs · /alerts · SSE /events nudges refetch</text>
+<text x="56" y="412" fill="#D6E1F0" font-size="12" text-anchor="start">run 7f2a  live   BTC-USD  +2.1%      ▂▃▅▄▆▇▆▇  (equity spark)</text>
+<text x="56" y="432" fill="#6A7E9E" font-size="12" text-anchor="start">run 6c1d  backtest ETH-USD −0.4%</text>
+<text x="56" y="452" fill="#F0B446" font-size="12" text-anchor="start">alert: BTC-USD &gt; 90,000 — fired 14:32</text>
+<rect x="40" y="488" width="840" height="34" rx="8" fill="#101A2C" stroke="#263A5C"/>
+<text x="56" y="510" fill="#6A7E9E" font-size="12" text-anchor="start">tick 3s · SSE-nudged · p pause</text>
+<text x="864" y="510" fill="#6A7E9E" font-size="12" text-anchor="end">MONITOR · ▸ live</text>
+</svg>

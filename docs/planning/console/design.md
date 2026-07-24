@@ -1,0 +1,222 @@
+# Console — information & experience architecture
+
+The design for `quant console`: what places exist, how the operator moves,
+how every screen earns its pixels, and how the whole thing stays generated
+from schema. Written after two research passes: (1) the interaction patterns
+of the best terminal apps — k9s, lazygit, btop/htop, Harlequin, Posting,
+Bloomberg's keyboard grammar, Textual's framework guidance — and (2) a full
+inventory of the HTTP/data surfaces this server actually exposes, so the
+design only promises views we can feed.
+
+Wireframes: [01 place map](01-place-map.svg) ·
+[02 screen anatomy](02-chrome.svg) · [03 monitor](03-monitor.svg) ·
+[04 schema & objects](04-schema-objects.svg) ·
+[05 graph & events](05-graph-events.svg)
+
+---
+
+## 1. What the research says (condensed)
+
+Twelve patterns recur across every excellent TUI; the design below is built
+on the first eight:
+
+1. **One universal command line** (`:`) reachable from anywhere — navigation,
+   actions, and search in one fuzzy prompt (k9s, Bloomberg, Textual). Depth
+   collapses to O(1): any place is a mnemonic away.
+2. **Noun-first grammar, contextual verbs** — select an object, single keys
+   act on *it* (lazygit's per-panel keys, Bloomberg's ticker-then-function).
+3. **The hint bar is generated from the real binding table** (htop's F-row,
+   Textual's footer) — it cannot drift. Help (`?`) should be *executable*.
+4. **Esc pops exactly one level, always.** Places are stacks; one trusted
+   "back" makes operators fearless about drilling in.
+5. **Selection tracks identity, not row index, under live refresh** (htop
+   pins the PID). The single most consequential detail in a live console.
+6. **Persistent status header**: what am I connected to, is it healthy —
+   on every screen, no exceptions.
+7. **Show the real commands** — lazygit's most-loved feature is its log of
+   the actual git commands run. Trust in a consequential tool comes from
+   transparency: the console logs every API call it issues.
+8. **Friction proportional to consequence** — one key to read, a chord +
+   confirm to destroy, typed confirmation + 2FA on the money path.
+
+(9–12: master–detail with a live-bound main panel; zoom any pane; focus by
+border color with text entry suppressing single-key verbs; counts in every
+title. Anti-patterns to avoid: cursor jump under refresh, hidden keymaps,
+inconsistent Esc, floating-window soup, magic defaults.)
+
+## 2. The operator's tasks, ranked
+
+The keystroke budget follows frequency:
+
+| Rank | Task | Place | Cost |
+|---|---|---|---|
+| 1 | "What's the state of the system?" | MONITOR (home) | 0 — it's the landing screen |
+| 2 | Configure / toggle a plugin | PLUGINS | `:pl coinbase` → toggle → Save |
+| 3 | Find & browse records | OBJECTS | `:o asset` or `/` filter |
+| 4 | Create / edit a record | OBJECTS | `n` / `e` → form → Save |
+| 5 | Watch what changed (events, runs, alerts) | EVENTS | `:ev`; live via SSE |
+| 6 | Wire the DAG (link records, `feeds` edges) | OBJECTS ▸ relations, GRAPH | `r` → `a` |
+| 7 | Evolve a schema | SCHEMA | `:s trader` → edit |
+| 8 | Admin: users, groups, secrets *(names only)* | ADMIN | rare, permission-gated |
+| 9 | Safety commands: pause / flatten / kill | anywhere | typed confirm + 2FA; **arming live is CLI-only, never console** |
+
+## 3. The place model
+
+Seven places. Each is a stack (Textual modes): switching places restores that
+place's stack; Esc pops one level; the bottom of every stack is the place's
+root screen.
+
+```
+MONITOR   the landing dashboard: account, bots, brokers, activity   (rank-1 task)
+OBJECTS   entity browser: records of each type, relations           (CRUD, wiring)
+SCHEMA    type designer: properties, relations, cardinality         (meta-schema)
+GRAPH     the live DAG, rendered from types + feeds edges           (read view of the engine)
+PLUGINS   descriptor-generated config forms                         (exists today)
+EVENTS    live activity: runs, alerts, + the console's own op log   (trust surface)
+ADMIN     users, groups, secret names                               (permission-gated)
+```
+
+Number keys `1`–`7` jump straight to a place; the tab bar in the header
+shows them in order with the active one lit. The current SETTINGS/TYPES/
+OBJECTS/PLUGINS sections map onto this as: SETTINGS→ADMIN, TYPES→SCHEMA,
+OBJECTS→OBJECTS, PLUGINS→PLUGINS; MONITOR, GRAPH, EVENTS are new.
+
+**Custom views** (the "terminal UI defined in the database" principle) are
+not an eighth place: a `view` entity type defines *records* — name, source
+(route or entity type), columns, filter, sort — and each enabled `view`
+record materializes as an extra tab inside MONITOR or OBJECTS. The UI's own
+configuration lives in the same store it edits, exactly like `keybinding`
+records already do.
+
+## 4. The navigation grammar
+
+```
+:            command line (from anywhere) — fuzzy over places, types,
+             plugins, records, and verbs; empty input shows the discover
+             list (places + recent). Mnemonics: :mon :o[bjects] :s[chema]
+             :g[raph] :pl[ugins] :ev[ents] :adm — plus ":o asset",
+             ":pl coinbase" to land scoped.
+1..7         jump to place                 Esc      pop one level
+Tab / ←→     move focus between panes      Enter    drill into selection
+j/k ↑↓       move within a pane            /        filter (persists across refresh)
+?            executable help overlay       F5       hard reload
+```
+
+Verbs stay contextual and single-key exactly as today (`n` new, `e` edit,
+`d d` delete, `r` relations, `a`/`x` link/unlink, Space toggle) — the
+noun-first pattern. All bindings remain data (`keybinding` records override
+per mode).
+
+**The friction ladder** (pattern 8):
+
+| Consequence | Cost |
+|---|---|
+| read / navigate | one key |
+| create / edit | form + explicit Save |
+| delete a record | `d` `d` (double-press) |
+| delete a type | refused while records exist (server 409) |
+| pause / resume / flatten / kill | typed word confirm + YubiKey OTP (`/commands`) |
+| arm real money | **not in the console.** CLI + operator flags only |
+
+## 5. Screen anatomy (every place, same chrome)
+
+```
+┌ ◆ quant  1 MONITOR  2 OBJECTS … 7 ADMIN            paper · localhost:7777 ┐  header
+│                                                                          │
+│  [place-specific panes — master–detail, focus by border color]           │  body
+│                                                                          │
+├ monitor ▸ bots ▸ band1                                    (crumbs)       ┤
+├ j/k move · Enter open · n new · d delete · ? help         (hint bar)     ┤
+└ ✓ saved band1                                        RECORDS 3/12 ▸ live ┘  status
+```
+
+- **Header**: wordmark, numbered place tabs (active lit), then the truth
+  that must never be off-screen: **mode (paper/live), server, kill-switch
+  state, equity** (from `/account`). Red header stripe if kill-switch is
+  tripped or the server is unreachable.
+- **Crumbs**: the current stack, walked backwards by Esc (k9s pattern).
+- **Hint bar**: generated from the active keymap table (already true).
+- **Status bar**: last action + severity color (left); mode, list position,
+  and live/paused indicator (right).
+
+## 6. The places, wired to real data
+
+Every panel names the route that feeds it (from the surface inventory).
+
+### MONITOR — the landing screen
+| Panel | Source | Refresh |
+|---|---|---|
+| Account strip: equity, allocated, exposure, kill-switch | `GET /account` | tick |
+| Bots table: name, instrument, state, sleeve, position, last target | `GET /bots` | tick |
+| Brokers: connected/paper, secrets-ready | `GET /brokers` | tick |
+| Order-flow counters: proposed/approved/rejected{code}/fills | `GET /metrics` (Prometheus text) | tick |
+| Recent runs (id, kind, return) + alerts | `GET /runs`, `GET /alerts` | SSE nudge → refetch |
+
+### OBJECTS — the entity browser (exists; gains)
+Master–detail: records list left, selected record's props + relations right
+(no extra keystroke to "open" — pattern 9). Identity-keyed selection (fix:
+today's `sel` is an index). Custom `view` records add scoped tabs.
+
+### SCHEMA — the type designer (new; API exists)
+Master–detail: types list left; right pane = the TypeDef as an editable
+form — name (`valid_ident`: letters/digits/`_`, no leading digit), kind
+(fixed 5: group/person/place/thing/asset), properties (key, label, type:
+Text/Number/Date/Bool/Enum+options/Reference+target, required), relations
+(edge, target type, cardinality One/Many). `PUT /entity/types/{name}`
+on Save; delete surfaces the server's 409 ENTITY.IN_USE plainly. Editing a
+type that drives the DAG *is* engine mutation — the form says so.
+
+### GRAPH — the engine, visible (new)
+The console can already *compute* the desired DAG the way the reconciler
+does: types + `feeds` relations from `/entity/*`. Render nodes grouped in
+topological tiers with box-drawing edges; Enter on a node jumps to its
+OBJECTS record. Panel footnote states what this is: *desired* state from
+the store. Live per-node throughput needs `node_metrics` over HTTP —
+logged as a server gap below.
+
+### PLUGINS — as today, plus instance keys (`coinbase.backup`) surfaced.
+
+### EVENTS — the trust surface (new)
+Three tabs: **Activity** (SSE-nudged runs + fired alerts), **Ops log** —
+every GraphOp/API call this console issued, lazygit-style (client-side,
+already funneled through `Client::apply`, so the log is one `Vec` away) —
+and **Runs** (drill into `/runs/{id}`: equity curve as a braille sparkline,
+fills, rejections).
+
+### ADMIN — users/groups/secret-names (`ManageUsers`/`ManageSecrets`
+gated); panes hide (with a one-line "no permission" note) when the token
+lacks the permission rather than erroring on use.
+
+## 7. Live data discipline
+
+- Idle tick (3s) refreshes the visible pane; **never** during form entry,
+  filtering, or a pending confirm (already true). SSE nudges (`alerts`,
+  `{"run":…}`) trigger targeted refetch instead of polling `/runs`.
+- Selection is re-anchored by id after every refresh (pattern 5).
+- `p` pauses live refresh; the status bar shows `▸ live` / `‖ paused`.
+- Filters persist across refreshes.
+
+## 8. Server gaps this design surfaces (backlog, not blockers)
+
+1. **Read the live graph**: `GET /graph` returning the applied `GraphSpec`
+   (+ per-node `node_metrics` counters, currently computed then filtered
+   out before the sink). GRAPH renders desired-state without it; live
+   state needs it.
+2. **Typed SSE events**: today the stream carries two refetch strings;
+   orders/fills/node-metrics as typed events would make MONITOR/EVENTS
+   push-driven.
+3. **`/orders`, `/positions` routes** — live order/position detail is only
+   available aggregated (`/account`, `/bots`) or per-run (`/runs/{id}`).
+
+## 9. Build order
+
+1. **MONITOR** (rank-1 task, all routes exist) + header truth-strip.
+2. **Command line `:`** + numbered places + crumbs (the grammar).
+3. **SCHEMA** designer (API exists; unlocks "create and manage schemas").
+4. **EVENTS** with the ops log (one Vec + a pane) and SSE nudges.
+5. **GRAPH** desired-state view; propose `GET /graph` server-side.
+6. **Identity-keyed selection + pause** across all live tables.
+7. **`view` records** → custom tabs (the DB-defined-UI principle, last
+   because it composes the pieces above).
+
+Each step lands green through the full gate and is independently useful.
