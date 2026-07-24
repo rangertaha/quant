@@ -1095,7 +1095,7 @@ impl PaneLine {
 
 /// Truncate `s` to `max` characters (char-based; fine for our ASCII-plus-box
 /// content) and print it at `(x, y)`.
-fn put(out: &mut Stdout, x: u16, y: u16, s: &str, max: usize) -> Result<()> {
+pub(crate) fn put(out: &mut Stdout, x: u16, y: u16, s: &str, max: usize) -> Result<()> {
     let shown: String = s.chars().take(max).collect();
     queue!(out, cursor::MoveTo(x, y), Print(shown)).map_err(oops)
 }
@@ -1436,12 +1436,12 @@ fn widget_str(row: &Row) -> String {
 // -- terminal guard ----------------------------------------------------------
 
 /// Restores the terminal on drop, on every exit path.
-struct Screen {
-    out: Stdout,
+pub(crate) struct Screen {
+    pub(crate) out: Stdout,
 }
 
 impl Screen {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         let mut out = stdout();
         enable_raw_mode().map_err(oops)?;
         execute!(out, EnterAlternateScreen, cursor::Hide).map_err(oops)?;
@@ -1456,7 +1456,7 @@ impl Drop for Screen {
     }
 }
 
-fn oops(e: impl std::fmt::Display) -> Error {
+pub(crate) fn oops(e: impl std::fmt::Display) -> Error {
     Error::Other(anyhow::anyhow!("terminal: {e}"))
 }
 

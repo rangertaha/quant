@@ -17,6 +17,7 @@ use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
 
 mod tui;
+mod tui_console;
 mod tui_plugin;
 
 /// The `quant` wordmark in ASCII (figlet, "slant"). Shown at the top of `--help`
@@ -148,6 +149,19 @@ enum Command {
     /// `/account`; the only actions are the reversible ones — pause and resume
     /// the selected bot. Flatten and kill are intentionally not bound to a
     /// keystroke here. Needs `QUANT_TOKEN` set to the server's bearer token.
+    /// Full-screen operator console: settings, types, objects, plugins —
+    /// every view generated from the entity/plugin schemas.
+    #[command(
+        visible_alias = "app",
+        after_help = "EXAMPLE:\n\
+        \x20 quant console\n\n\
+        KEYS: \u{2191}/\u{2193} navigate \u{b7} Enter open \u{b7} n new \u{b7} d delete \u{b7} r relations \u{b7} / filter \u{b7} q quit"
+    )]
+    Console {
+        /// Server URL [default: session/QUANT_SERVER/localhost]
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+    },
     #[command(after_help = "EXAMPLE:\n\
         \x20 QUANT_TOKEN=secret quant tui --url http://127.0.0.1:8088\n\n\
         KEYS: ↑/↓ select · p pause · u resume · r refresh · q quit")]
@@ -889,6 +903,7 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Tui { url, interval } => tui::run(url.as_deref(), interval).await,
+        Command::Console { url } => tui_console::run(url.as_deref()).await,
         Command::Plugin { cmd } => match cmd {
             PluginCmd::List { url } => tui_plugin::list(url.as_deref()).await,
             PluginCmd::Get { plugin, url } => tui_plugin::show(&plugin, url.as_deref()).await,
