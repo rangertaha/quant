@@ -72,6 +72,20 @@ impl Theme {
         Style::default().fg(if focused { self.accent } else { self.border })
     }
 
+    /// The grid cursor row — a filled accent bar (reversed), the strongest
+    /// selection signal.
+    pub fn cursor(&self) -> Style {
+        Style::default()
+            .bg(self.accent)
+            .fg(self.bg)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// A visual-mode selected row — a lifted band, distinct from the cursor.
+    pub fn selected(&self) -> Style {
+        Style::default().bg(self.border).fg(self.text)
+    }
+
     pub fn status(&self, severity: Severity) -> Style {
         Style::default().bg(self.panel).fg(match severity {
             Severity::Info => self.muted,

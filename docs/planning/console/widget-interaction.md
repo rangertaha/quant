@@ -1,0 +1,92 @@
+# Common widget interaction — the Grid substrate
+
+Most console widgets show a **table of records queried from the server**. Rather
+than each widget reimplementing scrolling, search, selection, highlighting, and
+alerts, these live once in a shared **`Grid`** component that every data widget
+embeds. A widget becomes a thin adapter — *what to query* and *how to shape
+columns* — and the Grid owns *all interaction*. This is the model behind
+"the most basic widget is a table; I want all widgets to support similar
+functionality."
+
+Companion: [widget-contract.md](widget-contract.md) (the `Widget` trait),
+[widget-plugins.md](widget-plugins.md) (scripted widgets), [tiling.md](tiling.md)
+(keys/modes).
+
+## Per-widget modes
+
+Independent of the App-level i3 modes ([tiling.md §9](tiling.md)), each widget
+has its own mode, shown in its title (e.g. `bots · VISUAL`). `Esc` always
+returns to `normal`; from `normal`, `Esc` is ignored so it bubbles to the tile
+layer.
+
+| Mode | Keys |
+|------|------|
+| **normal** | `j`/`k` row, `h`/`l` column, `g`/`G` top/bottom, `Ctrl-d`/`Ctrl-u` page, `/` search, `n`/`N` next/prev match |
+| **visual** | `v` enter · `j`/`k` extend row selection · `Ctrl-v` column selection · `y`/`Enter` submit selection · `Esc` normal |
+| **edit** | `e`/`i` enter · edit filters / columns / highlight rules / alerts · `Esc`/`Enter` normal |
+
+## Capabilities
+
+1. **Query filters** — `[{col, op, value}]`, `op ∈ eq|ne|contains|gt|lt`.
+   Applied client-side to loaded records (server-side push-down is a later
+   optimization).
+2. **Columns** — an ordered include list plus a hidden set; the visible columns
+   form a horizontal window that `h`/`l` scroll.
+3. **Highlight rules** — `[{col, op, value, target: row|cell, tone}]`; matching
+   cells (or whole rows) take the theme `tone` (`ok|warn|danger|info|muted`).
+   Tone carries meaning; the theme maps it to color.
+4. **Alerts** — `[{col, op, value, severity, message}]`; a matching row raises
+   an alert (routed to the Alerts widget / notifier), de-duped per row key.
+5. **Search** — `/` substring over the loaded, filtered rows; `n`/`N` cycle
+   matches.
+6. **Selection + submit** — visual-mode row/column selection becomes a
+   `Submit` request the runtime fulfils. The set of custom functions a
+   selection can be submitted to is defined later; v1 records the selection and
+   surfaces it (status/log).
+
+## Architecture
+
+- **`Grid`** (a struct, not a `Widget`) owns interaction + config state. It
+  lives per-leaf in the existing `Store` (so cursor/mode/selection survive a
+  data refresh), exactly like today's stateful widgets.
+- The host **`Widget`** each frame builds `Vec<GridRow>` (a stable `key` + typed
+  cells) from the snapshot and hands them to the grid; `grid.render()` returns
+  the `Row`s the console paints — applying filters, search, column visibility,
+  highlight rules, and the cursor/selection emphasis.
+- **Viewport:** a new `Widget::on_area(&mut self, w, h)` (default no-op) is
+  called during the render walk (which gains `&mut Store`) so the grid can
+  scroll-to-cursor and window columns to the real width.
+- **Keys:** the host's `on_key` delegates to `grid.on_key`, which returns
+  navigate / consume / `Submit` / `ConfigChanged`. A config change marks the
+  tree dirty so the widget's filters/columns/highlights/alerts persist to
+  `tree.json`.
+- **Row emphasis:** the render model gains a row-level emphasis
+  (`none|cursor|selected`) so the cursor and visual selection read at a glance
+  without fighting per-cell highlight tones.
+
+## Widgets as adapters
+
+| Widget | Grid over | Columns |
+|--------|-----------|---------|
+| `table:<type>`, `records:<type>` | `/entity/of/<type>` | from the type's props |
+| `bots`, `runs`, `brokers`, `alerts` | their route | fixed |
+| `account`, `flow` | their route | a small key/value / metric table |
+| scripted (`.rhai`) | records the script returns | script-declared (opt-in; a script may still return raw rows) |
+
+## Staging
+
+1. **Grid core + normal mode** — scroll / search / columns / highlight +
+   viewport plumbing; the `table` widget as the first host.
+2. **Migrate built-ins** — records / bots / runs / brokers / alerts become Grid
+   adapters.
+3. **Visual mode** — selection + `Submit` request (stub consumer).
+4. **Edit mode** — in-widget editor for filters / columns / highlights / alerts,
+   persisted to config.
+5. **Alerts firing** — matching rows → notifier / Alerts widget.
+
+## Security
+
+Unchanged from [plan.md §4](plan.md): all queries are read-only and authorized
+server-side (RBAC). `Submit` and alert actions are *requests* the runtime
+fulfils, never widget-side I/O. Scripted widgets still cannot mint an effect —
+a script adapter produces rows and a key verdict only.

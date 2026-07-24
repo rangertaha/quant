@@ -15,7 +15,7 @@ use ratatui::Frame;
 
 use super::theme::{Severity, Theme};
 use super::tile::{SplitLayout, Tile, PPT};
-use super::widget::{self, Align, Row, Snapshot, Store, Tone, Widget};
+use super::widget::{self, Align, Cell, Row, Snapshot, Store, Tone};
 
 /// Below this the content can't render usefully — show a marker instead.
 const MIN_W: u16 = 8;
@@ -30,7 +30,7 @@ pub fn render_tree(
     on_focus: bool,
     theme: &Theme,
     snap: &Snapshot,
-    store: &Store,
+    store: &mut Store,
 ) {
     if area.width < MIN_W || area.height < MIN_H {
         f.render_widget(Paragraph::new("▢").style(theme.muted()), area);
@@ -80,14 +80,25 @@ fn render_leaf(
     on_focus: bool,
     theme: &Theme,
     snap: &Snapshot,
-    store: &Store,
+    store: &mut Store,
 ) {
     let Tile::Leaf { id, name, widget } = tile else {
         return;
     };
-    let title = match name {
-        Some(n) => format!(" {n} · {} ", widget.kind),
-        None => format!(" {} ", widget.kind),
+    // Ensure a held instance (carries cursor/mode state); build one for a leaf
+    // the store hasn't synced yet.
+    if !store.contains_key(id) {
+        if let Some(w) = widget::build(&widget.kind, &widget.config) {
+            store.insert(*id, w);
+        }
+    }
+    // Title carries the widget's interaction mode when it has one.
+    let mode = store.get(id).and_then(|w| w.mode()).map(str::to_uppercase);
+    let title = match (name, &mode) {
+        (Some(n), Some(m)) => format!(" {n} · {} · {m} ", widget.kind),
+        (Some(n), None) => format!(" {n} · {} ", widget.kind),
+        (None, Some(m)) => format!(" {} · {m} ", widget.kind),
+        (None, None) => format!(" {} ", widget.kind),
     };
     let block = Block::default()
         .title(title)
@@ -100,15 +111,11 @@ fn render_leaf(
         .border_style(theme.border(on_focus));
     let inner = block.inner(area);
     f.render_widget(block, area);
-    // Prefer the app's held instance (carries cursor state); fall back to a
-    // fresh build for a leaf the store hasn't synced yet.
-    let owned = if store.contains_key(id) {
-        None
-    } else {
-        widget::build(&widget.kind, &widget.config)
-    };
-    let w: Option<&dyn Widget> = store.get(id).map(Box::as_ref).or(owned.as_deref());
-    match w {
+    // Hand the widget its content area (so a scroller can window), then view.
+    if let Some(w) = store.get_mut(id) {
+        w.on_area(inner.width, inner.height);
+    }
+    match store.get(id) {
         Some(w) => {
             let m = w.meta();
             if inner.width < m.min_w || inner.height < m.min_h {
@@ -135,6 +142,19 @@ fn tone_style(theme: &Theme, tone: Tone) -> Style {
         Tone::Ok => theme.status(Severity::Ok),
         Tone::Warn => theme.status(Severity::Warn),
         Tone::Danger => theme.status(Severity::Error),
+        Tone::Focus => theme.cursor(),
+        Tone::Selected => theme.selected(),
+    }
+}
+
+/// A row whose cells all share one non-`Text` tone renders as a continuous bar
+/// (gutters and trailing padding toned too) — used for the cursor/selected row.
+fn bar_tone(cells: &[Cell]) -> Option<Tone> {
+    let first = cells.first()?.tone;
+    if first != Tone::Text && cells.iter().all(|c| c.tone == first) {
+        Some(first)
+    } else {
+        None
     }
 }
 
@@ -158,10 +178,15 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme) {
         .collect();
     let mut lines = Vec::new();
     for row in rows.iter().take(area.height as usize) {
+        // A uniformly-toned row (cursor/selected) paints as one continuous bar.
+        let bar = bar_tone(&row.cells);
+        let gutter = bar.map(|t| tone_style(theme, t)).unwrap_or_default();
         let mut spans = Vec::new();
+        let mut used = 0usize;
         for (c, cell) in row.cells.iter().enumerate() {
             if c > 0 {
-                spans.push(Span::raw(" "));
+                spans.push(Span::styled(" ", gutter));
+                used += 1;
             }
             let w = widths[c];
             let text = if cell.align == Align::Right {
@@ -169,7 +194,15 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme) {
             } else {
                 format!("{:<w$}", cell.text)
             };
+            used += text.chars().count();
             spans.push(Span::styled(text, tone_style(theme, cell.tone)));
+        }
+        // Extend the bar to the full width so it reads as one row.
+        if let Some(t) = bar {
+            let pad = (area.width as usize).saturating_sub(used);
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), tone_style(theme, t)));
+            }
         }
         lines.push(Line::from(spans));
     }
@@ -191,7 +224,7 @@ fn render_axis(
     axis: &Axis,
     theme: &Theme,
     snap: &Snapshot,
-    store: &Store,
+    store: &mut Store,
 ) {
     let constraints: Vec<Constraint> = axis
         .weights
@@ -228,7 +261,7 @@ fn render_tabbed(
     t: &Tabbed,
     theme: &Theme,
     snap: &Snapshot,
-    store: &Store,
+    store: &mut Store,
 ) {
     let (children, focused, on_focus) = (t.children, t.focused, t.on_focus);
     let [strip, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
@@ -278,8 +311,8 @@ mod tests {
         let theme = Theme::dark();
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let snap = Snapshot::default();
-        let store = Store::new();
-        term.draw(|f| render_tree(f, f.area(), tile, true, &theme, &snap, &store))
+        let mut store = Store::new();
+        term.draw(|f| render_tree(f, f.area(), tile, true, &theme, &snap, &mut store))
             .unwrap();
         let buf = term.backend().buffer().clone();
         let mut out = String::new();

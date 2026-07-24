@@ -5,8 +5,10 @@ the prose under each only names what the picture already shows. Full specs:
 [plan.md](plan.md) (forward build + security), [tiling.md](tiling.md) (the
 authoritative layout/keys/scripting core), [design.md](design.md) (research +
 widget data sources), [widget-contract.md](widget-contract.md) (the
-`Widget` trait, concurrency, performance), and
-[widget-plugins.md](widget-plugins.md) (authoring `.rhai` widget plugins).
+`Widget` trait, concurrency, performance),
+[widget-plugins.md](widget-plugins.md) (authoring `.rhai` widget plugins), and
+[widget-interaction.md](widget-interaction.md) (the shared Grid substrate —
+modes, scroll, search, highlight, alerts).
 
 ## 1. Overview — self-contained console, server for data only
 

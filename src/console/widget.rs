@@ -27,6 +27,12 @@ pub enum Tone {
     Ok,
     Warn,
     Danger,
+    /// The grid cursor row — the whole row is toned this, so the renderer
+    /// paints a continuous focus bar.
+    Focus,
+    /// A visual-mode selected row (wired in the visual-mode stage).
+    #[allow(dead_code)]
+    Selected,
 }
 
 /// One cell of a row.
@@ -158,6 +164,14 @@ pub trait Widget {
     /// Route a key to the widget; default: ignore (the tile layer handles it).
     fn on_key(&mut self, _key: Chord, _snap: &Snapshot) -> KeyOutcome {
         KeyOutcome::Ignored
+    }
+    /// The renderer's content area this frame (rows × cols), called before
+    /// `view` so a scrolling widget can window to the real size. Default: no-op.
+    fn on_area(&mut self, _w: u16, _h: u16) {}
+    /// The widget's current interaction mode, shown in its title
+    /// (`normal`/`visual`/`edit`). Default: no mode chrome.
+    fn mode(&self) -> Option<&str> {
+        None
     }
 }
 
@@ -773,9 +787,133 @@ impl Widget for EmptyWidget {
     }
 }
 
+/// A table over an entity type, built on the shared [`Grid`](super::grid::Grid)
+/// substrate: modes, cursor, scroll, search, column control, and highlight
+/// rules (widget-interaction.md). It queries `/entity/of/<type>` and shows one
+/// row per record, columns from the records' props.
+pub struct TableWidget {
+    type_name: String,
+    grid: super::grid::Grid,
+}
+
+impl TableWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> TableWidget {
+        let type_name = config
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        TableWidget {
+            type_name,
+            grid: super::grid::Grid::from_config(config),
+        }
+    }
+
+    fn route(&self) -> String {
+        format!("/entity/of/{}", self.type_name)
+    }
+
+    /// Build the grid's columns + rows from the snapshot (pure).
+    fn data(&self, snap: &Snapshot) -> (Vec<super::grid::Column>, Vec<super::grid::GridRow>) {
+        use super::grid::{Column, GridRow};
+        let entities: Vec<&Value> = snap
+            .get(&self.route())
+            .and_then(|v| v.get("entities"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().collect())
+            .unwrap_or_default();
+        // Columns: the sorted union of prop keys across records; if there are
+        // none, a single label column so the table is never empty.
+        let mut keys: Vec<String> = Vec::new();
+        for e in &entities {
+            if let Some(props) = e.get("props").and_then(|p| p.as_object()) {
+                for k in props.keys() {
+                    if !keys.iter().any(|x| x == k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+        }
+        keys.sort();
+        let use_label = keys.is_empty();
+        if use_label {
+            keys.push("entity".to_string());
+        }
+        let columns: Vec<Column> = keys
+            .iter()
+            .map(|k| Column {
+                key: k.clone(),
+                title: k.clone(),
+                align: Align::Left,
+            })
+            .collect();
+        let rows = entities
+            .iter()
+            .map(|e| {
+                let key = e
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_string();
+                let cells = if use_label {
+                    vec![entity_label(e)]
+                } else {
+                    let props = e.get("props");
+                    keys.iter()
+                        .map(|k| prop_str(props.and_then(|p| p.get(k))))
+                        .collect()
+                };
+                GridRow { key, cells }
+            })
+            .collect();
+        (columns, rows)
+    }
+}
+
+impl Widget for TableWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta {
+            min_w: 20,
+            min_h: 3,
+        }
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        vec![DataKey::Route(self.route())]
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let (columns, rows) = self.data(snap);
+        self.grid.render(&columns, &rows)
+    }
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let (columns, rows) = self.data(snap);
+        if self.grid.handle_key(key, &columns, &rows) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
+    fn on_area(&mut self, w: u16, h: u16) {
+        self.grid.set_area(w, h);
+    }
+    fn mode(&self) -> Option<&str> {
+        Some(self.grid.mode_str())
+    }
+}
+
+/// Render a JSON prop value as a table cell string.
+fn prop_str(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
 /// Build a widget from its kind name + config. Returns `None` for an unknown
-/// kind (the caller renders a "unknown widget" cell). Scripted widgets join
-/// here in stage 4.
+/// kind (the caller renders a "unknown widget" cell). Scripted widgets resolve
+/// separately, through the script registry.
 pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Widget>> {
     match kind {
         "account" => Some(Box::new(AccountWidget)),
@@ -785,6 +923,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         "runs" => Some(Box::new(RunsWidget)),
         "alerts" => Some(Box::new(AlertsWidget)),
         "records" => Some(Box::new(RecordsWidget::new(config))),
+        "table" => Some(Box::new(TableWidget::new(config))),
         "plugins" => Some(Box::new(PluginsWidget::new())),
         "empty" => Some(Box::new(EmptyWidget)),
         _ => None,

@@ -9,6 +9,7 @@
 
 pub mod data;
 pub mod fetch;
+pub mod grid;
 pub mod persist;
 pub mod render;
 pub mod script;
