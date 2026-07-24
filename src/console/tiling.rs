@@ -99,13 +99,25 @@ struct Field {
     label: String,
     required: bool,
     input: FieldInput,
+    /// Display-only (a secret shown by name) — skipped on collect.
+    readonly: bool,
+}
+
+/// What a form saves to.
+enum FormTarget {
+    Entity {
+        type_name: String,
+        /// None = create; Some = edit that record.
+        record_id: Option<String>,
+    },
+    Plugin {
+        name: String,
+    },
 }
 
 /// A schema-generated create/edit form (modal, transient — never persisted).
 struct Form {
-    type_name: String,
-    /// None = create; Some = edit that record.
-    record_id: Option<String>,
+    target: FormTarget,
     fields: Vec<Field>,
     /// 0..fields = a field; fields.len() = the Save action.
     focus: usize,
@@ -113,8 +125,44 @@ struct Form {
 }
 
 impl Form {
-    /// Build from the type's schema in the snapshot, seeding values from
-    /// `current` props when editing.
+    /// A text/bool/enum field from a schema property description. `kind` is the
+    /// property/field type name; `options` is used for Enum.
+    fn field_from(
+        key: String,
+        label: String,
+        required: bool,
+        kind: &str,
+        options: Vec<String>,
+        cur: Option<&serde_json::Value>,
+    ) -> Field {
+        let input = match kind {
+            "Bool" | "boolean" => FieldInput::Bool(cur.and_then(|v| v.as_bool()).unwrap_or(false)),
+            "Enum" | "enum" => {
+                let sel = cur
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| options.iter().position(|o| o == s))
+                    .unwrap_or(0);
+                FieldInput::Choice { options, sel }
+            }
+            _ => FieldInput::Text(
+                cur.map(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .unwrap_or_default(),
+            ),
+        };
+        Field {
+            key,
+            label,
+            required,
+            input,
+            readonly: false,
+        }
+    }
+
+    /// Build from an entity type's schema, seeding values from `current` props.
     fn build(
         snap: &Snapshot,
         type_name: &str,
@@ -152,56 +200,124 @@ impl Form {
                     .and_then(|t| t.get("kind"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("Text");
-                let cur = current.get(&key);
-                let input = match kind {
-                    "Bool" => FieldInput::Bool(cur.and_then(|v| v.as_bool()).unwrap_or(false)),
-                    "Enum" => {
-                        let options: Vec<String> = p
-                            .get("type")
-                            .and_then(|t| t.get("options"))
-                            .and_then(|o| o.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|v| v.as_str().map(String::from))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let sel = cur
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| options.iter().position(|o| o == s))
-                            .unwrap_or(0);
-                        FieldInput::Choice { options, sel }
-                    }
-                    _ => FieldInput::Text(
-                        cur.map(|v| {
-                            v.as_str()
-                                .map(String::from)
-                                .unwrap_or_else(|| v.to_string())
-                        })
-                        .unwrap_or_default(),
-                    ),
-                };
-                Field {
-                    key,
+                let options = p
+                    .get("type")
+                    .and_then(|t| t.get("options"))
+                    .and_then(|o| o.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Form::field_from(
+                    key.clone(),
                     label,
                     required,
-                    input,
-                }
+                    kind,
+                    options,
+                    current.get(&key),
+                )
             })
             .collect();
         Form {
-            type_name: type_name.to_string(),
-            record_id,
+            target: FormTarget::Entity {
+                type_name: type_name.to_string(),
+                record_id,
+            },
             fields,
             focus: 0,
             error: None,
         }
     }
 
-    /// Collect the fields into a props object, or an error message.
+    /// Build a plugin-config form from its descriptor + effective override. The
+    /// first field is the synthetic `enabled` toggle; secret fields are shown
+    /// read-only by their ref name (never their value).
+    fn build_plugin(name: &str, descriptor: &serde_json::Value, over: &serde_json::Value) -> Form {
+        let cfg = over.get("config").cloned().unwrap_or_default();
+        let enabled = over
+            .get("enabled")
+            .or_else(|| descriptor.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut fields = vec![Field {
+            key: "enabled".into(),
+            label: "enabled".into(),
+            required: false,
+            input: FieldInput::Bool(enabled),
+            readonly: false,
+        }];
+        if let Some(specs) = descriptor.get("fields").and_then(|v| v.as_array()) {
+            for spec in specs {
+                let key = spec
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ty = spec
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("string");
+                let required = spec
+                    .get("required")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if ty == "secret" {
+                    let refname = spec.get("secretRef").and_then(|v| v.as_str());
+                    let shown = match refname {
+                        Some(r) => format!("(secret: {r})"),
+                        None => "(secret unset)".into(),
+                    };
+                    fields.push(Field {
+                        key: key.clone(),
+                        label: key,
+                        required,
+                        input: FieldInput::Text(shown),
+                        readonly: true,
+                    });
+                    continue;
+                }
+                let options = spec
+                    .get("options")
+                    .and_then(|o| o.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let cur = cfg
+                    .get(&key)
+                    .or_else(|| spec.get("value"))
+                    .or_else(|| spec.get("default"));
+                fields.push(Form::field_from(
+                    key.clone(),
+                    key,
+                    required,
+                    ty,
+                    options,
+                    cur,
+                ));
+            }
+        }
+        Form {
+            target: FormTarget::Plugin {
+                name: name.to_string(),
+            },
+            fields,
+            focus: 0,
+            error: None,
+        }
+    }
+
+    /// Collect the editable fields into a props object, or an error message.
     fn collect(&self) -> std::result::Result<serde_json::Value, String> {
         let mut obj = serde_json::Map::new();
         for f in &self.fields {
+            if f.readonly {
+                continue;
+            }
             match &f.input {
                 FieldInput::Text(t) => {
                     let t = t.trim();
@@ -468,13 +584,31 @@ impl App {
             KeyCode::Down | KeyCode::Tab => form.focus = (form.focus + 1).min(n),
             KeyCode::Enter => {
                 if form.focus == n {
-                    // Save.
+                    // Save — route by the form's target.
                     match form.collect() {
-                        Ok(props) => {
-                            let req = super::widget::Request::Save {
-                                type_name: form.type_name.clone(),
-                                record_id: form.record_id.clone(),
-                                props,
+                        Ok(mut props) => {
+                            let req = match &form.target {
+                                FormTarget::Entity {
+                                    type_name,
+                                    record_id,
+                                } => super::widget::Request::Save {
+                                    type_name: type_name.clone(),
+                                    record_id: record_id.clone(),
+                                    props,
+                                },
+                                FormTarget::Plugin { name } => {
+                                    // Split the synthetic `enabled` from the config.
+                                    let enabled = props
+                                        .as_object_mut()
+                                        .and_then(|o| o.remove("enabled"))
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                    super::widget::Request::SavePlugin {
+                                        name: name.clone(),
+                                        enabled,
+                                        config: props,
+                                    }
+                                }
                             };
                             self.form = None;
                             self.effects.push(req);
@@ -760,9 +894,16 @@ impl App {
             height: h,
         };
         f.render_widget(Clear, rect);
-        let title = match &form.record_id {
-            Some(_) => format!(" edit {} ", form.type_name),
-            None => format!(" new {} ", form.type_name),
+        let title = match &form.target {
+            FormTarget::Entity {
+                type_name,
+                record_id: Some(_),
+            } => format!(" edit {type_name} "),
+            FormTarget::Entity {
+                type_name,
+                record_id: None,
+            } => format!(" new {type_name} "),
+            FormTarget::Plugin { name } => format!(" plugin {name} "),
         };
         let block = Block::default()
             .title(title)
@@ -997,6 +1138,37 @@ fn run_effect(
                 Err(e) => app.status = (e.to_string(), Severity::Error),
             }
         }
+        Request::EditPlugin { name } => {
+            // Fetch the effective override, find the descriptor, open the form.
+            let over = block_on(client.fetch_route(&format!("/plugins/{name}/override")))
+                .unwrap_or(serde_json::Value::Null);
+            let descriptor = app
+                .snapshot
+                .get("/plugins")
+                .and_then(|v| v.get("plugins"))
+                .and_then(|v| v.as_array())
+                .and_then(|ps| {
+                    ps.iter()
+                        .find(|p| p.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+                })
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            app.form = Some(Form::build_plugin(&name, &descriptor, &over));
+        }
+        Request::SavePlugin {
+            name,
+            enabled,
+            config,
+        } => {
+            let body = serde_json::json!({ "enabled": enabled, "config": config, "secrets": {} });
+            match block_on(client.put_plugin_override(&name, &body)) {
+                Ok(_) => {
+                    app.status = (format!("saved plugin {name}"), Severity::Ok);
+                    *last_refresh = Instant::now() - REFRESH;
+                }
+                Err(e) => app.status = (e.to_string(), Severity::Error),
+            }
+        }
     }
 }
 
@@ -1081,6 +1253,66 @@ mod tests {
         app.handle_key(key(KeyCode::Char('w'), true));
         app.handle_key(key(KeyCode::Char('h'), false));
         assert_ne!(app.tree.focused_leaf().map(Tile::id), before, "focus moved");
+    }
+
+    #[test]
+    fn plugin_form_builds_from_descriptor_and_splits_enabled_on_save() {
+        // descriptor with an enabled flag, a string field, an enum, a secret
+        let descriptor = serde_json::json!({
+            "name":"coinbase","enabled":true,
+            "fields":[
+                {"key":"base_url","type":"string","required":true},
+                {"key":"tier","type":"enum","options":["a","b"]},
+                {"key":"api_key","type":"secret","secretRef":"cb.key"}
+            ]
+        });
+        let over = serde_json::json!({"enabled":true,"config":{"base_url":"https://x","tier":"b"}});
+        let form = Form::build_plugin("coinbase", &descriptor, &over);
+        // enabled synthetic + 3 fields
+        assert_eq!(form.fields.len(), 4);
+        assert!(matches!(form.fields[0].input, FieldInput::Bool(true)));
+        assert!(matches!(&form.fields[1].input, FieldInput::Text(t) if t == "https://x"));
+        assert!(matches!(
+            &form.fields[2].input,
+            FieldInput::Choice { sel: 1, .. }
+        ));
+        assert!(form.fields[3].readonly, "secret is read-only");
+        // collect skips the secret; enabled stays in props (save splits it out)
+        let props = form.collect().unwrap();
+        assert_eq!(props["enabled"], serde_json::json!(true));
+        assert_eq!(props["base_url"], serde_json::json!("https://x"));
+        assert!(props.get("api_key").is_none(), "secret not collected");
+    }
+
+    #[test]
+    fn plugins_widget_lists_and_edits() {
+        use super::widget::{PluginsWidget, Widget};
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/plugins",
+            serde_json::json!({"plugins":[
+                {"name":"coinbase","kind":"DataSource","enabled":true},
+                {"name":"kraken","kind":"DataSource","enabled":false}
+            ]}),
+        );
+        let mut w = PluginsWidget::new();
+        let rows = w.view(&snap);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells[2].text, "on");
+        assert_eq!(rows[1].cells[2].text, "off");
+        // Enter → EditPlugin for the first
+        use crossterm::event::KeyCode;
+        let ch = |c| Chord {
+            code: c,
+            ctrl: false,
+            alt: false,
+        };
+        assert_eq!(
+            w.on_key(ch(KeyCode::Enter), &snap),
+            super::widget::KeyOutcome::Effect(vec![super::widget::Request::EditPlugin {
+                name: "coinbase".into()
+            }])
+        );
     }
 
     #[test]
@@ -1239,7 +1471,8 @@ mod tests {
             &form.fields[1].input,
             FieldInput::Choice { sel: 1, .. }
         ));
-        assert_eq!(form.record_id.as_deref(), Some("entity:g1"));
+        assert!(matches!(&form.target,
+            FormTarget::Entity { record_id: Some(id), .. } if id == "entity:g1"));
     }
 
     #[test]

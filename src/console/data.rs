@@ -112,4 +112,13 @@ impl Client {
         )
         .await
     }
+
+    /// Save a plugin's override config (enabled + config; secrets unchanged).
+    pub(crate) async fn put_plugin_override(&self, name: &str, body: &Value) -> Result<Value> {
+        self.send(
+            self.req(reqwest::Method::PUT, &format!("/plugins/{name}/override"))
+                .json(body),
+        )
+        .await
+    }
 }

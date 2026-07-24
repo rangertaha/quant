@@ -111,6 +111,14 @@ pub enum Request {
         record_id: Option<String>,
         props: Value,
     },
+    /// Open the config form for a plugin (the app fetches its override first).
+    EditPlugin { name: String },
+    /// Save a plugin's override (enabled + config).
+    SavePlugin {
+        name: String,
+        enabled: bool,
+        config: Value,
+    },
 }
 
 /// The result of routing a key to the focused widget.
@@ -627,6 +635,107 @@ pub fn entity_types(snap: &Snapshot) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Browse the plugins with an identity cursor; Enter opens the config form.
+pub struct PluginsWidget {
+    sel: Option<String>,
+}
+
+impl PluginsWidget {
+    pub(crate) fn new() -> PluginsWidget {
+        PluginsWidget { sel: None }
+    }
+    fn names(&self, snap: &Snapshot) -> Vec<String> {
+        snap.get("/plugins")
+            .and_then(|v| v.get("plugins"))
+            .and_then(Value::as_array)
+            .map(|ps| {
+                ps.iter()
+                    .filter_map(|p| p.get("name").and_then(Value::as_str).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Widget for PluginsWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta {
+            min_w: 20,
+            min_h: 3,
+        }
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        one_route("/plugins")
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let Some(ps) = snap
+            .get("/plugins")
+            .and_then(|v| v.get("plugins"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        ps.iter()
+            .map(|p| {
+                let name = sstr(p, "name");
+                let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                let selected = self.sel.as_deref() == Some(name.as_str());
+                Row {
+                    key: name.clone(),
+                    cells: vec![
+                        Cell::text(if selected {
+                            format!("▸ {name}")
+                        } else {
+                            format!("  {name}")
+                        })
+                        .toned(if selected {
+                            Tone::Ok
+                        } else {
+                            Tone::Text
+                        }),
+                        Cell::text(sstr(p, "kind")).toned(Tone::Muted),
+                        Cell::text(if enabled { "on" } else { "off" }).toned(if enabled {
+                            Tone::Ok
+                        } else {
+                            Tone::Muted
+                        }),
+                    ],
+                }
+            })
+            .collect()
+    }
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let names = self.names(snap);
+        if names.is_empty() {
+            return KeyOutcome::Ignored;
+        }
+        let cur = self
+            .sel
+            .as_deref()
+            .and_then(|s| names.iter().position(|n| n == s))
+            .unwrap_or(0);
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.sel = Some(names[(cur + 1).min(names.len() - 1)].clone());
+                KeyOutcome::Consumed
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.sel = Some(names[cur.saturating_sub(1)].clone());
+                KeyOutcome::Consumed
+            }
+            KeyCode::Enter | KeyCode::Char('e') => KeyOutcome::Effect(vec![Request::EditPlugin {
+                name: names[cur].clone(),
+            }]),
+            _ => {
+                if self.sel.is_none() {
+                    self.sel = Some(names[cur].clone());
+                }
+                KeyOutcome::Ignored
+            }
+        }
+    }
+}
+
 /// An empty placeholder — what a fresh split/add drops in until the picker
 /// fills it (internal kind, not in the catalog).
 pub struct EmptyWidget;
@@ -658,6 +767,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         "runs" => Some(Box::new(RunsWidget)),
         "alerts" => Some(Box::new(AlertsWidget)),
         "records" => Some(Box::new(RecordsWidget::new(config))),
+        "plugins" => Some(Box::new(PluginsWidget::new())),
         "empty" => Some(Box::new(EmptyWidget)),
         _ => None,
     }
@@ -665,7 +775,9 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
 
 /// The built-in widget kinds, for the `Ctrl-w n` picker.
 pub fn catalog() -> &'static [&'static str] {
-    &["account", "bots", "brokers", "flow", "runs", "alerts"]
+    &[
+        "account", "bots", "brokers", "flow", "runs", "alerts", "plugins",
+    ]
 }
 
 #[cfg(test)]
