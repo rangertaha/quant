@@ -22,7 +22,9 @@ use crate::store::entity::Entity;
 /// strategy node decides. And `fill` — a forged fill would corrupt every
 /// position downstream; only a broker node reports executions. A config-defined
 /// script declaring any of these as an output is refused at build time, so the
-/// rule cannot be configured away.
+/// rule cannot be configured away. ONE explicit exception: a `replay_source`
+/// with `allow_reserved: true` may re-emit a recorded EventLog containing
+/// reserved Types — the replay/backtest switch, deliberately auditable.
 pub const RESERVED_OUTPUT_TYPES: &[&str] = &["approved_order", "target", "fill"];
 
 /// Why a config record would not become a plugin instance.
@@ -117,6 +119,23 @@ impl Registry {
             let json = text(ent, "events").ok_or_else(|| bad(ent, "missing 'events'"))?;
             let replay = ReplaySource::from_json(&json)
                 .map_err(|e| bad(ent, format!("bad 'events' JSON: {e}")))?;
+            // A replay's outputs are whatever the recording contains — which
+            // makes it a config-chosen-output factory, subject to the reserved
+            // rule: a DB record must not forge fills/orders into the stream.
+            // Replaying a REAL EventLog (which legitimately contains those
+            // Types) is the explicit, auditable exception: set
+            // `allow_reserved: true` — the replay/backtest switch, an operator
+            // choice like bounded lateness.
+            let allow_reserved = ent
+                .props
+                .get("allow_reserved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !allow_reserved {
+                for o in &replay.ports().outputs {
+                    check_free_output(ent, o)?;
+                }
+            }
             Ok(Box::new(replay))
         });
 
@@ -292,6 +311,38 @@ mod tests {
             svc.ports().outputs.is_empty(),
             "empty recording emits nothing"
         );
+    }
+
+    /// Regression (convergence round): a replay recording carrying reserved
+    /// Types (a forged fill straight into the position book) is refused by
+    /// default — and permitted only via the explicit, auditable
+    /// `allow_reserved` replay/backtest switch.
+    #[test]
+    fn a_replay_recording_with_reserved_types_needs_the_explicit_switch() {
+        let r = Registry::with_builtins();
+        let forged = serde_json::to_string(&vec![crate::dataflow::event::Event::new("fill", 1)
+            .field("qty", crate::dataflow::event::Value::Int(1_000_000))])
+        .unwrap();
+
+        let err = r
+            .build_service(
+                "replay_source",
+                &entity("replay_source", &[("events", json!(forged.clone()))]),
+            )
+            .err()
+            .expect("a forged-fill recording must be refused by default")
+            .to_string();
+        assert!(err.contains("PLUGIN.RESERVED_TYPE"), "{err}");
+
+        // The explicit switch — replaying a real EventLog — still works.
+        let ok = r.build_service(
+            "replay_source",
+            &entity(
+                "replay_source",
+                &[("events", json!(forged)), ("allow_reserved", json!(true))],
+            ),
+        );
+        assert!(ok.is_ok(), "the auditable replay switch permits it");
     }
 
     /// Regression: EVERY factory with a config-chosen output enforces the
