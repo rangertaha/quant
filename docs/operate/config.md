@@ -254,7 +254,14 @@ backend = "local"              # or "s3" (feature `aws`) / "gcs" (feature `gcp`)
 # prefix = "quant/"
 
 [observability]
-# log_level = "quant=debug,info"   # else QUANT_LOG, else the built-in default
+# log_level = "quant=debug,info"   # a full directive, or a bare level ("debug",
+#                                  # scoped to quant=). Precedence:
+#                                  # --log-level > this > QUANT_LOG > quant=info
+# log_file  = ""                   # central log file; default
+#                                  # <data_dir>/logs/quant.log, "" disables.
+#                                  # The file carries timestamps + targets (the
+#                                  # terminal stays terse) — read it to
+#                                  # troubleshoot after the fact.
 metrics   = false                  # enable the engine metrics counters
 
 # [influxdb] — telemetry export (optional; off by default)

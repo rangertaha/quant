@@ -188,11 +188,18 @@ fn default_routing_policy() -> String {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ObservabilityConfig {
-    /// A `tracing_subscriber::EnvFilter` directive, e.g. `"quant=debug,info"`.
-    /// `None` falls back to `QUANT_LOG`, then the default.
+    /// A `tracing_subscriber::EnvFilter` directive, e.g. `"quant=debug,info"`,
+    /// or a bare level (`"debug"`, expanded to `quant=debug`). `None` falls back
+    /// to `QUANT_LOG`, then the default. The `--log-level` CLI flag wins over
+    /// all of them.
     pub log_level: Option<String>,
     /// Enable the engine metrics counters.
     pub metrics: bool,
+    /// Central log file. Every command and the server append here — one place to
+    /// read when troubleshooting, with timestamps and targets that the terminal
+    /// output omits. `None` uses `<data_dir>/logs/quant.log`; set
+    /// `log_file = ""` to disable file logging entirely.
+    pub log_file: Option<String>,
 }
 
 /// Alert routing, off by default. When `enabled`, the supervisor pushes gate

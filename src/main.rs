@@ -81,6 +81,16 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
+    /// Log level: a bare level (trace|debug|info|warn|error) or a full filter
+    /// directive (quant=debug,tower=warn). Wins over [observability].log_level
+    /// and $QUANT_LOG.
+    #[arg(long, global = true, value_name = "LEVEL")]
+    log_level: Option<String>,
+
+    /// Central log file [default: <data_dir>/logs/quant.log]. Use "" to disable.
+    #[arg(long, global = true, value_name = "FILE")]
+    log_file: Option<String>,
+
     /// Shell completions
     #[arg(long, value_enum, value_name = "SHELL")]
     completions: Option<clap_complete::Shell>,
@@ -513,18 +523,59 @@ async fn main() {
         }
     };
 
-    // Precedence: [observability].log_level > QUANT_LOG env > the built-in default.
-    let filter = obs
-        .log_level
-        .as_deref()
-        .and_then(|s| tracing_subscriber::EnvFilter::try_new(s).ok())
-        .or_else(|| tracing_subscriber::EnvFilter::try_from_env("QUANT_LOG").ok())
-        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("quant=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .without_time()
-        .init();
+    // Level precedence: --log-level > [observability].log_level > QUANT_LOG >
+    // the built-in default. A bare level is expanded to `quant=<level>` so it
+    // does not switch on every dependency's logging.
+    let directive =
+        quant::observability::resolve_filter(cli.log_level.as_deref(), obs.log_level.as_deref());
+    let make_filter = || {
+        tracing_subscriber::EnvFilter::try_new(&directive)
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("quant=info"))
+    };
+
+    // The central log file: --log-file > [observability].log_file >
+    // <data_dir>/logs/quant.log. An explicit "" disables it. The terminal layer
+    // stays terse (no timestamp/target — it is read live); the FILE layer
+    // carries timestamps, levels, and targets, because it is what someone reads
+    // afterwards to troubleshoot.
+    let log_file_setting = cli
+        .log_file
+        .clone()
+        .or_else(|| obs.log_file.clone())
+        .unwrap_or_else(|| {
+            quant::observability::default_log_file(cli.data_dir.clone())
+                .to_string_lossy()
+                .into_owned()
+        });
+    let log_file = if log_file_setting.is_empty() {
+        None
+    } else {
+        quant::observability::open_log_file(std::path::Path::new(&log_file_setting))
+    };
+
+    {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        use tracing_subscriber::Layer as _;
+        let terminal = tracing_subscriber::fmt::layer()
+            .with_target(false)
+            .without_time()
+            .with_filter(make_filter());
+        let file_layer = log_file.map(|f| {
+            tracing_subscriber::fmt::layer()
+                .with_writer(f)
+                .with_ansi(false)
+                .with_target(true)
+                .with_filter(make_filter())
+        });
+        tracing_subscriber::registry()
+            .with(terminal)
+            .with(file_layer)
+            .init();
+    }
+    if !log_file_setting.is_empty() {
+        tracing::debug!(file = %log_file_setting, filter = %directive, "logging initialized");
+    }
 
     if obs.metrics {
         quant::observability::set_enabled(true);

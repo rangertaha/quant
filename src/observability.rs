@@ -26,9 +26,81 @@
 //! `disconnects{reason="stalled"}` rising, or `items` flatlining, is the signal
 //! that the engine is deciding on a frozen price.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Where the central log file lives by default: `<data_dir>/logs/quant.log`.
+/// One file for every command and the server, so troubleshooting means reading
+/// one place rather than reconstructing what each process printed to its own
+/// terminal.
+pub fn default_log_file(data_dir: Option<PathBuf>) -> PathBuf {
+    crate::paths::data_dir(data_dir)
+        .join("logs")
+        .join("quant.log")
+}
+
+/// Resolve the tracing filter from the layered sources, highest priority first:
+/// an explicit `--log-level` (or `-v`), then `[observability].log_level` from
+/// the config file, then the `QUANT_LOG` environment variable, then the default.
+///
+/// Accepts either a bare level (`debug`) — expanded to `quant=debug` so a bare
+/// level does not turn on every dependency's logging — or a full
+/// `EnvFilter` directive (`quant=debug,tower_http=warn`) for fine control.
+pub fn resolve_filter(cli: Option<&str>, config: Option<&str>) -> String {
+    // Filter empties per-source, not after `.or`: an empty `--log-level ""`
+    // means "not set here", so it must fall through to the config value rather
+    // than swallow it.
+    let pick = cli
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| config.filter(|s| !s.trim().is_empty()));
+    if let Some(s) = pick {
+        return expand_bare_level(s);
+    }
+    match std::env::var("QUANT_LOG") {
+        Ok(s) if !s.is_empty() => expand_bare_level(&s),
+        _ => "quant=info".to_string(),
+    }
+}
+
+/// `debug` → `quant=debug`; anything containing `=` or `,` is already a
+/// directive and passes through untouched.
+fn expand_bare_level(s: &str) -> String {
+    let t = s.trim();
+    if t.contains('=') || t.contains(',') {
+        return t.to_string();
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "trace" | "debug" | "info" | "warn" | "error" | "off" => {
+            format!("quant={}", t.to_ascii_lowercase())
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Open the central log file for appending, creating its directory. Returns
+/// `None` (and warns on stderr) when it cannot be opened — logging to the
+/// terminal must never be lost because a log FILE is unavailable.
+pub fn open_log_file(path: &Path) -> Option<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("⚠ log file {}: {e} — file logging disabled", path.display());
+            return None;
+        }
+    }
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("⚠ log file {}: {e} — file logging disabled", path.display());
+            None
+        }
+    }
+}
 
 /// Turn the counters on. Called once from `main` when config enables metrics.
 pub fn set_enabled(on: bool) {
@@ -137,6 +209,43 @@ mod tests {
                 _ => None,
             })
             .sum()
+    }
+
+    /// The log level comes from the layered sources in the documented order,
+    /// and a BARE level is scoped to `quant=` so `--log-level debug` does not
+    /// drown the operator in every dependency's internals.
+    #[test]
+    fn log_filter_precedence_and_bare_level_expansion() {
+        // A bare level is scoped; a full directive passes through untouched.
+        assert_eq!(resolve_filter(Some("debug"), None), "quant=debug");
+        assert_eq!(resolve_filter(Some("DEBUG"), None), "quant=debug");
+        assert_eq!(
+            resolve_filter(Some("quant=trace,tower=warn"), None),
+            "quant=trace,tower=warn"
+        );
+        // CLI wins over config; config wins over the default.
+        assert_eq!(resolve_filter(Some("warn"), Some("error")), "quant=warn");
+        assert_eq!(resolve_filter(None, Some("error")), "quant=error");
+        // An empty CLI/config value is ignored rather than treated as a filter.
+        assert_eq!(resolve_filter(Some(""), Some("warn")), "quant=warn");
+        // A non-level word is left alone (it may be a target directive).
+        assert_eq!(resolve_filter(Some("my_target"), None), "my_target");
+    }
+
+    /// The log file is created (with its directory) and appended to, and an
+    /// unopenable path degrades to no-file rather than losing logging.
+    #[test]
+    fn log_file_opens_creating_its_directory_and_degrades_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/deeper/quant.log");
+        assert!(open_log_file(&path).is_some(), "creates the directory");
+        assert!(path.exists());
+        // Appending twice keeps one file (no truncation between processes).
+        assert!(open_log_file(&path).is_some());
+        // A path whose parent cannot be created (a FILE in the way) is refused.
+        let blocker = dir.path().join("afile");
+        std::fs::write(&blocker, b"x").unwrap();
+        assert!(open_log_file(&blocker.join("nope.log")).is_none());
     }
 
     /// The Prometheus recorder installs and its handle renders the text format.
