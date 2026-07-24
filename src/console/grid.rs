@@ -515,6 +515,39 @@ impl Grid {
         self.searching || self.prompt.is_some()
     }
 
+    /// Move the cursor to the data row under a content-relative click `dy`.
+    /// Returns whether the cursor moved. No-op in edit mode (whose rows are the
+    /// config editor, not data) or on the header/search line.
+    pub fn click_row(&mut self, dy: u16, columns: &[Column], rows: &[GridRow]) -> bool {
+        if self.mode == Mode::Edit {
+            return false;
+        }
+        let vis = self.filtered(columns, rows);
+        if vis.is_empty() {
+            return false;
+        }
+        // Rendered layout: [search line?] header, then data rows from `top`.
+        let hdr = if self.searching || !self.query.is_empty() {
+            2
+        } else {
+            1
+        };
+        let dy = dy as usize;
+        if dy < hdr {
+            return false;
+        }
+        let body_h = (self.area_h as usize).saturating_sub(1).max(1);
+        let cursor = self.cursor.min(vis.len() - 1);
+        let top = window_start(cursor, body_h, vis.len());
+        let target = (top + (dy - hdr)).min(vis.len() - 1);
+        if target != self.cursor {
+            self.cursor = target;
+            true
+        } else {
+            false
+        }
+    }
+
     /// The key of the row the cursor is on, given the current data — the stable
     /// selection identity a host can act on (e.g. the records widget's CRUD).
     pub fn selected_key(&self, columns: &[Column], rows: &[GridRow]) -> Option<String> {
@@ -1542,6 +1575,23 @@ mod tests {
             }
             other => panic!("expected ConfigChanged, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn click_row_maps_content_y_to_a_row() {
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let c = cols(&["name"]);
+        let r = rows(&[("a", &["A"]), ("b", &["B"]), ("c", &["C"])]);
+        // Layout: dy 0 = header, dy 1 = row a, dy 2 = row b, dy 3 = row c.
+        assert!(!g.click_row(0, &c, &r), "header click is a no-op");
+        assert!(g.click_row(3, &c, &r), "third data row");
+        assert_eq!(g.selected_key(&c, &r).as_deref(), Some("c"));
+        assert!(g.click_row(1, &c, &r), "back to the first data row");
+        assert_eq!(g.selected_key(&c, &r).as_deref(), Some("a"));
+        // A click past the last row clamps to the last.
+        assert!(g.click_row(9, &c, &r));
+        assert_eq!(g.selected_key(&c, &r).as_deref(), Some("c"));
     }
 
     #[test]

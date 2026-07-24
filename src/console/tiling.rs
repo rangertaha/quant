@@ -79,6 +79,11 @@ fn ref_options(snap: &Snapshot, target: &str) -> Vec<(String, String)> {
     opts
 }
 
+/// Does the rect contain the cell at `(col, row)`?
+fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
+    col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
+}
+
 /// Map an alert severity (`low`/`mid`/`high`/`critical`) to a status tone.
 fn alert_severity(sev: &str) -> Severity {
     match sev.to_ascii_lowercase().as_str() {
@@ -522,6 +527,8 @@ pub struct App {
     layout_path: PathBuf,
     /// Clickable root-tab hitboxes from the last render: `(x0, x1, y, index)`.
     tab_hits: Vec<(u16, u16, u16, usize)>,
+    /// Clickable leaf hitboxes (box + content area + id) from the last render.
+    leaf_hits: Vec<super::render::LeafHit>,
     /// Alerts this console has fired from grid rules, newest first (bounded).
     /// Mirrored into the snapshot as `/console/alerts` for the Notices widget.
     alert_log: std::collections::VecDeque<serde_json::Value>,
@@ -559,6 +566,7 @@ impl App {
             scripts: super::script::Registry::empty(),
             layout_path: layout_path(None),
             tab_hits: Vec::new(),
+            leaf_hits: Vec::new(),
             alert_log: std::collections::VecDeque::new(),
             alert_seq: 0,
         }
@@ -883,9 +891,10 @@ impl App {
         }
     }
 
-    /// A left-click at `(col, row)`. A click on the root tab strip selects that
-    /// tab; other clicks are ignored (widget-level clicks are a later step).
+    /// A left-click at `(col, row)`: a root tab selects it; a click on a leaf
+    /// focuses that pane and, inside its content, moves the widget's cursor.
     pub fn handle_mouse(&mut self, col: u16, row: u16) {
+        // 1. The root tab strip.
         if let Some(&(.., idx)) = self
             .tab_hits
             .iter()
@@ -897,6 +906,29 @@ impl App {
                     self.dirty = true;
                 }
             }
+            return;
+        }
+        // 2. A leaf: focus the pane; a content click also reaches the widget.
+        let Some(hit) = self
+            .leaf_hits
+            .iter()
+            .copied()
+            .find(|h| rect_contains(h.outer, col, row))
+        else {
+            return;
+        };
+        if self.tree.focus_leaf(hit.id) {
+            self.dirty = true;
+        }
+        if rect_contains(hit.inner, col, row) {
+            self.sync_store();
+            let (dx, dy) = (col - hit.inner.x, row - hit.inner.y);
+            let outcome = self
+                .store
+                .get_mut(&hit.id)
+                .map(|w| w.on_click(dx, dy, &self.snapshot));
+            self.apply_widget_effects(hit.id, outcome);
+            self.dirty = true;
         }
     }
 
@@ -920,9 +952,14 @@ impl App {
             .store
             .get_mut(&id)
             .map(|w| w.on_key(chord, &self.snapshot));
+        self.apply_widget_effects(id, outcome);
+    }
+
+    /// Apply a widget's requested effects: a `SetConfig` writes the leaf `id`'s
+    /// config; everything else routes through `dispatch_request`.
+    fn apply_widget_effects(&mut self, id: u64, outcome: Option<super::widget::KeyOutcome>) {
         if let Some(super::widget::KeyOutcome::Effect(reqs)) = outcome {
             for req in reqs {
-                // A config change targets the focused leaf we just routed to.
                 if let super::widget::Request::SetConfig { config } = req {
                     self.set_leaf_config(id, &config);
                 } else {
@@ -1293,15 +1330,14 @@ impl App {
             }
         }
 
-        render_tree(
-            f,
-            body,
-            &self.tree,
-            true,
+        self.leaf_hits.clear();
+        let mut cx = super::render::Ctx::new(
             &self.theme,
             &self.snapshot,
             &mut self.store,
+            &mut self.leaf_hits,
         );
+        render_tree(f, body, &self.tree, true, &mut cx);
 
         // Bottom line, by priority: the `:` command line; a non-normal key mode
         // (resize etc.); a building key sequence (which-key); an error/warning
@@ -2257,6 +2293,33 @@ mod tests {
         assert!(
             kinds.contains(&target.to_string()),
             "placed runs: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_a_pane_focuses_it() {
+        // A cols split of two leaves; click the second pane → focus moves to it.
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![Tile::leaf("bots"), Tile::leaf("runs")],
+            )],
+        );
+        let mut app = App::new(tree);
+        let _ = frame(&mut app, 100, 12); // render populates leaf_hits
+        let first = app.tree.focused_leaf().map(Tile::id);
+        // The rightmost leaf box is the second column.
+        let hit = *app
+            .leaf_hits
+            .iter()
+            .max_by_key(|h| h.outer.x)
+            .expect("two leaf hitboxes");
+        app.handle_mouse(hit.outer.x + 2, hit.outer.y + 2);
+        assert_ne!(
+            app.tree.focused_leaf().map(Tile::id),
+            first,
+            "focus moved to the clicked pane"
         );
     }
 

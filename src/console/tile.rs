@@ -225,6 +225,25 @@ impl Tile {
         }
     }
 
+    /// Make the leaf with `id` the focused leaf, setting every container's
+    /// `focused` index along the path to it. Returns whether it was found.
+    pub fn focus_leaf(&mut self, id: u64) -> bool {
+        match self {
+            Tile::Leaf { id: lid, .. } => *lid == id,
+            Tile::Split {
+                children, focused, ..
+            } => {
+                for (i, child) in children.iter_mut().enumerate() {
+                    if child.focus_leaf(id) {
+                        *focused = i;
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
     /// The path of child indices from here to the focused leaf.
     pub fn focus_path(&self) -> Vec<usize> {
         let mut path = Vec::new();

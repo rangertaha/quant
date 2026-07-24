@@ -21,23 +21,49 @@ use super::widget::{self, Align, Cell, DataMode, Row, Snapshot, Store, Tone};
 const MIN_W: u16 = 8;
 const MIN_H: u16 = 3;
 
+/// A rendered leaf's click target: its outer box (focus) and inner content area
+/// (widget clicks), plus the leaf id. Collected each frame for mouse hit-tests.
+#[derive(Clone, Copy)]
+pub(crate) struct LeafHit {
+    pub outer: Rect,
+    pub inner: Rect,
+    pub id: u64,
+}
+
+/// The render walk's shared inputs — theme + data (read) and the widget store +
+/// click-hitbox sink (written) — bundled so the recursive fns stay small.
+pub(crate) struct Ctx<'a> {
+    theme: &'a Theme,
+    snap: &'a Snapshot,
+    store: &'a mut Store,
+    hits: &'a mut Vec<LeafHit>,
+}
+
+impl<'a> Ctx<'a> {
+    pub(crate) fn new(
+        theme: &'a Theme,
+        snap: &'a Snapshot,
+        store: &'a mut Store,
+        hits: &'a mut Vec<LeafHit>,
+    ) -> Ctx<'a> {
+        Ctx {
+            theme,
+            snap,
+            store,
+            hits,
+        }
+    }
+}
+
 /// Render `tile` into `area`. `on_focus` = this node is on the root→leaf focus
 /// path (so a leaf with `on_focus` is THE focused leaf).
-pub fn render_tree(
-    f: &mut Frame,
-    area: Rect,
-    tile: &Tile,
-    on_focus: bool,
-    theme: &Theme,
-    snap: &Snapshot,
-    store: &mut Store,
-) {
+pub fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut Ctx) {
     if area.width < MIN_W || area.height < MIN_H {
-        f.render_widget(Paragraph::new("▢").style(theme.muted()), area);
+        f.render_widget(Paragraph::new("▢").style(cx.theme.muted()), area);
         return;
     }
     match tile {
-        Tile::Leaf { .. } => render_leaf(f, area, tile, on_focus, theme, snap, store),
+        Tile::Leaf { .. } => render_leaf(f, area, tile, on_focus, cx),
         Tile::Split {
             layout,
             children,
@@ -46,7 +72,7 @@ pub fn render_tree(
             ..
         } => {
             if children.is_empty() {
-                render_splash(f, area, theme);
+                render_splash(f, area, cx.theme);
                 return;
             }
             match layout {
@@ -58,7 +84,7 @@ pub fn render_tree(
                         focused: *focused,
                         on_focus,
                     };
-                    render_axis(f, area, &axis, theme, snap, store);
+                    render_axis(f, area, &axis, cx);
                 }
                 SplitLayout::Tabbed | SplitLayout::Stacked => {
                     let t = Tabbed {
@@ -66,30 +92,23 @@ pub fn render_tree(
                         focused: *focused,
                         on_focus,
                     };
-                    render_tabbed(f, area, &t, theme, snap, store);
+                    render_tabbed(f, area, &t, cx);
                 }
             }
         }
     }
 }
 
-fn render_leaf(
-    f: &mut Frame,
-    area: Rect,
-    tile: &Tile,
-    on_focus: bool,
-    theme: &Theme,
-    snap: &Snapshot,
-    store: &mut Store,
-) {
+fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut Ctx) {
     let Tile::Leaf { id, name, widget } = tile else {
         return;
     };
+    let (theme, snap) = (cx.theme, cx.snap);
     // Ensure a held instance (carries cursor/mode state); build one for a leaf
     // the store hasn't synced yet.
-    if !store.contains_key(id) {
+    if !cx.store.contains_key(id) {
         if let Some(w) = widget::build(&widget.kind, &widget.config) {
-            store.insert(*id, w);
+            cx.store.insert(*id, w);
         }
     }
     // The border label: an explicit leaf name wins; otherwise the widget's
@@ -108,7 +127,8 @@ fn render_leaf(
     };
     // The trading mode of the widget's data drives its border tint: LIVE reads
     // red (money at risk), TESTING amber, paper/other plain.
-    let dmode = store
+    let dmode = cx
+        .store
         .get(id)
         .map(|w| w.data_mode(snap))
         .unwrap_or(DataMode::Other);
@@ -118,7 +138,11 @@ fn render_leaf(
         _ => "",
     };
     // Title carries the data mode tag + the widget's interaction mode.
-    let mode = store.get(id).and_then(|w| w.mode()).map(str::to_uppercase);
+    let mode = cx
+        .store
+        .get(id)
+        .and_then(|w| w.mode())
+        .map(str::to_uppercase);
     let title = match &mode {
         Some(m) => format!(" {label}{dtag} · {m} "),
         None => format!(" {label}{dtag} "),
@@ -157,12 +181,17 @@ fn render_leaf(
         .borders(Borders::ALL)
         .border_style(border_style);
     let inner = block.inner(area);
+    cx.hits.push(LeafHit {
+        outer: area,
+        inner,
+        id: *id,
+    });
     f.render_widget(block, area);
     // Hand the widget its content area (so a scroller can window), then view.
-    if let Some(w) = store.get_mut(id) {
+    if let Some(w) = cx.store.get_mut(id) {
         w.on_area(inner.width, inner.height);
     }
-    match store.get(id) {
+    match cx.store.get(id) {
         Some(w) => {
             let m = w.meta();
             if inner.width < m.min_w || inner.height < m.min_h {
@@ -265,14 +294,7 @@ struct Axis<'a> {
     on_focus: bool,
 }
 
-fn render_axis(
-    f: &mut Frame,
-    area: Rect,
-    axis: &Axis,
-    theme: &Theme,
-    snap: &Snapshot,
-    store: &mut Store,
-) {
+fn render_axis(f: &mut Frame, area: Rect, axis: &Axis, cx: &mut Ctx) {
     let constraints: Vec<Constraint> = axis
         .weights
         .iter()
@@ -284,15 +306,7 @@ fn render_axis(
         Layout::vertical(constraints).split(area)
     };
     for (i, (rect, child)) in rects.iter().zip(axis.children).enumerate() {
-        render_tree(
-            f,
-            *rect,
-            child,
-            axis.on_focus && i == axis.focused,
-            theme,
-            snap,
-            store,
-        );
+        render_tree(f, *rect, child, axis.on_focus && i == axis.focused, cx);
     }
 }
 
@@ -302,14 +316,7 @@ struct Tabbed<'a> {
     on_focus: bool,
 }
 
-fn render_tabbed(
-    f: &mut Frame,
-    area: Rect,
-    t: &Tabbed,
-    theme: &Theme,
-    snap: &Snapshot,
-    store: &mut Store,
-) {
+fn render_tabbed(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
     let (children, focused, on_focus) = (t.children, t.focused, t.on_focus);
     let [strip, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
 
@@ -318,14 +325,18 @@ fn render_tabbed(
         let active = i == focused;
         spans.push(Span::styled(
             format!(" {} ", tab_label(child, i)),
-            if active { theme.focus() } else { theme.muted() },
+            if active {
+                cx.theme.focus()
+            } else {
+                cx.theme.muted()
+            },
         ));
         spans.push(Span::raw(" "));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), strip);
 
     if let Some(child) = children.get(focused) {
-        render_tree(f, body, child, on_focus, theme, snap, store);
+        render_tree(f, body, child, on_focus, cx);
     }
 }
 
@@ -360,7 +371,9 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let snap = Snapshot::default();
         let mut store = Store::new();
-        term.draw(|f| render_tree(f, f.area(), tile, true, &theme, &snap, &mut store))
+        let mut hits = Vec::new();
+        let mut cx = Ctx::new(&theme, &snap, &mut store, &mut hits);
+        term.draw(|f| render_tree(f, f.area(), tile, true, &mut cx))
             .unwrap();
         let buf = term.backend().buffer().clone();
         let mut out = String::new();

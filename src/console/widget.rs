@@ -221,6 +221,11 @@ pub trait Widget {
     fn data_mode(&self, _snap: &Snapshot) -> DataMode {
         DataMode::Other
     }
+    /// A left-click inside the widget's content, at content-relative `(dx, dy)`.
+    /// Default: ignore. Grids move their cursor to the clicked row.
+    fn on_click(&mut self, _dx: u16, _dy: u16, _snap: &Snapshot) -> KeyOutcome {
+        KeyOutcome::Ignored
+    }
 }
 
 /// The system trading mode from the broker state: `Live` if any connected
@@ -422,6 +427,14 @@ impl Widget for BotsWidget {
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
     }
+    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
 }
 
 /// The recent runs — id, kind, symbol, return (formatted `+x.xx%`, colored by
@@ -502,6 +515,14 @@ impl Widget for RunsWidget {
     }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
+    }
+    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
     }
 }
 
@@ -668,6 +689,14 @@ impl Widget for BrokersWidget {
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
     }
+    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
 }
 
 /// Order-flow counters parsed from the Prometheus `/metrics` text.
@@ -807,6 +836,14 @@ impl Widget for AlertsWidget {
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
     }
+    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
+    }
 }
 
 /// Map an alert severity (`low`/`mid`/`high`/`critical`) to a display tone.
@@ -892,6 +929,14 @@ impl Widget for NoticesWidget {
     }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
+    }
+    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
     }
 }
 
@@ -1040,6 +1085,14 @@ impl Widget for RecordsWidget {
     }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
+    }
+    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
     }
     fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
         let (c, r) = self.data(snap);
@@ -1303,6 +1356,14 @@ impl Widget for TableWidget {
     }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
+    }
+    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        if self.grid.click_row(dy, &c, &r) {
+            KeyOutcome::Consumed
+        } else {
+            KeyOutcome::Ignored
+        }
     }
 }
 
