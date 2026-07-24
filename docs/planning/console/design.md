@@ -117,7 +117,7 @@ App                the console: chrome + one active section
 Layouts are one mechanism now — the Tile tree — but the levels never change.
 
 **Grilled-and-decided (2026-07-24):** panels in multi-panel layouts are
-FOCUSABLE (Tab/arrows cycle; the focused panel gets a cursor + contextual
+FOCUSABLE (now via `Ctrl-w` h/j/k/l — tiling.md; the focused widget gets a cursor + contextual
 actions); `view` records may declare the FULL hierarchy — a new Section
 with its own Layout tree of Panels/Components, whole screens as data; the
 push/pop deck is RETIRED (2026-07-27, tiling.md §9) — traversal is tiled

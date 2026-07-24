@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 347" font-family="ui-monospace,Menlo,monospace">
 <rect width="940" height="347" fill="#090E18"/>
 <text x="24" y="36" fill="#D6E1F0" font-size="17" font-weight="bold">02 · Chrome anatomy — every section, same frame (as built)</text>
-<text x="32" y="70" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold"> ◆ quant </tspan><tspan fill="#56AAFF" font-weight="bold"> 1 MONITOR </tspan><tspan fill="#6A7E9E"> 2 SETTINGS  3 TYPES  4 OBJECTS  5 PLUGINS </tspan><tspan fill="#40C884">      PAPER · kill:ok · </tspan><tspan fill="#40C884" font-weight="bold">$10412.50 </tspan></text>
+<text x="32" y="70" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold"> 1 MONITOR </tspan><tspan fill="#6A7E9E"> 2 SETTINGS  3 TYPES  4 OBJECTS  5 PLUGINS  6 EVENTS  7 GRAPH  8 ALERTS </tspan></text>
 <text x="32" y="89" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446">  ▲ MENU: numbered section tabs (digit keys jump) · truth-strip right: mode/kill/equity — never off-screen</tspan></text>
 <text x="32" y="108" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
 <text x="32" y="127" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF">nav rail │ </tspan><tspan fill="#56AAFF" font-weight="bold">pane title = first line, accent when focused (frameless — zero border waste)</tspan></text>
 <text x="32" y="146" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">sections │</tspan></text>
-<text x="32" y="165" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">+ nodes  │ </tspan><tspan fill="#D6E1F0">content: the Section&#x27;s Tile tree of widgets (tiling.md)</tspan></text>
+<text x="32" y="165" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">+ nodes  │ </tspan><tspan fill="#D6E1F0">content: LAYOUT (grid · deck · single pane) of focusable PANELS</tspan></text>
 <text x="32" y="184" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">         │ </tspan><tspan fill="#6A7E9E">focus cycles between panels (decided); focused panel gets cursor + actions</tspan></text>
 <text x="32" y="203" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446">  ▲ single separator rule — accent side = focus</tspan></text>
 <text x="32" y="222" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>

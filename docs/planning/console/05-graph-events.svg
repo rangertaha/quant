@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 442" font-family="ui-monospace,Menlo,monospace">
 <rect width="940" height="442" fill="#090E18"/>
 <text x="24" y="36" fill="#D6E1F0" font-size="17" font-weight="bold">05 · GRAPH + EVENTS (planned sections)</text>
-<text x="32" y="70" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold"> ◆ quant </tspan><tspan fill="#56AAFF" font-weight="bold"> 1 MONITOR </tspan><tspan fill="#6A7E9E"> 2 SETTINGS  3 TYPES  4 OBJECTS  5 PLUGINS </tspan><tspan fill="#40C884">      PAPER · kill:ok · </tspan><tspan fill="#40C884" font-weight="bold">$10412.50 </tspan></text>
+<text x="32" y="70" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold"> 1 MONITOR </tspan><tspan fill="#6A7E9E"> 2 SETTINGS  3 TYPES  4 OBJECTS  5 PLUGINS  6 EVENTS  7 GRAPH  8 ALERTS </tspan></text>
 <text x="32" y="89" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
 <text x="32" y="108" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold">GRAPH — desired state from the store (planned)     </tspan><tspan fill="#56AAFF" font-weight="bold">│ EVENTS — the trust surface (planned)</tspan></text>
 <text x="32" y="127" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">computed like the reconciler: types + feeds edges  </tspan><tspan fill="#6A7E9E">│ Activity | Ops log | Runs</tspan></text>
@@ -17,6 +17,6 @@
 <text x="32" y="317" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">Enter on a node → its OBJECTS record               </tspan><tspan fill="#6A7E9E">│ lazygit pattern: show the real commands</tspan></text>
 <text x="32" y="336" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">live per-node throughput needs </tspan><tspan fill="#F0B446">GET /graph</tspan><tspan fill="#6A7E9E">          │ SSE nudges (&#x27;alerts&#x27;, {run}) → refetch</tspan></text>
 <text x="32" y="355" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
-<text x="32" y="374" font-size="12.5" xml:space="preserve"><tspan fill="#40C884"> ✓ refreshed</tspan><tspan fill="#6A7E9E">                                                                      MONITOR · ▸ live </tspan></text>
+<text x="32" y="374" font-size="12.5" xml:space="preserve"><tspan fill="#40C884"> ✓ refreshed</tspan><tspan fill="#6A7E9E">                                  </tspan><tspan fill="#40C884">PAPER · kill:ok · $10412.50</tspan><tspan fill="#6A7E9E"> · MONITOR · ▸ live </tspan></text>
 <text x="32" y="393" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E"> ⌕ : search · 1-9 menu</tspan><tspan fill="#6A7E9E">                                             n new · d delete · r relations · ? help </tspan></text>
 </svg>
