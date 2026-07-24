@@ -230,7 +230,13 @@ engine up *beside* the working system and migrate stages inward, money last.
   the safety rule holds by Ports, by edge type-checks, AND by the registry.
   Real fill feedback (broker → fill → position) arrives with stage D.
 - **D — Egress + Brokers**, gated — signs but does not send (the existing
-  Polymarket posture), operator-armed.
+  Polymarket posture), operator-armed. **Paper half DONE**: the `PaperBroker`
+  node fills at the order price and the runtime's **fill re-entry** closes the
+  loop without graph cycles (fills return as external inputs, cascade-capped
+  against echo storms); the `RiskGate`'s position now comes from real fills,
+  with in-flight (`outstanding`) tracking so orders never stack; `fill` is a
+  reserved Type. Remaining: the real venue broker as a gated *service* node
+  (reuses the signed-but-never-sent Polymarket posture) — operator-armed, last.
 - **E — Cut over** and retire the old spine.
 
 Each stage lands green; the money path is last and stays gated.
