@@ -1,15 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 520" font-family="ui-monospace,Menlo,monospace">
 <rect width="920" height="520" fill="#090E18"/>
 <text x="24" y="34" fill="#D6E1F0" font-size="17" font-weight="bold">02 · Screen anatomy — the same chrome on every place</text>
-<rect x="40" y="60" width="840" height="400" rx="8" fill="#0D1524" stroke="#263A5C"/>
-<rect x="40" y="60" width="840" height="34" rx="8" fill="#101A2C" stroke="#263A5C"/>
+<rect x="40" y="60" width="840" height="400" fill="#0D1524" stroke="#263A5C"/>
+<rect x="40" y="60" width="840" height="34" fill="#101A2C" stroke="#263A5C"/>
 <text x="56" y="82" fill="#56AAFF" font-size="13" font-weight="bold" text-anchor="start">◆ quant</text>
 <text x="130" y="82" fill="#56AAFF" font-size="12" font-weight="bold" text-anchor="start">1 MONITOR</text>
 <text x="210" y="82" fill="#6A7E9E" font-size="12" text-anchor="start">2 OBJECTS  3 SCHEMA  4 GRAPH  5 PLUGINS  6 EVENTS  7 ADMIN</text>
 <text x="700" y="82" fill="#40C884" font-size="12" text-anchor="start">PAPER · kill:ok · $10,412</text>
-<rect x="56" y="108" width="240" height="250" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<rect x="56" y="108" width="240" height="250" fill="#0D1524" stroke="#263A5C"/>
 <text x="70" y="130" fill="#6A7E9E" font-size="11" text-anchor="start">nav / master</text>
-<rect x="308" y="108" width="556" height="250" rx="6" fill="#0D1524" stroke="#56AAFF"/>
+<rect x="308" y="108" width="556" height="250" fill="#0D1524" stroke="#56AAFF"/>
 <text x="322" y="130" fill="#56AAFF" font-size="11" text-anchor="start">detail (focus = accent border)</text>
 <text x="322" y="156" fill="#D6E1F0" font-size="12" text-anchor="start">master–detail: selection IS navigation;</text>
 <text x="322" y="176" fill="#D6E1F0" font-size="12" text-anchor="start">the right pane always shows the selection</text>
@@ -18,7 +18,7 @@
 <text x="864" y="392" fill="#6A7E9E" font-size="11" text-anchor="end">crumbs — Esc walks back</text>
 <text x="56" y="414" fill="#6A7E9E" font-size="12" text-anchor="start">j/k move · Enter open · n new · dd delete · / filter · ? help</text>
 <text x="864" y="414" fill="#6A7E9E" font-size="11" text-anchor="end">hint bar — generated from the keymap</text>
-<rect x="40" y="426" width="840" height="34" rx="8" fill="#101A2C" stroke="#263A5C"/>
+<rect x="40" y="426" width="840" height="34" fill="#101A2C" stroke="#263A5C"/>
 <text x="56" y="448" fill="#40C884" font-size="12" text-anchor="start">✓ saved band1</text>
 <text x="864" y="448" fill="#6A7E9E" font-size="12" text-anchor="end">RECORDS 3/12 · ▸ live</text>
 <text x="40" y="486" fill="#F0B446" font-size="12" text-anchor="start">header truth-strip: mode (PAPER/LIVE), kill-switch, equity — never off-screen; header turns red if tripped/unreachable</text>

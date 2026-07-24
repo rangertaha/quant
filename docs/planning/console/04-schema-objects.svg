@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" font-family="ui-monospace,Menlo,monospace">
 <rect width="920" height="560" fill="#090E18"/>
 <text x="24" y="34" fill="#D6E1F0" font-size="17" font-weight="bold">04 · SCHEMA designer + OBJECTS master–detail (all generated from TypeDef)</text>
-<rect x="40" y="60" width="416" height="420" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<rect x="40" y="60" width="416" height="420" fill="#0D1524" stroke="#263A5C"/>
 <text x="56" y="84" fill="#56AAFF" font-size="13" font-weight="bold" text-anchor="start">3 SCHEMA — type designer</text>
 <text x="56" y="108" fill="#6A7E9E" font-size="11" text-anchor="start">types            PUT /entity/types/{name}</text>
 <text x="56" y="132" fill="#56AAFF" font-size="12" font-weight="bold" text-anchor="start">▸ trader (person)</text>
@@ -18,7 +18,7 @@
 <text x="56" y="364" fill="#F0B446" font-size="12" text-anchor="start">feeds   → sma      Many   ⟳ reshapes the DAG</text>
 <text x="56" y="404" fill="#6A7E9E" font-size="12" text-anchor="start">[ Cancel ]   [  Save  ]</text>
 <text x="56" y="440" fill="#6A7E9E" font-size="11" text-anchor="start">delete-in-use → server 409 ENTITY.IN_USE, shown plainly</text>
-<rect x="472" y="60" width="408" height="420" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<rect x="472" y="60" width="408" height="420" fill="#0D1524" stroke="#263A5C"/>
 <text x="488" y="84" fill="#56AAFF" font-size="13" font-weight="bold" text-anchor="start">2 OBJECTS — browser</text>
 <text x="488" y="108" fill="#6A7E9E" font-size="11" text-anchor="start">records (id-keyed selection)   GET /entity/of/{type}</text>
 <text x="488" y="132" fill="#6A7E9E" font-size="11" text-anchor="start">NAME        ID</text>

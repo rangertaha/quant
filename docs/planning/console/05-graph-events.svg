@@ -1,23 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" font-family="ui-monospace,Menlo,monospace">
 <rect width="920" height="560" fill="#090E18"/>
 <text x="24" y="34" fill="#D6E1F0" font-size="17" font-weight="bold">05 · GRAPH (desired state from the store) + EVENTS (the trust surface)</text>
-<rect x="40" y="60" width="500" height="420" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<rect x="40" y="60" width="500" height="420" fill="#0D1524" stroke="#263A5C"/>
 <text x="56" y="84" fill="#56AAFF" font-size="13" font-weight="bold" text-anchor="start">4 GRAPH — the engine, visible</text>
 <text x="56" y="106" fill="#6A7E9E" font-size="11" text-anchor="start">computed like the reconciler: types + feeds edges</text>
-<rect x="116" y="130" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<rect x="116" y="130" width="130" height="40" fill="#0D1524" stroke="#263A5C"/>
 <text x="181.0" y="150" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">replay-btc</text>
 <text x="181.0" y="163" fill="#6A7E9E" font-size="9" text-anchor="middle">svc</text>
-<rect x="56" y="194" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<rect x="56" y="194" width="130" height="40" fill="#0D1524" stroke="#263A5C"/>
 <text x="121.0" y="214" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">sma-fast</text>
-<rect x="216" y="194" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<rect x="216" y="194" width="130" height="40" fill="#0D1524" stroke="#263A5C"/>
 <text x="281.0" y="214" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">sma-slow</text>
-<rect x="116" y="258" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<rect x="116" y="258" width="130" height="40" fill="#0D1524" stroke="#263A5C"/>
 <text x="181.0" y="278" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">band1</text>
 <text x="181.0" y="291" fill="#6A7E9E" font-size="9" text-anchor="middle">strategy</text>
-<rect x="116" y="322" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<rect x="116" y="322" width="130" height="40" fill="#0D1524" stroke="#263A5C"/>
 <text x="181.0" y="342" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">risk</text>
 <text x="181.0" y="355" fill="#6A7E9E" font-size="9" text-anchor="middle">gate</text>
-<rect x="116" y="386" width="130" height="40" rx="8" fill="#0D1524" stroke="#263A5C"/>
+<rect x="116" y="386" width="130" height="40" fill="#0D1524" stroke="#263A5C"/>
 <text x="181.0" y="406" fill="#D6E1F0" font-size="12" font-weight="bold" text-anchor="middle">paper</text>
 <text x="181.0" y="419" fill="#6A7E9E" font-size="9" text-anchor="middle">broker</text>
 <line x1="181.0" y1="170" x2="121.0" y2="192" stroke="#56AAFF"/>
@@ -40,7 +40,7 @@
 <line x1="181.0" y1="384" x2="185.6" y2="376.3" stroke="#56AAFF"/>
 <text x="56" y="466" fill="#6A7E9E" font-size="11" text-anchor="start">Enter on a node → its OBJECTS record · live per-node</text>
 <text x="56" y="482" fill="#F0B446" font-size="11" text-anchor="start">throughput needs GET /graph (server backlog)</text>
-<rect x="556" y="60" width="324" height="420" rx="6" fill="#0D1524" stroke="#263A5C"/>
+<rect x="556" y="60" width="324" height="420" fill="#0D1524" stroke="#263A5C"/>
 <text x="572" y="84" fill="#56AAFF" font-size="13" font-weight="bold" text-anchor="start">6 EVENTS</text>
 <text x="572" y="106" fill="#6A7E9E" font-size="11" text-anchor="start">Activity | Ops log | Runs</text>
 <line x1="572" y1="116" x2="864" y2="116" stroke="#263A5C"/>

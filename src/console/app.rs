@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use serde_json::Value;
 
@@ -2078,7 +2078,6 @@ fn render_help(app: &App, f: &mut Frame) {
     let block = Block::default()
         .title(" keys — any key closes ")
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
         .border_style(th.border(true));
     let lines: Vec<Line> = Keymap::help_lines().into_iter().map(Line::raw).collect();
     f.render_widget(Paragraph::new(lines).block(block), rect);
