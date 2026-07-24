@@ -78,6 +78,23 @@ impl Client {
         }
     }
 
+    /// Load the first `theme` record's `#RRGGBB` props as palette overrides —
+    /// the LOOK is stored in the database the console edits, like keybindings.
+    pub(crate) async fn theme_overrides(&self) -> Vec<(String, String)> {
+        let Ok(records) = self.list_of("theme").await else {
+            return Vec::new();
+        };
+        records
+            .first()
+            .map(|e| {
+                e.props
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Load `keybinding` records (mode, key, intent) into keymap overrides —
     /// the UI's control surface, stored in the database it edits. Absent type
     /// or store → no overrides, defaults govern.
@@ -157,6 +174,41 @@ impl Client {
 
     pub(crate) async fn get(&self, path: &str) -> Result<Value> {
         self.send(self.req(reqwest::Method::GET, path)).await
+    }
+
+    /// GET a non-JSON body (the Prometheus text exposition on `/metrics`).
+    async fn get_text(&self, path: &str) -> Result<String> {
+        let resp = self
+            .req(reqwest::Method::GET, path)
+            .send()
+            .await
+            .map_err(|e| oops(format!("server unreachable: {e}")))?;
+        if resp.status().is_success() {
+            resp.text().await.map_err(oops)
+        } else {
+            Err(oops(format!("{}", resp.status())))
+        }
+    }
+
+    /// One MONITOR snapshot. Best-effort per panel: a section whose route
+    /// fails comes back empty/None so the rest of the dashboard still renders
+    /// — one broken endpoint must never blank the landing screen.
+    pub(crate) async fn monitor(&self) -> MonitorData {
+        let account = self.get("/account").await.ok();
+        let list = |v: Result<Value>, key: &str| -> Vec<Value> {
+            v.ok()
+                .and_then(|v| v[key].as_array().cloned())
+                .unwrap_or_default()
+        };
+        MonitorData {
+            bots: list(self.get("/bots").await, "bots"),
+            brokers: list(self.get("/brokers").await, "brokers"),
+            // None = metrics disabled (404) — rendered as "metrics off".
+            flow: self.get_text("/metrics").await.ok().map(|t| parse_flow(&t)),
+            runs: list(self.get("/runs").await, "runs"),
+            alerts: list(self.get("/alerts").await, "alerts"),
+            account,
+        }
     }
 
     pub(crate) async fn list_types(&self) -> Result<Vec<TypeDef>> {
@@ -261,6 +313,31 @@ impl Client {
         .await
         .map(|_| ())
     }
+}
+
+// --- the monitor snapshot -----------------------------------------------------
+
+/// Everything the MONITOR landing screen shows, one fetch per tick.
+pub(crate) struct MonitorData {
+    pub(crate) account: Option<Value>,
+    pub(crate) bots: Vec<Value>,
+    pub(crate) brokers: Vec<Value>,
+    /// `None` = /metrics disabled; `Some` = parsed `quant_*` counters.
+    pub(crate) flow: Option<Vec<(String, u64)>>,
+    pub(crate) runs: Vec<Value>,
+    pub(crate) alerts: Vec<Value>,
+}
+
+/// Parse Prometheus text exposition down to the `quant_*` counters —
+/// `name{labels} value` per line, comments skipped.
+pub(crate) fn parse_flow(text: &str) -> Vec<(String, u64)> {
+    text.lines()
+        .filter(|l| l.starts_with("quant_"))
+        .filter_map(|l| {
+            let (name, value) = l.rsplit_once(' ')?;
+            Some((name.to_string(), value.parse::<f64>().ok()? as u64))
+        })
+        .collect()
 }
 
 // --- the schema-driven form ---------------------------------------------------
@@ -756,5 +833,18 @@ mod tests {
             props: BTreeMap::new(),
         };
         assert!(format!("{op:?}").contains("CreateRecord"));
+    }
+
+    /// The Prometheus text parser keeps only quant_* counters, labels intact.
+    #[test]
+    fn parse_flow_reads_prometheus_text() {
+        let text = "# HELP quant_orders_proposed x\n\
+                    quant_orders_proposed 41\n\
+                    quant_orders_rejected{code=\"RISK.MAX\"} 3\n\
+                    other_metric 9\n";
+        let flow = parse_flow(text);
+        assert_eq!(flow.len(), 2);
+        assert_eq!(flow[0], ("quant_orders_proposed".to_string(), 41));
+        assert!(flow[1].0.contains("RISK.MAX"));
     }
 }

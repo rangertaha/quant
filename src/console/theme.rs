@@ -95,6 +95,43 @@ impl Theme {
     }
 }
 
+/// Parse a `#RRGGBB` hex color (as stored in `theme` entity records).
+pub fn parse_hex(s: &str) -> Option<Color> {
+    let hex = s.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let n = u32::from_str_radix(hex, 16).ok()?;
+    Some(Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
+}
+
+impl Theme {
+    /// Overlay database-supplied colors — records of the `theme` entity type
+    /// carry props named like the fields (`bg`, `accent`, …) with `#RRGGBB`
+    /// values. The theme is UI-as-data, like keybindings and views; unknown
+    /// keys and malformed colors are ignored, defaults govern.
+    pub fn with_overrides(mut self, props: &[(String, String)]) -> Self {
+        for (key, value) in props {
+            let Some(color) = parse_hex(value) else {
+                continue;
+            };
+            match key.as_str() {
+                "bg" => self.bg = color,
+                "panel" => self.panel = color,
+                "text" => self.text = color,
+                "muted" => self.muted = color,
+                "accent" => self.accent = color,
+                "ok" => self.ok = color,
+                "warn" => self.warn = color,
+                "danger" => self.danger = color,
+                "border" => self.border = color,
+                _ => {}
+            }
+        }
+        self
+    }
+}
+
 /// Status-line meaning — drives its color, nothing else does.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Severity {
@@ -102,4 +139,24 @@ pub enum Severity {
     Ok,
     Warn,
     Error,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The theme is data: a `theme` record's hex props override the palette;
+    /// junk is ignored and the defaults survive.
+    #[test]
+    fn database_theme_records_override_the_palette() {
+        let t = Theme::dark().with_overrides(&[
+            ("accent".to_string(), "#FF8800".to_string()),
+            ("bg".to_string(), "not-a-color".to_string()),
+            ("mystery".to_string(), "#112233".to_string()),
+        ]);
+        assert_eq!(t.accent, Color::Rgb(0xFF, 0x88, 0x00));
+        assert_eq!(t.bg, Theme::dark().bg, "malformed value ignored");
+        assert_eq!(parse_hex("#0090FF"), Some(Color::Rgb(0, 0x90, 0xFF)));
+        assert_eq!(parse_hex("0090FF"), None);
+    }
 }

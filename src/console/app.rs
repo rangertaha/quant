@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use serde_json::Value;
 
-use super::data::{label_of, Client, Editor, Form, GraphOp, Row, SaveKind};
+use super::data::{label_of, Client, Editor, Form, GraphOp, MonitorData, Row, SaveKind};
 use super::keymap::{Intent, Keymap, Mode};
 use super::theme::{Severity, Theme};
 use quant::server::plugins::{descriptor, registry};
@@ -24,6 +24,8 @@ use quant::store::entity::{Entity, PropType, TypeDef};
 /// One left-tree entry; sections derive from the node kind.
 #[derive(Clone)]
 pub(crate) enum Node {
+    /// The landing dashboard — always first in the tree.
+    Monitor,
     User(String),
     Group(String),
     Type(String),
@@ -34,6 +36,7 @@ pub(crate) enum Node {
 impl Node {
     fn section(&self) -> &'static str {
         match self {
+            Node::Monitor => "MONITOR",
             Node::User(_) | Node::Group(_) => "SETTINGS",
             Node::Type(_) => "TYPES",
             Node::Objects(_) => "OBJECTS",
@@ -42,6 +45,7 @@ impl Node {
     }
     fn label(&self) -> String {
         match self {
+            Node::Monitor => "overview".to_string(),
             Node::User(n) => format!("user {n}"),
             Node::Group(n) => format!("group {n}"),
             Node::Type(n) | Node::Objects(n) | Node::Plugin(n) => n.clone(),
@@ -53,7 +57,7 @@ impl Node {
 pub(crate) fn build_nodes(users: &[String], groups: &[String], types: &[TypeDef]) -> Vec<Node> {
     let mut order: Vec<&TypeDef> = types.iter().collect();
     order.sort_by_key(|t| (t.kind.as_str(), t.name.clone()));
-    let mut nodes = Vec::new();
+    let mut nodes = vec![Node::Monitor];
     nodes.extend(users.iter().cloned().map(Node::User));
     nodes.extend(groups.iter().cloned().map(Node::Group));
     nodes.extend(order.iter().map(|t| Node::Type(t.name.clone())));
@@ -75,6 +79,7 @@ pub(crate) struct EdgeView {
 
 /// The main panel's content — all generated from schema/data.
 pub(crate) enum Pane {
+    Monitor(MonitorData),
     Sheet(Vec<String>),
     Records {
         type_name: String,
@@ -95,8 +100,17 @@ pub(crate) enum Pane {
     Message(String),
 }
 
+/// The header truth-strip: the facts that must never be off-screen.
+pub(crate) struct Truth {
+    pub equity: String,
+    pub kill_ok: bool,
+    /// No live-connected broker anywhere → PAPER.
+    pub paper: bool,
+}
+
 pub(crate) struct App {
     pub client: Client,
+    pub truth: Option<Truth>,
     pub keymap: Keymap,
     pub theme: Theme,
     pub nodes: Vec<Node>,
@@ -164,6 +178,7 @@ impl App {
             return;
         };
         let pane = match &node {
+            Node::Monitor => Ok(self.fetch_monitor()),
             Node::User(name) => self
                 .block(self.client.get(&format!("/users/{name}")))
                 .map(|v| Pane::Sheet(detail_sheet(&format!("user {name}"), &v))),
@@ -208,6 +223,19 @@ impl App {
         self.pane = pane.unwrap_or_else(|e| Pane::Message(e.to_string()));
     }
 
+    /// Fetch the dashboard snapshot and refresh the header truth-strip.
+    fn fetch_monitor(&mut self) -> Pane {
+        let data = self.block(self.client.monitor());
+        self.truth = data.account.as_ref().map(|a| Truth {
+            equity: a["equity"].as_str().unwrap_or("?").to_string(),
+            kill_ok: !a["kill_switch"].as_bool().unwrap_or(false),
+            paper: !data.brokers.iter().any(|b| {
+                b["connected"].as_bool().unwrap_or(false) && !b["paper"].as_bool().unwrap_or(true)
+            }),
+        });
+        Pane::Monitor(data)
+    }
+
     /// The dynamic half: re-poll the API on an idle tick so records created by
     /// the watcher, another operator, or the engine itself appear live —
     /// WITHOUT clobbering in-progress interaction (a dirty form, an open
@@ -249,7 +277,8 @@ impl App {
                     *l = list;
                 }
             }
-            // Detail sheets are cheap: re-fetch in place.
+            // The dashboard and detail sheets are cheap: re-fetch in place.
+            Pane::Monitor(_) => self.pane = self.fetch_monitor(),
             Pane::Sheet(_) => self.load_pane(),
             _ => {}
         }
@@ -415,6 +444,8 @@ impl App {
         self.nodes = build_nodes(&users, &groups, &self.types);
         self.sel = self.sel.min(self.nodes.len().saturating_sub(1));
         self.keymap.overrides = self.block(self.client.keybinding_overrides());
+        let theme_props = self.block(self.client.theme_overrides());
+        self.theme = Theme::dark().with_overrides(&theme_props);
         self.load_pane();
     }
 
@@ -720,6 +751,332 @@ impl App {
     }
 }
 
+// --- the table scheme -----------------------------------------------------------
+//
+// Compact single-line rows in content-fit columns — the trading-platform
+// idiom with zero wasted padding: each column is exactly as wide as its
+// longest cell (label included), single-space gutters. A table is DESCRIBED
+// (columns + rows), not hand-drawn; this is the layout scheme `view` records
+// will later express as data, with this renderer as its interpreter.
+
+type Cell = (String, ratatui::style::Style);
+
+/// A column spec: header label + right-align (for numerics).
+pub(crate) struct Col {
+    pub label: &'static str,
+    pub right: bool,
+}
+
+impl Col {
+    const fn new(label: &'static str) -> Self {
+        Col {
+            label,
+            right: false,
+        }
+    }
+    const fn num(label: &'static str) -> Self {
+        Col { label, right: true }
+    }
+}
+
+/// Measure content-fit widths: max of the label and every cell in the column.
+pub(crate) fn fit_widths(cols: &[Col], rows: &[Vec<Cell>]) -> Vec<usize> {
+    cols.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            rows.iter()
+                .map(|r| r.get(i).map_or(0, |(t, _)| t.chars().count()))
+                .chain(std::iter::once(c.label.chars().count()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// Render header + rows as compact lines, columns exactly content-wide.
+fn table<'a>(th: &Theme, cols: &[Col], rows: Vec<Vec<Cell>>) -> Vec<Line<'a>> {
+    let widths = fit_widths(cols, &rows);
+    let pad = |t: &str, i: usize| {
+        let w = widths[i];
+        if cols[i].right {
+            format!("{t:>w$}")
+        } else {
+            format!("{t:<w$}")
+        }
+    };
+    let mut out = vec![Line::styled(
+        cols.iter()
+            .enumerate()
+            .map(|(i, c)| pad(c.label, i))
+            .collect::<Vec<_>>()
+            .join(" "),
+        th.header(),
+    )];
+    for row in rows {
+        let mut spans = Vec::new();
+        for (i, (text, style)) in row.into_iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled(pad(&text, i), style));
+        }
+        out.push(Line::from(spans));
+    }
+    out
+}
+
+/// The MONITOR dashboard: every section a compact live table, every panel fed
+/// by the route named in the design doc (account/bots/brokers/metrics/runs/alerts).
+fn monitor_lines<'a>(th: &Theme, d: &MonitorData) -> Vec<Line<'a>> {
+    let plain = ratatui::style::Style::default();
+    let sstr = |v: &Value, k: &str| v[k].as_str().unwrap_or("—").to_string();
+    let mut lines = Vec::new();
+
+    // ACCOUNT — one line of the numbers that matter.
+    lines.push(Line::styled("ACCOUNT", th.header()));
+    match &d.account {
+        Some(a) => lines.push(Line::from(vec![
+            Span::styled("equity ", th.muted()),
+            Span::styled(sstr(a, "equity"), th.title()),
+            Span::styled("  allocated ", th.muted()),
+            Span::raw(sstr(a, "allocated")),
+            Span::styled("  exposure ", th.muted()),
+            Span::raw(sstr(a, "exposure")),
+            Span::styled("  kill-switch ", th.muted()),
+            if a["kill_switch"].as_bool().unwrap_or(false) {
+                Span::styled("TRIPPED", th.status(Severity::Error))
+            } else {
+                Span::styled("ok", th.status(Severity::Ok))
+            },
+        ])),
+        None => lines.push(Line::styled("unavailable", th.muted())),
+    }
+
+    // BOTS — the fleet, one row each.
+    const BOTS: &[Col] = &[
+        Col::new("NAME"),
+        Col::new("INSTRUMENT"),
+        Col::new("STATE"),
+        Col::num("SLEEVE"),
+        Col::num("POSITION"),
+        Col::num("TARGET"),
+    ];
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        format!("BOTS ({})", d.bots.len()),
+        th.header(),
+    ));
+    if d.bots.is_empty() {
+        lines.push(Line::styled("(none running)", th.muted()));
+    } else {
+        let rows = d
+            .bots
+            .iter()
+            .map(|b| {
+                let state = sstr(b, "state");
+                let state_style = if state == "RUNNING" {
+                    th.status(Severity::Ok)
+                } else {
+                    th.muted()
+                };
+                vec![
+                    (sstr(b, "name"), plain),
+                    (sstr(b, "instrument"), plain),
+                    (state, state_style),
+                    (sstr(b, "sleeve"), plain),
+                    (sstr(b, "position"), plain),
+                    (
+                        format!("{:.4}", b["last_target"].as_f64().unwrap_or(0.0)),
+                        plain,
+                    ),
+                ]
+            })
+            .collect();
+        lines.extend(table(th, BOTS, rows));
+    }
+
+    // BROKERS — connectivity and readiness at a glance.
+    const BROKERS: &[Col] = &[
+        Col::new("NAME"),
+        Col::new("KIND"),
+        Col::new("LINK"),
+        Col::new("MODE"),
+        Col::new("CREDS"),
+        Col::new("ACTIVE"),
+    ];
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        format!("BROKERS ({})", d.brokers.len()),
+        th.header(),
+    ));
+    if d.brokers.is_empty() {
+        lines.push(Line::styled("(none)", th.muted()));
+    } else {
+        let rows = d
+            .brokers
+            .iter()
+            .map(|b| {
+                let connected = b["connected"].as_bool().unwrap_or(false);
+                let paper = b["paper"].as_bool().unwrap_or(true);
+                let creds = b["credentialsResolved"].as_bool().unwrap_or(false);
+                vec![
+                    (sstr(b, "name"), plain),
+                    (sstr(b, "kind"), th.muted()),
+                    (
+                        if connected {
+                            "● connected".into()
+                        } else {
+                            "○ standby".into()
+                        },
+                        if connected {
+                            th.status(Severity::Ok)
+                        } else {
+                            th.muted()
+                        },
+                    ),
+                    (
+                        if paper { "paper".into() } else { "LIVE".into() },
+                        if paper {
+                            th.muted()
+                        } else {
+                            th.status(Severity::Warn)
+                        },
+                    ),
+                    (
+                        if creds { "ok".into() } else { "—".into() },
+                        if creds {
+                            th.status(Severity::Ok)
+                        } else {
+                            th.muted()
+                        },
+                    ),
+                    (
+                        if b["active"].as_bool().unwrap_or(false) {
+                            "yes".into()
+                        } else {
+                            String::new()
+                        },
+                        plain,
+                    ),
+                ]
+            })
+            .collect();
+        lines.extend(table(th, BROKERS, rows));
+    }
+
+    // ORDER FLOW — the risk gate's counters from /metrics.
+    lines.push(Line::raw(""));
+    lines.push(Line::styled("ORDER FLOW", th.header()));
+    match &d.flow {
+        None => lines.push(Line::styled(
+            "metrics off — enable [observability].metrics",
+            th.muted(),
+        )),
+        Some(flow) => {
+            let total = |needle: &str| -> u64 {
+                flow.iter()
+                    .filter(|(k, _)| k.contains(needle))
+                    .map(|(_, v)| v)
+                    .sum()
+            };
+            let rejected = total("rejected");
+            lines.push(Line::from(vec![
+                Span::styled("proposed ", th.muted()),
+                Span::raw(total("proposed").to_string()),
+                Span::styled(" → approved ", th.muted()),
+                Span::raw(total("approved").to_string()),
+                Span::styled(" → fills ", th.muted()),
+                Span::raw(total("fills").to_string()),
+                Span::styled("  rejected ", th.muted()),
+                Span::styled(
+                    rejected.to_string(),
+                    if rejected > 0 {
+                        th.status(Severity::Error)
+                    } else {
+                        th.status(Severity::Ok)
+                    },
+                ),
+            ]));
+            for (k, v) in flow
+                .iter()
+                .filter(|(k, _)| k.contains("rejected") && k.contains("code="))
+            {
+                let code = k
+                    .split("code=\"")
+                    .nth(1)
+                    .and_then(|r| r.split('"').next())
+                    .unwrap_or(k);
+                lines.push(Line::styled(
+                    format!(" {code} {v}"),
+                    th.status(Severity::Error),
+                ));
+            }
+        }
+    }
+
+    // ACTIVITY — recent runs + armed alerts.
+    const RUNS: &[Col] = &[
+        Col::new("RUN"),
+        Col::new("KIND"),
+        Col::new("SYMBOL"),
+        Col::new("TF"),
+        Col::num("EQUITY"),
+        Col::num("RETURN"),
+    ];
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        format!(
+            "ACTIVITY ({} runs · {} alerts)",
+            d.runs.len(),
+            d.alerts.len()
+        ),
+        th.header(),
+    ));
+    if d.runs.is_empty() {
+        lines.push(Line::styled("(no runs yet)", th.muted()));
+    } else {
+        let rows = d
+            .runs
+            .iter()
+            .take(8)
+            .map(|r| {
+                let ret = r["total_return"].as_f64().unwrap_or(0.0);
+                vec![
+                    (sstr(r, "id"), plain),
+                    (sstr(r, "kind"), th.muted()),
+                    (sstr(r, "symbol"), plain),
+                    (sstr(r, "timeframe"), th.muted()),
+                    (
+                        format!("{:.2}", r["ending_equity"].as_f64().unwrap_or(0.0)),
+                        plain,
+                    ),
+                    (
+                        format!("{:+.2}%", ret * 100.0),
+                        if ret >= 0.0 {
+                            th.status(Severity::Ok)
+                        } else {
+                            th.status(Severity::Error)
+                        },
+                    ),
+                ]
+            })
+            .collect();
+        lines.extend(table(th, RUNS, rows));
+    }
+    for a in &d.alerts {
+        lines.push(Line::styled(
+            format!(
+                "alert: {} {} {}",
+                sstr(a, "symbol"),
+                sstr(a, "op"),
+                a["price"].as_f64().unwrap_or(0.0)
+            ),
+            th.status(Severity::Warn),
+        ));
+    }
+    lines
+}
+
 // --- pure view helpers ----------------------------------------------------------
 
 pub(crate) fn apply_filter(list: &[(String, String)], filter: &str) -> Vec<(String, String)> {
@@ -860,6 +1217,7 @@ pub(crate) fn render(app: &App, f: &mut Frame) {
             Mode::Sheet => "SHEET",
         };
         match &app.pane {
+            Pane::Monitor(_) => "MONITOR ".to_string(),
             Pane::Records {
                 list, sel, filter, ..
             } => {
@@ -899,7 +1257,7 @@ fn render_header(app: &App, f: &mut Frame, area: Rect) {
     ];
     if area.width >= 48 {
         let active = app.nodes.get(app.sel).map(Node::section).unwrap_or("");
-        for section in ["SETTINGS", "TYPES", "OBJECTS", "PLUGINS"] {
+        for section in ["MONITOR", "SETTINGS", "TYPES", "OBJECTS", "PLUGINS"] {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
                 format!(" {section} "),
@@ -912,9 +1270,35 @@ fn render_header(app: &App, f: &mut Frame, area: Rect) {
         }
     }
     f.render_widget(Paragraph::new(Line::from(spans)).style(th.panel()), area);
-    // Right edge: where this console is pointed — always-visible context.
-    let target = app.client.base().to_string();
-    let w = target.chars().count() as u16 + 1;
+    // Right edge: the truth-strip — mode, kill-switch, equity (facts that must
+    // never be off-screen) — falling back to the server target before the
+    // first /account fetch lands.
+    let right_line = match &app.truth {
+        Some(t) => Line::from(vec![
+            Span::styled(
+                if t.paper { "PAPER" } else { "LIVE" },
+                if t.paper {
+                    th.status(Severity::Ok)
+                } else {
+                    th.status(Severity::Warn)
+                },
+            ),
+            Span::styled(" · ", th.muted()),
+            Span::styled(
+                if t.kill_ok { "kill:ok" } else { "KILL TRIPPED" },
+                if t.kill_ok {
+                    th.status(Severity::Ok)
+                } else {
+                    th.status(Severity::Error)
+                },
+            ),
+            Span::styled(" · $", th.muted()),
+            Span::styled(t.equity.clone(), th.title()),
+            Span::raw(" "),
+        ]),
+        None => Line::styled(format!("{} ", app.client.base()), th.muted()),
+    };
+    let w = right_line.width() as u16;
     if area.width > w + 40 {
         let right = Rect {
             x: area.right().saturating_sub(w),
@@ -922,16 +1306,17 @@ fn render_header(app: &App, f: &mut Frame, area: Rect) {
             width: w,
             height: 1,
         };
-        f.render_widget(Paragraph::new(target).style(th.muted()), right);
+        f.render_widget(Paragraph::new(right_line).style(th.panel()), right);
     }
 }
 
 fn render_nav(app: &App, f: &mut Frame, area: Rect) {
     let th = &app.theme;
+    // No frame: just the separator rule on the right edge (accent = tree has
+    // focus). Every other cell is content.
     let block = Block::default()
         .style(th.panel())
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .borders(Borders::RIGHT)
         .border_style(th.border(!app.in_pane));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -964,6 +1349,12 @@ fn render_main(app: &App, f: &mut Frame, area: Rect) {
     let th = &app.theme;
     let title = match &app.pane {
         // Titles carry live context: counts, the filter, unsaved state.
+        Pane::Monitor(d) => format!(
+            "monitor · {} bots · {} brokers · {} runs",
+            d.bots.len(),
+            d.brokers.len(),
+            d.runs.len()
+        ),
         Pane::Records {
             type_name,
             list,
@@ -972,37 +1363,37 @@ fn render_main(app: &App, f: &mut Frame, area: Rect) {
         } => {
             let shown = apply_filter(list, filter).len();
             if shown == list.len() {
-                format!(" objects ▸ {type_name} ({shown}) ")
+                format!("objects ▸ {type_name} ({shown})")
             } else {
-                format!(" objects ▸ {type_name} ({shown}/{}) ", list.len())
+                format!("objects ▸ {type_name} ({shown}/{})", list.len())
             }
         }
         Pane::Form(form) => {
             let dot = if app.dirty { "● " } else { "" };
-            format!(" {dot}{} ", form.title)
+            format!("{dot}{}", form.title)
         }
         Pane::Relations {
             record_label,
             edges,
             ..
         } => {
-            format!(" relations ▸ {record_label} ({} edges) ", edges.len())
+            format!("relations ▸ {record_label} ({} edges)", edges.len())
         }
-        Pane::Sheet(_) => " details ".into(),
-        Pane::Message(_) => " — ".into(),
+        Pane::Sheet(_) => "details".into(),
+        Pane::Message(_) => "—".into(),
     };
-    let block = Block::default()
-        .title(title)
-        .title_style(th.title())
-        .style(th.panel())
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(th.border(app.in_pane));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
+    // Frameless: the title is the pane's first line (accent = focused), and
+    // every remaining cell is content — no border rows/columns spent.
+    f.render_widget(Block::default().style(th.panel()), area);
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y,
+        width: area.width.saturating_sub(1),
+        height: area.height,
+    };
     let mut lines: Vec<Line> = Vec::new();
     match &app.pane {
+        Pane::Monitor(d) => lines = monitor_lines(th, d),
         Pane::Sheet(sheet) => {
             for (i, l) in sheet.iter().enumerate() {
                 lines.push(if i == 0 {
@@ -1147,7 +1538,9 @@ fn render_main(app: &App, f: &mut Frame, area: Rect) {
             }
         }
     }
-    f.render_widget(Paragraph::new(lines), inner);
+    let title_style = if app.in_pane { th.focus() } else { th.title() };
+    lines.insert(0, Line::styled(title, title_style));
+    f.render_widget(Paragraph::new(lines).style(th.panel()), inner);
 }
 
 fn render_help(app: &App, f: &mut Frame) {
@@ -1252,7 +1645,10 @@ mod tests {
                 seen.push(s);
             }
         }
-        assert_eq!(seen, vec!["SETTINGS", "TYPES", "OBJECTS", "PLUGINS"]);
+        assert_eq!(
+            seen,
+            vec!["MONITOR", "SETTINGS", "TYPES", "OBJECTS", "PLUGINS"]
+        );
         assert_eq!(
             nodes.iter().filter(|n| matches!(n, Node::Type(_))).count(),
             2
@@ -1282,6 +1678,7 @@ mod tests {
     fn test_app(pane: Pane, in_pane: bool) -> App {
         App {
             client: Client::resolve(Some("http://127.0.0.1:1")),
+            truth: None,
             keymap: super::super::keymap::Keymap::default(),
             theme: Theme::dark(),
             nodes: build_nodes(&["ada".to_string()], &[], &[def()]),
@@ -1364,5 +1761,78 @@ mod tests {
         app.help = true;
         let frame = draw(&app, 100, 30);
         assert!(frame.contains("⟳"), "{frame}");
+    }
+
+    /// Content-fit columns: exactly as wide as the longest cell, no padding.
+    #[test]
+    fn table_columns_fit_content_exactly() {
+        let cols = [Col::new("NAME"), Col::num("RETURN")];
+        let rows = vec![vec![
+            (
+                "band-strategy-1".to_string(),
+                ratatui::style::Style::default(),
+            ),
+            ("+2.1%".to_string(), ratatui::style::Style::default()),
+        ]];
+        assert_eq!(fit_widths(&cols, &rows), vec![15, 6]);
+        // The header pads to the same widths, single-space gutter.
+        let lines = super::table(&Theme::dark(), &cols, rows);
+        let header: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(header, "NAME            RETURN");
+    }
+
+    /// The MONITOR frame renders every section as compact rows.
+    #[test]
+    fn a_monitor_frame_renders_all_sections() {
+        use serde_json::json;
+        let data = MonitorData {
+            account: Some(json!({
+                "equity": "10412.50", "kill_switch": false,
+                "allocated": "6200.00", "exposure": "3120.00"
+            })),
+            bots: vec![json!({
+                "name": "band1", "instrument": "BTC-USD", "state": "RUNNING",
+                "sleeve": "5000.00", "position": "0.0210", "last_target": 0.021
+            })],
+            brokers: vec![json!({
+                "name": "paper", "kind": "paper", "connected": true,
+                "paper": true, "credentialsResolved": true, "active": true
+            })],
+            flow: Some(vec![
+                ("quant_orders_proposed".into(), 41),
+                ("quant_orders_approved".into(), 38),
+                ("quant_fills".into(), 36),
+                ("quant_orders_rejected{code=\"RISK.MAX\"}".into(), 3),
+            ]),
+            runs: vec![json!({
+                "id": "7f2a", "kind": "live", "symbol": "BTC-USD", "timeframe": "1m",
+                "ending_equity": 10412.5, "total_return": 0.021
+            })],
+            alerts: vec![json!({"symbol": "BTC-USD", "op": "above", "price": 90000.0})],
+        };
+        let mut app = test_app(Pane::Monitor(data), false);
+        app.truth = Some(Truth {
+            equity: "10412.50".into(),
+            kill_ok: true,
+            paper: true,
+        });
+        let frame = draw(&app, 110, 34);
+        for needle in [
+            "ACCOUNT",
+            "kill-switch",
+            "BOTS (1)",
+            "band1",
+            "RUNNING",
+            "BROKERS (1)",
+            "● connected",
+            "ORDER FLOW",
+            "RISK.MAX",
+            "ACTIVITY",
+            "+2.10%",
+            "alert: BTC-USD above 90000",
+            "PAPER · kill:ok · $10412.50",
+        ] {
+            assert!(frame.contains(needle), "missing {needle:?} in:\n{frame}");
+        }
     }
 }
