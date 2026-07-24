@@ -94,6 +94,7 @@ pub const FEED_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// the resilient wrappers already handle — reconnect with backoff.
 async fn with_idle_timeout<T, F, Fut>(
     idle: std::time::Duration,
+    venue: Venue,
     tx: mpsc::Sender<T>,
     stream: F,
 ) -> Result<()>
@@ -121,6 +122,7 @@ where
             }
             got = tokio::time::timeout(idle, inner_rx.recv()) => match got {
                 Ok(Some(item)) => {
+                    crate::observability::feed_item(venue.as_str());
                     if tx.send(item).await.is_err() {
                         return Ok(()); // consumer gone → clean stop
                     }
@@ -140,10 +142,11 @@ where
                     }
                 }
                 Err(_elapsed) => {
+                    crate::observability::feed_disconnect(venue.as_str(), "stalled");
                     return Err(Error::VenueUnavailable(format!(
                         "no data for {}s — treating the socket as half-open",
                         idle.as_secs()
-                    )))
+                    )));
                 }
             },
         }
@@ -175,7 +178,7 @@ pub async fn stream_trades_resilient(venue: Venue, symbol: &Symbol, tx: mpsc::Se
         let started = tokio::time::Instant::now();
         // A silent (half-open) socket fails the idle bound and reconnects,
         // instead of hanging forever with no error.
-        match with_idle_timeout(FEED_IDLE_TIMEOUT, tx.clone(), |itx| {
+        match with_idle_timeout(FEED_IDLE_TIMEOUT, venue, tx.clone(), |itx| {
             stream_trades(venue, symbol, itx)
         })
         .await
@@ -184,8 +187,18 @@ pub async fn stream_trades_resilient(venue: Venue, symbol: &Symbol, tx: mpsc::Se
             // receiver still wants data, reconnect; the loop guard sorts it out.
             // Log it: a venue that accepts the handshake and immediately closes
             // would otherwise reconnect in complete silence.
-            Ok(()) => tracing::info!("{venue} trade stream ended — reconnecting in {backoff}s"),
-            Err(e) => tracing::error!("VENUE.UNAVAILABLE: {e} — reconnecting in {backoff}s"),
+            Ok(()) => {
+                crate::observability::feed_disconnect(venue.as_str(), "closed");
+                tracing::info!("{venue} trade stream ended — reconnecting in {backoff}s");
+            }
+            Err(e) => {
+                // A stall already counted itself as `stalled`; anything else is
+                // a venue-reported failure.
+                if !e.to_string().contains("half-open") {
+                    crate::observability::feed_disconnect(venue.as_str(), "error");
+                }
+                tracing::error!("VENUE.UNAVAILABLE: {e} — reconnecting in {backoff}s");
+            }
         }
         if tx.is_closed() {
             break; // consumer gone → shutting down, stop cleanly
@@ -226,13 +239,21 @@ pub async fn stream_quotes_resilient(venue: Venue, symbol: &Symbol, tx: mpsc::Se
     let mut backoff = 1u64;
     while !tx.is_closed() {
         let started = tokio::time::Instant::now();
-        match with_idle_timeout(FEED_IDLE_TIMEOUT, tx.clone(), |itx| {
+        match with_idle_timeout(FEED_IDLE_TIMEOUT, venue, tx.clone(), |itx| {
             stream_quotes(venue, symbol, itx)
         })
         .await
         {
-            Ok(()) => tracing::info!("{venue} quote stream ended — reconnecting in {backoff}s"),
-            Err(e) => tracing::error!("VENUE.UNAVAILABLE: {e} — reconnecting quotes in {backoff}s"),
+            Ok(()) => {
+                crate::observability::feed_disconnect(venue.as_str(), "closed");
+                tracing::info!("{venue} quote stream ended — reconnecting in {backoff}s");
+            }
+            Err(e) => {
+                if !e.to_string().contains("half-open") {
+                    crate::observability::feed_disconnect(venue.as_str(), "error");
+                }
+                tracing::error!("VENUE.UNAVAILABLE: {e} — reconnecting quotes in {backoff}s");
+            }
         }
         if tx.is_closed() {
             break;
@@ -313,10 +334,15 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<Tick>(4);
         // The true half-open shape: the read loop is alive and still HOLDS its
         // sender (as every adapter does), but nothing ever arrives.
-        let r = with_idle_timeout(std::time::Duration::from_millis(50), tx, |itx| async move {
-            let _held = itx; // keep the channel open, like a live socket
-            std::future::pending::<Result<()>>().await
-        })
+        let r = with_idle_timeout(
+            std::time::Duration::from_millis(50),
+            Venue::Coinbase,
+            tx,
+            |itx| async move {
+                let _held = itx; // keep the channel open, like a live socket
+                std::future::pending::<Result<()>>().await
+            },
+        )
         .await;
         match r {
             Err(Error::VenueUnavailable(m)) => {
@@ -333,10 +359,15 @@ mod tests {
     async fn a_stream_that_drops_its_sender_without_returning_is_bounded() {
         let (tx, _rx) = mpsc::channel::<Tick>(4);
         let started = std::time::Instant::now();
-        let r = with_idle_timeout(std::time::Duration::from_millis(50), tx, |_itx| async {
-            // `_itx` is dropped here — the channel closes immediately.
-            std::future::pending::<Result<()>>().await
-        })
+        let r = with_idle_timeout(
+            std::time::Duration::from_millis(50),
+            Venue::Coinbase,
+            tx,
+            |_itx| async {
+                // `_itx` is dropped here — the channel closes immediately.
+                std::future::pending::<Result<()>>().await
+            },
+        )
         .await;
         assert!(
             r.is_err(),
@@ -355,7 +386,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<Tick>(8);
         let idle = std::time::Duration::from_millis(400);
         let task = tokio::spawn(async move {
-            with_idle_timeout(idle, tx, |itx| async move {
+            with_idle_timeout(idle, Venue::Coinbase, tx, |itx| async move {
                 // Three ticks, each well inside the bound, then a clean end.
                 for i in 1..=3 {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;

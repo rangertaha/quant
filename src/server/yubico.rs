@@ -35,6 +35,14 @@ type HmacSha1 = Hmac<Sha1>;
 /// configured. Any of the load-balanced `apiN.yubico.com` hosts works.
 pub const DEFAULT_VERIFY_URL: &str = "https://api.yubico.com/wsapi/2.0/verify";
 
+/// How long to wait for the validator before giving up. This request stands
+/// between the operator and the SAFETY-CRITICAL actions (flatten, kill switch,
+/// arm-live, secrets, user admin), so it must never hang: an unreachable
+/// validator has to become a prompt 503, not an emergency stop that silently
+/// does nothing. Short enough to retry within an incident, long enough for a
+/// normal round trip to a remote validator.
+const VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A validated Yubico OTP client. Holds the shared API credentials and the
 /// validator URL; `verify` relays a single OTP and returns its verdict.
 #[derive(Clone)]
@@ -68,7 +76,16 @@ impl Yubico {
             client_id: client_id.into(),
             secret,
             verify_url: verify_url.into(),
-            http: reqwest::Client::new(),
+            // A timeout is mandatory here: this validator gates the
+            // safety-critical operations (flatten, kill switch, arm-live,
+            // secrets, user admin). With no bound, an unreachable or
+            // black-holing Yubico endpoint would leave the operator's request
+            // hanging indefinitely — i.e. the emergency stop would appear to do
+            // nothing. Bounded, it fails fast and `enforce` returns 503.
+            http: reqwest::Client::builder()
+                .timeout(VERIFY_TIMEOUT)
+                .build()
+                .unwrap_or_default(),
         }
     }
 

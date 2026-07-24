@@ -14,9 +14,17 @@
 //! - `quant.orders.approved` — verdict Allow or Reduce
 //! - `quant.orders.rejected` `{code=RISK.*}` — verdict Reject, by reason code
 //! - `quant.fills` — broker fills applied
+//! - `quant.feed.items` `{venue}` — market-data items delivered by a live feed
+//! - `quant.feed.disconnects` `{venue, reason}` — feed sessions ending, where
+//!   `reason=stalled` means the idle bound fired on a silent/half-open socket
 //!
 //! Instrumented at the risk gate ([`crate::engine::risk::Gate::evaluate`]) — the
-//! single choke point every money path funnels through — and at fill application.
+//! single choke point every money path funnels through — at fill application,
+//! and in the feed reconnect wrapper
+//! ([`crate::plugins::ingress::data_source::stream_trades_resilient`]). The feed
+//! counters exist because a stalled feed is otherwise invisible outside the log:
+//! `disconnects{reason="stalled"}` rising, or `items` flatlining, is the signal
+//! that the engine is deciding on a frozen price.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -81,6 +89,32 @@ pub fn fill() {
     }
 }
 
+/// Count one market-data feed session ending, labelled by `venue` and by why it
+/// ended (`stalled` = the idle bound fired on a silent/half-open socket,
+/// `error` = the venue reported a failure, `closed` = a clean server close).
+///
+/// A stalled feed is otherwise INVISIBLE: the reconnect is logged and nothing
+/// else, so an operator watching dashboards rather than logs cannot tell a
+/// frozen price from a quiet market. This is the metric to alert on — a rising
+/// `reason="stalled"` means the engine is deciding on stale data.
+#[inline]
+pub fn feed_disconnect(venue: &'static str, reason: &'static str) {
+    if is_enabled() {
+        metrics::counter!("quant.feed.disconnects", "venue" => venue, "reason" => reason)
+            .increment(1);
+    }
+}
+
+/// Count one market-data item (tick/quote) delivered by a feed. A flatlining
+/// counter is the leading indicator of the stall above, before the idle bound
+/// even fires.
+#[inline]
+pub fn feed_item(venue: &'static str) {
+    if is_enabled() {
+        metrics::counter!("quant.feed.items", "venue" => venue).increment(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +170,8 @@ mod tests {
             order_approved();
             order_rejected("RISK.KILL_SWITCH");
             fill();
+            feed_item("coinbase");
+            feed_disconnect("coinbase", "stalled");
         });
         assert!(
             snapshotter.snapshot().into_vec().is_empty(),
@@ -150,10 +186,28 @@ mod tests {
             order_rejected("RISK.KILL_SWITCH");
             order_rejected("RISK.KILL_SWITCH");
             fill();
+            // Feed health: a stalled feed must be visible on /metrics, not only
+            // in the log, so an operator can tell a frozen price from a quiet
+            // market — and alert on it.
+            feed_item("coinbase");
+            feed_item("coinbase");
+            feed_disconnect("coinbase", "stalled");
+            feed_disconnect("binance", "error");
         });
         set_enabled(false); // leave the global flag off for the rest of the suite
 
         let snap = snapshotter.snapshot().into_vec();
+        assert_eq!(counter(&snap, "quant.feed.items"), 2);
+        assert_eq!(counter(&snap, "quant.feed.disconnects"), 2);
+        // The `reason` label is what an alert keys on — check it survives.
+        assert!(
+            snap.iter()
+                .any(|(k, _, _, _)| k.key().name() == "quant.feed.disconnects"
+                    && k.key()
+                        .labels()
+                        .any(|l| l.key() == "reason" && l.value() == "stalled")),
+            "the stall reason is labelled"
+        );
         assert_eq!(counter(&snap, "quant.orders.proposed"), 4);
         assert_eq!(counter(&snap, "quant.orders.approved"), 1);
         assert_eq!(

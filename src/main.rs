@@ -716,7 +716,13 @@ async fn status_cmd(url: Option<&str>) -> Result<()> {
     // Discover the endpoint + token (flag → QUANT_SERVER → session → default).
     let ep = quant::paths::resolve_client(url);
     let base = ep.base;
-    let mut req = reqwest::Client::new().get(format!("{base}/account"));
+    // Bounded: a hung/black-holing server must not leave the CLI hanging with
+    // no way out (the TUI client learned this the hard way — see tui.rs).
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_default();
+    let mut req = http.get(format!("{base}/account"));
     if let Some(t) = &ep.token {
         req = req.bearer_auth(t);
     }
