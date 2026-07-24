@@ -221,6 +221,17 @@ fills, rejections).
 gated); panes hide (with a one-line "no permission" note) when the token
 lacks the permission rather than erroring on use.
 
+## 6b. Layout-edit mode (i3-style, requested 2026-07-26)
+
+A modal "manage" layer over Layouts — enter with `L` (like i3's $mod), keys
+act on the FOCUSED PANEL: `a` add (pick a panel kind), `x` remove,
+`H/J/K/L` move it between regions, `+`/`-` grow/shrink its weight, `s`/`v`
+flip a split Rows↔Cols, Esc exits. Because a layout is data (a Region
+tree), every edit is a transform on that tree — and once layouts live in
+`view` records, the same keys write the record through the GraphOp funnel:
+the operator rearranges the UI and the arrangement IS persisted schema.
+Builds after focusable panels (its prerequisite).
+
 ## 7. Live data discipline
 
 - Idle tick (3s) refreshes the visible pane; **never** during form entry,
