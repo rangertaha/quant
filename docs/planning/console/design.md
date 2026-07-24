@@ -107,8 +107,14 @@ App                the console: chrome + one active section
             └─ Elements  the atoms: cells, editors, markers, status spans
 ```
 
-Layouts vary (grid vs deck vs single) but the levels never do; `view`
-records will describe Sections→Layouts→Panels→Components as data.
+Layouts vary (grid vs deck vs single) but the levels never do.
+
+**Grilled-and-decided (2026-07-24):** panels in multi-panel layouts are
+FOCUSABLE (Tab/arrows cycle; the focused panel gets a cursor + contextual
+actions); `view` records may declare the FULL hierarchy — a new Section
+with its own Layout tree of Panels/Components, whole screens as data; the
+deck stays ENTITY-ONLY for now (records → relations → records); editing is
+FORMS-ONLY — every write goes selection → form → Save → GraphOp.
 
 ## 4. The navigation grammar
 
