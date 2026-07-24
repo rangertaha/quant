@@ -9,6 +9,7 @@ interface as the built-in widgets.
 | [`hello.rhai`](hello.rhai)   | The minimum: just a `view` returning static rows. |
 | [`equity.rhai`](equity.rhai) | `data_needs` + `meta`; reading a route; toning cells by meaning. |
 | [`bots.rhai`](bots.rhai)     | Iterating a JSON array into rows with stable keys; the `on_key` hook. |
+| [`escalate.rhai`](escalate.rhai) | A **listener** attached to a grid widget (`script:` config): `on_alert`/`on_submit` hooks returning `notify` actions. |
 
 ## Install one
 

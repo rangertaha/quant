@@ -123,6 +123,48 @@ operator can. The guards that matter:
 4. **Server RBAC is the real wall.** Every route a widget reads is still
    authorized server-side against the operator's token.
 
+## Listener scripts (attach to a grid widget)
+
+A **listener** is a different use of the same trusted-script machinery: instead
+of drawing a widget, it attaches to an existing **grid** widget (bots, runs,
+brokers, alerts, records, table) and observes its events. Attach it via that
+widget's config:
+
+```json
+{ "type": "trader", "script": "escalate" }
+```
+
+The script (still trusted with `:widgets trust <name>`) defines optional event
+hooks:
+
+| Hook | Fires when | Argument |
+|------|-----------|----------|
+| `on_alert(alert)` | an alert rule matches a row | `#{ severity, message, row }` |
+| `on_submit(rows)` | a visual selection is submitted | array of row maps |
+| `on_cursor(row)` | the cursor moves onto a row | a row map |
+| `on_config(cfg)` | filters/columns/highlights/alerts are edited | the config map |
+| `on_key(key, row)` | any key reaches the widget | key string + cursor row (or `()`) |
+
+A **row map** is `#{ key, <column>: <cell-text>, … }`.
+
+Each hook returns nothing, one **action**, or an array of actions. The only
+action is:
+
+```rhai
+#{ notify: #{ severity: "low"|"mid"|"high"|"critical", message: "…" } }
+```
+
+which raises a console alert (Notices widget **and** the server notifier — the
+same firing path as an alert rule). **A listener has no other outward power** —
+it cannot write, order, or arm; those are compiled-trusted-only and unreachable
+from a script, exactly as for widget scripts.
+
+**Non-blocking.** Listener hooks run on the UI thread but on a *tighter* Rhai
+operation budget than `view` (they fire on every key/alert). Combined with no
+filesystem/network access and `eval` disabled, a hook cannot do blocking I/O or
+hang — a runaway hook hits the cap and returns no actions. Example:
+[`examples/console-widgets/escalate.rhai`](../../../examples/console-widgets/escalate.rhai).
+
 ## Adding a *built-in* widget
 
 Built-ins live in [`src/console/widget.rs`](../../../src/console/widget.rs).

@@ -37,9 +37,16 @@ use sha2::{Digest, Sha256};
 use super::trie::Chord;
 use super::widget::{Align, Cell, DataKey, KeyOutcome, Row, Snapshot, Widget, WidgetMeta};
 
-/// Cap on Rhai operations per function call — bounds a runaway script without
+/// Cap on Rhai operations per `view` call — bounds a runaway script without
 /// starving a legitimate table build.
 const MAX_OPS: u64 = 500_000;
+
+/// A tighter cap for listener event hooks. They fire on EVERY key/alert, so a
+/// small budget keeps them imperceptible and guarantees the UI thread is never
+/// blocked for long. Combined with no filesystem/network access (Rhai default)
+/// and `eval` disabled, a listener cannot hang or do blocking I/O — the worst a
+/// bad hook can do is hit this cap and return no actions.
+const MAX_LISTENER_OPS: u64 = 50_000;
 
 /// The trust ledger: widget name -> SHA-256 (hex) of the exact file bytes the
 /// operator trusted. A script loads only when its current bytes hash to the
@@ -106,9 +113,11 @@ struct Compiled {
     needs: Vec<String>,
 }
 
-/// The registry of loaded script widgets, sharing one sandboxed engine.
+/// The registry of loaded script widgets, sharing one sandboxed engine for
+/// `view` and a tighter-budget engine for listener event hooks.
 pub struct Registry {
     engine: Arc<Engine>,
+    event_engine: Arc<Engine>,
     scripts: BTreeMap<String, Arc<Compiled>>,
     /// Human-readable notes about scripts that did not load (untrusted or a
     /// compile error), surfaced to the operator via `:widgets list`.
@@ -119,7 +128,8 @@ impl Registry {
     /// An empty registry (no scripts) — the default before `load`.
     pub fn empty() -> Registry {
         Registry {
-            engine: Arc::new(sandbox()),
+            engine: Arc::new(sandbox(MAX_OPS)),
+            event_engine: Arc::new(sandbox(MAX_LISTENER_OPS)),
             scripts: BTreeMap::new(),
             skipped: Vec::new(),
         }
@@ -128,7 +138,8 @@ impl Registry {
     /// Load every trusted `*.rhai` in `dir`. Untrusted or uncompilable files are
     /// skipped (recorded in [`Registry::skipped`]), never loaded.
     pub fn load(dir: &Path, trust: &Trust) -> Registry {
-        let engine = Arc::new(sandbox());
+        let engine = Arc::new(sandbox(MAX_OPS));
+        let event_engine = Arc::new(sandbox(MAX_LISTENER_OPS));
         let mut scripts = BTreeMap::new();
         let mut skipped = Vec::new();
         let entries = match std::fs::read_dir(dir) {
@@ -137,6 +148,7 @@ impl Registry {
                 // No widgets dir yet — a clean, empty registry.
                 return Registry {
                     engine,
+                    event_engine,
                     scripts,
                     skipped,
                 };
@@ -170,6 +182,7 @@ impl Registry {
         }
         Registry {
             engine,
+            event_engine,
             scripts,
             skipped,
         }
@@ -193,13 +206,148 @@ impl Registry {
             compiled,
         }))
     }
+
+    /// A [`Listener`] over a trusted script, to attach to a grid widget, if the
+    /// script is loaded.
+    pub fn listener(&self, name: &str) -> Option<Listener> {
+        let compiled = self.scripts.get(name)?.clone();
+        Some(Listener {
+            // Tighter-budget engine: event hooks fire per key/alert.
+            engine: self.event_engine.clone(),
+            compiled,
+        })
+    }
+}
+
+/// A safe action a listener hook may request. The only outward power is a
+/// console notification (which reaches the Notices widget + server notifier) —
+/// a listener can never write, order, or arm (those are compiled-trusted-only
+/// and unreachable from a script).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Notify { severity: String, message: String },
+}
+
+/// A row handed to a listener hook: its stable key plus `(column, cell-text)`
+/// pairs. Cheap to build; the listener converts it to a Rhai map internally so
+/// callers (the grid) stay Rhai-free.
+pub struct RowView<'a> {
+    pub key: &'a str,
+    pub fields: &'a [(String, String)],
+}
+
+impl RowView<'_> {
+    fn to_map(&self) -> Map {
+        let mut m = Map::new();
+        m.insert("key".into(), Dynamic::from(self.key.to_string()));
+        for (k, v) in self.fields {
+            m.insert(k.as_str().into(), Dynamic::from(v.clone()));
+        }
+        m
+    }
+}
+
+/// A trusted, sandboxed script attached to a grid widget as an event listener.
+/// Its optional hooks — `on_cursor(row)`, `on_submit(rows)`, `on_config(cfg)`,
+/// `on_alert(alert)`, `on_key(key, row)` — run read-only over the event and
+/// return [`Action`]s the grid routes. Same engine/limits as widget scripts.
+pub struct Listener {
+    engine: Arc<Engine>,
+    compiled: Arc<Compiled>,
+}
+
+impl Listener {
+    fn call(&self, hook: &str, args: impl rhai::FuncArgs) -> Vec<Action> {
+        // Only call a hook the script actually defines.
+        if !self
+            .compiled
+            .ast
+            .iter_functions()
+            .any(|f| f.name == hook && f.params.len() == arity(hook))
+        {
+            return Vec::new();
+        }
+        let mut scope = Scope::new();
+        match self
+            .engine
+            .call_fn::<Dynamic>(&mut scope, &self.compiled.ast, hook, args)
+        {
+            Ok(out) => parse_actions(out),
+            // A hook error is contained: no actions, never a crash.
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn on_cursor(&self, row: RowView) -> Vec<Action> {
+        self.call("on_cursor", (row.to_map(),))
+    }
+
+    pub fn on_submit(&self, rows: &[RowView]) -> Vec<Action> {
+        let arr: Array = rows.iter().map(|r| Dynamic::from_map(r.to_map())).collect();
+        self.call("on_submit", (arr,))
+    }
+
+    pub fn on_config(&self, config: &Value) -> Vec<Action> {
+        self.call("on_config", (json_to_dynamic(config),))
+    }
+
+    pub fn on_alert(&self, severity: &str, message: &str, row: RowView) -> Vec<Action> {
+        let mut m = Map::new();
+        m.insert("severity".into(), Dynamic::from(severity.to_string()));
+        m.insert("message".into(), Dynamic::from(message.to_string()));
+        m.insert("row".into(), Dynamic::from_map(row.to_map()));
+        self.call("on_alert", (m,))
+    }
+
+    pub fn on_key(&self, key: &str, row: Option<RowView>) -> Vec<Action> {
+        let row_map = row
+            .map(|r| Dynamic::from_map(r.to_map()))
+            .unwrap_or(Dynamic::UNIT);
+        self.call("on_key", (key.to_string(), row_map))
+    }
+}
+
+/// The declared arity of each listener hook.
+fn arity(hook: &str) -> usize {
+    match hook {
+        "on_key" => 2,
+        _ => 1,
+    }
+}
+
+/// Parse a hook's return into actions: unit → none, a map → one, an array → many.
+fn parse_actions(out: Dynamic) -> Vec<Action> {
+    if out.is_unit() {
+        return Vec::new();
+    }
+    if let Some(arr) = out.clone().try_cast::<Array>() {
+        return arr.into_iter().filter_map(parse_action).collect();
+    }
+    parse_action(out).into_iter().collect()
+}
+
+fn parse_action(v: Dynamic) -> Option<Action> {
+    let map = v.try_cast::<Map>()?;
+    let notify = map.get("notify")?.clone().try_cast::<Map>()?;
+    let severity = notify
+        .get("severity")
+        .and_then(|s| s.clone().into_string().ok())
+        .unwrap_or_else(|| "low".to_string());
+    let message = notify
+        .get("message")
+        .map(dynamic_to_display)
+        .unwrap_or_default();
+    if message.is_empty() {
+        return None;
+    }
+    Some(Action::Notify { severity, message })
 }
 
 /// A sandboxed Rhai engine: no `eval`, bounded operations/stack/data sizes,
 /// silent `print`/`debug`. Rhai has no filesystem or network access by default.
-fn sandbox() -> Engine {
+fn sandbox(max_ops: u64) -> Engine {
     let mut engine = Engine::new();
-    engine.set_max_operations(MAX_OPS);
+    engine.set_max_operations(max_ops);
     engine.set_max_call_levels(32);
     engine.set_max_expr_depths(64, 32);
     engine.set_max_string_size(64 * 1024);
@@ -434,13 +582,110 @@ mod tests {
     use crossterm::event::KeyCode;
 
     fn compile(src: &str) -> ScriptWidget {
-        let engine = Arc::new(sandbox());
+        let engine = Arc::new(sandbox(MAX_OPS));
         let ast = engine.compile(src).expect("script compiles");
         let compiled = compile_meta(&engine, ast);
         ScriptWidget {
             engine,
             compiled: Arc::new(compiled),
         }
+    }
+
+    fn listener(src: &str) -> Listener {
+        let engine = Arc::new(sandbox(MAX_LISTENER_OPS));
+        let ast = engine.compile(src).expect("listener compiles");
+        let compiled = compile_meta(&engine, ast);
+        Listener {
+            engine,
+            compiled: Arc::new(compiled),
+        }
+    }
+
+    #[test]
+    fn listener_on_alert_returns_a_notify_action() {
+        let l = listener(
+            r#"fn on_alert(a) {
+                if a.severity == "high" {
+                    #{ notify: #{ severity: "critical", message: "escalate: " + a.message } }
+                }
+            }"#,
+        );
+        let acts = l.on_alert(
+            "high",
+            "halt",
+            RowView {
+                key: "r1",
+                fields: &[],
+            },
+        );
+        assert_eq!(
+            acts,
+            vec![Action::Notify {
+                severity: "critical".into(),
+                message: "escalate: halt".into()
+            }]
+        );
+        // A non-matching severity → no action.
+        let none = l.on_alert(
+            "low",
+            "x",
+            RowView {
+                key: "r1",
+                fields: &[],
+            },
+        );
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn listener_on_key_sees_key_and_row() {
+        let l = listener(
+            r#"fn on_key(key, row) {
+                if key == "d" && row.state == "STOP" {
+                    #{ notify: #{ severity: "mid", message: "deleting a stopped bot" } }
+                }
+            }"#,
+        );
+        let fields = vec![("state".to_string(), "STOP".to_string())];
+        let acts = l.on_key(
+            "d",
+            Some(RowView {
+                key: "b1",
+                fields: &fields,
+            }),
+        );
+        assert_eq!(acts.len(), 1);
+        assert_eq!(
+            acts[0],
+            Action::Notify {
+                severity: "mid".into(),
+                message: "deleting a stopped bot".into()
+            }
+        );
+    }
+
+    #[test]
+    fn listener_is_non_blocking_under_a_runaway_hook() {
+        // An infinite loop hits the op cap and returns no actions — it does not
+        // hang the UI thread.
+        let l = listener(r#"fn on_key(key, row) { let x = 0; while true { x += 1; } }"#);
+        let acts = l.on_key("j", None);
+        assert!(acts.is_empty());
+    }
+
+    #[test]
+    fn listener_missing_hook_is_a_no_op() {
+        let l = listener(r#"fn view(d) { [] }"#);
+        assert!(l
+            .on_alert(
+                "high",
+                "x",
+                RowView {
+                    key: "r",
+                    fields: &[]
+                }
+            )
+            .is_empty());
     }
 
     #[test]

@@ -193,6 +193,9 @@ pub trait Widget {
     fn poll(&mut self, _snap: &Snapshot) -> Vec<Request> {
         Vec::new()
     }
+    /// Attach any trusted listener scripts the widget's config asks for, from
+    /// the console's script registry. Default: no scripts. Called by the app.
+    fn attach_scripts(&mut self, _registry: &super::script::Registry) {}
 }
 
 /// Per-leaf widget instances, so cursor/scroll state survives refresh
@@ -224,28 +227,64 @@ fn grid_key(
     source: &str,
 ) -> KeyOutcome {
     use super::grid::GridEvent;
-    match grid.handle_key(key, columns, rows) {
-        GridEvent::Consumed => KeyOutcome::Consumed,
-        GridEvent::Ignored => KeyOutcome::Ignored,
-        GridEvent::Submit(keys) => KeyOutcome::Effect(vec![Request::Submit {
+    let ev = grid.handle_key(key, columns, rows);
+    // Any listener hook that a key event triggered surfaces immediately.
+    let mut reqs: Vec<Request> = pending_alerts(grid, source);
+    match ev {
+        GridEvent::Consumed => {}
+        GridEvent::Ignored if reqs.is_empty() => return KeyOutcome::Ignored,
+        GridEvent::Ignored => {}
+        GridEvent::Submit(keys) => reqs.push(Request::Submit {
             source: source.to_string(),
             keys,
-        }]),
-        GridEvent::ConfigChanged(config) => KeyOutcome::Effect(vec![Request::SetConfig { config }]),
+        }),
+        GridEvent::ConfigChanged(config) => reqs.push(Request::SetConfig { config }),
+    }
+    if reqs.is_empty() {
+        KeyOutcome::Consumed
+    } else {
+        KeyOutcome::Effect(reqs)
     }
 }
 
-/// Evaluate a grid's alert rules against its data, as `Alert` requests (shared
-/// by every grid-backed widget's `poll`).
+/// Evaluate a grid's alert rules (and drain any listener notifications) as
+/// `Alert` requests (shared by every grid-backed widget's `poll`).
 fn grid_poll(grid: &mut Grid, columns: &[Column], rows: &[GridRow], source: &str) -> Vec<Request> {
-    grid.poll_alerts(columns, rows)
+    let mut reqs: Vec<Request> = grid
+        .poll_alerts(columns, rows)
         .into_iter()
-        .map(|fa| Request::Alert {
-            source: source.to_string(),
-            severity: fa.severity,
-            message: format!("{} [{}]", fa.message, fa.row),
-        })
+        .map(|fa| alert_request(source, fa))
+        .collect();
+    reqs.extend(pending_alerts(grid, source));
+    reqs
+}
+
+/// Drain a grid's listener-produced notifications as `Alert` requests.
+fn pending_alerts(grid: &mut Grid, source: &str) -> Vec<Request> {
+    grid.take_pending()
+        .into_iter()
+        .map(|fa| alert_request(source, fa))
         .collect()
+}
+
+/// Attach (or clear) a grid's listener from the console script registry, per
+/// its config `script`. Shared by every grid-backed widget's `attach_scripts`.
+fn attach_grid(grid: &mut Grid, registry: &super::script::Registry) {
+    let name = grid.script_name().map(String::from);
+    grid.attach(name.and_then(|n| registry.listener(&n)));
+}
+
+fn alert_request(source: &str, fa: super::grid::FiredAlert) -> Request {
+    let message = if fa.row.is_empty() {
+        fa.message
+    } else {
+        format!("{} [{}]", fa.message, fa.row)
+    };
+    Request::Alert {
+        source: source.to_string(),
+        severity: fa.severity,
+        message,
+    }
 }
 
 /// The bot fleet — one row per bot, on the shared Grid (scroll/search/visual/
@@ -318,6 +357,9 @@ impl Widget for BotsWidget {
     fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
         let (c, r) = self.data(snap);
         grid_poll(&mut self.grid, &c, &r, "bots")
+    }
+    fn attach_scripts(&mut self, registry: &super::script::Registry) {
+        attach_grid(&mut self.grid, registry);
     }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
@@ -393,6 +435,9 @@ impl Widget for RunsWidget {
     fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
         let (c, r) = self.data(snap);
         grid_poll(&mut self.grid, &c, &r, "runs")
+    }
+    fn attach_scripts(&mut self, registry: &super::script::Registry) {
+        attach_grid(&mut self.grid, registry);
     }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
@@ -547,6 +592,9 @@ impl Widget for BrokersWidget {
         let (c, r) = self.data(snap);
         grid_poll(&mut self.grid, &c, &r, "brokers")
     }
+    fn attach_scripts(&mut self, registry: &super::script::Registry) {
+        attach_grid(&mut self.grid, registry);
+    }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
     }
@@ -677,6 +725,9 @@ impl Widget for AlertsWidget {
         let (c, r) = self.data(snap);
         grid_poll(&mut self.grid, &c, &r, "alerts")
     }
+    fn attach_scripts(&mut self, registry: &super::script::Registry) {
+        attach_grid(&mut self.grid, registry);
+    }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
     }
@@ -756,6 +807,9 @@ impl Widget for NoticesWidget {
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
         let (c, r) = self.data(snap);
         grid_key(&mut self.grid, key, &c, &r, "notices")
+    }
+    fn attach_scripts(&mut self, registry: &super::script::Registry) {
+        attach_grid(&mut self.grid, registry);
     }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
@@ -912,6 +966,9 @@ impl Widget for RecordsWidget {
         let (c, r) = self.data(snap);
         let source = self.type_name.clone();
         grid_poll(&mut self.grid, &c, &r, &source)
+    }
+    fn attach_scripts(&mut self, registry: &super::script::Registry) {
+        attach_grid(&mut self.grid, registry);
     }
 }
 
@@ -1155,6 +1212,9 @@ impl Widget for TableWidget {
         let (c, r) = self.data(snap);
         let source = self.type_name.clone();
         grid_poll(&mut self.grid, &c, &r, &source)
+    }
+    fn attach_scripts(&mut self, registry: &super::script::Registry) {
+        attach_grid(&mut self.grid, registry);
     }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);

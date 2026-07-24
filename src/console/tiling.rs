@@ -599,6 +599,12 @@ impl App {
             }
         }
         self.store.retain(|id, _| live.contains(id));
+        // Attach listener scripts (config `script`) — cheap no-op for widgets
+        // without one; re-run each sync so `:widgets reload` takes effect.
+        let scripts = &self.scripts;
+        for w in self.store.values_mut() {
+            w.attach_scripts(scripts);
+        }
     }
 
     /// Effect requests to run since the last check (the run loop drains these).
@@ -2711,6 +2717,68 @@ mod tests {
         assert!(rows
             .iter()
             .any(|r| r.cells.iter().any(|c| c.text.contains("halt"))));
+    }
+
+    #[test]
+    fn attached_listener_escalates_a_fired_alert() {
+        use std::io::Write as _;
+        // A trusted listener script escalates any fired alert to critical.
+        let dir = std::env::temp_dir().join(format!("quant-listener-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = br#"fn on_alert(a) { #{ notify: #{ severity: "critical", message: "escalate: " + a.message } } }"#;
+        std::fs::File::create(dir.join("watch.rhai"))
+            .unwrap()
+            .write_all(src)
+            .unwrap();
+        let mut trust = super::super::script::Trust::default();
+        trust.trust("watch", src);
+
+        // A table with an alert rule + the listener attached.
+        let mut spec = spec_from_pick("table:trader");
+        spec.config.insert(
+            "alerts".into(),
+            serde_json::json!([{"col":"state","op":"eq","value":"STOP","severity":"high","message":"halt"}]),
+        );
+        spec.config
+            .insert("script".into(), serde_json::json!("watch"));
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.widgets_dir = dir.clone();
+        app.trust = trust;
+        app.reload_scripts();
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[{"id":"entity:b1","props":{"state":"STOP"}}]}),
+        );
+        app.sync_store(); // builds the widget AND attaches the listener
+
+        // Poll: the rule fires AND the listener escalates it → two alerts.
+        let reqs = app.poll_widgets();
+        for req in reqs {
+            if let super::widget::Request::Alert {
+                source,
+                severity,
+                message,
+            } = req
+            {
+                app.push_alert(&source, &severity, &message);
+            }
+        }
+        assert_eq!(app.alert_log.len(), 2, "rule alert + listener escalation");
+        assert!(
+            app.alert_log.iter().any(|a| a["severity"] == "critical"
+                && a["message"].as_str().unwrap_or("").contains("escalate")),
+            "listener escalation present: {:?}",
+            app.alert_log
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use super::script::{Action, Listener, RowView};
 use super::trie::Chord;
 use super::widget::{Align, Cell, Row, Tone};
 use crossterm::event::KeyCode;
@@ -375,6 +376,9 @@ enum EditItem {
     Alert(usize),
 }
 
+/// A queued `on_alert` payload: (severity, message, row-key, row-fields).
+type AlertNotify = (String, String, String, Vec<(String, String)>);
+
 /// An alert that just started matching — handed to the host to route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiredAlert {
@@ -403,6 +407,12 @@ pub struct Grid {
     /// Alert `rule|row` keys currently matching — an alert fires once per
     /// crossing (re-arms when the row stops matching).
     fired: BTreeSet<String>,
+    /// The name of a trusted listener script attached via config `script`, and
+    /// the compiled listener once the registry has attached it.
+    script_name: Option<String>,
+    listener: Option<Listener>,
+    /// Notifications a listener hook produced, awaiting drain by the host.
+    pending: Vec<FiredAlert>,
     area_w: u16,
     area_h: u16,
     /// Config (persisted in the widget's config): hidden columns, filters,
@@ -451,6 +461,11 @@ impl Grid {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(parse_alert).collect())
             .unwrap_or_default();
+        let script_name = config
+            .get("script")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         Grid {
             mode: Mode::Normal,
             cursor: 0,
@@ -461,6 +476,9 @@ impl Grid {
             edit_cursor: 0,
             prompt: None,
             fired: BTreeSet::new(),
+            script_name,
+            listener: None,
+            pending: Vec::new(),
             area_w: 0,
             area_h: 0,
             hidden,
@@ -535,6 +553,23 @@ impl Grid {
 
     /// Handle a key in the current mode.
     pub fn handle_key(&mut self, chord: Chord, columns: &[Column], rows: &[GridRow]) -> GridEvent {
+        // A listener sees every key event.
+        self.fire_key(chord, columns, rows);
+        let cursor_before = self.cursor;
+        let ev = self.handle_key_inner(chord, columns, rows);
+        // A listener sees cursor moves.
+        if self.cursor != cursor_before {
+            self.fire_cursor(columns, rows);
+        }
+        ev
+    }
+
+    fn handle_key_inner(
+        &mut self,
+        chord: Chord,
+        columns: &[Column],
+        rows: &[GridRow],
+    ) -> GridEvent {
         // Edit mode: manage columns / filters / highlights / alerts.
         if self.mode == Mode::Edit {
             // A rule-entry prompt is active: build it, commit on Enter.
@@ -544,7 +579,7 @@ impl Grid {
                     KeyCode::Enter => {
                         let (kind, buf) = self.prompt.take().expect("prompt is some");
                         if self.commit_rule(kind, buf.trim()) {
-                            return GridEvent::ConfigChanged(self.config_json());
+                            return self.config_changed();
                         }
                     }
                     KeyCode::Backspace => {
@@ -575,13 +610,13 @@ impl Grid {
                             if !self.hidden.remove(&c.key) {
                                 self.hidden.insert(c.key.clone());
                             }
-                            return GridEvent::ConfigChanged(self.config_json());
+                            return self.config_changed();
                         }
                     }
                 }
                 KeyCode::Char('d') => {
                     if self.delete_edit_item(items.get(ec)) {
-                        return GridEvent::ConfigChanged(self.config_json());
+                        return self.config_changed();
                     }
                 }
                 KeyCode::Char('f') => self.prompt = Some((RuleKind::Filter, String::new())),
@@ -632,6 +667,7 @@ impl Grid {
             }
             (Mode::Visual, KeyCode::Enter) | (Mode::Visual, KeyCode::Char('y')) => {
                 let keys = self.selected_keys(columns, rows);
+                self.fire_submit(&keys, columns, rows);
                 self.mode = Mode::Normal;
                 self.anchor = None;
                 return GridEvent::Submit(keys);
@@ -713,6 +749,10 @@ impl Grid {
     pub fn poll_alerts(&mut self, columns: &[Column], rows: &[GridRow]) -> Vec<FiredAlert> {
         let mut current = BTreeSet::new();
         let mut newly = Vec::new();
+        // Payloads for the listener's `on_alert` hook — fired after the loop so
+        // it doesn't clash with the `&self.alerts` borrow.
+        let mut to_notify: Vec<AlertNotify> = Vec::new();
+        let has_listener = self.listener.is_some();
         for a in &self.alerts {
             let Some(i) = columns.iter().position(|c| c.key == a.col) else {
                 continue;
@@ -722,13 +762,22 @@ impl Grid {
                 if a.op.test(&cell.text, &a.value) {
                     let key = format!("{}|{}|{}|{}", a.col, a.op.as_str(), a.value, r.key);
                     if !self.fired.contains(&key) {
+                        let message = if a.message.is_empty() {
+                            format!("{} {} {}", a.col, a.op.as_str(), a.value)
+                        } else {
+                            a.message.clone()
+                        };
+                        if has_listener {
+                            to_notify.push((
+                                a.severity.clone(),
+                                message.clone(),
+                                r.key.clone(),
+                                row_fields(columns, r),
+                            ));
+                        }
                         newly.push(FiredAlert {
                             severity: a.severity.clone(),
-                            message: if a.message.is_empty() {
-                                format!("{} {} {}", a.col, a.op.as_str(), a.value)
-                            } else {
-                                a.message.clone()
-                            },
+                            message,
                             row: r.key.clone(),
                         });
                     }
@@ -737,7 +786,141 @@ impl Grid {
             }
         }
         self.fired = current;
+        for (sev, msg, rk, fields) in to_notify {
+            let acts = self
+                .listener
+                .as_ref()
+                .map(|l| {
+                    l.on_alert(
+                        &sev,
+                        &msg,
+                        RowView {
+                            key: &rk,
+                            fields: &fields,
+                        },
+                    )
+                })
+                .unwrap_or_default();
+            self.push_actions(acts);
+        }
         newly
+    }
+
+    /// The listener script this grid wants (config `script`), if any.
+    pub fn script_name(&self) -> Option<&str> {
+        self.script_name.as_deref()
+    }
+
+    /// Attach (or clear) the compiled listener the registry built for this grid.
+    pub fn attach(&mut self, listener: Option<Listener>) {
+        self.listener = listener;
+    }
+
+    /// Drain the notifications listener hooks have produced since the last call.
+    pub fn take_pending(&mut self) -> Vec<FiredAlert> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Convert listener actions into pending notifications.
+    fn push_actions(&mut self, actions: Vec<Action>) {
+        for a in actions {
+            match a {
+                Action::Notify { severity, message } => self.pending.push(FiredAlert {
+                    severity,
+                    message,
+                    row: String::new(),
+                }),
+            }
+        }
+    }
+
+    /// Fire `on_cursor` for the current cursor row, if a listener is attached.
+    fn fire_cursor(&mut self, columns: &[Column], rows: &[GridRow]) {
+        if self.listener.is_none() {
+            return;
+        }
+        let vis = self.filtered(columns, rows);
+        let Some(row) = vis
+            .get(self.cursor.min(vis.len().saturating_sub(1)))
+            .copied()
+        else {
+            return;
+        };
+        let fields = row_fields(columns, row);
+        let key = row.key.clone();
+        let acts = self
+            .listener
+            .as_ref()
+            .map(|l| {
+                l.on_cursor(RowView {
+                    key: &key,
+                    fields: &fields,
+                })
+            })
+            .unwrap_or_default();
+        self.push_actions(acts);
+    }
+
+    /// Fire `on_key` for a raw key, if a listener is attached.
+    fn fire_key(&mut self, chord: Chord, columns: &[Column], rows: &[GridRow]) {
+        if self.listener.is_none() {
+            return;
+        }
+        let vis = self.filtered(columns, rows);
+        let row = vis
+            .get(self.cursor.min(vis.len().saturating_sub(1)))
+            .copied();
+        let fields = row.map(|r| row_fields(columns, r));
+        let key = row.map(|r| r.key.clone());
+        let disp = chord.display();
+        let acts = self
+            .listener
+            .as_ref()
+            .map(|l| {
+                let rv = match (&key, &fields) {
+                    (Some(k), Some(f)) => Some(RowView { key: k, fields: f }),
+                    _ => None,
+                };
+                l.on_key(&disp, rv)
+            })
+            .unwrap_or_default();
+        self.push_actions(acts);
+    }
+
+    /// Fire `on_submit` for the selected rows, if a listener is attached.
+    fn fire_submit(&mut self, keys: &[String], columns: &[Column], rows: &[GridRow]) {
+        if self.listener.is_none() {
+            return;
+        }
+        let owned: Vec<(String, Vec<(String, String)>)> = rows
+            .iter()
+            .filter(|r| keys.contains(&r.key))
+            .map(|r| (r.key.clone(), row_fields(columns, r)))
+            .collect();
+        let views: Vec<RowView> = owned
+            .iter()
+            .map(|(k, f)| RowView { key: k, fields: f })
+            .collect();
+        let acts = self
+            .listener
+            .as_ref()
+            .map(|l| l.on_submit(&views))
+            .unwrap_or_default();
+        self.push_actions(acts);
+    }
+
+    /// Emit a `ConfigChanged` event, firing the listener's `on_config` hook.
+    fn config_changed(&mut self) -> GridEvent {
+        let cfg = self.config_json();
+        if self.listener.is_some() {
+            let acts = self
+                .listener
+                .as_ref()
+                .map(|l| l.on_config(&cfg))
+                .unwrap_or_default();
+            self.push_actions(acts);
+        }
+        GridEvent::ConfigChanged(cfg)
     }
 
     /// The grid's editable config as JSON, to merge into the widget's persisted
@@ -996,6 +1179,23 @@ fn row_of(cells: Vec<Cell>) -> Row {
         key: String::new(),
         cells,
     }
+}
+
+/// A row's `(column-key, cell-text)` pairs, for a listener [`RowView`].
+fn row_fields(columns: &[Column], row: &GridRow) -> Vec<(String, String)> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            (
+                c.key.clone(),
+                row.cells
+                    .get(i)
+                    .map(|cell| cell.text.clone())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 fn window_start(cursor: usize, height: usize, len: usize) -> usize {
