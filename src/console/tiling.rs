@@ -137,6 +137,8 @@ fn spec_from_pick(pick: &str) -> WidgetSpec {
 
 /// How long the input poll waits before an idle tick.
 const POLL: Duration = Duration::from_millis(200);
+/// Two clicks on the same row within this window count as a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How often visible widgets are re-fetched.
 const REFRESH: Duration = Duration::from_secs(3);
 /// No successful fetch within this long → the truth is stale (server not
@@ -558,6 +560,8 @@ pub struct App {
     tab_hits: Vec<(u16, u16, u16, usize)>,
     /// Clickable leaf hitboxes (box + content area + id) from the last render.
     leaf_hits: Vec<super::render::LeafHit>,
+    /// The previous content click `(leaf, dy, when)`, for double-click detection.
+    last_click: Option<(u64, u16, Instant)>,
     /// Alerts this console has fired from grid rules, newest first (bounded).
     /// Mirrored into the snapshot as `/console/alerts` for the Notices widget.
     alert_log: std::collections::VecDeque<serde_json::Value>,
@@ -596,6 +600,7 @@ impl App {
             layout_path: layout_path(None),
             tab_hits: Vec::new(),
             leaf_hits: Vec::new(),
+            last_click: None,
             alert_log: std::collections::VecDeque::new(),
             alert_seq: 0,
         }
@@ -972,6 +977,27 @@ impl App {
                 .get_mut(&hit.id)
                 .map(|w| w.on_click(dx, dy, &self.snapshot));
             self.apply_widget_effects(hit.id, outcome);
+            // A second click on the same row within the window activates it
+            // (Enter) — e.g. records opens the edit form.
+            let now = Instant::now();
+            let double = self.last_click.is_some_and(|(lid, ldy, t)| {
+                lid == hit.id && ldy == dy && now.duration_since(t) < DOUBLE_CLICK
+            });
+            if double {
+                let enter = Chord {
+                    code: crossterm::event::KeyCode::Enter,
+                    ctrl: false,
+                    alt: false,
+                };
+                let outcome = self
+                    .store
+                    .get_mut(&hit.id)
+                    .map(|w| w.on_key(enter, &self.snapshot));
+                self.apply_widget_effects(hit.id, outcome);
+                self.last_click = None;
+            } else {
+                self.last_click = Some((hit.id, dy, now));
+            }
             self.dirty = true;
         }
     }
@@ -2398,6 +2424,38 @@ mod tests {
         assert!(matches!(&app.tree, Tile::Split { focused: 1, .. }));
         app.handle_scroll(x0, y, true);
         assert!(matches!(&app.tree, Tile::Split { focused: 0, .. }));
+    }
+
+    #[test]
+    fn double_click_opens_a_record() {
+        // A records widget; a double-click on a row opens its edit form.
+        let mut spec = WidgetSpec::new("records");
+        spec.config
+            .insert("type".into(), serde_json::json!("trader"));
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[{"id":"entity:a1","props":{"name":"Ada"}}]}),
+        );
+        app.snapshot.insert(
+            "/entity/types",
+            serde_json::json!({"types":[{"name":"trader","properties":[]}]}),
+        );
+        let _ = frame(&mut app, 60, 12); // populate leaf hitboxes
+        let hit = app.leaf_hits[0];
+        // First click selects the row; second (quick) click opens the edit form.
+        app.handle_mouse(hit.inner.x + 1, hit.inner.y + 1);
+        assert!(app.form.is_none(), "single click doesn't open");
+        app.handle_mouse(hit.inner.x + 1, hit.inner.y + 1);
+        assert!(app.form.is_some(), "double click opens the edit form");
     }
 
     #[test]

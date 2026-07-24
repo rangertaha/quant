@@ -369,6 +369,7 @@ impl RuleKind {
 }
 
 /// One navigable item in the edit-mode list.
+#[derive(Clone, Copy)]
 enum EditItem {
     Col(usize),
     Filter(usize),
@@ -582,20 +583,49 @@ impl Grid {
         self.area_h = h;
     }
 
-    /// The visible (non-hidden) columns in effect, honoring an explicit order.
-    fn visible_columns<'a>(&self, columns: &'a [Column]) -> Vec<&'a Column> {
-        if self.columns_cfg.is_empty() {
-            columns
-                .iter()
-                .filter(|c| !self.hidden.contains(&c.key))
-                .collect()
-        } else {
-            self.columns_cfg
-                .iter()
-                .filter_map(|k| columns.iter().find(|c| &c.key == k))
-                .filter(|c| !self.hidden.contains(&c.key))
-                .collect()
+    /// All columns in effective display order: the configured order first (for
+    /// keys that exist), then any remaining columns in data order — so a partial
+    /// `columns` config never drops a column.
+    fn ordered_columns<'a>(&self, columns: &'a [Column]) -> Vec<&'a Column> {
+        let mut out: Vec<&Column> = Vec::new();
+        for k in &self.columns_cfg {
+            if let Some(c) = columns.iter().find(|c| &c.key == k) {
+                if !out.iter().any(|x| x.key == c.key) {
+                    out.push(c);
+                }
+            }
         }
+        for c in columns {
+            if !out.iter().any(|x| x.key == c.key) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// The visible columns: the effective order, minus hidden ones.
+    fn visible_columns<'a>(&self, columns: &'a [Column]) -> Vec<&'a Column> {
+        self.ordered_columns(columns)
+            .into_iter()
+            .filter(|c| !self.hidden.contains(&c.key))
+            .collect()
+    }
+
+    /// Move the column at effective-order index `i` one step (`later` = right).
+    /// Materializes the order into `columns_cfg` and swaps. Returns success.
+    fn reorder_column(&mut self, i: usize, later: bool, columns: &[Column]) -> bool {
+        let mut order: Vec<String> = self
+            .ordered_columns(columns)
+            .iter()
+            .map(|c| c.key.clone())
+            .collect();
+        let j = if later { i + 1 } else { i.wrapping_sub(1) };
+        if i >= order.len() || j >= order.len() {
+            return false;
+        }
+        order.swap(i, j);
+        self.columns_cfg = order;
+        true
     }
 
     /// Rows passing the active filters (AND) and search, in display order.
@@ -675,10 +705,21 @@ impl Grid {
                 KeyCode::Char('k') | KeyCode::Up => self.edit_cursor = ec.saturating_sub(1),
                 KeyCode::Char(' ') => {
                     if let Some(EditItem::Col(i)) = items.get(ec) {
-                        if let Some(c) = columns.get(*i) {
-                            if !self.hidden.remove(&c.key) {
-                                self.hidden.insert(c.key.clone());
+                        let key = self.ordered_columns(columns).get(*i).map(|c| c.key.clone());
+                        if let Some(key) = key {
+                            if !self.hidden.remove(&key) {
+                                self.hidden.insert(key);
                             }
+                            return self.config_changed();
+                        }
+                    }
+                }
+                // Reorder the column under the cursor: `[` earlier, `]` later.
+                KeyCode::Char('[') | KeyCode::Char(']') => {
+                    if let Some(EditItem::Col(i)) = items.get(ec).copied() {
+                        let later = chord.code == KeyCode::Char(']');
+                        if self.reorder_column(i, later, columns) {
+                            self.edit_cursor = if later { i + 1 } else { i.saturating_sub(1) };
                             return self.config_changed();
                         }
                     }
@@ -1080,20 +1121,22 @@ impl Grid {
             ]));
         } else {
             out.push(row_of(vec![Cell::text(
-                "space toggle · f/h/a add filter/highlight/alert · d delete · esc done",
+                "space toggle · [ ] reorder · f/h/a add · d delete · esc done",
             )
             .toned(Tone::Muted)]));
         }
+        let ordered = self.ordered_columns(columns);
         let mut section = "";
         for (idx, item) in items.iter().enumerate() {
             let (sec, text) = match item {
                 EditItem::Col(i) => {
-                    let mark = if self.hidden.contains(&columns[*i].key) {
+                    let c = ordered[*i];
+                    let mark = if self.hidden.contains(&c.key) {
                         "[ ]"
                     } else {
                         "[x]"
                     };
-                    ("COLUMNS", format!("{mark} {}", columns[*i].title))
+                    ("COLUMNS", format!("{mark} {}", c.title))
                 }
                 EditItem::Filter(i) => ("FILTERS", filter_display(&self.filters[*i])),
                 EditItem::Highlight(i) => ("HIGHLIGHTS", rule_display(&self.highlights[*i])),
@@ -1572,6 +1615,33 @@ mod tests {
         // No filter was added.
         g.handle_key(chord_key(KeyCode::Enter), &c, &r); // exit edit
         assert_eq!(g.render(&c, &r).len(), 2, "row still shows (no filter)");
+    }
+
+    #[test]
+    fn edit_reorder_moves_a_column() {
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let c = cols(&["name", "state", "pnl"]);
+        let r = rows(&[("a", &["A", "RUN", "1"])]);
+        g.handle_key(chord('e'), &c, &r); // edit; cursor on the first column (name)
+                                          // `]` moves `name` later (after `state`).
+        match g.handle_key(chord_key(KeyCode::Char(']')), &c, &r) {
+            GridEvent::ConfigChanged(cfg) => {
+                let order: Vec<&str> = cfg["columns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect();
+                assert_eq!(order, vec!["state", "name", "pnl"]);
+            }
+            other => panic!("expected ConfigChanged, got {other:?}"),
+        }
+        // The table header now reflects the new order.
+        g.handle_key(chord_key(KeyCode::Enter), &c, &r); // exit edit
+        let out = g.render(&c, &r);
+        assert_eq!(out[0].cells[0].text, "STATE");
+        assert_eq!(out[0].cells[1].text, "NAME");
     }
 
     #[test]
