@@ -221,16 +221,33 @@ fills, rejections).
 gated); panes hide (with a one-line "no permission" note) when the token
 lacks the permission rather than erroring on use.
 
-## 6b. Layout-edit mode (i3-style, requested 2026-07-26)
+## 6b. The tiling model — the console IS an i3 for panels (2026-07-26)
 
-A modal "manage" layer over Layouts — enter with `L` (like i3's $mod), keys
-act on the FOCUSED PANEL: `a` add (pick a panel kind), `x` remove,
-`H/J/K/L` move it between regions, `+`/`-` grow/shrink its weight, `s`/`v`
-flip a split Rows↔Cols, Esc exits. Because a layout is data (a Region
-tree), every edit is a transform on that tree — and once layouts live in
-`view` records, the same keys write the record through the GraphOp funnel:
-the operator rearranges the UI and the arrangement IS persisted schema.
-Builds after focusable panels (its prerequisite).
+The content area is a tiling window manager over panels; i3's model, mapped:
+
+| i3 concept | console equivalent |
+|---|---|
+| workspace | a Section (1-9 switches, like i3 workspaces) |
+| container tree | the Region tree (Rows/Cols splits, weighted) |
+| window | a Panel (BOTS table, a deck, a form, a records list) |
+| focused window | the focused Panel — accent border/title, receives keys |
+| $mod+arrows | move FOCUS between panels (h/j/k/l with a mod layer) |
+| $mod+Shift+arrows | MOVE the focused panel through the tree |
+| $mod+r resize | grow/shrink the panel's weight (+/-) |
+| $mod+h/v split | split the focused region Rows/Cols |
+| $mod+q close | remove panel · `a` add: pick any panel kind |
+| layout saving | the tree persists as a `view` record per Section (GraphOp) |
+
+Rules: every Section owns one tree; panels are the i3 "windows" and any
+panel kind can tile anywhere (a records list next to a monitor table next
+to a deck); focus is single; all verbs live in a `keybinding`-overridable
+mod layer; the tree is data end-to-end — render is interpretation, edits
+are GraphOps, so a sculpted workspace is persisted schema and follows the
+operator. Empty regions collapse; weights renormalize on remove.
+
+Build order: (1) focus in the tree + focused-panel keys, (2) move/resize/
+split/close/add verbs, (3) persist per-Section trees as `view` records,
+(4) fold MONITOR's fixed grid into a default tree record.
 
 ## 7. Live data discipline
 
