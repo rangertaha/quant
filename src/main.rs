@@ -161,6 +161,11 @@ enum Command {
         /// Server URL [default: session/QUANT_SERVER/localhost]
         #[arg(long, value_name = "URL")]
         url: Option<String>,
+        /// Layout profile — an independent, separately-saved workspace. Run
+        /// several consoles at once, one per profile. Keybindings, theme, and
+        /// widget scripts stay shared. [default: the unnamed default layout]
+        #[arg(long, short = 'p', value_name = "NAME")]
+        profile: Option<String>,
     },
     #[command(after_help = "EXAMPLE:\n\
         \x20 QUANT_TOKEN=secret quant tui --url http://127.0.0.1:8088\n\n\
@@ -903,7 +908,9 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Tui { url, interval } => tui::run(url.as_deref(), interval).await,
-        Command::Console { url } => console::tiling::run(url.as_deref()).await,
+        Command::Console { url, profile } => {
+            console::tiling::run(url.as_deref(), profile.as_deref()).await
+        }
         Command::Plugin { cmd } => match cmd {
             PluginCmd::List { url } => tui_plugin::list(url.as_deref()).await,
             PluginCmd::Get { plugin, url } => tui_plugin::show(&plugin, url.as_deref()).await,

@@ -335,6 +335,7 @@ fn render_splash(f: &mut Frame, area: Rect, theme: &Theme) {
         Line::styled("  Ctrl-w n  add widget", theme.muted()),
         Line::styled("  :         command / search", theme.muted()),
         Line::styled("  F1        help", theme.muted()),
+        Line::styled("  Ctrl-w Q  quit   (or :q)", theme.muted()),
     ];
     f.render_widget(Paragraph::new(lines), area);
 }

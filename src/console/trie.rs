@@ -359,9 +359,11 @@ fn default_bindings() -> Vec<Binding> {
         // tabs
         b("normal", "g t", "tab-next", "next tab"),
         b("normal", "g T", "tab-prev", "prev tab"),
-        // help
+        // help + quit
         b("normal", "ctrl-w ?", "help", "help"),
         b("normal", "f1", "help", "help"),
+        // Quit (the layout still saves on exit). Also `:q` on the command line.
+        b("normal", "ctrl-w Q", "quit", "quit"),
         // enter the i3-style resize sub-mode; Enter/Esc leaves it.
         b("normal", "ctrl-w r", "mode:resize", "resize mode"),
         b("resize", "h", "shrink-width", "width −"),

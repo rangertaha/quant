@@ -23,8 +23,40 @@ use super::widget::{self, Snapshot};
 use quant::core::Result;
 
 /// The layout file: `<config>/console/tree.json`.
-fn tree_path() -> PathBuf {
-    quant::paths::config_dir().join("console").join("tree.json")
+/// The layout file for a `profile`: `<config>/console/tree.json` for the default
+/// (unnamed) profile, or `<config>/console/profiles/<name>/tree.json` for a
+/// named one. Keybindings, theme, and widget scripts stay shared at the console
+/// root — only the layout (and its single-instance lock) is per-profile, so
+/// several consoles can run at once, one per profile.
+fn layout_path(profile: Option<&str>) -> PathBuf {
+    let base = quant::paths::config_dir().join("console");
+    match profile {
+        None => base.join("tree.json"),
+        Some(name) => base
+            .join("profiles")
+            .join(sanitize_profile(name))
+            .join("tree.json"),
+    }
+}
+
+/// Reduce a profile name to a single safe path segment; empty → `default`.
+fn sanitize_profile(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let s = s.trim_matches('_').to_string();
+    if s.is_empty() {
+        "default".to_string()
+    } else {
+        s
+    }
 }
 
 /// Turn a picker choice into a widget spec. `records:<type>` becomes a records
@@ -486,6 +518,8 @@ pub struct App {
     trust: super::script::Trust,
     /// The loaded, trusted scripted widgets (kind `script:<name>`).
     scripts: super::script::Registry,
+    /// The layout file this console reads/writes (per profile).
+    layout_path: PathBuf,
     /// Alerts this console has fired from grid rules, newest first (bounded).
     /// Mirrored into the snapshot as `/console/alerts` for the Notices widget.
     alert_log: std::collections::VecDeque<serde_json::Value>,
@@ -521,6 +555,7 @@ impl App {
             widgets_dir: quant::paths::config_dir().join("console").join("widgets"),
             trust: super::script::Trust::default(),
             scripts: super::script::Registry::empty(),
+            layout_path: layout_path(None),
             alert_log: std::collections::VecDeque::new(),
             alert_seq: 0,
         }
@@ -839,7 +874,7 @@ impl App {
             self.status = ("layout is read-only".into(), Severity::Warn);
             return;
         }
-        match persist::save(&tree_path(), &self.tree) {
+        match persist::save(&self.layout_path, &self.tree) {
             Ok(()) => self.status = ("layout saved".into(), Severity::Ok),
             Err(e) => self.status = (e.to_string(), Severity::Error),
         }
@@ -1636,19 +1671,27 @@ impl App {
     }
 }
 
-/// Run the tiling console against the resolved server. Loads the saved layout
-/// (blank on first run), drives the event loop with the async fetch layer, and
-/// saves the layout on exit. NOT yet the live `Command::Console` entry — the
-/// cutover is the final stage.
-pub async fn run(url: Option<&str>) -> Result<()> {
+/// Run the console against the resolved server, on the given layout `profile`
+/// (`None` = the default workspace). Loads the profile's saved layout (blank on
+/// first run), drives the event loop with the async fetch layer, and saves the
+/// layout on exit. Each profile has its own file + single-instance lock, so
+/// several consoles can run side by side.
+pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     let client = Client::resolve(url);
-    let path = tree_path();
+    let path = layout_path(profile);
+    // A named profile's directory may not exist yet — create it so the first
+    // save succeeds.
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     let lock = persist::lock_path(&path);
-    // Single-instance write-lock: a second console runs read-only rather than
-    // clobbering the first's layout (tiling.md §6).
+    // Single-instance write-lock PER PROFILE: a second console on the SAME
+    // profile runs read-only rather than clobbering its layout; different
+    // profiles are independent and both writable (tiling.md §6).
     let have_write = persist::try_acquire(&lock);
     let loaded = persist::load(&path);
     let mut app = App::new(loaded.tree);
+    app.layout_path = path.clone();
     // Overlay the operator's local keybindings (tiling.md §9a).
     let kb_path = quant::paths::config_dir()
         .join("console")
@@ -2170,6 +2213,32 @@ mod tests {
             kinds.contains(&target.to_string()),
             "placed runs: {kinds:?}"
         );
+    }
+
+    #[test]
+    fn ctrl_w_shift_q_quits() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('Q'), false));
+        assert!(app.quit, "Ctrl-w Q quits");
+    }
+
+    #[test]
+    fn profiles_scope_the_layout_path() {
+        // Default profile → the shared tree.json; named → an isolated file.
+        let def = layout_path(None);
+        let a = layout_path(Some("trading"));
+        let b = layout_path(Some("research"));
+        assert!(def.ends_with("console/tree.json"));
+        assert!(a.ends_with("console/profiles/trading/tree.json"), "{a:?}");
+        assert!(b.ends_with("console/profiles/research/tree.json"), "{b:?}");
+        assert_ne!(a, b, "different profiles get different files");
+        assert_ne!(a, def);
+        // A name is reduced to one safe path segment.
+        assert_eq!(sanitize_profile("../etc"), "etc");
+        assert_eq!(sanitize_profile("my desk!"), "my_desk");
+        assert_eq!(sanitize_profile(""), "default");
+        assert_eq!(sanitize_profile("///"), "default");
     }
 
     #[test]

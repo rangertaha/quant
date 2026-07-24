@@ -178,12 +178,19 @@ no migration when the store schema changes.
 ~/.config/quant/console/
   keybindings.json   sequence-trie bindings (i3-style); user > script > default
   theme.json         palette tokens
-  tree.json          the layout tree (below)
-  state.json         active-tab hint (advisory, §2)
-  tree.lock          single-instance lock (below)
+  tree.json          the DEFAULT profile's layout tree (below)
+  tree.lock          the default profile's single-instance lock (below)
+  trusted.json       trusted-script approvals (§9)
   widgets/*.rhai     console widget scripts (§9)
-  widgets.trust      trusted-script + default-key-shadow approvals (§9)
+  profiles/<name>/   a NAMED profile — its own tree.json + tree.lock
 ```
+
+**Profiles.** `quant console --profile <name>` (`-p`) opens an independent
+workspace: only the *layout* (and its lock) is per-profile; keybindings, theme,
+`trusted.json`, and widget scripts stay shared at the console root. So several
+consoles can run side by side — `-p trading`, `-p research` — each saving its
+own layout. The unnamed default writes the root `tree.json` (backward
+compatible). A name is reduced to one safe path segment.
 
 This SUPERSEDES the earlier "theme/keybindings as DB records" notes — all
 console config is local now, because config is how the UI looks and behaves
