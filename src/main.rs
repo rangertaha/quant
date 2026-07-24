@@ -155,7 +155,7 @@ enum Command {
         visible_alias = "app",
         after_help = "EXAMPLE:\n\
         \x20 quant console\n\n\
-        KEYS: Ctrl-w n add widget \u{b7} Ctrl-w s/v split \u{b7} Ctrl-w h/j/k/l focus \u{b7} gt tab \u{b7} F1 help \u{b7} Ctrl-w q close"
+        KEYS: Ctrl-w n add widget \u{b7} Ctrl-w s/v split \u{b7} Ctrl-w h/j/k/l focus \u{b7} gt tab \u{b7} F1 help \u{b7} Ctrl-w q close \u{b7} Ctrl-w Q (or :q) quit"
     )]
     Console {
         /// Server URL [default: session/QUANT_SERVER/localhost]
