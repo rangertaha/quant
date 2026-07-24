@@ -340,7 +340,7 @@ fn render_splash(f: &mut Frame, area: Rect, theme: &Theme) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn tab_label(t: &Tile, idx: usize) -> String {
+pub(crate) fn tab_label(t: &Tile, idx: usize) -> String {
     match t {
         Tile::Split { name: Some(n), .. } | Tile::Leaf { name: Some(n), .. } => n.clone(),
         Tile::Leaf { widget, .. } => widget.kind.clone(),

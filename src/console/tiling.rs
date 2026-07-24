@@ -520,6 +520,8 @@ pub struct App {
     scripts: super::script::Registry,
     /// The layout file this console reads/writes (per profile).
     layout_path: PathBuf,
+    /// Clickable root-tab hitboxes from the last render: `(x0, x1, y, index)`.
+    tab_hits: Vec<(u16, u16, u16, usize)>,
     /// Alerts this console has fired from grid rules, newest first (bounded).
     /// Mirrored into the snapshot as `/console/alerts` for the Notices widget.
     alert_log: std::collections::VecDeque<serde_json::Value>,
@@ -556,6 +558,7 @@ impl App {
             trust: super::script::Trust::default(),
             scripts: super::script::Registry::empty(),
             layout_path: layout_path(None),
+            tab_hits: Vec::new(),
             alert_log: std::collections::VecDeque::new(),
             alert_seq: 0,
         }
@@ -877,6 +880,23 @@ impl App {
         match persist::save(&self.layout_path, &self.tree) {
             Ok(()) => self.status = ("layout saved".into(), Severity::Ok),
             Err(e) => self.status = (e.to_string(), Severity::Error),
+        }
+    }
+
+    /// A left-click at `(col, row)`. A click on the root tab strip selects that
+    /// tab; other clicks are ignored (widget-level clicks are a later step).
+    pub fn handle_mouse(&mut self, col: u16, row: u16) {
+        if let Some(&(.., idx)) = self
+            .tab_hits
+            .iter()
+            .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
+        {
+            if let Tile::Split { focused, .. } = &mut self.tree {
+                if *focused != idx {
+                    *focused = idx;
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -1254,6 +1274,23 @@ impl App {
                 Paragraph::new(format!(" ⚠ {reason} ")).style(self.theme.status(Severity::Error)),
                 banner,
             );
+        }
+
+        // Record the root tab strip's clickable hitboxes (mirrors render_tabbed:
+        // ` label ` segments with a one-space gutter, at the top of `body`).
+        self.tab_hits.clear();
+        if let Tile::Split {
+            layout: SplitLayout::Tabbed | SplitLayout::Stacked,
+            children,
+            ..
+        } = &self.tree
+        {
+            let mut x = body.x;
+            for (i, child) in children.iter().enumerate() {
+                let w = super::render::tab_label(child, i).chars().count() as u16 + 2;
+                self.tab_hits.push((x, x + w.saturating_sub(1), body.y, i));
+                x += w + 1;
+            }
         }
 
         render_tree(
@@ -1714,7 +1751,10 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     let mut fetcher = Fetcher::new(client.clone());
 
     let mut terminal = ratatui::init();
+    // Capture mouse events (tab clicks); disabled again on restore.
+    let _ = crossterm::execute!(std::io::stdout(), event::EnableMouseCapture);
     let result = event_loop(&mut terminal, &mut app, &mut fetcher, &client);
+    let _ = crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
     ratatui::restore();
 
     // Persist the layout on exit unless read-only; release the lock if held.
@@ -1760,6 +1800,11 @@ fn event_loop(
         if event::poll(POLL).map_err(oops)? {
             match event::read().map_err(oops)? {
                 Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k),
+                Event::Mouse(m)
+                    if m.kind == event::MouseEventKind::Down(event::MouseButton::Left) =>
+                {
+                    app.handle_mouse(m.column, m.row);
+                }
                 Event::Resize(..) => app.dirty = true,
                 _ => {}
             }
@@ -2213,6 +2258,30 @@ mod tests {
             kinds.contains(&target.to_string()),
             "placed runs: {kinds:?}"
         );
+    }
+
+    #[test]
+    fn clicking_a_tab_selects_it() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::leaf("bots").named("one"),
+                Tile::leaf("runs").named("two"),
+            ],
+        );
+        let mut app = App::new(tree);
+        let _ = frame(&mut app, 80, 12); // render populates the tab hitboxes
+        assert!(matches!(&app.tree, Tile::Split { focused: 0, .. }));
+        // Click inside the second tab's hitbox → it becomes focused.
+        let (x0, _, y, _) = *app.tab_hits.iter().find(|&&(.., i)| i == 1).unwrap();
+        app.handle_mouse(x0, y);
+        assert!(
+            matches!(&app.tree, Tile::Split { focused: 1, .. }),
+            "second tab selected"
+        );
+        // A click off the strip changes nothing.
+        app.handle_mouse(250, 250);
+        assert!(matches!(&app.tree, Tile::Split { focused: 1, .. }));
     }
 
     #[test]
