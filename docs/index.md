@@ -105,7 +105,7 @@ is reference you reach for when you need it.
 | [planning/desktop-app-plan.md](planning/desktop-app-plan.md) | The Tauri desktop client — phased plan | ○ |
 | [planning/data-platform.md](planning/data-platform.md) | Heterogeneous dimensional storage — InfluxDB model, per-shape stores, entity resolution | ○ |
 | [planning/dataflow-engine/](planning/dataflow-engine/plan.md) | The typed live-DAG microkernel refactor — one Event bus, plugin nodes, reconcile-from-DB, live mutation, frontier merge; 12 diagrams. Kernel + no-money pipeline built | ◐ |
-| [planning/console/](planning/console/plan.md) | Operator console — the [plan](planning/console/plan.md) (forward), the i3-copied [tiling spec](planning/console/tiling.md) (keys/scripting/security), and [research + widget data sources](planning/console/design.md). User builds their own UI from widgets; base console built, tiling on hold | ◐ |
+| [planning/console/](planning/console/architecture.md) | Operator console — the i3-style tiling TUI. Diagram-first [architecture](planning/console/architecture.md) + [tiling spec](planning/console/tiling.md) + [plan](planning/console/plan.md). Operator builds their own UI from widgets; base built, tiling on hold | ◐ |
 | [planning/multi-asset.md](planning/multi-asset.md) | Multi-asset domain model — Crypto/Forex/Futures/Options; phased | ○ |
 | [planning/market-data-levels.md](planning/market-data-levels.md) | L1/L2/L3 market data — model built, Coinbase L1 live; phased | ◐ |
 | [planning/prediction-markets.md](planning/prediction-markets.md) | Kalshi + Polymarket (US/Intl) venues — Kalshi book engine built; phased | ◐ |
