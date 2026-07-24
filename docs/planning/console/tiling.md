@@ -26,8 +26,21 @@ struct Widget {
 }
 ```
 
-One tree per Section (i3: one tree per workspace). Sections are the
-workspaces; `1..9` switches; each Section restores its own focus path.
+**Workspaces are records, not code (decided 2026-07-29 — sections
+abolished):** a workspace = an entity record `{number, name, tree,
+required_permission?}`. The former 8 sections ship as SEED records on an
+empty store — renamable, deletable, rearrangeable. `1..9`, the tab row,
+and `:` search read the records. Invariants: ≥1 workspace always exists;
+every widget kind stays reachable via the picker/search even with all
+defaults deleted. Each workspace restores its own focus path.
+
+**No footer (decided 2026-07-29):** chrome is ONE row — the workspace
+tabs. No persistent bottom bars: `:` summons a transient command line
+(vim-exact), status messages appear bottom-left and fade, pending-key +
+which-key popups carry discoverability, and the truth strip
+(mode/kill/equity) is a WIDGET placed in workspace trees (seeded into the
+defaults). Hard exception: KILL TRIPPED or a live-armed broker forces a
+persistent one-line danger banner — safety outranks minimalism.
 
 ## 2. Focus = a path of markers (i3's per-container focus memory)
 

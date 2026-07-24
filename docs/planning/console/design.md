@@ -97,6 +97,11 @@ record materializes as an extra tab inside MONITOR or OBJECTS. The UI's own
 configuration lives in the same store it edits, exactly like `keybinding`
 records already do.
 
+> **2026-07-29:** sections are ABOLISHED as a fixed concept — workspaces
+> are records (the 8 below ship as seeds), and the footer is removed
+> (chrome = one tab row; `:`/status are transient; truth-strip is a
+> widget with a forced danger banner exception). See tiling.md §1.
+
 ## 3b. The composition hierarchy (the operator's taxonomy)
 
 Every screen decomposes the same five ways — the shared vocabulary for code,
