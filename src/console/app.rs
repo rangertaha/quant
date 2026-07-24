@@ -2485,6 +2485,31 @@ mod tests {
         assert!(app.command.is_none());
     }
 
+    /// F1 opens the help overlay in EVERY mode — including Form, where
+    /// printable keys (like '?') are captured as text.
+    #[test]
+    fn f1_opens_help_everywhere() {
+        use super::super::keymap::{Intent, Keymap, Mode};
+        let km = Keymap::default();
+        for mode in [
+            Mode::Tree,
+            Mode::Records,
+            Mode::Form,
+            Mode::Relations,
+            Mode::Sheet,
+            Mode::Deck,
+        ] {
+            use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
+            let k = KeyEvent {
+                code: KeyCode::F(1),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Press,
+                state: KeyEventState::NONE,
+            };
+            assert_eq!(km.lookup(mode, &k), Some(Intent::Help), "{mode:?}");
+        }
+    }
+
     /// The bottom bar renders Search left and the mode's Actions right;
     /// the menu tabs are numbered.
     #[test]

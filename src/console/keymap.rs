@@ -132,6 +132,11 @@ pub struct Binding {
 
 const TREE: &[Binding] = &[
     Binding {
+        keys: &[KeyCode::F(1)],
+        intent: Intent::Help,
+        help: "help",
+    },
+    Binding {
         keys: &[KeyCode::Char(':')],
         intent: Intent::Command,
         help: "search",
@@ -169,6 +174,11 @@ const TREE: &[Binding] = &[
 ];
 
 const RECORDS: &[Binding] = &[
+    Binding {
+        keys: &[KeyCode::F(1)],
+        intent: Intent::Help,
+        help: "help",
+    },
     Binding {
         keys: &[KeyCode::Char(':')],
         intent: Intent::Command,
@@ -233,6 +243,11 @@ const RECORDS: &[Binding] = &[
 
 const FORM: &[Binding] = &[
     Binding {
+        keys: &[KeyCode::F(1)],
+        intent: Intent::Help,
+        help: "help",
+    },
+    Binding {
         keys: &[KeyCode::Up],
         intent: Intent::Up,
         help: "field ↑",
@@ -265,6 +280,16 @@ const FORM: &[Binding] = &[
 ];
 
 const RELATIONS: &[Binding] = &[
+    Binding {
+        keys: &[KeyCode::F(1)],
+        intent: Intent::Help,
+        help: "help",
+    },
+    Binding {
+        keys: &[KeyCode::Char('?')],
+        intent: Intent::Help,
+        help: "help",
+    },
     Binding {
         keys: &[KeyCode::Up],
         intent: Intent::Up,
@@ -309,6 +334,11 @@ const RELATIONS: &[Binding] = &[
 
 const SHEET: &[Binding] = &[
     Binding {
+        keys: &[KeyCode::F(1)],
+        intent: Intent::Help,
+        help: "help",
+    },
+    Binding {
         keys: &[KeyCode::Char(':')],
         intent: Intent::Command,
         help: "search",
@@ -341,6 +371,11 @@ const SHEET: &[Binding] = &[
 ];
 
 const DECK: &[Binding] = &[
+    Binding {
+        keys: &[KeyCode::F(1)],
+        intent: Intent::Help,
+        help: "help",
+    },
     Binding {
         keys: &[KeyCode::Char(':')],
         intent: Intent::Command,
