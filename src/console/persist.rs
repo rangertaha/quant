@@ -199,6 +199,48 @@ pub fn save(path: &Path, root: &Tile) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// The single-instance lock path for a layout file.
+pub fn lock_path(tree: &Path) -> PathBuf {
+    tree.with_extension("lock")
+}
+
+/// Try to acquire the layout write-lock (tiling.md §6). Returns `true` if this
+/// process now owns writes; `false` when another live console holds it (the
+/// caller then runs read-only). A stale lock from a dead process is taken over.
+pub fn try_acquire(lock: &Path) -> bool {
+    if let Ok(s) = std::fs::read_to_string(lock) {
+        if let Ok(pid) = s.trim().parse::<u32>() {
+            if pid != std::process::id() && pid_alive(pid) {
+                return false;
+            }
+        }
+    }
+    if let Some(parent) = lock.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(lock, std::process::id().to_string()).is_ok()
+}
+
+/// Release a held lock (best-effort; a leftover file is reclaimed as stale).
+pub fn release(lock: &Path) {
+    let _ = std::fs::remove_file(lock);
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // signal 0 probes existence: 0 = alive (ours), EPERM = alive (not ours).
+        let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        // No cheap liveness probe — assume alive so we don't steal a live lock.
+        let _ = pid;
+        true
+    }
+}
+
 /// Rename an unreadable file to the first free `tree.json.bad-<n>` (never
 /// clobbering a prior one). Returns the path it went to.
 fn set_aside(path: &Path) -> Option<PathBuf> {
@@ -304,6 +346,36 @@ mod tests {
         assert!(loaded.note.as_deref().unwrap().contains("bad-1"));
         assert!(dir.path().join("tree.json.bad-1").exists());
         assert!(matches!(loaded.tree, Tile::Split { .. }), "blank root");
+    }
+
+    #[test]
+    fn lock_is_exclusive_then_reclaimable() {
+        let dir = tempdir().unwrap();
+        let lock = dir.path().join("tree.lock");
+        // free → acquired.
+        assert!(try_acquire(&lock));
+        assert!(lock.exists());
+        // held by a live pid (ours) → a second acquire still succeeds because it
+        // is the SAME process; simulate another live owner with a bogus-but-live
+        // pid by writing our own pid is our-pid (ours passes). Write a definitely
+        // dead pid → reclaimable.
+        std::fs::write(&lock, "999999999").unwrap();
+        assert!(try_acquire(&lock), "a dead pid's lock is reclaimed");
+        // release removes it.
+        release(&lock);
+        assert!(!lock.exists());
+    }
+
+    #[test]
+    fn a_live_foreign_lock_blocks_write() {
+        let dir = tempdir().unwrap();
+        let lock = dir.path().join("tree.lock");
+        // pid 1 (init) is always alive and not ours → blocks.
+        std::fs::write(&lock, "1").unwrap();
+        assert!(
+            !try_acquire(&lock),
+            "a live foreign lock blocks write access"
+        );
     }
 
     #[test]

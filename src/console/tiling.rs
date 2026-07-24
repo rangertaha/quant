@@ -428,11 +428,20 @@ impl App {
 pub async fn run(url: Option<&str>) -> Result<()> {
     let client = Client::resolve(url);
     let path = tree_path();
+    let lock = persist::lock_path(&path);
+    // Single-instance write-lock: a second console runs read-only rather than
+    // clobbering the first's layout (tiling.md §6).
+    let have_write = persist::try_acquire(&lock);
     let loaded = persist::load(&path);
     let mut app = App::new(loaded.tree);
-    app.read_only = loaded.read_only;
+    app.read_only = loaded.read_only || !have_write;
     if let Some(note) = loaded.note {
         app.status = (note, Severity::Warn);
+    } else if !have_write {
+        app.status = (
+            "layout read-only — another console owns it".into(),
+            Severity::Warn,
+        );
     }
     let mut fetcher = Fetcher::new(client);
 
@@ -440,9 +449,12 @@ pub async fn run(url: Option<&str>) -> Result<()> {
     let result = event_loop(&mut terminal, &mut app, &mut fetcher);
     ratatui::restore();
 
-    // Persist the layout on exit unless another console owns the file.
+    // Persist the layout on exit unless read-only; release the lock if held.
     if !app.read_only {
         let _ = persist::save(&path, &app.tree);
+    }
+    if have_write {
+        persist::release(&lock);
     }
     result
 }

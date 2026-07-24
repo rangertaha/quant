@@ -161,6 +161,9 @@ enum Command {
         /// Server URL [default: session/QUANT_SERVER/localhost]
         #[arg(long, value_name = "URL")]
         url: Option<String>,
+        /// Preview the experimental i3-style tiling console (in development).
+        #[arg(long)]
+        tiling: bool,
     },
     #[command(after_help = "EXAMPLE:\n\
         \x20 QUANT_TOKEN=secret quant tui --url http://127.0.0.1:8088\n\n\
@@ -903,7 +906,13 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Tui { url, interval } => tui::run(url.as_deref(), interval).await,
-        Command::Console { url } => console::run(url.as_deref()).await,
+        Command::Console { url, tiling } => {
+            if tiling {
+                console::tiling::run(url.as_deref()).await
+            } else {
+                console::run(url.as_deref()).await
+            }
+        }
         Command::Plugin { cmd } => match cmd {
             PluginCmd::List { url } => tui_plugin::list(url.as_deref()).await,
             PluginCmd::Get { plugin, url } => tui_plugin::show(&plugin, url.as_deref()).await,
