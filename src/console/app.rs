@@ -5,6 +5,13 @@
 //! transform intents materialize into a [`GraphOp`] the client applies — the
 //! architecture the design rule demands: *navigation is pure; keys apply
 //! graph transformations*.
+//!
+//! The composition hierarchy (the operator's taxonomy) and where each level
+//! lives: **App** ([`App`] + chrome) → **Sections** (the numbered menu,
+//! [`Node::section`]) → **Layouts** ([`Region`] grids, the [`Pane::Deck`]
+//! push/pop columns, or a single pane) → **Panels** ([`PanelKind`],
+//! [`DeckCol`]) → **Components** ([`table`], forms, key/value lists) →
+//! **Elements** (cells, editors, spans).
 
 use std::collections::BTreeMap;
 

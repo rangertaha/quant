@@ -90,6 +90,26 @@ record materializes as an extra tab inside MONITOR or OBJECTS. The UI's own
 configuration lives in the same store it edits, exactly like `keybinding`
 records already do.
 
+## 3b. The composition hierarchy (the operator's taxonomy)
+
+Every screen decomposes the same five ways — the shared vocabulary for code,
+docs, and future `view` records:
+
+```
+App                the console: chrome + one active section
+└─ Sections        the numbered menu places (1 MONITOR … 5 PLUGINS)
+   └─ Layouts      how a section arranges space: a static Region grid
+                   (MONITOR), a dynamic push/pop deck (traverse), or a
+                   single pane (records/form/sheet)
+      └─ Panels    the boxes in layout regions (BOTS, BROKERS, a deck column)
+         └─ Components   what fills a panel: a table, a form, a key/value
+                         list, a flow strip
+            └─ Elements  the atoms: cells, editors, markers, status spans
+```
+
+Layouts vary (grid vs deck vs single) but the levels never do; `view`
+records will describe Sections→Layouts→Panels→Components as data.
+
 ## 4. The navigation grammar
 
 ```
