@@ -196,6 +196,12 @@ pub trait Widget {
     /// Attach any trusted listener scripts the widget's config asks for, from
     /// the console's script registry. Default: no scripts. Called by the app.
     fn attach_scripts(&mut self, _registry: &super::script::Registry) {}
+    /// Is the widget capturing free text this frame (e.g. a grid search or rule
+    /// prompt)? When true the app feeds it raw keys, bypassing its own key
+    /// leaders. Default: false.
+    fn wants_raw_keys(&self) -> bool {
+        false
+    }
 }
 
 /// Per-leaf widget instances, so cursor/scroll state survives refresh
@@ -367,6 +373,9 @@ impl Widget for BotsWidget {
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
     }
+    fn wants_raw_keys(&self) -> bool {
+        self.grid.is_capturing()
+    }
 }
 
 /// The recent runs — id, kind, symbol, return (formatted `+x.xx%`, colored by
@@ -444,6 +453,9 @@ impl Widget for RunsWidget {
     }
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
+    }
+    fn wants_raw_keys(&self) -> bool {
+        self.grid.is_capturing()
     }
 }
 
@@ -601,6 +613,9 @@ impl Widget for BrokersWidget {
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
     }
+    fn wants_raw_keys(&self) -> bool {
+        self.grid.is_capturing()
+    }
 }
 
 /// Order-flow counters parsed from the Prometheus `/metrics` text.
@@ -734,6 +749,9 @@ impl Widget for AlertsWidget {
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
     }
+    fn wants_raw_keys(&self) -> bool {
+        self.grid.is_capturing()
+    }
 }
 
 /// Map an alert severity (`low`/`mid`/`high`/`critical`) to a display tone.
@@ -816,6 +834,9 @@ impl Widget for NoticesWidget {
     }
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
+    }
+    fn wants_raw_keys(&self) -> bool {
+        self.grid.is_capturing()
     }
 }
 
@@ -961,6 +982,9 @@ impl Widget for RecordsWidget {
     }
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
+    }
+    fn wants_raw_keys(&self) -> bool {
+        self.grid.is_capturing()
     }
     fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
         let (c, r) = self.data(snap);
@@ -1221,6 +1245,9 @@ impl Widget for TableWidget {
     }
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
+    }
+    fn wants_raw_keys(&self) -> bool {
+        self.grid.is_capturing()
     }
 }
 

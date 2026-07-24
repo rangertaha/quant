@@ -508,6 +508,13 @@ impl Grid {
         }
     }
 
+    /// Is the grid capturing free text (search or a rule prompt)? While it is,
+    /// the host must feed it raw keys — the app's `:`/`g`/digit leaders must not
+    /// steal characters meant for the buffer.
+    pub fn is_capturing(&self) -> bool {
+        self.searching || self.prompt.is_some()
+    }
+
     /// The key of the row the cursor is on, given the current data — the stable
     /// selection identity a host can act on (e.g. the records widget's CRUD).
     pub fn selected_key(&self, columns: &[Column], rows: &[GridRow]) -> Option<String> {

@@ -691,6 +691,13 @@ impl App {
             return;
         }
         let chord = Chord::from_event(&k);
+        // A focused widget capturing text (grid search / rule prompt) gets the
+        // raw key — the app's `:`/`g`/digit leaders must not steal characters
+        // meant for its buffer.
+        if !self.pending.is_active() && self.focused_wants_raw() {
+            self.route_to_widget(chord);
+            return;
+        }
         // The `:` command-line leader (fixed, i3/vim-style) when idle in a
         // normal mode and no key sequence is mid-build.
         if self.mode == "normal"
@@ -836,6 +843,15 @@ impl App {
             Ok(()) => self.status = ("layout saved".into(), Severity::Ok),
             Err(e) => self.status = (e.to_string(), Severity::Error),
         }
+    }
+
+    /// Is the focused widget capturing free text (so it should get raw keys)?
+    fn focused_wants_raw(&self) -> bool {
+        self.tree
+            .focused_leaf()
+            .map(Tile::id)
+            .and_then(|id| self.store.get(&id))
+            .is_some_and(|w| w.wants_raw_keys())
     }
 
     /// Hand a key to the focused widget; queue any effect it requests.
@@ -2580,6 +2596,54 @@ mod tests {
             "submit status: {}",
             app.status.0
         );
+    }
+
+    #[test]
+    fn grid_text_prompt_gets_raw_keys_and_persists_a_rule() {
+        // Regression: while a grid captures text, the app's `:`/`g`/digit
+        // leaders must not steal characters. Typing `pnl < 0 danger row` (note
+        // the `g` in "danger" and the spaces) must reach the buffer and persist.
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:position"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/position",
+            serde_json::json!({"entities":[{"id":"p1","props":{"pnl":-5}}]}),
+        );
+        app.sync_store();
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
+        app.handle_key(key(KeyCode::Char('h'), false)); // highlight prompt
+        for c in "pnl < 0 danger row".chars() {
+            let code = if c == ' ' {
+                KeyCode::Char(' ')
+            } else {
+                KeyCode::Char(c)
+            };
+            app.handle_key(key(code, false));
+        }
+        app.handle_key(key(KeyCode::Enter, false)); // commit
+                                                    // The rule persisted into the leaf config (survives a reload).
+        let Tile::Split { children, .. } = &app.tree else {
+            panic!("root split");
+        };
+        let Tile::Leaf { widget, .. } = &children[0] else {
+            panic!("leaf");
+        };
+        let hl = widget
+            .config
+            .get("highlights")
+            .and_then(|v| v.as_array())
+            .expect("highlights persisted");
+        assert_eq!(hl.len(), 1, "one highlight rule: {:?}", widget.config);
+        assert_eq!(hl[0]["col"], "pnl");
+        assert_eq!(hl[0]["tone"], "danger");
+        assert_eq!(hl[0]["target"], "row");
     }
 
     #[test]
