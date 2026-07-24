@@ -31,6 +31,10 @@ pub mod render;
 // The Widget trait + built-in widgets (build stage 3c). Not yet wired.
 #[allow(dead_code)]
 pub mod widget;
+// The tiling console app — dispatch + render (build stage 3d). Not yet the
+// live entry point (Command::Console still uses the current console).
+#[allow(dead_code)]
+pub mod tiling;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};

@@ -8,12 +8,14 @@
 //! placeholder for now. No mutation, no I/O.
 
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use super::theme::Theme;
+use super::theme::{Severity, Theme};
 use super::tile::{SplitLayout, Tile, PPT};
+use super::widget::{self, Align, Row, Snapshot, Tone};
 
 /// Below this the content can't render usefully — show a marker instead.
 const MIN_W: u16 = 8;
@@ -21,13 +23,20 @@ const MIN_H: u16 = 3;
 
 /// Render `tile` into `area`. `on_focus` = this node is on the root→leaf focus
 /// path (so a leaf with `on_focus` is THE focused leaf).
-pub fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, theme: &Theme) {
+pub fn render_tree(
+    f: &mut Frame,
+    area: Rect,
+    tile: &Tile,
+    on_focus: bool,
+    theme: &Theme,
+    snap: &Snapshot,
+) {
     if area.width < MIN_W || area.height < MIN_H {
         f.render_widget(Paragraph::new("▢").style(theme.muted()), area);
         return;
     }
     match tile {
-        Tile::Leaf { .. } => render_leaf(f, area, tile, on_focus, theme),
+        Tile::Leaf { .. } => render_leaf(f, area, tile, on_focus, theme, snap),
         Tile::Split {
             layout,
             children,
@@ -48,17 +57,24 @@ pub fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, theme
                         focused: *focused,
                         on_focus,
                     };
-                    render_axis(f, area, &axis, theme);
+                    render_axis(f, area, &axis, theme, snap);
                 }
                 SplitLayout::Tabbed | SplitLayout::Stacked => {
-                    render_tabbed(f, area, children, *focused, on_focus, theme);
+                    render_tabbed(f, area, children, *focused, on_focus, theme, snap);
                 }
             }
         }
     }
 }
 
-fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, theme: &Theme) {
+fn render_leaf(
+    f: &mut Frame,
+    area: Rect,
+    tile: &Tile,
+    on_focus: bool,
+    theme: &Theme,
+    snap: &Snapshot,
+) {
     let Tile::Leaf { name, widget, .. } = tile else {
         return;
     };
@@ -77,11 +93,66 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, theme: &T
         .border_style(theme.border(on_focus));
     let inner = block.inner(area);
     f.render_widget(block, area);
-    // Placeholder content until the Widget trait lands (stage 3c).
-    f.render_widget(
-        Paragraph::new(Line::styled(format!("[{}]", widget.kind), theme.muted())),
-        inner,
-    );
+    match widget::build(&widget.kind, &widget.config) {
+        Some(w) => render_rows(f, inner, &w.view(snap), theme),
+        None => f.render_widget(
+            Paragraph::new(Line::styled(
+                format!("unknown widget: {}", widget.kind),
+                theme.status(Severity::Warn),
+            )),
+            inner,
+        ),
+    }
+}
+
+/// Map a semantic cell tone to a concrete style.
+fn tone_style(theme: &Theme, tone: Tone) -> Style {
+    match tone {
+        Tone::Text => Style::default(),
+        Tone::Muted => theme.muted(),
+        Tone::Accent => theme.focus(),
+        Tone::Ok => theme.status(Severity::Ok),
+        Tone::Warn => theme.status(Severity::Warn),
+        Tone::Danger => theme.status(Severity::Error),
+    }
+}
+
+/// Content-fit table of widget rows: columns exactly as wide as their widest
+/// cell, single-space gutters; only the visible rows are built (viewport
+/// windowing — the perf requirement).
+fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme) {
+    if rows.is_empty() {
+        f.render_widget(Paragraph::new(Line::styled("no data", theme.muted())), area);
+        return;
+    }
+    let ncols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..ncols)
+        .map(|c| {
+            rows.iter()
+                .filter_map(|r| r.cells.get(c))
+                .map(|cell| cell.text.chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut lines = Vec::new();
+    for row in rows.iter().take(area.height as usize) {
+        let mut spans = Vec::new();
+        for (c, cell) in row.cells.iter().enumerate() {
+            if c > 0 {
+                spans.push(Span::raw(" "));
+            }
+            let w = widths[c];
+            let text = if cell.align == Align::Right {
+                format!("{:>w$}", cell.text)
+            } else {
+                format!("{:<w$}", cell.text)
+            };
+            spans.push(Span::styled(text, tone_style(theme, cell.tone)));
+        }
+        lines.push(Line::from(spans));
+    }
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 /// A Rows/Cols split's render inputs.
@@ -93,7 +164,7 @@ struct Axis<'a> {
     on_focus: bool,
 }
 
-fn render_axis(f: &mut Frame, area: Rect, axis: &Axis, theme: &Theme) {
+fn render_axis(f: &mut Frame, area: Rect, axis: &Axis, theme: &Theme, snap: &Snapshot) {
     let constraints: Vec<Constraint> = axis
         .weights
         .iter()
@@ -105,7 +176,14 @@ fn render_axis(f: &mut Frame, area: Rect, axis: &Axis, theme: &Theme) {
         Layout::vertical(constraints).split(area)
     };
     for (i, (rect, child)) in rects.iter().zip(axis.children).enumerate() {
-        render_tree(f, *rect, child, axis.on_focus && i == axis.focused, theme);
+        render_tree(
+            f,
+            *rect,
+            child,
+            axis.on_focus && i == axis.focused,
+            theme,
+            snap,
+        );
     }
 }
 
@@ -116,6 +194,7 @@ fn render_tabbed(
     focused: usize,
     on_focus: bool,
     theme: &Theme,
+    snap: &Snapshot,
 ) {
     let [strip, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
 
@@ -131,7 +210,7 @@ fn render_tabbed(
     f.render_widget(Paragraph::new(Line::from(spans)), strip);
 
     if let Some(child) = children.get(focused) {
-        render_tree(f, body, child, on_focus, theme);
+        render_tree(f, body, child, on_focus, theme, snap);
     }
 }
 
@@ -163,7 +242,8 @@ mod tests {
     fn draw(tile: &Tile, w: u16, h: u16) -> String {
         let theme = Theme::dark();
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| render_tree(f, f.area(), tile, true, &theme))
+        let snap = Snapshot::default();
+        term.draw(|f| render_tree(f, f.area(), tile, true, &theme, &snap))
             .unwrap();
         let buf = term.backend().buffer().clone();
         let mut out = String::new();

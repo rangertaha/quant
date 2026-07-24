@@ -222,6 +222,30 @@ impl Widget for RunsWidget {
     }
 }
 
+/// An empty placeholder — what a fresh split/add drops in until the picker
+/// fills it (internal kind, not in the catalog).
+pub struct EmptyWidget;
+
+impl Widget for EmptyWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta {
+            title: "empty".into(),
+            min_w: 8,
+            min_h: 1,
+            refresh_secs: 0,
+        }
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        Vec::new()
+    }
+    fn view(&self, _snap: &Snapshot) -> Vec<Row> {
+        vec![Row {
+            key: "empty".into(),
+            cells: vec![Cell::text("empty — Ctrl-w n to fill").toned(Tone::Muted)],
+        }]
+    }
+}
+
 /// Build a widget from its kind name + config. Returns `None` for an unknown
 /// kind (the caller renders a "unknown widget" cell). Scripted widgets join
 /// here in stage 4.
@@ -229,6 +253,7 @@ pub fn build(kind: &str, _config: &BTreeMap<String, Value>) -> Option<Box<dyn Wi
     match kind {
         "bots" => Some(Box::new(BotsWidget)),
         "runs" => Some(Box::new(RunsWidget)),
+        "empty" => Some(Box::new(EmptyWidget)),
         _ => None,
     }
 }
