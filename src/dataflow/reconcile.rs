@@ -295,7 +295,11 @@ mod tests {
         let log = Runtime::start(reconciled.services, reconciled.graph)
             .run_to_completion()
             .await;
-        assert_eq!(log.len(), 5, "3 ticks in + 2 smas emitted");
+        let flow = log
+            .iter()
+            .filter(|e| e.measurement != "node_metrics")
+            .count();
+        assert_eq!(flow, 5, "3 ticks in + 2 smas emitted");
 
         // The EventLog file holds the two warm SMA values, as line protocol.
         let file = std::fs::read_to_string(&log_path).unwrap();

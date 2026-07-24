@@ -140,14 +140,26 @@ impl GraphBuilder {
         let ports: Vec<Ports> = self.specs.iter().map(|s| s.ports.clone()).collect();
         let ids: Vec<String> = self.specs.iter().map(|s| s.id.clone()).collect();
         let nodes: Vec<Box<dyn Node>> = self.specs.into_iter().map(|s| s.node).collect();
+        let stats = vec![NodeStats::default(); nodes.len()];
         Ok(Graph {
             ids,
             nodes,
             ports,
+            stats,
             adj,
             order,
         })
     }
+}
+
+/// Per-node collar counters — deterministic (event counts, no clocks), so they
+/// can ride in the EventLog without breaking replay equality.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NodeStats {
+    /// Events this node handled.
+    pub events_in: u64,
+    /// Events this node emitted.
+    pub events_out: u64,
 }
 
 /// A validated, runnable dataflow graph.
@@ -156,6 +168,8 @@ pub struct Graph {
     ids: Vec<String>,
     nodes: Vec<Box<dyn Node>>,
     ports: Vec<Ports>,
+    /// The metrics collar: one counter set per node, updated by `run`.
+    stats: Vec<NodeStats>,
     /// Out-neighbours by node index.
     adj: Vec<Vec<usize>>,
     /// Topological execution order.
@@ -205,6 +219,10 @@ impl Graph {
             for ev in &batch {
                 let mut out = Vec::new();
                 self.nodes[i].handle(ev, &mut out);
+                // The collar: every node is instrumented by the kernel, not by
+                // itself — counts only, so the EventLog stays deterministic.
+                self.stats[i].events_in += 1;
+                self.stats[i].events_out += out.len() as u64;
                 for oev in out {
                     // Route to every downstream node that accepts this Type.
                     for &j in &self.adj[i] {
@@ -217,6 +235,32 @@ impl Graph {
             }
         }
         log
+    }
+
+    /// The collar's counters, per node id — deterministic event counts.
+    ///
+    /// Counters reset when a live mutation rebuilds the graph (a mutated graph
+    /// is a new graph); cumulative telemetry across mutations belongs to the
+    /// downstream metrics store, not the kernel.
+    pub fn stats(&self) -> Vec<(String, NodeStats)> {
+        self.ids.iter().cloned().zip(self.stats.clone()).collect()
+    }
+
+    /// Render the collar as `node_metrics` Events at `ts` — one per node,
+    /// tagged with the node id. Deterministic, so they may ride in the
+    /// EventLog; an exporter (InfluxDB/Prometheus) can consume them like any
+    /// other Event.
+    pub fn metrics_events(&self, ts: i64) -> Vec<Event> {
+        use crate::dataflow::event::Value;
+        self.stats()
+            .into_iter()
+            .map(|(id, s)| {
+                Event::new("node_metrics", ts)
+                    .tag("node", id)
+                    .field("in", Value::Int(s.events_in as i64))
+                    .field("out", Value::Int(s.events_out as i64))
+            })
+            .collect()
     }
 
     /// The number of nodes in the graph.

@@ -217,6 +217,16 @@ impl Runtime {
             }
             log.extend(emitted);
         }
+        // The collar's final word: per-node counters as `node_metrics` Events,
+        // stamped at the last timestamp that flowed. Deterministic counts, so
+        // the EventLog equality guarantee holds across replays.
+        let last_ts = log.last().map(|e| e.ts).unwrap_or(0);
+        log.extend(
+            self.graph
+                .as_ref()
+                .expect("graph present")
+                .metrics_events(last_ts),
+        );
         self.supervisor.shutdown().await;
         log
     }
@@ -256,7 +266,11 @@ mod tests {
             ["sma sma=150i 2", "sma sma=250i 3"]
         );
         // The EventLog holds inputs + emitted: 3 ticks + 2 smas.
-        assert_eq!(log.len(), 5);
+        let flow: Vec<&Event> = log
+            .iter()
+            .filter(|e| e.measurement != "node_metrics")
+            .collect();
+        assert_eq!(flow.len(), 5);
         assert_eq!(log.iter().filter(|e| e.measurement == "tick").count(), 3);
         assert_eq!(log.iter().filter(|e| e.measurement == "sma").count(), 2);
     }
@@ -480,6 +494,42 @@ mod tests {
                 .filter(|e| e.measurement == "approved_order")
                 .count(),
             3
+        );
+    }
+
+    /// The collar: every node's in/out counts ride the EventLog as
+    /// `node_metrics` Events — instrumentation is the kernel's job, so every
+    /// node (compiled or script) gets it without asking. Counts only, so the
+    /// determinism guarantee holds.
+    #[tokio::test]
+    async fn the_collar_reports_per_node_counts() {
+        let replay = ReplaySource::new(vec![tick(100, 1), tick(200, 2), tick(300, 3)]);
+        let sink = EventLogSink::new(&["sma"], None);
+        let graph = GraphBuilder::new()
+            .node("sma", Sma::new("tick", "sma", "px", 2))
+            .node("log", sink)
+            .edge("sma", "log")
+            .build()
+            .unwrap();
+        let rt = Runtime::start(vec![("replay".into(), Box::new(replay))], graph);
+        let log = rt.run_to_completion().await;
+
+        let metric = |node: &str| {
+            let ev = log
+                .iter()
+                .find(|e| e.measurement == "node_metrics" && e.tags["node"] == node)
+                .expect("metrics event present");
+            (ev.get_int("in").unwrap(), ev.get_int("out").unwrap())
+        };
+        // sma handled 3 ticks, emitted 2 warm values; the sink consumed both.
+        assert_eq!(metric("sma"), (3, 2));
+        assert_eq!(metric("log"), (2, 0));
+        // Stamped at the last flowing timestamp.
+        assert!(
+            log.iter()
+                .filter(|e| e.measurement == "node_metrics")
+                .all(|e| e.ts == 3),
+            "metrics stamped at the last ts"
         );
     }
 

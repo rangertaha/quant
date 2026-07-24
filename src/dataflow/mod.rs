@@ -54,7 +54,7 @@ pub mod watcher;
 
 pub use event::{Event, Value};
 pub use frontier::FrontierMerge;
-pub use graph::{BuildError, Graph, GraphBuilder};
+pub use graph::{BuildError, Graph, GraphBuilder, NodeStats};
 pub use mutate::{apply_changeset, validate_only};
 pub use node::{Node, Ports};
 pub use reconcile::{desired_nodes, reconcile, DesiredNodes, ReconcileError, Reconciled};
