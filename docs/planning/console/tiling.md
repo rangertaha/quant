@@ -85,6 +85,13 @@ Ctrl-w t / T      Layout(Tabbed/Stacked)  [count]Ctrl-w+  vim counts scale resiz
 Esc               cancels pending      Ctrl-w ?  /  F1   help overlay
 ```
 
+**The keymap is a sequence TRIE (vim-nested, decided 2026-07-28):**
+bindings are key SEQUENCES, not single keys — resolved through a prefix
+trie per mode with a pending state. `Ctrl-w` is just one branch (not a
+special case), `dd` becomes a real sequence, counts prefix any sequence,
+and `keybinding` records express sequences ("keys": "ctrl-w h", "g g").
+Any prefix that lingers shows its which-key completions.
+
 **Help is a binding, generated, and which-key'd:** `Ctrl-w ?` (and F1 from
 anywhere, as today) opens the help overlay with a TILE section rendered
 from this same binding table — it cannot drift. And if the `Ctrl-w`
