@@ -29,6 +29,24 @@ fn tree_path() -> PathBuf {
 
 /// Turn a picker choice into a widget spec. `records:<type>` becomes a records
 /// widget configured for that entity type; anything else is a plain kind.
+/// The record options for a reference field: "— none —" plus one entry per
+/// record of `target` currently in the snapshot, `(id, label)`.
+fn ref_options(snap: &Snapshot, target: &str) -> Vec<(String, String)> {
+    let mut opts = vec![(String::new(), "— none —".to_string())];
+    if let Some(entities) = snap
+        .get(&format!("/entity/of/{target}"))
+        .and_then(|v| v.get("entities"))
+        .and_then(|v| v.as_array())
+    {
+        for e in entities {
+            if let Some(id) = e.get("id").and_then(|v| v.as_str()) {
+                opts.push((id.to_string(), widget::entity_label(e)));
+            }
+        }
+    }
+    opts
+}
+
 fn spec_from_pick(pick: &str) -> WidgetSpec {
     if let Some(type_name) = pick.strip_prefix("records:") {
         let mut spec = WidgetSpec::new("records");
@@ -91,7 +109,17 @@ struct Picker {
 enum FieldInput {
     Text(String),
     Bool(bool),
-    Choice { options: Vec<String>, sel: usize },
+    Choice {
+        options: Vec<String>,
+        sel: usize,
+    },
+    /// A pointer to another entity: pick a record of `target` by its label; the
+    /// stored value is the chosen record's id. Option 0 is always "— none —".
+    Ref {
+        target: String,
+        options: Vec<(String, String)>,
+        sel: usize,
+    },
 }
 
 struct Field {
@@ -200,6 +228,32 @@ impl Form {
                     .and_then(|t| t.get("kind"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("Text");
+                // A reference property is a relation picker over the target
+                // type's records; its value is the chosen record's id.
+                if kind.eq_ignore_ascii_case("reference") {
+                    let target = p
+                        .get("type")
+                        .and_then(|t| t.get("target"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let options = ref_options(snap, &target);
+                    let cur = current.get(&key).and_then(|v| v.as_str());
+                    let sel = cur
+                        .and_then(|id| options.iter().position(|(oid, _)| oid == id))
+                        .unwrap_or(0);
+                    return Field {
+                        key,
+                        label,
+                        required,
+                        input: FieldInput::Ref {
+                            target,
+                            options,
+                            sel,
+                        },
+                        readonly: false,
+                    };
+                }
                 let options = p
                     .get("type")
                     .and_then(|t| t.get("options"))
@@ -337,9 +391,31 @@ impl Form {
                         obj.insert(f.key.clone(), serde_json::Value::String(o.clone()));
                     }
                 }
+                FieldInput::Ref { options, sel, .. } => {
+                    match options.get(*sel).map(|(id, _)| id.as_str()) {
+                        Some(id) if !id.is_empty() => {
+                            obj.insert(f.key.clone(), serde_json::Value::String(id.to_string()));
+                        }
+                        // "— none —" selected: required references are rejected.
+                        _ if f.required => return Err(format!("'{}' is required", f.key)),
+                        _ => {}
+                    }
+                }
             }
         }
         Ok(serde_json::Value::Object(obj))
+    }
+
+    /// The entity types this form's reference fields point at (so the app can
+    /// fetch their records to populate the pickers).
+    fn ref_targets(&self) -> Vec<String> {
+        self.fields
+            .iter()
+            .filter_map(|f| match &f.input {
+                FieldInput::Ref { target, .. } if !target.is_empty() => Some(target.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -839,6 +915,17 @@ impl App {
                                 }
                             }
                         }
+                        FieldInput::Ref { options, sel, .. } => {
+                            if !options.is_empty() {
+                                match code {
+                                    KeyCode::Right => *sel = (*sel + 1) % options.len(),
+                                    KeyCode::Left => {
+                                        *sel = (*sel + options.len() - 1) % options.len()
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -945,7 +1032,40 @@ impl App {
                 routes.push(r.to_string());
             }
         }
+        // While a form with reference fields is open, fetch the target types'
+        // records so the pickers can populate.
+        if let Some(form) = &self.form {
+            for t in form.ref_targets() {
+                let route = format!("/entity/of/{t}");
+                if !routes.contains(&route) {
+                    routes.push(route);
+                }
+            }
+        }
         routes
+    }
+
+    /// Populate an open form's reference pickers from the latest snapshot. Only
+    /// fills pickers still empty (just "— none —"), so a user's selection is
+    /// never clobbered by a later refetch.
+    fn refresh_form_refs(&mut self) {
+        let Some(form) = &mut self.form else { return };
+        for field in &mut form.fields {
+            if let FieldInput::Ref {
+                target,
+                options,
+                sel,
+            } = &mut field.input
+            {
+                if options.len() <= 1 {
+                    let fresh = ref_options(&self.snapshot, target);
+                    if fresh.len() > 1 {
+                        *options = fresh;
+                        *sel = 0;
+                    }
+                }
+            }
+        }
     }
 
     /// Cycle the root Tabbed container's active tab (gt / gT).
@@ -1364,6 +1484,12 @@ impl App {
                         options.get(*sel).map(String::as_str).unwrap_or("—")
                     )
                 }
+                FieldInput::Ref { options, sel, .. } => {
+                    format!(
+                        "◂ {} ▸",
+                        options.get(*sel).map(|(_, l)| l.as_str()).unwrap_or("—")
+                    )
+                }
             };
             let req = if field.required { "*" } else { " " };
             let style = if focused {
@@ -1495,6 +1621,7 @@ fn event_loop(
     let mut last_refresh = Instant::now() - REFRESH; // fetch immediately
     loop {
         if app.dirty {
+            app.refresh_form_refs(); // fill reference pickers from fresh data
             app.sync_store(); // widget instances mirror the tree before drawing
             terminal.draw(|f| app.render(f)).map_err(oops)?;
             app.dirty = false;
@@ -2210,6 +2337,80 @@ mod tests {
         assert!(app.status.0.contains("unknown command"));
         app.run_command("q");
         assert!(app.quit);
+    }
+
+    #[test]
+    fn reference_field_becomes_a_record_picker() {
+        // A type with a reference prop → the form field is a Ref picker over the
+        // target type's records, and collect() emits the chosen record's id.
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/entity/types",
+            serde_json::json!({"types":[{
+                "name":"trade",
+                "properties":[{
+                    "key":"account","label":"account","required":true,
+                    "type":{"kind":"reference","target":"account"}
+                }]
+            }]}),
+        );
+        snap.insert(
+            "/entity/of/account",
+            serde_json::json!({"entities":[
+                {"id":"account:main","props":{"name":"Main"}},
+                {"id":"account:hedge","props":{"name":"Hedge"}}
+            ]}),
+        );
+        let mut form = Form::build(&snap, "trade", None, &serde_json::Map::new());
+        assert_eq!(form.ref_targets(), vec!["account".to_string()]);
+        // "— none —" + 2 accounts
+        let FieldInput::Ref { options, .. } = &form.fields[0].input else {
+            panic!("reference field should be a Ref picker");
+        };
+        assert_eq!(options.len(), 3);
+        // A required ref left at "— none —" is rejected.
+        assert!(form.collect().is_err());
+        // Select the second real account (index 2) → its id is collected.
+        if let FieldInput::Ref { sel, .. } = &mut form.fields[0].input {
+            *sel = 2;
+        }
+        let props = form.collect().unwrap();
+        assert_eq!(props["account"], serde_json::json!("account:hedge"));
+    }
+
+    #[test]
+    fn reference_picker_fills_from_a_later_fetch() {
+        // The form opens before the target records arrive; a later snapshot
+        // update fills the picker via refresh_form_refs.
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/entity/types",
+            serde_json::json!({"types":[{
+                "name":"trade",
+                "properties":[{"key":"account","label":"account",
+                    "type":{"kind":"reference","target":"account"}}]
+            }]}),
+        );
+        let mut app = sample_app();
+        app.snapshot = snap;
+        app.form = Some(Form::build(
+            &app.snapshot,
+            "trade",
+            None,
+            &serde_json::Map::new(),
+        ));
+        // data_needs asks for the target records while the form is open.
+        assert!(app.data_needs().contains(&"/entity/of/account".to_string()));
+        // Empty picker until the records land.
+        assert!(matches!(&app.form.as_ref().unwrap().fields[0].input,
+            FieldInput::Ref { options, .. } if options.len() == 1));
+        app.snapshot.insert(
+            "/entity/of/account",
+            serde_json::json!({"entities":[{"id":"account:main","props":{"name":"Main"}}]}),
+        );
+        app.refresh_form_refs();
+        assert!(matches!(&app.form.as_ref().unwrap().fields[0].input,
+            FieldInput::Ref { options, .. } if options.len() == 2));
     }
 
     #[test]
