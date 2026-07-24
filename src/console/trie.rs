@@ -148,6 +148,28 @@ pub fn parse_binding(
     })
 }
 
+/// One entry of the local `keybindings.json` (tiling.md §9a): the operator's
+/// bindings, which win over the defaults.
+#[derive(serde::Deserialize)]
+struct BindingEntry {
+    mode: String,
+    keys: String,
+    action: String,
+    #[serde(default)]
+    help: String,
+}
+
+/// Parse the local keybindings file (a JSON array of `{mode, keys, action}`).
+/// Invalid entries (bad keys, Esc-in-sequence) are skipped, not fatal; a
+/// malformed file yields no overrides.
+pub fn load_bindings(text: &str) -> Vec<Binding> {
+    let entries: Vec<BindingEntry> = serde_json::from_str(text).unwrap_or_default();
+    entries
+        .into_iter()
+        .filter_map(|e| parse_binding(&e.mode, &e.keys, &e.action, &e.help).ok())
+        .collect()
+}
+
 /// In-progress key sequence (the app holds one; the trie reads/updates it).
 #[derive(Debug, Default)]
 pub struct Pending {
@@ -430,6 +452,19 @@ mod tests {
     /// prefix of another in the same mode (else the shorter could never fire /
     /// vim's timeoutlen ambiguity). This is what lets exact matches fire
     /// immediately without a timer.
+    #[test]
+    fn load_bindings_parses_valid_and_skips_bad() {
+        let json = r#"[
+            {"mode":"normal","keys":"g d","action":"detail"},
+            {"mode":"records","keys":"bad key !!","action":"x"},
+            {"mode":"normal","keys":"g esc","action":"y"}
+        ]"#;
+        let bindings = load_bindings(json);
+        assert_eq!(bindings.len(), 1, "only the valid entry survives");
+        assert_eq!(bindings[0].action, "detail");
+        assert!(load_bindings("not json").is_empty());
+    }
+
     #[test]
     fn no_default_binding_is_a_prefix_of_another() {
         let km = Keymap::default();

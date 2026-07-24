@@ -9,8 +9,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 
-use super::trie::Chord;
-
 /// Text alignment of a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
@@ -23,7 +21,6 @@ pub enum Align {
 pub enum Tone {
     Text,
     Muted,
-    Accent,
     Ok,
     Warn,
     Danger,
@@ -66,13 +63,11 @@ pub struct Row {
     pub cells: Vec<Cell>,
 }
 
-/// A widget's static shape — drives the picker and the min-size render rule.
+/// A widget's static shape — drives the min-size render rule.
 #[derive(Debug, Clone)]
 pub struct WidgetMeta {
-    pub title: String,
     pub min_w: u16,
     pub min_h: u16,
-    pub refresh_secs: u16,
 }
 
 /// A server data dependency, by route key. The runtime fetches/coalesces these.
@@ -97,36 +92,14 @@ impl Snapshot {
     }
 }
 
-/// An effect a widget's `on_key` requests (the runtime executes it — a widget
-/// never performs effects itself). Minimal for now; grows with the app.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Request {
-    /// Navigate/open something identified by a route or id.
-    Open(String),
-}
-
-/// The result of routing a key to the focused widget.
-#[derive(Debug, Clone, PartialEq)]
-pub enum KeyOutcome {
-    /// Not handled — let the tile layer see the key.
-    Ignored,
-    /// Handled, no effect (e.g. moved the widget's own cursor).
-    Consumed,
-    /// Handled, and the runtime should perform these effects.
-    Effect(Vec<Request>),
-}
-
-/// The core abstraction. Pure over config + snapshot; effects are requests.
+/// The core abstraction. Pure over config + snapshot. Interactive `on_key`
+/// (with effect requests) arrives when stateful widgets land.
 pub trait Widget {
     fn meta(&self) -> WidgetMeta;
     /// Which server data this widget needs this frame.
     fn data_needs(&self) -> Vec<DataKey>;
     /// Build rows from the snapshot. Pure; never fetches.
     fn view(&self, snap: &Snapshot) -> Vec<Row>;
-    /// Route a key to the widget. Default: ignore (tile layer handles it).
-    fn on_key(&mut self, _key: Chord) -> KeyOutcome {
-        KeyOutcome::Ignored
-    }
 }
 
 // --- built-in widgets --------------------------------------------------------
@@ -141,10 +114,8 @@ pub struct BotsWidget;
 impl Widget for BotsWidget {
     fn meta(&self) -> WidgetMeta {
         WidgetMeta {
-            title: "bots".into(),
             min_w: 24,
             min_h: 3,
-            refresh_secs: 3,
         }
     }
     fn data_needs(&self) -> Vec<DataKey> {
@@ -186,10 +157,8 @@ pub struct RunsWidget;
 impl Widget for RunsWidget {
     fn meta(&self) -> WidgetMeta {
         WidgetMeta {
-            title: "runs".into(),
             min_w: 24,
             min_h: 3,
-            refresh_secs: 3,
         }
     }
     fn data_needs(&self) -> Vec<DataKey> {
@@ -232,8 +201,7 @@ fn snum(v: &Value, k: &str) -> String {
         .unwrap_or_else(|| "—".to_string())
 }
 
-fn one_route(route: &'static str, title: &'static str) -> Vec<DataKey> {
-    let _ = title;
+fn one_route(route: &'static str) -> Vec<DataKey> {
     vec![DataKey::Route(route.to_string())]
 }
 
@@ -243,14 +211,12 @@ pub struct AccountWidget;
 impl Widget for AccountWidget {
     fn meta(&self) -> WidgetMeta {
         WidgetMeta {
-            title: "account".into(),
             min_w: 20,
             min_h: 2,
-            refresh_secs: 3,
         }
     }
     fn data_needs(&self) -> Vec<DataKey> {
-        one_route("/account", "account")
+        one_route("/account")
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
         let Some(a) = snap.get("/account") else {
@@ -294,14 +260,12 @@ pub struct BrokersWidget;
 impl Widget for BrokersWidget {
     fn meta(&self) -> WidgetMeta {
         WidgetMeta {
-            title: "brokers".into(),
             min_w: 28,
             min_h: 3,
-            refresh_secs: 3,
         }
     }
     fn data_needs(&self) -> Vec<DataKey> {
-        one_route("/brokers", "brokers")
+        one_route("/brokers")
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
         let Some(bs) = snap
@@ -356,14 +320,12 @@ pub struct FlowWidget;
 impl Widget for FlowWidget {
     fn meta(&self) -> WidgetMeta {
         WidgetMeta {
-            title: "flow".into(),
             min_w: 24,
             min_h: 2,
-            refresh_secs: 3,
         }
     }
     fn data_needs(&self) -> Vec<DataKey> {
-        one_route("/metrics", "flow")
+        one_route("/metrics")
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
         let Some(text) = snap.get("/metrics").and_then(Value::as_str) else {
@@ -420,14 +382,12 @@ pub struct AlertsWidget;
 impl Widget for AlertsWidget {
     fn meta(&self) -> WidgetMeta {
         WidgetMeta {
-            title: "alerts".into(),
             min_w: 24,
             min_h: 2,
-            refresh_secs: 5,
         }
     }
     fn data_needs(&self) -> Vec<DataKey> {
-        one_route("/alerts", "alerts")
+        one_route("/alerts")
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
         let Some(al) = snap
@@ -456,12 +416,7 @@ pub struct EmptyWidget;
 
 impl Widget for EmptyWidget {
     fn meta(&self) -> WidgetMeta {
-        WidgetMeta {
-            title: "empty".into(),
-            min_w: 8,
-            min_h: 1,
-            refresh_secs: 0,
-        }
+        WidgetMeta { min_w: 8, min_h: 1 }
     }
     fn data_needs(&self) -> Vec<DataKey> {
         Vec::new()
@@ -550,7 +505,6 @@ mod tests {
         let cfg = BTreeMap::new();
         let w = build("bots", &cfg).expect("bots is a kind");
         assert_eq!(w.data_needs(), vec![DataKey::Route("/bots".into())]);
-        assert_eq!(w.meta().title, "bots");
         assert!(build("nope", &cfg).is_none());
         // every catalog kind builds and declares a route.
         for kind in catalog() {

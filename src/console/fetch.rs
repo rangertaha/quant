@@ -106,11 +106,6 @@ impl Fetcher {
         }
         changed
     }
-
-    /// True when a fetch is outstanding (the UI can show a subtle "loading").
-    pub fn is_busy(&self) -> bool {
-        !self.in_flight.is_empty()
-    }
 }
 
 #[cfg(test)]
@@ -165,7 +160,7 @@ mod tests {
         let mut snap = Snapshot::default();
         assert!(fetcher.drain(&mut snap), "a result changed the snapshot");
         assert!(snap.get("/bots").is_some());
-        assert!(!fetcher.is_busy(), "in-flight cleared on drain");
+        assert!(fetcher.in_flight.is_empty(), "in-flight cleared on drain");
         // A failed fetch (data: None) clears in-flight but doesn't change data.
         fetcher.in_flight.insert("/runs".to_string());
         fetcher
@@ -176,6 +171,6 @@ mod tests {
             })
             .unwrap();
         assert!(!fetcher.drain(&mut snap), "a failed fetch is no change");
-        assert!(!fetcher.is_busy());
+        assert!(fetcher.in_flight.is_empty());
     }
 }

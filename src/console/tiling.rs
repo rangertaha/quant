@@ -434,6 +434,13 @@ pub async fn run(url: Option<&str>) -> Result<()> {
     let have_write = persist::try_acquire(&lock);
     let loaded = persist::load(&path);
     let mut app = App::new(loaded.tree);
+    // Overlay the operator's local keybindings (tiling.md §9a).
+    let kb_path = quant::paths::config_dir()
+        .join("console")
+        .join("keybindings.json");
+    if let Ok(text) = std::fs::read_to_string(&kb_path) {
+        app.keymap.overlay(super::trie::load_bindings(&text));
+    }
     app.read_only = loaded.read_only || !have_write;
     if let Some(note) = loaded.note {
         app.status = (note, Severity::Warn);

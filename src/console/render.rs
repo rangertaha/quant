@@ -94,7 +94,14 @@ fn render_leaf(
     let inner = block.inner(area);
     f.render_widget(block, area);
     match widget::build(&widget.kind, &widget.config) {
-        Some(w) => render_rows(f, inner, &w.view(snap), theme),
+        Some(w) => {
+            let m = w.meta();
+            if inner.width < m.min_w || inner.height < m.min_h {
+                f.render_widget(Paragraph::new("▢").style(theme.muted()), inner);
+            } else {
+                render_rows(f, inner, &w.view(snap), theme);
+            }
+        }
         None => f.render_widget(
             Paragraph::new(Line::styled(
                 format!("unknown widget: {}", widget.kind),
@@ -110,7 +117,6 @@ fn tone_style(theme: &Theme, tone: Tone) -> Style {
     match tone {
         Tone::Text => Style::default(),
         Tone::Muted => theme.muted(),
-        Tone::Accent => theme.focus(),
         Tone::Ok => theme.status(Severity::Ok),
         Tone::Warn => theme.status(Severity::Warn),
         Tone::Danger => theme.status(Severity::Error),

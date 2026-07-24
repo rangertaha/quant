@@ -19,16 +19,18 @@ named tabs; the layout persists as a local JSON file. Widgets are built-in
 own config (layout, theme, keybindings, widget scripts) is local — the
 console is self-contained (tiling.md §6).
 
-## 2. Already built (shipped, green)
+## 2. Built (the tiling console is now the default `quant console`)
 
-The current `src/console/` — the base to evolve, not discard:
+The classic pane-based console was removed 2026-07-31; `quant console` now
+runs the tiling app. `src/console/` is: tile (tree + verbs), trie (keymap +
+local keybindings.json), widget (Widget trait + built-in widgets: account/
+bots/brokers/flow/runs/alerts), render (pure walk), fetch (async, diagram 7),
+persist (tree.json + lock), tiling (app: dispatch, picker, safety chrome,
+live loop), data (minimal HTTP client). ~55 console tests, full gate green.
 
-- Client + schema-generated forms + the **GraphOp mutation funnel**.
-- MONITOR dashboard (account/bots/brokers/flow/runs/alerts), tick-colored
-  live numbers, truth-strip, content-fit table engine, theme-as-data.
-- Keymap-as-data with DB overrides, F1 help everywhere, `:` fuzzy nav,
-  the (to-be-retired) traversal deck.
-- 28 console tests, full workspace gate green.
+Not yet ported from the classic console (parity backlog): entity CRUD
+(a Records widget + write path), form editing, plugin config, the `:`
+command line. These become widgets on the tiling substrate.
 
 ## 3. The decisions, settled (what plan.md commits to)
 

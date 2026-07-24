@@ -189,6 +189,7 @@ impl Tile {
     }
 
     /// Attach a name (fluent, for tabs / test construction).
+    #[cfg(test)]
     pub fn named(mut self, name: impl Into<String>) -> Tile {
         let n = name.into();
         match &mut self {
@@ -203,6 +204,7 @@ impl Tile {
         }
     }
 
+    #[cfg(test)]
     pub fn is_leaf(&self) -> bool {
         matches!(self, Tile::Leaf { .. })
     }
@@ -242,6 +244,7 @@ impl Tile {
     }
 
     /// Every leaf id, in tree order (test/util).
+    #[cfg(test)]
     fn leaf_ids(&self, out: &mut Vec<u64>) {
         match self {
             Tile::Leaf { id, .. } => out.push(*id),
