@@ -46,6 +46,39 @@ struct Lane {
     last_activity: Instant,
 }
 
+/// Pull everything currently available on ONE lane into its buffer, advancing
+/// the lane watermark (a regressing event is clamped to the watermark, never
+/// dropped). Marks the lane done when its channel has disconnected. Shared by
+/// `poll` and `remove_lane` so a retiring lane drains exactly like a live one.
+fn drain_lane(lane: &mut Lane) {
+    loop {
+        match lane.rx.try_recv() {
+            Ok(ev) => {
+                lane.last_activity = Instant::now();
+                let eff = if ev.ts < lane.watermark {
+                    tracing::warn!(
+                        lane = %lane.id,
+                        ts = ev.ts,
+                        watermark = lane.watermark,
+                        "FRONTIER.LATE_EVENT: ordered at the lane watermark"
+                    );
+                    lane.watermark
+                } else {
+                    lane.watermark = ev.ts;
+                    ev.ts
+                };
+                lane.buf.push_back((lane.seq, eff, ev));
+                lane.seq += 1;
+            }
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                lane.done = true;
+                break;
+            }
+        }
+    }
+}
+
 /// Deterministic fan-in over per-service lanes.
 pub struct FrontierMerge {
     lanes: Vec<Lane>,
@@ -104,12 +137,17 @@ impl FrontierMerge {
         });
     }
 
-    /// Retire a lane MID-RUN (a live-reconciled removal): mark it done so it
-    /// stops holding the frontier. Anything still buffered drains through the
-    /// normal tiers.
+    /// Retire a lane MID-RUN (a live-reconciled removal): drain whatever the
+    /// source already produced, then mark it done so it stops holding the
+    /// frontier. The final drain matters — events the source had ALREADY sent
+    /// but the frontier had not yet polled sit in the channel, and a plain
+    /// `done = true` would skip them in `poll` and lose them silently. Once
+    /// buffered they release through the normal tiers (`next_tier` reads every
+    /// lane's buffer, done or not).
     pub fn remove_lane(&mut self, id: &str) {
         for lane in &mut self.lanes {
             if lane.id == id {
+                drain_lane(lane);
                 lane.done = true;
             }
         }
@@ -121,32 +159,7 @@ impl FrontierMerge {
             if lane.done {
                 continue;
             }
-            loop {
-                match lane.rx.try_recv() {
-                    Ok(ev) => {
-                        lane.last_activity = Instant::now();
-                        let eff = if ev.ts < lane.watermark {
-                            tracing::warn!(
-                                lane = %lane.id,
-                                ts = ev.ts,
-                                watermark = lane.watermark,
-                                "FRONTIER.LATE_EVENT: ordered at the lane watermark"
-                            );
-                            lane.watermark
-                        } else {
-                            lane.watermark = ev.ts;
-                            ev.ts
-                        };
-                        lane.buf.push_back((lane.seq, eff, ev));
-                        lane.seq += 1;
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        lane.done = true;
-                        break;
-                    }
-                }
-            }
+            drain_lane(lane);
         }
 
         // Bounded lateness: a lane silent past the bound, holding nothing,
@@ -285,6 +298,45 @@ mod tests {
         let tier = m.next_tier();
         assert_eq!(tier.len(), 1);
         assert_eq!(tier[0].ts, 5, "released once every lane moved past it");
+    }
+
+    #[tokio::test]
+    async fn retiring_a_lane_keeps_what_it_already_produced() {
+        // A source retired mid-run (live reconcile) must not lose events it had
+        // ALREADY sent but the frontier had not yet polled: they sit in the
+        // channel, and marking the lane done without a final drain skips them.
+        let (txs, mut m) = lanes(2);
+        txs[0].send(ev("a", 5)).await.unwrap();
+        txs[0].send(ev("a", 6)).await.unwrap();
+        // Not polled yet — both events are still in lane0's channel.
+        m.remove_lane("lane0");
+        // Lane 1 advances past them so the tiers can release.
+        txs[1].send(ev("b", 9)).await.unwrap();
+        let mut got: Vec<i64> = Vec::new();
+        for _ in 0..4 {
+            got.extend(m.next_tier().into_iter().map(|e| e.ts));
+        }
+        assert!(
+            got.contains(&5) && got.contains(&6),
+            "events produced before the lane retired still release: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retired_lane_stops_holding_the_frontier() {
+        // The other half of the contract: once retired, the lane must not pin
+        // the frontier — the remaining lane's events release without it.
+        let (txs, mut m) = lanes(2);
+        txs[1].send(ev("b", 3)).await.unwrap();
+        txs[1].send(ev("b", 8)).await.unwrap();
+        assert!(m.next_tier().is_empty(), "lane0 still holds ts 3");
+        m.remove_lane("lane0"); // silent lane retires
+        let tier = m.next_tier();
+        assert_eq!(tier.len(), 1);
+        assert_eq!(
+            tier[0].ts, 3,
+            "released once the retired lane stopped holding"
+        );
     }
 
     #[tokio::test]

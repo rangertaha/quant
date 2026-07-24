@@ -133,13 +133,135 @@ impl Node for Sma {
 /// them (tests, the runtime, an exporter).
 pub type SharedLog = Arc<Mutex<Vec<String>>>;
 
+/// A message to the log-writer thread.
+enum LogMsg {
+    Line(String),
+    /// Ack once everything queued before it is written and flushed.
+    Sync(std::sync::mpsc::Sender<()>),
+}
+
+/// How many lines may be queued for the writer thread before new ones are
+/// dropped. Bounds memory when the disk cannot keep up — the sink is
+/// documented best-effort, and dropping is preferable to either blocking the
+/// runtime or growing without limit. Drops are counted and reported, never
+/// silent.
+const LOG_QUEUE_CAP: usize = 8192;
+
+/// Owns the log file on its OWN thread so the dataflow runtime's worker never
+/// performs file I/O: a slow, stalled, or full disk can no longer block the
+/// graph (and every other node/lane sharing that executor). The file is opened
+/// ONCE and appended through a buffered writer, instead of an
+/// open/write/close per event.
+struct LogWriter {
+    tx: Option<std::sync::mpsc::SyncSender<LogMsg>>,
+    join: Option<std::thread::JoinHandle<()>>,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+impl LogWriter {
+    fn spawn(path: PathBuf) -> LogWriter {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<LogMsg>(LOG_QUEUE_CAP);
+        let join = std::thread::Builder::new()
+            .name("quant-eventlog".into())
+            .spawn(move || {
+                use std::io::Write;
+                // Opened once on this thread. A failure to open leaves the
+                // sink's in-memory buffer working: a log file must never take
+                // the graph down.
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .ok()
+                    .map(std::io::BufWriter::new);
+                // Batch under load, but FLUSH whenever the queue goes idle:
+                // the file must stay promptly readable (an operator tailing it,
+                // and the previous open/append/close behaviour), so a line may
+                // never sit in the buffer waiting for it to fill.
+                let apply =
+                    |msg: LogMsg, file: &mut Option<std::io::BufWriter<std::fs::File>>| match msg {
+                        LogMsg::Line(line) => {
+                            if let Some(f) = file {
+                                let _ = writeln!(f, "{line}");
+                            }
+                        }
+                        LogMsg::Sync(ack) => {
+                            if let Some(f) = file {
+                                let _ = f.flush();
+                            }
+                            let _ = ack.send(());
+                        }
+                    };
+                while let Ok(first) = rx.recv() {
+                    apply(first, &mut file);
+                    // Drain whatever else is already queued (one flush per burst).
+                    while let Ok(next) = rx.try_recv() {
+                        apply(next, &mut file);
+                    }
+                    if let Some(f) = &mut file {
+                        let _ = f.flush();
+                    }
+                }
+                if let Some(f) = &mut file {
+                    let _ = f.flush();
+                }
+            })
+            .ok();
+        LogWriter {
+            tx: Some(tx),
+            join,
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Queue a line. Never blocks: when the writer is behind by more than
+    /// [`LOG_QUEUE_CAP`], the line is dropped and counted.
+    fn write(&self, line: String) {
+        let Some(tx) = &self.tx else { return };
+        if tx.try_send(LogMsg::Line(line)).is_err() {
+            let n = self
+                .dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n == 0 {
+                tracing::warn!("event log writer is behind — dropping lines (disk too slow?)");
+            }
+        }
+    }
+
+    /// Block until everything queued so far is flushed to the file.
+    fn sync(&self) {
+        let Some(tx) = &self.tx else { return };
+        let (ack, done) = std::sync::mpsc::channel();
+        if tx.send(LogMsg::Sync(ack)).is_ok() {
+            let _ = done.recv();
+        }
+    }
+}
+
+impl Drop for LogWriter {
+    fn drop(&mut self) {
+        let dropped = self.dropped.load(std::sync::atomic::Ordering::Relaxed);
+        if dropped > 0 {
+            tracing::warn!(dropped, "event log lines dropped by writer backpressure");
+        }
+        // Disconnect, then wait for the thread to drain and flush what is
+        // queued — buffered lines must reach disk before teardown.
+        self.tx.take();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
 /// A sink node: renders every accepted Event as InfluxDB line protocol into a
 /// shared buffer, and appends to a file when a path is configured. No outputs —
-/// this is a leaf.
+/// this is a leaf. The file is written by a [`LogWriter`] on its own thread, so
+/// the runtime worker never blocks on disk; lines stay promptly visible (the
+/// writer flushes whenever its queue goes idle).
 pub struct EventLogSink {
     accepts: Vec<String>,
     lines: SharedLog,
-    path: Option<PathBuf>,
+    writer: Option<LogWriter>,
 }
 
 impl EventLogSink {
@@ -147,13 +269,23 @@ impl EventLogSink {
         EventLogSink {
             accepts: accepts.iter().map(|s| s.to_string()).collect(),
             lines: Arc::new(Mutex::new(Vec::new())),
-            path,
+            writer: path.map(LogWriter::spawn),
         }
     }
 
     /// The shared buffer this sink appends to.
     pub fn lines(&self) -> SharedLog {
         Arc::clone(&self.lines)
+    }
+
+    /// Block until every line handled so far has reached the file. The write
+    /// path is asynchronous (off-thread), so a caller that needs the file to be
+    /// up to date — a test, or an orderly shutdown — syncs here. A sink with no
+    /// file is a no-op.
+    pub fn sync(&self) {
+        if let Some(w) = &self.writer {
+            w.sync();
+        }
     }
 }
 
@@ -167,16 +299,10 @@ impl Node for EventLogSink {
 
     fn handle(&mut self, ev: &Event, _out: &mut Vec<Event>) {
         let line = ev.to_line_protocol();
-        if let Some(path) = &self.path {
-            use std::io::Write;
-            // Append-only, best-effort: a full disk must not take the graph down.
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = writeln!(f, "{line}");
-            }
+        // Hand the line to the writer thread — never touch the filesystem on
+        // the runtime's worker (a stalled disk would block the whole graph).
+        if let Some(w) = &self.writer {
+            w.write(line.clone());
         }
         self.lines.lock().expect("log lock").push(line);
     }
@@ -572,7 +698,70 @@ mod tests {
         sink.handle(&tick(100, 7), &mut out);
         assert!(out.is_empty(), "a sink emits nothing");
         assert_eq!(lines.lock().unwrap().as_slice(), ["tick px=100i 7"]);
+        // The file write is off-thread; sync before reading it back.
+        sink.sync();
         assert_eq!(std::fs::read_to_string(path).unwrap(), "tick px=100i 7\n");
+    }
+
+    #[test]
+    fn the_sink_writes_the_file_off_the_calling_thread() {
+        // `handle` must not do filesystem I/O on the runtime's worker: it hands
+        // the line to the writer thread, so the file need not exist yet when
+        // handle returns — only after an explicit sync.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/events.lp"); // parent missing → open fails
+        let mut sink = EventLogSink::new(&["tick"], Some(path.clone()));
+        let mut out = Vec::new();
+        // An unopenable path must not panic or take the graph down, and the
+        // in-memory buffer keeps working (best-effort file, per the docs).
+        sink.handle(&tick(1, 1), &mut out);
+        sink.sync();
+        assert_eq!(sink.lines().lock().unwrap().len(), 1, "buffer still works");
+        assert!(!path.exists(), "no file, no panic");
+    }
+
+    #[test]
+    fn the_sink_makes_lines_visible_without_an_explicit_sync() {
+        // The writer batches, but must flush once its queue goes idle — a
+        // consumer tailing the file (an operator, or the watcher tests that
+        // poll it) must not wait for the buffer to fill or for teardown.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.lp");
+        let mut sink = EventLogSink::new(&["tick"], Some(path.clone()));
+        let mut out = Vec::new();
+        sink.handle(&tick(42, 1), &mut out);
+        // Poll briefly: the write is off-thread, but it must land on its own.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if std::fs::read_to_string(&path)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+                == 1
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "line never became visible without an explicit sync/drop"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_sink_flushes_buffered_lines_when_dropped() {
+        // Teardown must not lose lines still sitting in the writer's buffer.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.lp");
+        {
+            let mut sink = EventLogSink::new(&["tick"], Some(path.clone()));
+            let mut out = Vec::new();
+            for i in 1..=5 {
+                sink.handle(&tick(i * 10, i), &mut out);
+            }
+        } // dropped without an explicit sync
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 5, "every line reached disk: {text:?}");
     }
 
     #[test]
