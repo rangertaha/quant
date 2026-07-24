@@ -222,7 +222,13 @@ engine up *beside* the working system and migrate stages inward, money last.
   merge** has since landed too: per-service lanes, watermarks, one timestamp
   tier per round — determinism now holds for any number of sources.)
 - **C — Strategies + Risk** on paper/replay, with the `ApprovedOrder` typing rule
-  enforced.
+  enforced. **DONE**: `ThresholdStrategy` (band → `target`) and `RiskGate` (the
+  only minter of `approved_order`: delta-from-position sizing, clamp, deadband,
+  kill switch; paper-mode position) run as graph nodes, end-to-end tested from
+  replayed ticks to exact sized orders. Reserved Types (`approved_order`,
+  `target`) cannot be claimed by a script config — refused at build time — so
+  the safety rule holds by Ports, by edge type-checks, AND by the registry.
+  Real fill feedback (broker → fill → position) arrives with stage D.
 - **D — Egress + Brokers**, gated — signs but does not send (the existing
   Polymarket posture), operator-armed.
 - **E — Cut over** and retire the old spine.
