@@ -343,6 +343,25 @@ impl Form {
     }
 }
 
+/// One relation edge and the records currently linked on it.
+struct EdgeRow {
+    edge: String,
+    target_type: String,
+    related: Vec<(String, String)>,
+}
+
+/// The relations view for a record (modal): its edges, their linked records,
+/// with link (`a`) and unlink (`x`).
+struct RelationsView {
+    record_id: String,
+    record_label: String,
+    edges: Vec<EdgeRow>,
+    edge_sel: usize,
+    rel_sel: usize,
+    /// The link sub-picker: candidate target records + selection.
+    picker: Option<(Vec<(String, String)>, usize)>,
+}
+
 /// The console application state.
 pub struct App {
     pub tree: Tile,
@@ -364,6 +383,8 @@ pub struct App {
     picker: Option<Picker>,
     /// The modal create/edit form, when open.
     form: Option<Form>,
+    /// The modal relations view, when open.
+    relations: Option<RelationsView>,
     /// Per-leaf widget instances (cursor state survives refresh).
     store: super::widget::Store,
     /// Effect requests a widget's `on_key` emitted, for the run loop to run.
@@ -389,6 +410,7 @@ impl App {
             mode: "normal".into(),
             picker: None,
             form: None,
+            relations: None,
             store: super::widget::Store::new(),
             effects: Vec::new(),
             started: Instant::now(),
@@ -494,6 +516,10 @@ impl App {
         }
         if self.form.is_some() {
             self.form_key(k.code);
+            return;
+        }
+        if self.relations.is_some() {
+            self.relations_key(k.code);
             return;
         }
         if self.picker.is_some() {
@@ -878,6 +904,187 @@ impl App {
         if let Some(form) = &self.form {
             self.render_form(f, form);
         }
+        if let Some(rel) = &self.relations {
+            self.render_relations(f, rel);
+        }
+    }
+
+    /// Keys in the relations modal: j/k pick edge, h/l pick a linked record,
+    /// a link (opens the target picker), x unlink, Esc close. An open picker
+    /// consumes navigation + Enter to link.
+    fn relations_key(&mut self, code: crossterm::event::KeyCode) {
+        use crossterm::event::KeyCode;
+        let Some(rel) = &mut self.relations else {
+            return;
+        };
+        self.dirty = true;
+        // Link sub-picker active?
+        if let Some((options, psel)) = &mut rel.picker {
+            match code {
+                KeyCode::Esc => rel.picker = None,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    *psel = (*psel + 1).min(options.len().saturating_sub(1));
+                }
+                KeyCode::Char('k') | KeyCode::Up => *psel = psel.saturating_sub(1),
+                KeyCode::Enter => {
+                    if let (Some(edge), Some((to, _))) =
+                        (rel.edges.get(rel.edge_sel), options.get(*psel).cloned())
+                    {
+                        self.effects.push(super::widget::Request::Link {
+                            from: rel.record_id.clone(),
+                            edge: edge.edge.clone(),
+                            to,
+                        });
+                    }
+                    rel.picker = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        match code {
+            KeyCode::Esc => self.relations = None,
+            KeyCode::Char('j') | KeyCode::Down => {
+                rel.edge_sel = (rel.edge_sel + 1).min(rel.edges.len().saturating_sub(1));
+                rel.rel_sel = 0;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                rel.edge_sel = rel.edge_sel.saturating_sub(1);
+                rel.rel_sel = 0;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                if let Some(e) = rel.edges.get(rel.edge_sel) {
+                    rel.rel_sel = (rel.rel_sel + 1).min(e.related.len().saturating_sub(1));
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => rel.rel_sel = rel.rel_sel.saturating_sub(1),
+            KeyCode::Char('x') => {
+                if let Some(e) = rel.edges.get(rel.edge_sel) {
+                    if let Some((to, _)) = e.related.get(rel.rel_sel).cloned() {
+                        self.effects.push(super::widget::Request::Unlink {
+                            from: rel.record_id.clone(),
+                            edge: e.edge.clone(),
+                            to,
+                        });
+                    }
+                }
+            }
+            KeyCode::Char('a') => {
+                // Open the link picker for the focused edge's target type.
+                if let Some(e) = rel.edges.get(rel.edge_sel) {
+                    let target = e.target_type.clone();
+                    let already: std::collections::HashSet<String> =
+                        e.related.iter().map(|(id, _)| id.clone()).collect();
+                    let options: Vec<(String, String)> = self
+                        .snapshot
+                        .get(&format!("/entity/of/{target}"))
+                        .and_then(|v| v.get("entities"))
+                        .and_then(|v| v.as_array())
+                        .map(|es| {
+                            es.iter()
+                                .filter_map(|ent| {
+                                    let id = ent.get("id").and_then(|v| v.as_str())?.to_string();
+                                    if already.contains(&id) {
+                                        return None;
+                                    }
+                                    Some((id, super::widget::entity_label(ent)))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Some(rel) = &mut self.relations {
+                        if options.is_empty() {
+                            self.status =
+                                (format!("no '{target}' records to link"), Severity::Warn);
+                        } else {
+                            rel.picker = Some((options, 0));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_relations(&self, f: &mut Frame, rel: &RelationsView) {
+        use ratatui::layout::Rect;
+        use ratatui::widgets::{Block, BorderType, Borders, Clear};
+        let area = f.area();
+        let w = 56u16.min(area.width.saturating_sub(4));
+        let h = (rel.edges.len() as u16 + 6).min(area.height.saturating_sub(2));
+        let rect = Rect {
+            x: (area.width.saturating_sub(w)) / 2,
+            y: (area.height.saturating_sub(h)) / 2,
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, rect);
+        let block = Block::default()
+            .title(format!(" relations · {} ", rel.record_label))
+            .title_style(self.theme.title())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(self.theme.border(true))
+            .style(self.theme.panel());
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+
+        let mut lines: Vec<Line> = Vec::new();
+        if rel.edges.is_empty() {
+            lines.push(Line::styled(
+                "this type declares no relations",
+                self.theme.muted(),
+            ));
+        }
+        for (i, e) in rel.edges.iter().enumerate() {
+            let focused = i == rel.edge_sel;
+            let items: Vec<String> = e
+                .related
+                .iter()
+                .enumerate()
+                .map(|(j, (_, label))| {
+                    if focused && j == rel.rel_sel {
+                        format!("[{label}]")
+                    } else {
+                        label.clone()
+                    }
+                })
+                .collect();
+            let text = format!(
+                "{}{} → {} ({})",
+                if focused { "▸ " } else { "  " },
+                e.edge,
+                if items.is_empty() {
+                    "—".into()
+                } else {
+                    items.join(", ")
+                },
+                e.target_type
+            );
+            lines.push(Line::styled(
+                text,
+                if focused {
+                    self.theme.focus()
+                } else {
+                    ratatui::style::Style::default()
+                },
+            ));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            "a link · x unlink · j/k edge · h/l record · Esc",
+            self.theme.muted(),
+        ));
+        if let Some((options, psel)) = &rel.picker {
+            lines.push(Line::styled(
+                format!(
+                    "link → ◂ {} ▸ (Enter)",
+                    options.get(*psel).map(|(_, l)| l.as_str()).unwrap_or("—")
+                ),
+                self.theme.focus(),
+            ));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     fn render_form(&self, f: &mut Frame, form: &Form) {
@@ -1169,6 +1376,149 @@ fn run_effect(
                 Err(e) => app.status = (e.to_string(), Severity::Error),
             }
         }
+        Request::Relations { type_name, id } => {
+            app.relations = Some(build_relations(app, client, &type_name, &id));
+        }
+        Request::Link { from, edge, to } => {
+            match block_on(client.relate(&from, &edge, &to, true)) {
+                Ok(()) => {
+                    app.status = ("linked".into(), Severity::Ok);
+                    refresh_relations(app, client);
+                }
+                Err(e) => app.status = (e.to_string(), Severity::Error),
+            }
+        }
+        Request::Unlink { from, edge, to } => {
+            match block_on(client.relate(&from, &edge, &to, false)) {
+                Ok(()) => {
+                    app.status = ("unlinked".into(), Severity::Ok);
+                    refresh_relations(app, client);
+                }
+                Err(e) => app.status = (e.to_string(), Severity::Error),
+            }
+        }
+    }
+}
+
+/// Re-fetch the related records for the open relations view (after a
+/// link/unlink), preserving the cursor.
+fn refresh_relations(app: &mut App, client: &Client) {
+    let Some(rel) = &app.relations else { return };
+    let id = rel.record_id.clone();
+    let meta: Vec<(String, String)> = rel
+        .edges
+        .iter()
+        .map(|e| (e.edge.clone(), e.target_type.clone()))
+        .collect();
+    let new_edges: Vec<EdgeRow> = meta
+        .into_iter()
+        .map(|(edge, target_type)| {
+            let related = block_on(client.related(&id, &edge))
+                .ok()
+                .and_then(|v| v.get("related").and_then(|a| a.as_array()).cloned())
+                .unwrap_or_default()
+                .iter()
+                .map(|e| {
+                    (
+                        e.get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        super::widget::entity_label(e),
+                    )
+                })
+                .collect();
+            EdgeRow {
+                edge,
+                target_type,
+                related,
+            }
+        })
+        .collect();
+    if let Some(rel) = &mut app.relations {
+        let n = rel
+            .edges
+            .get(rel.edge_sel)
+            .map(|e| e.related.len())
+            .unwrap_or(0);
+        rel.edges = new_edges;
+        rel.rel_sel = rel.rel_sel.min(n.saturating_sub(1));
+    }
+}
+
+/// Build the relations view: the type's relation edges (from the schema in the
+/// snapshot) + the records linked on each (fetched now). Also pre-fetches each
+/// edge's target-type records into the snapshot so the link picker can offer
+/// them.
+fn build_relations(app: &mut App, client: &Client, type_name: &str, id: &str) -> RelationsView {
+    let defs = app
+        .snapshot
+        .get("/entity/types")
+        .and_then(|v| v.get("types"))
+        .and_then(|v| v.as_array())
+        .and_then(|ts| {
+            ts.iter()
+                .find(|t| t.get("name").and_then(|n| n.as_str()) == Some(type_name))
+        })
+        .and_then(|t| t.get("relations"))
+        .and_then(|r| r.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut edges = Vec::new();
+    for d in &defs {
+        let edge = d
+            .get("edge")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let target_type = d
+            .get("target_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let related = block_on(client.related(id, &edge))
+            .ok()
+            .and_then(|v| v.get("related").and_then(|a| a.as_array()).cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|e| {
+                (
+                    e.get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    super::widget::entity_label(e),
+                )
+            })
+            .collect();
+        // Pre-fetch the target type's records for the link picker.
+        if let Ok(v) = block_on(client.fetch_route(&format!("/entity/of/{target_type}"))) {
+            app.snapshot.insert(format!("/entity/of/{target_type}"), v);
+        }
+        edges.push(EdgeRow {
+            edge,
+            target_type,
+            related,
+        });
+    }
+    let record_label = app
+        .snapshot
+        .get(&format!("/entity/of/{type_name}"))
+        .and_then(|v| v.get("entities"))
+        .and_then(|v| v.as_array())
+        .and_then(|es| {
+            es.iter()
+                .find(|e| e.get("id").and_then(|i| i.as_str()) == Some(id))
+        })
+        .map(super::widget::entity_label)
+        .unwrap_or_else(|| id.to_string());
+    RelationsView {
+        record_id: id.to_string(),
+        record_label,
+        edges,
+        edge_sel: 0,
+        rel_sel: 0,
+        picker: None,
     }
 }
 

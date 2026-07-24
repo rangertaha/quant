@@ -119,6 +119,20 @@ pub enum Request {
         enabled: bool,
         config: Value,
     },
+    /// Open the relations view for a record.
+    Relations { type_name: String, id: String },
+    /// Link `from` → `to` on `edge`.
+    Link {
+        from: String,
+        edge: String,
+        to: String,
+    },
+    /// Unlink `from` → `to` on `edge`.
+    Unlink {
+        from: String,
+        edge: String,
+        to: String,
+    },
 }
 
 /// The result of routing a key to the focused widget.
@@ -460,7 +474,7 @@ impl Widget for AlertsWidget {
 }
 
 /// The display label for an entity: its first string prop, else its id tail.
-fn entity_label(e: &Value) -> String {
+pub(crate) fn entity_label(e: &Value) -> String {
     if let Some(props) = e.get("props").and_then(Value::as_object) {
         for v in props.values() {
             if let Some(s) = v.as_str() {
@@ -598,6 +612,10 @@ impl Widget for RecordsWidget {
             }]),
             KeyCode::Char('n') => KeyOutcome::Effect(vec![Request::New {
                 type_name: self.type_name.clone(),
+            }]),
+            KeyCode::Char('r') => KeyOutcome::Effect(vec![Request::Relations {
+                type_name: self.type_name.clone(),
+                id: recs[cur].0.clone(),
             }]),
             KeyCode::Char('d') => {
                 if armed {
@@ -872,6 +890,35 @@ mod tests {
             KeyOutcome::Effect(vec![Request::Edit {
                 type_name: "trader".into(),
                 id: "entity:g1".into()
+            }])
+        );
+    }
+
+    #[test]
+    fn records_widget_r_opens_relations() {
+        use crate::console::trie::Chord;
+        use crossterm::event::KeyCode;
+        let mut cfg = BTreeMap::new();
+        cfg.insert("type".into(), json!("trader"));
+        let mut w = RecordsWidget::new(&cfg);
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/entity/of/trader",
+            json!({"entities":[{"id":"entity:a1","props":{"name":"Ada"}}]}),
+        );
+        let outcome = w.on_key(
+            Chord {
+                code: KeyCode::Char('r'),
+                ctrl: false,
+                alt: false,
+            },
+            &snap,
+        );
+        assert_eq!(
+            outcome,
+            KeyOutcome::Effect(vec![Request::Relations {
+                type_name: "trader".into(),
+                id: "entity:a1".into()
             }])
         );
     }

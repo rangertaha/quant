@@ -121,4 +121,25 @@ impl Client {
         )
         .await
     }
+
+    /// The records related to `id` on `edge`.
+    pub(crate) async fn related(&self, id: &str, edge: &str) -> Result<Value> {
+        self.get(&format!("/entity/record/{id}/related/{edge}"))
+            .await
+    }
+
+    /// Link or unlink two entities on an edge (POST to add, DELETE to remove).
+    pub(crate) async fn relate(&self, from: &str, edge: &str, to: &str, add: bool) -> Result<()> {
+        let method = if add {
+            reqwest::Method::POST
+        } else {
+            reqwest::Method::DELETE
+        };
+        self.send(
+            self.req(method, "/entity/relate")
+                .json(&serde_json::json!({ "from": from, "edge": edge, "to": to })),
+        )
+        .await
+        .map(|_| ())
+    }
 }
