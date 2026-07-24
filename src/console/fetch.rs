@@ -88,6 +88,14 @@ impl Fetcher {
     /// with the new client/token.
     pub fn set_client(&mut self, client: Client) {
         self.client = client;
+        self.invalidate();
+    }
+
+    /// Discard any in-flight fetch: bump the generation (so a pending result
+    /// lands stale and is dropped) and clear the in-flight set so the next
+    /// request re-fires. Used after a write so a forced refresh isn't deduped
+    /// by a pre-write GET already in flight (which would show pre-write data).
+    pub fn invalidate(&mut self) {
         self.gen += 1;
         self.in_flight.clear();
     }
@@ -206,6 +214,33 @@ mod tests {
         // so requests re-fire with the new client/token instead of being deduped.
         fetcher.set_client(Client::resolve(Some("http://127.0.0.1:2")));
         assert!(fetcher.in_flight.is_empty());
+    }
+
+    #[test]
+    fn invalidate_bumps_generation_so_a_pre_write_get_is_dropped() {
+        // After a write, invalidate() must clear in-flight AND drop the result
+        // of a GET that was already running (it would carry pre-write data).
+        let mut fetcher = Fetcher::new(Client::resolve(Some("http://127.0.0.1:1")));
+        fetcher.in_flight.insert("/entity/of/trader".to_string());
+        fetcher.invalidate();
+        assert!(
+            fetcher.in_flight.is_empty(),
+            "in-flight cleared for a re-fire"
+        );
+        fetcher
+            .tx
+            .send(Fetched {
+                route: "/entity/of/trader".into(),
+                data: Some(json!({"entities": ["stale"]})),
+                gen: 0, // the pre-write GET
+            })
+            .unwrap();
+        let mut snap = Snapshot::default();
+        assert!(
+            !fetcher.drain(&mut snap),
+            "the pre-write result is discarded"
+        );
+        assert!(snap.get("/entity/of/trader").is_none());
     }
 
     #[test]

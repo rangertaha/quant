@@ -2135,7 +2135,7 @@ fn event_loop(
         // Execute the effects widgets requested (the write path). A mutation
         // forces an immediate refetch so the change shows.
         for req in app.take_effects() {
-            run_effect(app, &client, req, &mut last_refresh);
+            run_effect(app, &client, req, &mut last_refresh, &mut *fetcher);
         }
         if app.quit {
             return Ok(());
@@ -2149,6 +2149,7 @@ fn run_effect(
     client: &Client,
     req: super::widget::Request,
     last_refresh: &mut Instant,
+    fetcher: &mut super::fetch::Fetcher,
 ) {
     use super::widget::Request;
     app.dirty = true;
@@ -2174,6 +2175,7 @@ fn run_effect(
             Ok(()) => {
                 app.status = (format!("deleted {id}"), Severity::Ok);
                 *last_refresh = Instant::now() - REFRESH;
+                fetcher.invalidate();
             }
             Err(e) => app.status = (e.to_string(), Severity::Error),
         },
@@ -2198,6 +2200,7 @@ fn run_effect(
                         Severity::Ok,
                     );
                     *last_refresh = Instant::now() - REFRESH;
+                    fetcher.invalidate();
                 }
                 Err(e) => app.status = (e.to_string(), Severity::Error),
             }
@@ -2229,6 +2232,7 @@ fn run_effect(
                 Ok(_) => {
                     app.status = (format!("saved plugin {name}"), Severity::Ok);
                     *last_refresh = Instant::now() - REFRESH;
+                    fetcher.invalidate();
                 }
                 Err(e) => app.status = (e.to_string(), Severity::Error),
             }
