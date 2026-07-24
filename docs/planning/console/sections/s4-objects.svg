@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 305" font-family="ui-monospace,Menlo,monospace">
+<rect width="960" height="305" fill="#090E18"/>
+<text x="24" y="36" fill="#D6E1F0" font-size="16" font-weight="bold">s4 · OBJECTS — records · tiled master–detail</text>
+<text x="30" y="70" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E"> </tspan><tspan fill="#6A7E9E"> 1 MONITOR </tspan><tspan fill="#6A7E9E"> 2 SETTINGS </tspan><tspan fill="#6A7E9E"> 3 TYPES </tspan><tspan fill="#56AAFF" font-weight="bold"> 4 OBJECTS </tspan><tspan fill="#6A7E9E"> 5 PLUGINS </tspan><tspan fill="#6A7E9E"> 6 EVENTS </tspan><tspan fill="#6A7E9E"> 7 GRAPH </tspan><tspan fill="#6A7E9E"> 8 ALERTS </tspan></text>
+<text x="30" y="89" font-size="12" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="30" y="108" font-size="12" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold">NAME    ID          │ Ada</tspan></text>
+<text x="30" y="127" font-size="12" xml:space="preserve"><tspan fill="#D6E1F0">▸ Ada   entity:a1   │ name Ada   tier gold</tspan></text>
+<text x="30" y="146" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E" font-weight="bold">  Grace entity:g1   │ RELATIONS</tspan></text>
+<text x="30" y="165" font-size="12" xml:space="preserve"><tspan fill="#D6E1F0">                    │ ▸ mentors → [Grace]</tspan></text>
+<text x="30" y="184" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E">/ filter · n new · e edit · dd delete    │ Enter on edge retargets</tspan></text>
+<text x="30" y="203" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E">Enter targets the Detail tile → </tspan><tspan fill="#F0B446">no push/pop — tiles reused</tspan></text>
+<text x="30" y="222" font-size="12" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="30" y="241" font-size="12" xml:space="preserve"><tspan fill="#40C884"> ✓ ok</tspan><tspan fill="#6A7E9E">                              </tspan><tspan fill="#40C884">PAPER · kill:ok · $10412.50</tspan><tspan fill="#6A7E9E"> · OBJECTS · ▸ live </tspan></text>
+<text x="30" y="260" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E"> ⌕ : search · 1-9 menu</tspan><tspan fill="#6A7E9E">                     Ctrl-w window · motions · ? help </tspan></text>
+</svg>

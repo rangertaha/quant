@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 305" font-family="ui-monospace,Menlo,monospace">
+<rect width="960" height="305" fill="#090E18"/>
+<text x="24" y="36" fill="#D6E1F0" font-size="16" font-weight="bold">s6 · EVENTS — activity · ops log · runs (planned)</text>
+<text x="30" y="70" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E"> </tspan><tspan fill="#6A7E9E"> 1 MONITOR </tspan><tspan fill="#6A7E9E"> 2 SETTINGS </tspan><tspan fill="#6A7E9E"> 3 TYPES </tspan><tspan fill="#6A7E9E"> 4 OBJECTS </tspan><tspan fill="#6A7E9E"> 5 PLUGINS </tspan><tspan fill="#56AAFF" font-weight="bold"> 6 EVENTS </tspan><tspan fill="#6A7E9E"> 7 GRAPH </tspan><tspan fill="#6A7E9E"> 8 ALERTS </tspan></text>
+<text x="30" y="89" font-size="12" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="30" y="108" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E">Activity | Ops log | Runs</tspan></text>
+<text x="30" y="127" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E">14:32 </tspan><tspan fill="#F0B446">alert fired BTC&gt;90k</tspan></text>
+<text x="30" y="146" font-size="12" xml:space="preserve"><tspan fill="#D6E1F0">14:31 run 7f2a published (SSE nudge → refetch)</tspan></text>
+<text x="30" y="165" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E">14:30 </tspan><tspan fill="#40C884">PUT /entity/record/a1 ✓</tspan><tspan fill="#6A7E9E">   ← every GraphOp logged</tspan></text>
+<text x="30" y="184" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E">14:28 </tspan><tspan fill="#EB5A5A">DELETE …/g1 409 IN_USE</tspan></text>
+<text x="30" y="203" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E">trust = show the real calls (lazygit pattern)</tspan></text>
+<text x="30" y="222" font-size="12" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="30" y="241" font-size="12" xml:space="preserve"><tspan fill="#40C884"> ✓ ok</tspan><tspan fill="#6A7E9E">                              </tspan><tspan fill="#40C884">PAPER · kill:ok · $10412.50</tspan><tspan fill="#6A7E9E"> · EVENTS · ▸ live </tspan></text>
+<text x="30" y="260" font-size="12" xml:space="preserve"><tspan fill="#6A7E9E"> ⌕ : search · 1-9 menu</tspan><tspan fill="#6A7E9E">                     Ctrl-w window · motions · ? help </tspan></text>
+</svg>
