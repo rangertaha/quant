@@ -599,7 +599,9 @@ impl App {
                 self.run_command(cmd.trim());
             }
             KeyCode::Backspace => {
-                if buf.pop().is_none() || buf.is_empty() {
+                // Deleting past the leader (empty line) closes it (vim); a
+                // non-empty line just loses its last char and stays open.
+                if buf.pop().is_none() {
                     self.cmdline = None;
                 }
             }
@@ -2184,6 +2186,20 @@ mod tests {
         assert!(f.contains(":tab 1"), "command line shows: {f}");
         app.handle_key(key(KeyCode::Esc, false));
         assert!(app.cmdline.is_none(), "Esc cancels the command line");
+    }
+
+    #[test]
+    fn command_line_backspace_closes_only_on_empty() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char(':'), false));
+        app.handle_key(key(KeyCode::Char('q'), false));
+        assert_eq!(app.cmdline.as_deref(), Some("q"));
+        // Backspace to empty — the line stays open at the bare `:` prompt.
+        app.handle_key(key(KeyCode::Backspace, false));
+        assert_eq!(app.cmdline.as_deref(), Some(""));
+        // Backspace past the leader closes it (vim convention).
+        app.handle_key(key(KeyCode::Backspace, false));
+        assert!(app.cmdline.is_none());
     }
 
     #[test]
