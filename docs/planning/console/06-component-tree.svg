@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 661" font-family="ui-monospace,Menlo,monospace">
+<rect width="900" height="661" fill="#090E18"/>
+<text x="24" y="36" fill="#D6E1F0" font-size="17" font-weight="bold">06 · Component tree — what composes the console</text>
+<text x="32" y="70" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold">App</tspan><tspan fill="#6A7E9E">  src/console/ — every visual element traces to schema</tspan></text>
+<text x="32" y="89" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF">├─ chrome</tspan></text>
+<text x="32" y="108" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ Header      </tspan><tspan fill="#6A7E9E">place tabs + truth-strip </tspan><tspan fill="#40C884">PAPER · kill:ok · $equity</tspan></text>
+<text x="32" y="127" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ NavRail     </tspan><tspan fill="#6A7E9E">sections/tree · right separator only (zero padding)</tspan></text>
+<text x="32" y="146" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ HintBar     </tspan><tspan fill="#6A7E9E">generated from Keymap tables — cannot drift</tspan></text>
+<text x="32" y="165" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ StatusBar   </tspan><tspan fill="#6A7E9E">severity-colored message · mode + position readout</tspan></text>
+<text x="32" y="184" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  └─ HelpOverlay </tspan><tspan fill="#6A7E9E">the keymap, listed; ⟳ marks graph transformations</tspan></text>
+<text x="32" y="203" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF">├─ panes</tspan><tspan fill="#6A7E9E">            one at a time in the main grid cell</tspan></text>
+<text x="32" y="222" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ Monitor     </tspan><tspan fill="#6A7E9E">ACCOUNT · BOTS · BROKERS · ORDER FLOW · ACTIVITY</tspan></text>
+<text x="32" y="241" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ Records     </tspan><tspan fill="#6A7E9E">live table of one type&#x27;s records (/ filter, dd delete)</tspan></text>
+<text x="32" y="260" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ Form        </tspan><tspan fill="#6A7E9E">schema-generated — one editor widget per PropType</tspan></text>
+<text x="32" y="279" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ Relations   </tspan><tspan fill="#6A7E9E">EdgeView rows + link picker (feeds edges reshape the DAG)</tspan></text>
+<text x="32" y="298" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  └─ Sheet       </tspan><tspan fill="#6A7E9E">spec sheets (type schema, user/group detail)</tspan></text>
+<text x="32" y="317" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF">├─ primitives</tspan></text>
+<text x="32" y="336" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ Table       </tspan><tspan fill="#6A7E9E">Col + fit_widths + table() — content-fit grid, 1-space gutters</tspan></text>
+<text x="32" y="355" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ Editors     </tspan><tspan fill="#6A7E9E">Text · Bool · Choice ◂▸ · Picker ◂▸ · ReadOnly(secret)</tspan></text>
+<text x="32" y="374" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  └─ Theme       </tspan><tspan fill="#6A7E9E">semantic tokens; ONE accent; ok/warn/danger = meaning only</tspan></text>
+<text x="32" y="393" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF">├─ input</tspan></text>
+<text x="32" y="412" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  ├─ Keymap      </tspan><tspan fill="#6A7E9E">per-Mode binding tables — data, not code</tspan></text>
+<text x="32" y="431" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">│  └─ Intent      </tspan><tspan fill="#6A7E9E">navigation ⊥ transformation (disjoint, proven by test)</tspan></text>
+<text x="32" y="450" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF">└─ data</tspan></text>
+<text x="32" y="469" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">   ├─ Client      </tspan><tspan fill="#6A7E9E">HTTP + session resolve; best-effort monitor snapshot</tspan></text>
+<text x="32" y="488" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">   ├─ GraphOp     </tspan><tspan fill="#6A7E9E">THE mutation funnel: create/update/delete/link/unlink/plugin</tspan></text>
+<text x="32" y="507" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">   └─ MonitorData </tspan><tspan fill="#6A7E9E">account · bots · brokers · flow · runs · alerts</tspan></text>
+<text x="32" y="535" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446" font-weight="bold">UI-AS-DATA — the console is configured by records in the store it edits</tspan></text>
+<text x="32" y="554" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">  keybinding records </tspan><tspan fill="#6A7E9E">→ Keymap overrides      </tspan><tspan fill="#40C884">● live</tspan></text>
+<text x="32" y="573" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">  theme records      </tspan><tspan fill="#6A7E9E">→ palette overrides     </tspan><tspan fill="#40C884">● live</tspan></text>
+<text x="32" y="592" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">  view records       </tspan><tspan fill="#6A7E9E">→ grid layouts (tables) </tspan><tspan fill="#F0B446">○ planned — the Table scheme is its interpreter</tspan></text>
+</svg>

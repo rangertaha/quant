@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 699" font-family="ui-monospace,Menlo,monospace">
+<rect width="920" height="699" fill="#090E18"/>
+<text x="24" y="36" fill="#D6E1F0" font-size="17" font-weight="bold">07 · The compact grid — MONITOR as committed (57a4fa4)</text>
+<text x="32" y="70" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold"> ◆ quant </tspan><tspan fill="#6A7E9E">console  </tspan><tspan fill="#56AAFF" font-weight="bold"> MONITOR </tspan><tspan fill="#6A7E9E"> SETTINGS  TYPES  OBJECTS  PLUGINS </tspan><tspan fill="#40C884">      PAPER · kill:ok · $10412.50 </tspan></text>
+<text x="32" y="89" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="32" y="108" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF">MONITOR │ </tspan><tspan fill="#56AAFF" font-weight="bold">monitor · 2 bots · 2 brokers · 3 runs</tspan></text>
+<text x="32" y="127" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold">▸ overview│ </tspan><tspan fill="#6A7E9E" font-weight="bold">ACCOUNT</tspan></text>
+<text x="32" y="146" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">SETTINGS │ </tspan><tspan fill="#6A7E9E">equity </tspan><tspan fill="#D6E1F0" font-weight="bold">10412.50</tspan><tspan fill="#6A7E9E">  allocated 6200.00  exposure 3120.00  kill-switch </tspan><tspan fill="#40C884">ok</tspan></text>
+<text x="32" y="165" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">user ada │ </tspan></text>
+<text x="32" y="184" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">TYPES    │ </tspan><tspan fill="#6A7E9E" font-weight="bold">BOTS (2)</tspan></text>
+<text x="32" y="203" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">trader   │ </tspan><tspan fill="#6A7E9E">NAME  INSTRUMENT STATE   SLEEVE POSITION TARGET</tspan></text>
+<text x="32" y="222" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">desk     │ </tspan><tspan fill="#D6E1F0">band1 BTC-USD    </tspan><tspan fill="#40C884">RUNNING</tspan><tspan fill="#D6E1F0"> 5000.00  0.0210 0.0210</tspan></text>
+<text x="32" y="241" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">OBJECTS  │ </tspan><tspan fill="#D6E1F0">sma-x ETH-USD    </tspan><tspan fill="#40C884">RUNNING</tspan><tspan fill="#D6E1F0"> 2500.00  0.0000 0.1500</tspan></text>
+<text x="32" y="260" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">trader   │ </tspan></text>
+<text x="32" y="279" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">desk     │ </tspan><tspan fill="#6A7E9E" font-weight="bold">BROKERS (2)</tspan></text>
+<text x="32" y="298" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">PLUGINS  │ </tspan><tspan fill="#6A7E9E">NAME     KIND  LINK        MODE  CREDS ACTIVE</tspan></text>
+<text x="32" y="317" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">binance  │ </tspan><tspan fill="#D6E1F0">paper    paper </tspan><tspan fill="#40C884">● connected</tspan><tspan fill="#6A7E9E"> paper </tspan><tspan fill="#40C884">ok</tspan><tspan fill="#D6E1F0">    yes</tspan></text>
+<text x="32" y="336" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">coinbase │ </tspan><tspan fill="#D6E1F0">coinbase venue </tspan><tspan fill="#6A7E9E">○ standby  </tspan><tspan fill="#6A7E9E"> paper </tspan><tspan fill="#40C884">ok</tspan></text>
+<text x="32" y="355" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">kraken   │ </tspan></text>
+<text x="32" y="374" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">news     │ </tspan><tspan fill="#6A7E9E" font-weight="bold">ORDER FLOW</tspan></text>
+<text x="32" y="393" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">webhook  │ </tspan><tspan fill="#6A7E9E">proposed 41 → approved 38 → fills 36  rejected </tspan><tspan fill="#EB5A5A" font-weight="bold">3</tspan></text>
+<text x="32" y="412" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">         │ </tspan><tspan fill="#EB5A5A"> RISK.MAX_EXPOSURE 3</tspan></text>
+<text x="32" y="431" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">         │ </tspan></text>
+<text x="32" y="450" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">         │ </tspan><tspan fill="#6A7E9E" font-weight="bold">ACTIVITY (3 runs · 1 alerts)</tspan></text>
+<text x="32" y="469" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">         │ </tspan><tspan fill="#6A7E9E">RUN  KIND     SYMBOL  TF   EQUITY RETURN</tspan></text>
+<text x="32" y="488" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">         │ </tspan><tspan fill="#D6E1F0">7f2a live     BTC-USD 1m 10412.50 </tspan><tspan fill="#40C884">+2.10%</tspan></text>
+<text x="32" y="507" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">         │ </tspan><tspan fill="#D6E1F0">6c1d backtest ETH-USD 1m  9958.20 </tspan><tspan fill="#EB5A5A">-0.42%</tspan></text>
+<text x="32" y="526" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">         │ </tspan><tspan fill="#F0B446">alert: BTC-USD above 90000</tspan></text>
+<text x="32" y="545" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="32" y="564" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E"> ↑↓ move · Enter open · F5 reload · ? help · q quit</tspan></text>
+<text x="32" y="583" font-size="12.5" xml:space="preserve"><tspan fill="#40C884"> ✓ refreshed</tspan><tspan fill="#6A7E9E">                                                                    MONITOR · ▸ live </tspan></text>
+<text x="32" y="611" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">content-fit columns (width = longest cell) · 1-space gutters · frameless panes ·</tspan></text>
+<text x="32" y="630" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">single separator rule between components · every cell is content</tspan></text>
+</svg>

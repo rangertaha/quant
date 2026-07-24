@@ -11,7 +11,9 @@ design only promises views we can feed.
 Wireframes: [01 place map](01-place-map.svg) ·
 [02 screen anatomy](02-chrome.svg) · [03 monitor](03-monitor.svg) ·
 [04 schema & objects](04-schema-objects.svg) ·
-[05 graph & events](05-graph-events.svg)
+[05 graph & events](05-graph-events.svg) ·
+[06 component tree](06-component-tree.svg) ·
+[07 the compact grid as built](07-compact-grid.svg)
 
 ---
 
