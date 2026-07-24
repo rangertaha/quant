@@ -11,6 +11,7 @@ pub mod data;
 pub mod fetch;
 pub mod persist;
 pub mod render;
+pub mod script;
 pub mod theme;
 pub mod tile;
 pub mod tiling;

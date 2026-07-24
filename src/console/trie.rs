@@ -298,6 +298,32 @@ impl Keymap {
         out
     }
 
+    /// Every binding active in `mode`, as `(keys, help)` pairs, for the help
+    /// overlay. Sorted by key sequence so the list is stable frame to frame.
+    pub fn help(&self, mode: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .bindings
+            .iter()
+            .filter(|b| b.mode == mode)
+            .map(|b| {
+                let keys = b
+                    .seq
+                    .iter()
+                    .map(Chord::display)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let label = if b.help.is_empty() {
+                    b.action.clone()
+                } else {
+                    b.help.clone()
+                };
+                (keys, label)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     #[cfg(test)]
     fn all(&self) -> &[Binding] {
         &self.bindings

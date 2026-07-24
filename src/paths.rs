@@ -277,7 +277,7 @@ impl Session {
 /// Write `body` to `path`, creating it owner-only (`0600`) from the first byte on
 /// Unix so the token is never briefly world-readable. Off Unix the per-user
 /// profile directory's ACL provides the isolation and a plain write suffices.
-fn write_owner_only(path: &Path, body: &[u8]) -> Result<()> {
+pub fn write_owner_only(path: &Path, body: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write as _;

@@ -392,6 +392,14 @@ pub struct App {
     /// When the app started (staleness grace) and the last successful fetch.
     started: Instant,
     pub last_ok: Option<Instant>,
+    /// The `:` command line buffer while open (leader typed, text after it).
+    cmdline: Option<String>,
+    /// Directory the scripted (`.rhai`) widget plugins load from.
+    widgets_dir: PathBuf,
+    /// The trust ledger gating which scripts may load.
+    trust: super::script::Trust,
+    /// The loaded, trusted scripted widgets (kind `script:<name>`).
+    scripts: super::script::Registry,
 }
 
 impl App {
@@ -415,7 +423,18 @@ impl App {
             effects: Vec::new(),
             started: Instant::now(),
             last_ok: None,
+            cmdline: None,
+            widgets_dir: quant::paths::config_dir().join("console").join("widgets"),
+            trust: super::script::Trust::default(),
+            scripts: super::script::Registry::empty(),
         }
+    }
+
+    /// Reload the scripted-widget registry from disk under the current trust
+    /// ledger (after a `:widgets trust`/`reload`).
+    fn reload_scripts(&mut self) {
+        self.scripts = super::script::Registry::load(&self.widgets_dir, &self.trust);
+        self.dirty = true;
     }
 
     /// Build/drop widget instances so the store mirrors the tree's leaves.
@@ -438,10 +457,16 @@ impl App {
             }
         }
         walk(&self.tree, &mut leaves);
+        // Disjoint field borrows: the registry (read) and the store (mutated).
+        let scripts = &self.scripts;
         for (id, kind, config) in leaves {
             live.insert(id);
             if let std::collections::hash_map::Entry::Vacant(e) = self.store.entry(id) {
-                if let Some(w) = super::widget::build(&kind, &config) {
+                let built = match kind.strip_prefix("script:") {
+                    Some(name) => scripts.build(name),
+                    None => super::widget::build(&kind, &config),
+                };
+                if let Some(w) = built {
                     e.insert(w);
                 }
             }
@@ -514,6 +539,10 @@ impl App {
             self.help = false;
             return;
         }
+        if self.cmdline.is_some() {
+            self.cmdline_key(k.code);
+            return;
+        }
         if self.form.is_some() {
             self.form_key(k.code);
             return;
@@ -536,11 +565,148 @@ impl App {
             return;
         }
         let chord = Chord::from_event(&k);
+        // The `:` command-line leader (fixed, i3/vim-style) when idle in a
+        // normal mode and no key sequence is mid-build.
+        if self.mode == "normal"
+            && !self.pending.is_active()
+            && chord
+                == (Chord {
+                    code: crossterm::event::KeyCode::Char(':'),
+                    ctrl: false,
+                    alt: false,
+                })
+        {
+            self.cmdline = Some(String::new());
+            return;
+        }
         match self.keymap.resolve(&self.mode, &mut self.pending, chord) {
             Resolve::Action { name, count } => self.do_action(&name, count),
             Resolve::Pending => {}
             // A key the tile layer didn't claim goes to the focused widget.
             Resolve::None => self.route_to_widget(chord),
+        }
+    }
+
+    /// Keys while the `:` command line is open: type to build, Enter runs it,
+    /// Esc cancels, Backspace on an empty line closes it (vim convention).
+    fn cmdline_key(&mut self, code: crossterm::event::KeyCode) {
+        use crossterm::event::KeyCode;
+        let Some(buf) = &mut self.cmdline else { return };
+        match code {
+            KeyCode::Esc => self.cmdline = None,
+            KeyCode::Enter => {
+                let cmd = self.cmdline.take().unwrap_or_default();
+                self.run_command(cmd.trim());
+            }
+            KeyCode::Backspace => {
+                if buf.pop().is_none() || buf.is_empty() {
+                    self.cmdline = None;
+                }
+            }
+            KeyCode::Char(c) => buf.push(c),
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Parse and run a `:` command. Unknown verbs report to the status line.
+    fn run_command(&mut self, cmd: &str) {
+        let mut parts = cmd.split_whitespace();
+        let Some(verb) = parts.next() else { return };
+        let rest: Vec<&str> = parts.collect();
+        match verb {
+            "q" | "quit" | "q!" => self.quit = true,
+            "w" | "write" => self.save_layout_now(),
+            "wq" | "x" => {
+                self.save_layout_now();
+                self.quit = true;
+            }
+            "close" | "bd" => drop(self.tree.close_focused()),
+            "tab" => self.cmd_tab(&rest),
+            "new" => match rest.first() {
+                Some(t) => self.dispatch_request(super::widget::Request::New {
+                    type_name: (*t).to_string(),
+                }),
+                None => self.status = ("usage: new <type>".into(), Severity::Warn),
+            },
+            "widgets" => self.cmd_widgets(&rest),
+            "help" => self.help = true,
+            other => self.status = (format!("unknown command: {other}"), Severity::Warn),
+        }
+    }
+
+    /// `:tab <n|name>` — focus a root tab by 1-based index or by leaf name.
+    fn cmd_tab(&mut self, rest: &[&str]) {
+        let Some(arg) = rest.first().copied() else {
+            self.status = ("usage: tab <n|name>".into(), Severity::Warn);
+            return;
+        };
+        let target = if let Tile::Split { children, .. } = &self.tree {
+            if let Ok(n) = arg.parse::<usize>() {
+                (n >= 1 && n <= children.len()).then_some(n - 1)
+            } else {
+                children
+                    .iter()
+                    .position(|c| matches!(c, Tile::Leaf { name: Some(nm), .. } if nm == arg))
+            }
+        } else {
+            None
+        };
+        match target {
+            Some(i) => {
+                if let Tile::Split { focused, .. } = &mut self.tree {
+                    *focused = i;
+                }
+            }
+            None => self.status = (format!("no tab: {arg}"), Severity::Warn),
+        }
+    }
+
+    /// `:widgets trust <name>` / `:widgets reload` / `:widgets list` — manage
+    /// the scripted (`.rhai`) widget plugins.
+    fn cmd_widgets(&mut self, rest: &[&str]) {
+        match rest.first().copied() {
+            Some("trust") => {
+                let Some(name) = rest.get(1).copied() else {
+                    self.status = ("usage: widgets trust <name>".into(), Severity::Warn);
+                    return;
+                };
+                let file = self.widgets_dir.join(format!("{name}.rhai"));
+                match std::fs::read(&file) {
+                    Ok(bytes) => {
+                        self.trust.trust(name, &bytes);
+                        self.trust.save();
+                        self.reload_scripts();
+                        self.status = (format!("trusted widget {name}"), Severity::Ok);
+                    }
+                    Err(e) => self.status = (format!("no widget {name}: {e}"), Severity::Error),
+                }
+            }
+            Some("reload") => {
+                self.reload_scripts();
+                self.status = ("widgets reloaded".into(), Severity::Ok);
+            }
+            Some("list") | None => {
+                let loaded = self.scripts.names().join(", ");
+                let skipped = self.scripts.skipped().join("; ");
+                self.status = (
+                    format!("loaded: [{loaded}]  skipped: [{skipped}]"),
+                    Severity::Info,
+                );
+            }
+            Some(other) => self.status = (format!("widgets: unknown '{other}'"), Severity::Warn),
+        }
+    }
+
+    /// Persist the layout now (`:w`), honoring read-only mode.
+    fn save_layout_now(&mut self) {
+        if self.read_only {
+            self.status = ("layout is read-only".into(), Severity::Warn);
+            return;
+        }
+        match persist::save(&tree_path(), &self.tree) {
+            Ok(()) => self.status = ("layout saved".into(), Severity::Ok),
+            Err(e) => self.status = (e.to_string(), Severity::Error),
         }
     }
 
@@ -685,6 +851,10 @@ impl App {
         let mut items: Vec<String> = widget::catalog().iter().map(|s| s.to_string()).collect();
         for t in widget::entity_types(&self.snapshot) {
             items.push(format!("records:{t}"));
+        }
+        // Trusted scripted (`.rhai`) widget plugins, placeable like any built-in.
+        for name in self.scripts.names() {
+            items.push(format!("script:{name}"));
         }
         self.picker = Some(Picker {
             items,
@@ -876,9 +1046,14 @@ impl App {
             &self.store,
         );
 
-        // Bottom line: a building key sequence (which-key preview) wins;
-        // otherwise the status message.
-        if self.pending.is_active() {
+        // Bottom line: the `:` command line wins; then a building key sequence
+        // (which-key preview); otherwise the status message.
+        if let Some(cmd) = &self.cmdline {
+            f.render_widget(
+                Paragraph::new(Line::styled(format!(":{cmd}"), self.theme.focus())),
+                bar,
+            );
+        } else if self.pending.is_active() {
             let hints = self.keymap.which_key(&self.mode, &self.pending);
             let text: String = hints
                 .iter()
@@ -907,6 +1082,53 @@ impl App {
         if let Some(rel) = &self.relations {
             self.render_relations(f, rel);
         }
+        if self.help {
+            self.render_help(f);
+        }
+    }
+
+    /// The help overlay: the keybindings active in the current mode, plus the
+    /// fixed `:` command line. Any key dismisses it.
+    fn render_help(&self, f: &mut Frame) {
+        use ratatui::layout::Rect;
+        use ratatui::widgets::{Block, BorderType, Borders, Clear};
+        let area = f.area();
+        let mut rows: Vec<(String, String)> = self.keymap.help(&self.mode);
+        // The command line is a fixed affordance, not a keymap binding — list it
+        // first so it stays visible even if the binding list overflows.
+        rows.insert(0, (":".to_string(), "command line".to_string()));
+        let key_w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(6).max(6) as u16;
+        let w = (key_w + 26).min(area.width.saturating_sub(4));
+        let h = (rows.len() as u16 + 2).min(area.height.saturating_sub(2));
+        let rect = Rect {
+            x: (area.width.saturating_sub(w)) / 2,
+            y: (area.height.saturating_sub(h)) / 2,
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, rect);
+        let block = Block::default()
+            .title(format!(" help · {} mode ", self.mode))
+            .title_style(self.theme.title())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Plain)
+            .border_style(self.theme.border(true))
+            .style(self.theme.panel());
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        let lines: Vec<Line> = rows
+            .iter()
+            .map(|(k, help)| {
+                Line::from(vec![
+                    ratatui::text::Span::styled(
+                        format!("{k:<kw$}  ", kw = key_w as usize),
+                        self.theme.focus(),
+                    ),
+                    ratatui::text::Span::styled(help.clone(), self.theme.title()),
+                ])
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     /// Keys in the relations modal: j/k pick edge, h/l pick a linked record,
@@ -1233,6 +1455,9 @@ pub async fn run(url: Option<&str>) -> Result<()> {
     if let Ok(text) = std::fs::read_to_string(&kb_path) {
         app.keymap.overlay(super::trie::load_bindings(&text));
     }
+    // Load the trusted scripted (`.rhai`) widget plugins.
+    app.trust = super::script::Trust::load();
+    app.reload_scripts();
     app.read_only = loaded.read_only || !have_write;
     if let Some(note) = loaded.note {
         app.status = (note, Severity::Warn);
@@ -1933,5 +2158,117 @@ mod tests {
         app.handle_key(key(KeyCode::Char('w'), true));
         app.handle_key(key(KeyCode::Char('q'), false));
         assert!(matches!(app.tree, Tile::Split { ref children, .. } if children.is_empty()));
+    }
+
+    #[test]
+    fn help_overlay_lists_current_mode_bindings() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::F(1), false));
+        assert!(app.help);
+        let f = frame(&app, 100, 30);
+        assert!(f.contains("help · normal mode"), "help title: {f}");
+        assert!(f.contains("add widget"), "lists a normal binding: {f}");
+        assert!(f.contains("command line"), "lists the `:` affordance: {f}");
+    }
+
+    #[test]
+    fn colon_opens_command_line_and_esc_cancels() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char(':'), false));
+        assert_eq!(app.cmdline.as_deref(), Some(""));
+        for c in "tab 1".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        assert_eq!(app.cmdline.as_deref(), Some("tab 1"));
+        let f = frame(&app, 100, 16);
+        assert!(f.contains(":tab 1"), "command line shows: {f}");
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(app.cmdline.is_none(), "Esc cancels the command line");
+    }
+
+    #[test]
+    fn command_quit_and_unknown() {
+        let mut app = sample_app();
+        app.run_command("nope");
+        assert!(matches!(app.status.1, Severity::Warn));
+        assert!(app.status.0.contains("unknown command"));
+        app.run_command("q");
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn command_new_opens_the_form() {
+        let mut app = sample_app();
+        app.snapshot.insert(
+            "/entity/types",
+            serde_json::json!({"types":[{"name":"trader","props":[]}]}),
+        );
+        app.run_command("new trader");
+        assert!(app.form.is_some(), "`:new <type>` opens the create form");
+    }
+
+    #[test]
+    fn command_tab_focuses_by_index_and_name() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::leaf("bots").named("one"),
+                Tile::leaf("runs").named("two"),
+            ],
+        );
+        let mut app = App::new(tree);
+        app.run_command("tab 2");
+        assert!(matches!(&app.tree, Tile::Split { focused: 1, .. }));
+        app.run_command("tab one");
+        assert!(matches!(&app.tree, Tile::Split { focused: 0, .. }));
+        app.run_command("tab nope");
+        assert!(app.status.0.contains("no tab"));
+    }
+
+    #[test]
+    fn scripted_widget_places_from_registry_and_renders() {
+        use std::io::Write as _;
+        // A trusted script on disk becomes a placeable `script:<name>` widget.
+        let dir = std::env::temp_dir().join(format!("quant-console-wtest-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = br#"
+            fn meta() { #{ min_w: 4, min_h: 1 } }
+            fn data_needs() { ["/account"] }
+            fn view(data) { [ #{ key: "eq", cells: ["EQ", data["/account"].equity] } ] }
+        "#;
+        let mut f = std::fs::File::create(dir.join("myeq.rhai")).unwrap();
+        f.write_all(src).unwrap();
+        let mut trust = super::super::script::Trust::default();
+        trust.trust("myeq", src);
+
+        let tree = Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("empty")]);
+        let mut app = App::new(tree);
+        app.widgets_dir = dir.clone();
+        app.trust = trust;
+        app.reload_scripts();
+        assert_eq!(app.scripts.names(), vec!["myeq".to_string()]);
+
+        // The picker offers it; placing builds the widget from the registry.
+        app.open_picker(Place::Add);
+        let items = &app.picker.as_ref().unwrap().items;
+        assert!(
+            items.iter().any(|k| k == "script:myeq"),
+            "picker: {items:?}"
+        );
+
+        app.tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("script:myeq"),
+            }],
+        );
+        app.snapshot
+            .insert("/account", serde_json::json!({"equity":"4200.00"}));
+        app.sync_store();
+        let out = frame(&app, 60, 10);
+        assert!(out.contains("4200.00"), "scripted widget rendered: {out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
