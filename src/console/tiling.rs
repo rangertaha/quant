@@ -162,6 +162,9 @@ const REFRESH: Duration = Duration::from_secs(3);
 /// No successful fetch within this long → the truth is stale (server not
 /// responding). Safety truth going quiet must be visible.
 const STALE: Duration = Duration::from_secs(9);
+/// While unreachable, how often to re-resolve the client (a restarted server
+/// republishes a fresh session token) and re-fetch.
+const RECONNECT: Duration = Duration::from_secs(5);
 /// Startup grace before "no data yet" reads as unreachable rather than
 /// connecting.
 const GRACE: Duration = Duration::from_secs(4);
@@ -2003,7 +2006,7 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     let mut terminal = ratatui::init();
     // Capture mouse events (tab clicks); disabled again on restore.
     let _ = crossterm::execute!(std::io::stdout(), event::EnableMouseCapture);
-    let result = event_loop(&mut terminal, &mut app, &mut fetcher, &client);
+    let result = event_loop(&mut terminal, &mut app, &mut fetcher, client, url);
     let _ = crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
     ratatui::restore();
 
@@ -2021,10 +2024,12 @@ fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     fetcher: &mut Fetcher,
-    client: &Client,
+    mut client: Client,
+    url: Option<&str>,
 ) -> Result<()> {
     let oops = crate::tui_plugin::oops;
     let mut last_refresh = Instant::now() - REFRESH; // fetch immediately
+    let mut last_reconnect = Instant::now();
     loop {
         if app.dirty {
             app.refresh_form_refs(); // fill reference pickers from fresh data
@@ -2048,6 +2053,21 @@ fn event_loop(
             let raised = app.poll_widgets();
             app.effects.extend(raised);
         }
+        // Reconnect: while unreachable, periodically re-resolve the client so a
+        // restarted server (with a fresh session token) is picked up, then
+        // re-fetch immediately with it.
+        let unreachable = match app.last_ok {
+            Some(t) => t.elapsed() > STALE,
+            None => app.started.elapsed() > GRACE,
+        };
+        if unreachable && last_reconnect.elapsed() >= RECONNECT {
+            client = Client::resolve(url);
+            fetcher.set_client(client.clone());
+            last_refresh = Instant::now() - REFRESH; // fetch now with the fresh client
+            last_reconnect = Instant::now();
+            app.status = ("reconnecting…".into(), Severity::Warn);
+            app.dirty = true;
+        }
         if event::poll(POLL).map_err(oops)? {
             match event::read().map_err(oops)? {
                 Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k),
@@ -2066,7 +2086,7 @@ fn event_loop(
         // Execute the effects widgets requested (the write path). A mutation
         // forces an immediate refetch so the change shows.
         for req in app.take_effects() {
-            run_effect(app, client, req, &mut last_refresh);
+            run_effect(app, &client, req, &mut last_refresh);
         }
         if app.quit {
             return Ok(());

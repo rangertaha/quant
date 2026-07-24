@@ -76,6 +76,14 @@ impl Fetcher {
     }
 
     /// Spawn a fetch for each route not already in flight (dedup). Never blocks.
+    /// Swap in a freshly-resolved client (after a reconnect) and clear the
+    /// in-flight set so requests re-fire immediately with the new client/token.
+    /// Results from tasks spawned on the OLD client still drain harmlessly.
+    pub fn set_client(&mut self, client: Client) {
+        self.client = client;
+        self.in_flight.clear();
+    }
+
     pub fn request(&mut self, routes: &[String]) {
         for route in routes {
             if self.in_flight.contains(route) {
@@ -171,6 +179,16 @@ mod tests {
             })
             .unwrap();
         assert!(!fetcher.drain(&mut snap), "a failed fetch is no change");
+        assert!(fetcher.in_flight.is_empty());
+    }
+
+    #[test]
+    fn set_client_clears_in_flight_for_reconnect() {
+        let mut fetcher = Fetcher::new(Client::resolve(Some("http://127.0.0.1:1")));
+        fetcher.in_flight.insert("/bots".to_string());
+        // Swapping to a freshly-resolved client (server restart) clears in-flight
+        // so requests re-fire with the new client/token instead of being deduped.
+        fetcher.set_client(Client::resolve(Some("http://127.0.0.1:2")));
         assert!(fetcher.in_flight.is_empty());
     }
 }
