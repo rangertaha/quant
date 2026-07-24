@@ -15,9 +15,13 @@ use quant::core::Result;
 /// another endpoint (a defence-in-depth backstop to the script-boundary check —
 /// the entity-API client must never leave `/entity/…`).
 fn safe_segment(seg: &str) -> Result<()> {
+    // A `..` inside a segment (e.g. a SurrealDB range id `time:1..2`) is not a
+    // dot-segment and stays on the entity API — only a whole-segment `.`/`..`
+    // or a path separator can escape it.
     if seg.is_empty()
+        || seg == "."
+        || seg == ".."
         || seg.contains(['/', '\\'])
-        || seg.contains("..")
         || seg.chars().any(|c| c.is_control())
     {
         return Err(oops(format!("refusing unsafe entity reference: {seg:?}")));

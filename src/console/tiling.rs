@@ -569,6 +569,10 @@ pub struct App {
     relations: Option<RelationsView>,
     /// A modal yes/no confirm (a script's gated write), when open.
     confirm: Option<Confirm>,
+    /// Script writes raised while a confirm is already open — shown one at a
+    /// time (never overwriting the confirm the operator is deciding on, never
+    /// silently dropped) as each is resolved. Bounded to shed a runaway.
+    confirm_queue: std::collections::VecDeque<Confirm>,
     /// Per-leaf widget instances (cursor state survives refresh).
     store: super::widget::Store,
     /// Effect requests a widget's `on_key` emitted, for the run loop to run.
@@ -602,6 +606,10 @@ pub struct App {
 /// Cap on the console's fired-alert log (bounds memory; newest are kept).
 const ALERT_LOG_CAP: usize = 200;
 
+/// Cap on queued script-write confirms — a runaway listener can't grow the
+/// queue without bound; beyond this, the newest is dropped (with a log).
+const CONFIRM_QUEUE_CAP: usize = 32;
+
 impl App {
     pub fn new(tree: Tile) -> App {
         App {
@@ -620,6 +628,7 @@ impl App {
             form: None,
             relations: None,
             confirm: None,
+            confirm_queue: std::collections::VecDeque::new(),
             store: super::widget::Store::new(),
             effects: Vec::new(),
             started: Instant::now(),
@@ -790,8 +799,10 @@ impl App {
     /// drive the tree behind a modal (e.g. open a second modal on top of the
     /// safety-critical script-write confirm, stranding its y/n keys).
     fn modal_open(&self) -> bool {
-        self.help
-            || self.cmdline.is_some()
+        // `help` is intentionally excluded — it's a lightweight overlay
+        // dismissed by any interaction (see handle_mouse/handle_scroll), not an
+        // input-owning modal like the confirm/form/picker/relations/cmdline.
+        self.cmdline.is_some()
             || self.form.is_some()
             || self.relations.is_some()
             || self.picker.is_some()
@@ -996,6 +1007,12 @@ impl App {
     /// A left-click at `(col, row)`: a root tab selects it; a click on a leaf
     /// focuses that pane and, inside its content, moves the widget's cursor.
     pub fn handle_mouse(&mut self, col: u16, row: u16) {
+        // The help overlay is dismissed by any interaction (as with a key).
+        if self.help {
+            self.help = false;
+            self.dirty = true;
+            return;
+        }
         // A modal overlay owns all input — the tree behind it is inert (mirrors
         // `handle_key`'s modal guard), so a stray click can't drive it.
         if self.modal_open() {
@@ -1071,6 +1088,11 @@ impl App {
     /// A mouse wheel notch at `(col, row)`. Over the tab strip it cycles tabs;
     /// over a widget it scrolls that widget.
     pub fn handle_scroll(&mut self, col: u16, row: u16, up: bool) {
+        if self.help {
+            self.help = false;
+            self.dirty = true;
+            return;
+        }
         if self.modal_open() {
             return;
         }
@@ -1212,14 +1234,26 @@ impl App {
                     "script '{source}' wants to {verb} {type_name}{target}\n{}\n\napply?  y / n",
                     compact_props(&props)
                 );
-                self.confirm = Some(Confirm {
+                let confirm = Confirm {
                     message,
                     on_yes: Request::Save {
                         type_name,
                         record_id: id,
                         props,
                     },
-                });
+                };
+                // Never overwrite a confirm the operator is mid-decision on, and
+                // never drop one silently: queue it (bounded) and show it when
+                // the current one is resolved.
+                if self.confirm.is_some() {
+                    if self.confirm_queue.len() < CONFIRM_QUEUE_CAP {
+                        self.confirm_queue.push_back(confirm);
+                    } else {
+                        self.push_alert("script", "mid", "write dropped (confirm queue full)");
+                    }
+                } else {
+                    self.confirm = Some(confirm);
+                }
             }
             other => self.effects.push(other),
         }
@@ -1241,7 +1275,11 @@ impl App {
                 self.confirm = None;
                 self.push_alert("script", "low", "write denied");
             }
-            _ => {}
+            _ => return, // an unrelated key doesn't resolve the confirm
+        }
+        // The confirm was resolved (y/n) — show the next queued write, if any.
+        if self.confirm.is_none() {
+            self.confirm = self.confirm_queue.pop_front();
         }
     }
 
@@ -2087,9 +2125,12 @@ fn event_loop(
             app.dirty = true;
             app.last_ok = Some(Instant::now());
             // Fresh data proves we're back — clear the sticky "reconnecting…"
-            // banner (it otherwise lingers after the server returns).
+            // banner (it otherwise lingers after the server returns), but don't
+            // bury an error the operator raised during the window.
             if reconnecting {
-                app.status = ("reconnected".into(), Severity::Ok);
+                if app.status.1 != Severity::Error {
+                    app.status = ("reconnected".into(), Severity::Ok);
+                }
                 reconnecting = false;
             }
             // Fresh data: let widgets raise effects (grid alert rules, listener
@@ -2113,8 +2154,13 @@ fn event_loop(
             fetcher.set_client(client.clone());
             last_refresh = Instant::now() - REFRESH; // fetch now with the fresh client
             last_reconnect = Instant::now();
-            app.status = ("reconnecting…".into(), Severity::Warn);
-            reconnecting = true;
+            // Banner only a genuine RECONNECT (we were connected before) — a
+            // slow first-ever connect isn't a reconnection. The client is still
+            // re-resolved either way so an initially-down server is retried.
+            if app.last_ok.is_some() {
+                app.status = ("reconnecting…".into(), Severity::Warn);
+                reconnecting = true;
+            }
             app.dirty = true;
         }
         if event::poll(POLL).map_err(oops)? {
@@ -2727,6 +2773,40 @@ mod tests {
         );
         assert!(app.confirm.is_some(), "the confirm still owns input");
         assert!(app.form.is_none(), "no second modal was opened underneath");
+    }
+
+    #[test]
+    fn queued_script_writes_are_shown_one_at_a_time_never_clobbered() {
+        // A script write raised while a confirm is open must NOT overwrite it
+        // (the operator could approve a write they never read) — it queues and
+        // surfaces when the current one is resolved.
+        let mut app = sample_app();
+        let mk = |t: &str| super::super::widget::Request::ScriptWrite {
+            source: "s".into(),
+            type_name: t.into(),
+            id: None,
+            props: serde_json::json!({}),
+        };
+        app.dispatch_request(mk("alpha"));
+        assert!(app.confirm.as_ref().unwrap().message.contains("alpha"));
+        assert!(app.confirm_queue.is_empty());
+        // Second write while the first confirm is open → queued, not shown.
+        app.dispatch_request(mk("beta"));
+        assert!(
+            app.confirm.as_ref().unwrap().message.contains("alpha"),
+            "the first confirm is untouched"
+        );
+        assert_eq!(app.confirm_queue.len(), 1);
+        // Approving the first surfaces the second (and queues its Save effect).
+        app.confirm_key(KeyCode::Char('y'));
+        assert!(
+            app.confirm.as_ref().unwrap().message.contains("beta"),
+            "the queued write is now shown"
+        );
+        assert!(app.confirm_queue.is_empty());
+        // Denying the second closes the modal entirely.
+        app.confirm_key(KeyCode::Char('n'));
+        assert!(app.confirm.is_none());
     }
 
     #[test]

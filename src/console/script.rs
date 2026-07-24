@@ -347,20 +347,28 @@ fn parse_actions(out: Dynamic) -> Vec<Action> {
 }
 
 fn parse_action(v: Dynamic) -> Option<Action> {
-    let mut map = v.try_cast::<Map>()?;
+    // Convert the WHOLE return value ONCE, safely: `dynamic_to_json` consumes it
+    // with a depth cap and iterative teardown, so NO part of a pathologically
+    // deep listener return can overflow the host stack — neither the recursion
+    // nor the eventual `Drop`. All logic below then reads the bounded JSON,
+    // never a raw Rhai `Dynamic`, so no sibling/leftover key drops recursively.
+    let obj = match dynamic_to_json(v) {
+        Value::Object(m) => m,
+        _ => return None,
+    };
     // `#{ notify: #{ severity, message } }`
-    if map.contains_key("notify") {
-        let notify = map.remove("notify")?.try_cast::<Map>()?;
+    if let Some(notify) = obj.get("notify").and_then(Value::as_object) {
         let severity = notify
             .get("severity")
-            .and_then(|s| s.clone().into_string().ok())
-            .unwrap_or_else(|| "low".to_string());
-        // A `message` is meant to be a string; a nested container is not a
-        // message — dismantle it iteratively (never recurse into it) and drop.
+            .and_then(Value::as_str)
+            .unwrap_or("low")
+            .to_string();
+        // `message` must be a scalar; a container is not a message.
         let message = match notify.get("message") {
-            Some(m) if m.is::<Map>() || m.is::<Array>() => String::new(),
-            Some(m) => dynamic_to_display(m),
-            None => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Bool(b)) => b.to_string(),
+            _ => String::new(),
         };
         if message.is_empty() {
             return None;
@@ -368,27 +376,24 @@ fn parse_action(v: Dynamic) -> Option<Action> {
         return Some(Action::Notify { severity, message });
     }
     // `#{ write: #{ type, id?, props } }` — a gated entity write.
-    if map.contains_key("write") {
-        let mut write = map.remove("write")?.try_cast::<Map>()?;
-        let type_name = write.get("type")?.clone().into_string().ok()?;
+    if let Some(write) = obj.get("write").and_then(Value::as_object) {
         // A listener controls `type`/`id`; refuse anything that could escape the
-        // `/entity/…` URL prefix (a `../` is collapsed by URL normalization and
-        // would redirect a confirmed write to another endpoint, e.g. `/orders`).
+        // `/entity/…` URL prefix (a `..` segment is collapsed by URL
+        // normalization and would redirect a confirmed write, e.g. to `/orders`).
+        let type_name = write.get("type").and_then(Value::as_str)?.to_string();
         if !safe_entity_ref(&type_name) {
             return None;
         }
         let id = write
             .get("id")
-            .and_then(|i| i.clone().into_string().ok())
-            .filter(|s| !s.is_empty());
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         if id.as_deref().is_some_and(|i| !safe_entity_ref(i)) {
             return None;
         }
-        // Take `props` by move (no clone) and convert with a depth cap.
-        let props = match write.remove("props") {
-            Some(p) => dynamic_to_json(p),
-            None => Value::Null,
-        };
+        // props is already the depth-capped JSON sub-value (bounded to clone).
+        let props = write.get("props").cloned().unwrap_or(Value::Null);
         return Some(Action::Write {
             type_name,
             id,
@@ -399,13 +404,16 @@ fn parse_action(v: Dynamic) -> Option<Action> {
 }
 
 /// A type/id string that cannot escape the `/entity/…` URL prefix: non-empty,
-/// no path separators, no `..` traversal, no control characters. The Rhai
-/// op-cap bounds *building* a value but not the host-side URL it lands in, so
-/// this is the boundary that keeps a script write on the entity API.
+/// no path separators, no whole-segment `.`/`..` traversal, no control chars.
+/// A `..` *inside* a segment (e.g. a SurrealDB range id `time:1..2`) is NOT a
+/// dot-segment and stays on the entity API, so it is allowed. The Rhai op-cap
+/// bounds *building* a value but not the host-side URL it lands in, so this is
+/// the boundary that keeps a script write on the entity API.
 fn safe_entity_ref(s: &str) -> bool {
     !s.is_empty()
+        && s != "."
+        && s != ".."
         && !s.contains(['/', '\\'])
-        && !s.contains("..")
         && !s.chars().any(|c| c.is_control())
 }
 
@@ -848,11 +856,70 @@ mod tests {
     fn safe_entity_ref_accepts_normal_ids_rejects_escapes() {
         assert!(safe_entity_ref("note"));
         assert!(safe_entity_ref("position:abc123")); // SurrealDB-style id
+        assert!(safe_entity_ref("time:1..2")); // range id — `..` inside a segment is fine
         assert!(!safe_entity_ref(""));
+        assert!(!safe_entity_ref("."));
+        assert!(!safe_entity_ref("..")); // a whole-segment traversal
         assert!(!safe_entity_ref("a/b"));
         assert!(!safe_entity_ref("..\\etc"));
         assert!(!safe_entity_ref("x/../y"));
         assert!(!safe_entity_ref("bad\nline"));
+    }
+
+    // Build a Rhai value nested `depth` deep by MOVING at each level (no clone,
+    // no recursion) so the test harness itself never overflows.
+    fn deep_value(depth: usize) -> Dynamic {
+        let mut d = Dynamic::from(1_i64);
+        for _ in 0..depth {
+            let mut m = Map::new();
+            m.insert("n".into(), d);
+            d = Dynamic::from(m);
+        }
+        d
+    }
+
+    #[test]
+    fn parse_action_survives_a_deep_value_under_any_key() {
+        // A deep value hung off notify.message, off a write sibling, and off a
+        // top-level sibling must all be consumed safely (capped + dismantled) —
+        // NOT dropped recursively — so none overflows the host stack.
+        // notify with a container message → no notify (message must be scalar).
+        let mut notify = Map::new();
+        notify.insert("severity".into(), Dynamic::from("low"));
+        notify.insert("message".into(), deep_value(5000));
+        let mut top = Map::new();
+        top.insert("notify".into(), Dynamic::from(notify));
+        assert!(
+            parse_action(Dynamic::from(top)).is_none(),
+            "a container message yields no notify (and does not overflow)"
+        );
+
+        // write with a deep sibling key + deep props → still a valid write.
+        let mut write = Map::new();
+        write.insert("type".into(), Dynamic::from("note"));
+        write.insert("props".into(), deep_value(5000));
+        write.insert("junk".into(), deep_value(5000));
+        let mut top = Map::new();
+        top.insert("write".into(), Dynamic::from(write));
+        top.insert("junk".into(), deep_value(5000)); // deep top-level sibling
+        match parse_action(Dynamic::from(top)) {
+            Some(Action::Write {
+                type_name, props, ..
+            }) => {
+                assert_eq!(type_name, "note");
+                // props was capped, not dropped recursively; it is finite and
+                // bounded by the depth cap (exact value offset by its position
+                // under the top map — the point is it's finite, not 5000 deep).
+                let mut depth = 0;
+                let mut cur = &props;
+                while let Some(next) = cur.get("n") {
+                    depth += 1;
+                    cur = next;
+                }
+                assert!(depth > 0 && depth <= MAX_JSON_DEPTH, "props depth {depth}");
+            }
+            other => panic!("expected a Write, got {other:?}"),
+        }
     }
 
     #[test]
