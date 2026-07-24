@@ -122,8 +122,10 @@ Every HIGH/MED finding and where it's now handled:
    keybinding-file loader + which-key overlay.
 3. **Render + persist + migrate:** tree render; local-JSON persistence
    (lock, preserve-unknown, versioned, `.bad`); migrate MONITOR/Records/Form
-   to widgets; delete `Pane::Deck`. **Ships the §10 safety chrome — release
-   gate: no tiling build ships without it.**
+   to widgets; delete `Pane::Deck`. **Ships the §10 safety chrome (release
+   gate) AND the four performance criteria (widget-contract.md §3:
+   event-driven redraw, visible-only coalesced fetch, windowed tables,
+   debounced persistence).**
 4. **Scripted widgets:** trust gate, async budgeted `ctx.get`, on_key-only
    mutation + confirm + ops log, the 5 capabilities.
 

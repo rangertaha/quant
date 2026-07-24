@@ -3,8 +3,9 @@
 The entry point for the console design. **Read the diagrams top to bottom** —
 the prose under each only names what the picture already shows. Full specs:
 [plan.md](plan.md) (forward build + security), [tiling.md](tiling.md) (the
-authoritative layout/keys/scripting core), [design.md](design.md) (research
-+ widget data sources). **Build is on hold.**
+authoritative layout/keys/scripting core), [design.md](design.md) (research +
+widget data sources), and [widget-contract.md](widget-contract.md) (the
+`Widget` trait, concurrency, performance). **Build is on hold.**
 
 ## 1. Overview — self-contained console, server for data only
 
@@ -52,7 +53,18 @@ Console widget scripts (`meta`/`view`/`on_key`, in the console, from
 from the plugins dir). The only bridge is that a widget's `ctx.submit` may
 write an entity the engine later loads — validated entirely server-side.
 
-## 6. Security — layered, server is the only real wall
+## 6. Concurrency — one UI thread, effects on a pool
+
+![Concurrency](diagrams/7-concurrency.svg)
+
+The UI thread owns the Model and never blocks: `update`/`normalize` are pure
+and only enqueue effects; a tokio pool fetches, results return as messages
+folded into a snapshot cache, and `view` reads last-good values. Stale
+results are dropped by generation counter. The full contract (the `Widget`
+trait, this model, and the PERFORMANCE requirements) is
+[widget-contract.md](widget-contract.md).
+
+## 7. Security — layered, server is the only real wall
 
 ![Security](diagrams/4-security.svg)
 
