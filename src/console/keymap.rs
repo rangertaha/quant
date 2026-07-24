@@ -32,6 +32,8 @@ pub enum Intent {
     Back,
     FocusPane,
     Filter,
+    /// Open the bottom search bar — fuzzy jump to any menu node.
+    Command,
     Reload,
     Help,
     Quit,
@@ -76,6 +78,7 @@ impl Intent {
             "back" => Intent::Back,
             "focus-pane" => Intent::FocusPane,
             "filter" => Intent::Filter,
+            "command" => Intent::Command,
             "reload" => Intent::Reload,
             "help" => Intent::Help,
             "quit" => Intent::Quit,
@@ -123,6 +126,11 @@ pub struct Binding {
 
 const TREE: &[Binding] = &[
     Binding {
+        keys: &[KeyCode::Char(':')],
+        intent: Intent::Command,
+        help: "search",
+    },
+    Binding {
         keys: &[KeyCode::Up, KeyCode::Char('k')],
         intent: Intent::Up,
         help: "up",
@@ -155,6 +163,11 @@ const TREE: &[Binding] = &[
 ];
 
 const RECORDS: &[Binding] = &[
+    Binding {
+        keys: &[KeyCode::Char(':')],
+        intent: Intent::Command,
+        help: "search",
+    },
     Binding {
         keys: &[KeyCode::Up, KeyCode::Char('k')],
         intent: Intent::Up,
@@ -285,6 +298,11 @@ const RELATIONS: &[Binding] = &[
 
 const SHEET: &[Binding] = &[
     Binding {
+        keys: &[KeyCode::Char(':')],
+        intent: Intent::Command,
+        help: "search",
+    },
+    Binding {
         keys: &[KeyCode::Up, KeyCode::Char('k')],
         intent: Intent::Up,
         help: "up",
@@ -370,14 +388,16 @@ impl Keymap {
             .map(|b| b.intent)
     }
 
-    /// The hint bar for a mode — generated from the same table that answers
-    /// key presses, so it can never drift.
-    pub fn hints(mode: Mode) -> String {
-        Self::table(mode)
+    /// The bottom-right ACTIONS slot: the mode's transform verbs (plus help),
+    /// generated from the same table that answers key presses.
+    pub fn action_hints(mode: Mode) -> String {
+        let mut parts: Vec<String> = Self::table(mode)
             .iter()
+            .filter(|b| b.intent.is_transform())
             .map(|b| format!("{} {}", key_name(b.keys[0]), b.help))
-            .collect::<Vec<_>>()
-            .join(" · ")
+            .collect();
+        parts.push("? help".to_string());
+        parts.join(" · ")
     }
 
     /// The `?` help overlay: every mode's bindings, nav and transforms
@@ -399,6 +419,7 @@ impl Keymap {
             out.push(String::new());
         }
         out.push("⟳ = a graph transformation; unmarked keys only navigate".into());
+        out.push("1..9 jump to a menu section · : opens the search bar".into());
         out.push("overrides: records of the 'keybinding' type (mode, key, intent)".into());
         out
     }
@@ -506,7 +527,7 @@ mod tests {
     /// key presses.
     #[test]
     fn hints_and_help_render_from_the_tables() {
-        let hints = Keymap::hints(Mode::Records);
+        let hints = Keymap::action_hints(Mode::Records);
         assert!(
             hints.contains("n new") && hints.contains("d delete"),
             "{hints}"

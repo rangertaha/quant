@@ -38,6 +38,7 @@ pub async fn run(url_flag: Option<&str>) -> Result<()> {
     let mut app = App {
         client,
         truth: None,
+        command: None,
         keymap: keymap::Keymap::default(),
         theme: theme::Theme::dark(),
         nodes: Vec::new(),

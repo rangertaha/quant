@@ -108,9 +108,53 @@ pub(crate) struct Truth {
     pub paper: bool,
 }
 
+/// The bottom search bar (the whiteboard's Search slot): fuzzy jump to any
+/// menu node from anywhere.
+pub(crate) struct CmdBar {
+    pub query: String,
+    pub sel: usize,
+}
+
+/// Rank nodes for a query: prefix beats contains beats in-order subsequence;
+/// stable by tree order. Matches labels and section names, case-insensitive.
+pub(crate) fn command_matches(nodes: &[Node], query: &str) -> Vec<usize> {
+    let q = query.to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let subseq = |hay: &str| {
+        let mut it = hay.chars();
+        q.chars().all(|c| it.by_ref().any(|h| h == c))
+    };
+    let mut ranked: Vec<(u8, usize)> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            let hay = format!(
+                "{} {}",
+                n.section().to_lowercase(),
+                n.label().to_lowercase()
+            );
+            let rank = if hay.split(' ').any(|w| w.starts_with(&q)) {
+                0
+            } else if hay.contains(&q) {
+                1
+            } else if subseq(&hay) {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, i))
+        })
+        .collect();
+    ranked.sort_by_key(|&(r, i)| (r, i));
+    ranked.into_iter().map(|(_, i)| i).collect()
+}
+
 pub(crate) struct App {
     pub client: Client,
     pub truth: Option<Truth>,
+    pub command: Option<CmdBar>,
     pub keymap: Keymap,
     pub theme: Theme,
     pub nodes: Vec<Node>,
@@ -456,6 +500,11 @@ impl App {
             self.help = false;
             return;
         }
+        // The search bar owns the keyboard while open.
+        if self.command.is_some() {
+            self.command_key(k.code);
+            return;
+        }
 
         // Text capture: a typing filter or a focused text field consumes
         // printable keys before the keymap sees them.
@@ -504,6 +553,21 @@ impl App {
             }
         }
 
+        // The menu's number keys: 1..9 jumps straight to a section — the
+        // whiteboard's numbered MENU. Structural, so not part of the keymap
+        // tables; suppressed while a form has focus (digits are data there).
+        if !(self.in_pane && matches!(self.pane, Pane::Form(_))) {
+            if let KeyCode::Char(c @ '1'..='9') = k.code {
+                let n = c as usize - '1' as usize;
+                if let Some(i) = self.section_start(n) {
+                    self.sel = i;
+                    self.in_pane = false;
+                    self.load_pane();
+                }
+                return;
+            }
+        }
+
         let Some(intent) = self.keymap.lookup(self.mode(), &k) else {
             return;
         };
@@ -514,8 +578,72 @@ impl App {
             Intent::Quit => self.quit = true,
             Intent::Help => self.help = true,
             Intent::Reload => self.reload_all(),
+            Intent::Command => {
+                self.command = Some(CmdBar {
+                    query: String::new(),
+                    sel: 0,
+                })
+            }
             _ => self.route(intent),
         }
+    }
+
+    /// First node of the n-th menu section (0-based), in tree order.
+    fn section_start(&self, n: usize) -> Option<usize> {
+        let mut last = "";
+        let mut seen = 0usize;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.section() != last {
+                last = node.section();
+                if seen == n {
+                    return Some(i);
+                }
+                seen += 1;
+            }
+        }
+        None
+    }
+
+    /// Keys while the search bar is open: type to narrow, Tab/↓ ↑ cycle,
+    /// Enter jumps to the selected match, Esc closes.
+    fn command_key(&mut self, code: KeyCode) {
+        let Some(mut bar) = self.command.take() else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let matches = command_matches(&self.nodes, &bar.query);
+                if let Some(&i) = matches.get(bar.sel) {
+                    self.sel = i;
+                    self.in_pane = false;
+                    self.load_pane();
+                }
+                return;
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                let n = command_matches(&self.nodes, &bar.query).len();
+                if n > 0 {
+                    bar.sel = (bar.sel + 1) % n;
+                }
+            }
+            KeyCode::Up => {
+                let n = command_matches(&self.nodes, &bar.query).len();
+                if n > 0 {
+                    bar.sel = (bar.sel + n - 1) % n;
+                }
+            }
+            KeyCode::Backspace => {
+                bar.query.pop();
+                bar.sel = 0;
+            }
+            KeyCode::Char(c) => {
+                bar.query.push(c);
+                bar.sel = 0;
+            }
+            _ => {}
+        }
+        self.command = Some(bar);
     }
 
     /// Navigation moves the cursor; transforms become GraphOps.
@@ -825,259 +953,334 @@ fn table<'a>(th: &Theme, cols: &[Col], rows: Vec<Vec<Cell>>) -> Vec<Line<'a>> {
     out
 }
 
-/// The MONITOR dashboard: every section a compact live table, every panel fed
-/// by the route named in the design doc (account/bots/brokers/metrics/runs/alerts).
-fn monitor_lines<'a>(th: &Theme, d: &MonitorData) -> Vec<Line<'a>> {
+// --- layouts and panels ---------------------------------------------------------
+//
+// The whiteboard scheme: a screen = a LAYOUT (a tree of row/column splits)
+// with PANELS (components) placed in its regions, all inside the same
+// chrome. Described as data — the shape `view` records will express — and
+// interpreted recursively by `render_region`.
+
+/// A dashboard component that can be placed in a layout region.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum PanelKind {
+    Account,
+    Bots,
+    Brokers,
+    Flow,
+    Activity,
+    Alerts,
+}
+
+/// A layout region: a panel, or a split into weighted children.
+pub(crate) enum Region {
+    Panel(PanelKind),
+    Rows(Vec<(Constraint, Region)>),
+    Cols(Vec<(Constraint, Region)>),
+}
+
+/// Interpret a layout tree into rendered panels.
+fn render_region(f: &mut Frame, area: Rect, region: &Region, th: &Theme, d: &MonitorData) {
+    match region {
+        Region::Panel(kind) => {
+            f.render_widget(Paragraph::new(panel_lines(th, d, *kind)), area);
+        }
+        Region::Rows(children) => {
+            let rects = Layout::vertical(children.iter().map(|(c, _)| *c)).split(area);
+            for (rect, (_, child)) in rects.iter().zip(children) {
+                render_region(f, *rect, child, th, d);
+            }
+        }
+        Region::Cols(children) => {
+            // One-column gutters between siblings — no border soup.
+            let rects = Layout::horizontal(children.iter().map(|(c, _)| *c))
+                .spacing(1)
+                .split(area);
+            for (rect, (_, child)) in rects.iter().zip(children) {
+                render_region(f, *rect, child, th, d);
+            }
+        }
+    }
+}
+
+/// The MONITOR layout, per the operator's whiteboard: a main column of three
+/// rows (the bottom row split in two) and a right sidebar stack. Narrow
+/// terminals fall back to one stacked column.
+fn monitor_layout(width: u16) -> Region {
+    use Constraint::{Fill, Length};
+    if width < 90 {
+        return Region::Rows(vec![
+            (Length(3), Region::Panel(PanelKind::Account)),
+            (Fill(2), Region::Panel(PanelKind::Bots)),
+            (Fill(2), Region::Panel(PanelKind::Brokers)),
+            (Fill(2), Region::Panel(PanelKind::Flow)),
+            (Fill(3), Region::Panel(PanelKind::Activity)),
+            (Fill(1), Region::Panel(PanelKind::Alerts)),
+        ]);
+    }
+    Region::Cols(vec![
+        (
+            Fill(3),
+            Region::Rows(vec![
+                (Length(3), Region::Panel(PanelKind::Account)),
+                (Fill(2), Region::Panel(PanelKind::Bots)),
+                (
+                    Fill(2),
+                    Region::Cols(vec![
+                        (Fill(1), Region::Panel(PanelKind::Activity)),
+                        (Fill(1), Region::Panel(PanelKind::Flow)),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            Fill(1),
+            Region::Rows(vec![
+                (Fill(1), Region::Panel(PanelKind::Brokers)),
+                (Fill(1), Region::Panel(PanelKind::Alerts)),
+            ]),
+        ),
+    ])
+}
+
+/// One panel's compact lines — header first, then a content-fit table.
+fn panel_lines<'a>(th: &Theme, d: &MonitorData, kind: PanelKind) -> Vec<Line<'a>> {
     let plain = ratatui::style::Style::default();
     let sstr = |v: &Value, k: &str| v[k].as_str().unwrap_or("—").to_string();
     let mut lines = Vec::new();
-
-    // ACCOUNT — one line of the numbers that matter.
-    lines.push(Line::styled("ACCOUNT", th.header()));
-    match &d.account {
-        Some(a) => lines.push(Line::from(vec![
-            Span::styled("equity ", th.muted()),
-            Span::styled(sstr(a, "equity"), th.title()),
-            Span::styled("  allocated ", th.muted()),
-            Span::raw(sstr(a, "allocated")),
-            Span::styled("  exposure ", th.muted()),
-            Span::raw(sstr(a, "exposure")),
-            Span::styled("  kill-switch ", th.muted()),
-            if a["kill_switch"].as_bool().unwrap_or(false) {
-                Span::styled("TRIPPED", th.status(Severity::Error))
-            } else {
-                Span::styled("ok", th.status(Severity::Ok))
-            },
-        ])),
-        None => lines.push(Line::styled("unavailable", th.muted())),
-    }
-
-    // BOTS — the fleet, one row each.
-    const BOTS: &[Col] = &[
-        Col::new("NAME"),
-        Col::new("INSTRUMENT"),
-        Col::new("STATE"),
-        Col::num("SLEEVE"),
-        Col::num("POSITION"),
-        Col::num("TARGET"),
-    ];
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        format!("BOTS ({})", d.bots.len()),
-        th.header(),
-    ));
-    if d.bots.is_empty() {
-        lines.push(Line::styled("(none running)", th.muted()));
-    } else {
-        let rows = d
-            .bots
-            .iter()
-            .map(|b| {
-                let state = sstr(b, "state");
-                let state_style = if state == "RUNNING" {
-                    th.status(Severity::Ok)
-                } else {
-                    th.muted()
-                };
-                vec![
-                    (sstr(b, "name"), plain),
-                    (sstr(b, "instrument"), plain),
-                    (state, state_style),
-                    (sstr(b, "sleeve"), plain),
-                    (sstr(b, "position"), plain),
-                    (
-                        format!("{:.4}", b["last_target"].as_f64().unwrap_or(0.0)),
-                        plain,
-                    ),
-                ]
-            })
-            .collect();
-        lines.extend(table(th, BOTS, rows));
-    }
-
-    // BROKERS — connectivity and readiness at a glance.
-    const BROKERS: &[Col] = &[
-        Col::new("NAME"),
-        Col::new("KIND"),
-        Col::new("LINK"),
-        Col::new("MODE"),
-        Col::new("CREDS"),
-        Col::new("ACTIVE"),
-    ];
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        format!("BROKERS ({})", d.brokers.len()),
-        th.header(),
-    ));
-    if d.brokers.is_empty() {
-        lines.push(Line::styled("(none)", th.muted()));
-    } else {
-        let rows = d
-            .brokers
-            .iter()
-            .map(|b| {
-                let connected = b["connected"].as_bool().unwrap_or(false);
-                let paper = b["paper"].as_bool().unwrap_or(true);
-                let creds = b["credentialsResolved"].as_bool().unwrap_or(false);
-                vec![
-                    (sstr(b, "name"), plain),
-                    (sstr(b, "kind"), th.muted()),
-                    (
-                        if connected {
-                            "● connected".into()
-                        } else {
-                            "○ standby".into()
-                        },
-                        if connected {
-                            th.status(Severity::Ok)
-                        } else {
-                            th.muted()
-                        },
-                    ),
-                    (
-                        if paper { "paper".into() } else { "LIVE".into() },
-                        if paper {
-                            th.muted()
-                        } else {
-                            th.status(Severity::Warn)
-                        },
-                    ),
-                    (
-                        if creds { "ok".into() } else { "—".into() },
-                        if creds {
-                            th.status(Severity::Ok)
-                        } else {
-                            th.muted()
-                        },
-                    ),
-                    (
-                        if b["active"].as_bool().unwrap_or(false) {
-                            "yes".into()
-                        } else {
-                            String::new()
-                        },
-                        plain,
-                    ),
-                ]
-            })
-            .collect();
-        lines.extend(table(th, BROKERS, rows));
-    }
-
-    // ORDER FLOW — the risk gate's counters from /metrics.
-    lines.push(Line::raw(""));
-    lines.push(Line::styled("ORDER FLOW", th.header()));
-    match &d.flow {
-        None => lines.push(Line::styled(
-            "metrics off — enable [observability].metrics",
-            th.muted(),
-        )),
-        Some(flow) => {
-            let total = |needle: &str| -> u64 {
-                flow.iter()
-                    .filter(|(k, _)| k.contains(needle))
-                    .map(|(_, v)| v)
-                    .sum()
-            };
-            let rejected = total("rejected");
-            lines.push(Line::from(vec![
-                Span::styled("proposed ", th.muted()),
-                Span::raw(total("proposed").to_string()),
-                Span::styled(" → approved ", th.muted()),
-                Span::raw(total("approved").to_string()),
-                Span::styled(" → fills ", th.muted()),
-                Span::raw(total("fills").to_string()),
-                Span::styled("  rejected ", th.muted()),
-                Span::styled(
-                    rejected.to_string(),
-                    if rejected > 0 {
-                        th.status(Severity::Error)
+    match kind {
+        PanelKind::Account => {
+            lines.push(Line::styled("ACCOUNT", th.header()));
+            match &d.account {
+                Some(a) => lines.push(Line::from(vec![
+                    Span::styled("equity ", th.muted()),
+                    Span::styled(sstr(a, "equity"), th.title()),
+                    Span::styled("  allocated ", th.muted()),
+                    Span::raw(sstr(a, "allocated")),
+                    Span::styled("  exposure ", th.muted()),
+                    Span::raw(sstr(a, "exposure")),
+                    Span::styled("  kill-switch ", th.muted()),
+                    if a["kill_switch"].as_bool().unwrap_or(false) {
+                        Span::styled("TRIPPED", th.status(Severity::Error))
                     } else {
-                        th.status(Severity::Ok)
+                        Span::styled("ok", th.status(Severity::Ok))
                     },
-                ),
-            ]));
-            for (k, v) in flow
-                .iter()
-                .filter(|(k, _)| k.contains("rejected") && k.contains("code="))
-            {
-                let code = k
-                    .split("code=\"")
-                    .nth(1)
-                    .and_then(|r| r.split('"').next())
-                    .unwrap_or(k);
+                ])),
+                None => lines.push(Line::styled("unavailable", th.muted())),
+            }
+        }
+        PanelKind::Bots => {
+            const BOTS: &[Col] = &[
+                Col::new("NAME"),
+                Col::new("INSTRUMENT"),
+                Col::new("STATE"),
+                Col::num("SLEEVE"),
+                Col::num("POSITION"),
+                Col::num("TARGET"),
+            ];
+            lines.push(Line::styled(
+                format!("BOTS ({})", d.bots.len()),
+                th.header(),
+            ));
+            if d.bots.is_empty() {
+                lines.push(Line::styled("(none running)", th.muted()));
+            } else {
+                let rows = d
+                    .bots
+                    .iter()
+                    .map(|b| {
+                        let state = sstr(b, "state");
+                        let state_style = if state == "RUNNING" {
+                            th.status(Severity::Ok)
+                        } else {
+                            th.muted()
+                        };
+                        vec![
+                            (sstr(b, "name"), plain),
+                            (sstr(b, "instrument"), plain),
+                            (state, state_style),
+                            (sstr(b, "sleeve"), plain),
+                            (sstr(b, "position"), plain),
+                            (
+                                format!("{:.4}", b["last_target"].as_f64().unwrap_or(0.0)),
+                                plain,
+                            ),
+                        ]
+                    })
+                    .collect();
+                lines.extend(table(th, BOTS, rows));
+            }
+        }
+        PanelKind::Brokers => {
+            const BROKERS: &[Col] = &[
+                Col::new("NAME"),
+                Col::new("LINK"),
+                Col::new("MODE"),
+                Col::new("CREDS"),
+            ];
+            lines.push(Line::styled(
+                format!("BROKERS ({})", d.brokers.len()),
+                th.header(),
+            ));
+            if d.brokers.is_empty() {
+                lines.push(Line::styled("(none)", th.muted()));
+            } else {
+                let rows = d
+                    .brokers
+                    .iter()
+                    .map(|b| {
+                        let connected = b["connected"].as_bool().unwrap_or(false);
+                        let paper = b["paper"].as_bool().unwrap_or(true);
+                        let creds = b["credentialsResolved"].as_bool().unwrap_or(false);
+                        vec![
+                            (sstr(b, "name"), plain),
+                            (
+                                if connected {
+                                    "● connected".into()
+                                } else {
+                                    "○ standby".into()
+                                },
+                                if connected {
+                                    th.status(Severity::Ok)
+                                } else {
+                                    th.muted()
+                                },
+                            ),
+                            (
+                                if paper { "paper".into() } else { "LIVE".into() },
+                                if paper {
+                                    th.muted()
+                                } else {
+                                    th.status(Severity::Warn)
+                                },
+                            ),
+                            (
+                                if creds { "ok".into() } else { "—".into() },
+                                if creds {
+                                    th.status(Severity::Ok)
+                                } else {
+                                    th.muted()
+                                },
+                            ),
+                        ]
+                    })
+                    .collect();
+                lines.extend(table(th, BROKERS, rows));
+            }
+        }
+        PanelKind::Flow => {
+            lines.push(Line::styled("ORDER FLOW", th.header()));
+            match &d.flow {
+                None => lines.push(Line::styled(
+                    "metrics off — enable [observability].metrics",
+                    th.muted(),
+                )),
+                Some(flow) => {
+                    let total = |needle: &str| -> u64 {
+                        flow.iter()
+                            .filter(|(k, _)| k.contains(needle))
+                            .map(|(_, v)| v)
+                            .sum()
+                    };
+                    let rejected = total("rejected");
+                    lines.push(Line::from(vec![
+                        Span::styled("proposed ", th.muted()),
+                        Span::raw(total("proposed").to_string()),
+                        Span::styled(" → approved ", th.muted()),
+                        Span::raw(total("approved").to_string()),
+                        Span::styled(" → fills ", th.muted()),
+                        Span::raw(total("fills").to_string()),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("rejected ", th.muted()),
+                        Span::styled(
+                            rejected.to_string(),
+                            if rejected > 0 {
+                                th.status(Severity::Error)
+                            } else {
+                                th.status(Severity::Ok)
+                            },
+                        ),
+                    ]));
+                    for (k, v) in flow
+                        .iter()
+                        .filter(|(k, _)| k.contains("rejected") && k.contains("code="))
+                    {
+                        let code = k
+                            .split("code=\"")
+                            .nth(1)
+                            .and_then(|r| r.split('"').next())
+                            .unwrap_or(k);
+                        lines.push(Line::styled(
+                            format!(" {code} {v}"),
+                            th.status(Severity::Error),
+                        ));
+                    }
+                }
+            }
+        }
+        PanelKind::Activity => {
+            const RUNS: &[Col] = &[
+                Col::new("RUN"),
+                Col::new("KIND"),
+                Col::new("SYMBOL"),
+                Col::num("RETURN"),
+            ];
+            lines.push(Line::styled(
+                format!("ACTIVITY ({} runs)", d.runs.len()),
+                th.header(),
+            ));
+            if d.runs.is_empty() {
+                lines.push(Line::styled("(no runs yet)", th.muted()));
+            } else {
+                let rows = d
+                    .runs
+                    .iter()
+                    .take(8)
+                    .map(|r| {
+                        let ret = r["total_return"].as_f64().unwrap_or(0.0);
+                        vec![
+                            (sstr(r, "id"), plain),
+                            (sstr(r, "kind"), th.muted()),
+                            (sstr(r, "symbol"), plain),
+                            (
+                                format!("{:+.2}%", ret * 100.0),
+                                if ret >= 0.0 {
+                                    th.status(Severity::Ok)
+                                } else {
+                                    th.status(Severity::Error)
+                                },
+                            ),
+                        ]
+                    })
+                    .collect();
+                lines.extend(table(th, RUNS, rows));
+            }
+        }
+        PanelKind::Alerts => {
+            lines.push(Line::styled(
+                format!("ALERTS ({})", d.alerts.len()),
+                th.header(),
+            ));
+            if d.alerts.is_empty() {
+                lines.push(Line::styled("(none armed)", th.muted()));
+            }
+            for a in &d.alerts {
                 lines.push(Line::styled(
-                    format!(" {code} {v}"),
-                    th.status(Severity::Error),
+                    format!(
+                        "{} {} {}",
+                        sstr(a, "symbol"),
+                        sstr(a, "op"),
+                        a["price"].as_f64().unwrap_or(0.0)
+                    ),
+                    th.status(Severity::Warn),
                 ));
             }
         }
     }
-
-    // ACTIVITY — recent runs + armed alerts.
-    const RUNS: &[Col] = &[
-        Col::new("RUN"),
-        Col::new("KIND"),
-        Col::new("SYMBOL"),
-        Col::new("TF"),
-        Col::num("EQUITY"),
-        Col::num("RETURN"),
-    ];
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        format!(
-            "ACTIVITY ({} runs · {} alerts)",
-            d.runs.len(),
-            d.alerts.len()
-        ),
-        th.header(),
-    ));
-    if d.runs.is_empty() {
-        lines.push(Line::styled("(no runs yet)", th.muted()));
-    } else {
-        let rows = d
-            .runs
-            .iter()
-            .take(8)
-            .map(|r| {
-                let ret = r["total_return"].as_f64().unwrap_or(0.0);
-                vec![
-                    (sstr(r, "id"), plain),
-                    (sstr(r, "kind"), th.muted()),
-                    (sstr(r, "symbol"), plain),
-                    (sstr(r, "timeframe"), th.muted()),
-                    (
-                        format!("{:.2}", r["ending_equity"].as_f64().unwrap_or(0.0)),
-                        plain,
-                    ),
-                    (
-                        format!("{:+.2}%", ret * 100.0),
-                        if ret >= 0.0 {
-                            th.status(Severity::Ok)
-                        } else {
-                            th.status(Severity::Error)
-                        },
-                    ),
-                ]
-            })
-            .collect();
-        lines.extend(table(th, RUNS, rows));
-    }
-    for a in &d.alerts {
-        lines.push(Line::styled(
-            format!(
-                "alert: {} {} {}",
-                sstr(a, "symbol"),
-                sstr(a, "op"),
-                a["price"].as_f64().unwrap_or(0.0)
-            ),
-            th.status(Severity::Warn),
-        ));
-    }
     lines
 }
 
-// --- pure view helpers ----------------------------------------------------------
+// --- pure view helpers ----------------------------------------------------------// --- pure view helpers ----------------------------------------------------------
 
 pub(crate) fn apply_filter(list: &[(String, String)], filter: &str) -> Vec<(String, String)> {
     if filter.is_empty() {
@@ -1160,13 +1363,14 @@ pub(crate) fn render(app: &App, f: &mut Frame) {
     // The ground: deep navy under everything — never stock terminal black.
     f.render_widget(Block::default().style(th.base()), f.area());
 
-    // Responsive vertical chrome: on very short terminals the hint bar yields
-    // its row to content (the `?` overlay still has everything).
-    let show_hints = f.area().height >= 10;
-    let [header, body, hints, status] = Layout::vertical([
+    // The whiteboard chrome: numbered MENU on top, content, then the status
+    // row and the bottom bar (Search left · Actions right). On very short
+    // terminals the status row yields to content (`?` still has everything).
+    let show_status = f.area().height >= 10;
+    let [header, body, status, bottom] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),
-        Constraint::Length(u16::from(show_hints)),
+        Constraint::Length(u16::from(show_status)),
         Constraint::Length(1),
     ])
     .areas(f.area());
@@ -1194,52 +1398,88 @@ pub(crate) fn render(app: &App, f: &mut Frame) {
         render_main(app, f, main);
     }
 
-    // Hint bar: generated from the active keymap table.
-    if show_hints {
-        f.render_widget(
-            Paragraph::new(Keymap::hints(app.mode())).style(th.muted()),
-            hints,
-        );
-    }
-    // Status bar: the message left; the mode + list position right — the
-    // constant "where am I" readout.
-    let (msg, sev) = &app.status;
-    f.render_widget(
-        Paragraph::new(format!(" {msg}")).style(th.status(*sev)),
-        status,
-    );
-    let where_am_i = {
-        let mode = match app.mode() {
-            Mode::Tree => "TREE",
-            Mode::Records => "RECORDS",
-            Mode::Form => "FORM",
-            Mode::Relations => "RELATIONS",
-            Mode::Sheet => "SHEET",
-        };
-        match &app.pane {
-            Pane::Monitor(_) => "MONITOR ".to_string(),
-            Pane::Records {
-                list, sel, filter, ..
-            } => {
-                let n = apply_filter(list, filter).len();
-                format!("{mode} {}/{} ", (*sel + 1).min(n), n)
-            }
-            Pane::Form(form) => format!("{mode} {}/{} ", form.focus + 1, form.focus_count()),
-            _ => format!("{mode} "),
+    // Bottom bar — the whiteboard's layout: Search (left) · Actions (right).
+    let search_line = match &app.command {
+        Some(bar) => {
+            let matches = command_matches(&app.nodes, &bar.query);
+            let preview = match matches.get(bar.sel).and_then(|&i| app.nodes.get(i)) {
+                Some(node) => format!(
+                    "  ▸ {} · {} ({}/{})",
+                    node.section(),
+                    node.label(),
+                    bar.sel + 1,
+                    matches.len()
+                ),
+                None if bar.query.is_empty() => "  type to jump anywhere".to_string(),
+                None => "  no match".to_string(),
+            };
+            Line::from(vec![
+                Span::styled(" ⌕ ", th.focus()),
+                Span::styled(format!("{}▏", bar.query), th.focus()),
+                Span::styled(preview, th.muted()),
+            ])
         }
+        None => Line::from(vec![
+            Span::styled(" ⌕ ", th.muted()),
+            Span::styled(": search · 1-9 menu", th.muted()),
+        ]),
     };
-    let w = where_am_i.chars().count() as u16;
-    if status.width > w + 10 {
+    f.render_widget(Paragraph::new(search_line).style(th.panel()), bottom);
+    let actions = format!("{} ", Keymap::action_hints(app.mode()));
+    let aw = actions.chars().count() as u16;
+    if bottom.width > aw + 24 {
         let right = Rect {
-            x: status.right().saturating_sub(w),
-            y: status.y,
-            width: w,
+            x: bottom.right().saturating_sub(aw),
+            y: bottom.y,
+            width: aw,
             height: 1,
         };
         f.render_widget(
-            Paragraph::new(where_am_i).style(th.status(Severity::Info)),
+            Paragraph::new(actions).style(th.muted().bg(th.panel)),
             right,
         );
+    }
+
+    // Status row: the message left; the mode + position readout right.
+    if show_status {
+        let (msg, sev) = &app.status;
+        f.render_widget(
+            Paragraph::new(format!(" {msg}")).style(th.status(*sev)),
+            status,
+        );
+        let where_am_i = {
+            let mode = match app.mode() {
+                Mode::Tree => "TREE",
+                Mode::Records => "RECORDS",
+                Mode::Form => "FORM",
+                Mode::Relations => "RELATIONS",
+                Mode::Sheet => "SHEET",
+            };
+            match &app.pane {
+                Pane::Monitor(_) => "MONITOR ".to_string(),
+                Pane::Records {
+                    list, sel, filter, ..
+                } => {
+                    let n = apply_filter(list, filter).len();
+                    format!("{mode} {}/{} ", (*sel + 1).min(n), n)
+                }
+                Pane::Form(form) => format!("{mode} {}/{} ", form.focus + 1, form.focus_count()),
+                _ => format!("{mode} "),
+            }
+        };
+        let w = where_am_i.chars().count() as u16;
+        if status.width > w + 10 {
+            let right = Rect {
+                x: status.right().saturating_sub(w),
+                y: status.y,
+                width: w,
+                height: 1,
+            };
+            f.render_widget(
+                Paragraph::new(where_am_i).style(th.status(Severity::Info)),
+                right,
+            );
+        }
     }
 
     if app.help {
@@ -1257,10 +1497,13 @@ fn render_header(app: &App, f: &mut Frame, area: Rect) {
     ];
     if area.width >= 48 {
         let active = app.nodes.get(app.sel).map(Node::section).unwrap_or("");
-        for section in ["MONITOR", "SETTINGS", "TYPES", "OBJECTS", "PLUGINS"] {
-            spans.push(Span::raw("  "));
+        for (i, section) in ["MONITOR", "SETTINGS", "TYPES", "OBJECTS", "PLUGINS"]
+            .into_iter()
+            .enumerate()
+        {
+            spans.push(Span::raw(" "));
             spans.push(Span::styled(
-                format!(" {section} "),
+                format!(" {} {section} ", i + 1),
                 if section == active {
                     th.active_tab()
                 } else {
@@ -1391,9 +1634,24 @@ fn render_main(app: &App, f: &mut Frame, area: Rect) {
         width: area.width.saturating_sub(1),
         height: area.height,
     };
+    if let Pane::Monitor(d) = &app.pane {
+        let title_style = if app.in_pane { th.focus() } else { th.title() };
+        f.render_widget(
+            Paragraph::new(Line::styled(title, title_style)).style(th.panel()),
+            Rect { height: 1, ..inner },
+        );
+        let body = Rect {
+            y: inner.y + 1,
+            height: inner.height.saturating_sub(1),
+            ..inner
+        };
+        render_region(f, body, &monitor_layout(body.width), th, d);
+        return;
+    }
+
     let mut lines: Vec<Line> = Vec::new();
     match &app.pane {
-        Pane::Monitor(d) => lines = monitor_lines(th, d),
+        Pane::Monitor(_) => unreachable!("rendered via the layout tree above"),
         Pane::Sheet(sheet) => {
             for (i, l) in sheet.iter().enumerate() {
                 lines.push(if i == 0 {
@@ -1679,6 +1937,7 @@ mod tests {
         App {
             client: Client::resolve(Some("http://127.0.0.1:1")),
             truth: None,
+            command: None,
             keymap: super::super::keymap::Keymap::default(),
             theme: Theme::dark(),
             nodes: build_nodes(&["ada".to_string()], &[], &[def()]),
@@ -1751,7 +2010,14 @@ mod tests {
         assert!(tree.contains("SETTINGS"), "{tree}");
         assert!(!tree.contains("entity:a1"), "main collapses: {tree}");
         let short = draw(&test_app(records(), true), 100, 8);
-        assert!(!short.contains("n new"), "hint bar yields its row: {short}");
+        assert!(
+            !short.contains("ready"),
+            "status row yields to content: {short}"
+        );
+        assert!(
+            short.contains("n new"),
+            "the Actions slot persists: {short}"
+        );
     }
 
     /// The `?` overlay renders the generated help with transforms marked.
@@ -1829,10 +2095,89 @@ mod tests {
             "RISK.MAX",
             "ACTIVITY",
             "+2.10%",
-            "alert: BTC-USD above 90000",
+            "ALERTS (1)",
+            "BTC-USD above 90000",
             "PAPER · kill:ok · $10412.50",
         ] {
             assert!(frame.contains(needle), "missing {needle:?} in:\n{frame}");
         }
+    }
+
+    /// The search bar's matcher: prefix > contains > subsequence, tree-stable.
+    #[test]
+    fn command_matches_rank_prefix_contains_subsequence() {
+        let nodes = build_nodes(&["ada".to_string()], &[], &[def()]);
+        // "tra" prefixes the trader type/objects nodes.
+        let m = command_matches(&nodes, "tra");
+        assert!(!m.is_empty());
+        assert!(matches!(nodes[m[0]], Node::Type(ref n) if n == "trader"));
+        // Section names match too ("plug" → the plugin nodes).
+        let m = command_matches(&nodes, "plug");
+        assert!(matches!(nodes[m[0]], Node::Plugin(_)));
+        // Subsequence still lands ("tdr" ⊆ "trader").
+        assert!(!command_matches(&nodes, "tdr").is_empty());
+        assert!(command_matches(&nodes, "").is_empty());
+        assert!(command_matches(&nodes, "zzzzq").is_empty());
+    }
+
+    /// ':' opens the bar, typing narrows, Enter jumps, digits jump sections.
+    /// (A real runtime because the jump reloads the pane; the unreachable
+    /// test server just renders an error Message pane, which is fine here.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_and_number_keys_navigate() {
+        use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
+        let key = |code: KeyCode| KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let mut app = test_app(Pane::Message("hi".into()), false);
+        // ':' opens the search bar; typing + Enter jumps to the match.
+        app.handle_key(key(KeyCode::Char(':')));
+        assert!(app.command.is_some());
+        for c in "trader".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.command.is_none());
+        assert!(matches!(app.nodes[app.sel], Node::Type(ref n) if n == "trader"));
+        // '1' jumps to the first section (MONITOR).
+        app.handle_key(key(KeyCode::Char('1')));
+        assert!(matches!(app.nodes[app.sel], Node::Monitor));
+        // Esc closes without moving.
+        app.handle_key(key(KeyCode::Char(':')));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.command.is_none());
+    }
+
+    /// The bottom bar renders Search left and the mode's Actions right;
+    /// the menu tabs are numbered.
+    #[test]
+    fn the_bottom_bar_shows_search_and_actions() {
+        let mut app = test_app(
+            Pane::Records {
+                type_name: "trader".into(),
+                list: vec![("Ada".into(), "entity:a1".into())],
+                sel: 0,
+                filter: String::new(),
+                filtering: false,
+                confirm_delete: false,
+            },
+            true,
+        );
+        let frame = draw(&app, 110, 24);
+        assert!(frame.contains("⌕"), "{frame}");
+        assert!(frame.contains("1 MONITOR"), "numbered menu: {frame}");
+        assert!(frame.contains("n new"), "actions right: {frame}");
+        assert!(frame.contains("? help"), "{frame}");
+        // Open the bar: the query + live preview render.
+        app.command = Some(CmdBar {
+            query: "trad".into(),
+            sel: 0,
+        });
+        let frame = draw(&app, 110, 24);
+        assert!(frame.contains("trad▏"), "{frame}");
+        assert!(frame.contains("TYPES · trader"), "match preview: {frame}");
     }
 }
