@@ -13,7 +13,8 @@ Wireframes: [01 place map](01-place-map.svg) ·
 [04 schema & objects](04-schema-objects.svg) ·
 [05 graph & events](05-graph-events.svg) ·
 [06 component tree](06-component-tree.svg) ·
-[07 the compact grid as built](07-compact-grid.svg)
+[07 the compact grid as built](07-compact-grid.svg) ·
+[09 hierarchy](09-hierarchy.svg) — [tiling.md](tiling.md) is the layout spec
 
 ---
 
@@ -104,22 +105,23 @@ docs, and future `view` records:
 ```
 App                the console: chrome + one active section
 └─ Sections        the numbered menu places (1 MONITOR … 5 PLUGINS)
-   └─ Layouts      how a section arranges space: a static Region grid
-                   (MONITOR), a dynamic push/pop deck (traverse), or a
-                   single pane (records/form/sheet)
-      └─ Panels    the boxes in layout regions (BOTS, BROKERS, a deck column)
+   └─ Layouts      how a section arranges space: the Tile tree
+                   (i3-copied — see tiling.md); single panes
+                   (records/form/sheet) until they become widgets
+      └─ Panels    the widgets in tree leaves (BOTS, BROKERS, Records, …)
          └─ Components   what fills a panel: a table, a form, a key/value
                          list, a flow strip
             └─ Elements  the atoms: cells, editors, markers, status spans
 ```
 
-Layouts vary (grid vs deck vs single) but the levels never do.
+Layouts are one mechanism now — the Tile tree — but the levels never change.
 
 **Grilled-and-decided (2026-07-24):** panels in multi-panel layouts are
 FOCUSABLE (Tab/arrows cycle; the focused panel gets a cursor + contextual
 actions); `view` records may declare the FULL hierarchy — a new Section
 with its own Layout tree of Panels/Components, whole screens as data; the
-deck stays ENTITY-ONLY for now (records → relations → records); editing is
+push/pop deck is RETIRED (2026-07-27, tiling.md §9) — traversal is tiled
+master–detail; editing is
 FORMS-ONLY — every write goes selection → form → Save → GraphOp.
 
 ## 4. The navigation grammar
@@ -155,13 +157,12 @@ per mode).
 ## 5. Screen anatomy (every place, same chrome)
 
 ```
-┌ ◆ quant  1 MONITOR  2 OBJECTS … 7 ADMIN            paper · localhost:7777 ┐  header
-│                                                                          │
-│  [place-specific panes — master–detail, focus by border color]           │  body
-│                                                                          │
-├ monitor ▸ bots ▸ band1                                    (crumbs)       ┤
-├ j/k move · Enter open · n new · d delete · ? help         (hint bar)     ┤
-└ ✓ saved band1                                        RECORDS 3/12 ▸ live ┘  status
+ 1 MONITOR  2 SETTINGS … 8 ALERTS                               (menu: tabs only)
+ ───────────────────────────────────────────────────────────────
+  [content: the Section's Tile tree of widgets — tiling.md]
+ ───────────────────────────────────────────────────────────────
+ ✓ saved band1              PAPER · kill:ok · $10412 · RECORDS 3/12 ▸ live
+ ⌕ : search · 1-9 menu                     n new · dd delete · ? help
 ```
 
 - **Header**: wordmark, numbered place tabs (active lit), then the truth
@@ -233,33 +234,29 @@ The content area is a tiling window manager over panels; i3's model, mapped:
 |---|---|
 | workspace | a Section (1-9 switches, like i3 workspaces) |
 | container tree | the Region tree (Rows/Cols splits, weighted) |
-| window | a Panel (BOTS table, a deck, a form, a records list) |
+| window | a Widget (BOTS table, a form, a records list) |
 | focused window | the focused Panel — accent border/title, receives keys |
-| $mod+arrows | move FOCUS between panels (h/j/k/l with a mod layer) |
-| $mod+Shift+arrows | MOVE the focused panel through the tree |
-| $mod+r resize | grow/shrink the panel's weight (+/-) |
-| $mod+h/v split | split the focused region Rows/Cols |
-| $mod+q close | remove panel · `a` add: pick any panel kind |
+| $mod keys | neovim window grammar instead: `Ctrl-w` pending (tiling.md §4) |
+| focus / move / resize / split / close / add | `Ctrl-w` h/j/k/l · H/J/K/L · +-<>= · s/v · q · n |
 | layout saving | the tree persists as a `view` record per Section (GraphOp) |
 
 Rules: every Section owns one tree; panels are the i3 "windows" and any
 panel kind can tile anywhere (a records list next to a monitor table next
-to a deck); focus is single; all verbs live in a `keybinding`-overridable
-mod layer; the tree is data end-to-end — render is interpretation, edits
+to a records list); focus is single; all verbs live in the
+`keybinding`-overridable `Ctrl-w` layer; the tree is data end-to-end — render is interpretation, edits
 are GraphOps, so a sculpted workspace is persisted schema and follows the
 operator. Empty regions collapse; weights renormalize on remove.
 
 **Placing & rearranging (the operator is the layout author):**
 
 ```
-place      a → widget picker opens (fuzzy list of every panel kind: bots
-           table · records list of <type> · deck · flow · alerts · run log)
-           → Enter drops it into the focused region (splits or joins)
-rearrange  mod+H/J/K/L drags the focused widget through the tree —
+place      Ctrl-w n → widget picker (fuzzy: built-ins · records of <type>
+           · .rhai script widgets · custom views) → Enter drops it in
+rearrange  Ctrl-w H/J/K/L drags the focused widget through the tree —
            swap with neighbor, or push into/out of a split
-resize     +/- reweights against siblings        split  s/v flips Rows↔Cols
-remove     x closes the focused widget; its region collapses, weights
-           renormalize — no dead space
+resize     Ctrl-w +/-/</>/= reweights            split  Ctrl-w s/v
+remove     Ctrl-w q closes the focused widget; its region collapses,
+           weights renormalize — no dead space
 persist    every edit writes the Section's `view` record (GraphOp) —
            the arrangement follows the operator; F5 re-reads it
 ```
@@ -276,7 +273,7 @@ On launch the app rebuilds itself entirely from entity records, in order:
 2. `keybinding` records → keymap overlays (else defaults)
 3. `view` records → each Section's layout tree + every widget's own
    config (which entity type a records widget shows, its filter/sort,
-   a deck's seed) — placements land exactly where the operator left them
+   a Detail's target) — placements land exactly where the operator left them
 4. `console-state` record → last active section + focused widget, restored
    so reopening feels like never having left
 

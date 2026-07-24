@@ -6,7 +6,7 @@
 <text x="32" y="108" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
 <text x="32" y="127" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF">nav rail │ </tspan><tspan fill="#56AAFF" font-weight="bold">pane title = first line, accent when focused (frameless — zero border waste)</tspan></text>
 <text x="32" y="146" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">sections │</tspan></text>
-<text x="32" y="165" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">+ nodes  │ </tspan><tspan fill="#D6E1F0">content: LAYOUT (grid · deck · single pane) of focusable PANELS</tspan></text>
+<text x="32" y="165" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">+ nodes  │ </tspan><tspan fill="#D6E1F0">content: the Section&#x27;s Tile tree of widgets (tiling.md)</tspan></text>
 <text x="32" y="184" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">         │ </tspan><tspan fill="#6A7E9E">focus cycles between panels (decided); focused panel gets cursor + actions</tspan></text>
 <text x="32" y="203" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446">  ▲ single separator rule — accent side = focus</tspan></text>
 <text x="32" y="222" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>

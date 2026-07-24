@@ -9,7 +9,7 @@
 <text x="32" y="165" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E" font-weight="bold">PROPERTIES            n add · dd delete               </tspan><tspan fill="#D6E1F0">│   Grace  entity:g1</tspan></text>
 <text x="32" y="184" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">name  Text      required                              </tspan><tspan fill="#6A7E9E">│</tspan></text>
 <text x="32" y="203" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">tier  Enum[gold|silver]                               </tspan><tspan fill="#6A7E9E">│ verbs: n new · e edit · dd delete</tspan></text>
-<text x="32" y="222" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">desk  Reference → desk                                </tspan><tspan fill="#6A7E9E">│        r relations · t traverse deck</tspan></text>
+<text x="32" y="222" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">desk  Reference → desk                                </tspan><tspan fill="#6A7E9E">│        r relations</tspan></text>
 <text x="32" y="241" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E" font-weight="bold">RELATIONS                                             </tspan><tspan fill="#6A7E9E">│ / filter persists across live refresh</tspan></text>
 <text x="32" y="260" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">mentors → trader  Many                                </tspan><tspan fill="#6A7E9E">│</tspan></text>
 <text x="32" y="279" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">feeds   → sma     Many  </tspan><tspan fill="#F0B446">⟳ reshapes the live DAG</tspan><tspan fill="#6A7E9E">       │ editing (decided): FORMS ONLY —</tspan></text>
