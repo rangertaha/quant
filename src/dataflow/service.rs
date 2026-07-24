@@ -23,28 +23,41 @@ use crate::dataflow::node::Ports;
 /// Capacity of each service's lane channel.
 const FAN_IN_CAPACITY: usize = 4096;
 
-/// A long-lived plugin: it declares the Types it emits, then runs.
+/// A service's connection to the stream: it emits Events into `emit`, and — if
+/// its Ports declare inputs — receives matching Events on `input`. A pure
+/// source simply drops `input`.
+pub struct ServiceIo {
+    pub emit: mpsc::Sender<Event>,
+    pub input: mpsc::Receiver<Event>,
+}
+
+/// A long-lived plugin: it declares the Types it emits/consumes, then runs.
 ///
 /// `spawn` consumes the service and returns the task handle. The task must exit
 /// promptly when `shutdown` flips to `true`, and may exit on its own when its
-/// work is done (a replay reaching the end of its recording).
+/// work is done (a replay reaching the end of its recording). A service that
+/// consumes inputs should drain them before honouring shutdown (`biased`
+/// select), so nothing in flight is dropped.
 pub trait Service: Send {
-    /// The Types this service emits (its `outputs`; `inputs` are unused today).
+    /// The Types this service emits (`outputs`) and consumes (`inputs`).
     fn ports(&self) -> Ports;
 
-    /// Start the service's task. Events go into `tx`; watch `shutdown` and exit
-    /// when it turns true.
-    fn spawn(
-        self: Box<Self>,
-        tx: mpsc::Sender<Event>,
-        shutdown: watch::Receiver<bool>,
-    ) -> JoinHandle<()>;
+    /// Start the service's task.
+    fn spawn(self: Box<Self>, io: ServiceIo, shutdown: watch::Receiver<bool>) -> JoinHandle<()>;
 }
 
 /// One running service, by id.
 struct Running {
     id: String,
     handle: JoinHandle<()>,
+}
+
+/// The runtime's side of input-consuming services: their emissions (one shared
+/// channel — these are frontier-EXEMPT; an idle broker must not stall market
+/// data) and each service's input sender with the Ports that filter it.
+pub struct IoBridge {
+    pub emissions: mpsc::Receiver<Event>,
+    pub inputs: Vec<(String, Ports, mpsc::Sender<Event>)>,
 }
 
 /// Owns every running service: start, health, stop.
@@ -54,25 +67,42 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// Spawn every service, each on its OWN lane, returning the supervisor and
-    /// the per-service `(id, receiver)` lanes. One lane per source is what lets
-    /// the frontier merge track each source's watermark — a single shared
-    /// channel would erase who produced what, and determinism with it.
+    /// Spawn every service. A pure **source** (no declared inputs) gets its own
+    /// frontier lane — per-source lanes are what let the merge track each
+    /// watermark. An **input-consuming service** (a broker) instead emits into
+    /// the shared, frontier-exempt bridge channel and receives the Events its
+    /// Ports accept via the bridge input senders.
     pub fn start(
         services: Vec<(String, Box<dyn Service>)>,
-    ) -> (Self, Vec<(String, mpsc::Receiver<Event>)>) {
+    ) -> (Self, Vec<(String, mpsc::Receiver<Event>)>, IoBridge) {
         let (shutdown, _) = watch::channel(false);
+        let (emissions_tx, emissions) = mpsc::channel(FAN_IN_CAPACITY);
         let mut running = Vec::new();
         let mut lanes = Vec::new();
+        let mut inputs = Vec::new();
         for (id, svc) in services {
-            let (tx, rx) = mpsc::channel(FAN_IN_CAPACITY);
-            lanes.push((id.clone(), rx));
+            let ports = svc.ports();
+            let (in_tx, in_rx) = mpsc::channel(FAN_IN_CAPACITY);
+            let emit = if ports.inputs.is_empty() {
+                // Source: its own lane, tracked by the frontier.
+                let (tx, rx) = mpsc::channel(FAN_IN_CAPACITY);
+                lanes.push((id.clone(), rx));
+                tx
+            } else {
+                // IO service: frontier-exempt shared emissions.
+                inputs.push((id.clone(), ports, in_tx));
+                emissions_tx.clone()
+            };
             running.push(Running {
                 id,
-                handle: svc.spawn(tx, shutdown.subscribe()),
+                handle: svc.spawn(ServiceIo { emit, input: in_rx }, shutdown.subscribe()),
             });
         }
-        (Supervisor { running, shutdown }, lanes)
+        (
+            Supervisor { running, shutdown },
+            lanes,
+            IoBridge { emissions, inputs },
+        )
     }
 
     /// `(id, finished)` for every service — the health view.
@@ -111,9 +141,10 @@ mod tests {
         }
         fn spawn(
             self: Box<Self>,
-            tx: mpsc::Sender<Event>,
+            io: ServiceIo,
             _shutdown: watch::Receiver<bool>,
         ) -> JoinHandle<()> {
+            let tx = io.emit;
             tokio::spawn(async move {
                 for ev in self.0 {
                     if tx.send(ev).await.is_err() {
@@ -132,9 +163,10 @@ mod tests {
         }
         fn spawn(
             self: Box<Self>,
-            tx: mpsc::Sender<Event>,
+            io: ServiceIo,
             mut shutdown: watch::Receiver<bool>,
         ) -> JoinHandle<()> {
+            let tx = io.emit;
             tokio::spawn(async move {
                 let mut n = 0i64;
                 loop {
@@ -153,7 +185,8 @@ mod tests {
     #[tokio::test]
     async fn a_finite_service_emits_and_finishes() {
         let events = vec![Event::new("tick", 1), Event::new("tick", 2)];
-        let (sup, mut lanes) = Supervisor::start(vec![("src".into(), Box::new(Finite(events)))]);
+        let (sup, mut lanes, _io) =
+            Supervisor::start(vec![("src".into(), Box::new(Finite(events)))]);
         let rx = &mut lanes[0].1;
         assert_eq!(rx.recv().await.unwrap().ts, 1);
         assert_eq!(rx.recv().await.unwrap().ts, 2);
@@ -163,7 +196,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_stops_an_endless_service() {
-        let (sup, mut lanes) = Supervisor::start(vec![("ticker".into(), Box::new(Endless))]);
+        let (sup, mut lanes, _io) = Supervisor::start(vec![("ticker".into(), Box::new(Endless))]);
         // It is genuinely running.
         assert!(lanes[0].1.recv().await.is_some());
         assert!(!sup.all_finished(), "endless service is alive");
@@ -173,7 +206,8 @@ mod tests {
 
     #[tokio::test]
     async fn statuses_report_finished_services() {
-        let (sup, mut lanes) = Supervisor::start(vec![("src".into(), Box::new(Finite(vec![])))]);
+        let (sup, mut lanes, _io) =
+            Supervisor::start(vec![("src".into(), Box::new(Finite(vec![])))]);
         // An empty recording emits nothing; wait for the task to exit.
         assert!(
             lanes[0].1.recv().await.is_none(),

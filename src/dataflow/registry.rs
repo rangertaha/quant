@@ -144,6 +144,19 @@ impl Registry {
 
         r.register_node("paper_broker", |_ent| Ok(Box::new(PaperBroker)));
 
+        // The gated venue broker: signs via the real EIP-712 path, NEVER sends.
+        // Credentials + wallet key come from the environment BY NAME
+        // (POLYMARKET_*), never from config records — the by-name rule holds.
+        r.register_service("polymarket_broker", |ent| {
+            let venue = match text(ent, "venue").as_deref() {
+                Some("polymarket_intl") => crate::core::Venue::PolymarketIntl,
+                _ => crate::core::Venue::PolymarketUs,
+            };
+            Ok(Box::new(crate::dataflow::venue::GatedVenueBroker::new(
+                crate::plugins::egress::broker::PolymarketBroker::from_env(venue),
+            )))
+        });
+
         r.register_node("rhai_node", |ent| {
             let path = text(ent, "path").ok_or_else(|| bad(ent, "missing 'path'"))?;
             let inputs = types_list(&text(ent, "inputs").unwrap_or_default());

@@ -50,6 +50,7 @@ pub mod registry;
 pub mod runtime;
 pub mod service;
 pub mod spec;
+pub mod venue;
 pub mod watcher;
 
 pub use event::{Event, Value};
@@ -62,4 +63,5 @@ pub use registry::Registry;
 pub use runtime::{MutateError, Mutator, Runtime};
 pub use service::{Service, Supervisor};
 pub use spec::{config_hash, ChangeSet, GraphSpec, NodeSpec};
+pub use venue::GatedVenueBroker;
 pub use watcher::{spawn_watcher, WatcherHandle};

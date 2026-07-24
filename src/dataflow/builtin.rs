@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::dataflow::event::{Event, Value};
@@ -61,9 +61,10 @@ impl Service for ReplaySource {
 
     fn spawn(
         self: Box<Self>,
-        tx: mpsc::Sender<Event>,
+        io: crate::dataflow::service::ServiceIo,
         mut shutdown: watch::Receiver<bool>,
     ) -> JoinHandle<()> {
+        let tx = io.emit;
         tokio::spawn(async move {
             for ev in self.events {
                 tokio::select! {

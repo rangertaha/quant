@@ -162,9 +162,10 @@ mod tests {
         }
         fn spawn(
             self: Box<Self>,
-            tx: mpsc::Sender<Event>,
+            io: crate::dataflow::service::ServiceIo,
             _shutdown: watch::Receiver<bool>,
         ) -> tokio::task::JoinHandle<()> {
+            let tx = io.emit;
             tokio::spawn(async move {
                 for ev in self.first {
                     if tx.send(ev).await.is_err() {

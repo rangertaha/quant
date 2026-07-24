@@ -24,7 +24,7 @@ use crate::dataflow::frontier::FrontierMerge;
 use crate::dataflow::graph::{BuildError, Graph};
 use crate::dataflow::mutate::{apply_changeset, validate_only};
 use crate::dataflow::node::Node;
-use crate::dataflow::service::{Service, Supervisor};
+use crate::dataflow::service::{IoBridge, Service, Supervisor};
 use crate::dataflow::spec::ChangeSet;
 
 /// One requested live mutation: the diff, the freshly built instances for every
@@ -95,6 +95,12 @@ pub struct Runtime {
     reentry: Vec<String>,
     pending: Vec<Event>,
     cascade: u32,
+    /// IO services (brokers): their emissions come back frontier-exempt, and
+    /// they receive every flowing Event their Ports accept.
+    bridge: IoBridge,
+    /// Emissions from IO services awaiting a round — logged as inputs, since
+    /// they never passed through a lane or the graph.
+    pending_external: Vec<Event>,
 }
 
 impl Runtime {
@@ -102,7 +108,7 @@ impl Runtime {
     /// [`run_to_completion`](Self::run_to_completion) drives it. `fill` re-enters
     /// by default — see [`with_reentry`](Self::with_reentry).
     pub fn start(services: Vec<(String, Box<dyn Service>)>, graph: Graph) -> Self {
-        let (supervisor, lanes) = Supervisor::start(services);
+        let (supervisor, lanes, bridge) = Supervisor::start(services);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
         Runtime {
             supervisor,
@@ -113,6 +119,27 @@ impl Runtime {
             reentry: vec!["fill".to_string()],
             pending: Vec::new(),
             cascade: 0,
+            bridge,
+            pending_external: Vec::new(),
+        }
+    }
+
+    /// Forward every flowing Event to the IO services whose Ports accept it.
+    /// `try_send`: a service that cannot keep up loses events with a warning —
+    /// backpressure must not stall the market-data loop. (The gated broker
+    /// signs locally and keeps up; a real sender must size its buffer.)
+    fn forward_to_services(&mut self, events: &[Event]) {
+        for ev in events {
+            for (id, ports, tx) in &self.bridge.inputs {
+                if ports.accepts(&ev.measurement) {
+                    if let Err(e) = tx.try_send(ev.clone()) {
+                        tracing::warn!(
+                            service = %id,
+                            "RUNTIME.SERVICE_BACKPRESSURE: dropped: {e}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -177,11 +204,16 @@ impl Runtime {
         loop {
             // Mutations apply between rounds — never mid-flight.
             self.apply_pending_mutations();
+            // Emissions from IO services (frontier-exempt) queue for a round.
+            while let Ok(ev) = self.bridge.emissions.try_recv() {
+                self.pending_external.push(ev);
+            }
 
-            // Re-entered events (fills) run BEFORE the next frontier tier, so
-            // feedback lands before new market data. They were already logged
-            // when emitted — only fresh tier inputs are logged below.
-            let (round, is_reentry) = if !self.pending.is_empty() {
+            // Round priority: re-entries (fills) first — feedback lands before
+            // new data; then service emissions; then the next frontier tier.
+            // Re-entries were already logged when the graph emitted them;
+            // service emissions and tier inputs are fresh, so they get logged.
+            let (round, already_logged) = if !self.pending.is_empty() {
                 if self.cascade >= REENTRY_CASCADE_CAP {
                     tracing::warn!(
                         dropped = self.pending.len(),
@@ -192,6 +224,8 @@ impl Runtime {
                 }
                 self.cascade += 1;
                 (std::mem::take(&mut self.pending), true)
+            } else if !self.pending_external.is_empty() {
+                (std::mem::take(&mut self.pending_external), false)
             } else {
                 // One timestamp tier per round — canonical rounds, canonical log.
                 let tier = self.merge.next_tier();
@@ -206,17 +240,28 @@ impl Runtime {
                 (tier, false)
             };
 
-            if !is_reentry {
+            if !already_logged {
                 log.extend(round.iter().cloned());
             }
+            self.forward_to_services(&round);
             let emitted = self.graph.as_mut().expect("graph present").run(round);
             for ev in &emitted {
                 if self.reentry.contains(&ev.measurement) {
                     self.pending.push(ev.clone());
                 }
             }
+            self.forward_to_services(&emitted);
             log.extend(emitted);
         }
+        // Shutdown: IO services drain their remaining inputs (biased select)
+        // and exit; whatever they emitted on the way out is captured in the
+        // log. Post-shutdown stragglers are LOGGED but no longer run through
+        // the graph — the stream is over.
+        self.supervisor.shutdown().await;
+        while let Ok(ev) = self.bridge.emissions.try_recv() {
+            log.push(ev);
+        }
+
         // The collar's final word: per-node counters as `node_metrics` Events,
         // stamped at the last timestamp that flowed. Deterministic counts, so
         // the EventLog equality guarantee holds across replays.
@@ -227,7 +272,6 @@ impl Runtime {
                 .expect("graph present")
                 .metrics_events(last_ts),
         );
-        self.supervisor.shutdown().await;
         log
     }
 }
@@ -288,9 +332,10 @@ mod tests {
         }
         fn spawn(
             self: Box<Self>,
-            tx: tokio::sync::mpsc::Sender<Event>,
+            io: crate::dataflow::service::ServiceIo,
             _shutdown: tokio::sync::watch::Receiver<bool>,
         ) -> tokio::task::JoinHandle<()> {
+            let tx = io.emit;
             tokio::spawn(async move {
                 for ev in self.first {
                     if tx.send(ev).await.is_err() {
@@ -495,6 +540,64 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    /// The money boundary, end to end with zero money: ticks → strategy →
+    /// risk → approved orders FORWARDED to the gated venue broker service →
+    /// each is signed via the REAL EIP-712 path — and deliberately not sent —
+    /// coming back as `order_status: signed_not_sent`. Nothing can send from
+    /// here; arming is the operator's act, outside this engine.
+    #[tokio::test]
+    async fn approved_orders_reach_the_gated_broker_and_come_back_signed() {
+        use crate::dataflow::builtin::{RiskGate, ThresholdStrategy, FRAC_ONE};
+        use crate::dataflow::venue::{test_signing_broker, GatedVenueBroker};
+
+        fn pm_tick(px: i64, ts: i64) -> Event {
+            Event::new("tick", ts)
+                .tag("symbol", "PM-71321045")
+                .field("px", Value::Int(px))
+        }
+        // Cheap → expensive: one entry, one exit.
+        let ticks = vec![pm_tick(300_000, 1), pm_tick(700_000, 2)];
+
+        let graph = GraphBuilder::new()
+            .node(
+                "strategy",
+                ThresholdStrategy::new("tick", "px", 400_000, 600_000),
+            )
+            .node("risk", RiskGate::new(1_000_000_000, FRAC_ONE, 0, false))
+            .edge("strategy", "risk")
+            .build()
+            .unwrap();
+
+        let rt = Runtime::start(
+            vec![
+                (
+                    "replay".into(),
+                    Box::new(ReplaySource::new(ticks)) as Box<dyn Service>,
+                ),
+                (
+                    "broker".into(),
+                    Box::new(GatedVenueBroker::new(test_signing_broker())) as Box<dyn Service>,
+                ),
+            ],
+            graph,
+        );
+        let log = rt.run_to_completion().await;
+
+        let statuses: Vec<&Event> = log
+            .iter()
+            .filter(|e| e.measurement == "order_status")
+            .collect();
+        assert_eq!(statuses.len(), 2, "one status per approved order");
+        for s in statuses {
+            assert_eq!(
+                s.fields["status"],
+                Value::Str("signed_not_sent".into()),
+                "signed via the real EIP-712 path, never sent: {s:?}"
+            );
+            assert_eq!(s.tags["symbol"], "PM-71321045");
+        }
     }
 
     /// The collar: every node's in/out counts ride the EventLog as
