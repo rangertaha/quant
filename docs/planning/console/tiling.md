@@ -219,7 +219,34 @@ to `tree.json.bad` and boots blank — never a crash.
 4. MONITOR's fixed grid becomes the default `view` record; Records panes
    become widgets, completing "any panel tiles anywhere".
 
-## 9b. Scripted widgets — .rhai plugins loaded from a directory
+## 9a. Keybindings live in the LOCAL CONFIG, i3-style (revised 2026-07-30)
+
+Bindings are defined in configuration settings like i3: a declarative
+file in the user config folder (next to tree.json), e.g.
+`~/.config/quant/console/keybindings.json` —
+`{ "mode": "records", "keys": "g d", "action": "detail" }` entries feeding
+the sequence trie. This SUPERSEDES keybinding-as-DB-records (theme stays
+in the store). Precedence, strict: **user config file > script-published
+bindings > built-in defaults** — a script may extend, never silently
+steal the operator's keys.
+
+## 9b. Scripted plugins — .rhai loaded from a directory
+
+Scripts provide FOUR things, all as registrations over the TEA core
+(neovim-style API surface, decided 2026-07-30):
+
+1. **Components** — custom widgets to place in container leaves
+   (`meta`/`view`/`on_key` contract below).
+2. **Actions** — `ctx.command("flows", …)` entries in the `:` registry.
+3. **Keybindings** — `ctx.keymap(mode, keys, action)`, subordinate to the
+   user's config file (precedence above).
+4. **DAG updates** — `ctx.submit(entity_op)`: entity/relation writes to
+   the server's entity API, which the engine watcher reconciles into the
+   live trading DAG. Same funnel, same auth as the operator's token, and
+   the server's safety walls hold unchanged: reserved output types stay
+   compiled-trusted-only, real-money arming remains operator-CLI-only —
+   a script can reshape the no-money graph, never execute or arm.
+
 
 Same pattern as the dataflow engine's directory-loaded .rhai nodes: a
 widgets directory (`[console].widgets_dir`, default `data_dir/widgets/`)
