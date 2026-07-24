@@ -649,8 +649,30 @@ impl App {
     /// Poll every widget for self-raised effects (grid alert rules). Disjoint
     /// borrows: the store (mut) and the snapshot (read).
     fn poll_widgets(&mut self) -> Vec<super::widget::Request> {
+        // Keep each widget's leaf id with its requests: `SetConfig` carries no
+        // id, and the store key is the only place it exists. Without this a
+        // poll-raised reshape (a listener's `on_alert`/`on_cursor` hiding a
+        // column) applied to the live grid but was dropped by `run_effect`, so
+        // it silently vanished on restart. Collected first so the snapshot
+        // borrow ends before the tree is written.
         let snap = &self.snapshot;
-        self.store.values_mut().flat_map(|w| w.poll(snap)).collect()
+        let raised: Vec<(u64, Vec<super::widget::Request>)> = self
+            .store
+            .iter_mut()
+            .map(|(id, w)| (*id, w.poll(snap)))
+            .collect();
+        let mut out = Vec::new();
+        for (id, reqs) in raised {
+            for req in reqs {
+                match req {
+                    super::widget::Request::SetConfig { config } => {
+                        self.set_leaf_config(id, &config)
+                    }
+                    other => out.push(other),
+                }
+            }
+        }
+        out
     }
 
     /// Record a fired alert: prepend to the log (bounded), mirror it into the
@@ -3442,6 +3464,76 @@ mod tests {
             app.dirty,
             "config change marks the tree dirty for persistence"
         );
+    }
+
+    #[test]
+    fn a_poll_raised_reshape_is_persisted_to_its_leaf() {
+        use std::io::Write as _;
+        // A listener reshaping the view from an ALERT (the poll path, not a
+        // key) must persist: SetConfig carries no leaf id, so poll_widgets has
+        // to route it back to the widget's own leaf. Previously it fell through
+        // to run_effect's no-op and the reshape vanished on restart.
+        let dir = std::env::temp_dir().join(format!("quant-poll-reshape-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = br#"fn on_alert(a) { #{ hide: "state" } }"#;
+        let mut f = std::fs::File::create(dir.join("hider.rhai")).unwrap();
+        f.write_all(src).unwrap();
+        let mut trust = super::super::script::Trust::default();
+        trust.trust("hider", src);
+
+        let mut spec = spec_from_pick("table:trader");
+        spec.config.insert(
+            "alerts".into(),
+            serde_json::json!([{"col":"state","op":"eq","value":"STOP","severity":"high","message":"halt"}]),
+        );
+        spec.config
+            .insert("script".into(), serde_json::json!("hider"));
+        let leaf_id = Tile::leaf("x").id();
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: leaf_id,
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.widgets_dir = dir.clone();
+        app.trust = trust;
+        app.reload_scripts();
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[{"id":"entity:b1","props":{"state":"STOP"}}]}),
+        );
+        app.sync_store();
+
+        let reqs = app.poll_widgets();
+        // The alert still routes as an effect; the reshape is NOT in the list —
+        // it was applied to the leaf instead of being dropped.
+        assert!(
+            reqs.iter()
+                .all(|r| !matches!(r, super::widget::Request::SetConfig { .. })),
+            "SetConfig is consumed by poll_widgets, not leaked: {reqs:?}"
+        );
+        let hidden = find_leaf_config(&app.tree, leaf_id)
+            .and_then(|c| c.get("hidden").cloned())
+            .unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            hidden,
+            serde_json::json!(["state"]),
+            "the listener's hide was written through to the layout"
+        );
+    }
+
+    /// The saved config of the leaf with `id` (test helper).
+    fn find_leaf_config(t: &Tile, id: u64) -> Option<serde_json::Map<String, serde_json::Value>> {
+        match t {
+            Tile::Leaf {
+                id: lid, widget, ..
+            } if *lid == id => Some(widget.config.clone().into_iter().collect()),
+            Tile::Split { children, .. } => children.iter().find_map(|c| find_leaf_config(c, id)),
+            Tile::Leaf { .. } => None,
+        }
     }
 
     #[test]

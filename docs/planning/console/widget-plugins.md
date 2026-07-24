@@ -147,8 +147,10 @@ hooks:
 
 A **row map** is `#{ key, <column>: <cell-text>, … }`.
 
-Each hook returns nothing, one **action**, or an array of actions. The
-available actions:
+Each hook returns nothing, one **action**, or an array of actions. **One map is
+one action** — a map naming several (`#{ hide: "a", show: "b" }`) applies only
+the first it matches, in the order `notify`, `write`, `filter`, `hide`, `show`;
+return an **array** to combine them. The available actions:
 
 ```rhai
 #{ notify: #{ severity: "low"|"mid"|"high"|"critical", message: "…" } }
@@ -170,7 +172,10 @@ available actions:
   `/orders`). The `props` are converted with a bounded nesting depth.
 - **`filter`** replaces the grid's row **query** with the given compact
   `col op value` expressions (`()` / `[]` clears it); **`hide`**/**`show`**
-  remove/add columns from the view. These reshape the grid's own display —
+  remove/add columns from the view. An expression that does not parse is
+  **refused** (the whole action is ignored and a notice explains why) — a typo
+  never silently clears your saved filters; clearing requires an explicitly
+  empty list. These reshape the grid's own display —
   exactly what the operator can do in **edit** mode — so they apply immediately
   with **no confirm** and the new view is persisted to the layout. They touch no
   data and no money: a script still cannot change a record, place an order, or

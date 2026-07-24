@@ -986,6 +986,23 @@ impl Grid {
                 Action::SetFilters(exprs) => {
                     let new: Vec<Filter> =
                         exprs.iter().filter_map(|s| parse_filter_expr(s)).collect();
+                    // "Unparseable" must never read as "clear everything": a
+                    // typo'd expression would otherwise wipe (and persist over)
+                    // the operator's saved filters. Clearing requires an
+                    // explicitly EMPTY list; a partial parse is refused whole,
+                    // and the operator is told why.
+                    if new.len() != exprs.len() {
+                        let bad: Vec<&str> = exprs
+                            .iter()
+                            .filter(|s| parse_filter_expr(s).is_none())
+                            .map(|s| s.as_str())
+                            .collect();
+                        self.pending.push(Action::Notify {
+                            severity: "mid".into(),
+                            message: format!("script filter ignored (unparseable): {bad:?}"),
+                        });
+                        continue;
+                    }
                     // Only dirty on a real change, so a script re-asserting the
                     // same filter every cursor move doesn't churn persistence.
                     let changed = new.len() != self.filters.len()
@@ -1615,13 +1632,38 @@ mod tests {
         g.push_actions(vec![Action::SetFilters(vec![])]);
         assert!(g.take_config_dirty());
         assert_eq!(g.filtered(&c, &r).len(), 2);
-        // A malformed filter expr is dropped (parses to nothing).
-        g.push_actions(vec![Action::SetFilters(vec!["nonsense".into()])]);
+        // A malformed filter expr must NOT wipe the operator's existing
+        // filters. Set a real filter FIRST, then send a typo — the saved filter
+        // must survive. (An earlier version of this test ran against an
+        // already-empty filter list, so it passed whether the typo was ignored
+        // or wiped everything: it proved nothing.)
+        g.push_actions(vec![Action::SetFilters(vec!["state eq STOP".into()])]);
+        let _ = g.take_config_dirty();
+        let _ = g.take_pending();
+        assert_eq!(g.filtered(&c, &r).len(), 1, "the real filter applies");
+        g.push_actions(vec![Action::SetFilters(vec!["state=STOP".into()])]); // typo: no spaces
         assert_eq!(
             g.filtered(&c, &r).len(),
-            2,
-            "an unparseable filter is ignored"
+            1,
+            "an unparseable filter is refused, NOT read as 'clear everything'"
         );
+        assert!(!g.take_config_dirty(), "a refused filter persists nothing");
+        let notes = g.take_pending();
+        assert!(
+            matches!(&notes[0], Action::Notify { message, .. } if message.contains("unparseable")),
+            "the operator is told the filter was ignored: {notes:?}"
+        );
+        // A partially-bad list is refused whole — never half-applied.
+        g.push_actions(vec![Action::SetFilters(vec![
+            "state eq RUN".into(),
+            "junk".into(),
+        ])]);
+        assert_eq!(g.filtered(&c, &r).len(), 1, "still the original filter");
+        let _ = g.take_pending();
+        // An explicitly EMPTY list remains the way to clear.
+        g.push_actions(vec![Action::SetFilters(vec![])]);
+        assert_eq!(g.filtered(&c, &r).len(), 2, "an empty list clears");
+        assert!(g.take_config_dirty(), "clearing a real filter is a change");
 
         // Notify/Write are NOT view actions — they queue to pending, not dirty.
         g.push_actions(vec![Action::Notify {
