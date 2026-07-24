@@ -65,7 +65,7 @@ The keystroke budget follows frequency:
 
 ## 3. The place model
 
-Seven places. Each is a stack (Textual modes): switching places restores that
+Eight places. Each is a stack (Textual modes): switching places restores that
 place's stack; Esc pops one level; the bottom of every stack is the place's
 root screen.
 
@@ -307,15 +307,17 @@ split/close/add verbs, (3) persist per-Section trees as `view` records,
 3. **`/orders`, `/positions` routes** — live order/position detail is only
    available aggregated (`/account`, `/bots`) or per-run (`/runs/{id}`).
 
-## 9. Build order
+## 9. Build order (ON HOLD — planning only)
 
-1. **MONITOR** (rank-1 task, all routes exist) + header truth-strip.
-2. **Command line `:`** + numbered places + crumbs (the grammar).
+1. ~~MONITOR + truth-strip~~ · ~~command line `:` + numbered menu~~ — done.
+2. **The tiling core** — stages 1-4 in [tiling.md](tiling.md) §8 (tree,
+   Ctrl-w verbs, `view`-record persistence, MONITOR/Records as widgets;
+   removes Pane::Deck). This absorbs the old "view records → custom tabs"
+   step and the focusable-panels decision.
 3. **SCHEMA** designer (API exists; unlocks "create and manage schemas").
-4. **EVENTS** with the ops log (one Vec + a pane) and SSE nudges.
+4. **EVENTS** with the ops log and SSE nudges · **ALERTS** section.
 5. **GRAPH** desired-state view; propose `GET /graph` server-side.
 6. **Identity-keyed selection + pause** across all live tables.
-7. **`view` records** → custom tabs (the DB-defined-UI principle, last
-   because it composes the pieces above).
+7. **Scripted .rhai widgets** (tiling.md §9b).
 
 Each step lands green through the full gate and is independently useful.
