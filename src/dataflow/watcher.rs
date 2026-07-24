@@ -23,13 +23,43 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
 
-use crate::dataflow::node::Node;
 use crate::dataflow::reconcile::{desired_state, DesiredState};
 use crate::dataflow::registry::Registry;
 use crate::dataflow::runtime::{MutateError, Mutator};
-use crate::dataflow::service::Service;
 use crate::dataflow::spec::{diff_ids, GraphSpec, NodeSpec};
 use crate::store::entity::EntityStore;
+
+/// Build one instance per spec from its config record — `None` if ANY build
+/// fails (the round is skipped; the previous state keeps running and the next
+/// level-triggered ping retries from scratch).
+fn build_all<'a, T>(
+    specs: impl Iterator<Item = &'a NodeSpec>,
+    configs: &std::collections::HashMap<String, (String, crate::store::entity::Entity)>,
+    build: impl Fn(
+        &str,
+        &crate::store::entity::Entity,
+    ) -> Result<T, crate::dataflow::registry::FactoryError>,
+    what: &str,
+) -> Option<Vec<(String, T)>> {
+    let mut out = Vec::new();
+    let mut ok = true;
+    for spec in specs {
+        match configs.get(&spec.id) {
+            Some((type_name, ent)) => match build(type_name, ent) {
+                Ok(instance) => out.push((spec.id.clone(), instance)),
+                Err(e) => {
+                    tracing::warn!(id = %spec.id, "watcher: {what} build failed: {e}");
+                    ok = false;
+                }
+            },
+            None => {
+                tracing::warn!(id = %spec.id, "watcher: no config for {what}");
+                ok = false;
+            }
+        }
+    }
+    ok.then_some(out)
+}
 
 /// What the watcher believes is currently running — nodes and services.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -111,42 +141,21 @@ pub fn spawn_watcher(
 
             // Build every fresh instance FIRST — fallible, and done before the
             // running system is touched at all.
-            let mut built_nodes: Vec<(String, Box<dyn Node>)> = Vec::new();
-            let mut buildable = true;
-            for ns in cs.add_nodes.iter().chain(cs.replace_nodes.iter()) {
-                match nodes.configs.get(&ns.id) {
-                    Some((type_name, ent)) => match registry.build_node(type_name, ent) {
-                        Ok(node) => built_nodes.push((ns.id.clone(), node)),
-                        Err(e) => {
-                            tracing::warn!(id = %ns.id, "watcher: node build failed: {e}");
-                            buildable = false;
-                        }
-                    },
-                    None => {
-                        tracing::warn!(id = %ns.id, "watcher: no config for node");
-                        buildable = false;
-                    }
-                }
-            }
-            let mut built_services: Vec<(String, Box<dyn Service>)> = Vec::new();
-            for ss in svc_add.iter().chain(svc_replace.iter()) {
-                match service_configs.get(&ss.id) {
-                    Some((type_name, ent)) => match registry.build_service(type_name, ent) {
-                        Ok(svc) => built_services.push((ss.id.clone(), svc)),
-                        Err(e) => {
-                            tracing::warn!(id = %ss.id, "watcher: service build failed: {e}");
-                            buildable = false;
-                        }
-                    },
-                    None => {
-                        tracing::warn!(id = %ss.id, "watcher: no config for service");
-                        buildable = false;
-                    }
-                }
-            }
-            if !buildable {
+            let built_nodes = build_all(
+                cs.add_nodes.iter().chain(cs.replace_nodes.iter()),
+                &nodes.configs,
+                |t, e| registry.build_node(t, e),
+                "node",
+            );
+            let built_services = build_all(
+                svc_add.iter().chain(svc_replace.iter()),
+                &service_configs,
+                |t, e| registry.build_service(t, e),
+                "service",
+            );
+            let (Some(built_nodes), Some(built_services)) = (built_nodes, built_services) else {
                 continue; // previous state keeps running; next change retries
-            }
+            };
 
             // Phase 1 — drain and stop removals + replaced originals.
             let mut to_stop: Vec<String> = svc_remove.clone();

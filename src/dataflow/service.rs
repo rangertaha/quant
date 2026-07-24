@@ -165,11 +165,11 @@ impl Supervisor {
     }
 
     /// Signal shutdown to every service and wait for all tasks to exit.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(&mut self) {
         for r in &self.running {
             let _ = r.stop.send(true);
         }
-        for r in self.running {
+        for r in self.running.drain(..) {
             let _ = r.handle.await;
         }
     }
@@ -232,7 +232,7 @@ mod tests {
     #[tokio::test]
     async fn a_finite_service_emits_and_finishes() {
         let events = vec![Event::new("tick", 1), Event::new("tick", 2)];
-        let (sup, mut lanes, _io) =
+        let (mut sup, mut lanes, _io) =
             Supervisor::start(vec![("src".into(), Box::new(Finite(events)))]);
         let rx = &mut lanes[0].1;
         assert_eq!(rx.recv().await.unwrap().ts, 1);
@@ -243,7 +243,8 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_stops_an_endless_service() {
-        let (sup, mut lanes, _io) = Supervisor::start(vec![("ticker".into(), Box::new(Endless))]);
+        let (mut sup, mut lanes, _io) =
+            Supervisor::start(vec![("ticker".into(), Box::new(Endless))]);
         // It is genuinely running.
         assert!(lanes[0].1.recv().await.is_some());
         assert!(!sup.all_finished(), "endless service is alive");
@@ -253,7 +254,7 @@ mod tests {
 
     #[tokio::test]
     async fn statuses_report_finished_services() {
-        let (sup, mut lanes, _io) =
+        let (mut sup, mut lanes, _io) =
             Supervisor::start(vec![("src".into(), Box::new(Finite(vec![])))]);
         // An empty recording emits nothing; wait for the task to exit.
         assert!(

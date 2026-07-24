@@ -172,6 +172,37 @@ impl Runtime {
         }
     }
 
+    /// One round through the graph: log fresh inputs (re-entry rounds were
+    /// logged at emission), run, queue re-entering emissions, log what came
+    /// out. `forward` sends fresh inputs and emissions to IO services — false
+    /// post-shutdown, when every service has exited. Re-entry rounds are never
+    /// re-forwarded: they were forwarded when the graph emitted them, and a
+    /// second delivery would double-count every fill.
+    fn run_round(
+        &mut self,
+        round: Vec<Event>,
+        already_logged: bool,
+        forward: bool,
+        log: &mut Vec<Event>,
+    ) {
+        if !already_logged {
+            log.extend(round.iter().cloned());
+            if forward {
+                self.forward_to_services(&round);
+            }
+        }
+        let emitted = self.graph.as_mut().expect("graph present").run(round);
+        for ev in &emitted {
+            if self.reentry.contains(&ev.measurement) {
+                self.pending.push(ev.clone());
+            }
+        }
+        if forward {
+            self.forward_to_services(&emitted);
+        }
+        log.extend(emitted);
+    }
+
     /// Replace the set of re-entering measurements.
     pub fn with_reentry(mut self, types: &[&str]) -> Self {
         self.reentry = types.iter().map(|s| s.to_string()).collect();
@@ -316,22 +347,7 @@ impl Runtime {
                 (tier, false)
             };
 
-            if !already_logged {
-                log.extend(round.iter().cloned());
-                // Fresh tier/external inputs go to IO services here. RE-ENTRY
-                // rounds were already forwarded when the graph emitted them —
-                // forwarding again would deliver every fill to a fill-consuming
-                // service twice.
-                self.forward_to_services(&round);
-            }
-            let emitted = self.graph.as_mut().expect("graph present").run(round);
-            for ev in &emitted {
-                if self.reentry.contains(&ev.measurement) {
-                    self.pending.push(ev.clone());
-                }
-            }
-            self.forward_to_services(&emitted);
-            log.extend(emitted);
+            self.run_round(round, already_logged, true, &mut log);
         }
         // Shutdown: IO services drain their remaining inputs (biased select)
         // and exit. The emissions channel is pumped CONCURRENTLY while the
@@ -368,16 +384,7 @@ impl Runtime {
             } else {
                 (std::mem::take(&mut self.pending_external), false)
             };
-            if !already_logged {
-                log.extend(round.iter().cloned());
-            }
-            let emitted = self.graph.as_mut().expect("graph present").run(round);
-            for ev in &emitted {
-                if self.reentry.contains(&ev.measurement) {
-                    self.pending.push(ev.clone());
-                }
-            }
-            log.extend(emitted);
+            self.run_round(round, already_logged, false, &mut log);
         }
 
         // The collar's final word: per-node counters as `node_metrics` Events,
