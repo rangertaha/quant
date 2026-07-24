@@ -1281,26 +1281,23 @@ fn panel_lines<'a>(
     let sstr = |v: &Value, k: &str| v[k].as_str().unwrap_or("—").to_string();
     let mut lines = Vec::new();
     match kind {
-        PanelKind::Account => {
-            lines.push(Line::styled("ACCOUNT", th.header()));
-            match &d.account {
-                Some(a) => lines.push(Line::from(vec![
-                    Span::styled("equity ", th.muted()),
-                    Span::styled(sstr(a, "equity"), tick("equity".into(), th.title())),
-                    Span::styled("  allocated ", th.muted()),
-                    Span::raw(sstr(a, "allocated")),
-                    Span::styled("  exposure ", th.muted()),
-                    Span::raw(sstr(a, "exposure")),
-                    Span::styled("  kill-switch ", th.muted()),
-                    if a["kill_switch"].as_bool().unwrap_or(false) {
-                        Span::styled("TRIPPED", th.status(Severity::Error))
-                    } else {
-                        Span::styled("ok", th.status(Severity::Ok))
-                    },
-                ])),
-                None => lines.push(Line::styled("unavailable", th.muted())),
-            }
-        }
+        PanelKind::Account => match &d.account {
+            Some(a) => lines.push(Line::from(vec![
+                Span::styled("equity ", th.muted()),
+                Span::styled(sstr(a, "equity"), tick("equity".into(), th.title())),
+                Span::styled("  allocated ", th.muted()),
+                Span::raw(sstr(a, "allocated")),
+                Span::styled("  exposure ", th.muted()),
+                Span::raw(sstr(a, "exposure")),
+                Span::styled("  kill-switch ", th.muted()),
+                if a["kill_switch"].as_bool().unwrap_or(false) {
+                    Span::styled("TRIPPED", th.status(Severity::Error))
+                } else {
+                    Span::styled("ok", th.status(Severity::Ok))
+                },
+            ])),
+            None => lines.push(Line::styled("account unavailable", th.muted())),
+        },
         PanelKind::Bots => {
             const BOTS: &[Col] = &[
                 Col::new("NAME"),
@@ -1310,12 +1307,8 @@ fn panel_lines<'a>(
                 Col::num("POSITION"),
                 Col::num("TARGET"),
             ];
-            lines.push(Line::styled(
-                format!("BOTS ({})", d.bots.len()),
-                th.header(),
-            ));
             if d.bots.is_empty() {
-                lines.push(Line::styled("(none running)", th.muted()));
+                lines.push(Line::styled("no bots running", th.muted()));
             } else {
                 let rows = d
                     .bots
@@ -1353,12 +1346,8 @@ fn panel_lines<'a>(
                 Col::new("MODE"),
                 Col::new("CREDS"),
             ];
-            lines.push(Line::styled(
-                format!("BROKERS ({})", d.brokers.len()),
-                th.header(),
-            ));
             if d.brokers.is_empty() {
-                lines.push(Line::styled("(none)", th.muted()));
+                lines.push(Line::styled("no brokers configured", th.muted()));
             } else {
                 let rows = d
                     .brokers
@@ -1403,57 +1392,54 @@ fn panel_lines<'a>(
                 lines.extend(table(th, BROKERS, rows));
             }
         }
-        PanelKind::Flow => {
-            lines.push(Line::styled("ORDER FLOW", th.header()));
-            match &d.flow {
-                None => lines.push(Line::styled(
-                    "metrics off — enable [observability].metrics",
-                    th.muted(),
-                )),
-                Some(flow) => {
-                    let total = |needle: &str| -> u64 {
-                        flow.iter()
-                            .filter(|(k, _)| k.contains(needle))
-                            .map(|(_, v)| v)
-                            .sum()
-                    };
-                    let rejected = total("rejected");
-                    lines.push(Line::from(vec![
-                        Span::styled("proposed ", th.muted()),
-                        Span::raw(total("proposed").to_string()),
-                        Span::styled(" → approved ", th.muted()),
-                        Span::raw(total("approved").to_string()),
-                        Span::styled(" → fills ", th.muted()),
-                        Span::styled(total("fills").to_string(), tick("flow.fills".into(), plain)),
-                    ]));
-                    lines.push(Line::from(vec![
-                        Span::styled("rejected ", th.muted()),
-                        Span::styled(
-                            rejected.to_string(),
-                            if rejected > 0 {
-                                th.status(Severity::Error)
-                            } else {
-                                th.status(Severity::Ok)
-                            },
-                        ),
-                    ]));
-                    for (k, v) in flow
-                        .iter()
-                        .filter(|(k, _)| k.contains("rejected") && k.contains("code="))
-                    {
-                        let code = k
-                            .split("code=\"")
-                            .nth(1)
-                            .and_then(|r| r.split('"').next())
-                            .unwrap_or(k);
-                        lines.push(Line::styled(
-                            format!(" {code} {v}"),
-                            th.status(Severity::Error),
-                        ));
-                    }
+        PanelKind::Flow => match &d.flow {
+            None => lines.push(Line::styled(
+                "metrics off — enable [observability].metrics",
+                th.muted(),
+            )),
+            Some(flow) => {
+                let total = |needle: &str| -> u64 {
+                    flow.iter()
+                        .filter(|(k, _)| k.contains(needle))
+                        .map(|(_, v)| v)
+                        .sum()
+                };
+                let rejected = total("rejected");
+                lines.push(Line::from(vec![
+                    Span::styled("proposed ", th.muted()),
+                    Span::raw(total("proposed").to_string()),
+                    Span::styled(" → approved ", th.muted()),
+                    Span::raw(total("approved").to_string()),
+                    Span::styled(" → fills ", th.muted()),
+                    Span::styled(total("fills").to_string(), tick("flow.fills".into(), plain)),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("rejected ", th.muted()),
+                    Span::styled(
+                        rejected.to_string(),
+                        if rejected > 0 {
+                            th.status(Severity::Error)
+                        } else {
+                            th.status(Severity::Ok)
+                        },
+                    ),
+                ]));
+                for (k, v) in flow
+                    .iter()
+                    .filter(|(k, _)| k.contains("rejected") && k.contains("code="))
+                {
+                    let code = k
+                        .split("code=\"")
+                        .nth(1)
+                        .and_then(|r| r.split('"').next())
+                        .unwrap_or(k);
+                    lines.push(Line::styled(
+                        format!(" {code} {v}"),
+                        th.status(Severity::Error),
+                    ));
                 }
             }
-        }
+        },
         PanelKind::Activity => {
             const RUNS: &[Col] = &[
                 Col::new("RUN"),
@@ -1461,12 +1447,8 @@ fn panel_lines<'a>(
                 Col::new("SYMBOL"),
                 Col::num("RETURN"),
             ];
-            lines.push(Line::styled(
-                format!("ACTIVITY ({} runs)", d.runs.len()),
-                th.header(),
-            ));
             if d.runs.is_empty() {
-                lines.push(Line::styled("(no runs yet)", th.muted()));
+                lines.push(Line::styled("no runs yet", th.muted()));
             } else {
                 let rows = d
                     .runs
@@ -1493,12 +1475,8 @@ fn panel_lines<'a>(
             }
         }
         PanelKind::Alerts => {
-            lines.push(Line::styled(
-                format!("ALERTS ({})", d.alerts.len()),
-                th.header(),
-            ));
             if d.alerts.is_empty() {
-                lines.push(Line::styled("(none armed)", th.muted()));
+                lines.push(Line::styled("no alerts armed", th.muted()));
             }
             for a in &d.alerts {
                 lines.push(Line::styled(
@@ -1705,7 +1683,33 @@ pub(crate) fn render(app: &App, f: &mut Frame) {
                 _ => format!("{mode} "),
             }
         };
-        let w = where_am_i.chars().count() as u16;
+        let mut right_spans: Vec<Span> = Vec::new();
+        if let Some(t) = &app.truth {
+            right_spans.push(Span::styled(
+                if t.paper { "PAPER" } else { "LIVE" },
+                if t.paper {
+                    th.status(Severity::Ok)
+                } else {
+                    th.status(Severity::Warn)
+                },
+            ));
+            right_spans.push(Span::styled(" · ", th.status(Severity::Info)));
+            right_spans.push(Span::styled(
+                if t.kill_ok { "kill:ok" } else { "KILL TRIPPED" },
+                if t.kill_ok {
+                    th.status(Severity::Ok)
+                } else {
+                    th.status(Severity::Error)
+                },
+            ));
+            right_spans.push(Span::styled(
+                format!(" · ${} · ", t.equity),
+                th.status(Severity::Info),
+            ));
+        }
+        right_spans.push(Span::styled(where_am_i, th.status(Severity::Info)));
+        let right_line = Line::from(right_spans);
+        let w = right_line.width() as u16;
         if status.width > w + 10 {
             let right = Rect {
                 x: status.right().saturating_sub(w),
@@ -1714,7 +1718,7 @@ pub(crate) fn render(app: &App, f: &mut Frame) {
                 height: 1,
             };
             f.render_widget(
-                Paragraph::new(where_am_i).style(th.status(Severity::Info)),
+                Paragraph::new(right_line).style(th.status(Severity::Info)),
                 right,
             );
         }
@@ -1729,10 +1733,7 @@ pub(crate) fn render(app: &App, f: &mut Frame) {
 /// section), in the trading-terminal idiom. Tabs hide on narrow terminals.
 fn render_header(app: &App, f: &mut Frame, area: Rect) {
     let th = &app.theme;
-    let mut spans = vec![
-        Span::styled(" ◆ quant ", th.focus()),
-        Span::styled("console", th.muted()),
-    ];
+    let mut spans: Vec<Span> = Vec::new();
     if area.width >= 48 {
         let active = app.nodes.get(app.sel).map(Node::section).unwrap_or("");
         for (i, section) in ["MONITOR", "SETTINGS", "TYPES", "OBJECTS", "PLUGINS"]
@@ -1751,44 +1752,6 @@ fn render_header(app: &App, f: &mut Frame, area: Rect) {
         }
     }
     f.render_widget(Paragraph::new(Line::from(spans)).style(th.panel()), area);
-    // Right edge: the truth-strip — mode, kill-switch, equity (facts that must
-    // never be off-screen) — falling back to the server target before the
-    // first /account fetch lands.
-    let right_line = match &app.truth {
-        Some(t) => Line::from(vec![
-            Span::styled(
-                if t.paper { "PAPER" } else { "LIVE" },
-                if t.paper {
-                    th.status(Severity::Ok)
-                } else {
-                    th.status(Severity::Warn)
-                },
-            ),
-            Span::styled(" · ", th.muted()),
-            Span::styled(
-                if t.kill_ok { "kill:ok" } else { "KILL TRIPPED" },
-                if t.kill_ok {
-                    th.status(Severity::Ok)
-                } else {
-                    th.status(Severity::Error)
-                },
-            ),
-            Span::styled(" · $", th.muted()),
-            Span::styled(t.equity.clone(), th.title()),
-            Span::raw(" "),
-        ]),
-        None => Line::styled(format!("{} ", app.client.base()), th.muted()),
-    };
-    let w = right_line.width() as u16;
-    if area.width > w + 40 {
-        let right = Rect {
-            x: area.right().saturating_sub(w),
-            y: area.y,
-            width: w,
-            height: 1,
-        };
-        f.render_widget(Paragraph::new(right_line).style(th.panel()), right);
-    }
 }
 
 fn render_nav(app: &App, f: &mut Frame, area: Rect) {
@@ -2418,23 +2381,28 @@ mod tests {
         });
         let frame = draw(&app, 110, 34);
         for needle in [
-            "ACCOUNT",
             "kill-switch",
-            "BOTS (1)",
             "band1",
             "RUNNING",
-            "BROKERS (1)",
             "● connected",
-            "ORDER FLOW",
+            "proposed 41",
             "RISK.MAX",
-            "ACTIVITY",
             "+2.10%",
-            "ALERTS (1)",
             "BTC-USD above 90000",
             "PAPER · kill:ok · $10412.50",
         ] {
             assert!(frame.contains(needle), "missing {needle:?} in:\n{frame}");
         }
+        // Contents are self-explanatory: no panel title rows; the menu row
+        // is tabs only (no wordmark, no truth-strip — that moved to status).
+        for gone in ["ACCOUNT", "ORDER FLOW", "BOTS (1)"] {
+            assert!(!frame.contains(gone), "panel titles removed: {gone:?}");
+        }
+        let menu_row = frame.lines().next().unwrap_or("");
+        assert!(
+            !menu_row.contains("PAPER") && !menu_row.contains("quant"),
+            "{menu_row}"
+        );
     }
 
     /// The search bar's matcher: prefix > contains > subsequence, tree-stable.

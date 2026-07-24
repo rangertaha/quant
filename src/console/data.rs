@@ -140,11 +140,6 @@ impl Client {
         }
     }
 
-    /// The server this console is operating — shown in the header.
-    pub(crate) fn base(&self) -> &str {
-        &self.base
-    }
-
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let mut r = self.http.request(method, format!("{}{path}", self.base));
         if let Some(t) = &self.token {
