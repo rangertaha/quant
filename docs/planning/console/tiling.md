@@ -232,6 +232,24 @@ written into the saved layout, and it never survives a restart.
 
 ## 9. Scripted plugins — `.rhai` from a directory
 
+**Two distinct Rhai subsystems — do not conflate (clarified 2026-07-30):**
+
+| | Console WIDGET scripts | Engine NODE scripts (`rhai_node`) |
+|---|---|---|
+| Runs in | the console process | the server/engine process |
+| Shape | `meta`/`view`/`on_key` → UI rows | a DAG node consuming/emitting `Event`s |
+| API | `ctx.get`/`submit`/`tile`/`focus`/`keymap` | Event in → Event out (dataflow) |
+| Directory | console `widgets_dir` | engine plugins dir (`registry.rs`) |
+| Trust | `:widgets trust` (console-local) | `ConfigGlobal` + path allowlist (server) |
+
+This section is the CONSOLE widget-script contract only. A widget script
+never becomes a node; the only link is that its `ctx.submit` may write an
+entity that the *engine* later loads as a `rhai_node` — and that record is
+validated entirely server-side (path allowlist, reserved-type check), no
+different from any operator-submitted record. The engine subsystem is
+specified with the dataflow engine, not here.
+
+
 A widgets dir (`[console].widgets_dir`, default `data_dir/widgets/`) is
 scanned at startup and on reload. **Trust gate (fixes 4.1):** a script is
 inert until the operator approves it once (`:widgets trust <name>`, recorded

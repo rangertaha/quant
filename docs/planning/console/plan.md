@@ -3,8 +3,8 @@
 The single forward-looking source of truth for the console. Reconciles every
 decision made 2026-07-22..30 and every fix from the 2026-07-30 adversarial
 review. Companion specs: **[tiling.md](tiling.md)** (the layout/keys/scripting
-core, authoritative) and **[design.md](design.md)** (historical IA + research
-+ the data-surface inventory). **Build is on hold** — this is the plan to
+core, authoritative) and **[design.md](design.md)** (TUI research
+principles + the widget data-source catalog). **Build is on hold** — this is the plan to
 build *from* when released.
 
 ## 1. What the console is (one paragraph)
@@ -64,20 +64,28 @@ attack surface. Layered defenses:
    only `on_key` may `ctx.submit`/`ctx.tile`/`ctx.focus`. Every mutation is
    confirmed (diff prompt for DAG changes) and ops-logged with the script
    name.
-6. **The console→engine escape is closed server-side.** The entity API /
-   reconciler confines a `rhai_node` record's `path` to the server's plugins
-   dir, so a script cannot make the engine load an arbitrary file (fixes
-   review 4.2). *This is a server change, tracked below as a prerequisite.*
+6. **`rhai_node` path confinement is an ENGINE fix, not a console one.**
+   Console widget scripts and engine `rhai_node` scripts are separate
+   subsystems (tiling.md §9). A console script's `ctx.submit` can only write
+   an entity record; whether the *engine* then loads it safely is governed
+   server-side. The hardening: the entity API / reconciler confines a
+   `rhai_node` record's `path` to the server's plugins dir — correct for ANY
+   submitter (operator or script), independent of the console. Contained
+   today by the Rhai sandbox + reserved-type check + `ConfigGlobal` gate;
+   this adds defense-in-depth. Severity LOW–MED (not arbitrary-code-exec).*
 7. **Script default-key shadowing needs trust too** — a script rebinding a
    built-in default requires the trust approval; user-file bindings are
    inviolate (fixes 4.4).
 8. **Safety cannot be hidden or paused** — the safety indicator + banner are
    permanent chrome; `pause` never pauses their data source (fixes 5.1).
 
-**Non-console prerequisite (do first, independently):** the `rhai_node` path
-allowlist in the entity API / `src/dataflow/registry.rs`. It is a real hole
-today (a `ConfigGlobal` token can already point a `rhai_node` at any server
-file) — worth fixing regardless of the console.
+**Non-console prerequisite (engine subsystem, do independently):** the
+`rhai_node` path allowlist in `src/dataflow/registry.rs:211,224` — `path`
+goes straight to `ScriptNode::load` with no directory confinement. Contained
+today by the Rhai sandbox (sync/op-limited/no-custom-syntax) + the
+reserved-type check (`check_free_output`) + the `ConfigGlobal` gate, so it is
+NOT arbitrary-code-exec; the allowlist is defense-in-depth. Belongs to the
+engine's own Rhai-node subsystem, not the console's widget scripts.
 
 ## 5. Open risks resolved by the review (traceability)
 
