@@ -1,0 +1,113 @@
+# Tiling core — i3's internal architecture, copied
+
+Spec only (build on hold). This transliterates i3's internals onto the
+console: same tree, same focus model, same command discipline, same
+normalization invariants. Where i3 keeps state in memory, we keep it in
+entity records — that is the only deliberate divergence.
+
+## 1. The tree (i3: containers; ours: `Tile`)
+
+```rust
+enum Tile {
+    Split {
+        layout: SplitLayout,        // Rows | Cols | Stacked | Tabbed
+        children: Vec<Tile>,
+        weights: Vec<u16>,          // ppt, always sums 1000 (i3 percents)
+        focused: usize,             // per-container focus memory (i3's key idea)
+    },
+    Leaf(Widget),                   // content ONLY at leaves
+}
+
+struct Widget {
+    kind: WidgetKind,               // Bots | Brokers | Flow | Activity | Alerts
+                                    // | Records{type_name} | Deck | …
+    config: BTreeMap<String, Value>,// per-widget config (type, filter, sort, seed)
+    state: WidgetState,             // cursor/scroll — runtime, NOT persisted
+}
+```
+
+One tree per Section (i3: one tree per workspace). Sections are the
+workspaces; `1..9` switches; each Section restores its own focus path.
+
+## 2. Focus = a path of markers (i3's per-container focus memory)
+
+No global focused-widget pointer. Every `Split` remembers `focused`
+(index of the last-focused child). The globally focused leaf is the walk
+root→leaf following markers. Consequences we must reproduce exactly:
+
+- Switching Sections lands on that Section's remembered leaf.
+- `focus <dir>`: ascend until an ancestor's orientation matches the
+  direction and a sibling exists that way; step to the sibling; descend
+  ITS markers to a leaf. (Never "next in vec order".)
+- Focusing a leaf updates the marker at every ancestor on its path.
+
+## 3. Normalization invariants (run after EVERY mutation)
+
+i3's tree can't be corrupted because it re-normalizes; ours must too:
+
+1. A `Split` with one child is replaced by that child (flatten).
+2. A `Split` with zero children is removed from its parent.
+3. `weights` renormalize to sum 1000 whenever children change.
+4. `focused` clamps to a valid index.
+5. Nested same-orientation splits merge (Rows in Rows → one Rows).
+
+`fn normalize(tile) -> Tile` is pure and property-tested: any sequence of
+random commands leaves a valid tree.
+
+## 4. The command language (i3: one dispatcher; ours: the Intent funnel)
+
+Every mutation is a `TileCmd`, whether from a key, a `keybinding` record,
+or (later) the HTTP API — the i3 IPC equivalence:
+
+```rust
+enum TileCmd {
+    Focus(Dir),          // mod+h/j/k/l
+    Move(Dir),           // mod+H/J/K/L — swap with neighbor or push across split
+    Resize(Dir, i16),    // ± ppt against siblings (i3 "resize grow width 5 ppt")
+    Split(SplitLayout),  // wrap focused leaf in a new Split (i3 split h/v)
+    Layout(SplitLayout), // change the PARENT's layout (i3 layout toggle)
+    Close,               // remove focused leaf → normalize
+    Add(WidgetKind),     // widget picker → insert as sibling of focused
+}
+```
+
+Dispatch: key → `Keymap` (mod layer, `keybinding`-overridable) →
+`TileCmd` → `apply(tree, cmd) -> tree` (pure) → normalize → persist.
+`Move` semantics copied from i3: same-orientation parent ⇒ swap with the
+directional sibling; orientation boundary ⇒ pop out of / push into the
+neighboring container at the split point.
+
+## 5. Render = pure function of the tree (identical to i3)
+
+Walk the tree each frame: `Split` divides its Rect by `weights`
+(ratatui `Layout` with `Constraint::Ratio(w, 1000)`), `Stacked`/`Tabbed`
+give the full Rect to the focused child plus a one-line title/tab strip,
+leaves render their widget. Focused leaf = accent marking. Min-size rule:
+a Rect below a widget's minimum renders a one-line "too small" cell
+rather than corrupting tables.
+
+## 6. Persistence (our divergence: records, not memory)
+
+- Tree shape + widget kinds/configs serialize into the Section's `view`
+  record (JSON in props) — written through the GraphOp funnel after every
+  mutation; crash loses nothing.
+- `WidgetState` (cursors, scroll) is runtime-only, except the focus path
+  and active Section, which land in `console-state` (startup restore §
+  in design.md).
+- i3's `append_layout` analog: seeding a `view` record over HTTP places
+  widgets programmatically.
+- The i3 IPC tree-dump analog is free: the record IS the tree.
+
+## 7. Deliberately NOT copied
+
+- Floating windows (a modal overlay already covers pickers/help).
+- Multi-output logic (one terminal = one output).
+- Marks/scratchpad (later, if ever; `:` search covers jump-to).
+
+## 8. Build stages (unchanged, on hold)
+
+1. `Tile` tree + focus markers + directional focus + normalize (pure, tested).
+2. `TileCmd` verbs + mod layer keys.
+3. `view`-record persistence + startup restore.
+4. MONITOR's fixed grid becomes the default `view` record; Records/Deck
+   panes become widgets, completing "any panel tiles anywhere".

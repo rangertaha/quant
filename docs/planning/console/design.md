@@ -223,6 +223,10 @@ lacks the permission rather than erroring on use.
 
 ## 6b. The tiling model — the console IS an i3 for panels (2026-07-26)
 
+> Full internal spec (i3's architecture copied onto our types):
+> [tiling.md](tiling.md) — the Tile tree, focus markers, normalization
+> invariants, TileCmd language, render function, record persistence.
+
 The content area is a tiling window manager over panels; i3's model, mapped:
 
 | i3 concept | console equivalent |
