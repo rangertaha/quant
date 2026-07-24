@@ -38,6 +38,8 @@ pub async fn run(url_flag: Option<&str>) -> Result<()> {
     let mut app = App {
         client,
         truth: None,
+        prev_nums: BTreeMap::new(),
+        ticks: BTreeMap::new(),
         command: None,
         keymap: keymap::Keymap::default(),
         theme: theme::Theme::dark(),

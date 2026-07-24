@@ -181,9 +181,53 @@ pub(crate) fn command_matches(nodes: &[Node], query: &str) -> Vec<usize> {
     ranked.into_iter().map(|(_, i)| i).collect()
 }
 
+/// Tick direction per live number since the previous refresh: the
+/// Bloomberg/Eikon convention — green uptick, red downtick, neutral hold —
+/// so direction reads before the digits do.
+pub(crate) fn tick_of(prev: Option<&f64>, now: f64) -> i8 {
+    match prev {
+        Some(p) if now > *p => 1,
+        Some(p) if now < *p => -1,
+        _ => 0,
+    }
+}
+
+/// The live numbers a monitor snapshot exposes to tick-coloring.
+pub(crate) fn monitor_nums(d: &MonitorData) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    if let Some(a) = &d.account {
+        if let Some(v) = a["equity"].as_str().and_then(|s| s.parse().ok()) {
+            out.insert("equity".into(), v);
+        }
+    }
+    for b in &d.bots {
+        let name = b["name"].as_str().unwrap_or("?");
+        if let Some(v) = b["position"].as_str().and_then(|s| s.parse().ok()) {
+            out.insert(format!("bot.{name}.position"), v);
+        }
+        if let Some(v) = b["last_target"].as_f64() {
+            out.insert(format!("bot.{name}.target"), v);
+        }
+    }
+    if let Some(flow) = &d.flow {
+        for needle in ["proposed", "approved", "fills", "rejected"] {
+            let total: u64 = flow
+                .iter()
+                .filter(|(k, _)| k.contains(needle))
+                .map(|(_, v)| v)
+                .sum();
+            out.insert(format!("flow.{needle}"), total as f64);
+        }
+    }
+    out
+}
+
 pub(crate) struct App {
     pub client: Client,
     pub truth: Option<Truth>,
+    /// Last refresh's live numbers + the direction each moved this refresh.
+    pub prev_nums: BTreeMap<String, f64>,
+    pub ticks: BTreeMap<String, i8>,
     pub command: Option<CmdBar>,
     pub keymap: Keymap,
     pub theme: Theme,
@@ -308,6 +352,12 @@ impl App {
                 b["connected"].as_bool().unwrap_or(false) && !b["paper"].as_bool().unwrap_or(true)
             }),
         });
+        let nums = monitor_nums(&data);
+        self.ticks = nums
+            .iter()
+            .map(|(k, v)| (k.clone(), tick_of(self.prev_nums.get(k), *v)))
+            .collect();
+        self.prev_nums = nums;
         Pane::Monitor(data)
     }
 
@@ -1144,15 +1194,22 @@ pub(crate) enum Region {
 }
 
 /// Interpret a layout tree into rendered panels.
-fn render_region(f: &mut Frame, area: Rect, region: &Region, th: &Theme, d: &MonitorData) {
+fn render_region(
+    f: &mut Frame,
+    area: Rect,
+    region: &Region,
+    th: &Theme,
+    d: &MonitorData,
+    ticks: &BTreeMap<String, i8>,
+) {
     match region {
         Region::Panel(kind) => {
-            f.render_widget(Paragraph::new(panel_lines(th, d, *kind)), area);
+            f.render_widget(Paragraph::new(panel_lines(th, d, *kind, ticks)), area);
         }
         Region::Rows(children) => {
             let rects = Layout::vertical(children.iter().map(|(c, _)| *c)).split(area);
             for (rect, (_, child)) in rects.iter().zip(children) {
-                render_region(f, *rect, child, th, d);
+                render_region(f, *rect, child, th, d, ticks);
             }
         }
         Region::Cols(children) => {
@@ -1161,7 +1218,7 @@ fn render_region(f: &mut Frame, area: Rect, region: &Region, th: &Theme, d: &Mon
                 .spacing(1)
                 .split(area);
             for (rect, (_, child)) in rects.iter().zip(children) {
-                render_region(f, *rect, child, th, d);
+                render_region(f, *rect, child, th, d, ticks);
             }
         }
     }
@@ -1208,8 +1265,19 @@ fn monitor_layout(width: u16) -> Region {
 }
 
 /// One panel's compact lines — header first, then a content-fit table.
-fn panel_lines<'a>(th: &Theme, d: &MonitorData, kind: PanelKind) -> Vec<Line<'a>> {
+fn panel_lines<'a>(
+    th: &Theme,
+    d: &MonitorData,
+    kind: PanelKind,
+    ticks: &BTreeMap<String, i8>,
+) -> Vec<Line<'a>> {
     let plain = ratatui::style::Style::default();
+    // Direction paints the number: up = ok, down = danger, hold = base.
+    let tick = |key: String, base: ratatui::style::Style| match ticks.get(&key) {
+        Some(1) => th.status(Severity::Ok),
+        Some(-1) => th.status(Severity::Error),
+        _ => base,
+    };
     let sstr = |v: &Value, k: &str| v[k].as_str().unwrap_or("—").to_string();
     let mut lines = Vec::new();
     match kind {
@@ -1218,7 +1286,7 @@ fn panel_lines<'a>(th: &Theme, d: &MonitorData, kind: PanelKind) -> Vec<Line<'a>
             match &d.account {
                 Some(a) => lines.push(Line::from(vec![
                     Span::styled("equity ", th.muted()),
-                    Span::styled(sstr(a, "equity"), th.title()),
+                    Span::styled(sstr(a, "equity"), tick("equity".into(), th.title())),
                     Span::styled("  allocated ", th.muted()),
                     Span::raw(sstr(a, "allocated")),
                     Span::styled("  exposure ", th.muted()),
@@ -1264,10 +1332,13 @@ fn panel_lines<'a>(th: &Theme, d: &MonitorData, kind: PanelKind) -> Vec<Line<'a>
                             (sstr(b, "instrument"), plain),
                             (state, state_style),
                             (sstr(b, "sleeve"), plain),
-                            (sstr(b, "position"), plain),
+                            (
+                                sstr(b, "position"),
+                                tick(format!("bot.{}.position", sstr(b, "name")), plain),
+                            ),
                             (
                                 format!("{:.4}", b["last_target"].as_f64().unwrap_or(0.0)),
-                                plain,
+                                tick(format!("bot.{}.target", sstr(b, "name")), plain),
                             ),
                         ]
                     })
@@ -1353,7 +1424,7 @@ fn panel_lines<'a>(th: &Theme, d: &MonitorData, kind: PanelKind) -> Vec<Line<'a>
                         Span::styled(" → approved ", th.muted()),
                         Span::raw(total("approved").to_string()),
                         Span::styled(" → fills ", th.muted()),
-                        Span::raw(total("fills").to_string()),
+                        Span::styled(total("fills").to_string(), tick("flow.fills".into(), plain)),
                     ]));
                     lines.push(Line::from(vec![
                         Span::styled("rejected ", th.muted()),
@@ -1907,7 +1978,7 @@ fn render_main(app: &App, f: &mut Frame, area: Rect) {
             height: inner.height.saturating_sub(1),
             ..inner
         };
-        render_region(f, body, &monitor_layout(body.width), th, d);
+        render_region(f, body, &monitor_layout(body.width), th, d, &app.ticks);
         return;
     }
 
@@ -2198,6 +2269,8 @@ mod tests {
         App {
             client: Client::resolve(Some("http://127.0.0.1:1")),
             truth: None,
+            prev_nums: BTreeMap::new(),
+            ticks: BTreeMap::new(),
             command: None,
             keymap: super::super::keymap::Keymap::default(),
             theme: Theme::dark(),
@@ -2538,5 +2611,28 @@ mod tests {
         assert!(frame.contains("DECK depth 3"), "{frame}");
         // Deck keys are pure navigation — the Actions slot offers only help.
         assert!(frame.contains("? help"), "{frame}");
+    }
+
+    /// Live numbers carry direction: up=1, down=-1, hold/new=0.
+    #[test]
+    fn tick_direction_tracks_value_changes() {
+        assert_eq!(tick_of(None, 5.0), 0, "first sighting is neutral");
+        assert_eq!(tick_of(Some(&4.0), 5.0), 1);
+        assert_eq!(tick_of(Some(&6.0), 5.0), -1);
+        assert_eq!(tick_of(Some(&5.0), 5.0), 0);
+        use serde_json::json;
+        let d = MonitorData {
+            account: Some(json!({"equity": "101.5"})),
+            bots: vec![json!({"name": "b1", "position": "2.0", "last_target": 3.0})],
+            brokers: vec![],
+            flow: Some(vec![("quant_fills".into(), 7)]),
+            runs: vec![],
+            alerts: vec![],
+        };
+        let nums = monitor_nums(&d);
+        assert_eq!(nums["equity"], 101.5);
+        assert_eq!(nums["bot.b1.position"], 2.0);
+        assert_eq!(nums["bot.b1.target"], 3.0);
+        assert_eq!(nums["flow.fills"], 7.0);
     }
 }
