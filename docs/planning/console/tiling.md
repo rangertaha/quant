@@ -82,8 +82,16 @@ Ctrl-w H/J/K/L    Move(dir)             Ctrl-w q         Close
 Ctrl-w + / -      Resize(±50 ppt)       Ctrl-w n         Add → widget picker
 Ctrl-w < / >      Resize width          Ctrl-w =         equalize weights
 Ctrl-w t / T      Layout(Tabbed/Stacked)  [count]Ctrl-w+  vim counts scale resize
-Esc               cancels pending
+Esc               cancels pending      Ctrl-w ?  /  F1   help overlay
 ```
+
+**Help is a binding, generated, and which-key'd:** `Ctrl-w ?` (and F1 from
+anywhere, as today) opens the help overlay with a TILE section rendered
+from this same binding table — it cannot drift. And if the `Ctrl-w`
+pending state lingers past ~600ms, a which-key popup lists the available
+completions with one-line meanings (vim/which-key style), so the window
+grammar teaches itself. Both the binding and the delay are
+`keybinding`/`theme`-record configurable.
 
 Inside the focused widget, plain vim keys keep their meaning (j/k cursor,
 / filter, Enter open) — exactly vim's buffer-vs-window split. Everything
