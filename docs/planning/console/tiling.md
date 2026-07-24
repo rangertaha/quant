@@ -155,7 +155,20 @@ leaves render their widget. Focused leaf = accent marking. Min-size rule:
 a Rect below a widget's minimum renders a one-line "too small" cell
 rather than corrupting tables.
 
-## 6. Persistence (our divergence: records, not memory)
+## 6. Persistence — LOCAL FILE, not the DB (revised 2026-07-30)
+
+The entire tree (containers, names, weights, widget kinds+configs) is
+saved to the LOCAL USER CONFIG FOLDER, not the entity store: platform-
+aware via the existing paths layer (`directories`), e.g.
+`~/.config/quant/console/tree.json` (+ `state.json` for focus path /
+active tab). Written atomically on every mutation — crash loses nothing.
+Layout is per-user, per-machine by definition; it does NOT travel through
+the DB. Theme + keybinding records stay in the store (shared/remote);
+only the spatial arrangement is local. Layout edits therefore bypass the
+GraphOp funnel — they are local file writes; widget CONTENT mutations
+still funnel through GraphOps as ever. `:tabs default` seeds the file.
+
+## 6b. (superseded) the earlier record-based notes
 
 - Tree shape + widget kinds/configs serialize into the Section's `view`
   record (JSON in props) — written through the GraphOp funnel after every
