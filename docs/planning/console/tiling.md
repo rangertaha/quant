@@ -48,7 +48,20 @@ menu code). Each digit picks a child of the currently-addressed Tabbed
 container and, if that child is itself Tabbed, the next digit descends
 again; a non-Tabbed child ends the path (extra digits ignored, which-key
 shows the dead end). Enter/timeout commits; the leader keeps digits
-disjoint from counts. Out-of-range digit at any level = no-op, path held. Persistence collapses to ONE
+disjoint from counts. Out-of-range digit at any level = no-op, path held.
+
+**Without number-jumps, tabs are reached three ways:**
+1. **Keyboard motion** — `g t` / `g T` cycle next/prev among the focused
+   Tabbed container's children (vim tab motion); `Ctrl-w` focus into a
+   Tabbed leaf then `g t` descends. This is the always-available default.
+2. **Fuzzy** — `:tab <name>` jumps to any named tab anywhere in the tree
+   (the search substrate is tab names, unique-per-container).
+3. **Mouse** — clicking a tab in a Tabbed container's tab strip activates
+   it and moves focus there; clicking a widget focuses it. Mouse is
+   captured via crossterm's mouse events, additive to the keyboard — the
+   console never REQUIRES the mouse (SSH/tmux-safe), but supports it.
+   (Click = focus/activate only; drag-to-rearrange is out of scope — the
+   `Ctrl-w` grammar owns structural edits.) Persistence collapses to ONE
 `view` record holding the whole tree.
 
 **Blank start (decided 2026-07-29): no seeds.** A fresh store boots to a
@@ -109,6 +122,9 @@ enum TileCmd {
     Layout(SplitLayout), // change the PARENT's layout (i3 layout toggle)
     Close,               // remove focused leaf → normalize
     Add(WidgetKind),     // widget picker → insert as sibling of focused
+    TabNext, TabPrev,    // g t / g T within the focused Tabbed container
+    TabGoto(TabRef),     // :tab <name> | a committed number-path
+    NewTab, CloseTab, RenameTab(String),  // tab lifecycle (: commands)
 }
 ```
 
