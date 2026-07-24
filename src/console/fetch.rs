@@ -86,7 +86,7 @@ impl Fetcher {
             let tx = self.tx.clone();
             let route = route.clone();
             tokio::spawn(async move {
-                let data = client.get(&route).await.ok();
+                let data = client.fetch_route(&route).await.ok();
                 let _ = tx.send(Fetched { route, data });
             });
         }

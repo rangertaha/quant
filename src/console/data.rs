@@ -173,6 +173,16 @@ impl Client {
         self.send(self.req(reqwest::Method::GET, path)).await
     }
 
+    /// Fetch a route for the tiling snapshot: JSON normally, but the Prometheus
+    /// text on `/metrics` is wrapped as a JSON string so widgets can parse it.
+    pub(crate) async fn fetch_route(&self, route: &str) -> Result<Value> {
+        if route.ends_with("/metrics") {
+            self.get_text(route).await.map(Value::String)
+        } else {
+            self.get(route).await
+        }
+    }
+
     /// GET a non-JSON body (the Prometheus text exposition on `/metrics`).
     async fn get_text(&self, path: &str) -> Result<String> {
         let resp = self

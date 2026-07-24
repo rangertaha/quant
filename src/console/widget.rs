@@ -222,6 +222,234 @@ impl Widget for RunsWidget {
     }
 }
 
+fn snum(v: &Value, k: &str) -> String {
+    v.get(k)
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .unwrap_or_else(|| x.to_string())
+        })
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn one_route(route: &'static str, title: &'static str) -> Vec<DataKey> {
+    let _ = title;
+    vec![DataKey::Route(route.to_string())]
+}
+
+/// The account summary — equity, allocated, exposure, kill switch.
+pub struct AccountWidget;
+
+impl Widget for AccountWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta {
+            title: "account".into(),
+            min_w: 20,
+            min_h: 2,
+            refresh_secs: 3,
+        }
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        one_route("/account", "account")
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let Some(a) = snap.get("/account") else {
+            return Vec::new();
+        };
+        let kill = a
+            .get("kill_switch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        vec![
+            Row {
+                key: "equity".into(),
+                cells: vec![Cell::text("equity"), Cell::num(snum(a, "equity"))],
+            },
+            Row {
+                key: "allocated".into(),
+                cells: vec![Cell::text("allocated"), Cell::num(snum(a, "allocated"))],
+            },
+            Row {
+                key: "exposure".into(),
+                cells: vec![Cell::text("exposure"), Cell::num(snum(a, "exposure"))],
+            },
+            Row {
+                key: "kill".into(),
+                cells: vec![
+                    Cell::text("kill-switch"),
+                    Cell::text(if kill { "TRIPPED" } else { "ok" }).toned(if kill {
+                        Tone::Danger
+                    } else {
+                        Tone::Ok
+                    }),
+                ],
+            },
+        ]
+    }
+}
+
+/// The connectable brokers — link/mode/creds.
+pub struct BrokersWidget;
+
+impl Widget for BrokersWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta {
+            title: "brokers".into(),
+            min_w: 28,
+            min_h: 3,
+            refresh_secs: 3,
+        }
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        one_route("/brokers", "brokers")
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let Some(bs) = snap
+            .get("/brokers")
+            .and_then(|v| v.get("brokers"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        bs.iter()
+            .map(|b| {
+                let connected = b.get("connected").and_then(Value::as_bool).unwrap_or(false);
+                let paper = b.get("paper").and_then(Value::as_bool).unwrap_or(true);
+                let creds = b
+                    .get("credentialsResolved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Row {
+                    key: sstr(b, "name"),
+                    cells: vec![
+                        Cell::text(sstr(b, "name")),
+                        Cell::text(if connected {
+                            "● connected"
+                        } else {
+                            "○ standby"
+                        })
+                        .toned(if connected {
+                            Tone::Ok
+                        } else {
+                            Tone::Muted
+                        }),
+                        Cell::text(if paper { "paper" } else { "LIVE" }).toned(if paper {
+                            Tone::Muted
+                        } else {
+                            Tone::Warn
+                        }),
+                        Cell::text(if creds { "creds ok" } else { "—" }).toned(if creds {
+                            Tone::Ok
+                        } else {
+                            Tone::Muted
+                        }),
+                    ],
+                }
+            })
+            .collect()
+    }
+}
+
+/// Order-flow counters parsed from the Prometheus `/metrics` text.
+pub struct FlowWidget;
+
+impl Widget for FlowWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta {
+            title: "flow".into(),
+            min_w: 24,
+            min_h: 2,
+            refresh_secs: 3,
+        }
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        one_route("/metrics", "flow")
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let Some(text) = snap.get("/metrics").and_then(Value::as_str) else {
+            return vec![Row {
+                key: "off".into(),
+                cells: vec![Cell::text("metrics off").toned(Tone::Muted)],
+            }];
+        };
+        let total = |needle: &str| -> u64 {
+            text.lines()
+                .filter(|l| l.starts_with("quant_") && l.contains(needle))
+                .filter_map(|l| l.rsplit_once(' ').and_then(|(_, v)| v.parse::<f64>().ok()))
+                .map(|f| f as u64)
+                .sum()
+        };
+        let rejected = total("rejected");
+        vec![
+            Row {
+                key: "proposed".into(),
+                cells: vec![
+                    Cell::text("proposed"),
+                    Cell::num(total("proposed").to_string()),
+                ],
+            },
+            Row {
+                key: "approved".into(),
+                cells: vec![
+                    Cell::text("approved"),
+                    Cell::num(total("approved").to_string()),
+                ],
+            },
+            Row {
+                key: "fills".into(),
+                cells: vec![Cell::text("fills"), Cell::num(total("fills").to_string())],
+            },
+            Row {
+                key: "rejected".into(),
+                cells: vec![
+                    Cell::text("rejected"),
+                    Cell::num(rejected.to_string()).toned(if rejected > 0 {
+                        Tone::Danger
+                    } else {
+                        Tone::Ok
+                    }),
+                ],
+            },
+        ]
+    }
+}
+
+/// The armed price alerts.
+pub struct AlertsWidget;
+
+impl Widget for AlertsWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta {
+            title: "alerts".into(),
+            min_w: 24,
+            min_h: 2,
+            refresh_secs: 5,
+        }
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        one_route("/alerts", "alerts")
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let Some(al) = snap
+            .get("/alerts")
+            .and_then(|v| v.get("alerts"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        al.iter()
+            .map(|a| Row {
+                key: sstr(a, "id"),
+                cells: vec![
+                    Cell::text(sstr(a, "symbol")),
+                    Cell::text(sstr(a, "op")),
+                    Cell::num(snum(a, "price")),
+                ],
+            })
+            .collect()
+    }
+}
+
 /// An empty placeholder — what a fresh split/add drops in until the picker
 /// fills it (internal kind, not in the catalog).
 pub struct EmptyWidget;
@@ -251,8 +479,12 @@ impl Widget for EmptyWidget {
 /// here in stage 4.
 pub fn build(kind: &str, _config: &BTreeMap<String, Value>) -> Option<Box<dyn Widget>> {
     match kind {
+        "account" => Some(Box::new(AccountWidget)),
         "bots" => Some(Box::new(BotsWidget)),
+        "brokers" => Some(Box::new(BrokersWidget)),
+        "flow" => Some(Box::new(FlowWidget)),
         "runs" => Some(Box::new(RunsWidget)),
+        "alerts" => Some(Box::new(AlertsWidget)),
         "empty" => Some(Box::new(EmptyWidget)),
         _ => None,
     }
@@ -260,7 +492,7 @@ pub fn build(kind: &str, _config: &BTreeMap<String, Value>) -> Option<Box<dyn Wi
 
 /// The built-in widget kinds, for the `Ctrl-w n` picker.
 pub fn catalog() -> &'static [&'static str] {
-    &["bots", "runs"]
+    &["account", "bots", "brokers", "flow", "runs", "alerts"]
 }
 
 #[cfg(test)]
@@ -320,6 +552,35 @@ mod tests {
         assert_eq!(w.data_needs(), vec![DataKey::Route("/bots".into())]);
         assert_eq!(w.meta().title, "bots");
         assert!(build("nope", &cfg).is_none());
-        assert!(catalog().contains(&"bots"));
+        // every catalog kind builds and declares a route.
+        for kind in catalog() {
+            let w = build(kind, &cfg).unwrap_or_else(|| panic!("catalog kind {kind} builds"));
+            assert!(!w.data_needs().is_empty(), "{kind} declares data");
+        }
+    }
+
+    #[test]
+    fn monitor_widgets_parse_their_routes() {
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/account",
+            json!({"equity":"10412.50","allocated":"6200","exposure":"3120","kill_switch":true}),
+        );
+        let acct = AccountWidget.view(&snap);
+        assert_eq!(acct[0].cells[1].text, "10412.50");
+        assert_eq!(acct[3].cells[1].text, "TRIPPED");
+        assert_eq!(acct[3].cells[1].tone, Tone::Danger);
+
+        snap.insert("/brokers", json!({"brokers":[{"name":"coinbase","connected":true,"paper":false,"credentialsResolved":true}]}));
+        let brk = BrokersWidget.view(&snap);
+        assert_eq!(brk[0].cells[2].text, "LIVE");
+        assert_eq!(brk[0].cells[2].tone, Tone::Warn);
+
+        snap.insert("/metrics", Value::String(
+            "quant_orders_proposed 41\nquant_orders_approved 38\nquant_fills 36\nquant_orders_rejected{code=\"X\"} 3\n".into()));
+        let flow = FlowWidget.view(&snap);
+        assert_eq!(flow[0].cells[1].text, "41");
+        assert_eq!(flow[3].cells[1].text, "3");
+        assert_eq!(flow[3].cells[1].tone, Tone::Danger);
     }
 }

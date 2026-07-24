@@ -560,10 +560,11 @@ mod tests {
         assert!(app.pending.is_active(), "Ctrl-w pending");
         app.handle_key(key(KeyCode::Char('v'), false)); // split cols -> picker
         assert!(app.picker.is_some(), "split opens the picker");
-        app.handle_key(key(KeyCode::Enter, false)); // pick first (bots)
-                                                    // the tab now holds a Cols split of [bots, bots]; focus on the new one
+        let first = widget::catalog()[0].to_string();
+        app.handle_key(key(KeyCode::Enter, false)); // pick the first catalog item
+                                                    // the tab now holds a Cols split; focus on the newly placed widget
         assert!(matches!(app.tree.focused_leaf(),
-            Some(Tile::Leaf { widget, .. }) if widget.kind == "bots"));
+            Some(Tile::Leaf { widget, .. }) if widget.kind == first));
         // Ctrl-w h focuses left -> a different node
         let before = app.tree.focused_leaf().map(Tile::id);
         app.handle_key(key(KeyCode::Char('w'), true));
@@ -578,12 +579,13 @@ mod tests {
         app.handle_key(key(KeyCode::Char('n'), false)); // add → picker opens
         assert!(app.picker.is_some());
         let f = frame(&app, 100, 16);
-        assert!(
-            f.contains("add widget") && f.contains("bots"),
-            "picker overlay: {f}"
-        );
-        // move to 'runs' (second item) and place it
-        app.handle_key(key(KeyCode::Char('j'), false));
+        assert!(f.contains("add widget"), "picker overlay: {f}");
+        // walk down to the "runs" catalog entry, then place it
+        let target = "runs";
+        let idx = widget::catalog().iter().position(|k| *k == target).unwrap();
+        for _ in 0..idx {
+            app.handle_key(key(KeyCode::Char('j'), false));
+        }
         app.handle_key(key(KeyCode::Enter, false));
         assert!(app.picker.is_none(), "picker closed");
         // a 'runs' leaf was added beside the original 'bots'
@@ -596,7 +598,7 @@ mod tests {
         }
         walk(&app.tree, &mut kinds);
         assert!(
-            kinds.contains(&"runs".to_string()),
+            kinds.contains(&target.to_string()),
             "placed runs: {kinds:?}"
         );
     }
