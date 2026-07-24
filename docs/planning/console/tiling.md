@@ -130,6 +130,41 @@ rather than corrupting tables.
 4. MONITOR's fixed grid becomes the default `view` record; Records panes
    become widgets, completing "any panel tiles anywhere".
 
+## 9b. Scripted widgets — .rhai plugins loaded from a directory
+
+Same pattern as the dataflow engine's directory-loaded .rhai nodes: a
+widgets directory (`[console].widgets_dir`, default `data_dir/widgets/`)
+is scanned at startup and on F5; each `*.rhai` file defines one widget
+kind that appears in the `Ctrl-w n` picker alongside built-ins, per-type
+records widgets, and custom views.
+
+A widget script implements up to three functions:
+
+```rhai
+fn meta()            // #{ name: "funding-monitor", min_w: 24, min_h: 4,
+                     //    refresh_secs: 5 }
+fn view(ctx, cfg)    // returns DATA, not drawing: an array of rows —
+                     //   #{ cells: [#{ text, align, tone }] }
+                     // tone ∈ text|muted|accent|ok|warn|danger —
+                     // interpreted by the SAME table/theme engine as
+                     // built-ins (Components/Elements levels)
+fn on_key(key, ctx, cfg)  // optional: widget-internal keys; may return
+                          //   a nav action or a GraphOp request
+```
+
+Sandbox and safety:
+- Scripts describe views; they never draw, never touch the terminal.
+- `ctx.get(path)` is the ONLY data access — routed through the console's
+  authenticated client, so a script can read exactly what the operator's
+  token can read; no filesystem, no raw network, Rhai op-limits apply.
+- Mutations from `on_key` return GraphOp *requests* that flow through the
+  standard funnel (status line shows them like any other op) — a script
+  cannot bypass the friction ladder, and money-path routes stay excluded.
+
+Persistence: `WidgetKind::Script{name}` + its `cfg` map serialize into
+`view` records like any widget; a missing script at restore renders a
+"script not found" cell, never a failure.
+
 ## 9. Entity traversal WITHOUT push/pop (deck retired)
 
 The former yazi-style push/pop deck is retired — superseded by the tree.
