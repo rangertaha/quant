@@ -27,6 +27,19 @@ fn tree_path() -> PathBuf {
     quant::paths::config_dir().join("console").join("tree.json")
 }
 
+/// Turn a picker choice into a widget spec. `records:<type>` becomes a records
+/// widget configured for that entity type; anything else is a plain kind.
+fn spec_from_pick(pick: &str) -> WidgetSpec {
+    if let Some(type_name) = pick.strip_prefix("records:") {
+        let mut spec = WidgetSpec::new("records");
+        spec.config
+            .insert("type".into(), serde_json::Value::String(type_name.into()));
+        spec
+    } else {
+        WidgetSpec::new(pick)
+    }
+}
+
 /// How long the input poll waits before an idle tick.
 const POLL: Duration = Duration::from_millis(200);
 /// How often visible widgets are re-fetched.
@@ -39,7 +52,7 @@ const STALE: Duration = Duration::from_secs(9);
 const GRACE: Duration = Duration::from_secs(4);
 /// Safety data is fetched ALWAYS, regardless of which widgets are placed
 /// (tiling.md §10 — safety visibility is not optional).
-const SAFETY_ROUTES: [&str; 2] = ["/account", "/brokers"];
+const SAFETY_ROUTES: [&str; 3] = ["/account", "/brokers", "/entity/types"];
 
 /// Server reachability, for the safety indicator.
 #[derive(Clone, Copy, PartialEq)]
@@ -90,6 +103,10 @@ pub struct App {
     pub read_only: bool,
     /// The modal widget picker, when open.
     picker: Option<Picker>,
+    /// Per-leaf widget instances (cursor state survives refresh).
+    store: super::widget::Store,
+    /// Effect requests a widget's `on_key` emitted, for the run loop to run.
+    effects: Vec<super::widget::Request>,
     /// When the app started (staleness grace) and the last successful fetch.
     started: Instant,
     pub last_ok: Option<Instant>,
@@ -109,9 +126,47 @@ impl App {
             quit: false,
             read_only: false,
             picker: None,
+            store: super::widget::Store::new(),
+            effects: Vec::new(),
             started: Instant::now(),
             last_ok: None,
         }
+    }
+
+    /// Build/drop widget instances so the store mirrors the tree's leaves.
+    fn sync_store(&mut self) {
+        let mut live = std::collections::HashSet::new();
+        let mut leaves = Vec::new();
+        fn walk(
+            t: &Tile,
+            out: &mut Vec<(
+                u64,
+                String,
+                std::collections::BTreeMap<String, serde_json::Value>,
+            )>,
+        ) {
+            match t {
+                Tile::Leaf { id, widget, .. } => {
+                    out.push((*id, widget.kind.clone(), widget.config.clone()));
+                }
+                Tile::Split { children, .. } => children.iter().for_each(|c| walk(c, out)),
+            }
+        }
+        walk(&self.tree, &mut leaves);
+        for (id, kind, config) in leaves {
+            live.insert(id);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.store.entry(id) {
+                if let Some(w) = super::widget::build(&kind, &config) {
+                    e.insert(w);
+                }
+            }
+        }
+        self.store.retain(|id, _| live.contains(id));
+    }
+
+    /// Effect requests to run since the last check (the run loop drains these).
+    pub fn take_effects(&mut self) -> Vec<super::widget::Request> {
+        std::mem::take(&mut self.effects)
     }
 
     /// Derive the minimum safety signal from the snapshot + reachability.
@@ -181,14 +236,38 @@ impl App {
         let chord = Chord::from_event(&k);
         match self.keymap.resolve("normal", &mut self.pending, chord) {
             Resolve::Action { name, count } => self.do_action(&name, count),
-            Resolve::Pending | Resolve::None => {}
+            Resolve::Pending => {}
+            // A key the tile layer didn't claim goes to the focused widget.
+            Resolve::None => self.route_to_widget(chord),
         }
     }
 
-    /// Open the widget picker for a pending placement.
+    /// Hand a key to the focused widget; queue any effect it requests.
+    fn route_to_widget(&mut self, chord: Chord) {
+        self.sync_store();
+        let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+            return;
+        };
+        // Disjoint field borrows: the widget (store) and the data (snapshot).
+        let outcome = self
+            .store
+            .get_mut(&id)
+            .map(|w| w.on_key(chord, &self.snapshot));
+        if let Some(super::widget::KeyOutcome::Effect(reqs)) = outcome {
+            self.effects.extend(reqs);
+        }
+    }
+
+    /// Open the widget picker for a pending placement. Offers the built-in
+    /// catalog plus a `records:<type>` entry per entity type known to the
+    /// snapshot (so new schema types are instantly placeable).
     fn open_picker(&mut self, place: Place) {
+        let mut items: Vec<String> = widget::catalog().iter().map(|s| s.to_string()).collect();
+        for t in widget::entity_types(&self.snapshot) {
+            items.push(format!("records:{t}"));
+        }
         self.picker = Some(Picker {
-            items: widget::catalog().iter().map(|s| s.to_string()).collect(),
+            items,
             sel: 0,
             place,
         });
@@ -215,16 +294,11 @@ impl App {
                 };
                 let place = picker.place;
                 self.picker = None;
+                let spec = spec_from_pick(&kind);
                 match place {
-                    Place::Add => self.tree.add_widget(WidgetSpec::new(kind)),
-                    Place::SplitRows => {
-                        self.tree
-                            .wrap_split(SplitLayout::Rows, WidgetSpec::new(kind));
-                    }
-                    Place::SplitCols => {
-                        self.tree
-                            .wrap_split(SplitLayout::Cols, WidgetSpec::new(kind));
-                    }
+                    Place::Add => self.tree.add_widget(spec),
+                    Place::SplitRows => self.tree.wrap_split(SplitLayout::Rows, spec),
+                    Place::SplitCols => self.tree.wrap_split(SplitLayout::Cols, spec),
                 }
             }
             _ => {}
@@ -354,7 +428,15 @@ impl App {
             );
         }
 
-        render_tree(f, body, &self.tree, true, &self.theme, &self.snapshot);
+        render_tree(
+            f,
+            body,
+            &self.tree,
+            true,
+            &self.theme,
+            &self.snapshot,
+            &self.store,
+        );
 
         // Bottom line: a building key sequence (which-key preview) wins;
         // otherwise the status message.
@@ -450,10 +532,10 @@ pub async fn run(url: Option<&str>) -> Result<()> {
             Severity::Warn,
         );
     }
-    let mut fetcher = Fetcher::new(client);
+    let mut fetcher = Fetcher::new(client.clone());
 
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, &mut app, &mut fetcher);
+    let result = event_loop(&mut terminal, &mut app, &mut fetcher, &client);
     ratatui::restore();
 
     // Persist the layout on exit unless read-only; release the lock if held.
@@ -470,11 +552,13 @@ fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     fetcher: &mut Fetcher,
+    client: &Client,
 ) -> Result<()> {
     let oops = crate::tui_plugin::oops;
     let mut last_refresh = Instant::now() - REFRESH; // fetch immediately
     loop {
         if app.dirty {
+            app.sync_store(); // widget instances mirror the tree before drawing
             terminal.draw(|f| app.render(f)).map_err(oops)?;
             app.dirty = false;
         }
@@ -496,8 +580,41 @@ fn event_loop(
                 _ => {}
             }
         }
+        // Execute the effects widgets requested (the write path). A mutation
+        // forces an immediate refetch so the change shows.
+        for req in app.take_effects() {
+            run_effect(app, client, req, &mut last_refresh);
+        }
         if app.quit {
             return Ok(());
+        }
+    }
+}
+
+/// Perform one widget effect request (I/O lives here, not in widgets).
+fn run_effect(
+    app: &mut App,
+    client: &Client,
+    req: super::widget::Request,
+    last_refresh: &mut Instant,
+) {
+    use super::widget::Request;
+    app.dirty = true;
+    match req {
+        Request::Open(id) => {
+            app.status = (format!("opened {id}"), Severity::Info);
+        }
+        Request::Delete { id, .. } => {
+            let r = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(client.delete_record(&id))
+            });
+            match r {
+                Ok(()) => {
+                    app.status = (format!("deleted {id}"), Severity::Ok);
+                    *last_refresh = Instant::now() - REFRESH; // refetch now
+                }
+                Err(e) => app.status = (e.to_string(), Severity::Error),
+            }
         }
     }
 }
@@ -650,6 +767,40 @@ mod tests {
         );
         let f = frame(&app, 100, 16);
         assert!(f.contains("LIVE") && f.contains("LIVE BROKER ARMED"), "{f}");
+    }
+
+    #[test]
+    fn keys_route_to_focused_records_widget_and_queue_effects() {
+        // A tab with a records widget for 'trader'; snapshot has two records.
+        let mut spec = WidgetSpec::new("records");
+        spec.config
+            .insert("type".into(), serde_json::json!("trader"));
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: Some("objects".into()),
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[
+                {"id":"entity:a1","props":{"name":"Ada"}},
+                {"id":"entity:g1","props":{"name":"Grace"}}
+            ]}),
+        );
+        // 'j' is not a tile binding → routes to the focused records widget.
+        app.handle_key(key(KeyCode::Char('j'), false));
+        // dd deletes → an effect is queued.
+        app.handle_key(key(KeyCode::Char('d'), false));
+        app.handle_key(key(KeyCode::Char('d'), false));
+        let effects = app.take_effects();
+        assert_eq!(effects.len(), 1, "a delete effect queued: {effects:?}");
+        assert!(
+            matches!(&effects[0], super::widget::Request::Delete { id, .. } if id == "entity:g1")
+        );
     }
 
     #[test]

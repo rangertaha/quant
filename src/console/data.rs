@@ -87,4 +87,11 @@ impl Client {
             self.get(route).await
         }
     }
+
+    /// Delete an entity record (the console's first write path).
+    pub(crate) async fn delete_record(&self, id: &str) -> Result<()> {
+        self.send(self.req(reqwest::Method::DELETE, &format!("/entity/record/{id}")))
+            .await
+            .map(|_| ())
+    }
 }

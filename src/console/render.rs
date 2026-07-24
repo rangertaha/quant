@@ -15,7 +15,7 @@ use ratatui::Frame;
 
 use super::theme::{Severity, Theme};
 use super::tile::{SplitLayout, Tile, PPT};
-use super::widget::{self, Align, Row, Snapshot, Tone};
+use super::widget::{self, Align, Row, Snapshot, Store, Tone, Widget};
 
 /// Below this the content can't render usefully — show a marker instead.
 const MIN_W: u16 = 8;
@@ -30,13 +30,14 @@ pub fn render_tree(
     on_focus: bool,
     theme: &Theme,
     snap: &Snapshot,
+    store: &Store,
 ) {
     if area.width < MIN_W || area.height < MIN_H {
         f.render_widget(Paragraph::new("▢").style(theme.muted()), area);
         return;
     }
     match tile {
-        Tile::Leaf { .. } => render_leaf(f, area, tile, on_focus, theme, snap),
+        Tile::Leaf { .. } => render_leaf(f, area, tile, on_focus, theme, snap, store),
         Tile::Split {
             layout,
             children,
@@ -57,10 +58,15 @@ pub fn render_tree(
                         focused: *focused,
                         on_focus,
                     };
-                    render_axis(f, area, &axis, theme, snap);
+                    render_axis(f, area, &axis, theme, snap, store);
                 }
                 SplitLayout::Tabbed | SplitLayout::Stacked => {
-                    render_tabbed(f, area, children, *focused, on_focus, theme, snap);
+                    let t = Tabbed {
+                        children,
+                        focused: *focused,
+                        on_focus,
+                    };
+                    render_tabbed(f, area, &t, theme, snap, store);
                 }
             }
         }
@@ -74,8 +80,9 @@ fn render_leaf(
     on_focus: bool,
     theme: &Theme,
     snap: &Snapshot,
+    store: &Store,
 ) {
-    let Tile::Leaf { name, widget, .. } = tile else {
+    let Tile::Leaf { id, name, widget } = tile else {
         return;
     };
     let title = match name {
@@ -93,7 +100,15 @@ fn render_leaf(
         .border_style(theme.border(on_focus));
     let inner = block.inner(area);
     f.render_widget(block, area);
-    match widget::build(&widget.kind, &widget.config) {
+    // Prefer the app's held instance (carries cursor state); fall back to a
+    // fresh build for a leaf the store hasn't synced yet.
+    let owned = if store.contains_key(id) {
+        None
+    } else {
+        widget::build(&widget.kind, &widget.config)
+    };
+    let w: Option<&dyn Widget> = store.get(id).map(Box::as_ref).or(owned.as_deref());
+    match w {
         Some(w) => {
             let m = w.meta();
             if inner.width < m.min_w || inner.height < m.min_h {
@@ -170,7 +185,14 @@ struct Axis<'a> {
     on_focus: bool,
 }
 
-fn render_axis(f: &mut Frame, area: Rect, axis: &Axis, theme: &Theme, snap: &Snapshot) {
+fn render_axis(
+    f: &mut Frame,
+    area: Rect,
+    axis: &Axis,
+    theme: &Theme,
+    snap: &Snapshot,
+    store: &Store,
+) {
     let constraints: Vec<Constraint> = axis
         .weights
         .iter()
@@ -189,19 +211,26 @@ fn render_axis(f: &mut Frame, area: Rect, axis: &Axis, theme: &Theme, snap: &Sna
             axis.on_focus && i == axis.focused,
             theme,
             snap,
+            store,
         );
     }
+}
+
+struct Tabbed<'a> {
+    children: &'a [Tile],
+    focused: usize,
+    on_focus: bool,
 }
 
 fn render_tabbed(
     f: &mut Frame,
     area: Rect,
-    children: &[Tile],
-    focused: usize,
-    on_focus: bool,
+    t: &Tabbed,
     theme: &Theme,
     snap: &Snapshot,
+    store: &Store,
 ) {
+    let (children, focused, on_focus) = (t.children, t.focused, t.on_focus);
     let [strip, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
 
     let mut spans: Vec<Span> = Vec::new();
@@ -216,7 +245,7 @@ fn render_tabbed(
     f.render_widget(Paragraph::new(Line::from(spans)), strip);
 
     if let Some(child) = children.get(focused) {
-        render_tree(f, body, child, on_focus, theme, snap);
+        render_tree(f, body, child, on_focus, theme, snap, store);
     }
 }
 
@@ -249,7 +278,8 @@ mod tests {
         let theme = Theme::dark();
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let snap = Snapshot::default();
-        term.draw(|f| render_tree(f, f.area(), tile, true, &theme, &snap))
+        let store = Store::new();
+        term.draw(|f| render_tree(f, f.area(), tile, true, &theme, &snap, &store))
             .unwrap();
         let buf = term.backend().buffer().clone();
         let mut out = String::new();

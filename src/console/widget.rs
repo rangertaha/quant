@@ -7,7 +7,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crossterm::event::KeyCode;
 use serde_json::Value;
+
+use super::trie::Chord;
 
 /// Text alignment of a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,15 +95,45 @@ impl Snapshot {
     }
 }
 
-/// The core abstraction. Pure over config + snapshot. Interactive `on_key`
-/// (with effect requests) arrives when stateful widgets land.
+/// An effect a widget's `on_key` asks the runtime to perform (the widget never
+/// performs I/O itself). Grows as write flows land.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    /// A record was opened (id) — the app decides what to do (status, detail).
+    Open(String),
+    /// Delete a record after the widget's own confirm.
+    Delete { type_name: String, id: String },
+}
+
+/// The result of routing a key to the focused widget.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyOutcome {
+    /// Not handled — let the tile layer see the key.
+    Ignored,
+    /// Handled, no effect (e.g. the widget moved its own cursor).
+    Consumed,
+    /// Handled; the runtime should perform these effects.
+    Effect(Vec<Request>),
+}
+
+/// The core abstraction. `view` is pure over the snapshot + the widget's own
+/// (runtime) state; `on_key` mutates that state and may request effects. A
+/// widget never does I/O and never draws.
 pub trait Widget {
     fn meta(&self) -> WidgetMeta;
     /// Which server data this widget needs this frame.
     fn data_needs(&self) -> Vec<DataKey>;
-    /// Build rows from the snapshot. Pure; never fetches.
+    /// Build rows from the snapshot (+ own state). Pure; never fetches.
     fn view(&self, snap: &Snapshot) -> Vec<Row>;
+    /// Route a key to the widget; default: ignore (the tile layer handles it).
+    fn on_key(&mut self, _key: Chord, _snap: &Snapshot) -> KeyOutcome {
+        KeyOutcome::Ignored
+    }
 }
+
+/// Per-leaf widget instances, so cursor/scroll state survives refresh
+/// (widget-contract.md §1). Keyed by the leaf's runtime id.
+pub type Store = HashMap<u64, Box<dyn Widget>>;
 
 // --- built-in widgets --------------------------------------------------------
 
@@ -410,6 +443,169 @@ impl Widget for AlertsWidget {
     }
 }
 
+/// The display label for an entity: its first string prop, else its id tail.
+fn entity_label(e: &Value) -> String {
+    if let Some(props) = e.get("props").and_then(Value::as_object) {
+        for v in props.values() {
+            if let Some(s) = v.as_str() {
+                if !s.is_empty() {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    let id = e.get("id").and_then(Value::as_str).unwrap_or("?");
+    id.chars()
+        .rev()
+        .take(8)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
+}
+
+/// Browse records of one entity type, with an identity-stable cursor. The type
+/// comes from `config["type"]`. `dd` requests a delete; Enter opens the record.
+pub struct RecordsWidget {
+    type_name: String,
+    /// Selected row identity (a record id) — NOT an index, so it survives
+    /// refresh (review 8.4 / pattern 5).
+    sel: Option<String>,
+    /// First `d` of a `dd` delete (armed until the next key).
+    delete_armed: bool,
+}
+
+impl RecordsWidget {
+    fn new(config: &BTreeMap<String, Value>) -> RecordsWidget {
+        RecordsWidget {
+            type_name: config
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            sel: None,
+            delete_armed: false,
+        }
+    }
+
+    fn route(&self) -> String {
+        format!("/entity/of/{}", self.type_name)
+    }
+
+    /// The (id, label) of each record, in server order.
+    fn records(&self, snap: &Snapshot) -> Vec<(String, String)> {
+        snap.get(&self.route())
+            .and_then(|v| v.get("entities"))
+            .and_then(Value::as_array)
+            .map(|es| {
+                es.iter()
+                    .map(|e| {
+                        (
+                            e.get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            entity_label(e),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Widget for RecordsWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta {
+            min_w: 16,
+            min_h: 3,
+        }
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        vec![DataKey::Route(self.route())]
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let recs = self.records(snap);
+        if recs.is_empty() {
+            return vec![Row {
+                key: "empty".into(),
+                cells: vec![Cell::text("no records — n to create").toned(Tone::Muted)],
+            }];
+        }
+        recs.into_iter()
+            .map(|(id, label)| {
+                let selected = self.sel.as_deref() == Some(id.as_str());
+                Row {
+                    key: id.clone(),
+                    cells: vec![Cell::text(if selected {
+                        format!("▸ {label}")
+                    } else {
+                        format!("  {label}")
+                    })
+                    .toned(if selected { Tone::Ok } else { Tone::Text })],
+                }
+            })
+            .collect()
+    }
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let recs = self.records(snap);
+        if recs.is_empty() {
+            self.delete_armed = false;
+            return KeyOutcome::Ignored;
+        }
+        // Re-anchor the cursor by identity; default to the first record.
+        let cur = self
+            .sel
+            .as_deref()
+            .and_then(|s| recs.iter().position(|(id, _)| id == s))
+            .unwrap_or(0);
+        let mut armed = std::mem::take(&mut self.delete_armed);
+        let outcome = match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.sel = Some(recs[(cur + 1).min(recs.len() - 1)].0.clone());
+                KeyOutcome::Consumed
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.sel = Some(recs[cur.saturating_sub(1)].0.clone());
+                KeyOutcome::Consumed
+            }
+            KeyCode::Enter => KeyOutcome::Effect(vec![Request::Open(recs[cur].0.clone())]),
+            KeyCode::Char('d') => {
+                if armed {
+                    armed = false;
+                    KeyOutcome::Effect(vec![Request::Delete {
+                        type_name: self.type_name.clone(),
+                        id: recs[cur].0.clone(),
+                    }])
+                } else {
+                    armed = true; // first d: arm
+                    KeyOutcome::Consumed
+                }
+            }
+            _ => KeyOutcome::Ignored,
+        };
+        self.delete_armed = armed;
+        if self.sel.is_none() {
+            self.sel = Some(recs[cur].0.clone());
+        }
+        outcome
+    }
+}
+
+/// The entity type names available for `records:<type>` picker entries, read
+/// from a fetched `/entity/types` in the snapshot.
+pub fn entity_types(snap: &Snapshot) -> Vec<String> {
+    snap.get("/entity/types")
+        .and_then(|v| v.get("types"))
+        .and_then(Value::as_array)
+        .map(|ts| {
+            ts.iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// An empty placeholder — what a fresh split/add drops in until the picker
 /// fills it (internal kind, not in the catalog).
 pub struct EmptyWidget;
@@ -432,7 +628,7 @@ impl Widget for EmptyWidget {
 /// Build a widget from its kind name + config. Returns `None` for an unknown
 /// kind (the caller renders a "unknown widget" cell). Scripted widgets join
 /// here in stage 4.
-pub fn build(kind: &str, _config: &BTreeMap<String, Value>) -> Option<Box<dyn Widget>> {
+pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Widget>> {
     match kind {
         "account" => Some(Box::new(AccountWidget)),
         "bots" => Some(Box::new(BotsWidget)),
@@ -440,6 +636,7 @@ pub fn build(kind: &str, _config: &BTreeMap<String, Value>) -> Option<Box<dyn Wi
         "flow" => Some(Box::new(FlowWidget)),
         "runs" => Some(Box::new(RunsWidget)),
         "alerts" => Some(Box::new(AlertsWidget)),
+        "records" => Some(Box::new(RecordsWidget::new(config))),
         "empty" => Some(Box::new(EmptyWidget)),
         _ => None,
     }
@@ -492,6 +689,68 @@ mod tests {
         assert_eq!(rows[0].cells[3].text, "+2.10%");
         assert_eq!(rows[0].cells[3].tone, Tone::Ok);
         assert_eq!(rows[1].cells[3].tone, Tone::Danger);
+    }
+
+    #[test]
+    fn records_widget_cursor_and_delete_arm() {
+        use crate::console::trie::Chord;
+        use crossterm::event::KeyCode;
+        let mut cfg = BTreeMap::new();
+        cfg.insert("type".into(), json!("trader"));
+        let mut w = RecordsWidget::new(&cfg);
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/entity/of/trader",
+            json!({"entities":[
+                {"id":"entity:a1","props":{"name":"Ada"}},
+                {"id":"entity:g1","props":{"name":"Grace"}}
+            ]}),
+        );
+        let ch = |c: char| Chord {
+            code: KeyCode::Char(c),
+            ctrl: false,
+            alt: false,
+        };
+        // first j selects/moves to the second row by IDENTITY
+        assert_eq!(w.on_key(ch('j'), &snap), KeyOutcome::Consumed);
+        assert_eq!(w.sel.as_deref(), Some("entity:g1"));
+        // view marks the selected row
+        let rows = w.view(&snap);
+        assert!(rows[1].cells[0].text.starts_with("▸"), "{:?}", rows[1]);
+        // dd deletes the selected: first d arms, second d emits Delete
+        assert_eq!(w.on_key(ch('d'), &snap), KeyOutcome::Consumed);
+        assert_eq!(
+            w.on_key(ch('d'), &snap),
+            KeyOutcome::Effect(vec![Request::Delete {
+                type_name: "trader".into(),
+                id: "entity:g1".into()
+            }])
+        );
+        // Enter on a row opens it
+        assert_eq!(
+            w.on_key(
+                Chord {
+                    code: KeyCode::Enter,
+                    ctrl: false,
+                    alt: false
+                },
+                &snap
+            ),
+            KeyOutcome::Effect(vec![Request::Open("entity:g1".into())])
+        );
+    }
+
+    #[test]
+    fn entity_types_reads_the_schema_list() {
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/entity/types",
+            json!({"types":[{"name":"trader"},{"name":"desk"}]}),
+        );
+        assert_eq!(
+            entity_types(&snap),
+            vec!["trader".to_string(), "desk".to_string()]
+        );
     }
 
     #[test]
