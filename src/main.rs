@@ -1734,6 +1734,24 @@ async fn serve(
             }
         };
 
+    // Seed the entity types declared in config (`[[entity.types]]`) — an
+    // idempotent upsert, so a fresh server (or a test box) has schema types
+    // available immediately without a manual API call, and a restart updates
+    // them in place. Only the schema is seeded, never records. A failed type
+    // logs a warning but never stops serve.
+    if let Some(store) = &entity_store {
+        let mut seeded = 0usize;
+        for def in &config.entity.types {
+            match store.define_type(def).await {
+                Ok(()) => seeded += 1,
+                Err(e) => eprintln!("⚠ entity type '{}' from config not seeded: {e}", def.name),
+            }
+        }
+        if seeded > 0 {
+            println!("  entity · seeded {seeded} type(s) from config");
+        }
+    }
+
     // Seed the in-memory secret store from the encrypted-at-rest store, so a
     // restart restores every secret the operator set. Requires QUANT_MASTER_KEY;
     // without it there is nothing at rest to load.

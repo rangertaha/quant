@@ -15,8 +15,10 @@
 //! `engine::routing`; empty by default, so every order goes to its own venue),
 //! and `[influxdb]` (when `enabled`, `serve` mirrors live telemetry — account
 //! numbers, orders, money-path metrics — into an InfluxDB v2 bucket, best-effort
-//! off the hot path; the token is read from `QUANT_INFLUXDB_TOKEN`).
-//! `[data].dir` and `[account]` are parsed and validated but **not yet wired** —
+//! off the hot path; the token is read from `QUANT_INFLUXDB_TOKEN`), and
+//! `[entity]` (type definitions seeded — idempotently upserted — into the
+//! entity store on boot, so a fresh server has schema types without a manual
+//! API call). `[data].dir` and `[account]` are parsed and validated but **not yet wired** —
 //! reserved for their phases (the data dir is currently resolved from the
 //! `--data-dir` flag / `QUANT_DATA_DIR`, not this file). The plugin `conf.d`
 //! drop-ins (`server/plugins.rs`) stay as they are. See
@@ -54,6 +56,38 @@ pub struct Config {
     pub notifier: NotifierConfig,
     pub routing: RoutingConfig,
     pub influxdb: InfluxDbConfig,
+    pub entity: EntityConfig,
+}
+
+/// Entity/profile **types** to seed into the store on startup — so a fresh
+/// server (or a test environment) has schema types available immediately,
+/// without a manual API call. Each `[[entity.types]]` is a full type
+/// definition; seeding is idempotent (an upsert), so editing config and
+/// restarting updates the type in place and never duplicates it. Only the
+/// schema is seeded — never records. Off by default (no types).
+///
+/// TOML:
+/// ```toml
+/// [[entity.types]]
+/// name = "position"
+/// kind = "asset"           # group | person | place | thing | asset
+///
+/// [[entity.types.properties]]
+/// key = "symbol"
+/// label = "Symbol"
+/// type = { kind = "text" }   # text | number | date | bool | enum | reference
+/// required = true
+///
+/// [[entity.types.properties]]
+/// key = "qty"
+/// label = "Quantity"
+/// type = { kind = "number" }
+/// ```
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EntityConfig {
+    /// Type definitions upserted into the entity store on startup.
+    pub types: Vec<crate::store::entity::TypeDef>,
 }
 
 /// InfluxDB v2 connection, shared by the egress telemetry sink and the ingress
@@ -375,6 +409,54 @@ mod tests {
             }
             other => panic!("expected S3, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn entity_types_default_empty_and_parse_from_config() {
+        use crate::store::entity::{EntityKind, PropType};
+        // Default: no seed types.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Config::load(None, dir.path())
+            .unwrap()
+            .entity
+            .types
+            .is_empty());
+
+        // A full type definition parses into a TypeDef ready for define_type.
+        let f = dir.path().join("config.toml");
+        std::fs::write(
+            &f,
+            r#"
+            [[entity.types]]
+            name = "position"
+            kind = "asset"
+
+            [[entity.types.properties]]
+            key = "symbol"
+            label = "Symbol"
+            type = { kind = "text" }
+            required = true
+
+            [[entity.types.properties]]
+            key = "side"
+            label = "Side"
+            type = { kind = "enum", options = ["long", "short"] }
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&f), dir.path()).unwrap();
+        assert_eq!(cfg.entity.types.len(), 1);
+        let t = &cfg.entity.types[0];
+        assert_eq!(t.name, "position");
+        assert_eq!(t.kind, EntityKind::Asset);
+        assert_eq!(t.properties.len(), 2);
+        assert_eq!(t.properties[0].key, "symbol");
+        assert!(t.properties[0].required);
+        assert!(matches!(t.properties[0].ptype, PropType::Text));
+        assert!(matches!(
+            &t.properties[1].ptype,
+            PropType::Enum { options } if options == &["long".to_string(), "short".to_string()]
+        ));
     }
 
     #[test]
