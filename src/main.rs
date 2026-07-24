@@ -1697,6 +1697,21 @@ async fn serve(
         }
     };
 
+    // The entity/profile database behind /entity/* (types, records,
+    // relationships — the store the auto-CRUD UI renders from). A failure to
+    // open disables those routes (503) but never stops serve.
+    let entity_store =
+        match quant::store::entity::EntityStore::open(data_dir.join("entities")).await {
+            Ok(store) => {
+                println!("  entity · profile/meta-schema store in SurrealDB (embedded)");
+                Some(std::sync::Arc::new(store))
+            }
+            Err(e) => {
+                eprintln!("⚠ entity store unavailable: {e} — /entity routes disabled");
+                None
+            }
+        };
+
     // Seed the in-memory secret store from the encrypted-at-rest store, so a
     // restart restores every secret the operator set. Requires QUANT_MASTER_KEY;
     // without it there is nothing at rest to load.
@@ -1778,6 +1793,7 @@ async fn serve(
         // config.toml — not the data dir.
         config_dir,
         config_store,
+        entity_store,
         auth,
         jwt,
         yubico,

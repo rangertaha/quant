@@ -160,6 +160,10 @@ pub struct AppState {
     /// than opening the single-process DB itself. `None` in tests that do not
     /// exercise the override routes.
     pub config_store: Option<Arc<crate::store::overrides::ConfigStore>>,
+    /// The entity/profile database (SurrealDB) behind `/entity/*` — the
+    /// meta-schema store that also holds dataflow plugin schemas + configs.
+    /// `None` in tests that do not exercise the entity routes (they 503).
+    pub entity_store: Option<Arc<crate::store::entity::EntityStore>>,
     /// The multi-user auth store (SQLite RBAC). `Some` when `QUANT_AUTH_PEPPER` is
     /// set; `None` falls back to the break-glass `QUANT_TOKEN` only. A JWT or an
     /// opaque API token resolves through this to a user + permissions.
@@ -873,6 +877,31 @@ pub fn router(state: Shared) -> Router {
         .route("/secrets", get(list_secrets).post(set_secret))
         .route("/secrets/{name}", delete(remove_secret))
         .route("/secrets/{name}/test", post(test_secret))
+        .route("/entity/types", get(list_entity_types))
+        .route(
+            "/entity/types/{name}",
+            get(get_entity_type)
+                .put(put_entity_type)
+                .delete(delete_entity_type),
+        )
+        .route(
+            "/entity/of/{type}",
+            get(list_entities_of).post(create_entity_of),
+        )
+        .route(
+            "/entity/record/{id}",
+            get(get_entity_record)
+                .put(put_entity_record)
+                .delete(delete_entity_record),
+        )
+        .route(
+            "/entity/record/{id}/related/{edge}",
+            get(list_entity_related),
+        )
+        .route(
+            "/entity/relate",
+            post(create_entity_relation).delete(delete_entity_relation),
+        )
         .route("/plugins", get(list_plugins))
         .route("/plugins/{name}", get(get_plugin))
         .route("/plugins/{name}/config", put(put_plugin_config))
@@ -2350,6 +2379,234 @@ fn valid_name_or_400(name: &str) -> std::result::Result<(), ApiError> {
     }
 }
 
+// --- entity database (/entity/*) ---------------------------------------------
+//
+// The meta-schema store: types (schemas), records, and `feeds`-style
+// relationships — the surface the auto-CRUD UI renders from, and the desired
+// state the dataflow watcher reconciles. Reads need `Read`; writes are
+// `ConfigGlobal` (editing records RESHAPES the running DAG) and audited.
+
+/// The entity store, or a 503 when `serve` could not open it.
+fn entity_store(
+    state: &Shared,
+) -> std::result::Result<Arc<crate::store::entity::EntityStore>, ApiError> {
+    state.entity_store.clone().ok_or(ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "ENTITY.UNAVAILABLE",
+        message: "the entity store is not available on this server".into(),
+    })
+}
+
+/// Map an entity-store error onto the API: the store's own `ENTITY.*` codes
+/// become 404 (not found) or 400 (validation); anything else is a 500.
+fn entity_err(e: Error) -> ApiError {
+    let msg = e.to_string();
+    let code_of = |m: &str| {
+        m.split_whitespace()
+            .find(|w| w.starts_with("ENTITY."))
+            .map(|w| w.trim_end_matches(':').to_string())
+    };
+    if msg.contains("ENTITY.NOT_FOUND") || msg.contains("ENTITY.UNKNOWN_TYPE") {
+        ApiError {
+            status: StatusCode::NOT_FOUND,
+            code: "ENTITY.NOT_FOUND",
+            message: msg,
+        }
+    } else if let Some(_code) = code_of(&msg) {
+        ApiError {
+            status: StatusCode::BAD_REQUEST,
+            code: "ENTITY.INVALID",
+            message: msg,
+        }
+    } else {
+        internal(e)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RelateBody {
+    from: String,
+    edge: String,
+    to: String,
+}
+
+async fn list_entity_types(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::Read)?;
+    let store = entity_store(&state)?;
+    let types = store.list_types().await.map_err(entity_err)?;
+    Ok(Json(serde_json::json!({ "types": types })))
+}
+
+async fn get_entity_type(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(name): Path<String>,
+) -> std::result::Result<Json<crate::store::entity::TypeDef>, ApiError> {
+    identity.require(crate::store::auth::Permission::Read)?;
+    let store = entity_store(&state)?;
+    store
+        .get_type(&name)
+        .await
+        .map_err(entity_err)?
+        .map(Json)
+        .ok_or(ApiError {
+            status: StatusCode::NOT_FOUND,
+            code: "ENTITY.NOT_FOUND",
+            message: format!("no such type '{name}'"),
+        })
+}
+
+async fn put_entity_type(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(name): Path<String>,
+    Json(mut def): Json<crate::store::entity::TypeDef>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ConfigGlobal)?;
+    audit(&state, &identity, "entity-type-put", Some(&name)).await;
+    // The path names the type; a mismatched body name would write elsewhere.
+    def.name = name;
+    let store = entity_store(&state)?;
+    store.define_type(&def).await.map_err(entity_err)?;
+    Ok(Json(serde_json::json!({ "defined": def.name })))
+}
+
+async fn delete_entity_type(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(name): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ConfigGlobal)?;
+    audit(&state, &identity, "entity-type-delete", Some(&name)).await;
+    let store = entity_store(&state)?;
+    // Deleting a type with live records would strand them schema-less.
+    let count = store.count_entities(&name).await.map_err(entity_err)?;
+    if count > 0 {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            code: "ENTITY.IN_USE",
+            message: format!("type '{name}' still has {count} record(s)"),
+        });
+    }
+    store.delete_type(&name).await.map_err(entity_err)?;
+    Ok(Json(serde_json::json!({ "deleted": name })))
+}
+
+async fn list_entities_of(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(type_name): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::Read)?;
+    let store = entity_store(&state)?;
+    let entities = store.list_entities(&type_name).await.map_err(entity_err)?;
+    Ok(Json(serde_json::json!({ "entities": entities })))
+}
+
+async fn create_entity_of(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(type_name): Path<String>,
+    Json(props): Json<std::collections::BTreeMap<String, serde_json::Value>>,
+) -> std::result::Result<Json<crate::store::entity::Entity>, ApiError> {
+    identity.require(crate::store::auth::Permission::ConfigGlobal)?;
+    audit(&state, &identity, "entity-create", Some(&type_name)).await;
+    let store = entity_store(&state)?;
+    let ent = store
+        .create_entity(&type_name, props)
+        .await
+        .map_err(entity_err)?;
+    Ok(Json(ent))
+}
+
+async fn get_entity_record(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<crate::store::entity::Entity>, ApiError> {
+    identity.require(crate::store::auth::Permission::Read)?;
+    let store = entity_store(&state)?;
+    store
+        .get_entity(&id)
+        .await
+        .map_err(entity_err)?
+        .map(Json)
+        .ok_or(ApiError {
+            status: StatusCode::NOT_FOUND,
+            code: "ENTITY.NOT_FOUND",
+            message: format!("no such record '{id}'"),
+        })
+}
+
+async fn put_entity_record(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(id): Path<String>,
+    Json(props): Json<std::collections::BTreeMap<String, serde_json::Value>>,
+) -> std::result::Result<Json<crate::store::entity::Entity>, ApiError> {
+    identity.require(crate::store::auth::Permission::ConfigGlobal)?;
+    audit(&state, &identity, "entity-update", Some(&id)).await;
+    let store = entity_store(&state)?;
+    let ent = store.update_entity(&id, props).await.map_err(entity_err)?;
+    Ok(Json(ent))
+}
+
+async fn delete_entity_record(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ConfigGlobal)?;
+    audit(&state, &identity, "entity-delete", Some(&id)).await;
+    let store = entity_store(&state)?;
+    store.delete_entity(&id).await.map_err(entity_err)?;
+    Ok(Json(serde_json::json!({ "deleted": id })))
+}
+
+async fn list_entity_related(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Path((id, edge)): Path<(String, String)>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::Read)?;
+    let store = entity_store(&state)?;
+    let related = store.list_related(&id, &edge).await.map_err(entity_err)?;
+    Ok(Json(serde_json::json!({ "related": related })))
+}
+
+async fn create_entity_relation(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Json(body): Json<RelateBody>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ConfigGlobal)?;
+    audit(&state, &identity, "entity-relate", Some(&body.edge)).await;
+    let store = entity_store(&state)?;
+    store
+        .relate(&body.from, &body.edge, &body.to)
+        .await
+        .map_err(entity_err)?;
+    Ok(Json(serde_json::json!({ "related": true })))
+}
+
+async fn delete_entity_relation(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Json(body): Json<RelateBody>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::ConfigGlobal)?;
+    audit(&state, &identity, "entity-unrelate", Some(&body.edge)).await;
+    let store = entity_store(&state)?;
+    store
+        .unrelate(&body.from, &body.edge, &body.to)
+        .await
+        .map_err(entity_err)?;
+    Ok(Json(serde_json::json!({ "related": false })))
+}
+
 fn plugin_not_found(name: &str) -> ApiError {
     ApiError {
         status: StatusCode::NOT_FOUND,
@@ -2722,6 +2979,7 @@ mod tests {
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
             config_store: None,
+            entity_store: None,
             auth,
             jwt: None,
             yubico,
@@ -2729,6 +2987,178 @@ mod tests {
             events: tokio::sync::broadcast::channel(16).0,
             metrics: None,
         })
+    }
+
+    /// A state wired to a fresh entity store (SurrealKv in a tempdir), for the
+    /// /entity/* tests. The tempdir guard keeps the DB alive for the test.
+    async fn state_with_entity() -> (tempfile::TempDir, Shared) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::entity::EntityStore::open(dir.path().join("db"))
+            .await
+            .unwrap();
+        let mut app = build_state("test-token", None, None);
+        Arc::get_mut(&mut app).unwrap().entity_store = Some(Arc::new(store));
+        (dir, app)
+    }
+
+    /// A read-only caller — every permission check beyond Read must 403.
+    fn reader() -> Identity {
+        Identity {
+            username: "reader".into(),
+            permissions: [crate::store::auth::Permission::Read].into_iter().collect(),
+            yubikeys: Vec::new(),
+            otp: None,
+            is_bootstrap: false,
+        }
+    }
+
+    /// The /entity surface end to end: define a type, create a record, read it
+    /// back, relate two records, list the relation — the API the auto-CRUD UI
+    /// renders from.
+    #[tokio::test]
+    async fn the_entity_api_round_trips_types_records_and_relations() {
+        use crate::store::entity::{
+            Cardinality, EntityKind, PropDef, PropType, RelationDef, TypeDef,
+        };
+        let (_dir, s) = state_with_entity().await;
+        let admin = Identity::bootstrap;
+
+        // Define two types, one with a relation to the other.
+        let person = TypeDef {
+            name: "ignored-path-wins".into(),
+            kind: EntityKind::Person,
+            properties: vec![PropDef {
+                key: "name".into(),
+                label: "Name".into(),
+                ptype: PropType::Text,
+                required: true,
+            }],
+            relations: vec![],
+        };
+        let _ = put_entity_type(
+            State(s.clone()),
+            Extension(admin()),
+            Path("trader".into()),
+            Json(person),
+        )
+        .await
+        .unwrap();
+        let desk = TypeDef {
+            name: "desk".into(),
+            kind: EntityKind::Group,
+            properties: vec![],
+            relations: vec![RelationDef {
+                edge: "employs".into(),
+                target_type: "trader".into(),
+                cardinality: Cardinality::Many,
+            }],
+        };
+        let _ = put_entity_type(
+            State(s.clone()),
+            Extension(admin()),
+            Path("desk".into()),
+            Json(desk),
+        )
+        .await
+        .unwrap();
+
+        // The path named the first type — not the body.
+        let got = get_entity_type(State(s.clone()), Extension(admin()), Path("trader".into()))
+            .await
+            .unwrap();
+        assert_eq!(got.0.name, "trader");
+
+        // Create + read a record.
+        let ada = create_entity_of(
+            State(s.clone()),
+            Extension(admin()),
+            Path("trader".into()),
+            Json([("name".to_string(), serde_json::json!("Ada"))].into()),
+        )
+        .await
+        .unwrap();
+        let fetched =
+            get_entity_record(State(s.clone()), Extension(admin()), Path(ada.0.id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(fetched.0.props["name"], serde_json::json!("Ada"));
+
+        // Relate and list.
+        let d = create_entity_of(
+            State(s.clone()),
+            Extension(admin()),
+            Path("desk".into()),
+            Json(Default::default()),
+        )
+        .await
+        .unwrap();
+        let _ = create_entity_relation(
+            State(s.clone()),
+            Extension(admin()),
+            Json(RelateBody {
+                from: d.0.id.clone(),
+                edge: "employs".into(),
+                to: ada.0.id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        let related = list_entity_related(
+            State(s.clone()),
+            Extension(admin()),
+            Path((d.0.id.clone(), "employs".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(related.0["related"].as_array().unwrap().len(), 1);
+
+        // Deleting a type with records is a 409, not a silent strand.
+        let err = delete_entity_type(State(s.clone()), Extension(admin()), Path("trader".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+    }
+
+    /// Writes need ConfigGlobal; a Read-only caller is refused with a 403 and
+    /// nothing is written.
+    #[tokio::test]
+    async fn entity_writes_require_config_global() {
+        use crate::store::entity::{EntityKind, TypeDef};
+        let (_dir, s) = state_with_entity().await;
+        let def = TypeDef {
+            name: "x".into(),
+            kind: EntityKind::Thing,
+            properties: vec![],
+            relations: vec![],
+        };
+        let err = put_entity_type(
+            State(s.clone()),
+            Extension(reader()),
+            Path("x".into()),
+            Json(def),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        // Reads still work for the reader.
+        let list = list_entity_types(State(s.clone()), Extension(reader()))
+            .await
+            .unwrap();
+        assert_eq!(
+            list.0["types"].as_array().unwrap().len(),
+            0,
+            "nothing written"
+        );
+    }
+
+    /// A server without the store answers 503, not a panic.
+    #[tokio::test]
+    async fn entity_routes_503_without_a_store() {
+        let s = state();
+        let err = list_entity_types(State(s), Extension(Identity::bootstrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// A state wired to a fresh in-memory auth store, for the user/group admin
@@ -2933,6 +3363,7 @@ mod tests {
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
             config_store: None,
+            entity_store: None,
             auth: Some(auth),
             jwt: Some(jwt.clone()),
             yubico: None,
@@ -2987,6 +3418,7 @@ mod tests {
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
             config_store: None,
+            entity_store: None,
             auth: Some(auth.clone()),
             jwt: Some(jwt.clone()),
             yubico: None,
@@ -3126,6 +3558,7 @@ mod tests {
             storage: crate::data::Storage::local(dir.path()).unwrap(),
             config_dir: dir.path().to_path_buf(),
             config_store: None,
+            entity_store: None,
             auth: None,
             jwt: None,
             yubico: None,
@@ -3773,6 +4206,7 @@ mod tests {
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: std::env::temp_dir(),
             config_store: None,
+            entity_store: None,
             auth: None,
             jwt: None,
             yubico: None,
@@ -3852,6 +4286,7 @@ mod tests {
             storage: crate::data::Storage::local(dir).unwrap(),
             config_dir: dir.to_path_buf(),
             config_store: None,
+            entity_store: None,
             auth: None,
             jwt: None,
             yubico: None,
@@ -4135,6 +4570,7 @@ mod tests {
             storage: crate::data::Storage::local(&std::env::temp_dir()).unwrap(),
             config_dir: config_dir.to_path_buf(),
             config_store: None,
+            entity_store: None,
             auth: None,
             jwt: None,
             yubico: None,
