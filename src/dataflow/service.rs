@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use crate::dataflow::event::Event;
 use crate::dataflow::node::Ports;
 
-/// Capacity of the fan-in channel every service pushes into.
+/// Capacity of each service's lane channel.
 const FAN_IN_CAPACITY: usize = 4096;
 
 /// A long-lived plugin: it declares the Types it emits, then runs.
@@ -52,19 +52,25 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// Spawn every service, returning the supervisor and the fan-in receiver the
-    /// runtime consumes.
-    pub fn start(services: Vec<(String, Box<dyn Service>)>) -> (Self, mpsc::Receiver<Event>) {
-        let (tx, rx) = mpsc::channel(FAN_IN_CAPACITY);
+    /// Spawn every service, each on its OWN lane, returning the supervisor and
+    /// the per-service `(id, receiver)` lanes. One lane per source is what lets
+    /// the frontier merge track each source's watermark — a single shared
+    /// channel would erase who produced what, and determinism with it.
+    pub fn start(
+        services: Vec<(String, Box<dyn Service>)>,
+    ) -> (Self, Vec<(String, mpsc::Receiver<Event>)>) {
         let (shutdown, _) = watch::channel(false);
-        let running = services
-            .into_iter()
-            .map(|(id, svc)| Running {
+        let mut running = Vec::new();
+        let mut lanes = Vec::new();
+        for (id, svc) in services {
+            let (tx, rx) = mpsc::channel(FAN_IN_CAPACITY);
+            lanes.push((id.clone(), rx));
+            running.push(Running {
                 id,
-                handle: svc.spawn(tx.clone(), shutdown.subscribe()),
-            })
-            .collect();
-        (Supervisor { running, shutdown }, rx)
+                handle: svc.spawn(tx, shutdown.subscribe()),
+            });
+        }
+        (Supervisor { running, shutdown }, lanes)
     }
 
     /// `(id, finished)` for every service — the health view.
@@ -145,7 +151,8 @@ mod tests {
     #[tokio::test]
     async fn a_finite_service_emits_and_finishes() {
         let events = vec![Event::new("tick", 1), Event::new("tick", 2)];
-        let (sup, mut rx) = Supervisor::start(vec![("src".into(), Box::new(Finite(events)))]);
+        let (sup, mut lanes) = Supervisor::start(vec![("src".into(), Box::new(Finite(events)))]);
+        let rx = &mut lanes[0].1;
         assert_eq!(rx.recv().await.unwrap().ts, 1);
         assert_eq!(rx.recv().await.unwrap().ts, 2);
         // The task exits on its own; recv returns None once the sender is dropped.
@@ -154,9 +161,9 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_stops_an_endless_service() {
-        let (sup, mut rx) = Supervisor::start(vec![("ticker".into(), Box::new(Endless))]);
+        let (sup, mut lanes) = Supervisor::start(vec![("ticker".into(), Box::new(Endless))]);
         // It is genuinely running.
-        assert!(rx.recv().await.is_some());
+        assert!(lanes[0].1.recv().await.is_some());
         assert!(!sup.all_finished(), "endless service is alive");
         // Shutdown must terminate it — this would hang forever otherwise.
         sup.shutdown().await;
@@ -164,9 +171,12 @@ mod tests {
 
     #[tokio::test]
     async fn statuses_report_finished_services() {
-        let (sup, mut rx) = Supervisor::start(vec![("src".into(), Box::new(Finite(vec![])))]);
+        let (sup, mut lanes) = Supervisor::start(vec![("src".into(), Box::new(Finite(vec![])))]);
         // An empty recording emits nothing; wait for the task to exit.
-        assert!(rx.recv().await.is_none(), "no events from an empty source");
+        assert!(
+            lanes[0].1.recv().await.is_none(),
+            "no events from an empty source"
+        );
         while !sup.all_finished() {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }

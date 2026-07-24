@@ -1,26 +1,26 @@
-//! The runtime: services fan in, the graph runs, the EventLog accumulates.
+//! The runtime: services fan in through the frontier, the graph runs, the
+//! EventLog accumulates.
 //!
-//! [`Runtime::start`] spawns every service under a [`Supervisor`]; their Events
-//! fan into one channel. The drive loop drains the channel in batches, sorts
-//! each batch by timestamp, and pushes it through the [`Graph`]. The returned
-//! log is every Event that flowed: external inputs first, then what the nodes
-//! emitted — the run's EventLog.
+//! [`Runtime::start`] spawns every service under a [`Supervisor`], each on its
+//! own lane; the [`FrontierMerge`] releases one timestamp tier at a time, and
+//! each tier drives the [`Graph`]. The returned log is every Event that flowed:
+//! the tier's inputs, then what the nodes emitted — the run's EventLog.
 //!
-//! **Determinism contract (stage B, deliberately narrow):** the EventLog is
-//! reproducible for a **single source emitting timestamp-ordered Events** (a
-//! replay of a recorded log — the case the tests pin). With two-plus concurrent
-//! services, or a non-ts-sorted recording, batch boundaries and equal-timestamp
-//! interleaving are scheduler-dependent: the per-batch sort cannot restore a
-//! global order it never saw. That is exactly the *frontier merge*
-//! (bounded-lateness watermark) the plan schedules with multi-feed concurrency —
-//! not something a batch sort can stand in for. Until then, multi-service runs
-//! are best-effort ordered.
+//! **Determinism contract:** the EventLog is reproducible for ANY set of
+//! sources, each emitting timestamp-non-decreasing Events — the frontier holds
+//! every tier until no lane can still produce it, and ties break by lane order,
+//! so scheduler timing cannot change what a round contains (see
+//! [`FrontierMerge`]). The cost: an event releases only once every lane has
+//! moved strictly past its timestamp, so a stream's final tier waits for the
+//! lane to advance or finish — replay/finite sources drain naturally; live
+//! feeds will add bounded-lateness heartbeats when they land.
 
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::dataflow::event::Event;
+use crate::dataflow::frontier::FrontierMerge;
 use crate::dataflow::graph::{BuildError, Graph};
 use crate::dataflow::mutate::{apply_changeset, validate_only};
 use crate::dataflow::node::Node;
@@ -78,7 +78,7 @@ impl Mutator {
 /// A running slice: services + graph, driven until the sources finish.
 pub struct Runtime {
     supervisor: Supervisor,
-    rx: mpsc::Receiver<Event>,
+    merge: FrontierMerge,
     graph: Option<Graph>,
     ctrl_tx: mpsc::Sender<MutationRequest>,
     ctrl_rx: mpsc::Receiver<MutationRequest>,
@@ -88,11 +88,11 @@ impl Runtime {
     /// Spawn `services` and stand the graph up. Nothing flows until
     /// [`run_to_completion`](Self::run_to_completion) drives it.
     pub fn start(services: Vec<(String, Box<dyn Service>)>, graph: Graph) -> Self {
-        let (supervisor, rx) = Supervisor::start(services);
+        let (supervisor, lanes) = Supervisor::start(services);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
         Runtime {
             supervisor,
-            rx,
+            merge: FrontierMerge::new(lanes),
             graph: Some(graph),
             ctrl_tx,
             ctrl_rx,
@@ -152,33 +152,20 @@ impl Runtime {
     pub async fn run_to_completion(mut self) -> Vec<Event> {
         let mut log = Vec::new();
         loop {
-            // Mutations apply between batches — never mid-flight.
+            // Mutations apply between tiers — never mid-flight.
             self.apply_pending_mutations();
 
-            let mut batch = Vec::new();
-            while let Ok(ev) = self.rx.try_recv() {
-                batch.push(ev);
-            }
-            if batch.is_empty() {
-                if self.supervisor.all_finished() {
-                    // Final drain: a service may have pushed between the drain
-                    // above and its exit.
-                    while let Ok(ev) = self.rx.try_recv() {
-                        batch.push(ev);
-                    }
-                    if batch.is_empty() {
-                        break;
-                    }
-                } else {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                    continue;
+            // One timestamp tier per round — canonical rounds, canonical log.
+            let tier = self.merge.next_tier();
+            if tier.is_empty() {
+                if self.merge.drained() {
+                    break;
                 }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                continue;
             }
-            // Deterministic ordering inside the batch: by timestamp, stable —
-            // equal timestamps keep arrival order.
-            batch.sort_by_key(|e| e.ts);
-            log.extend(batch.iter().cloned());
-            log.extend(self.graph.as_mut().expect("graph present").run(batch));
+            log.extend(tier.iter().cloned());
+            log.extend(self.graph.as_mut().expect("graph present").run(tier));
         }
         self.supervisor.shutdown().await;
         log
@@ -289,8 +276,9 @@ mod tests {
         let mutator = rt.mutator();
         let done = tokio::spawn(rt.run_to_completion());
 
-        // Wave 1 flows through the original pipeline.
-        wait_until(&lines1, 2).await;
+        // Wave 1: tick@1 releases once tick@2 raises the lane watermark; tick@2
+        // itself is held at the frontier until the lane advances or finishes.
+        wait_until(&lines1, 1).await;
 
         // Mutate live: add sma2 (fed by external ticks) and its own sink.
         let sink2 = EventLogSink::new(&["sma2"], None);
@@ -317,15 +305,16 @@ mod tests {
         ];
         mutator.apply(cs, built).await.unwrap();
 
-        // Wave 2: both pipelines see it.
+        // Wave 2: tick@3 releases the held tick@2 (through the MUTATED graph —
+        // it had not been processed yet), and tick@3 drains at lane finish.
         gate.notify_one();
         let log = done.await.unwrap();
 
         assert_eq!(lines1.lock().unwrap().len(), 3, "old pipeline kept running");
         assert_eq!(
             lines2.lock().unwrap().as_slice(),
-            ["sma2 sma=300i 3"],
-            "the live-added pipeline processed the post-mutation wave"
+            ["sma2 sma=200i 2", "sma2 sma=300i 3"],
+            "the live-added pipeline processed everything not yet released"
         );
         assert_eq!(log.iter().filter(|e| e.measurement == "tick").count(), 3);
     }
@@ -338,8 +327,8 @@ mod tests {
 
         let gate = std::sync::Arc::new(tokio::sync::Notify::new());
         let src = Gated {
-            first: vec![tick(100, 1)],
-            second: vec![tick(200, 2)],
+            first: vec![tick(100, 1), tick(150, 2)],
+            second: vec![tick(200, 3)],
             gate: gate.clone(),
         };
         let sink = EventLogSink::new(&["sma"], None);
@@ -377,15 +366,73 @@ mod tests {
             "{err:?}"
         );
 
-        // The untouched pipeline still processes wave 2 (state intact).
+        // The untouched pipeline still processes everything (state intact).
         gate.notify_one();
         done.await.unwrap();
-        assert_eq!(lines.lock().unwrap().len(), 2, "old graph survived intact");
+        assert_eq!(lines.lock().unwrap().len(), 3, "old graph survived intact");
     }
 
-    /// Determinism, within the stage-B contract: ONE source, ts-ordered
-    /// recording → the same EventLog twice. (Multi-source determinism needs the
-    /// frontier merge — see the module docs.)
+    /// THE frontier-merge payoff: TWO concurrent sources with interleaved and
+    /// tying timestamps produce a bit-identical EventLog on every run — the
+    /// scheduler cannot influence order, because a tier releases only when no
+    /// lane can still produce it, and ties break by lane order.
+    #[tokio::test]
+    async fn two_sources_merge_deterministically() {
+        fn src_tick(src: &str, px: i64, ts: i64) -> Event {
+            Event::new("tick", ts)
+                .tag("src", src)
+                .field("px", Value::Int(px))
+        }
+        let a = vec![
+            src_tick("a", 1, 1),
+            src_tick("a", 3, 3),
+            src_tick("a", 5, 5),
+        ];
+        let b = vec![
+            src_tick("b", 2, 2),
+            src_tick("b", 3, 3),
+            src_tick("b", 4, 4),
+        ];
+
+        let mut logs = Vec::new();
+        for _ in 0..3 {
+            let sink = EventLogSink::new(&["tick"], None);
+            let lines = sink.lines();
+            let graph = GraphBuilder::new().node("log", sink).build().unwrap();
+            let rt = Runtime::start(
+                vec![
+                    (
+                        "a".into(),
+                        Box::new(ReplaySource::new(a.clone())) as Box<dyn Service>,
+                    ),
+                    (
+                        "b".into(),
+                        Box::new(ReplaySource::new(b.clone())) as Box<dyn Service>,
+                    ),
+                ],
+                graph,
+            );
+            let log = rt.run_to_completion().await;
+            // Global timestamp order, ties broken lane-a-first — always.
+            assert_eq!(
+                lines.lock().unwrap().as_slice(),
+                [
+                    "tick,src=a px=1i 1",
+                    "tick,src=b px=2i 2",
+                    "tick,src=a px=3i 3",
+                    "tick,src=b px=3i 3",
+                    "tick,src=b px=4i 4",
+                    "tick,src=a px=5i 5",
+                ]
+            );
+            logs.push(log);
+        }
+        assert_eq!(logs[0], logs[1], "run 1 == run 2");
+        assert_eq!(logs[1], logs[2], "run 2 == run 3");
+    }
+
+    /// Determinism for the single-source replay case still holds under the
+    /// frontier (it is now just the one-lane special case).
     #[tokio::test]
     async fn a_replayed_run_is_deterministic() {
         let events = vec![tick(100, 1), tick(200, 2), tick(300, 3), tick(400, 4)];

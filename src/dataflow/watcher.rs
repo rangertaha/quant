@@ -275,11 +275,12 @@ mod tests {
         );
         let done = tokio::spawn(rt.run_to_completion());
 
-        // Wave 1 flows through the original pipeline.
+        // Wave 1: tick@1 flows (tick@2 is held at the frontier until the lane
+        // advances or finishes).
         while std::fs::read_to_string(&log1)
             .map(|s| s.lines().count())
             .unwrap_or(0)
-            < 2
+            < 1
         {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -331,7 +332,7 @@ mod tests {
         );
         let two = std::fs::read_to_string(&log2).unwrap();
         assert_eq!(
-            two, "sma2 sma=300i 3\n",
+            two, "sma2 sma=200i 2\nsma2 sma=300i 3\n",
             "the database-defined pipeline processed the post-edit wave"
         );
         watcher.abort();
