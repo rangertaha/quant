@@ -31,6 +31,33 @@ fn tree_path() -> PathBuf {
 const POLL: Duration = Duration::from_millis(200);
 /// How often visible widgets are re-fetched.
 const REFRESH: Duration = Duration::from_secs(3);
+/// No successful fetch within this long → the truth is stale (server not
+/// responding). Safety truth going quiet must be visible.
+const STALE: Duration = Duration::from_secs(9);
+/// Startup grace before "no data yet" reads as unreachable rather than
+/// connecting.
+const GRACE: Duration = Duration::from_secs(4);
+/// Safety data is fetched ALWAYS, regardless of which widgets are placed
+/// (tiling.md §10 — safety visibility is not optional).
+const SAFETY_ROUTES: [&str; 2] = ["/account", "/brokers"];
+
+/// Server reachability, for the safety indicator.
+#[derive(Clone, Copy, PartialEq)]
+enum Reach {
+    Connecting,
+    Ok,
+    Stale,
+    Unreachable,
+}
+
+/// The minimum safety signal — derived from /account + /brokers, never
+/// optional, never pausable.
+struct Safety {
+    reach: Reach,
+    kill_ok: bool,
+    live: bool,
+    equity: String,
+}
 
 /// What a pending pick will do once a widget kind is chosen.
 #[derive(Clone, Copy)]
@@ -63,6 +90,9 @@ pub struct App {
     pub read_only: bool,
     /// The modal widget picker, when open.
     picker: Option<Picker>,
+    /// When the app started (staleness grace) and the last successful fetch.
+    started: Instant,
+    pub last_ok: Option<Instant>,
 }
 
 impl App {
@@ -79,6 +109,58 @@ impl App {
             quit: false,
             read_only: false,
             picker: None,
+            started: Instant::now(),
+            last_ok: None,
+        }
+    }
+
+    /// Derive the minimum safety signal from the snapshot + reachability.
+    fn safety(&self) -> Safety {
+        let acct = self.snapshot.get("/account");
+        let reach = match acct {
+            Some(_) => match self.last_ok {
+                Some(t) if t.elapsed() > STALE => Reach::Stale,
+                _ => Reach::Ok,
+            },
+            None => {
+                if self.started.elapsed() < GRACE {
+                    Reach::Connecting
+                } else {
+                    Reach::Unreachable
+                }
+            }
+        };
+        let (kill_ok, equity) = match acct {
+            Some(a) => (
+                !a.get("kill_switch")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                a.get("equity")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("—")
+                    .to_string(),
+            ),
+            None => (true, "—".to_string()),
+        };
+        let live = self
+            .snapshot
+            .get("/brokers")
+            .and_then(|v| v.get("brokers"))
+            .and_then(|v| v.as_array())
+            .map(|bs| {
+                bs.iter().any(|b| {
+                    b.get("connected")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        && !b.get("paper").and_then(|v| v.as_bool()).unwrap_or(true)
+                })
+            })
+            .unwrap_or(false);
+        Safety {
+            reach,
+            kill_ok,
+            live,
+            equity,
         }
     }
 
@@ -179,9 +261,16 @@ impl App {
         }
     }
 
-    /// The routes the visible widgets need this frame.
+    /// The routes to fetch: the visible widgets' needs PLUS the always-on
+    /// safety routes (safety data is never optional).
     pub fn data_needs(&self) -> Vec<String> {
-        visible_routes(&self.tree)
+        let mut routes = visible_routes(&self.tree);
+        for r in SAFETY_ROUTES {
+            if !routes.iter().any(|x| x == r) {
+                routes.push(r.to_string());
+            }
+        }
+        routes
     }
 
     /// Cycle the root Tabbed container's active tab (gt / gT).
@@ -198,12 +287,72 @@ impl App {
     }
 
     pub fn render(&self, f: &mut Frame) {
+        use ratatui::layout::Rect;
         f.render_widget(
             ratatui::widgets::Block::default().style(self.theme.base()),
             f.area(),
         );
-        let [body, bar] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+        let safety = self.safety();
+        let danger = !safety.kill_ok
+            || safety.live
+            || matches!(safety.reach, Reach::Unreachable | Reach::Stale);
+        let [top, banner, body, bar] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(u16::from(danger)),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .areas(f.area());
+
+        // --- top: permanent safety indicator (right edge) ---
+        let (ind_text, ind_sev) = match safety.reach {
+            Reach::Ok => (
+                format!(
+                    "{} · kill:{} · ${} ",
+                    if safety.live { "LIVE" } else { "PAPER" },
+                    if safety.kill_ok { "ok" } else { "TRIPPED" },
+                    safety.equity
+                ),
+                if safety.kill_ok && !safety.live {
+                    Severity::Ok
+                } else {
+                    Severity::Warn
+                },
+            ),
+            Reach::Stale => ("⚠ data stale ".to_string(), Severity::Error),
+            Reach::Unreachable => ("⚠ server unreachable ".to_string(), Severity::Error),
+            Reach::Connecting => ("connecting… ".to_string(), Severity::Info),
+        };
+        let iw = ind_text.chars().count() as u16;
+        if top.width > iw {
+            let right = Rect {
+                x: top.right() - iw,
+                y: top.y,
+                width: iw,
+                height: 1,
+            };
+            f.render_widget(
+                Paragraph::new(ind_text).style(self.theme.status(ind_sev)),
+                right,
+            );
+        }
+
+        // --- danger banner: forced, un-dismissable while the condition holds ---
+        if danger {
+            let reason = if !safety.kill_ok {
+                "KILL SWITCH TRIPPED"
+            } else if safety.live {
+                "LIVE BROKER ARMED"
+            } else if safety.reach == Reach::Unreachable {
+                "SERVER UNREACHABLE"
+            } else {
+                "DATA STALE — server not responding"
+            };
+            f.render_widget(
+                Paragraph::new(format!(" ⚠ {reason} ")).style(self.theme.status(Severity::Error)),
+                banner,
+            );
+        }
 
         render_tree(f, body, &self.tree, true, &self.theme, &self.snapshot);
 
@@ -315,9 +464,11 @@ fn event_loop(
             fetcher.request(&app.data_needs());
             last_refresh = Instant::now();
         }
-        // Fold any completed fetches — a change re-renders.
+        // Fold any completed fetches — a success proves reachability and
+        // re-renders.
         if fetcher.drain(&mut app.snapshot) {
             app.dirty = true;
+            app.last_ok = Some(Instant::now());
         }
         if event::poll(POLL).map_err(oops)? {
             match event::read().map_err(oops)? {
@@ -436,6 +587,57 @@ mod tests {
             kinds.contains(&"runs".to_string()),
             "placed runs: {kinds:?}"
         );
+    }
+
+    #[test]
+    fn safety_indicator_and_banner_reflect_account_state() {
+        let mut app = sample_app();
+        // No data yet → connecting (grace), no danger banner.
+        let f = frame(&app, 100, 16);
+        assert!(f.contains("connecting"), "{f}");
+
+        // Paper, kill ok → PAPER indicator, no banner.
+        app.snapshot.insert(
+            "/account",
+            serde_json::json!({"equity": "10412.50", "kill_switch": false}),
+        );
+        app.snapshot
+            .insert("/brokers", serde_json::json!({"brokers": []}));
+        let f = frame(&app, 100, 16);
+        assert!(f.contains("PAPER") && f.contains("kill:ok"), "{f}");
+        assert!(!f.contains("TRIPPED") && !f.contains("⚠"), "no banner: {f}");
+
+        // Kill tripped → forced red banner.
+        app.snapshot.insert(
+            "/account",
+            serde_json::json!({"equity": "10412.50", "kill_switch": true}),
+        );
+        let f = frame(&app, 100, 16);
+        assert!(f.contains("KILL SWITCH TRIPPED"), "danger banner: {f}");
+    }
+
+    #[test]
+    fn live_broker_forces_the_banner() {
+        let mut app = sample_app();
+        app.snapshot.insert(
+            "/account",
+            serde_json::json!({"equity": "1", "kill_switch": false}),
+        );
+        app.snapshot.insert(
+            "/brokers",
+            serde_json::json!({"brokers": [{"connected": true, "paper": false}]}),
+        );
+        let f = frame(&app, 100, 16);
+        assert!(f.contains("LIVE") && f.contains("LIVE BROKER ARMED"), "{f}");
+    }
+
+    #[test]
+    fn safety_routes_are_always_fetched() {
+        let app = sample_app(); // one bots widget
+        let needs = app.data_needs();
+        assert!(needs.contains(&"/account".to_string()));
+        assert!(needs.contains(&"/brokers".to_string()));
+        assert!(needs.contains(&"/bots".to_string()));
     }
 
     #[test]
