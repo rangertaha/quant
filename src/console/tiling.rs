@@ -3,17 +3,34 @@
 //! render); the async fetch layer and the live event loop wrap it in a later
 //! step. The current `quant console` is unchanged until the final cutover.
 
-use crossterm::event::KeyEvent;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use super::data::Client;
+use super::fetch::{visible_routes, Fetcher};
+use super::persist;
 use super::render::render_tree;
 use super::theme::{Severity, Theme};
 use super::tile::{Dir, SplitLayout, Tile, WidgetSpec};
 use super::trie::{Chord, Keymap, Pending, Resolve};
 use super::widget::Snapshot;
+use quant::core::Result;
+
+/// The layout file: `<config>/console/tree.json`.
+fn tree_path() -> PathBuf {
+    quant::paths::config_dir().join("console").join("tree.json")
+}
+
+/// How long the input poll waits before an idle tick.
+const POLL: Duration = Duration::from_millis(200);
+/// How often visible widgets are re-fetched.
+const REFRESH: Duration = Duration::from_secs(3);
 
 /// The console application state.
 pub struct App {
@@ -98,6 +115,11 @@ impl App {
         }
     }
 
+    /// The routes the visible widgets need this frame.
+    pub fn data_needs(&self) -> Vec<String> {
+        visible_routes(&self.tree)
+    }
+
     /// Cycle the root Tabbed container's active tab (gt / gT).
     fn cycle_root_tab(&mut self, delta: i32) {
         if let Tile::Split {
@@ -141,6 +163,66 @@ impl App {
                 Paragraph::new(format!(" {msg}")).style(self.theme.status(*sev)),
                 bar,
             );
+        }
+    }
+}
+
+/// Run the tiling console against the resolved server. Loads the saved layout
+/// (blank on first run), drives the event loop with the async fetch layer, and
+/// saves the layout on exit. NOT yet the live `Command::Console` entry — the
+/// cutover is the final stage.
+pub async fn run(url: Option<&str>) -> Result<()> {
+    let client = Client::resolve(url);
+    let path = tree_path();
+    let loaded = persist::load(&path);
+    let mut app = App::new(loaded.tree);
+    app.read_only = loaded.read_only;
+    if let Some(note) = loaded.note {
+        app.status = (note, Severity::Warn);
+    }
+    let mut fetcher = Fetcher::new(client);
+
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, &mut app, &mut fetcher);
+    ratatui::restore();
+
+    // Persist the layout on exit unless another console owns the file.
+    if !app.read_only {
+        let _ = persist::save(&path, &app.tree);
+    }
+    result
+}
+
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    fetcher: &mut Fetcher,
+) -> Result<()> {
+    let oops = crate::tui_plugin::oops;
+    let mut last_refresh = Instant::now() - REFRESH; // fetch immediately
+    loop {
+        if app.dirty {
+            terminal.draw(|f| app.render(f)).map_err(oops)?;
+            app.dirty = false;
+        }
+        // Schedule fetches for the visible widgets on the idle cadence.
+        if last_refresh.elapsed() >= REFRESH {
+            fetcher.request(&app.data_needs());
+            last_refresh = Instant::now();
+        }
+        // Fold any completed fetches — a change re-renders.
+        if fetcher.drain(&mut app.snapshot) {
+            app.dirty = true;
+        }
+        if event::poll(POLL).map_err(oops)? {
+            match event::read().map_err(oops)? {
+                Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k),
+                Event::Resize(..) => app.dirty = true,
+                _ => {}
+            }
+        }
+        if app.quit {
+            return Ok(());
         }
     }
 }

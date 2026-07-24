@@ -120,7 +120,9 @@ impl Client {
 
 /// A minimal authenticated client, resolved the standard way (`--url` →
 /// `QUANT_SERVER` → local session → default; bearer from `QUANT_TOKEN` or the
-/// session).
+/// session). Cheap to clone (reqwest's inner client is an `Arc`) so fetch
+/// tasks can each hold one.
+#[derive(Clone)]
 pub(crate) struct Client {
     http: reqwest::Client,
     base: String,
