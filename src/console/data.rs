@@ -94,4 +94,22 @@ impl Client {
             .await
             .map(|_| ())
     }
+
+    /// Create a record of `type_name` from a props object.
+    pub(crate) async fn create_record(&self, type_name: &str, props: &Value) -> Result<Value> {
+        self.send(
+            self.req(reqwest::Method::POST, &format!("/entity/of/{type_name}"))
+                .json(props),
+        )
+        .await
+    }
+
+    /// Update a record's props.
+    pub(crate) async fn update_record(&self, id: &str, props: &Value) -> Result<Value> {
+        self.send(
+            self.req(reqwest::Method::PUT, &format!("/entity/record/{id}"))
+                .json(props),
+        )
+        .await
+    }
 }

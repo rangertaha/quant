@@ -87,6 +87,146 @@ struct Picker {
     place: Place,
 }
 
+/// One editable field, its widget decided by the schema property type.
+enum FieldInput {
+    Text(String),
+    Bool(bool),
+    Choice { options: Vec<String>, sel: usize },
+}
+
+struct Field {
+    key: String,
+    label: String,
+    required: bool,
+    input: FieldInput,
+}
+
+/// A schema-generated create/edit form (modal, transient — never persisted).
+struct Form {
+    type_name: String,
+    /// None = create; Some = edit that record.
+    record_id: Option<String>,
+    fields: Vec<Field>,
+    /// 0..fields = a field; fields.len() = the Save action.
+    focus: usize,
+    error: Option<String>,
+}
+
+impl Form {
+    /// Build from the type's schema in the snapshot, seeding values from
+    /// `current` props when editing.
+    fn build(
+        snap: &Snapshot,
+        type_name: &str,
+        record_id: Option<String>,
+        current: &serde_json::Map<String, serde_json::Value>,
+    ) -> Form {
+        let props = snap
+            .get("/entity/types")
+            .and_then(|v| v.get("types"))
+            .and_then(|v| v.as_array())
+            .and_then(|ts| {
+                ts.iter()
+                    .find(|t| t.get("name").and_then(|n| n.as_str()) == Some(type_name))
+            })
+            .and_then(|t| t.get("properties"))
+            .and_then(|p| p.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let fields = props
+            .iter()
+            .map(|p| {
+                let key = p
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let label = p
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&key)
+                    .to_string();
+                let required = p.get("required").and_then(|v| v.as_bool()).unwrap_or(false);
+                let kind = p
+                    .get("type")
+                    .and_then(|t| t.get("kind"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Text");
+                let cur = current.get(&key);
+                let input = match kind {
+                    "Bool" => FieldInput::Bool(cur.and_then(|v| v.as_bool()).unwrap_or(false)),
+                    "Enum" => {
+                        let options: Vec<String> = p
+                            .get("type")
+                            .and_then(|t| t.get("options"))
+                            .and_then(|o| o.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let sel = cur
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| options.iter().position(|o| o == s))
+                            .unwrap_or(0);
+                        FieldInput::Choice { options, sel }
+                    }
+                    _ => FieldInput::Text(
+                        cur.map(|v| {
+                            v.as_str()
+                                .map(String::from)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .unwrap_or_default(),
+                    ),
+                };
+                Field {
+                    key,
+                    label,
+                    required,
+                    input,
+                }
+            })
+            .collect();
+        Form {
+            type_name: type_name.to_string(),
+            record_id,
+            fields,
+            focus: 0,
+            error: None,
+        }
+    }
+
+    /// Collect the fields into a props object, or an error message.
+    fn collect(&self) -> std::result::Result<serde_json::Value, String> {
+        let mut obj = serde_json::Map::new();
+        for f in &self.fields {
+            match &f.input {
+                FieldInput::Text(t) => {
+                    let t = t.trim();
+                    if t.is_empty() {
+                        if f.required {
+                            return Err(format!("'{}' is required", f.key));
+                        }
+                    } else {
+                        obj.insert(f.key.clone(), serde_json::Value::String(t.to_string()));
+                    }
+                }
+                FieldInput::Bool(b) => {
+                    obj.insert(f.key.clone(), serde_json::Value::Bool(*b));
+                }
+                FieldInput::Choice { options, sel } => {
+                    if let Some(o) = options.get(*sel) {
+                        obj.insert(f.key.clone(), serde_json::Value::String(o.clone()));
+                    }
+                }
+            }
+        }
+        Ok(serde_json::Value::Object(obj))
+    }
+}
+
 /// The console application state.
 pub struct App {
     pub tree: Tile,
@@ -103,6 +243,8 @@ pub struct App {
     pub read_only: bool,
     /// The modal widget picker, when open.
     picker: Option<Picker>,
+    /// The modal create/edit form, when open.
+    form: Option<Form>,
     /// Per-leaf widget instances (cursor state survives refresh).
     store: super::widget::Store,
     /// Effect requests a widget's `on_key` emitted, for the run loop to run.
@@ -126,6 +268,7 @@ impl App {
             quit: false,
             read_only: false,
             picker: None,
+            form: None,
             store: super::widget::Store::new(),
             effects: Vec::new(),
             started: Instant::now(),
@@ -229,6 +372,10 @@ impl App {
             self.help = false;
             return;
         }
+        if self.form.is_some() {
+            self.form_key(k.code);
+            return;
+        }
         if self.picker.is_some() {
             self.picker_key(k.code);
             return;
@@ -254,8 +401,108 @@ impl App {
             .get_mut(&id)
             .map(|w| w.on_key(chord, &self.snapshot));
         if let Some(super::widget::KeyOutcome::Effect(reqs)) = outcome {
-            self.effects.extend(reqs);
+            for req in reqs {
+                self.dispatch_request(req);
+            }
         }
+    }
+
+    /// Route a widget request: UI requests act now (open the form); I/O
+    /// requests (delete/save) queue for the run loop.
+    fn dispatch_request(&mut self, req: super::widget::Request) {
+        use super::widget::Request;
+        match req {
+            Request::New { type_name } => {
+                self.form = Some(Form::build(
+                    &self.snapshot,
+                    &type_name,
+                    None,
+                    &serde_json::Map::new(),
+                ));
+            }
+            Request::Edit { type_name, id } => {
+                let props = self
+                    .snapshot
+                    .get(&format!("/entity/of/{type_name}"))
+                    .and_then(|v| v.get("entities"))
+                    .and_then(|v| v.as_array())
+                    .and_then(|es| {
+                        es.iter()
+                            .find(|e| e.get("id").and_then(|i| i.as_str()) == Some(id.as_str()))
+                    })
+                    .and_then(|e| e.get("props"))
+                    .and_then(|p| p.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                self.form = Some(Form::build(&self.snapshot, &type_name, Some(id), &props));
+            }
+            other => self.effects.push(other),
+        }
+    }
+
+    /// Keys while the form is open: navigate fields, edit the focused one,
+    /// Enter on Save collects + submits, Esc cancels.
+    fn form_key(&mut self, code: crossterm::event::KeyCode) {
+        use crossterm::event::KeyCode;
+        let Some(form) = &mut self.form else { return };
+        let n = form.fields.len();
+        match code {
+            KeyCode::Esc => {
+                self.form = None;
+                return;
+            }
+            KeyCode::Up => form.focus = form.focus.saturating_sub(1),
+            KeyCode::Down | KeyCode::Tab => form.focus = (form.focus + 1).min(n),
+            KeyCode::Enter => {
+                if form.focus == n {
+                    // Save.
+                    match form.collect() {
+                        Ok(props) => {
+                            let req = super::widget::Request::Save {
+                                type_name: form.type_name.clone(),
+                                record_id: form.record_id.clone(),
+                                props,
+                            };
+                            self.form = None;
+                            self.effects.push(req);
+                        }
+                        Err(e) => form.error = Some(e),
+                    }
+                    return;
+                }
+                form.focus = (form.focus + 1).min(n);
+            }
+            _ => {
+                if let Some(field) = form.fields.get_mut(form.focus) {
+                    match &mut field.input {
+                        FieldInput::Text(t) => match code {
+                            KeyCode::Char(c) => t.push(c),
+                            KeyCode::Backspace => {
+                                t.pop();
+                            }
+                            _ => {}
+                        },
+                        FieldInput::Bool(b) => {
+                            if matches!(code, KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right) {
+                                *b = !*b;
+                            }
+                        }
+                        FieldInput::Choice { options, sel } => {
+                            if !options.is_empty() {
+                                match code {
+                                    KeyCode::Right => *sel = (*sel + 1) % options.len(),
+                                    KeyCode::Left => {
+                                        *sel = (*sel + options.len() - 1) % options.len()
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty = true;
     }
 
     /// Open the widget picker for a pending placement. Offers the built-in
@@ -463,6 +710,90 @@ impl App {
         if let Some(picker) = &self.picker {
             self.render_picker(f, picker);
         }
+        if let Some(form) = &self.form {
+            self.render_form(f, form);
+        }
+    }
+
+    fn render_form(&self, f: &mut Frame, form: &Form) {
+        use ratatui::layout::Rect;
+        use ratatui::text::Span;
+        use ratatui::widgets::{Block, BorderType, Borders, Clear};
+        let area = f.area();
+        let w = 48u16.min(area.width.saturating_sub(4));
+        let h = (form.fields.len() as u16 + 5).min(area.height.saturating_sub(2));
+        let rect = Rect {
+            x: (area.width.saturating_sub(w)) / 2,
+            y: (area.height.saturating_sub(h)) / 2,
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, rect);
+        let title = match &form.record_id {
+            Some(_) => format!(" edit {} ", form.type_name),
+            None => format!(" new {} ", form.type_name),
+        };
+        let block = Block::default()
+            .title(title)
+            .title_style(self.theme.title())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(self.theme.border(true))
+            .style(self.theme.panel());
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+
+        let mut lines: Vec<Line> = Vec::new();
+        for (i, field) in form.fields.iter().enumerate() {
+            let focused = i == form.focus;
+            let value = match &field.input {
+                FieldInput::Text(t) => {
+                    if focused {
+                        format!("{t}▏")
+                    } else {
+                        t.clone()
+                    }
+                }
+                FieldInput::Bool(b) => (if *b { "[x]" } else { "[ ]" }).to_string(),
+                FieldInput::Choice { options, sel } => {
+                    format!(
+                        "◂ {} ▸",
+                        options.get(*sel).map(String::as_str).unwrap_or("—")
+                    )
+                }
+            };
+            let req = if field.required { "*" } else { " " };
+            let style = if focused {
+                self.theme.focus()
+            } else {
+                ratatui::style::Style::default()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{req}{:<14} ", field.label), style),
+                Span::styled(value, style),
+            ]));
+        }
+        lines.push(Line::raw(""));
+        let save_focus = form.focus == form.fields.len();
+        lines.push(Line::styled(
+            if save_focus {
+                "[ Save ]  (Enter)"
+            } else {
+                "  Save    (↓ then Enter)"
+            },
+            if save_focus {
+                self.theme.focus()
+            } else {
+                self.theme.muted()
+            },
+        ));
+        if let Some(e) = &form.error {
+            lines.push(Line::styled(
+                format!("⚠ {e}"),
+                self.theme.status(Severity::Error),
+            ));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     fn render_picker(&self, f: &mut Frame, picker: &Picker) {
@@ -601,22 +932,47 @@ fn run_effect(
     use super::widget::Request;
     app.dirty = true;
     match req {
-        Request::Open(id) => {
-            app.status = (format!("opened {id}"), Severity::Info);
-        }
-        Request::Delete { id, .. } => {
-            let r = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(client.delete_record(&id))
-            });
-            match r {
-                Ok(()) => {
-                    app.status = (format!("deleted {id}"), Severity::Ok);
-                    *last_refresh = Instant::now() - REFRESH; // refetch now
+        // New/Edit open the form in the app; they never reach here.
+        Request::New { .. } | Request::Edit { .. } => {}
+        Request::Delete { id, .. } => match block_on(client.delete_record(&id)) {
+            Ok(()) => {
+                app.status = (format!("deleted {id}"), Severity::Ok);
+                *last_refresh = Instant::now() - REFRESH;
+            }
+            Err(e) => app.status = (e.to_string(), Severity::Error),
+        },
+        Request::Save {
+            type_name,
+            record_id,
+            props,
+        } => {
+            let result = match &record_id {
+                Some(id) => block_on(client.update_record(id, &props)),
+                None => block_on(client.create_record(&type_name, &props)),
+            };
+            match result {
+                Ok(_) => {
+                    app.status = (
+                        if record_id.is_some() {
+                            "saved"
+                        } else {
+                            "created"
+                        }
+                        .to_string(),
+                        Severity::Ok,
+                    );
+                    *last_refresh = Instant::now() - REFRESH;
                 }
                 Err(e) => app.status = (e.to_string(), Severity::Error),
             }
         }
     }
+}
+
+/// Run a future to completion on the current runtime without blocking it (the
+/// UI thread briefly parks; writes are infrequent).
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
 }
 
 #[cfg(test)]
@@ -767,6 +1123,98 @@ mod tests {
         );
         let f = frame(&app, 100, 16);
         assert!(f.contains("LIVE") && f.contains("LIVE BROKER ARMED"), "{f}");
+    }
+
+    fn schema_snapshot() -> serde_json::Value {
+        serde_json::json!({"types":[{
+            "name":"trader",
+            "properties":[
+                {"key":"name","label":"Name","type":{"kind":"Text"},"required":true},
+                {"key":"tier","label":"Tier","type":{"kind":"Enum","options":["gold","silver"]},"required":false},
+                {"key":"active","label":"Active","type":{"kind":"Bool"},"required":false}
+            ]
+        }]})
+    }
+
+    #[test]
+    fn form_builds_from_schema_and_collects_props() {
+        let mut snap = Snapshot::default();
+        snap.insert("/entity/types", schema_snapshot());
+        let cur = serde_json::Map::new();
+        let mut form = Form::build(&snap, "trader", None, &cur);
+        assert_eq!(form.fields.len(), 3);
+        assert!(matches!(form.fields[0].input, FieldInput::Text(_)));
+        assert!(matches!(form.fields[1].input, FieldInput::Choice { .. }));
+        assert!(matches!(form.fields[2].input, FieldInput::Bool(false)));
+        // required 'name' empty → collect errors
+        assert!(form.collect().is_err());
+        // fill it, pick tier=silver, toggle active
+        if let FieldInput::Text(t) = &mut form.fields[0].input {
+            *t = "Ada".into();
+        }
+        if let FieldInput::Choice { sel, .. } = &mut form.fields[1].input {
+            *sel = 1;
+        }
+        if let FieldInput::Bool(b) = &mut form.fields[2].input {
+            *b = true;
+        }
+        let props = form.collect().unwrap();
+        assert_eq!(props["name"], serde_json::json!("Ada"));
+        assert_eq!(props["tier"], serde_json::json!("silver"));
+        assert_eq!(props["active"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn edit_seeds_the_form_from_the_record() {
+        let mut snap = Snapshot::default();
+        snap.insert("/entity/types", schema_snapshot());
+        let mut cur = serde_json::Map::new();
+        cur.insert("name".into(), serde_json::json!("Grace"));
+        cur.insert("tier".into(), serde_json::json!("silver"));
+        let form = Form::build(&snap, "trader", Some("entity:g1".into()), &cur);
+        assert!(matches!(&form.fields[0].input, FieldInput::Text(t) if t == "Grace"));
+        assert!(matches!(
+            &form.fields[1].input,
+            FieldInput::Choice { sel: 1, .. }
+        ));
+        assert_eq!(form.record_id.as_deref(), Some("entity:g1"));
+    }
+
+    #[test]
+    fn records_widget_n_opens_the_create_form() {
+        let mut spec = WidgetSpec::new("records");
+        spec.config
+            .insert("type".into(), serde_json::json!("trader"));
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: Some("objects".into()),
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert("/entity/types", schema_snapshot());
+        // 'n' → records widget emits New → app opens the form.
+        app.handle_key(key(KeyCode::Char('n'), false));
+        assert!(app.form.is_some(), "the create form opened");
+        // type a name into the first field and save.
+        app.handle_key(key(KeyCode::Char('A'), false));
+        app.handle_key(key(KeyCode::Char('d'), false));
+        app.handle_key(key(KeyCode::Char('a'), false));
+        // jump to Save (3 fields → focus 3) and Enter.
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Down, false));
+        }
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.form.is_none(), "form closed on save");
+        let effects = app.take_effects();
+        assert!(
+            matches!(&effects[0],
+            super::widget::Request::Save { type_name, record_id: None, props }
+            if type_name == "trader" && props["name"] == serde_json::json!("Ada")),
+            "{effects:?}"
+        );
     }
 
     #[test]

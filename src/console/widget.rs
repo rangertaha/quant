@@ -96,13 +96,21 @@ impl Snapshot {
 }
 
 /// An effect a widget's `on_key` asks the runtime to perform (the widget never
-/// performs I/O itself). Grows as write flows land.
+/// performs I/O itself).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
-    /// A record was opened (id) — the app decides what to do (status, detail).
-    Open(String),
+    /// Open the create form for a new record of `type_name`.
+    New { type_name: String },
+    /// Open the edit form for an existing record.
+    Edit { type_name: String, id: String },
     /// Delete a record after the widget's own confirm.
     Delete { type_name: String, id: String },
+    /// Save the form's collected props (create if `record_id` is None).
+    Save {
+        type_name: String,
+        record_id: Option<String>,
+        props: Value,
+    },
 }
 
 /// The result of routing a key to the focused widget.
@@ -548,6 +556,13 @@ impl Widget for RecordsWidget {
             .collect()
     }
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        // 'n' (create) works even with no records.
+        if key.code == KeyCode::Char('n') {
+            self.delete_armed = false;
+            return KeyOutcome::Effect(vec![Request::New {
+                type_name: self.type_name.clone(),
+            }]);
+        }
         let recs = self.records(snap);
         if recs.is_empty() {
             self.delete_armed = false;
@@ -569,7 +584,13 @@ impl Widget for RecordsWidget {
                 self.sel = Some(recs[cur.saturating_sub(1)].0.clone());
                 KeyOutcome::Consumed
             }
-            KeyCode::Enter => KeyOutcome::Effect(vec![Request::Open(recs[cur].0.clone())]),
+            KeyCode::Enter | KeyCode::Char('e') => KeyOutcome::Effect(vec![Request::Edit {
+                type_name: self.type_name.clone(),
+                id: recs[cur].0.clone(),
+            }]),
+            KeyCode::Char('n') => KeyOutcome::Effect(vec![Request::New {
+                type_name: self.type_name.clone(),
+            }]),
             KeyCode::Char('d') => {
                 if armed {
                     armed = false;
@@ -736,7 +757,10 @@ mod tests {
                 },
                 &snap
             ),
-            KeyOutcome::Effect(vec![Request::Open("entity:g1".into())])
+            KeyOutcome::Effect(vec![Request::Edit {
+                type_name: "trader".into(),
+                id: "entity:g1".into()
+            }])
         );
     }
 
