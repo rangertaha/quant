@@ -28,6 +28,9 @@ pub mod persist;
 // Rendering the Tile tree (build stage 3b). Not yet wired to the app.
 #[allow(dead_code)]
 pub mod render;
+// The Widget trait + built-in widgets (build stage 3c). Not yet wired.
+#[allow(dead_code)]
+pub mod widget;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
