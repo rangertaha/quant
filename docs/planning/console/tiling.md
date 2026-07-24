@@ -166,17 +166,36 @@ focused child plus a one-line tab/title strip; leaves render their widget.
 Focused leaf = accent border. A Rect below a widget's `min_w`/`min_h`
 renders a one-line "too small" cell rather than corrupting a table.
 
-## 6. Persistence — local JSON file
+## 6. The console is self-contained — local config + scripts
 
-The whole tree saves to the local user config folder (platform-aware via
-`directories`): `~/.config/quant/console/tree.json`. Written atomically
-(temp + rename, **unique temp name per process** so two instances can't
-tear each other's writes) on every layout mutation. Widget CONTENT edits
-still go through the GraphOp funnel to the server; only spatial layout is
-local. Theme and keybindings are separate files (§9a) — a one-line note on
-why layout is local but theme could be shared: layout is inherently
-per-screen (a 4K desktop vs. an 80×24 SSH session want different trees),
-so it is deliberately not shared even though theme is.
+The console loads everything about *itself* from its own local config
+folder (platform-aware via `directories`); it reaches the server only for
+DATA (entities, trading state), never for its own configuration. No
+server round-trip to start, no store write-permission to be reconfigured,
+no migration when the store schema changes.
+
+```
+~/.config/quant/console/
+  keybindings.json   sequence-trie bindings (i3-style); user > script > default
+  theme.json         palette tokens
+  tree.json          the layout tree (below)
+  state.json         active-tab hint (advisory, §2)
+  tree.lock          single-instance lock (below)
+  widgets/*.rhai     console widget scripts (§9)
+  widgets.trust      trusted-script + default-key-shadow approvals (§9)
+```
+
+This SUPERSEDES the earlier "theme/keybindings as DB records" notes — all
+console config is local now, because config is how the UI looks and behaves
+on THIS screen: inherently per-user, per-machine (a 4K desktop and an 80×24
+SSH session want different bindings, themes, layouts). The current code's DB
+`theme_overrides`/`keybinding_overrides` become a one-time import-to-file on
+first run; thereafter the files govern.
+
+The tree saves to `tree.json`, written atomically (temp + rename, **unique
+temp name per process** so two instances can't tear each other's writes) on
+every layout mutation. Widget CONTENT edits still go through the GraphOp
+funnel to the server — only the console's own config is local.
 
 ### Single-instance discipline (fixes 3.1)
 
@@ -267,7 +286,7 @@ fn on_key(key, ctx, cfg)  // optional; returns nav / request enums
 ```
 
 Registrations (neovim-style API, all subordinate to the user's keybinding
-file per §9a): `ctx.command(name, …)`, `ctx.keymap(mode, keys, action)`,
+file per §6): `ctx.command(name, …)`, `ctx.keymap(mode, keys, action)`,
 `ctx.tile(cmd)` / `ctx.focus(target)`, `ctx.submit(entity_op)`.
 
 ### Sandbox (fixes 4.1, 4.2, 4.3, 4.4)

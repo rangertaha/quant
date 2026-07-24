@@ -15,8 +15,9 @@ by the server's entity API. It boots to a blank tab bar; the operator builds
 their own workspace by placing widgets (`Ctrl-w n`) into a tree of splits and
 named tabs; the layout persists as a local JSON file. Widgets are built-in
 (bots, brokers, flow, runs, alerts, records-of-a-type, detail, truth) or
-`.rhai` scripts. Meaning (schema, theme, data) lives in the server; spatial
-arrangement lives on the local machine.
+`.rhai` scripts. Trading DATA (entities, schema, state) lives in the server; the console's
+own config (layout, theme, keybindings, widget scripts) is local — the
+console is self-contained (tiling.md §6).
 
 ## 2. Already built (shipped, green)
 
@@ -36,7 +37,7 @@ The current `src/console/` — the base to evolve, not discard:
 | Layout | one `Tile` tree; root `Tabbed`; blank start; root exempt from flatten (tiling.md §1,§3) |
 | Focus | per-container pointer-path markers, re-derived after normalize (§2) |
 | Keys | vim sequence trie; `Ctrl-w` window layer; digits = counts; tabs via `gt`/`:tab`; insert/normal boundary (§4) |
-| Keybindings | local config file; precedence **user > script > defaults** (§4, §9a) |
+| Console config | keybindings, theme, layout, widget scripts all LOCAL in `~/.config/quant/console/`; console is self-contained, server is data-only (§6) |
 | Persistence | local JSON (`tree.json`), single-instance lock, preserve-unknown, versioned, `.bad-<n>` (§6) |
 | Widgets | built-in + records-of-type + `.rhai` scripts; forms are transient, unsaved-to-disk tiles (§8) |
 | Scripting | 5 capabilities, all through TEA requests; trust gate; on_key-only mutation (§9) |
