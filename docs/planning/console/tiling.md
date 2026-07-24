@@ -71,8 +71,26 @@ enum TileCmd {
 }
 ```
 
-Dispatch: key → `Keymap` (mod layer, `keybinding`-overridable) →
-`TileCmd` → `apply(tree, cmd) -> tree` (pure) → normalize → persist.
+**Keys: neovim window grammar, not an i3 mod key** (decided 2026-07-27 —
+terminals eat Alt combos; `Ctrl-w` passes cleanly and is trader-adjacent
+muscle memory). `Ctrl-w` enters a pending state (shown in the status row,
+vim-style); the next key completes the command:
+
+```
+Ctrl-w h/j/k/l    Focus(dir)            Ctrl-w s / v     Split(Rows/Cols)
+Ctrl-w H/J/K/L    Move(dir)             Ctrl-w q         Close
+Ctrl-w + / -      Resize(±50 ppt)       Ctrl-w n         Add → widget picker
+Ctrl-w < / >      Resize width          Ctrl-w =         equalize weights
+Ctrl-w t / T      Layout(Tabbed/Stacked)  [count]Ctrl-w+  vim counts scale resize
+Esc               cancels pending
+```
+
+Inside the focused widget, plain vim keys keep their meaning (j/k cursor,
+/ filter, Enter open) — exactly vim's buffer-vs-window split. Everything
+above is `keybinding`-record overridable (mode: "tile").
+
+Dispatch: key → pending `Ctrl-w` state → `TileCmd` →
+`apply(tree, cmd) -> tree` (pure) → normalize → persist.
 `Move` semantics copied from i3: same-orientation parent ⇒ swap with the
 directional sibling; orientation boundary ⇒ pop out of / push into the
 neighboring container at the split point.
