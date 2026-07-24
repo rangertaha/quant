@@ -239,18 +239,19 @@ impl Node for ThresholdStrategy {
 
 // -- RiskGate -----------------------------------------------------------------
 
-/// The stage-C risk node — **the only minter of `approved_order`**.
+/// The risk node — **the only minter of `approved_order`**.
 ///
 /// Consumes `target` Events and converts each into an order as a **delta from
-/// the position it tracks**, after the checks: kill switch (drops everything),
-/// fraction clamp (a runaway strategy cannot ask for more than `max_frac`), and
-/// a deadband (tiny drifts don't churn). Quantities and prices are scaled
-/// integers; sizing math runs in i128 so it cannot overflow.
+/// what it holds plus what is in flight**, after the checks: kill switch (drops
+/// everything), fraction clamp (a runaway strategy cannot ask for more than
+/// `max_frac`), and a deadband (tiny drifts don't churn). Quantities and prices
+/// are scaled integers; sizing math runs in i128 so it cannot overflow.
 ///
-/// **Paper-mode position (documented shortcut):** the gate assumes every
-/// approved order fills, and advances its own position accordingly. Real fill
-/// feedback (broker → fill → position) arrives with the egress stage and the
-/// re-entry design; nothing here reaches a venue.
+/// **Position comes from fills, not assumptions.** The gate also consumes
+/// `fill` Events (re-entered by the runtime after the broker node emits them):
+/// a fill moves qty from `outstanding` (in flight) into `position`. Sizing uses
+/// `position + outstanding`, so a second target arriving before the fill cannot
+/// double-order the same exposure.
 pub struct RiskGate {
     /// Account equity in base units (scaled 1e6).
     equity: i64,
@@ -260,8 +261,10 @@ pub struct RiskGate {
     deadband: i64,
     /// When set, every target is refused.
     kill_switch: bool,
-    /// Tracked position qty, scaled 1e6 (paper-mode: assumes fills).
+    /// Filled position qty, scaled 1e6 — advanced only by `fill` Events.
     position: i64,
+    /// Approved-but-not-yet-filled qty, scaled 1e6.
+    outstanding: i64,
 }
 
 impl RiskGate {
@@ -272,16 +275,28 @@ impl RiskGate {
             deadband: deadband.max(0),
             kill_switch,
             position: 0,
+            outstanding: 0,
         }
     }
 }
 
 impl Node for RiskGate {
     fn ports(&self) -> Ports {
-        Ports::new(&["target"], &["approved_order"])
+        Ports::new(&["target", "fill"], &["approved_order"])
     }
 
     fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+        if ev.measurement == "fill" {
+            // A fill converts in-flight exposure into held position.
+            let Some(qty) = ev.get_int("qty") else {
+                tracing::warn!("RISK.BAD_FILL: no qty");
+                return;
+            };
+            self.position += qty;
+            self.outstanding -= qty;
+            return;
+        }
+
         if self.kill_switch {
             tracing::warn!("RISK.KILL_SWITCH: target refused");
             return;
@@ -297,8 +312,9 @@ impl Node for RiskGate {
         let frac = frac.clamp(-self.max_frac, self.max_frac) as i128;
 
         // desired qty = equity × frac / px  (all scaled 1e6; i128 throughout).
+        // Sized against held + in-flight, so orders never stack.
         let desired = (self.equity as i128) * frac / (px as i128);
-        let delta = desired - self.position as i128;
+        let delta = desired - (self.position as i128 + self.outstanding as i128);
         if delta.abs() <= self.deadband as i128 {
             return; // inside the deadband — not worth an order
         }
@@ -309,8 +325,34 @@ impl Node for RiskGate {
             .field("px", Value::Int(px));
         order.tags = ev.tags.clone();
         out.push(order);
-        // Paper-mode: assume the fill.
-        self.position += delta;
+        self.outstanding += delta;
+    }
+}
+
+// -- PaperBroker --------------------------------------------------------------
+
+/// The paper broker node: consumes `approved_order`, emits `fill` at the order
+/// price — **zero money, deterministic**. This is the egress stage's dry-run
+/// stand-in; a real venue broker will be a *service* with the same Ports, still
+/// gated. A broker node should have NO outgoing edges — its fills reach
+/// consumers via the runtime's re-entry (external delivery by Ports), which is
+/// how the loop closes without a graph cycle.
+pub struct PaperBroker;
+
+impl Node for PaperBroker {
+    fn ports(&self) -> Ports {
+        Ports::new(&["approved_order"], &["fill"])
+    }
+
+    fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+        let (Some(qty), Some(px)) = (ev.get_int("qty"), ev.get_int("px")) else {
+            return;
+        };
+        let mut fill = Event::new("fill", ev.ts)
+            .field("qty", Value::Int(qty))
+            .field("px", Value::Int(px));
+        fill.tags = ev.tags.clone();
+        out.push(fill);
     }
 }
 
@@ -572,6 +614,45 @@ mod tests {
         // Flat: the exit is the mirror of the position.
         r.handle(&target(0, 500_000, 3), &mut out);
         assert_eq!(out[1].get_int("qty"), Some(-2_000_000_000), "full exit");
+    }
+
+    /// In-flight exposure never double-orders: a second target BEFORE the fill
+    /// sizes against outstanding; the fill then moves it into position.
+    #[test]
+    fn the_risk_gate_tracks_outstanding_until_the_fill_arrives() {
+        let mut r = RiskGate::new(1_000_000_000, FRAC_ONE, 0, false);
+        let mut out = Vec::new();
+
+        r.handle(&target(FRAC_ONE, 500_000, 1), &mut out);
+        assert_eq!(out.len(), 1, "entry ordered");
+        // Same target again, fill still in flight — nothing new to order.
+        r.handle(&target(FRAC_ONE, 500_000, 2), &mut out);
+        assert_eq!(out.len(), 1, "no double order while in flight");
+
+        // The fill arrives (as the runtime would re-enter it).
+        let fill = Event::new("fill", 3)
+            .field("qty", Value::Int(2_000_000_000))
+            .field("px", Value::Int(500_000));
+        r.handle(&fill, &mut out);
+        assert_eq!(out.len(), 1, "a fill produces no order");
+
+        // Position is now real; going flat mirrors it exactly.
+        r.handle(&target(0, 500_000, 4), &mut out);
+        assert_eq!(out[1].get_int("qty"), Some(-2_000_000_000), "exact exit");
+    }
+
+    #[test]
+    fn the_paper_broker_fills_at_the_order_price() {
+        let mut b = PaperBroker;
+        let mut out = Vec::new();
+        let order = Event::new("approved_order", 7)
+            .field("qty", Value::Int(1_000_000))
+            .field("px", Value::Int(300_000));
+        b.handle(&order, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].measurement, "fill");
+        assert_eq!(out[0].get_int("qty"), Some(1_000_000));
+        assert_eq!(out[0].get_int("px"), Some(300_000), "filled at order px");
     }
 
     #[test]

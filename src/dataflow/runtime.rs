@@ -75,6 +75,10 @@ impl Mutator {
     }
 }
 
+/// A re-entry cascade longer than this within one tier is a wiring bug (an
+/// echo loop), not a workload — the pending events are dropped with a warning.
+const REENTRY_CASCADE_CAP: u32 = 16;
+
 /// A running slice: services + graph, driven until the sources finish.
 pub struct Runtime {
     supervisor: Supervisor,
@@ -82,11 +86,21 @@ pub struct Runtime {
     graph: Option<Graph>,
     ctrl_tx: mpsc::Sender<MutationRequest>,
     ctrl_rx: mpsc::Receiver<MutationRequest>,
+    /// Measurements that RE-ENTER the stream: emitted Events of these Types are
+    /// fed back as external inputs on the next round. This is how the loop
+    /// closes without a graph cycle — a broker emits `fill`, the fill re-enters,
+    /// and the risk gate (whose Ports accept `fill`) receives it. A re-entry
+    /// consumer should be reached by Ports, NOT also by an edge from the
+    /// emitter, or it would receive the event twice.
+    reentry: Vec<String>,
+    pending: Vec<Event>,
+    cascade: u32,
 }
 
 impl Runtime {
     /// Spawn `services` and stand the graph up. Nothing flows until
-    /// [`run_to_completion`](Self::run_to_completion) drives it.
+    /// [`run_to_completion`](Self::run_to_completion) drives it. `fill` re-enters
+    /// by default — see [`with_reentry`](Self::with_reentry).
     pub fn start(services: Vec<(String, Box<dyn Service>)>, graph: Graph) -> Self {
         let (supervisor, lanes) = Supervisor::start(services);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
@@ -96,7 +110,16 @@ impl Runtime {
             graph: Some(graph),
             ctrl_tx,
             ctrl_rx,
+            reentry: vec!["fill".to_string()],
+            pending: Vec::new(),
+            cascade: 0,
         }
+    }
+
+    /// Replace the set of re-entering measurements.
+    pub fn with_reentry(mut self, types: &[&str]) -> Self {
+        self.reentry = types.iter().map(|s| s.to_string()).collect();
+        self
     }
 
     /// A handle for mutating the live DAG while it runs.
@@ -152,20 +175,47 @@ impl Runtime {
     pub async fn run_to_completion(mut self) -> Vec<Event> {
         let mut log = Vec::new();
         loop {
-            // Mutations apply between tiers — never mid-flight.
+            // Mutations apply between rounds — never mid-flight.
             self.apply_pending_mutations();
 
-            // One timestamp tier per round — canonical rounds, canonical log.
-            let tier = self.merge.next_tier();
-            if tier.is_empty() {
-                if self.merge.drained() {
-                    break;
+            // Re-entered events (fills) run BEFORE the next frontier tier, so
+            // feedback lands before new market data. They were already logged
+            // when emitted — only fresh tier inputs are logged below.
+            let (round, is_reentry) = if !self.pending.is_empty() {
+                if self.cascade >= REENTRY_CASCADE_CAP {
+                    tracing::warn!(
+                        dropped = self.pending.len(),
+                        "RUNTIME.REENTRY_STORM: echo loop — pending re-entries dropped"
+                    );
+                    self.pending.clear();
+                    continue;
                 }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                continue;
+                self.cascade += 1;
+                (std::mem::take(&mut self.pending), true)
+            } else {
+                // One timestamp tier per round — canonical rounds, canonical log.
+                let tier = self.merge.next_tier();
+                if tier.is_empty() {
+                    if self.merge.drained() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    continue;
+                }
+                self.cascade = 0;
+                (tier, false)
+            };
+
+            if !is_reentry {
+                log.extend(round.iter().cloned());
             }
-            log.extend(tier.iter().cloned());
-            log.extend(self.graph.as_mut().expect("graph present").run(tier));
+            let emitted = self.graph.as_mut().expect("graph present").run(round);
+            for ev in &emitted {
+                if self.reentry.contains(&ev.measurement) {
+                    self.pending.push(ev.clone());
+                }
+            }
+            log.extend(emitted);
         }
         self.supervisor.shutdown().await;
         log
@@ -430,6 +480,98 @@ mod tests {
                 .filter(|e| e.measurement == "approved_order")
                 .count(),
             3
+        );
+    }
+
+    /// STAGE D, the loop closed with zero money: ticks → strategy → risk →
+    /// paper broker → fills RE-ENTER → the gate's position comes from real
+    /// fills, not assumptions. The broker has no outgoing edges — its fills
+    /// reach the gate purely by re-entry + Ports.
+    #[tokio::test]
+    async fn fills_re_enter_and_drive_the_gates_position() {
+        use crate::dataflow::builtin::{PaperBroker, RiskGate, ThresholdStrategy, FRAC_ONE};
+
+        let ticks = vec![
+            tick(300_000, 1), // cheap: enter
+            tick(700_000, 2), // expensive: exit
+            tick(250_000, 3), // cheap again: re-enter
+        ];
+        let sink = EventLogSink::new(&["approved_order"], None);
+        let lines = sink.lines();
+        let graph = GraphBuilder::new()
+            .node(
+                "strategy",
+                ThresholdStrategy::new("tick", "px", 400_000, 600_000),
+            )
+            .node("risk", RiskGate::new(1_000_000_000, FRAC_ONE, 0, false))
+            .node("broker", PaperBroker)
+            .node("log", sink)
+            .edge("strategy", "risk")
+            .edge("risk", "broker")
+            .edge("risk", "log")
+            .build()
+            .unwrap();
+
+        let rt = Runtime::start(
+            vec![(
+                "replay".into(),
+                Box::new(ReplaySource::new(ticks)) as Box<dyn Service>,
+            )],
+            graph,
+        );
+        let log = rt.run_to_completion().await;
+
+        // Positions came from FILLS: exit mirrors the filled entry exactly,
+        // and the re-entry is sized from a genuinely flat book.
+        assert_eq!(
+            lines.lock().unwrap().as_slice(),
+            [
+                "approved_order px=300000i,qty=3333333333i 1",
+                "approved_order px=700000i,qty=-3333333333i 2",
+                "approved_order px=250000i,qty=4000000000i 3",
+            ]
+        );
+        // Every order produced exactly one fill, all in the EventLog.
+        assert_eq!(log.iter().filter(|e| e.measurement == "fill").count(), 3);
+        let fill_qtys: Vec<i64> = log
+            .iter()
+            .filter(|e| e.measurement == "fill")
+            .filter_map(|e| e.get_int("qty"))
+            .collect();
+        assert_eq!(
+            fill_qtys,
+            vec![3_333_333_333, -3_333_333_333, 4_000_000_000]
+        );
+    }
+
+    /// A mis-wired echo loop (fill → fill) is contained by the cascade cap —
+    /// the runtime terminates instead of spinning forever.
+    #[tokio::test]
+    async fn a_reentry_echo_storm_is_contained() {
+        struct Echo;
+        impl crate::dataflow::node::Node for Echo {
+            fn ports(&self) -> crate::dataflow::node::Ports {
+                crate::dataflow::node::Ports::new(&["fill"], &["fill"])
+            }
+            fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+                out.push(ev.clone());
+            }
+        }
+        let graph = GraphBuilder::new().node("echo", Echo).build().unwrap();
+        let seed = Event::new("fill", 1).field("qty", Value::Int(1));
+        let rt = Runtime::start(
+            vec![(
+                "replay".into(),
+                Box::new(ReplaySource::new(vec![seed])) as Box<dyn Service>,
+            )],
+            graph,
+        );
+        // The proof is termination; the cap bounds the echoes.
+        let log = rt.run_to_completion().await;
+        let fills = log.iter().filter(|e| e.measurement == "fill").count();
+        assert!(
+            fills <= 2 + REENTRY_CASCADE_CAP as usize,
+            "echoes bounded by the cascade cap (got {fills})"
         );
     }
 

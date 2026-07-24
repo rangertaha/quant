@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use crate::dataflow::builtin::{
-    EventLogSink, ReplaySource, RiskGate, ScriptNode, Sma, ThresholdStrategy, FRAC_ONE,
+    EventLogSink, PaperBroker, ReplaySource, RiskGate, ScriptNode, Sma, ThresholdStrategy, FRAC_ONE,
 };
 use crate::dataflow::node::Node;
 use crate::dataflow::service::Service;
@@ -19,9 +19,11 @@ use crate::store::entity::Entity;
 /// Types only trusted, compiled nodes may mint. `approved_order` is the money
 /// Type — only the risk gate emits it, which is what makes "a strategy cannot
 /// reach a broker" a structural guarantee. `target` is reserved too: only a
-/// strategy node decides. A config-defined script declaring either as an output
-/// is refused at build time, so the rule cannot be configured away.
-pub const RESERVED_OUTPUT_TYPES: &[&str] = &["approved_order", "target"];
+/// strategy node decides. And `fill` — a forged fill would corrupt every
+/// position downstream; only a broker node reports executions. A config-defined
+/// script declaring any of these as an output is refused at build time, so the
+/// rule cannot be configured away.
+pub const RESERVED_OUTPUT_TYPES: &[&str] = &["approved_order", "target", "fill"];
 
 /// Why a config record would not become a plugin instance.
 #[derive(Debug, thiserror::Error)]
@@ -139,6 +141,8 @@ impl Registry {
                 .unwrap_or(false);
             Ok(Box::new(RiskGate::new(equity, max_frac, deadband, kill)))
         });
+
+        r.register_node("paper_broker", |_ent| Ok(Box::new(PaperBroker)));
 
         r.register_node("rhai_node", |ent| {
             let path = text(ent, "path").ok_or_else(|| bad(ent, "missing 'path'"))?;
