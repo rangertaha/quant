@@ -652,6 +652,21 @@ impl App {
         }
     }
 
+    /// Mirror the focused widget's selected record into the snapshot as
+    /// `/console/selection`, so a Detail pane can follow it (in-instance
+    /// master-detail). Widgets without a selection leave the last one in place.
+    fn update_selection(&mut self) {
+        let sel = self
+            .tree
+            .focused_leaf()
+            .map(Tile::id)
+            .and_then(|id| self.store.get(&id))
+            .and_then(|w| w.selection(&self.snapshot));
+        if let Some(v) = sel {
+            self.snapshot.insert("/console/selection", v);
+        }
+    }
+
     /// Effect requests to run since the last check (the run loop drains these).
     pub fn take_effects(&mut self) -> Vec<super::widget::Request> {
         std::mem::take(&mut self.effects)
@@ -1844,6 +1859,7 @@ fn event_loop(
         if app.dirty {
             app.refresh_form_refs(); // fill reference pickers from fresh data
             app.sync_store(); // widget instances mirror the tree before drawing
+            app.update_selection(); // publish the focused record for Detail panes
             terminal.draw(|f| app.render(f)).map_err(oops)?;
             app.dirty = false;
         }
@@ -3080,6 +3096,53 @@ mod tests {
             app.alert_log
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detail_widget_follows_the_focused_selection() {
+        // A table (focused) + a detail pane; the detail follows the table's row.
+        let tid = Tile::leaf("x").id();
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![
+                    Tile::Leaf {
+                        id: tid,
+                        name: None,
+                        widget: spec_from_pick("table:trader"),
+                    },
+                    Tile::leaf("detail"),
+                ],
+            )],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[
+                {"id":"entity:a1","props":{"name":"Ada","desk":"eq"}},
+                {"id":"entity:g1","props":{"name":"Grace","desk":"fx"}}
+            ]}),
+        );
+        let _ = frame(&mut app, 100, 14); // sync_store + on_area
+        app.update_selection();
+        // The table's cursor starts on the first record → detail shows Ada.
+        let sel = app.snapshot.get("/console/selection").cloned().unwrap();
+        assert_eq!(sel["id"], "entity:a1");
+        assert_eq!(sel["props"]["name"], "Ada");
+        // The Detail widget renders those props.
+        let mut d = super::widget::build("detail", &Default::default()).unwrap();
+        d.on_area(60, 10);
+        let rows = d.view(&app.snapshot);
+        assert!(rows.iter().any(|r| r.cells.iter().any(|c| c.text == "Ada")));
+        // Move the table cursor (j) → the detail follows to Grace.
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.sync_store();
+        app.update_selection();
+        assert_eq!(
+            app.snapshot.get("/console/selection").unwrap()["id"],
+            "entity:g1"
+        );
     }
 
     #[test]

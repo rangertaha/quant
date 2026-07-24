@@ -231,6 +231,34 @@ pub trait Widget {
     fn on_scroll(&mut self, _up: bool, _snap: &Snapshot) -> KeyOutcome {
         KeyOutcome::Ignored
     }
+    /// The record this widget currently has selected, as `{type, id, props}`,
+    /// for a Detail pane to follow. Default: none. Records/table widgets report
+    /// their cursor row.
+    fn selection(&self, _snap: &Snapshot) -> Option<Value> {
+        None
+    }
+}
+
+/// The `{type, id, props}` of the entity `key` in the fetched list at `route`,
+/// for a widget's `selection`.
+pub(crate) fn entity_selection(
+    snap: &Snapshot,
+    route: &str,
+    type_name: &str,
+    key: &str,
+) -> Option<Value> {
+    let props = snap
+        .get(route)
+        .and_then(|v| v.get("entities"))
+        .and_then(|v| v.as_array())
+        .and_then(|es| {
+            es.iter()
+                .find(|e| e.get("id").and_then(|i| i.as_str()) == Some(key))
+        })
+        .and_then(|e| e.get("props"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    Some(serde_json::json!({ "type": type_name, "id": key, "props": props }))
 }
 
 /// The system trading mode from the broker state: `Live` if any connected
@@ -985,6 +1013,53 @@ impl Widget for NoticesWidget {
     }
 }
 
+/// A read-only detail of the record selected in another widget of the same
+/// console. Reads the app-maintained `/console/selection` (`{type, id, props}`)
+/// and shows its properties as a key/value table — the master-detail pane.
+pub struct DetailWidget;
+
+impl Widget for DetailWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta {
+            min_w: 16,
+            min_h: 2,
+        }
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        // Local, app-maintained selection — nothing to fetch.
+        Vec::new()
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let Some(sel) = snap.get("/console/selection") else {
+            return vec![Row {
+                key: "empty".into(),
+                cells: vec![Cell::text("no selection").toned(Tone::Muted)],
+            }];
+        };
+        let type_name = sel.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = sel.get("id").and_then(Value::as_str).unwrap_or("");
+        let mut rows = vec![Row {
+            key: "__hdr__".into(),
+            cells: vec![
+                Cell::text(type_name).toned(Tone::Muted),
+                Cell::text(id).toned(Tone::Muted),
+            ],
+        }];
+        if let Some(props) = sel.get("props").and_then(Value::as_object) {
+            for (k, v) in props {
+                rows.push(Row {
+                    key: k.clone(),
+                    cells: vec![
+                        Cell::text(k.clone()).toned(Tone::Muted),
+                        Cell::text(prop_str(Some(v))),
+                    ],
+                });
+            }
+        }
+        rows
+    }
+}
+
 /// The display label for an entity: its first string prop, else its id tail.
 pub(crate) fn entity_label(e: &Value) -> String {
     if let Some(props) = e.get("props").and_then(Value::as_object) {
@@ -1154,6 +1229,11 @@ impl Widget for RecordsWidget {
     }
     fn attach_scripts(&mut self, registry: &super::script::Registry) {
         attach_grid(&mut self.grid, registry);
+    }
+    fn selection(&self, snap: &Snapshot) -> Option<Value> {
+        let (c, r) = self.data(snap);
+        let key = self.grid.selected_key(&c, &r)?;
+        entity_selection(snap, &self.route(), &self.type_name, &key)
     }
 }
 
@@ -1401,6 +1481,11 @@ impl Widget for TableWidget {
     fn attach_scripts(&mut self, registry: &super::script::Registry) {
         attach_grid(&mut self.grid, registry);
     }
+    fn selection(&self, snap: &Snapshot) -> Option<Value> {
+        let (c, r) = self.data(snap);
+        let key = self.grid.selected_key(&c, &r)?;
+        entity_selection(snap, &self.route(), &self.type_name, &key)
+    }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
     }
@@ -1453,6 +1538,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         "records" => Some(Box::new(RecordsWidget::new(config))),
         "table" => Some(Box::new(TableWidget::new(config))),
         "notices" => Some(Box::new(NoticesWidget::new(config))),
+        "detail" => Some(Box::new(DetailWidget)),
         "plugins" => Some(Box::new(PluginsWidget::new())),
         "empty" => Some(Box::new(EmptyWidget)),
         _ => None,
@@ -1462,7 +1548,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
 /// The built-in widget kinds, for the `Ctrl-w n` picker.
 pub fn catalog() -> &'static [&'static str] {
     &[
-        "account", "bots", "brokers", "flow", "runs", "alerts", "notices", "plugins",
+        "account", "bots", "brokers", "flow", "runs", "alerts", "notices", "detail", "plugins",
     ]
 }
 
@@ -1684,8 +1770,8 @@ mod tests {
         // server route.
         for kind in catalog() {
             let w = build(kind, &cfg).unwrap_or_else(|| panic!("catalog kind {kind} builds"));
-            if *kind == "notices" {
-                assert!(w.data_needs().is_empty(), "notices is local, no route");
+            if matches!(*kind, "notices" | "detail") {
+                assert!(w.data_needs().is_empty(), "{kind} is local, no route");
             } else {
                 assert!(!w.data_needs().is_empty(), "{kind} declares data");
             }
