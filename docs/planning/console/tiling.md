@@ -20,7 +20,7 @@ enum Tile {
 
 struct Widget {
     kind: WidgetKind,               // Bots | Brokers | Flow | Activity | Alerts
-                                    // | Records{type_name} | Deck | …
+                                    // | Records{type_name} | Detail{record_id} | …
     config: BTreeMap<String, Value>,// per-widget config (type, filter, sort, seed)
     state: WidgetState,             // cursor/scroll — runtime, NOT persisted
 }
@@ -109,5 +109,17 @@ rather than corrupting tables.
 1. `Tile` tree + focus markers + directional focus + normalize (pure, tested).
 2. `TileCmd` verbs + mod layer keys.
 3. `view`-record persistence + startup restore.
-4. MONITOR's fixed grid becomes the default `view` record; Records/Deck
-   panes become widgets, completing "any panel tiles anywhere".
+4. MONITOR's fixed grid becomes the default `view` record; Records panes
+   become widgets, completing "any panel tiles anywhere".
+
+## 9. Entity traversal WITHOUT push/pop (deck retired)
+
+The former yazi-style push/pop deck is retired — superseded by the tree.
+Traversal is plain master–detail with tiles: Enter on a record in a
+Records widget targets a `Detail{record_id}` widget (created as a
+sibling if none exists, else the nearest Detail tile updates in place);
+Enter on a relation edge in a Detail widget retargets a Records widget
+to the related set. Walking the graph REUSES tiles instead of growing a
+column stack — history comes from Esc (each widget remembers its previous
+target), not from layout shape. The `Pane::Deck` code is removed when the
+tiling build lands (stage 4).
