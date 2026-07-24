@@ -365,7 +365,7 @@ impl Widget for BotsWidget {
         self.grid.set_area(w, h);
     }
     fn mode(&self) -> Option<&str> {
-        Some(self.grid.mode_str())
+        self.grid.mode_chrome()
     }
 }
 
@@ -443,7 +443,7 @@ impl Widget for RunsWidget {
         self.grid.set_area(w, h);
     }
     fn mode(&self) -> Option<&str> {
-        Some(self.grid.mode_str())
+        self.grid.mode_chrome()
     }
 }
 
@@ -599,7 +599,7 @@ impl Widget for BrokersWidget {
         self.grid.set_area(w, h);
     }
     fn mode(&self) -> Option<&str> {
-        Some(self.grid.mode_str())
+        self.grid.mode_chrome()
     }
 }
 
@@ -732,7 +732,7 @@ impl Widget for AlertsWidget {
         self.grid.set_area(w, h);
     }
     fn mode(&self) -> Option<&str> {
-        Some(self.grid.mode_str())
+        self.grid.mode_chrome()
     }
 }
 
@@ -815,7 +815,7 @@ impl Widget for NoticesWidget {
         self.grid.set_area(w, h);
     }
     fn mode(&self) -> Option<&str> {
-        Some(self.grid.mode_str())
+        self.grid.mode_chrome()
     }
 }
 
@@ -960,7 +960,7 @@ impl Widget for RecordsWidget {
         self.grid.set_area(w, h);
     }
     fn mode(&self) -> Option<&str> {
-        Some(self.grid.mode_str())
+        self.grid.mode_chrome()
     }
     fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
         let (c, r) = self.data(snap);
@@ -1220,7 +1220,7 @@ impl Widget for TableWidget {
         self.grid.set_area(w, h);
     }
     fn mode(&self) -> Option<&str> {
-        Some(self.grid.mode_str())
+        self.grid.mode_chrome()
     }
 }
 
@@ -1416,14 +1416,14 @@ mod tests {
         );
         let mut w = BotsWidget::new(&BTreeMap::new());
         w.on_area(40, 10);
-        // Renders a header + a row per bot.
+        // Renders an uppercase header + a row per bot.
         let rows = w.view(&snap);
-        assert_eq!(rows[0].cells[0].text, "name", "header row");
+        assert_eq!(rows[0].cells[0].text, "NAME", "header row");
         assert!(rows
             .iter()
             .any(|r| r.cells.iter().any(|c| c.text == "band1")));
-        // It's a grid: it reports a mode and consumes navigation keys.
-        assert_eq!(w.mode(), Some("normal"));
+        // Normal mode shows no chrome; it still consumes navigation keys.
+        assert_eq!(w.mode(), None);
         let ch = |c| Chord {
             code: KeyCode::Char(c),
             ctrl: false,

@@ -499,6 +499,15 @@ impl Grid {
         }
     }
 
+    /// The mode chrome for the widget title — `None` in plain normal mode (no
+    /// clutter), `Some` for visual/edit/search.
+    pub fn mode_chrome(&self) -> Option<&'static str> {
+        match self.mode_str() {
+            "normal" => None,
+            other => Some(other),
+        }
+    }
+
     /// The key of the row the cursor is on, given the current data — the stable
     /// selection identity a host can act on (e.g. the records widget's CRUD).
     pub fn selected_key(&self, columns: &[Column], rows: &[GridRow]) -> Option<String> {
@@ -1074,7 +1083,8 @@ impl Grid {
         out.push(row_of(
             col_window
                 .clone()
-                .map(|ci| Cell::text(vcols[ci].title.clone()).toned(Tone::Muted))
+                // Headers render uppercase (the column key stays lower-case).
+                .map(|ci| Cell::text(vcols[ci].title.to_uppercase()).toned(Tone::Muted))
                 .collect(),
         ));
 
@@ -1319,7 +1329,7 @@ mod tests {
         let out = g.render(&c, &r);
         // header + 2 rows
         assert_eq!(out.len(), 3);
-        assert_eq!(out[0].cells[0].text, "name");
+        assert_eq!(out[0].cells[0].text, "NAME");
         assert!(out[1].cells.iter().all(|cell| cell.tone == Tone::Focus));
         assert!(out[2].cells.iter().all(|cell| cell.tone == Tone::Text));
     }
@@ -1352,7 +1362,7 @@ mod tests {
         let r = rows(&[("a", &["Ada", "RUN"])]);
         let out = g.render(&c, &r);
         assert_eq!(out[0].cells.len(), 1, "only 'name' column shows");
-        assert_eq!(out[0].cells[0].text, "name");
+        assert_eq!(out[0].cells[0].text, "NAME");
     }
 
     fn chord_key(code: KeyCode) -> Chord {
@@ -1416,7 +1426,7 @@ mod tests {
         assert_eq!(g.mode_str(), "normal");
         let out = g.render(&c, &r);
         assert_eq!(out[0].cells.len(), 1, "state column hidden: {:?}", out[0]);
-        assert_eq!(out[0].cells[0].text, "name");
+        assert_eq!(out[0].cells[0].text, "NAME");
     }
 
     // Type a string into an open prompt (each char via handle_key).

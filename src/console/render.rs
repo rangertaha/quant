@@ -92,13 +92,25 @@ fn render_leaf(
             store.insert(*id, w);
         }
     }
+    // The border label: an explicit leaf name wins; otherwise the widget's
+    // subject — the entity type for `table`/`records`, else the kind.
+    let label = match name {
+        Some(n) => n.clone(),
+        None => match widget.kind.as_str() {
+            "table" | "records" => widget
+                .config
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&widget.kind)
+                .to_string(),
+            other => other.to_string(),
+        },
+    };
     // Title carries the widget's interaction mode when it has one.
     let mode = store.get(id).and_then(|w| w.mode()).map(str::to_uppercase);
-    let title = match (name, &mode) {
-        (Some(n), Some(m)) => format!(" {n} · {} · {m} ", widget.kind),
-        (Some(n), None) => format!(" {n} · {} ", widget.kind),
-        (None, Some(m)) => format!(" {} · {m} ", widget.kind),
-        (None, None) => format!(" {} ", widget.kind),
+    let title = match &mode {
+        Some(m) => format!(" {label} · {m} "),
+        None => format!(" {label} "),
     };
     let block = Block::default()
         .title(title)

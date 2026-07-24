@@ -98,7 +98,6 @@ struct Safety {
     reach: Reach,
     kill_ok: bool,
     live: bool,
-    equity: String,
 }
 
 /// What a pending pick will do once a widget kind is chosen.
@@ -628,17 +627,12 @@ impl App {
                 }
             }
         };
-        let (kill_ok, equity) = match acct {
-            Some(a) => (
-                !a.get("kill_switch")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                a.get("equity")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("—")
-                    .to_string(),
-            ),
-            None => (true, "—".to_string()),
+        let kill_ok = match acct {
+            Some(a) => !a
+                .get("kill_switch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            None => true,
         };
         let live = self
             .snapshot
@@ -658,7 +652,6 @@ impl App {
             reach,
             kill_ok,
             live,
-            equity,
         }
     }
 
@@ -1178,7 +1171,6 @@ impl App {
     }
 
     pub fn render(&mut self, f: &mut Frame) {
-        use ratatui::layout::Rect;
         f.render_widget(
             ratatui::widgets::Block::default().style(self.theme.base()),
             f.area(),
@@ -1187,55 +1179,14 @@ impl App {
         let danger = !safety.kill_ok
             || safety.live
             || matches!(safety.reach, Reach::Unreachable | Reach::Stale);
-        let [top, banner, body, bar] = Layout::vertical([
-            Constraint::Length(1),
+        // No permanent top chrome — the danger banner is the only forced safety
+        // signal, and it shows only when something is actually wrong.
+        let [banner, body, bar] = Layout::vertical([
             Constraint::Length(u16::from(danger)),
             Constraint::Fill(1),
             Constraint::Length(1),
         ])
         .areas(f.area());
-
-        // --- top-left: the current mode, vim-style, when not normal ---
-        if self.mode != "normal" {
-            f.render_widget(
-                Paragraph::new(format!(" -- {} -- ", self.mode.to_uppercase()))
-                    .style(self.theme.status(Severity::Warn)),
-                top,
-            );
-        }
-
-        // --- top: permanent safety indicator (right edge) ---
-        let (ind_text, ind_sev) = match safety.reach {
-            Reach::Ok => (
-                format!(
-                    "{} · kill:{} · ${} ",
-                    if safety.live { "LIVE" } else { "PAPER" },
-                    if safety.kill_ok { "ok" } else { "TRIPPED" },
-                    safety.equity
-                ),
-                if safety.kill_ok && !safety.live {
-                    Severity::Ok
-                } else {
-                    Severity::Warn
-                },
-            ),
-            Reach::Stale => ("⚠ data stale ".to_string(), Severity::Error),
-            Reach::Unreachable => ("⚠ server unreachable ".to_string(), Severity::Error),
-            Reach::Connecting => ("connecting… ".to_string(), Severity::Info),
-        };
-        let iw = ind_text.chars().count() as u16;
-        if top.width > iw {
-            let right = Rect {
-                x: top.right() - iw,
-                y: top.y,
-                width: iw,
-                height: 1,
-            };
-            f.render_widget(
-                Paragraph::new(ind_text).style(self.theme.status(ind_sev)),
-                right,
-            );
-        }
 
         // --- danger banner: forced, un-dismissable while the condition holds ---
         if danger {
@@ -1264,11 +1215,19 @@ impl App {
             &mut self.store,
         );
 
-        // Bottom line: the `:` command line wins; then a building key sequence
-        // (which-key preview); otherwise the status message.
+        // Bottom line, by priority: the `:` command line; a non-normal key mode
+        // (resize etc.); a building key sequence (which-key); an error/warning
+        // (incl. alert flashes). It stays BLANK for routine info ("saved") so the
+        // chrome is quiet unless something needs the operator's eye.
         if let Some(cmd) = &self.cmdline {
             f.render_widget(
                 Paragraph::new(Line::styled(format!(":{cmd}"), self.theme.focus())),
+                bar,
+            );
+        } else if self.mode != "normal" {
+            f.render_widget(
+                Paragraph::new(format!(" -- {} -- ", self.mode.to_uppercase()))
+                    .style(self.theme.status(Severity::Warn)),
                 bar,
             );
         } else if self.pending.is_active() {
@@ -1285,10 +1244,12 @@ impl App {
             );
         } else {
             let (msg, sev) = &self.status;
-            f.render_widget(
-                Paragraph::new(format!(" {msg}")).style(self.theme.status(*sev)),
-                bar,
-            );
+            if matches!(sev, Severity::Warn | Severity::Error) {
+                f.render_widget(
+                    Paragraph::new(format!(" {msg}")).style(self.theme.status(*sev)),
+                    bar,
+                );
+            }
         }
 
         if let Some(picker) = &self.picker {
@@ -2196,13 +2157,9 @@ mod tests {
     }
 
     #[test]
-    fn safety_indicator_and_banner_reflect_account_state() {
+    fn danger_banner_reflects_account_state() {
         let mut app = sample_app();
-        // No data yet → connecting (grace), no danger banner.
-        let f = frame(&mut app, 100, 16);
-        assert!(f.contains("connecting"), "{f}");
-
-        // Paper, kill ok → PAPER indicator, no banner.
+        // Paper, kill ok, reachable → the chrome is quiet (no banner).
         app.snapshot.insert(
             "/account",
             serde_json::json!({"equity": "10412.50", "kill_switch": false}),
@@ -2210,10 +2167,9 @@ mod tests {
         app.snapshot
             .insert("/brokers", serde_json::json!({"brokers": []}));
         let f = frame(&mut app, 100, 16);
-        assert!(f.contains("PAPER") && f.contains("kill:ok"), "{f}");
-        assert!(!f.contains("TRIPPED") && !f.contains("⚠"), "no banner: {f}");
+        assert!(!f.contains('⚠'), "no banner when calm: {f}");
 
-        // Kill tripped → forced red banner.
+        // Kill tripped → forced red banner (the only permanent safety signal).
         app.snapshot.insert(
             "/account",
             serde_json::json!({"equity": "10412.50", "kill_switch": true}),
@@ -2575,14 +2531,16 @@ mod tests {
                 {"id":"entity:g1","props":{"name":"Grace","state":"STOP"}}
             ]}),
         );
-        // Header + both rows render; the mode shows in the title.
+        // Header + both rows render; normal mode shows NO chrome (uncluttered),
+        // and the border shows the type, not the kind.
         let out = frame(&mut app, 60, 12);
         assert!(
-            out.contains("name") && out.contains("state"),
+            out.contains("NAME") && out.contains("STATE"),
             "header: {out}"
         );
         assert!(out.contains("Ada") && out.contains("Grace"), "rows: {out}");
-        assert!(out.contains("NORMAL"), "mode chrome in title: {out}");
+        assert!(out.contains("trader"), "border shows the type: {out}");
+        assert!(!out.contains("NORMAL"), "normal mode has no chrome: {out}");
         // j moves the cursor to the second record (routed to the grid).
         app.handle_key(key(KeyCode::Char('j'), false));
         let id = app.store.values().next().expect("one widget in the store");
