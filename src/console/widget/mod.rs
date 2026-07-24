@@ -376,26 +376,38 @@ pub(crate) fn grid_poll(
 /// `write` → a gated entity write the app confirms with the operator.
 pub(crate) fn pending_alerts(grid: &mut Grid, source: &str) -> Vec<Request> {
     use super::script::Action;
-    grid.take_pending()
+    let mut reqs: Vec<Request> = grid
+        .take_pending()
         .into_iter()
-        .map(|a| match a {
-            Action::Notify { severity, message } => Request::Alert {
+        .filter_map(|a| match a {
+            Action::Notify { severity, message } => Some(Request::Alert {
                 source: source.to_string(),
                 severity,
                 message,
-            },
+            }),
             Action::Write {
                 type_name,
                 id,
                 props,
-            } => Request::ScriptWrite {
+            } => Some(Request::ScriptWrite {
                 source: source.to_string(),
                 type_name,
                 id,
                 props,
-            },
+            }),
+            // View-reshaping actions are applied inside the grid (push_actions)
+            // and never queued to pending; nothing to route here.
+            Action::SetFilters(_) | Action::HideColumns(_) | Action::ShowColumns(_) => None,
         })
-        .collect()
+        .collect();
+    // If a listener reshaped the grid's view (filters/columns), persist the new
+    // config to the layout — same path an operator edit takes.
+    if grid.take_config_dirty() {
+        reqs.push(Request::SetConfig {
+            config: grid.config_json(),
+        });
+    }
+    reqs
 }
 
 /// Attach (or clear) a grid's listener from the console script registry, per
@@ -520,6 +532,34 @@ pub fn catalog() -> &'static [&'static str] {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pending_alerts_persists_a_listener_view_reshape() {
+        use crate::console::script::Action;
+        let mut g = Grid::from_config(&BTreeMap::new());
+        // A Notify still maps to an Alert; no reshape → no SetConfig.
+        g.push_actions(vec![Action::Notify {
+            severity: "low".into(),
+            message: "hi".into(),
+        }]);
+        let reqs = pending_alerts(&mut g, "table");
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(reqs[0], Request::Alert { .. }));
+        // A view reshape (hide a column) → a SetConfig whose config reflects it.
+        g.push_actions(vec![Action::HideColumns(vec!["pnl".into()])]);
+        let reqs = pending_alerts(&mut g, "table");
+        let cfg = reqs
+            .iter()
+            .find_map(|r| match r {
+                Request::SetConfig { config } => Some(config),
+                _ => None,
+            })
+            .expect("a SetConfig is emitted after a reshape");
+        let hidden = cfg.get("hidden").and_then(|v| v.as_array()).unwrap();
+        assert!(hidden.iter().any(|v| v.as_str() == Some("pnl")));
+        // Nothing pending or dirty now → no requests.
+        assert!(pending_alerts(&mut g, "table").is_empty());
+    }
 
     #[test]
     fn bots_widget_builds_rows_with_stable_keys() {

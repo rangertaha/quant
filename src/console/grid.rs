@@ -414,6 +414,9 @@ pub struct Grid {
     listener: Option<Listener>,
     /// Notifications a listener hook produced, awaiting drain by the host.
     pending: Vec<Action>,
+    /// A listener reshaped this grid's view (filters/columns) — set so the host
+    /// persists the new config; cleared by [`Grid::take_config_dirty`].
+    config_dirty: bool,
     area_w: u16,
     area_h: u16,
     /// Config (persisted in the widget's config): hidden columns, filters,
@@ -480,6 +483,7 @@ impl Grid {
             script_name,
             listener: None,
             pending: Vec::new(),
+            config_dirty: false,
             area_w: 0,
             area_h: 0,
             hidden,
@@ -966,9 +970,51 @@ impl Grid {
         std::mem::take(&mut self.pending)
     }
 
-    /// Queue listener actions for the host to drain.
-    fn push_actions(&mut self, actions: Vec<Action>) {
-        self.pending.extend(actions);
+    /// Whether a listener reshaped this grid's VIEW (filters/columns) since the
+    /// last check — the host then persists the new config. Clears the flag.
+    pub fn take_config_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.config_dirty)
+    }
+
+    /// Process listener actions: view-reshaping ones (`SetFilters`/`Hide`/`Show`
+    /// columns) apply to THIS grid immediately (display-only, no confirm) and
+    /// set the config-dirty flag; the rest (`Notify`/`Write`) queue for the host
+    /// to drain and route (a write still goes through the operator confirm).
+    pub(crate) fn push_actions(&mut self, actions: Vec<Action>) {
+        for a in actions {
+            match a {
+                Action::SetFilters(exprs) => {
+                    let new: Vec<Filter> =
+                        exprs.iter().filter_map(|s| parse_filter_expr(s)).collect();
+                    // Only dirty on a real change, so a script re-asserting the
+                    // same filter every cursor move doesn't churn persistence.
+                    let changed = new.len() != self.filters.len()
+                        || new
+                            .iter()
+                            .zip(&self.filters)
+                            .any(|(a, b)| filter_json(a) != filter_json(b));
+                    if changed {
+                        self.filters = new;
+                        self.config_dirty = true;
+                    }
+                }
+                Action::HideColumns(cols) => {
+                    for c in cols {
+                        if self.hidden.insert(c) {
+                            self.config_dirty = true;
+                        }
+                    }
+                }
+                Action::ShowColumns(cols) => {
+                    for c in &cols {
+                        if self.hidden.remove(c) {
+                            self.config_dirty = true;
+                        }
+                    }
+                }
+                other => self.pending.push(other),
+            }
+        }
     }
 
     /// Fire `on_cursor` for the current cursor row, if a listener is attached.
@@ -1062,7 +1108,7 @@ impl Grid {
 
     /// The grid's editable config as JSON, to merge into the widget's persisted
     /// config (preserving other keys like `type`).
-    fn config_json(&self) -> Value {
+    pub(crate) fn config_json(&self) -> Value {
         serde_json::json!({
             "hidden": self.hidden.iter().cloned().collect::<Vec<String>>(),
             "columns": self.columns_cfg,
@@ -1519,6 +1565,77 @@ mod tests {
         assert!(msgs.contains(&"watch") && msgs.contains(&"halt"));
         // A second poll with no change re-fires nothing (each stays de-duped).
         assert!(g.poll_alerts(&c, &r).is_empty());
+    }
+
+    #[test]
+    fn listener_actions_reshape_columns_and_the_filter_query() {
+        use super::Action;
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(60, 12);
+        let c = cols(&["name", "state", "pnl"]);
+        let r = rows(&[("a", &["A", "RUN", "1"]), ("b", &["B", "STOP", "2"])]);
+
+        // Hide a column → gone from the visible set; config marked dirty.
+        g.push_actions(vec![Action::HideColumns(vec!["pnl".into()])]);
+        assert!(g.take_config_dirty(), "a hide marks config dirty");
+        let vis: Vec<String> = g
+            .visible_columns(&c)
+            .iter()
+            .map(|c| c.key.clone())
+            .collect();
+        assert!(!vis.contains(&"pnl".to_string()), "pnl hidden");
+        assert!(vis.contains(&"state".to_string()), "state still shown");
+        // Hiding the same column again is a no-op (not dirty).
+        g.push_actions(vec![Action::HideColumns(vec!["pnl".into()])]);
+        assert!(!g.take_config_dirty(), "re-hiding is not a change");
+
+        // Show it back → returns; dirty. Showing a non-hidden column is a no-op.
+        g.push_actions(vec![Action::ShowColumns(vec!["pnl".into()])]);
+        assert!(g.take_config_dirty());
+        assert!(
+            g.visible_columns(&c).iter().any(|c| c.key == "pnl"),
+            "pnl shown"
+        );
+        g.push_actions(vec![Action::ShowColumns(vec!["pnl".into()])]);
+        assert!(
+            !g.take_config_dirty(),
+            "showing a shown column is not a change"
+        );
+
+        // Set a filter (the query) → only matching rows survive; dirty.
+        g.push_actions(vec![Action::SetFilters(vec!["state eq STOP".into()])]);
+        assert!(g.take_config_dirty());
+        let f = g.filtered(&c, &r);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].key, "b");
+        // The identical filter again → not dirty (no persistence churn).
+        g.push_actions(vec![Action::SetFilters(vec!["state eq STOP".into()])]);
+        assert!(!g.take_config_dirty());
+        // Clearing filters → all rows return; dirty.
+        g.push_actions(vec![Action::SetFilters(vec![])]);
+        assert!(g.take_config_dirty());
+        assert_eq!(g.filtered(&c, &r).len(), 2);
+        // A malformed filter expr is dropped (parses to nothing).
+        g.push_actions(vec![Action::SetFilters(vec!["nonsense".into()])]);
+        assert_eq!(
+            g.filtered(&c, &r).len(),
+            2,
+            "an unparseable filter is ignored"
+        );
+
+        // Notify/Write are NOT view actions — they queue to pending, not dirty.
+        g.push_actions(vec![Action::Notify {
+            severity: "low".into(),
+            message: "hi".into(),
+        }]);
+        assert!(!g.take_config_dirty());
+        assert_eq!(g.take_pending().len(), 1, "notify queued for the host");
+
+        // The reshaped view round-trips through config_json (persisted form).
+        g.push_actions(vec![Action::HideColumns(vec!["pnl".into()])]);
+        let cfg = g.config_json();
+        let hidden = cfg.get("hidden").and_then(|v| v.as_array()).unwrap();
+        assert!(hidden.iter().any(|v| v.as_str() == Some("pnl")));
     }
 
     #[test]

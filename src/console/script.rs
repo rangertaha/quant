@@ -19,10 +19,12 @@
 //!
 //! **Security (plan.md §4).** A widget script (`view`/`meta`/`data_needs`/
 //! `on_key`) is pure over the snapshot and may only swallow/ignore a key. A
-//! LISTENER script (attached to a grid) can additionally return two constrained
-//! [`Action`]s: `notify` (a console alert) and `write` (an entity create/update)
-//! — and the write NEVER applies silently: the app raises an operator confirm,
-//! and the server validates it under RBAC. Nothing a script can emit places an
+//! LISTENER script (attached to a grid) can additionally return constrained
+//! [`Action`]s: `notify` (a console alert), `write` (an entity create/update),
+//! and view-reshaping `filter`/`hide`/`show` (its own grid's query + columns).
+//! The write NEVER applies silently: the app raises an operator confirm, and the
+//! server validates it under RBAC. The view-reshaping actions are display-only
+//! and local (no confirm needed). Nothing a script can emit places an
 //! order, arms money, or mints a reserved output type: those paths are
 //! compiled-trusted-only and unreachable from here. The Rhai engine is
 //! sandboxed (no filesystem/network in Rhai by default; `eval` disabled;
@@ -227,6 +229,11 @@ impl Registry {
 /// takes effect after the operator confirms it (never silent) and is validated
 /// server-side by RBAC. A script can never place an order, arm money, or mint a
 /// reserved output type: those paths are compiled-trusted-only and unreachable.
+///
+/// The `SetFilters`/`HideColumns`/`ShowColumns` variants reshape the grid's own
+/// VIEW (its row query and which columns show) — display-only, local, and
+/// non-destructive, exactly what the operator can already do in edit mode, so
+/// they apply immediately with no confirm. They touch no data and no money.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Notify {
@@ -240,6 +247,13 @@ pub enum Action {
         id: Option<String>,
         props: Value,
     },
+    /// Replace the grid's row filters (the query) with these compact
+    /// `col op value` expressions; empty clears all filters.
+    SetFilters(Vec<String>),
+    /// Hide these columns from the grid's view.
+    HideColumns(Vec<String>),
+    /// Show (un-hide) these columns.
+    ShowColumns(Vec<String>),
 }
 
 /// A row handed to a listener hook: its stable key plus `(column, cell-text)`
@@ -405,7 +419,32 @@ fn parse_action(v: Dynamic) -> Option<Action> {
             props,
         });
     }
+    // View-reshaping actions (display-only, no confirm): reshape the grid's own
+    // row query and column visibility. `#{ filter: "col op val" | [..] | () }`,
+    // `#{ hide: "col" | [..] }`, `#{ show: "col" | [..] }`.
+    if let Some(f) = obj.get("filter") {
+        return Some(Action::SetFilters(json_strings(f)));
+    }
+    if let Some(h) = obj.get("hide") {
+        return Some(Action::HideColumns(json_strings(h)));
+    }
+    if let Some(s) = obj.get("show") {
+        return Some(Action::ShowColumns(json_strings(s)));
+    }
     None
+}
+
+/// A JSON value as a list of strings: a string → one; an array → its string
+/// elements (non-strings skipped); anything else (incl. null / `()`) → empty.
+fn json_strings(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|e| e.as_str().map(String::from))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// A type/id string that cannot escape the `/entity/…` URL prefix: non-empty,
@@ -990,6 +1029,46 @@ mod tests {
             }
             other => panic!("expected Write, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn listener_can_reshape_the_grid_view() {
+        // filter as a single compact expression, as an array, and cleared via ()
+        let l = listener(r#"fn on_key(k, r) { #{ filter: "side eq long" } }"#);
+        assert_eq!(
+            l.on_key("f", None),
+            vec![Action::SetFilters(vec!["side eq long".into()])]
+        );
+        let l = listener(r#"fn on_key(k, r) { #{ filter: ["a eq 1", "b gt 2"] } }"#);
+        assert_eq!(
+            l.on_key("f", None),
+            vec![Action::SetFilters(vec!["a eq 1".into(), "b gt 2".into()])]
+        );
+        let l = listener(r#"fn on_key(k, r) { #{ filter: () } }"#);
+        assert_eq!(l.on_key("f", None), vec![Action::SetFilters(vec![])]);
+        // hide as a string, show as an array
+        let l = listener(r#"fn on_key(k, r) { #{ hide: "pnl" } }"#);
+        assert_eq!(
+            l.on_key("d", None),
+            vec![Action::HideColumns(vec!["pnl".into()])]
+        );
+        let l = listener(r#"fn on_key(k, r) { #{ show: ["pnl", "notes"] } }"#);
+        assert_eq!(
+            l.on_key("s", None),
+            vec![Action::ShowColumns(vec!["pnl".into(), "notes".into()])]
+        );
+    }
+
+    #[test]
+    fn json_strings_handles_string_array_and_other() {
+        assert_eq!(json_strings(&serde_json::json!("x")), vec!["x".to_string()]);
+        // non-string array elements are skipped
+        assert_eq!(
+            json_strings(&serde_json::json!(["a", 3, "b"])),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(json_strings(&Value::Null).is_empty());
+        assert!(json_strings(&serde_json::json!(5)).is_empty());
     }
 
     #[test]

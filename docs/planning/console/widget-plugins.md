@@ -147,12 +147,15 @@ hooks:
 
 A **row map** is `#{ key, <column>: <cell-text>, … }`.
 
-Each hook returns nothing, one **action**, or an array of actions. Two actions
-are available:
+Each hook returns nothing, one **action**, or an array of actions. The
+available actions:
 
 ```rhai
 #{ notify: #{ severity: "low"|"mid"|"high"|"critical", message: "…" } }
 #{ write:  #{ type: "note", id: "…"?, props: #{ … } } }
+#{ filter: "state eq STOP" }          // or [ "a eq 1", "b gt 2" ], or () to clear
+#{ hide:   "pnl" }                     // or [ "pnl", "notes" ]
+#{ show:   "pnl" }                     // or [ … ]
 ```
 
 - **`notify`** raises a console alert (Notices widget **and** the server
@@ -165,6 +168,13 @@ are available:
   containing `/`, `\`, or `..` is refused, so a script can't use URL
   normalization to redirect a confirmed write to another endpoint (e.g.
   `/orders`). The `props` are converted with a bounded nesting depth.
+- **`filter`** replaces the grid's row **query** with the given compact
+  `col op value` expressions (`()` / `[]` clears it); **`hide`**/**`show`**
+  remove/add columns from the view. These reshape the grid's own display —
+  exactly what the operator can do in **edit** mode — so they apply immediately
+  with **no confirm** and the new view is persisted to the layout. They touch no
+  data and no money: a script still cannot change a record, place an order, or
+  arm anything through them.
 
 **A listener has no other outward power** — it cannot place an order, arm money,
 or mint a reserved output type; those are compiled-trusted-only and unreachable
