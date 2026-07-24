@@ -356,8 +356,13 @@ fn parse_action(v: Dynamic) -> Option<Action> {
         Value::Object(m) => m,
         _ => return None,
     };
-    // `#{ notify: #{ severity, message } }`
-    if let Some(notify) = obj.get("notify").and_then(Value::as_object) {
+    // `#{ notify: #{ severity, message } }`. A present-but-malformed `notify`
+    // commits to this branch (returns None) rather than falling through to a
+    // sibling `write` — a `notify` key means "this is a notify".
+    if obj.contains_key("notify") {
+        // `?` here returns None (rejecting the whole action), never falling
+        // through to a sibling write — the presence of `notify` is committal.
+        let notify = obj.get("notify").and_then(Value::as_object)?;
         let severity = notify
             .get("severity")
             .and_then(Value::as_str)
@@ -876,6 +881,19 @@ mod tests {
             d = Dynamic::from(m);
         }
         d
+    }
+
+    #[test]
+    fn a_malformed_notify_does_not_fall_through_to_a_sibling_write() {
+        // A `notify` key that isn't a map means "malformed notify" — the whole
+        // return is rejected, not silently reinterpreted as the sibling write.
+        let l = listener(
+            r#"fn on_submit(rows) { #{ notify: "oops", write: #{ type: "note", props: #{} } } }"#,
+        );
+        assert!(
+            l.on_submit(&[]).is_empty(),
+            "a non-map notify rejects the return (no surprise write)"
+        );
     }
 
     #[test]
