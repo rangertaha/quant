@@ -151,6 +151,44 @@ pub async fn desired_nodes(
     Ok(gather(store, registry).await?.nodes)
 }
 
+/// The FULL desired state: nodes and services, each as a diffable spec plus the
+/// config records needed to build instances.
+pub struct DesiredState {
+    pub nodes: DesiredNodes,
+    /// The service half, diffable with [`crate::dataflow::spec::diff_ids`].
+    pub services_spec: Vec<NodeSpec>,
+    /// id → (schema/type name, config record) per enabled service.
+    pub service_configs: HashMap<String, (String, Entity)>,
+}
+
+/// Everything the watcher needs to reconcile both halves.
+pub async fn desired_state(
+    store: &EntityStore,
+    registry: &Registry,
+) -> Result<DesiredState, ReconcileError> {
+    let gathered = gather(store, registry).await?;
+    let mut services_spec: Vec<NodeSpec> = gathered
+        .services
+        .iter()
+        .map(|(id, type_name, ent)| NodeSpec {
+            id: id.clone(),
+            type_name: type_name.clone(),
+            config_hash: config_hash(&ent.props),
+        })
+        .collect();
+    services_spec.sort_by(|a, b| a.id.cmp(&b.id));
+    let service_configs = gathered
+        .services
+        .into_iter()
+        .map(|(id, type_name, ent)| (id, (type_name, ent)))
+        .collect();
+    Ok(DesiredState {
+        nodes: gathered.nodes,
+        services_spec,
+        service_configs,
+    })
+}
+
 /// Build every enabled plugin instance and the graph between them.
 pub async fn reconcile(
     store: &EntityStore,

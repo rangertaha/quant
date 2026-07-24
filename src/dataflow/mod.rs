@@ -58,10 +58,12 @@ pub use frontier::FrontierMerge;
 pub use graph::{BuildError, Graph, GraphBuilder, NodeStats};
 pub use mutate::{apply_changeset, validate_only};
 pub use node::{Node, Ports};
-pub use reconcile::{desired_nodes, reconcile, DesiredNodes, ReconcileError, Reconciled};
+pub use reconcile::{
+    desired_nodes, desired_state, reconcile, DesiredNodes, DesiredState, ReconcileError, Reconciled,
+};
 pub use registry::Registry;
 pub use runtime::{MutateError, Mutator, Runtime};
 pub use service::{Service, Supervisor};
-pub use spec::{config_hash, ChangeSet, GraphSpec, NodeSpec};
+pub use spec::{config_hash, diff_ids, ChangeSet, GraphSpec, NodeSpec};
 pub use venue::GatedVenueBroker;
-pub use watcher::{spawn_watcher, WatcherHandle};
+pub use watcher::{spawn_watcher, AppliedState, WatcherHandle};

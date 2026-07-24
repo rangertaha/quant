@@ -2,11 +2,10 @@
 //!
 //! This closes the control loop: `EntityStore::watch_changes` pings on any
 //! type/entity/relationship change; the watcher recomputes the **desired**
-//! node spec ([`desired_nodes`]), diffs it against what it last applied,
-//! builds fresh instances for every add/replace via the [`Registry`], and hands
-//! the [`ChangeSet`] to the runtime's [`Mutator`] — which validates and swaps at
-//! a batch boundary. Edit a config record; the running graph reshapes. No
-//! restart.
+//! state ([`desired_state`] — nodes AND services), diffs it against what it
+//! last applied, builds fresh instances via the [`Registry`], and applies
+//! through the runtime's [`Mutator`]. Edit a config record; the running system
+//! reshapes. No restart.
 //!
 //! **Level-triggered**, like every proper reconciler: a ping carries no detail,
 //! the store is re-read and diffed each round, so missed or coalesced pings
@@ -14,35 +13,44 @@
 //! wiring) is logged and skipped — the previous graph keeps running, and the
 //! next change retries from scratch.
 //!
-//! Scope (deliberate): the watcher mutates **nodes**. Service-set changes (a
-//! new feed source appearing in the DB) still require a restart — live service
-//! reconcile needs supervisor add/remove and the drain discipline, which arrive
-//! with the money-path stages.
+//! The watcher reconciles **both halves**: the node graph AND the service set,
+//! in three phases per round — (1) service removals/replaced originals are
+//! DRAINED and stopped, (2) the node ChangeSet applies, (3) service additions
+//! and replacement instances spawn. Applied state advances per phase, so a
+//! partial failure re-diffs cleanly on the next ping instead of double-applying.
 
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
 
 use crate::dataflow::node::Node;
-use crate::dataflow::reconcile::{desired_nodes, DesiredNodes};
+use crate::dataflow::reconcile::{desired_state, DesiredState};
 use crate::dataflow::registry::Registry;
 use crate::dataflow::runtime::{MutateError, Mutator};
-use crate::dataflow::spec::GraphSpec;
+use crate::dataflow::service::Service;
+use crate::dataflow::spec::{diff_ids, GraphSpec, NodeSpec};
 use crate::store::entity::EntityStore;
 
-/// A handle onto a spawned watcher: `applied` tracks the spec of the graph as
-/// last successfully applied, so callers can await **convergence** — partial
-/// rounds (a burst of writes reconciled one ping at a time) are invisible to a
-/// caller waiting for the full desired spec.
+/// What the watcher believes is currently running — nodes and services.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AppliedState {
+    pub nodes: GraphSpec,
+    pub services: Vec<NodeSpec>,
+}
+
+/// A handle onto a spawned watcher: `applied` tracks the state as last
+/// successfully applied, so callers can await **convergence** — partial rounds
+/// (a burst of writes reconciled one ping at a time) are invisible to a caller
+/// waiting for the full desired state.
 pub struct WatcherHandle {
-    pub applied: watch::Receiver<GraphSpec>,
+    pub applied: watch::Receiver<AppliedState>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl WatcherHandle {
     /// Wait until the watcher has applied exactly `desired`. Returns `false` if
     /// the watcher exited first.
-    pub async fn wait_for_convergence(&mut self, desired: &GraphSpec) -> bool {
+    pub async fn wait_for_convergence(&mut self, desired: &AppliedState) -> bool {
         loop {
             if *self.applied.borrow() == *desired {
                 return true;
@@ -62,14 +70,14 @@ impl WatcherHandle {
 /// Spawn the watcher: `changes` pings (from [`EntityStore::watch_changes`])
 /// drive re-reads of desired state; diffs are applied through `mutator`.
 ///
-/// `current` must be the spec of the graph the runtime was STARTED with (the
-/// initial reconcile) — the watcher diffs forward from there.
+/// `current` must be the state the runtime was STARTED with (the initial
+/// reconcile) — the watcher diffs forward from there.
 pub fn spawn_watcher(
     store: Arc<EntityStore>,
     registry: Arc<Registry>,
     mutator: Mutator,
     mut changes: mpsc::Receiver<()>,
-    current: GraphSpec,
+    current: AppliedState,
 ) -> WatcherHandle {
     let (applied_tx, applied) = watch::channel(current.clone());
     let task = tokio::spawn(async move {
@@ -78,57 +86,115 @@ pub fn spawn_watcher(
             // Coalesce a burst of pings into one reconcile round.
             while changes.try_recv().is_ok() {}
 
-            let DesiredNodes { spec, configs } = match desired_nodes(&store, &registry).await {
+            let desired = match desired_state(&store, &registry).await {
                 Ok(d) => d,
                 Err(e) => {
                     tracing::warn!("watcher: reading desired state failed: {e}");
                     continue;
                 }
             };
-            let cs = GraphSpec::diff(&current, &spec);
-            if cs.is_empty() {
+            let DesiredState {
+                nodes,
+                services_spec,
+                service_configs,
+            } = desired;
+
+            let (svc_add, svc_remove, svc_replace) = diff_ids(&current.services, &services_spec);
+            let cs = GraphSpec::diff(&current.nodes, &nodes.spec);
+            if cs.is_empty()
+                && svc_add.is_empty()
+                && svc_remove.is_empty()
+                && svc_replace.is_empty()
+            {
                 continue;
             }
 
-            // Build fresh instances for every add/replace — fallible, and done
-            // BEFORE the live graph is touched.
-            let mut built: Vec<(String, Box<dyn Node>)> = Vec::new();
+            // Build every fresh instance FIRST — fallible, and done before the
+            // running system is touched at all.
+            let mut built_nodes: Vec<(String, Box<dyn Node>)> = Vec::new();
             let mut buildable = true;
             for ns in cs.add_nodes.iter().chain(cs.replace_nodes.iter()) {
-                match configs.get(&ns.id) {
+                match nodes.configs.get(&ns.id) {
                     Some((type_name, ent)) => match registry.build_node(type_name, ent) {
-                        Ok(node) => built.push((ns.id.clone(), node)),
+                        Ok(node) => built_nodes.push((ns.id.clone(), node)),
                         Err(e) => {
-                            tracing::warn!(id = %ns.id, "watcher: build failed: {e}");
+                            tracing::warn!(id = %ns.id, "watcher: node build failed: {e}");
                             buildable = false;
-                            break;
                         }
                     },
                     None => {
                         tracing::warn!(id = %ns.id, "watcher: no config for node");
                         buildable = false;
-                        break;
+                    }
+                }
+            }
+            let mut built_services: Vec<(String, Box<dyn Service>)> = Vec::new();
+            for ss in svc_add.iter().chain(svc_replace.iter()) {
+                match service_configs.get(&ss.id) {
+                    Some((type_name, ent)) => match registry.build_service(type_name, ent) {
+                        Ok(svc) => built_services.push((ss.id.clone(), svc)),
+                        Err(e) => {
+                            tracing::warn!(id = %ss.id, "watcher: service build failed: {e}");
+                            buildable = false;
+                        }
+                    },
+                    None => {
+                        tracing::warn!(id = %ss.id, "watcher: no config for service");
+                        buildable = false;
                     }
                 }
             }
             if !buildable {
-                continue; // previous graph keeps running; next change retries
+                continue; // previous state keeps running; next change retries
             }
 
-            match mutator.apply(cs, built).await {
-                Ok(()) => {
-                    current = spec;
-                    let _ = applied_tx.send(current.clone());
-                    tracing::info!("watcher: live DAG updated");
-                }
-                Err(MutateError::RuntimeGone) => {
-                    tracing::info!("watcher: runtime gone — stopping");
-                    return;
-                }
-                Err(MutateError::Build(e)) => {
-                    tracing::warn!("watcher: mutation rejected, old graph kept: {e}");
+            // Phase 1 — drain and stop removals + replaced originals.
+            let mut to_stop: Vec<String> = svc_remove.clone();
+            to_stop.extend(svc_replace.iter().map(|s| s.id.clone()));
+            if !to_stop.is_empty() {
+                match mutator.apply_services(Vec::new(), to_stop.clone()).await {
+                    Ok(()) => {
+                        current.services.retain(|s| !to_stop.contains(&s.id));
+                        let _ = applied_tx.send(current.clone());
+                    }
+                    Err(MutateError::RuntimeGone) => return,
+                    Err(e) => {
+                        tracing::warn!("watcher: service removal failed: {e}");
+                        continue;
+                    }
                 }
             }
+
+            // Phase 2 — the node graph.
+            if !cs.is_empty() {
+                match mutator.apply(cs, built_nodes).await {
+                    Ok(()) => {
+                        current.nodes = nodes.spec.clone();
+                        let _ = applied_tx.send(current.clone());
+                    }
+                    Err(MutateError::RuntimeGone) => return,
+                    Err(MutateError::Build(e)) => {
+                        tracing::warn!("watcher: node mutation rejected, kept: {e}");
+                        continue;
+                    }
+                }
+            }
+
+            // Phase 3 — spawn additions + replacement instances.
+            if !built_services.is_empty() {
+                match mutator.apply_services(built_services, Vec::new()).await {
+                    Ok(()) => {
+                        current.services = services_spec.clone();
+                        let _ = applied_tx.send(current.clone());
+                    }
+                    Err(MutateError::RuntimeGone) => return,
+                    Err(e) => {
+                        tracing::warn!("watcher: service add failed: {e}");
+                        continue;
+                    }
+                }
+            }
+            tracing::info!("watcher: live state updated");
         }
     });
     WatcherHandle { applied, task }
@@ -139,7 +205,7 @@ mod tests {
     use super::*;
     use crate::dataflow::event::{Event, Value};
     use crate::dataflow::node::Ports;
-    use crate::dataflow::reconcile::{reconcile, FEEDS};
+    use crate::dataflow::reconcile::{desired_state, reconcile, FEEDS};
     use crate::dataflow::runtime::Runtime;
     use crate::dataflow::service::Service;
     use crate::store::entity::{Cardinality, EntityKind, PropDef, PropType, RelationDef, TypeDef};
@@ -256,7 +322,15 @@ mod tests {
 
         // Reconcile → runtime → watcher (subscribed BEFORE the later edits).
         let reconciled = reconcile(&store, &registry).await.unwrap();
-        let initial_spec = desired_nodes(&store, &registry).await.unwrap().spec;
+        let initial = {
+            let d = crate::dataflow::reconcile::desired_state(&store, &registry)
+                .await
+                .unwrap();
+            AppliedState {
+                nodes: d.nodes.spec,
+                services: d.services_spec,
+            }
+        };
 
         let gate = Arc::new(tokio::sync::Notify::new());
         let src = Gated {
@@ -267,13 +341,7 @@ mod tests {
         let rt = Runtime::start(vec![("gated".into(), Box::new(src))], reconciled.graph);
         let mutator = rt.mutator();
         let changes = store.watch_changes().await.unwrap();
-        let mut watcher = spawn_watcher(
-            store.clone(),
-            registry.clone(),
-            mutator,
-            changes,
-            initial_spec,
-        );
+        let mut watcher = spawn_watcher(store.clone(), registry.clone(), mutator, changes, initial);
         let done = tokio::spawn(rt.run_to_completion());
 
         // Wave 1: tick@1 flows (tick@2 is held at the frontier until the lane
@@ -313,7 +381,15 @@ mod tests {
         // The live query → watcher → mutator loop converges on its own. A burst
         // of writes may reconcile in partial rounds; convergence means the FULL
         // desired spec (both pipelines + the edge) has been applied.
-        let desired = desired_nodes(&store, &registry).await.unwrap().spec;
+        let desired = {
+            let d = crate::dataflow::reconcile::desired_state(&store, &registry)
+                .await
+                .unwrap();
+            AppliedState {
+                nodes: d.nodes.spec,
+                services: d.services_spec,
+            }
+        };
         let converged = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             watcher.wait_for_convergence(&desired),
@@ -335,6 +411,141 @@ mod tests {
         assert_eq!(
             two, "sma2 sma=200i 2\nsma2 sma=300i 3\n",
             "the database-defined pipeline processed the post-edit wave"
+        );
+        watcher.abort();
+    }
+
+    /// DB-driven SERVICE reconcile: a `replay_source` record written mid-run
+    /// becomes a RUNNING source — joined at the released watermark, its events
+    /// flowing through the graph — purely by editing data. No restart.
+    #[tokio::test]
+    async fn a_service_written_to_the_database_starts_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            EntityStore::open(dir.path().join("entities.db"))
+                .await
+                .unwrap(),
+        );
+        let registry = Arc::new(Registry::with_builtins());
+
+        // Schemas: the sma→sink pipeline (nodes) + the replay_source service.
+        for def in [
+            TypeDef {
+                name: "replay_source".into(),
+                kind: EntityKind::Thing,
+                properties: vec![
+                    prop("events", PropType::Text),
+                    prop("enabled", PropType::Bool),
+                ],
+                relations: vec![],
+            },
+            TypeDef {
+                name: "sma".into(),
+                kind: EntityKind::Thing,
+                properties: vec![
+                    prop("window", PropType::Number),
+                    prop("enabled", PropType::Bool),
+                ],
+                relations: vec![RelationDef {
+                    edge: FEEDS.into(),
+                    target_type: "event_log".into(),
+                    cardinality: Cardinality::Many,
+                }],
+            },
+            TypeDef {
+                name: "event_log".into(),
+                kind: EntityKind::Thing,
+                properties: vec![
+                    prop("accepts", PropType::Text),
+                    prop("path", PropType::Text),
+                    prop("enabled", PropType::Bool),
+                ],
+                relations: vec![],
+            },
+        ] {
+            store.define_type(&def).await.unwrap();
+        }
+        let log_path = dir.path().join("events.lp");
+        let sma = store
+            .create_entity("sma", BTreeMap::from([("window".to_string(), json!(1))]))
+            .await
+            .unwrap();
+        let sink = store
+            .create_entity(
+                "event_log",
+                BTreeMap::from([
+                    ("accepts".to_string(), json!("sma")),
+                    ("path".to_string(), json!(log_path.to_str().unwrap())),
+                ]),
+            )
+            .await
+            .unwrap();
+        store.relate(&sma.id, FEEDS, &sink.id).await.unwrap();
+
+        // Runtime: the graph from the DB, plus an in-code Gated source that
+        // keeps the stream open while we edit.
+        let reconciled = reconcile(&store, &registry).await.unwrap();
+        let initial = {
+            let d = desired_state(&store, &registry).await.unwrap();
+            AppliedState {
+                nodes: d.nodes.spec,
+                services: d.services_spec,
+            }
+        };
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let src = Gated {
+            first: vec![tick(100, 1), tick(200, 2)],
+            second: vec![tick(300, 3)],
+            gate: gate.clone(),
+        };
+        let rt = Runtime::start(vec![("gated".into(), Box::new(src))], reconciled.graph);
+        let mutator = rt.mutator();
+        let changes = store.watch_changes().await.unwrap();
+        let mut watcher = spawn_watcher(store.clone(), registry.clone(), mutator, changes, initial);
+        let done = tokio::spawn(rt.run_to_completion());
+
+        while std::fs::read_to_string(&log_path)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+            < 1
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // THE EDIT: a new SOURCE, as data. Its recording rides in the record.
+        let late_ticks: Vec<Event> = vec![tick(900_000, 10), tick(950_000, 11)];
+        store
+            .create_entity(
+                "replay_source",
+                BTreeMap::from([(
+                    "events".to_string(),
+                    json!(serde_json::to_string(&late_ticks).unwrap()),
+                )]),
+            )
+            .await
+            .unwrap();
+
+        let desired = {
+            let d = desired_state(&store, &registry).await.unwrap();
+            AppliedState {
+                nodes: d.nodes.spec,
+                services: d.services_spec,
+            }
+        };
+        let converged = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            watcher.wait_for_convergence(&desired),
+        )
+        .await;
+        assert_eq!(converged, Ok(true), "the service reconcile converged");
+
+        gate.notify_one();
+        done.await.unwrap();
+
+        let lines = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            lines.contains("sma sma=900000i 10") && lines.contains("sma sma=950000i 11"),
+            "the database-defined SOURCE ran and its events flowed:\n{lines}"
         );
         watcher.abort();
     }
