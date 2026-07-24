@@ -19,6 +19,8 @@ fn fresh_id() -> u64 {
 
 /// Total ppt weight a split's children sum to (i3 percents ×10).
 pub const PPT: u16 = 1000;
+/// Smallest ppt a pane may shrink to under `resize` before clamping.
+pub const MIN_PPT: u16 = 50;
 
 /// How a split divides space among its children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +297,206 @@ impl Tile {
         if let Some(id) = keep_focus {
             self.refocus_to_id(id);
         }
+    }
+
+    // --- mutation verbs (TileCmd) — each acts on the focused node, then
+    //     normalizes; every one keeps the tree valid (tiling.md §4) ----------
+
+    /// Add a widget beside the focused leaf (or as the root's first child on a
+    /// blank start); focus the new leaf.
+    pub fn add_widget(&mut self, spec: WidgetSpec) {
+        let new = leaf_of(spec);
+        let new_id = new.id();
+        let path = self.focus_path();
+        if path.is_empty() {
+            if let Tile::Split {
+                children,
+                weights,
+                focused,
+                ..
+            } = self
+            {
+                children.push(new);
+                *weights = equal_weights(children.len());
+                *focused = children.len() - 1;
+            }
+        } else {
+            let idx = *path.last().expect("non-empty path");
+            let parent = self.at_path_mut(&path[..path.len() - 1]);
+            if let Tile::Split {
+                children,
+                weights,
+                focused,
+                ..
+            } = parent
+            {
+                children.insert(idx + 1, new);
+                *weights = equal_weights(children.len());
+                *focused = idx + 1;
+            }
+        }
+        self.normalize();
+        self.refocus_to_id(new_id);
+    }
+
+    /// Wrap the focused leaf in a new split of `layout` = [focused, new];
+    /// focus the new leaf. On a blank root this just adds the widget.
+    pub fn wrap_split(&mut self, layout: SplitLayout, spec: WidgetSpec) {
+        let path = self.focus_path();
+        if path.is_empty() {
+            self.add_widget(spec);
+            return;
+        }
+        let new = leaf_of(spec);
+        let new_id = new.id();
+        let slot = self.at_path_mut(&path);
+        let taken = std::mem::replace(slot, Tile::leaf("__tmp"));
+        *slot = Tile::split(layout, vec![taken, new]);
+        if let Tile::Split { focused, .. } = slot {
+            *focused = 1;
+        }
+        self.normalize();
+        self.refocus_to_id(new_id);
+    }
+
+    /// Close the focused leaf; normalize collapses the hole and focus lands on
+    /// the nearest survivor. Returns false on a blank root (nothing to close).
+    pub fn close_focused(&mut self) -> bool {
+        let path = self.focus_path();
+        if path.is_empty() {
+            return false;
+        }
+        let idx = *path.last().expect("non-empty path");
+        let parent = self.at_path_mut(&path[..path.len() - 1]);
+        if let Tile::Split {
+            children,
+            weights,
+            focused,
+            ..
+        } = parent
+        {
+            children.remove(idx);
+            *weights = equal_weights(children.len());
+            *focused = idx.min(children.len().saturating_sub(1));
+        }
+        self.normalize();
+        true
+    }
+
+    /// Grow (`delta > 0`) or shrink the focused pane along `dir`, taking from a
+    /// neighbour, clamped so no sibling underflows `MIN_PPT`.
+    pub fn resize_focused(&mut self, dir: Dir, delta: i16) -> bool {
+        let path = self.focus_path();
+        for depth in (0..path.len()).rev() {
+            let chosen = path[depth];
+            let split = self.at_path_mut(&path[..depth]);
+            if let Tile::Split {
+                layout,
+                children,
+                weights,
+                ..
+            } = split
+            {
+                if layout.orientation() != dir.orientation() || children.len() < 2 {
+                    continue;
+                }
+                let n = children.len();
+                let floor = i32::from(MIN_PPT);
+                let cur = i32::from(weights[chosen]);
+                let ceil = i32::from(PPT) - floor * (n as i32 - 1);
+                let want = (cur + i32::from(delta)).clamp(floor, ceil);
+                let diff = want - cur;
+                let other = if chosen + 1 < n {
+                    chosen + 1
+                } else {
+                    chosen - 1
+                };
+                weights[chosen] = want as u16;
+                weights[other] = (i32::from(weights[other]) - diff).max(floor) as u16;
+                *weights = renormalize(weights, n);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reset the focused pane's parent split to equal weights.
+    pub fn equalize_focused(&mut self) -> bool {
+        let path = self.focus_path();
+        if path.is_empty() {
+            return false;
+        }
+        let parent = self.at_path_mut(&path[..path.len() - 1]);
+        if let Tile::Split {
+            children, weights, ..
+        } = parent
+        {
+            *weights = equal_weights(children.len());
+            return true;
+        }
+        false
+    }
+
+    /// Change the focused pane's parent split layout (Rows↔Cols↔Tabbed↔Stacked).
+    pub fn set_parent_layout(&mut self, layout: SplitLayout) -> bool {
+        let path = self.focus_path();
+        let changed = {
+            let target = if path.is_empty() {
+                &mut *self
+            } else {
+                self.at_path_mut(&path[..path.len() - 1])
+            };
+            if let Tile::Split { layout: l, .. } = target {
+                *l = layout;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.normalize();
+        }
+        changed
+    }
+
+    /// Move the focused subtree one step in `dir` by swapping it with the
+    /// neighbouring sibling in a matching-orientation ancestor.
+    pub fn move_focused(&mut self, dir: Dir) -> bool {
+        let path = self.focus_path();
+        for depth in (0..path.len()).rev() {
+            let chosen = path[depth];
+            let split = self.at_path_mut(&path[..depth]);
+            if let Tile::Split {
+                layout,
+                children,
+                focused,
+                ..
+            } = split
+            {
+                if layout.orientation() != dir.orientation() {
+                    continue;
+                }
+                let target = if dir.forward() {
+                    (chosen + 1 < children.len()).then_some(chosen + 1)
+                } else {
+                    chosen.checked_sub(1)
+                };
+                if let Some(t) = target {
+                    children.swap(chosen, t);
+                    *focused = t;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn leaf_of(spec: WidgetSpec) -> Tile {
+    Tile::Leaf {
+        id: fresh_id(),
+        name: None,
+        widget: spec,
     }
 }
 
@@ -619,6 +821,121 @@ mod tests {
             Some(target_id),
             "focus follows the node, not the index"
         );
+    }
+
+    // --- mutation verbs ------------------------------------------------------
+
+    fn kinds(t: &Tile) -> Vec<String> {
+        match t {
+            Tile::Leaf { widget, .. } => vec![widget.kind.clone()],
+            Tile::Split { children, .. } => children.iter().flat_map(kinds).collect(),
+        }
+    }
+
+    #[test]
+    fn add_widget_on_blank_root_then_beside() {
+        let mut t = Tile::root(); // empty Tabbed
+        t.add_widget(WidgetSpec::new("bots"));
+        check(&t, true);
+        assert_eq!(t.focused_leaf().map(focused_kind), Some("bots".to_string()));
+        t.add_widget(WidgetSpec::new("flow"));
+        check(&t, true);
+        assert_eq!(kinds(&t), vec!["bots", "flow"]);
+        assert_eq!(t.focused_leaf().map(focused_kind), Some("flow".to_string()));
+    }
+
+    fn focused_kind(t: &Tile) -> String {
+        match t {
+            Tile::Leaf { widget, .. } => widget.kind.clone(),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn wrap_split_creates_a_split_and_focuses_new() {
+        let mut t = split(SplitLayout::Tabbed, vec![Tile::leaf("bots")]);
+        t.wrap_split(SplitLayout::Cols, WidgetSpec::new("runs"));
+        check(&t, true);
+        assert_eq!(t.focused_leaf().map(focused_kind), Some("runs".to_string()));
+        // the tab now holds a Cols split of [bots, runs]
+        assert_eq!(kinds(&t), vec!["bots", "runs"]);
+    }
+
+    #[test]
+    fn close_focused_removes_and_refocuses_survivor() {
+        let mut t = split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b"), Tile::leaf("c")],
+        );
+        if let Tile::Split { focused, .. } = &mut t {
+            *focused = 1; // focus b
+        }
+        assert!(t.close_focused());
+        check(&t, true);
+        assert_eq!(kinds(&t), vec!["a", "c"]);
+        // focus stays at index 1 → now 'c' (nearest survivor)
+        assert_eq!(t.focused_leaf().map(focused_kind), Some("c".to_string()));
+        // closing down to one leaf: root exemption keeps the split.
+        assert!(t.close_focused());
+        assert!(t.close_focused());
+        assert!(!t.close_focused(), "blank root: nothing to close");
+        check(&t, true);
+    }
+
+    #[test]
+    fn resize_shifts_weight_and_keeps_sum() {
+        let mut t = split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]);
+        assert!(t.resize_focused(Dir::Right, 200)); // grow focused 'a'
+        if let Tile::Split { weights, .. } = &t {
+            assert_eq!(weights.iter().map(|&x| u32::from(x)).sum::<u32>(), 1000);
+            assert!(weights[0] > weights[1], "focused pane grew");
+        }
+        // clamp: a huge shrink cannot underflow MIN_PPT.
+        assert!(t.resize_focused(Dir::Right, -5000));
+        if let Tile::Split { weights, .. } = &t {
+            assert!(weights[0] >= MIN_PPT && weights[1] >= MIN_PPT);
+            assert_eq!(weights.iter().map(|&x| u32::from(x)).sum::<u32>(), 1000);
+        }
+        // vertical resize is a no-op in a Cols split.
+        assert!(!t.resize_focused(Dir::Down, 100));
+    }
+
+    #[test]
+    fn equalize_resets_weights() {
+        let mut t = split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]);
+        t.resize_focused(Dir::Right, 300);
+        assert!(t.equalize_focused());
+        if let Tile::Split { weights, .. } = &t {
+            assert_eq!(weights, &vec![500, 500]);
+        }
+    }
+
+    #[test]
+    fn set_parent_layout_changes_orientation() {
+        let mut t = split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]);
+        assert!(t.set_parent_layout(SplitLayout::Rows));
+        assert!(matches!(
+            t,
+            Tile::Split {
+                layout: SplitLayout::Rows,
+                ..
+            }
+        ));
+        check(&t, true);
+    }
+
+    #[test]
+    fn move_focused_swaps_siblings() {
+        let mut t = split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b"), Tile::leaf("c")],
+        );
+        // focus 'a', move right → [b, a, c], focus follows to index 1
+        assert!(t.move_focused(Dir::Right));
+        check(&t, true);
+        assert_eq!(kinds(&t), vec!["b", "a", "c"]);
+        assert_eq!(t.focused_leaf().map(focused_kind), Some("a".to_string()));
+        assert!(!t.move_focused(Dir::Up), "no vertical sibling in Cols");
     }
 
     // --- randomized property test -------------------------------------------
