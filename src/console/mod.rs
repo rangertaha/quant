@@ -25,6 +25,9 @@ pub mod trie;
 // Layout persistence — tree.json (build stage 3a). Not yet wired to the app.
 #[allow(dead_code)]
 pub mod persist;
+// Rendering the Tile tree (build stage 3b). Not yet wired to the app.
+#[allow(dead_code)]
+pub mod render;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};

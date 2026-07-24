@@ -1,0 +1,241 @@
+//! Rendering the Tile tree — a pure function of the tree (tiling.md §5).
+//!
+//! Walk the tree each frame: `Rows`/`Cols` divide the Rect by ppt weights;
+//! `Tabbed`/`Stacked` draw a one-line strip and give the body to the focused
+//! child; leaves draw a bordered box (accent border when focused). A Rect
+//! below a widget's minimum shows a "too small" cell instead of corrupting
+//! content. Widget *content* is a later stage — a leaf renders its kind as a
+//! placeholder for now. No mutation, no I/O.
+
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+
+use super::theme::Theme;
+use super::tile::{SplitLayout, Tile, PPT};
+
+/// Below this the content can't render usefully — show a marker instead.
+const MIN_W: u16 = 8;
+const MIN_H: u16 = 3;
+
+/// Render `tile` into `area`. `on_focus` = this node is on the root→leaf focus
+/// path (so a leaf with `on_focus` is THE focused leaf).
+pub fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, theme: &Theme) {
+    if area.width < MIN_W || area.height < MIN_H {
+        f.render_widget(Paragraph::new("▢").style(theme.muted()), area);
+        return;
+    }
+    match tile {
+        Tile::Leaf { .. } => render_leaf(f, area, tile, on_focus, theme),
+        Tile::Split {
+            layout,
+            children,
+            weights,
+            focused,
+            ..
+        } => {
+            if children.is_empty() {
+                render_splash(f, area, theme);
+                return;
+            }
+            match layout {
+                SplitLayout::Rows | SplitLayout::Cols => {
+                    let axis = Axis {
+                        layout: *layout,
+                        children,
+                        weights,
+                        focused: *focused,
+                        on_focus,
+                    };
+                    render_axis(f, area, &axis, theme);
+                }
+                SplitLayout::Tabbed | SplitLayout::Stacked => {
+                    render_tabbed(f, area, children, *focused, on_focus, theme);
+                }
+            }
+        }
+    }
+}
+
+fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, theme: &Theme) {
+    let Tile::Leaf { name, widget, .. } = tile else {
+        return;
+    };
+    let title = match name {
+        Some(n) => format!(" {n} · {} ", widget.kind),
+        None => format!(" {} ", widget.kind),
+    };
+    let block = Block::default()
+        .title(title)
+        .title_style(if on_focus {
+            theme.focus()
+        } else {
+            theme.title()
+        })
+        .borders(Borders::ALL)
+        .border_style(theme.border(on_focus));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    // Placeholder content until the Widget trait lands (stage 3c).
+    f.render_widget(
+        Paragraph::new(Line::styled(format!("[{}]", widget.kind), theme.muted())),
+        inner,
+    );
+}
+
+/// A Rows/Cols split's render inputs.
+struct Axis<'a> {
+    layout: SplitLayout,
+    children: &'a [Tile],
+    weights: &'a [u16],
+    focused: usize,
+    on_focus: bool,
+}
+
+fn render_axis(f: &mut Frame, area: Rect, axis: &Axis, theme: &Theme) {
+    let constraints: Vec<Constraint> = axis
+        .weights
+        .iter()
+        .map(|&w| Constraint::Ratio(u32::from(w), u32::from(PPT)))
+        .collect();
+    let rects = if axis.layout == SplitLayout::Cols {
+        Layout::horizontal(constraints).split(area)
+    } else {
+        Layout::vertical(constraints).split(area)
+    };
+    for (i, (rect, child)) in rects.iter().zip(axis.children).enumerate() {
+        render_tree(f, *rect, child, axis.on_focus && i == axis.focused, theme);
+    }
+}
+
+fn render_tabbed(
+    f: &mut Frame,
+    area: Rect,
+    children: &[Tile],
+    focused: usize,
+    on_focus: bool,
+    theme: &Theme,
+) {
+    let [strip, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+
+    let mut spans: Vec<Span> = Vec::new();
+    for (i, child) in children.iter().enumerate() {
+        let active = i == focused;
+        spans.push(Span::styled(
+            format!(" {} ", tab_label(child, i)),
+            if active { theme.focus() } else { theme.muted() },
+        ));
+        spans.push(Span::raw(" "));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), strip);
+
+    if let Some(child) = children.get(focused) {
+        render_tree(f, body, child, on_focus, theme);
+    }
+}
+
+fn render_splash(f: &mut Frame, area: Rect, theme: &Theme) {
+    let lines = vec![
+        Line::raw(""),
+        Line::styled("  Ctrl-w n  add widget", theme.muted()),
+        Line::styled("  :         command / search", theme.muted()),
+        Line::styled("  F1        help", theme.muted()),
+    ];
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+fn tab_label(t: &Tile, idx: usize) -> String {
+    match t {
+        Tile::Split { name: Some(n), .. } | Tile::Leaf { name: Some(n), .. } => n.clone(),
+        Tile::Leaf { widget, .. } => widget.kind.clone(),
+        Tile::Split { .. } => format!("tab {}", idx + 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::console::tile::SplitLayout;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn draw(tile: &Tile, w: u16, h: u16) -> String {
+        let theme = Theme::dark();
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render_tree(f, f.area(), tile, true, &theme))
+            .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn blank_root_shows_the_splash() {
+        let frame = draw(&Tile::root(), 60, 12);
+        assert!(frame.contains("add widget"), "{frame}");
+        assert!(frame.contains("help"), "{frame}");
+    }
+
+    #[test]
+    fn tabbed_draws_tab_strip_and_focused_body() {
+        let mut t = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::split(
+                    SplitLayout::Cols,
+                    vec![Tile::leaf("bots"), Tile::leaf("runs")],
+                )
+                .named("monitor"),
+                Tile::leaf("alerts").named("risk"),
+            ],
+        );
+        // focus the first tab (monitor), first pane (bots)
+        if let Tile::Split { focused, .. } = &mut t {
+            *focused = 0;
+        }
+        let frame = draw(&t, 100, 20);
+        assert!(
+            frame.contains("monitor") && frame.contains("risk"),
+            "tab strip: {frame}"
+        );
+        assert!(
+            frame.contains("bots") && frame.contains("runs"),
+            "both panes: {frame}"
+        );
+        assert!(
+            !frame.contains("alerts"),
+            "inactive tab body not drawn: {frame}"
+        );
+    }
+
+    #[test]
+    fn split_divides_space_and_marks_focus() {
+        let mut t = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+        );
+        if let Tile::Split { focused, .. } = &mut t {
+            *focused = 1; // focus runs
+        }
+        let frame = draw(&t, 100, 12);
+        // both leaves rendered as bordered boxes with their kind
+        assert!(frame.contains("bots") && frame.contains("runs"), "{frame}");
+        assert!(
+            frame.contains('┌') || frame.contains('│'),
+            "borders drawn: {frame}"
+        );
+    }
+
+    #[test]
+    fn too_small_shows_marker() {
+        let frame = draw(&Tile::leaf("bots"), 4, 2);
+        assert!(frame.contains('▢'), "{frame}");
+    }
+}
