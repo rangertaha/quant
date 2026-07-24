@@ -241,6 +241,9 @@ pub struct App {
     /// Layout edits don't persist in read-only mode (another console owns the
     /// file, or the file is newer than this build).
     pub read_only: bool,
+    /// The current key mode (i3/neovim-style): `normal`, `resize`, or any mode
+    /// the operator's keybindings define. Resolves which binding table answers.
+    mode: String,
     /// The modal widget picker, when open.
     picker: Option<Picker>,
     /// The modal create/edit form, when open.
@@ -267,6 +270,7 @@ impl App {
             dirty: true,
             quit: false,
             read_only: false,
+            mode: "normal".into(),
             picker: None,
             form: None,
             store: super::widget::Store::new(),
@@ -380,8 +384,17 @@ impl App {
             self.picker_key(k.code);
             return;
         }
+        // In a non-normal mode, Esc returns to normal (i3/vim convention),
+        // unless a key sequence is mid-build (then it cancels the sequence).
+        if self.mode != "normal"
+            && k.code == crossterm::event::KeyCode::Esc
+            && !self.pending.is_active()
+        {
+            self.mode = "normal".into();
+            return;
+        }
         let chord = Chord::from_event(&k);
-        match self.keymap.resolve("normal", &mut self.pending, chord) {
+        match self.keymap.resolve(&self.mode, &mut self.pending, chord) {
             Resolve::Action { name, count } => self.do_action(&name, count),
             Resolve::Pending => {}
             // A key the tile layer didn't claim goes to the focused widget.
@@ -553,9 +566,18 @@ impl App {
     }
 
     fn do_action(&mut self, name: &str, count: Option<u32>) {
+        // `mode:<name>` switches the active key mode (i3/neovim modes).
+        if let Some(m) = name.strip_prefix("mode:") {
+            self.mode = m.to_string();
+            return;
+        }
         let n = i16::try_from(count.unwrap_or(1)).unwrap_or(1).max(1);
         let step = 50_i16.saturating_mul(n);
         match name {
+            "grow-width" => drop(self.tree.resize_focused(Dir::Right, step)),
+            "shrink-width" => drop(self.tree.resize_focused(Dir::Right, -step)),
+            "grow-height" => drop(self.tree.resize_focused(Dir::Down, step)),
+            "shrink-height" => drop(self.tree.resize_focused(Dir::Down, -step)),
             "focus-left" => drop(self.tree.focus_dir(Dir::Left)),
             "focus-right" => drop(self.tree.focus_dir(Dir::Right)),
             "focus-up" => drop(self.tree.focus_dir(Dir::Up)),
@@ -625,6 +647,15 @@ impl App {
         ])
         .areas(f.area());
 
+        // --- top-left: the current mode, vim-style, when not normal ---
+        if self.mode != "normal" {
+            f.render_widget(
+                Paragraph::new(format!(" -- {} -- ", self.mode.to_uppercase()))
+                    .style(self.theme.status(Severity::Warn)),
+                top,
+            );
+        }
+
         // --- top: permanent safety indicator (right edge) ---
         let (ind_text, ind_sev) = match safety.reach {
             Reach::Ok => (
@@ -688,7 +719,7 @@ impl App {
         // Bottom line: a building key sequence (which-key preview) wins;
         // otherwise the status message.
         if self.pending.is_active() {
-            let hints = self.keymap.which_key("normal", &self.pending);
+            let hints = self.keymap.which_key(&self.mode, &self.pending);
             let text: String = hints
                 .iter()
                 .take(8)
@@ -1050,6 +1081,37 @@ mod tests {
         app.handle_key(key(KeyCode::Char('w'), true));
         app.handle_key(key(KeyCode::Char('h'), false));
         assert_ne!(app.tree.focused_leaf().map(Tile::id), before, "focus moved");
+    }
+
+    #[test]
+    fn resize_mode_enters_resizes_and_esc_exits() {
+        let mut app = App::new(Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+        ));
+        assert_eq!(app.mode, "normal");
+        // Ctrl-w r → resize mode
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('r'), false));
+        assert_eq!(app.mode, "resize");
+        let f = frame(&app, 100, 16);
+        assert!(f.contains("-- RESIZE --"), "mode indicator: {f}");
+        // 'l' grows width in resize mode (not a normal-mode binding)
+        let before = if let Tile::Split { weights, .. } = &app.tree {
+            weights[0]
+        } else {
+            0
+        };
+        app.handle_key(key(KeyCode::Char('l'), false));
+        let after = if let Tile::Split { weights, .. } = &app.tree {
+            weights[0]
+        } else {
+            0
+        };
+        assert!(after > before, "resize grew width: {before} -> {after}");
+        // Esc returns to normal
+        app.handle_key(key(KeyCode::Esc, false));
+        assert_eq!(app.mode, "normal");
     }
 
     #[test]

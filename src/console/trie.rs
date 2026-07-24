@@ -336,6 +336,14 @@ fn default_bindings() -> Vec<Binding> {
         // help
         b("normal", "ctrl-w ?", "help", "help"),
         b("normal", "f1", "help", "help"),
+        // enter the i3-style resize sub-mode; Enter/Esc leaves it.
+        b("normal", "ctrl-w r", "mode:resize", "resize mode"),
+        b("resize", "h", "shrink-width", "width −"),
+        b("resize", "l", "grow-width", "width +"),
+        b("resize", "j", "grow-height", "height +"),
+        b("resize", "k", "shrink-height", "height −"),
+        b("resize", "enter", "mode:normal", "done"),
+        b("resize", "f1", "help", "help"),
     ]
 }
 
