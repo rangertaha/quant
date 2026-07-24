@@ -87,11 +87,10 @@
   <line class="arrow" x1="410" y1="304" x2="410" y2="276"/>
   <text class="flow" x="402" y="296" text-anchor="end">signals</text>
 
-  <!-- PLANNED store, a future kind -->
-  <rect class="planned" x="510" y="306" width="160" height="66" rx="10"/>
-  <text class="tag"  x="660" y="322" text-anchor="end">PLANNED</text>
+  <!-- Knowledge store: entities/news/config built; RAG planned -->
+  <rect class="store" x="510" y="306" width="160" height="66" rx="10"/>
   <text class="name" x="590" y="336" text-anchor="middle">knowledge_store</text>
-  <text class="sub"  x="590" y="353" text-anchor="middle">SurrealDB · RAG · news</text>
+  <text class="sub"  x="590" y="353" text-anchor="middle">SurrealDB · news · RAG*</text>
   <line class="feed" x1="590" y1="304" x2="590" y2="276"/>
 
   <!-- PORTS band: layer-bound kinds keep their trait in the owning layer -->

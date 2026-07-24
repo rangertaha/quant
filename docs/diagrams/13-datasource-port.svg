@@ -64,6 +64,7 @@
   <rect class="comp" x="404" y="340" width="70" height="40" rx="8"/><text class="sub" x="439" y="364" text-anchor="middle">Binance</text>
   <rect class="comp" x="482" y="340" width="70" height="40" rx="8"/><text class="sub" x="517" y="364" text-anchor="middle">Massive</text>
   <rect class="comp" x="560" y="340" width="60" height="40" rx="8"/><text class="sub" x="590" y="364" text-anchor="middle">Kalshi</text>
+  <rect class="comp" x="628" y="340" width="88" height="40" rx="8"/><text class="sub" x="672" y="364" text-anchor="middle">Polymarket</text>
 
   <!-- access modes -->
   <text class="bandlbl" x="700" y="126">ACCESS MODES</text>

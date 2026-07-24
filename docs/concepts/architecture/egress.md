@@ -4,7 +4,9 @@
 > paper / scaled brokers, the `Notifier` port, the notification bus, and the log
 > and webhook notifiers are built; the Coinbase live broker is built up to
 > arming, signing, and reconciliation reads but its **armed order placement is
-> deliberately unbuilt** (`LIVE.NOT_IMPLEMENTED`); the Kalshi broker and a
+> deliberately unbuilt** (`LIVE.NOT_IMPLEMENTED`); the Polymarket broker signs
+> (EIP-712, vector-verified) but returns `LIVE.SANDBOX_VALIDATION_REQUIRED`
+> instead of sending; the Kalshi broker and a
 > dedicated Telegram notifier are planned; server-side alert *firing* is not yet
 > wired. The [top-level architecture](../../diagrams/00-architecture.svg) shows
 > where this block sits; this page zooms into its components.
@@ -65,7 +67,7 @@ one:
 | `PaperBroker` | dry-run on a live feed | wraps `SimulatedBroker` — same slippage/fee model, but referenced to the just-closed bar's close (the live timing) | none | ✅ built |
 | `ScaledBroker<B>` | wrapper | delegates, scaling order qty by a constant | inherits inner | ✅ built |
 | `CoinbaseBroker` | live | dry-run: synthetic fill at reference; armed: REST | signed REST **when armed** | ⚠️ built (HMAC signing, balances), never *registered* on the live path — `serve` uses `PaperBroker` |
-| `PolymarketBroker` | live (CLOB) | signed REST | signed REST | ⚠️ built (L2-auth signing), armed submission unbuilt; not registered |
+| `PolymarketBroker` | live (CLOB) | signed REST | signed REST | ⚠️ built — L2 auth + EIP-712 order signing; armed submit signs and returns `LIVE.SANDBOX_VALIDATION_REQUIRED` (never sends); registered as the dataflow `polymarket_broker` service |
 | Kalshi | live (CLOB) | — | — | ✗ planned |
 
 - **`SimulatedBroker`** — the one place a backtest can lie, so its `FillConfig`

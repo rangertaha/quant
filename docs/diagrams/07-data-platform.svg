@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" role="img" aria-label="Data platform: heterogeneous sources land in one dimensional envelope, routed to the right store per shape — Parquet+DataFusion and object store built, SurrealDB planned.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" role="img" aria-label="Data platform: heterogeneous sources land in one dimensional envelope, routed to the right store per shape — Parquet+DataFusion, object store and SurrealDB built (RAG/vectors planned).">
   <defs>
     <style>
       text{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
@@ -77,11 +77,10 @@
   <text class="sub"  x="744" y="214" text-anchor="middle">dimensional time-series · SQL</text>
   <text class="sub"  x="744" y="229" text-anchor="middle">same foundation as InfluxDB 3</text>
 
-  <rect class="planned" x="560" y="254" width="368" height="70" rx="9"/>
-  <text class="tag"  x="918" y="270" text-anchor="end">PLANNED</text>
+  <rect class="store" x="560" y="254" width="368" height="70" rx="9"/>
   <text class="name" x="744" y="284" text-anchor="middle">SurrealDB</text>
-  <text class="sub"  x="744" y="302" text-anchor="middle">entities · relations · documents</text>
-  <text class="sub"  x="744" y="317" text-anchor="middle">news · vectors (RAG)</text>
+  <text class="sub"  x="744" y="302" text-anchor="middle">entities · relations · news · config (built)</text>
+  <text class="sub"  x="744" y="317" text-anchor="middle">vectors / RAG (planned)</text>
 
   <rect class="store" x="560" y="340" width="368" height="70" rx="9"/>
   <text class="name" x="744" y="368" text-anchor="middle">Object store — local · S3 · GCS</text>

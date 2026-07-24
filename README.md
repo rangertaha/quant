@@ -5,8 +5,13 @@
 > An event-driven algorithmic trading system in Rust. Bots are sandboxed Rhai
 > scripts. One process, zero required services.
 
-> **Status: M0–M6 built (dry-run), M7 mostly landed.** Backtesting, Rhai bots,
-> point-in-time signals, a second venue (Kraken), background jobs, the risk gate,
+> **Status: M0–M6 built (dry-run), M7 mostly landed — plus post-M7 work:**
+> SurrealDB stores (entities · config · secrets · news), multi-user auth +
+> YubiKey 2FA, Polymarket paper trading with gated EIP-712 signing, smart order
+> routing, Prometheus metrics, and the dataflow-engine kernel
+> (docs/planning/dataflow-engine/). Backtesting, Rhai bots,
+> point-in-time signals, more venues (Kraken · Binance · Kalshi · Polymarket),
+> background jobs, the risk gate,
 > and the control plane all run today. Live order submission does **not** — the
 > Coinbase broker signs, arms, and refuses at the last step by design
 > ([roadmap](docs/planning/roadmap.md)).
@@ -35,7 +40,7 @@ paper trader, or a live trader, with no change to bot code.
 flowchart LR
     subgraph edges["pluggable edges"]
         direction TB
-        DS["DataSource<br/>coinbase · kraken"]
+        DS["DataSource<br/>coinbase · kraken · binance<br/>kalshi · polymarket"]
         SS["SignalSource"]
         BOT["Bot (*.rhai)"]
     end
@@ -128,7 +133,7 @@ quant serve --bind 127.0.0.1:8088 \
 ```
 
 `--from` accepts absolute dates and relative offsets (`2y`, `30d`). `--venue`
-selects the data source (`coinbase` or `kraken`).
+selects the data source (`coinbase`, `kraken`, `binance`, `kalshi`, `polymarket_us`…).
 
 Live trading is **not** reachable from the CLI. The Coinbase broker exists and
 is fully disarmed; see [security](docs/operate/security.md#arming-gates).

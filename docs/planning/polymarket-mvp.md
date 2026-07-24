@@ -26,12 +26,12 @@
 ## What already exists
 
 - **Data:** Polymarket CLOB *market* websocket book feed, normalized + unit-tested
-  (`src/plugins/ingress/data_source/polymarket_ws.rs`). Keyless/public. NOT yet wired
-  into the live loop (book feeds are currently un-consumed in production).
-- **Broker:** `src/plugins/egress/broker/polymarket.rs` (439 lines) — credential
-  plumbing (POLY_* by name), L2 HMAC request signing, `test_credentials`, and a
-  DRY-RUN `submit` (logs "not sent"). EIP-712 order signing (needs the wallet private
-  key) is deliberately unbuilt.
+  (`src/plugins/ingress/data_source/polymarket_ws.rs`). Keyless/public. Wired into
+  the live/paper loop via synthesized mid ticks (stage A).
+- **Broker:** `src/plugins/egress/broker/polymarket.rs` — credential plumbing
+  (POLY_* by name), L2 HMAC request signing, `test_credentials`, DRY-RUN `submit`
+  when disarmed, and vector-verified EIP-712 order signing (stage D): armed submit
+  SIGNS and returns `LIVE.SANDBOX_VALIDATION_REQUIRED` — never sends.
 - **Live path:** `quant bot live` gated with `LIVE.NOT_WIRED`; `--acknowledged` flag
   exists.
 
@@ -68,9 +68,9 @@
   This connects to the Polymarket CLOB market socket, synthesizes mid-ticks, builds
   bars, runs the threshold bot through the sizer + gate, simulates fills, and writes
   a run artifact (`quant tasks list`).
-- **D — real EIP-712 CLOB order placement.** [no $, gated] **Scoped, NOT yet built.**
-  Replaces the armed branch of `PolymarketBroker::submit` (today `LIVE.NOT_IMPLEMENTED`,
-  polymarket.rs:227) with real signing. Design:
+- **D — real EIP-712 CLOB order placement.** [no $, gated] **DONE — see the status block below.**
+  Replaces the armed branch of `PolymarketBroker::submit` (now `LIVE.SANDBOX_VALIDATION_REQUIRED` —
+  signed, never sent) with real signing. Design:
   - **Deps (pure-Rust, fits the everything-in-Rust constraint):** `k256` (secp256k1
     ECDSA, RFC-6979 deterministic sign + recovery id) + a keccak256 (`sha3`/
     `tiny-keccak`, already transitively present). NOT `alloy`/`ethers` — those pull a

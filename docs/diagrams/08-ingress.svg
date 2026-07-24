@@ -41,7 +41,7 @@
   <text class="name" x="115" y="196" text-anchor="middle">providers</text>
   <text class="sub"  x="115" y="220" text-anchor="middle">coinbase · kraken</text>
   <text class="sub"  x="115" y="235" text-anchor="middle">binance · massive</text>
-  <text class="sub"  x="115" y="250" text-anchor="middle">kalshi</text>
+  <text class="sub"  x="115" y="250" text-anchor="middle">kalshi · polymarket</text>
   <text class="sub"  x="115" y="300" text-anchor="middle">funding · http</text>
   <text class="sub"  x="115" y="315" text-anchor="middle">ws · channel</text>
 

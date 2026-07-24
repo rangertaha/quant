@@ -46,7 +46,7 @@
   <text class="name" x="370" y="176" text-anchor="middle">Venue socket</text>
   <text class="sub"  x="370" y="198" text-anchor="middle">connect → subscribe</text>
   <text class="sub"  x="370" y="213" text-anchor="middle">coinbase · binance · massive</text>
-  <text class="sub"  x="370" y="228" text-anchor="middle">kalshi (signed auth)</text>
+  <text class="sub"  x="370" y="228" text-anchor="middle">kalshi (signed) · polymarket</text>
   <text class="sub"  x="370" y="248" text-anchor="middle">parse · drop malformed</text>
 
   <!-- channel -->

@@ -1,6 +1,9 @@
 # Roadmap
 
-> Status: current through M7 (signals, jobs). M4 met; M8–M9 (desktop app) in
+> Status: current through M7 (signals, jobs); post-M7 shipped work (SurrealDB
+> stores, auth + 2FA, Polymarket paper + gated signing, smart routing, metrics,
+> the dataflow engine) is tracked in docs/index.md and
+> [dataflow-engine/plan.md](dataflow-engine/plan.md). M4 met; M8–M9 (desktop app) in
 > progress. See [index.md](../index.md).
 
 Deliberately front-loads the end-to-end path. **M1 is the milestone v1 never

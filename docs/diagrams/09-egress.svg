@@ -52,8 +52,8 @@
   <rect class="comp" x="420" y="142" width="180" height="80" rx="10"/>
   <text class="name" x="510" y="164" text-anchor="middle">Brokers</text>
   <text class="sub"  x="510" y="184" text-anchor="middle">Simulated · Paper</text>
-  <text class="sub"  x="510" y="199" text-anchor="middle">Coinbase (live)</text>
-  <text class="sub"  x="510" y="214" text-anchor="middle">Kalshi (planned)</text>
+  <text class="sub"  x="510" y="199" text-anchor="middle">Coinbase (disarmed)</text>
+  <text class="sub"  x="510" y="214" text-anchor="middle">Polymarket (signs, gated)</text>
 
   <rect class="actor" x="630" y="142" width="150" height="80" rx="10"/>
   <text class="name" x="705" y="172" text-anchor="middle">Venue</text>

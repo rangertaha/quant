@@ -5,7 +5,7 @@
 > a keyless CLOB candle adapter (`polymarket.rs`, `prices-history` → bars), a
 > keyless L2 book websocket (`polymarket_ws.rs`), and a **disarmed** L2-auth
 > egress broker (`egress/broker/polymarket.rs`) — credentials read by name, order
-> placement (EIP-712) deliberately unbuilt, no live trade. `for_venue` returns a
+> placement signs (EIP-712, vector-verified) but never sends — gated on operator sandbox validation; no live trade. `for_venue` returns a
 > real adapter for every venue now. This document remains the design reference.
 > Composes with [multi-asset.md](multi-asset.md) and
 > [market-data-levels.md](market-data-levels.md).
@@ -76,8 +76,9 @@ to add prediction markets is the event/outcome book, not another candle source.
 4. **Execution (partial) — disarmed.** `egress/broker/polymarket.rs`: a
    Coinbase-style disarmed broker with CLOB L2 HMAC auth (`test_credentials` does
    an authenticated read), credentials read by name (env / secrets store, never
-   hardcoded). `submit` is gated: dry-run when disarmed, `LIVE.NOT_IMPLEMENTED`
-   when armed — order placement needs EIP-712 wallet signing (shares infra with
+   hardcoded). `submit` is gated: dry-run when disarmed; when armed it now
+   EIP-712-SIGNS the order (vector-verified, `eip712.rs`) and returns
+   `LIVE.SANDBOX_VALIDATION_REQUIRED` — signed, deliberately not sent (shares infra with
    the [DEX backlog]), a deliberate follow-up; no live trade is ever placed.
 
 ## Non-goals (for now)

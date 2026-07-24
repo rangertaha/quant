@@ -1,5 +1,12 @@
 # Multi-feed / multi-venue concurrency (task #35)
 
+> **Forward pointer:** the dataflow engine
+> ([dataflow-engine/plan.md](dataflow-engine/plan.md)) has since built a
+> deterministic multi-source **frontier merge** plus live service reconcile
+> (`src/dataflow/frontier.rs`); it is the forward design for this problem. This
+> document still describes the real gap in the LEGACY `server/runner.rs` path
+> (line references have drifted with refactors).
+
 **Status:** tracked, not scheduled. Large, money-path-critical — deferred here
 with a concrete plan rather than crammed. Owner: `src/server/runner.rs`,
 `src/server/main.rs` wiring, `src/plugins/egress/broker/`.

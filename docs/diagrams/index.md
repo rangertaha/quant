@@ -26,7 +26,7 @@ into its own diagram below.
 How data moves end to end: venue feeds enter at the left, become orders, and
 return as fills — one API fronts every stage. The catalogue runs on a
 **pluggable object-store backend** (local · S3 · GCS — built). Still-planned
-components are drawn dashed/amber: the **SurrealDB** knowledge store (entities ·
+components are drawn dashed/amber. The **SurrealDB** knowledge store is now BUILT (entities ·
 relations · news · RAG).
 
 ![System data flow](01-system-dataflow.svg)
@@ -55,7 +55,7 @@ a projection folded from the log. Replay rebuilds it after a crash.
 
 Inbound kinds bring data in, the core processes, outbound kinds send it out.
 Adding a plugin is one registry entry; layer-bound ports stay in their layer.
-A planned `knowledge_store` kind (SurrealDB) is drawn dashed/amber.
+The `knowledge_store` kind (SurrealDB) is built — entities/news/config; RAG remains planned.
 
 ![Plugins by kind](05-plugins.svg)
 
@@ -101,9 +101,9 @@ SQL surface. Ticks are transient; L1/L2/L3 are planned.
 
 ![Market Data store](10-market-data-db.svg)
 
-### 11 · Analysis store — entities, relations, news, RAG (planned)
+### 11 · Analysis store — entities · relations · news (built), RAG (planned)
 
-The planned SurrealDB knowledge store: the non-time-series side behind the
+The SurrealDB knowledge store (built; RAG planned): the non-time-series side behind the
 prices. See [planning/data-platform.md](../planning/data-platform.md).
 
 ![Analysis store](11-analysis-db.svg)
