@@ -557,7 +557,7 @@ impl Grid {
         if dy < hdr {
             return false;
         }
-        let body_h = (self.area_h as usize).saturating_sub(1).max(1);
+        let body_h = self.body_h();
         let cursor = self.cursor.min(vis.len() - 1);
         let top = window_start(cursor, body_h, vis.len());
         let target = (top + (dy - hdr)).min(vis.len() - 1);
@@ -581,6 +581,19 @@ impl Grid {
     pub fn set_area(&mut self, w: u16, h: u16) {
         self.area_w = w;
         self.area_h = h;
+    }
+
+    /// Lines available for data rows: the area minus the header, minus the live
+    /// search line when it is shown (so the window never paints past the tile
+    /// and clips the cursor row). At least one row always renders. Shared by
+    /// `render` and `click_row` so the on-screen mapping stays consistent.
+    fn body_h(&self) -> usize {
+        let chrome = if self.searching || !self.query.is_empty() {
+            2 // header + search line
+        } else {
+            1 // header only
+        };
+        (self.area_h as usize).saturating_sub(chrome).max(1)
     }
 
     /// All columns in effective display order: the configured order first (for
@@ -870,7 +883,18 @@ impl Grid {
             for r in rows {
                 let Some(cell) = r.cells.get(i) else { continue };
                 if a.op.test(&cell.text, &a.value) {
-                    let key = format!("{}|{}|{}|{}", a.col, a.op.as_str(), a.value, r.key);
+                    // Include severity+message so two distinct rules sharing a
+                    // col/op/value on the same row each fire (else the second is
+                    // permanently suppressed by the first's crossing).
+                    let key = format!(
+                        "{}|{}|{}|{}|{}|{}",
+                        a.col,
+                        a.op.as_str(),
+                        a.value,
+                        a.severity,
+                        a.message,
+                        r.key
+                    );
                     if !self.fired.contains(&key) {
                         let message = if a.message.is_empty() {
                             format!("{} {} {}", a.col, a.op.as_str(), a.value)
@@ -1164,8 +1188,10 @@ impl Grid {
         let widths = self.col_widths(columns, &vcols, &vis);
         let col_window = self.window_cols(&widths);
 
-        // Vertical window: rows minus the header line, keep the cursor visible.
-        let body_h = (self.area_h as usize).saturating_sub(1).max(1);
+        // Vertical window: rows minus the header (and search line), cursor kept
+        // visible. `body_h` reserves the search line so the window doesn't
+        // overflow the tile and clip the bottom (cursor) row.
+        let body_h = self.body_h();
         let top = window_start(cursor, body_h, vis.len());
 
         let mut out = Vec::with_capacity(body_h + 2);
@@ -1224,7 +1250,12 @@ impl Grid {
     /// The highlight tone for a cell, if a rule matches (whole-row rules win).
     fn highlight_for(&self, col: &Column, row: &GridRow, columns: &[Column]) -> Option<Tone> {
         for rule in &self.highlights {
-            let target_idx = columns.iter().position(|c| c.key == rule.col)?;
+            // A rule naming a column that isn't present is skipped, not fatal —
+            // a stale/typo'd key must not disable the rules that follow it
+            // (matches `filtered`/`poll_alerts`, which also skip-and-continue).
+            let Some(target_idx) = columns.iter().position(|c| c.key == rule.col) else {
+                continue;
+            };
             let val = row
                 .cells
                 .get(target_idx)
@@ -1388,6 +1419,95 @@ mod tests {
         assert_eq!(g.selected_key(&c, &r).as_deref(), Some("c"));
         g.handle_key(chord('g'), &c, &r);
         assert_eq!(g.selected_key(&c, &r).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn highlight_skips_an_unknown_column_and_still_applies_later_rules() {
+        // A rule naming a missing column must be skipped, not abort every rule
+        // after it (regression: a `?` used to return None from the whole fn).
+        let mut config = BTreeMap::new();
+        config.insert(
+            "highlights".to_string(),
+            serde_json::json!([
+                { "col": "gone", "op": "eq", "value": "X", "tone": "warn", "target": "row" },
+                { "col": "state", "op": "eq", "value": "STOP", "tone": "danger", "target": "row" }
+            ]),
+        );
+        let g = Grid::from_config(&config);
+        let mut g = g;
+        g.set_area(40, 10);
+        let c = cols(&["name", "state"]);
+        let r = rows(&[("a", &["A", "RUN"]), ("b", &["B", "STOP"])]);
+        let out = g.render(&c, &r);
+        // out[0] = header, out[1] = row a (cursor → Focus), out[2] = row b (STOP).
+        let row_b = &out[2];
+        assert_eq!(
+            row_b.cells[0].tone,
+            Tone::Danger,
+            "the STOP rule still fires despite the earlier unknown-column rule"
+        );
+    }
+
+    #[test]
+    fn search_line_keeps_the_cursor_row_on_screen() {
+        // With the search line shown, the row window must reserve it so the
+        // bottom (cursor) row isn't painted past the tile and clipped.
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 5); // header + search + 3 data rows
+        let c = cols(&["name"]);
+        let data: Vec<(&str, &[&str])> = vec![
+            ("a", &["n1"]),
+            ("b", &["n2"]),
+            ("c", &["n3"]),
+            ("d", &["n4"]),
+            ("e", &["n5"]),
+        ];
+        let r = rows(&data);
+        g.handle_key(chord('/'), &c, &r); // start typing a search
+        g.handle_key(chord('n'), &c, &r); // query "n" matches every row
+        g.handle_key(
+            Chord {
+                code: KeyCode::Enter,
+                ctrl: false,
+                alt: false,
+            },
+            &c,
+            &r,
+        ); // commit: the search line stays shown, keys resume navigating
+        g.handle_key(chord('G'), &c, &r); // jump to the last row
+        assert_eq!(g.selected_key(&c, &r).as_deref(), Some("e"));
+        let out = g.render(&c, &r);
+        // 5 lines total: search + header + 3 rows — never more than the area.
+        assert!(out.len() <= 5, "window never exceeds the tile height");
+        // The cursor row (Focus tone) is among the painted rows.
+        let has_cursor = out
+            .iter()
+            .any(|row| row.cells.first().is_some_and(|c| c.tone == Tone::Focus));
+        assert!(has_cursor, "the cursor row stays visible while searching");
+    }
+
+    #[test]
+    fn distinct_alerts_on_the_same_cell_both_fire() {
+        // Two rules sharing col/op/value but differing in severity/message must
+        // each fire (regression: the dedup key omitted severity+message).
+        let mut config = BTreeMap::new();
+        config.insert(
+            "alerts".to_string(),
+            serde_json::json!([
+                { "col": "state", "op": "eq", "value": "STOP", "severity": "mid", "message": "watch" },
+                { "col": "state", "op": "eq", "value": "STOP", "severity": "high", "message": "halt" }
+            ]),
+        );
+        let mut g = Grid::from_config(&config);
+        g.set_area(40, 10);
+        let c = cols(&["name", "state"]);
+        let r = rows(&[("a", &["A", "STOP"])]);
+        let fired = g.poll_alerts(&c, &r);
+        assert_eq!(fired.len(), 2, "both distinct rules fire on the same row");
+        let msgs: Vec<&str> = fired.iter().map(|f| f.message.as_str()).collect();
+        assert!(msgs.contains(&"watch") && msgs.contains(&"halt"));
+        // A second poll with no change re-fires nothing (each stays de-duped).
+        assert!(g.poll_alerts(&c, &r).is_empty());
     }
 
     #[test]
