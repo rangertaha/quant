@@ -48,6 +48,25 @@ impl SplitLayout {
             SplitLayout::Tabbed | SplitLayout::Stacked => Orientation::Stack,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SplitLayout::Rows => "rows",
+            SplitLayout::Cols => "cols",
+            SplitLayout::Stacked => "stacked",
+            SplitLayout::Tabbed => "tabbed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<SplitLayout> {
+        Some(match s {
+            "rows" => SplitLayout::Rows,
+            "cols" => SplitLayout::Cols,
+            "stacked" => SplitLayout::Stacked,
+            "tabbed" => SplitLayout::Tabbed,
+            _ => return None,
+        })
+    }
 }
 
 /// A focus/move direction.
@@ -116,6 +135,37 @@ impl Tile {
             id: fresh_id(),
             name: None,
             widget: WidgetSpec::new(kind),
+        }
+    }
+
+    /// Reconstruct a leaf from persisted parts (fresh runtime id).
+    pub(crate) fn leaf_named(name: Option<String>, widget: WidgetSpec) -> Tile {
+        Tile::Leaf {
+            id: fresh_id(),
+            name,
+            widget,
+        }
+    }
+
+    /// Reconstruct a split from persisted parts (fresh runtime id). Weights /
+    /// focus are taken as-is; call `normalize` afterwards to enforce invariants
+    /// on a possibly hand-edited file.
+    pub(crate) fn split_full(
+        layout: SplitLayout,
+        name: Option<String>,
+        hide_unless_permission: Option<String>,
+        children: Vec<Tile>,
+        weights: Vec<u16>,
+        focused: usize,
+    ) -> Tile {
+        Tile::Split {
+            id: fresh_id(),
+            layout,
+            name,
+            hide_unless_permission,
+            children,
+            weights,
+            focused,
         }
     }
 

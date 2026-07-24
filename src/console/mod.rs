@@ -22,6 +22,9 @@ pub mod tile;
 // The sequence-trie keymap (build stage 2b). Not yet wired to the event loop.
 #[allow(dead_code)]
 pub mod trie;
+// Layout persistence — tree.json (build stage 3a). Not yet wired to the app.
+#[allow(dead_code)]
+pub mod persist;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
