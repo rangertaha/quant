@@ -264,6 +264,23 @@ The widget picker is schema-fed: its list = built-in panel kinds ⊕ one
 entry per entity type ("records of …") ⊕ enabled custom views — so new
 types automatically become placeable widgets.
 
+**Startup restore (the console is stateless — the store is the memory):**
+
+On launch the app rebuilds itself entirely from entity records, in order:
+
+1. `theme` records → palette (else built-in navy)
+2. `keybinding` records → keymap overlays (else defaults)
+3. `view` records → each Section's layout tree + every widget's own
+   config (which entity type a records widget shows, its filter/sort,
+   a deck's seed) — placements land exactly where the operator left them
+4. `console-state` record → last active section + focused widget, restored
+   so reopening feels like never having left
+
+Missing/invalid records degrade to defaults silently (noted on the status
+line, never fatal) — a fresh database still boots a working console with
+the built-in MONITOR tree. Writes happen on each edit (not on exit), so a
+crash loses nothing. Records are per-user once config scoping lands.
+
 Build order: (1) focus in the tree + focused-panel keys, (2) move/resize/
 split/close/add verbs, (3) persist per-Section trees as `view` records,
 (4) fold MONITOR's fixed grid into a default tree record.
