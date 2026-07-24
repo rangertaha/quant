@@ -2173,6 +2173,32 @@ mod tests {
     }
 
     #[test]
+    fn live_data_tags_the_widget_border() {
+        // A money-path widget whose data is live gets a `· LIVE` tag (and, in
+        // the rendered buffer, a red border).
+        let tree = Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("account")]);
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/account",
+            serde_json::json!({"equity": "1", "kill_switch": false}),
+        );
+        app.snapshot.insert(
+            "/brokers",
+            serde_json::json!({"brokers": [{"connected": true, "paper": false}]}),
+        );
+        let f = frame(&mut app, 60, 10);
+        assert!(f.contains("account · LIVE"), "live widget tag: {f}");
+
+        // Paper broker → no tag on the widget border.
+        app.snapshot.insert(
+            "/brokers",
+            serde_json::json!({"brokers": [{"connected": true, "paper": true}]}),
+        );
+        let f = frame(&mut app, 60, 10);
+        assert!(!f.contains("account · LIVE"), "no live tag on paper: {f}");
+    }
+
+    #[test]
     fn danger_banner_reflects_account_state() {
         let mut app = sample_app();
         // Paper, kill ok, reachable → the chrome is quiet (no banner).

@@ -8,14 +8,14 @@
 //! placeholder for now. No mutation, no I/O.
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use super::theme::{Severity, Theme};
 use super::tile::{SplitLayout, Tile, PPT};
-use super::widget::{self, Align, Cell, Row, Snapshot, Store, Tone};
+use super::widget::{self, Align, Cell, DataMode, Row, Snapshot, Store, Tone};
 
 /// Below this the content can't render usefully — show a marker instead.
 const MIN_W: u16 = 8;
@@ -106,21 +106,56 @@ fn render_leaf(
             other => other.to_string(),
         },
     };
-    // Title carries the widget's interaction mode when it has one.
+    // The trading mode of the widget's data drives its border tint: LIVE reads
+    // red (money at risk), TESTING amber, paper/other plain.
+    let dmode = store
+        .get(id)
+        .map(|w| w.data_mode(snap))
+        .unwrap_or(DataMode::Other);
+    let dtag = match dmode {
+        DataMode::Live => " · LIVE",
+        DataMode::Testing => " · TEST",
+        _ => "",
+    };
+    // Title carries the data mode tag + the widget's interaction mode.
     let mode = store.get(id).and_then(|w| w.mode()).map(str::to_uppercase);
     let title = match &mode {
-        Some(m) => format!(" {label} · {m} "),
-        None => format!(" {label} "),
+        Some(m) => format!(" {label}{dtag} · {m} "),
+        None => format!(" {label}{dtag} "),
+    };
+    let (border_style, title_style) = match dmode {
+        DataMode::Live => {
+            let mut s = Style::default().fg(theme.danger);
+            if on_focus {
+                s = s.add_modifier(Modifier::BOLD);
+            }
+            (s, s)
+        }
+        DataMode::Testing => {
+            let s = Style::default().fg(theme.warn);
+            (
+                s,
+                if on_focus {
+                    theme.focus()
+                } else {
+                    theme.title()
+                },
+            )
+        }
+        _ => (
+            theme.border(on_focus),
+            if on_focus {
+                theme.focus()
+            } else {
+                theme.title()
+            },
+        ),
     };
     let block = Block::default()
         .title(title)
-        .title_style(if on_focus {
-            theme.focus()
-        } else {
-            theme.title()
-        })
+        .title_style(title_style)
         .borders(Borders::ALL)
-        .border_style(theme.border(on_focus));
+        .border_style(border_style);
     let inner = block.inner(area);
     f.render_widget(block, area);
     // Hand the widget its content area (so a scroller can window), then view.

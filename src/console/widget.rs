@@ -35,6 +35,20 @@ pub enum Tone {
     Selected,
 }
 
+/// The trading mode of the data a widget is showing. Drives the widget's border
+/// tint — a `Live` widget is money-at-risk and reads red.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataMode {
+    /// A live broker is armed — real capital.
+    Live,
+    /// Paper trading (a connected paper broker).
+    Paper,
+    /// Pure simulation — no broker attached.
+    Testing,
+    /// Not money-path data (entity records, notices, …).
+    Other,
+}
+
 /// One cell of a row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cell {
@@ -202,6 +216,35 @@ pub trait Widget {
     fn wants_raw_keys(&self) -> bool {
         false
     }
+    /// The trading mode of the data this widget shows — drives its border tint.
+    /// Default: `Other` (not money-path). Money-path monitors override this.
+    fn data_mode(&self, _snap: &Snapshot) -> DataMode {
+        DataMode::Other
+    }
+}
+
+/// The system trading mode from the broker state: `Live` if any connected
+/// broker is real, `Paper` if only paper brokers are connected, else `Testing`
+/// (no broker attached — pure simulation).
+pub(crate) fn system_mode(snap: &Snapshot) -> DataMode {
+    let brokers = snap
+        .get("/brokers")
+        .and_then(|v| v.get("brokers"))
+        .and_then(Value::as_array);
+    match brokers {
+        Some(bs) if !bs.is_empty() => {
+            let live = bs.iter().any(|b| {
+                b.get("connected").and_then(Value::as_bool).unwrap_or(false)
+                    && !b.get("paper").and_then(Value::as_bool).unwrap_or(true)
+            });
+            if live {
+                DataMode::Live
+            } else {
+                DataMode::Paper
+            }
+        }
+        _ => DataMode::Testing,
+    }
 }
 
 /// Per-leaf widget instances, so cursor/scroll state survives refresh
@@ -352,6 +395,9 @@ impl Widget for BotsWidget {
     fn data_needs(&self) -> Vec<DataKey> {
         vec![DataKey::Route("/bots".into())]
     }
+    fn data_mode(&self, snap: &Snapshot) -> DataMode {
+        system_mode(snap)
+    }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
         let (c, r) = self.data(snap);
         self.grid.render(&c, &r)
@@ -486,6 +532,9 @@ impl Widget for AccountWidget {
     fn data_needs(&self) -> Vec<DataKey> {
         one_route("/account")
     }
+    fn data_mode(&self, snap: &Snapshot) -> DataMode {
+        system_mode(snap)
+    }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
         let Some(a) = snap.get("/account") else {
             return Vec::new();
@@ -592,6 +641,9 @@ impl Widget for BrokersWidget {
     fn data_needs(&self) -> Vec<DataKey> {
         one_route("/brokers")
     }
+    fn data_mode(&self, snap: &Snapshot) -> DataMode {
+        system_mode(snap)
+    }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
         let (c, r) = self.data(snap);
         self.grid.render(&c, &r)
@@ -630,6 +682,9 @@ impl Widget for FlowWidget {
     }
     fn data_needs(&self) -> Vec<DataKey> {
         one_route("/metrics")
+    }
+    fn data_mode(&self, snap: &Snapshot) -> DataMode {
+        system_mode(snap)
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
         let Some(text) = snap.get("/metrics").and_then(Value::as_str) else {
@@ -1426,6 +1481,35 @@ mod tests {
         assert_eq!(
             entity_types(&snap),
             vec!["trader".to_string(), "desk".to_string()]
+        );
+    }
+
+    #[test]
+    fn system_mode_reflects_broker_state() {
+        let mut snap = Snapshot::default();
+        // No broker attached → pure simulation.
+        assert_eq!(system_mode(&snap), DataMode::Testing);
+        // A connected paper broker → paper.
+        snap.insert(
+            "/brokers",
+            json!({"brokers":[{"connected":true,"paper":true}]}),
+        );
+        assert_eq!(system_mode(&snap), DataMode::Paper);
+        // A connected real broker → live.
+        snap.insert(
+            "/brokers",
+            json!({"brokers":[{"connected":true,"paper":false}]}),
+        );
+        assert_eq!(system_mode(&snap), DataMode::Live);
+        // Money-path widgets report it; entity data is Other.
+        assert_eq!(AccountWidget.data_mode(&snap), DataMode::Live);
+        assert_eq!(
+            BotsWidget::new(&BTreeMap::new()).data_mode(&snap),
+            DataMode::Live
+        );
+        assert_eq!(
+            TableWidget::new(&BTreeMap::new()).data_mode(&snap),
+            DataMode::Other
         );
     }
 
