@@ -26,13 +26,19 @@ struct Widget {
 }
 ```
 
-**Workspaces are records, not code (decided 2026-07-29 — sections
-abolished):** a workspace = an entity record `{number, name, tree,
-required_permission?}`. The former 8 sections ship as SEED records on an
-empty store — renamable, deletable, rearrangeable. `1..9`, the tab row,
-and `:` search read the records. Invariants: ≥1 workspace always exists;
-every widget kind stays reachable via the picker/search even with all
-defaults deleted. Each workspace restores its own focus path.
+**Named tab containers, not workspaces (decided 2026-07-29, supersedes
+workspaces-as-records):** i3's Tabbed layout already gives us
+"workspaces" — any `Split` may carry `name: Option<String>` (+ optional
+`required_permission`), and the ROOT of the one tree is a `Tabbed` split
+whose named children are the former sections. The tab row is not chrome:
+it is the root container rendering its tabs. Tabs nest anywhere (tabs
+inside tiles inside tabs, exactly i3). Jump keys are just bindings that
+target a name or index (`1`..`9` seeded; `keybinding` records may bind
+any sequence to any named container). Persistence collapses to ONE
+`view` record holding the whole tree; the 8 defaults are seed children.
+Invariants: the root stays Tabbed with ≥1 child; every widget kind stays
+reachable via picker/search. Each container restores its own focus path
+(per-container markers already give this for free).
 
 **No footer (decided 2026-07-29):** chrome is ONE row — the workspace
 tabs. No persistent bottom bars: `:` summons a transient command line

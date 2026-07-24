@@ -97,8 +97,10 @@ record materializes as an extra tab inside MONITOR or OBJECTS. The UI's own
 configuration lives in the same store it edits, exactly like `keybinding`
 records already do.
 
-> **2026-07-29:** sections are ABOLISHED as a fixed concept — workspaces
-> are records (the 8 below ship as seeds), and the footer is removed
+> **2026-07-29 (rev 2):** sections abolished; then workspaces-as-records
+> superseded the same day by NAMED TAB CONTAINERS — the root of the one
+> Tile tree is a Tabbed split; the tab row IS the tree; jump keys bind to
+> container names. Workspace records (the 8 below ship as seeds), and the footer is removed
 > (chrome = one tab row; `:`/status are transient; truth-strip is a
 > widget with a forced danger banner exception). See tiling.md §1.
 
