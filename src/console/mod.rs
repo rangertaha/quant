@@ -15,10 +15,13 @@ pub mod app;
 pub mod data;
 pub mod keymap;
 pub mod theme;
-// The tiling tree (build stage 1). Pure algebra, not yet wired to the UI —
-// allowed dead code until the render/keys stages consume it.
+// The tiling tree (build stage 1) + mutation verbs (2a). Pure algebra, not yet
+// wired to the UI — allowed dead code until the render stage consumes it.
 #[allow(dead_code)]
 pub mod tile;
+// The sequence-trie keymap (build stage 2b). Not yet wired to the event loop.
+#[allow(dead_code)]
+pub mod trie;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
