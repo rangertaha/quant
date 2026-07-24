@@ -1,51 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" font-family="ui-monospace,Menlo,monospace">
-<rect width="980" height="560" fill="#090E18"/>
-<text x="24" y="34" fill="#D6E1F0" font-size="17" font-weight="bold">01 · Place model — 7 places, each a stack; the command line reaches all of them</text>
-<rect x="40" y="120" width="216" height="78" fill="#0D1524" stroke="#263A5C"/>
-<text x="54" y="148" fill="#56AAFF" font-size="14" font-weight="bold" text-anchor="start">1 MONITOR</text>
-<text x="54" y="172" fill="#6A7E9E" font-size="11" text-anchor="start">account · bots · brokers · flow</text>
-<rect x="48" y="128" width="216" height="78" fill="none" stroke="#263A5C" stroke-dasharray="3,4"/>
-<rect x="274" y="120" width="216" height="78" fill="#0D1524" stroke="#263A5C"/>
-<text x="288" y="148" fill="#56AAFF" font-size="14" font-weight="bold" text-anchor="start">2 OBJECTS</text>
-<text x="288" y="172" fill="#6A7E9E" font-size="11" text-anchor="start">records · relations · views</text>
-<rect x="282" y="128" width="216" height="78" fill="none" stroke="#263A5C" stroke-dasharray="3,4"/>
-<rect x="508" y="120" width="216" height="78" fill="#0D1524" stroke="#263A5C"/>
-<text x="522" y="148" fill="#56AAFF" font-size="14" font-weight="bold" text-anchor="start">3 SCHEMA</text>
-<text x="522" y="172" fill="#6A7E9E" font-size="11" text-anchor="start">type designer</text>
-<rect x="516" y="128" width="216" height="78" fill="none" stroke="#263A5C" stroke-dasharray="3,4"/>
-<rect x="742" y="120" width="216" height="78" fill="#0D1524" stroke="#263A5C"/>
-<text x="756" y="148" fill="#56AAFF" font-size="14" font-weight="bold" text-anchor="start">4 GRAPH</text>
-<text x="756" y="172" fill="#6A7E9E" font-size="11" text-anchor="start">live DAG view</text>
-<rect x="750" y="128" width="216" height="78" fill="none" stroke="#263A5C" stroke-dasharray="3,4"/>
-<rect x="40" y="268" width="216" height="78" fill="#0D1524" stroke="#263A5C"/>
-<text x="54" y="296" fill="#56AAFF" font-size="14" font-weight="bold" text-anchor="start">5 PLUGINS</text>
-<text x="54" y="320" fill="#6A7E9E" font-size="11" text-anchor="start">descriptor forms</text>
-<rect x="48" y="276" width="216" height="78" fill="none" stroke="#263A5C" stroke-dasharray="3,4"/>
-<rect x="274" y="268" width="216" height="78" fill="#0D1524" stroke="#263A5C"/>
-<text x="288" y="296" fill="#56AAFF" font-size="14" font-weight="bold" text-anchor="start">6 EVENTS</text>
-<text x="288" y="320" fill="#6A7E9E" font-size="11" text-anchor="start">runs · alerts · ops log</text>
-<rect x="282" y="276" width="216" height="78" fill="none" stroke="#263A5C" stroke-dasharray="3,4"/>
-<rect x="508" y="268" width="216" height="78" fill="#0D1524" stroke="#263A5C"/>
-<text x="522" y="296" fill="#56AAFF" font-size="14" font-weight="bold" text-anchor="start">7 ADMIN</text>
-<text x="522" y="320" fill="#6A7E9E" font-size="11" text-anchor="start">users · groups · secret names</text>
-<rect x="516" y="276" width="216" height="78" fill="none" stroke="#263A5C" stroke-dasharray="3,4"/>
-<rect x="40" y="380" width="840" height="54" fill="#0D1524" stroke="#263A5C"/>
-<text x="60" y="412" fill="#56AAFF" font-size="20" font-weight="bold" text-anchor="start">:</text>
-<text x="84" y="412" fill="#D6E1F0" font-size="12" text-anchor="start">o asset            — fuzzy: places, types, plugins, records, verbs; empty = discover</text>
-<text x="40" y="372" fill="#6A7E9E" font-size="11" text-anchor="start">the command line (from anywhere)</text>
-<line x1="148" y1="380" x2="148" y2="354" stroke="#56AAFF"/>
-<line x1="148" y1="214" x2="152.6" y2="221.7" stroke="#56AAFF"/>
-<line x1="148" y1="214" x2="143.4" y2="221.7" stroke="#56AAFF"/>
-<line x1="382" y1="380" x2="382" y2="354" stroke="#56AAFF"/>
-<line x1="382" y1="214" x2="386.6" y2="221.7" stroke="#56AAFF"/>
-<line x1="382" y1="214" x2="377.4" y2="221.7" stroke="#56AAFF"/>
-<line x1="616" y1="380" x2="616" y2="354" stroke="#56AAFF"/>
-<line x1="616" y1="214" x2="620.6" y2="221.7" stroke="#56AAFF"/>
-<line x1="616" y1="214" x2="611.4" y2="221.7" stroke="#56AAFF"/>
-<line x1="850" y1="380" x2="850" y2="354" stroke="#56AAFF"/>
-<line x1="850" y1="214" x2="854.6" y2="221.7" stroke="#56AAFF"/>
-<line x1="850" y1="214" x2="845.4" y2="221.7" stroke="#56AAFF"/>
-<text x="40" y="470" fill="#6A7E9E" font-size="12" text-anchor="start">Esc pops one level within a place · 1–7 jump between places (each keeps its own stack)</text>
-<text x="40" y="494" fill="#6A7E9E" font-size="12" text-anchor="start">custom `view` records (entity type) materialize as extra tabs inside MONITOR / OBJECTS</text>
-<text x="40" y="528" fill="#56AAFF" font-size="12" text-anchor="start">keybindings + views live in the same entity store the console edits — the UI is schema too</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 404" font-family="ui-monospace,Menlo,monospace">
+<rect width="940" height="404" fill="#090E18"/>
+<text x="24" y="36" fill="#D6E1F0" font-size="17" font-weight="bold">01 · Sections — the numbered menu (as built + planned)</text>
+<text x="32" y="70" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold"> ◆ quant </tspan><tspan fill="#56AAFF" font-weight="bold"> 1 MONITOR </tspan><tspan fill="#6A7E9E"> 2 SETTINGS  3 TYPES  4 OBJECTS  5 PLUGINS </tspan><tspan fill="#40C884">      PAPER · kill:ok · </tspan><tspan fill="#40C884" font-weight="bold">$10412.50 </tspan></text>
+<text x="32" y="89" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="32" y="108" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0" font-weight="bold">SECTIONS — each a stack; digits jump; Esc pops one level; &#x27;:&#x27; fuzzy-jumps anywhere</tspan></text>
+<text x="32" y="127" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"></tspan></text>
+<text x="32" y="146" font-size="12.5" xml:space="preserve"><tspan fill="#40C884" font-weight="bold"> 1 MONITOR </tspan><tspan fill="#6A7E9E">  landing dashboard: account · bots · brokers · flow · activity      </tspan><tspan fill="#40C884">● built</tspan></text>
+<text x="32" y="165" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"> 2 SETTINGS</tspan><tspan fill="#6A7E9E">  users · groups (→ ADMIN later, permission-gated)                   </tspan><tspan fill="#40C884">● built</tspan></text>
+<text x="32" y="184" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"> 3 TYPES   </tspan><tspan fill="#6A7E9E">  schema sheets (→ SCHEMA designer: editable TypeDefs)               </tspan><tspan fill="#F0B446">◐ read-only</tspan></text>
+<text x="32" y="203" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"> 4 OBJECTS </tspan><tspan fill="#6A7E9E">  records · relations · &#x27;t&#x27; traversal deck                           </tspan><tspan fill="#40C884">● built</tspan></text>
+<text x="32" y="222" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"> 5 PLUGINS </tspan><tspan fill="#6A7E9E">  descriptor-generated config forms                                  </tspan><tspan fill="#40C884">● built</tspan></text>
+<text x="32" y="241" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"> 6 EVENTS  </tspan><tspan fill="#6A7E9E">  runs · alerts · ops log of every GraphOp issued                    </tspan><tspan fill="#6A7E9E">○ planned</tspan></text>
+<text x="32" y="260" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"> 7 GRAPH   </tspan><tspan fill="#6A7E9E">  the live DAG from types + feeds edges                              </tspan><tspan fill="#6A7E9E">○ planned</tspan></text>
+<text x="32" y="279" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"></tspan></text>
+<text x="32" y="298" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446">view records (decided): may define WHOLE new sections — full hierarchy as data</tspan></text>
+<text x="32" y="317" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="32" y="336" font-size="12.5" xml:space="preserve"><tspan fill="#40C884"> ✓ refreshed</tspan><tspan fill="#6A7E9E">                                                                      MONITOR · ▸ live </tspan></text>
+<text x="32" y="355" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E"> ⌕ : search · 1-9 menu</tspan><tspan fill="#6A7E9E">                                             n new · d delete · r relations · ? help </tspan></text>
 </svg>

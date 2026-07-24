@@ -28,5 +28,5 @@
 <text x="32" y="535" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446" font-weight="bold">UI-AS-DATA — the console is configured by records in the store it edits</tspan></text>
 <text x="32" y="554" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">  keybinding records </tspan><tspan fill="#6A7E9E">→ Keymap overrides      </tspan><tspan fill="#40C884">● live</tspan></text>
 <text x="32" y="573" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">  theme records      </tspan><tspan fill="#6A7E9E">→ palette overrides     </tspan><tspan fill="#40C884">● live</tspan></text>
-<text x="32" y="592" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">  view records       </tspan><tspan fill="#6A7E9E">→ grid layouts (tables) </tspan><tspan fill="#F0B446">○ planned — the Table scheme is its interpreter</tspan></text>
+<text x="32" y="592" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">  view records       </tspan><tspan fill="#6A7E9E">→ whole sections (decided) </tspan><tspan fill="#F0B446">○ planned — the Table scheme is its interpreter</tspan></text>
 </svg>

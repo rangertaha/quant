@@ -1,37 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" font-family="ui-monospace,Menlo,monospace">
-<rect width="920" height="560" fill="#090E18"/>
-<text x="24" y="34" fill="#D6E1F0" font-size="17" font-weight="bold">03 · MONITOR — the landing screen (every panel names its route)</text>
-<rect x="40" y="60" width="840" height="34" fill="#101A2C" stroke="#263A5C"/>
-<text x="56" y="82" fill="#56AAFF" font-size="12" font-weight="bold" text-anchor="start">◆ quant  1 MONITOR</text>
-<text x="700" y="82" fill="#40C884" font-size="12" text-anchor="start">PAPER · kill:ok · $10,412</text>
-<rect x="40" y="104" width="840" height="44" fill="#0D1524" stroke="#263A5C"/>
-<text x="56" y="131" fill="#D6E1F0" font-size="13" text-anchor="start">equity $10,412   allocated 62%   exposure $3,120   kill-switch OK</text>
-<text x="864" y="131" fill="#6A7E9E" font-size="11" text-anchor="end">GET /account</text>
-<rect x="40" y="158" width="520" height="200" fill="#0D1524" stroke="#263A5C"/>
-<text x="56" y="180" fill="#6A7E9E" font-size="11" font-weight="bold" text-anchor="start">BOTS</text>
-<text x="544" y="180" fill="#6A7E9E" font-size="11" text-anchor="end">GET /bots</text>
-<text x="56" y="202" fill="#6A7E9E" font-size="11" text-anchor="start">NAME     INSTRUMENT   STATE     POS      TARGET</text>
-<text x="56" y="224" fill="#D6E1F0" font-size="12" text-anchor="start">band1    BTC-USD      running   0.0210   0.0210</text>
-<text x="56" y="244" fill="#D6E1F0" font-size="12" text-anchor="start">sma-x    ETH-USD      running   0.0000   0.1500</text>
-<text x="56" y="264" fill="#6A7E9E" font-size="12" text-anchor="start">poly-a   PM-XYZ       paused    —        —</text>
-<rect x="50" y="214" width="500" height="16" fill="none" stroke="#56AAFF"/>
-<rect x="572" y="158" width="308" height="96" fill="#0D1524" stroke="#263A5C"/>
-<text x="588" y="180" fill="#6A7E9E" font-size="11" font-weight="bold" text-anchor="start">BROKERS</text>
-<text x="864" y="180" fill="#6A7E9E" font-size="11" text-anchor="end">GET /brokers</text>
-<text x="588" y="202" fill="#40C884" font-size="12" text-anchor="start">coinbase   ● connected   paper</text>
-<text x="588" y="222" fill="#6A7E9E" font-size="12" text-anchor="start">polymkt    ○ standby     secrets ok</text>
-<rect x="572" y="264" width="308" height="94" fill="#0D1524" stroke="#263A5C"/>
-<text x="588" y="286" fill="#6A7E9E" font-size="11" font-weight="bold" text-anchor="start">ORDER FLOW</text>
-<text x="864" y="286" fill="#6A7E9E" font-size="11" text-anchor="end">GET /metrics</text>
-<text x="588" y="308" fill="#D6E1F0" font-size="12" text-anchor="start">proposed 41 → approved 38 → fills 36</text>
-<text x="588" y="328" fill="#EB5A5A" font-size="12" text-anchor="start">rejected 3 (RISK.MAX_EXPOSURE)</text>
-<rect x="40" y="368" width="840" height="110" fill="#0D1524" stroke="#263A5C"/>
-<text x="56" y="390" fill="#6A7E9E" font-size="11" font-weight="bold" text-anchor="start">RECENT ACTIVITY</text>
-<text x="864" y="390" fill="#6A7E9E" font-size="11" text-anchor="end">GET /runs · /alerts · SSE /events nudges refetch</text>
-<text x="56" y="412" fill="#D6E1F0" font-size="12" text-anchor="start">run 7f2a  live   BTC-USD  +2.1%      ▂▃▅▄▆▇▆▇  (equity spark)</text>
-<text x="56" y="432" fill="#6A7E9E" font-size="12" text-anchor="start">run 6c1d  backtest ETH-USD −0.4%</text>
-<text x="56" y="452" fill="#F0B446" font-size="12" text-anchor="start">alert: BTC-USD &gt; 90,000 — fired 14:32</text>
-<rect x="40" y="488" width="840" height="34" fill="#101A2C" stroke="#263A5C"/>
-<text x="56" y="510" fill="#6A7E9E" font-size="12" text-anchor="start">tick 3s · SSE-nudged · p pause</text>
-<text x="864" y="510" fill="#6A7E9E" font-size="12" text-anchor="end">MONITOR · ▸ live</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 461" font-family="ui-monospace,Menlo,monospace">
+<rect width="940" height="461" fill="#090E18"/>
+<text x="24" y="36" fill="#D6E1F0" font-size="17" font-weight="bold">03 · MONITOR — landing screen (as built, with decided panel focus)</text>
+<text x="32" y="70" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold"> ◆ quant </tspan><tspan fill="#56AAFF" font-weight="bold"> 1 MONITOR </tspan><tspan fill="#6A7E9E"> 2 SETTINGS  3 TYPES  4 OBJECTS  5 PLUGINS </tspan><tspan fill="#40C884">      PAPER · kill:ok · </tspan><tspan fill="#40C884" font-weight="bold">$10412.50 </tspan></text>
+<text x="32" y="89" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="32" y="108" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold">monitor · 2 bots · 2 brokers · 3 runs</tspan></text>
+<text x="32" y="127" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E" font-weight="bold">ACCOUNT</tspan></text>
+<text x="32" y="146" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">equity </tspan><tspan fill="#40C884" font-weight="bold">10412.50</tspan><tspan fill="#6A7E9E">  allocated 6200.00  exposure 3120.00  kill-switch </tspan><tspan fill="#40C884">ok</tspan><tspan fill="#6A7E9E" font-weight="bold">      │ BROKERS (2)</tspan></text>
+<text x="32" y="165" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446">  ▲ tick colors: value painted by direction since last refresh          │ NAME     LINK        MODE</tspan></text>
+<text x="32" y="184" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E" font-weight="bold">BOTS (2)</tspan><tspan fill="#6A7E9E">                                                                │ </tspan><tspan fill="#40C884">paper    ● connected</tspan><tspan fill="#6A7E9E"> paper</tspan></text>
+<text x="32" y="203" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">NAME  INSTRUMENT STATE   SLEEVE POSITION TARGET</tspan><tspan fill="#6A7E9E">                         │ </tspan><tspan fill="#6A7E9E">coinbase ○ standby   paper</tspan></text>
+<text x="32" y="222" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">band1 BTC-USD    </tspan><tspan fill="#40C884">RUNNING</tspan><tspan fill="#D6E1F0"> 5000.00  </tspan><tspan fill="#40C884">0.0210</tspan><tspan fill="#D6E1F0"> 0.0210</tspan><tspan fill="#6A7E9E">                  │</tspan></text>
+<text x="32" y="241" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">sma-x ETH-USD    </tspan><tspan fill="#40C884">RUNNING</tspan><tspan fill="#D6E1F0"> 2500.00  </tspan><tspan fill="#EB5A5A">0.0000</tspan><tspan fill="#D6E1F0"> </tspan><tspan fill="#40C884">0.1500</tspan><tspan fill="#6A7E9E" font-weight="bold">                  │ ALERTS (1)</tspan></text>
+<text x="32" y="260" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446">  ▲ focusable panel (decided): cursor row + contextual actions          │ </tspan><tspan fill="#F0B446">BTC-USD above 90000</tspan></text>
+<text x="32" y="279" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E" font-weight="bold">ACTIVITY (3 runs)</tspan><tspan fill="#6A7E9E" font-weight="bold">                    ORDER FLOW</tspan></text>
+<text x="32" y="298" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">RUN  KIND     SYMBOL  RETURN</tspan><tspan fill="#6A7E9E">           proposed 41 → approved 38 → fills </tspan><tspan fill="#40C884">36</tspan></text>
+<text x="32" y="317" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">7f2a live     BTC-USD </tspan><tspan fill="#40C884">+2.10%</tspan><tspan fill="#6A7E9E">           rejected </tspan><tspan fill="#EB5A5A" font-weight="bold">3</tspan><tspan fill="#D6E1F0">  </tspan><tspan fill="#EB5A5A">RISK.MAX_EXPOSURE 3</tspan></text>
+<text x="32" y="336" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">6c1d backtest ETH-USD </tspan><tspan fill="#EB5A5A">-0.42%</tspan></text>
+<text x="32" y="355" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
+<text x="32" y="374" font-size="12.5" xml:space="preserve"><tspan fill="#40C884"> ✓ refreshed</tspan><tspan fill="#6A7E9E">                                                                      MONITOR · ▸ live </tspan></text>
+<text x="32" y="393" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E"> ⌕ : search · 1-9 menu</tspan><tspan fill="#6A7E9E">                                             n new · d delete · r relations · ? help </tspan></text>
+<text x="32" y="412" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">layout = Region grid (main col + sidebar); narrow terminals stack to one column</tspan></text>
 </svg>
