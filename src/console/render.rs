@@ -352,11 +352,15 @@ fn render_splash(f: &mut Frame, area: Rect, theme: &Theme) {
 }
 
 pub(crate) fn tab_label(t: &Tile, idx: usize) -> String {
-    match t {
+    // Tab names render UPPERCASE (matching the grid's uppercase headers). The
+    // width measurement (tiling::render_leaf hit-testing) uses this same value,
+    // so the hitboxes stay aligned; `:tab <name>` still matches the raw name.
+    let base = match t {
         Tile::Split { name: Some(n), .. } | Tile::Leaf { name: Some(n), .. } => n.clone(),
         Tile::Leaf { widget, .. } => widget.kind.clone(),
         Tile::Split { .. } => format!("tab {}", idx + 1),
-    }
+    };
+    base.to_uppercase()
 }
 
 #[cfg(test)]
@@ -412,8 +416,8 @@ mod tests {
         }
         let frame = draw(&t, 100, 20);
         assert!(
-            frame.contains("monitor") && frame.contains("risk"),
-            "tab strip: {frame}"
+            frame.contains("MONITOR") && frame.contains("RISK"),
+            "tab strip (uppercase): {frame}"
         );
         assert!(
             frame.contains("bots") && frame.contains("runs"),

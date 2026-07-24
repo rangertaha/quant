@@ -2486,7 +2486,7 @@ mod tests {
     fn renders_tab_and_widget_rows() {
         let mut app = sample_app();
         let f = frame(&mut app, 100, 16);
-        assert!(f.contains("monitor"), "tab strip: {f}");
+        assert!(f.contains("MONITOR"), "tab strip (uppercase): {f}");
         assert!(
             f.contains("band1") && f.contains("RUNNING"),
             "widget rows: {f}"
@@ -2881,7 +2881,7 @@ mod tests {
         let mut app = App::new(t);
         app.snapshot.insert("/bots", serde_json::json!({"bots":[]}));
         let f = frame(&mut app, 120, 24);
-        assert!(f.contains("monitor") && f.contains("activity") && f.contains("notices"));
+        assert!(f.contains("MONITOR") && f.contains("ACTIVITY") && f.contains("NOTICES"));
         assert!(!f.contains("add widget"), "not the blank splash: {f}");
     }
 
