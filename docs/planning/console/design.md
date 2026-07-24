@@ -245,6 +245,25 @@ mod layer; the tree is data end-to-end — render is interpretation, edits
 are GraphOps, so a sculpted workspace is persisted schema and follows the
 operator. Empty regions collapse; weights renormalize on remove.
 
+**Placing & rearranging (the operator is the layout author):**
+
+```
+place      a → widget picker opens (fuzzy list of every panel kind: bots
+           table · records list of <type> · deck · flow · alerts · run log)
+           → Enter drops it into the focused region (splits or joins)
+rearrange  mod+H/J/K/L drags the focused widget through the tree —
+           swap with neighbor, or push into/out of a split
+resize     +/- reweights against siblings        split  s/v flips Rows↔Cols
+remove     x closes the focused widget; its region collapses, weights
+           renormalize — no dead space
+persist    every edit writes the Section's `view` record (GraphOp) —
+           the arrangement follows the operator; F5 re-reads it
+```
+
+The widget picker is schema-fed: its list = built-in panel kinds ⊕ one
+entry per entity type ("records of …") ⊕ enabled custom views — so new
+types automatically become placeable widgets.
+
 Build order: (1) focus in the tree + focused-panel keys, (2) move/resize/
 split/close/add verbs, (3) persist per-Section trees as `view` records,
 (4) fold MONITOR's fixed grid into a default tree record.
