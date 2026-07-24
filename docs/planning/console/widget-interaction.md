@@ -84,10 +84,15 @@ layer.
    tables — not grids).
 3. **Visual mode** — selection + `Submit` request (stub consumer). ✅ **Done.**
 4. **Edit mode** — in-widget config editor, persisted to the layout via a
-   `SetConfig` effect the app merges into the focused leaf.
-   - 4a. Column show/hide + persistence plumbing. ✅ **Done.**
-   - 4b. Filter / highlight-rule / alert-rule editors (each a small in-widget
-     form). *Next.*
+   `SetConfig` effect the app merges into the focused leaf. A sectioned list
+   (COLUMNS / FILTERS / HIGHLIGHTS / ALERTS): `j`/`k` navigate, `space` toggles a
+   column, `d` deletes a rule, and `f`/`h`/`a` open a compact rule prompt:
+   - filter — `col op value` (e.g. `state = RUNNING`)
+   - highlight — `col op value tone [row|cell]` (e.g. `pnl < 0 danger row`)
+   - alert — `col op value severity [message]` (e.g. `price > 100 warn breakout`)
+
+   Filters apply (AND) on top of search; highlights tone matching cells/rows;
+   alert rules are edited + persisted (firing is stage 5). ✅ **Done.**
 5. **Alerts firing** — matching rows → notifier / Alerts widget.
 
 ## Security

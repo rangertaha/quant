@@ -190,6 +190,190 @@ fn rule_json(rule: &Rule) -> Value {
     })
 }
 
+fn rule_display(r: &Rule) -> String {
+    format!(
+        "{} {} {} → {} ({})",
+        r.col,
+        r.op.as_str(),
+        r.value,
+        tone_str(r.tone),
+        if r.whole_row { "row" } else { "cell" }
+    )
+}
+
+/// A row filter: rows are kept only where `col <op> value` (all filters AND).
+#[derive(Debug, Clone)]
+pub struct Filter {
+    pub col: String,
+    pub op: Op,
+    pub value: String,
+}
+
+fn filter_json(f: &Filter) -> Value {
+    serde_json::json!({ "col": f.col, "op": f.op.as_str(), "value": f.value })
+}
+
+fn filter_display(f: &Filter) -> String {
+    format!("{} {} {}", f.col, f.op.as_str(), f.value)
+}
+
+fn parse_filter(v: &Value) -> Option<Filter> {
+    Some(Filter {
+        col: v.get("col")?.as_str()?.to_string(),
+        op: Op::parse(v.get("op").and_then(Value::as_str).unwrap_or("eq"))?,
+        value: json_value_str(v.get("value")),
+    })
+}
+
+/// An alert rule: a matching row raises an alert. Firing is a later stage; here
+/// the rules are edited and persisted.
+#[derive(Debug, Clone)]
+pub struct Alert {
+    pub col: String,
+    pub op: Op,
+    pub value: String,
+    pub severity: String,
+    pub message: String,
+}
+
+fn alert_json(a: &Alert) -> Value {
+    serde_json::json!({
+        "col": a.col, "op": a.op.as_str(), "value": a.value,
+        "severity": a.severity, "message": a.message,
+    })
+}
+
+fn alert_display(a: &Alert) -> String {
+    let msg = if a.message.is_empty() {
+        String::new()
+    } else {
+        format!(" \"{}\"", a.message)
+    };
+    format!(
+        "{} {} {} → {}{}",
+        a.col,
+        a.op.as_str(),
+        a.value,
+        a.severity,
+        msg
+    )
+}
+
+fn parse_alert(v: &Value) -> Option<Alert> {
+    Some(Alert {
+        col: v.get("col")?.as_str()?.to_string(),
+        op: Op::parse(v.get("op").and_then(Value::as_str).unwrap_or("eq"))?,
+        value: json_value_str(v.get("value")),
+        severity: valid_severity(v.get("severity").and_then(Value::as_str).unwrap_or("warn"))?
+            .to_string(),
+        message: v
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+fn json_value_str(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+fn valid_severity(s: &str) -> Option<&'static str> {
+    match s.to_ascii_lowercase().as_str() {
+        "info" => Some("info"),
+        "ok" => Some("ok"),
+        "warn" => Some("warn"),
+        "danger" => Some("danger"),
+        _ => None,
+    }
+}
+
+/// Parse a compact filter expression: `col op value` (e.g. `state = RUNNING`).
+fn parse_filter_expr(s: &str) -> Option<Filter> {
+    let t: Vec<&str> = s.split_whitespace().collect();
+    if t.len() < 3 {
+        return None;
+    }
+    Some(Filter {
+        col: t[0].to_string(),
+        op: Op::parse(t[1])?,
+        value: t[2..].join(" "),
+    })
+}
+
+/// Parse a compact highlight expression: `col op value tone [row|cell]`
+/// (e.g. `pnl < 0 danger row`). `tone` must be a real tone.
+fn parse_highlight_expr(s: &str) -> Option<Rule> {
+    let t: Vec<&str> = s.split_whitespace().collect();
+    if t.len() < 4 {
+        return None;
+    }
+    let tone = parse_tone(t[3]);
+    if tone == Tone::Text {
+        return None;
+    }
+    Some(Rule {
+        col: t[0].to_string(),
+        op: Op::parse(t[1])?,
+        value: t[2].to_string(),
+        tone,
+        whole_row: t.get(4).is_some_and(|x| x.eq_ignore_ascii_case("row")),
+    })
+}
+
+/// Parse a compact alert expression: `col op value severity [message…]`
+/// (e.g. `price > 100 warn breakout`).
+fn parse_alert_expr(s: &str) -> Option<Alert> {
+    let t: Vec<&str> = s.split_whitespace().collect();
+    if t.len() < 4 {
+        return None;
+    }
+    Some(Alert {
+        col: t[0].to_string(),
+        op: Op::parse(t[1])?,
+        value: t[2].to_string(),
+        severity: valid_severity(t[3])?.to_string(),
+        message: t.get(4..).map(|m| m.join(" ")).unwrap_or_default(),
+    })
+}
+
+/// A rule-entry prompt shown in edit mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleKind {
+    Filter,
+    Highlight,
+    Alert,
+}
+
+impl RuleKind {
+    fn label(self) -> &'static str {
+        match self {
+            RuleKind::Filter => "filter?",
+            RuleKind::Highlight => "highlight?",
+            RuleKind::Alert => "alert?",
+        }
+    }
+    fn hint(self) -> &'static str {
+        match self {
+            RuleKind::Filter => "filter (col op value)",
+            RuleKind::Highlight => "highlight (col op value tone [row|cell])",
+            RuleKind::Alert => "alert (col op value severity [msg])",
+        }
+    }
+}
+
+/// One navigable item in the edit-mode list.
+enum EditItem {
+    Col(usize),
+    Filter(usize),
+    Highlight(usize),
+    Alert(usize),
+}
+
 /// The grid's persistent interaction + config state.
 pub struct Grid {
     mode: Mode,
@@ -202,11 +386,18 @@ pub struct Grid {
     searching: bool,
     /// Visual-mode selection anchor (the other end is the cursor).
     anchor: Option<usize>,
+    /// Edit-mode cursor over the flat list of editable items.
+    edit_cursor: usize,
+    /// An active rule-entry prompt (edit mode): its kind + typed buffer.
+    prompt: Option<(RuleKind, String)>,
     area_w: u16,
     area_h: u16,
-    /// Config (persisted in the widget's config): hidden columns + highlights.
+    /// Config (persisted in the widget's config): hidden columns, filters,
+    /// highlight rules, and alert rules.
     hidden: BTreeSet<String>,
+    filters: Vec<Filter>,
     highlights: Vec<Rule>,
+    alerts: Vec<Alert>,
     /// Explicit column order/inclusion; empty = infer from the data.
     columns_cfg: Vec<String>,
 }
@@ -237,6 +428,16 @@ impl Grid {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(parse_rule).collect())
             .unwrap_or_default();
+        let filters = config
+            .get("filters")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(parse_filter).collect())
+            .unwrap_or_default();
+        let alerts = config
+            .get("alerts")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(parse_alert).collect())
+            .unwrap_or_default();
         Grid {
             mode: Mode::Normal,
             cursor: 0,
@@ -244,16 +445,22 @@ impl Grid {
             query: String::new(),
             searching: false,
             anchor: None,
+            edit_cursor: 0,
+            prompt: None,
             area_w: 0,
             area_h: 0,
             hidden,
+            filters,
             highlights,
+            alerts,
             columns_cfg,
         }
     }
 
     pub fn mode_str(&self) -> &'static str {
-        if self.searching {
+        if let Some((kind, _)) = &self.prompt {
+            kind.label()
+        } else if self.searching {
             "search"
         } else {
             self.mode.as_str()
@@ -290,39 +497,82 @@ impl Grid {
         }
     }
 
-    /// Rows passing the active search, as references in display order.
-    fn filtered<'a>(&self, _columns: &[Column], rows: &'a [GridRow]) -> Vec<&'a GridRow> {
-        if self.query.is_empty() {
-            return rows.iter().collect();
-        }
+    /// Rows passing the active filters (AND) and search, in display order.
+    fn filtered<'a>(&self, columns: &[Column], rows: &'a [GridRow]) -> Vec<&'a GridRow> {
         let q = self.query.to_lowercase();
         rows.iter()
-            .filter(|r| r.cells.iter().any(|c| c.text.to_lowercase().contains(&q)))
+            .filter(|r| {
+                let passes_filters = self.filters.iter().all(|f| {
+                    match columns.iter().position(|c| c.key == f.col) {
+                        // Unknown column → skip that filter (don't blank the grid).
+                        None => true,
+                        Some(i) => r
+                            .cells
+                            .get(i)
+                            .is_some_and(|cell| f.op.test(&cell.text, &f.value)),
+                    }
+                });
+                let passes_search =
+                    q.is_empty() || r.cells.iter().any(|c| c.text.to_lowercase().contains(&q));
+                passes_filters && passes_search
+            })
             .collect()
     }
 
     /// Handle a key in the current mode.
     pub fn handle_key(&mut self, chord: Chord, columns: &[Column], rows: &[GridRow]) -> GridEvent {
-        // Edit mode: navigate the column list and toggle visibility.
+        // Edit mode: manage columns / filters / highlights / alerts.
         if self.mode == Mode::Edit {
-            let ncols = columns.len();
-            match chord.code {
-                KeyCode::Esc | KeyCode::Enter => {
-                    self.mode = Mode::Normal;
-                    return GridEvent::Consumed;
-                }
-                KeyCode::Char('j') | KeyCode::Down => {
-                    self.col = (self.col + 1).min(ncols.saturating_sub(1));
-                }
-                KeyCode::Char('k') | KeyCode::Up => self.col = self.col.saturating_sub(1),
-                KeyCode::Char(' ') => {
-                    if let Some(c) = columns.get(self.col.min(ncols.saturating_sub(1))) {
-                        if !self.hidden.remove(&c.key) {
-                            self.hidden.insert(c.key.clone());
+            // A rule-entry prompt is active: build it, commit on Enter.
+            if self.prompt.is_some() {
+                match chord.code {
+                    KeyCode::Esc => self.prompt = None,
+                    KeyCode::Enter => {
+                        let (kind, buf) = self.prompt.take().expect("prompt is some");
+                        if self.commit_rule(kind, buf.trim()) {
+                            return GridEvent::ConfigChanged(self.config_json());
                         }
+                    }
+                    KeyCode::Backspace => {
+                        if let Some((_, buf)) = &mut self.prompt {
+                            buf.pop();
+                        }
+                    }
+                    KeyCode::Char(c) if !chord.ctrl && !chord.alt => {
+                        if let Some((_, buf)) = &mut self.prompt {
+                            buf.push(c);
+                        }
+                    }
+                    _ => {}
+                }
+                return GridEvent::Consumed;
+            }
+            let items = self.edit_items(columns);
+            let ec = self.edit_cursor.min(items.len().saturating_sub(1));
+            match chord.code {
+                KeyCode::Esc | KeyCode::Enter => self.mode = Mode::Normal,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.edit_cursor = (ec + 1).min(items.len().saturating_sub(1));
+                }
+                KeyCode::Char('k') | KeyCode::Up => self.edit_cursor = ec.saturating_sub(1),
+                KeyCode::Char(' ') => {
+                    if let Some(EditItem::Col(i)) = items.get(ec) {
+                        if let Some(c) = columns.get(*i) {
+                            if !self.hidden.remove(&c.key) {
+                                self.hidden.insert(c.key.clone());
+                            }
+                            return GridEvent::ConfigChanged(self.config_json());
+                        }
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if self.delete_edit_item(items.get(ec)) {
                         return GridEvent::ConfigChanged(self.config_json());
                     }
                 }
+                KeyCode::Char('f') => self.prompt = Some((RuleKind::Filter, String::new())),
+                KeyCode::Char('h') => self.prompt = Some((RuleKind::Highlight, String::new())),
+                KeyCode::Char('a') => self.prompt = Some((RuleKind::Alert, String::new())),
                 _ => {}
             }
             return GridEvent::Consumed;
@@ -357,7 +607,8 @@ impl Grid {
             }
             (Mode::Normal, KeyCode::Char('e')) | (Mode::Normal, KeyCode::Char('i')) => {
                 self.mode = Mode::Edit;
-                self.col = 0;
+                self.edit_cursor = 0;
+                self.prompt = None;
                 return GridEvent::Consumed;
             }
             (Mode::Visual, KeyCode::Esc) | (Mode::Visual, KeyCode::Char('v')) => {
@@ -448,8 +699,66 @@ impl Grid {
         serde_json::json!({
             "hidden": self.hidden.iter().cloned().collect::<Vec<String>>(),
             "columns": self.columns_cfg,
+            "filters": self.filters.iter().map(filter_json).collect::<Vec<Value>>(),
             "highlights": self.highlights.iter().map(rule_json).collect::<Vec<Value>>(),
+            "alerts": self.alerts.iter().map(alert_json).collect::<Vec<Value>>(),
         })
+    }
+
+    /// The flat, ordered list of edit-mode items (columns, then each rule kind).
+    fn edit_items(&self, columns: &[Column]) -> Vec<EditItem> {
+        let mut v: Vec<EditItem> = (0..columns.len()).map(EditItem::Col).collect();
+        v.extend((0..self.filters.len()).map(EditItem::Filter));
+        v.extend((0..self.highlights.len()).map(EditItem::Highlight));
+        v.extend((0..self.alerts.len()).map(EditItem::Alert));
+        v
+    }
+
+    /// Parse a typed rule expression and add it. Returns whether it parsed.
+    fn commit_rule(&mut self, kind: RuleKind, s: &str) -> bool {
+        match kind {
+            RuleKind::Filter => match parse_filter_expr(s) {
+                Some(f) => {
+                    self.filters.push(f);
+                    true
+                }
+                None => false,
+            },
+            RuleKind::Highlight => match parse_highlight_expr(s) {
+                Some(r) => {
+                    self.highlights.push(r);
+                    true
+                }
+                None => false,
+            },
+            RuleKind::Alert => match parse_alert_expr(s) {
+                Some(a) => {
+                    self.alerts.push(a);
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// Delete the rule at an edit item (columns are not deletable). Returns
+    /// whether anything was removed.
+    fn delete_edit_item(&mut self, item: Option<&EditItem>) -> bool {
+        match item {
+            Some(EditItem::Filter(i)) if *i < self.filters.len() => {
+                self.filters.remove(*i);
+                true
+            }
+            Some(EditItem::Highlight(i)) if *i < self.highlights.len() => {
+                self.highlights.remove(*i);
+                true
+            }
+            Some(EditItem::Alert(i)) if *i < self.alerts.len() => {
+                self.alerts.remove(*i);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn clamp(&mut self, columns: &[Column], rows: &[GridRow]) {
@@ -459,28 +768,55 @@ impl Grid {
         self.col = self.col.min(vcols.saturating_sub(1));
     }
 
+    /// Render the edit-mode sectioned editor (columns/filters/highlights/alerts)
+    /// plus the active rule-entry prompt and a key hint.
+    fn render_edit(&self, columns: &[Column]) -> Vec<Row> {
+        let items = self.edit_items(columns);
+        let ec = self.edit_cursor.min(items.len().saturating_sub(1));
+        let mut out = Vec::new();
+        // The active prompt, or the key hint.
+        if let Some((kind, buf)) = &self.prompt {
+            out.push(row_of(vec![
+                Cell::text(format!("{}: {buf}▏", kind.hint())).toned(Tone::Focus)
+            ]));
+        } else {
+            out.push(row_of(vec![Cell::text(
+                "space toggle · f/h/a add filter/highlight/alert · d delete · esc done",
+            )
+            .toned(Tone::Muted)]));
+        }
+        let mut section = "";
+        for (idx, item) in items.iter().enumerate() {
+            let (sec, text) = match item {
+                EditItem::Col(i) => {
+                    let mark = if self.hidden.contains(&columns[*i].key) {
+                        "[ ]"
+                    } else {
+                        "[x]"
+                    };
+                    ("COLUMNS", format!("{mark} {}", columns[*i].title))
+                }
+                EditItem::Filter(i) => ("FILTERS", filter_display(&self.filters[*i])),
+                EditItem::Highlight(i) => ("HIGHLIGHTS", rule_display(&self.highlights[*i])),
+                EditItem::Alert(i) => ("ALERTS", alert_display(&self.alerts[*i])),
+            };
+            if sec != section {
+                out.push(row_of(vec![Cell::text(sec).toned(Tone::Muted)]));
+                section = sec;
+            }
+            let tone = if idx == ec { Tone::Focus } else { Tone::Text };
+            out.push(row_of(vec![Cell::text(format!("  {text}")).toned(tone)]));
+        }
+        out
+    }
+
     /// Render the grid to semantic rows: a header, then the visible row window,
     /// with the cursor row toned `Focus` and highlight rules applied elsewhere.
     pub fn render(&self, columns: &[Column], rows: &[GridRow]) -> Vec<Row> {
-        // Edit mode shows the column list (including hidden ones) with toggles.
+        // Edit mode: a sectioned editor for columns / filters / highlights /
+        // alerts.
         if self.mode == Mode::Edit {
-            let cursor = self.col.min(columns.len().saturating_sub(1));
-            let mut out = vec![row_of(vec![Cell::text(
-                "edit columns · space toggle · esc done",
-            )
-            .toned(Tone::Muted)])];
-            for (i, c) in columns.iter().enumerate() {
-                let mark = if self.hidden.contains(&c.key) {
-                    "[ ]"
-                } else {
-                    "[x]"
-                };
-                let tone = if i == cursor { Tone::Focus } else { Tone::Text };
-                out.push(row_of(vec![
-                    Cell::text(format!("{mark} {}", c.title)).toned(tone)
-                ]));
-            }
-            return out;
+            return self.render_edit(columns);
         }
         let vcols = self.visible_columns(columns);
         if vcols.is_empty() {
@@ -812,11 +1148,12 @@ mod tests {
         g.set_area(40, 10);
         let c = cols(&["name", "state"]);
         let r = rows(&[("a", &["Ada", "RUN"])]);
-        // e enters edit mode; the column list renders with toggles.
+        // e enters edit mode; the sectioned editor renders (hint, COLUMNS, …).
         assert_eq!(g.handle_key(chord('e'), &c, &r), GridEvent::Consumed);
         assert_eq!(g.mode_str(), "edit");
         let out = g.render(&c, &r);
-        assert!(out[1].cells[0].text.starts_with("[x] name"));
+        assert_eq!(out[1].cells[0].text, "COLUMNS");
+        assert!(out[2].cells[0].text.contains("[x] name"));
         // Move to 'state' and toggle it hidden → ConfigChanged with hidden set.
         g.handle_key(chord('j'), &c, &r);
         let ev = g.handle_key(chord_key(KeyCode::Char(' ')), &c, &r);
@@ -833,6 +1170,114 @@ mod tests {
         let out = g.render(&c, &r);
         assert_eq!(out[0].cells.len(), 1, "state column hidden: {:?}", out[0]);
         assert_eq!(out[0].cells[0].text, "name");
+    }
+
+    // Type a string into an open prompt (each char via handle_key).
+    fn typ(g: &mut Grid, s: &str, c: &[Column], r: &[GridRow]) {
+        for ch in s.chars() {
+            g.handle_key(chord_key(KeyCode::Char(ch)), c, r);
+        }
+    }
+
+    #[test]
+    fn edit_add_filter_persists_and_filters_rows() {
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let c = cols(&["name", "state"]);
+        let r = rows(&[("a", &["Ada", "RUN"]), ("b", &["Bob", "STOP"])]);
+        g.handle_key(chord('e'), &c, &r); // edit mode
+        g.handle_key(chord('f'), &c, &r); // open filter prompt
+        assert_eq!(g.mode_str(), "filter?");
+        typ(&mut g, "state = RUN", &c, &r);
+        let ev = g.handle_key(chord_key(KeyCode::Enter), &c, &r);
+        // The change persists to config…
+        match ev {
+            GridEvent::ConfigChanged(cfg) => {
+                let f = &cfg["filters"].as_array().unwrap()[0];
+                assert_eq!(f["col"], "state");
+                assert_eq!(f["op"], "eq");
+                assert_eq!(f["value"], "RUN");
+            }
+            other => panic!("expected ConfigChanged, got {other:?}"),
+        }
+        // …and only the matching row survives in normal mode.
+        g.handle_key(chord_key(KeyCode::Enter), &c, &r); // exit edit
+        assert_eq!(g.selected_key(&c, &r).as_deref(), Some("a"));
+        let out = g.render(&c, &r);
+        // header + exactly one data row (Ada / RUN)
+        assert_eq!(out.len(), 2, "one row passes the filter: {out:?}");
+        assert!(out[1].cells.iter().any(|cell| cell.text == "Ada"));
+    }
+
+    #[test]
+    fn edit_add_highlight_and_alert() {
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let c = cols(&["name", "state"]);
+        let r = rows(&[("a", &["Ada", "RUN"]), ("b", &["Bob", "STOP"])]);
+        g.handle_key(chord('e'), &c, &r);
+        // Highlight: STOP rows danger.
+        g.handle_key(chord('h'), &c, &r);
+        typ(&mut g, "state = STOP danger row", &c, &r);
+        g.handle_key(chord_key(KeyCode::Enter), &c, &r);
+        // Alert: a bad state.
+        g.handle_key(chord('a'), &c, &r);
+        typ(&mut g, "state = STOP danger halt", &c, &r);
+        let ev = g.handle_key(chord_key(KeyCode::Enter), &c, &r);
+        match ev {
+            GridEvent::ConfigChanged(cfg) => {
+                assert_eq!(cfg["highlights"].as_array().unwrap().len(), 1);
+                let a = &cfg["alerts"].as_array().unwrap()[0];
+                assert_eq!(a["severity"], "danger");
+                assert_eq!(a["message"], "halt");
+            }
+            other => panic!("expected ConfigChanged, got {other:?}"),
+        }
+        // The highlight tones the (non-cursor) STOP row danger.
+        g.handle_key(chord_key(KeyCode::Enter), &c, &r); // exit edit
+        let out = g.render(&c, &r);
+        assert!(out[2].cells.iter().all(|cell| cell.tone == Tone::Danger));
+    }
+
+    #[test]
+    fn edit_invalid_rule_does_not_commit() {
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let c = cols(&["name"]);
+        let r = rows(&[("a", &["Ada"])]);
+        g.handle_key(chord('e'), &c, &r);
+        g.handle_key(chord('f'), &c, &r);
+        typ(&mut g, "garbage", &c, &r);
+        // A non-parsing rule closes the prompt but emits no config change.
+        let ev = g.handle_key(chord_key(KeyCode::Enter), &c, &r);
+        assert_eq!(ev, GridEvent::Consumed);
+        assert_eq!(g.mode_str(), "edit", "prompt closed, back to the editor");
+        // No filter was added.
+        g.handle_key(chord_key(KeyCode::Enter), &c, &r); // exit edit
+        assert_eq!(g.render(&c, &r).len(), 2, "row still shows (no filter)");
+    }
+
+    #[test]
+    fn edit_delete_removes_a_rule() {
+        let cfg: BTreeMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "filters": [ {"col":"state","op":"eq","value":"RUN"} ]
+        }))
+        .unwrap();
+        let mut g = Grid::from_config(&cfg);
+        g.set_area(40, 10);
+        let c = cols(&["name", "state"]);
+        let r = rows(&[("a", &["Ada", "RUN"]), ("b", &["Bob", "STOP"])]);
+        g.handle_key(chord('e'), &c, &r); // edit
+                                          // Items: Col(0), Col(1), Filter(0). Move to the filter (2 downs) and delete.
+        g.handle_key(chord('j'), &c, &r);
+        g.handle_key(chord('j'), &c, &r);
+        let ev = g.handle_key(chord('d'), &c, &r);
+        match ev {
+            GridEvent::ConfigChanged(cfg) => {
+                assert!(cfg["filters"].as_array().unwrap().is_empty());
+            }
+            other => panic!("expected ConfigChanged, got {other:?}"),
+        }
     }
 
     #[test]
