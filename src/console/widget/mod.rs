@@ -180,6 +180,15 @@ pub enum Request {
         severity: String,
         message: String,
     },
+    /// A trusted listener script requested an entity write (create if `id` is
+    /// None). The app opens an operator confirm before applying it; the server
+    /// validates it (RBAC + no reserved types). `source` names the script's data.
+    ScriptWrite {
+        source: String,
+        type_name: String,
+        id: Option<String>,
+        props: Value,
+    },
 }
 
 /// The result of routing a key to the focused widget.
@@ -363,11 +372,29 @@ pub(crate) fn grid_poll(
     reqs
 }
 
-/// Drain a grid's listener-produced notifications as `Alert` requests.
+/// Drain a grid's listener-produced actions as requests: `notify` → an alert,
+/// `write` → a gated entity write the app confirms with the operator.
 pub(crate) fn pending_alerts(grid: &mut Grid, source: &str) -> Vec<Request> {
+    use super::script::Action;
     grid.take_pending()
         .into_iter()
-        .map(|fa| alert_request(source, fa))
+        .map(|a| match a {
+            Action::Notify { severity, message } => Request::Alert {
+                source: source.to_string(),
+                severity,
+                message,
+            },
+            Action::Write {
+                type_name,
+                id,
+                props,
+            } => Request::ScriptWrite {
+                source: source.to_string(),
+                type_name,
+                id,
+                props,
+            },
+        })
         .collect()
 }
 

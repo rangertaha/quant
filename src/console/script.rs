@@ -17,14 +17,17 @@
 //! row is `#{ key, cells }`; a cell is either a plain string or
 //! `#{ text, align: "left"|"right", tone: "text"|"muted"|"ok"|"warn"|"danger" }`.
 //!
-//! **Security (plan.md §4).** Scripts are read-only in this version: `view`/
-//! `meta`/`data_needs` are pure over the snapshot and `on_key` may only swallow
-//! or ignore a key — a script cannot emit a [`Request`](super::widget::Request),
-//! so it can never write an entity, arm money, or mint a reserved output type
-//! (those paths are compiled-trusted-only and unreachable from here). The Rhai
-//! engine is sandboxed (no filesystem/network in Rhai by default; `eval`
-//! disabled; operation/stack/size limits) and a script is inert until its exact
-//! bytes are trusted, so dropping or editing a file never auto-runs it.
+//! **Security (plan.md §4).** A widget script (`view`/`meta`/`data_needs`/
+//! `on_key`) is pure over the snapshot and may only swallow/ignore a key. A
+//! LISTENER script (attached to a grid) can additionally return two constrained
+//! [`Action`]s: `notify` (a console alert) and `write` (an entity create/update)
+//! — and the write NEVER applies silently: the app raises an operator confirm,
+//! and the server validates it under RBAC. Nothing a script can emit places an
+//! order, arms money, or mints a reserved output type: those paths are
+//! compiled-trusted-only and unreachable from here. The Rhai engine is
+//! sandboxed (no filesystem/network in Rhai by default; `eval` disabled;
+//! operation/stack/size limits) and a script is inert until its exact bytes are
+//! trusted, so dropping or editing a file never auto-runs it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -219,13 +222,24 @@ impl Registry {
     }
 }
 
-/// A safe action a listener hook may request. The only outward power is a
-/// console notification (which reaches the Notices widget + server notifier) —
-/// a listener can never write, order, or arm (those are compiled-trusted-only
-/// and unreachable from a script).
+/// A constrained action a listener hook may request. The outward power is
+/// limited to a console notification and an entity WRITE — and the write only
+/// takes effect after the operator confirms it (never silent) and is validated
+/// server-side by RBAC. A script can never place an order, arm money, or mint a
+/// reserved output type: those paths are compiled-trusted-only and unreachable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    Notify { severity: String, message: String },
+    Notify {
+        severity: String,
+        message: String,
+    },
+    /// Create (`id` None) or update an entity of `type_name` with `props`.
+    /// Gated by an operator confirm + server validation.
+    Write {
+        type_name: String,
+        id: Option<String>,
+        props: Value,
+    },
 }
 
 /// A row handed to a listener hook: its stable key plus `(column, cell-text)`
@@ -328,19 +342,67 @@ fn parse_actions(out: Dynamic) -> Vec<Action> {
 
 fn parse_action(v: Dynamic) -> Option<Action> {
     let map = v.try_cast::<Map>()?;
-    let notify = map.get("notify")?.clone().try_cast::<Map>()?;
-    let severity = notify
-        .get("severity")
-        .and_then(|s| s.clone().into_string().ok())
-        .unwrap_or_else(|| "low".to_string());
-    let message = notify
-        .get("message")
-        .map(dynamic_to_display)
-        .unwrap_or_default();
-    if message.is_empty() {
-        return None;
+    // `#{ notify: #{ severity, message } }`
+    if let Some(notify) = map.get("notify").and_then(|n| n.clone().try_cast::<Map>()) {
+        let severity = notify
+            .get("severity")
+            .and_then(|s| s.clone().into_string().ok())
+            .unwrap_or_else(|| "low".to_string());
+        let message = notify
+            .get("message")
+            .map(dynamic_to_display)
+            .unwrap_or_default();
+        if message.is_empty() {
+            return None;
+        }
+        return Some(Action::Notify { severity, message });
     }
-    Some(Action::Notify { severity, message })
+    // `#{ write: #{ type, id?, props } }` — a gated entity write.
+    if let Some(write) = map.get("write").and_then(|w| w.clone().try_cast::<Map>()) {
+        let type_name = write.get("type")?.clone().into_string().ok()?;
+        if type_name.is_empty() {
+            return None;
+        }
+        let id = write
+            .get("id")
+            .and_then(|i| i.clone().into_string().ok())
+            .filter(|s| !s.is_empty());
+        let props = write
+            .get("props")
+            .map(|p| dynamic_to_json(p.clone()))
+            .unwrap_or(Value::Null);
+        return Some(Action::Write {
+            type_name,
+            id,
+            props,
+        });
+    }
+    None
+}
+
+/// Convert a Rhai value back to JSON (for a write action's props).
+fn dynamic_to_json(v: Dynamic) -> Value {
+    if v.is_unit() {
+        Value::Null
+    } else if let Ok(b) = v.as_bool() {
+        Value::Bool(b)
+    } else if let Ok(i) = v.as_int() {
+        Value::from(i)
+    } else if let Ok(f) = v.as_float() {
+        serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    } else if let Some(m) = v.clone().try_cast::<Map>() {
+        Value::Object(
+            m.into_iter()
+                .map(|(k, val)| (k.to_string(), dynamic_to_json(val)))
+                .collect(),
+        )
+    } else if let Some(a) = v.clone().try_cast::<Array>() {
+        Value::Array(a.into_iter().map(dynamic_to_json).collect())
+    } else {
+        Value::String(dynamic_to_display(&v))
+    }
 }
 
 /// A sandboxed Rhai engine: no `eval`, bounded operations/stack/data sizes,
@@ -662,6 +724,31 @@ mod tests {
                 message: "deleting a stopped bot".into()
             }
         );
+    }
+
+    #[test]
+    fn listener_can_request_a_gated_write() {
+        let l = listener(
+            r#"fn on_submit(rows) { #{ write: #{ type: "note", props: #{ text: "hi", n: 3 } } } }"#,
+        );
+        let acts = l.on_submit(&[]);
+        assert_eq!(acts.len(), 1);
+        match &acts[0] {
+            Action::Write {
+                type_name,
+                id,
+                props,
+            } => {
+                assert_eq!(type_name, "note");
+                assert!(id.is_none(), "no id → a create");
+                assert_eq!(props["text"], "hi");
+                assert_eq!(props["n"], 3);
+            }
+            other => panic!("expected Write, got {other:?}"),
+        }
+        // A write with no type is rejected (no action).
+        let bad = listener(r#"fn on_submit(rows) { #{ write: #{ props: #{ text: "x" } } } }"#);
+        assert!(bad.on_submit(&[]).is_empty());
     }
 
     #[test]

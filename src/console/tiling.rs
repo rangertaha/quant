@@ -108,6 +108,24 @@ fn ref_options(snap: &Snapshot, target: &str) -> Vec<(String, String)> {
     opts
 }
 
+/// A one-line summary of an entity props object for a confirm prompt.
+fn compact_props(props: &serde_json::Value) -> String {
+    match props.as_object() {
+        Some(o) if !o.is_empty() => o
+            .iter()
+            .map(|(k, v)| {
+                let val = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                format!("{k}={val}")
+            })
+            .collect::<Vec<_>>()
+            .join("   "),
+        _ => "(no properties)".to_string(),
+    }
+}
+
 /// Does the rect contain the cell at `(col, row)`?
 fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
     col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
@@ -181,6 +199,13 @@ struct Picker {
     items: Vec<String>,
     sel: usize,
     place: Place,
+}
+
+/// A yes/no confirm modal — currently a script's gated entity write. `on_yes`
+/// is the request applied if the operator approves.
+struct Confirm {
+    message: String,
+    on_yes: super::widget::Request,
 }
 
 /// One editable field, its widget decided by the schema property type.
@@ -539,6 +564,8 @@ pub struct App {
     form: Option<Form>,
     /// The modal relations view, when open.
     relations: Option<RelationsView>,
+    /// A modal yes/no confirm (a script's gated write), when open.
+    confirm: Option<Confirm>,
     /// Per-leaf widget instances (cursor state survives refresh).
     store: super::widget::Store,
     /// Effect requests a widget's `on_key` emitted, for the run loop to run.
@@ -589,6 +616,7 @@ impl App {
             picker: None,
             form: None,
             relations: None,
+            confirm: None,
             store: super::widget::Store::new(),
             effects: Vec::new(),
             started: Instant::now(),
@@ -774,6 +802,10 @@ impl App {
         }
         if self.picker.is_some() {
             self.picker_key(k.code);
+            return;
+        }
+        if self.confirm.is_some() {
+            self.confirm_key(k.code);
             return;
         }
         // In a non-normal mode, Esc returns to normal (i3/vim convention),
@@ -1130,7 +1162,49 @@ impl App {
                     Severity::Ok,
                 );
             }
+            // A script's write is never silent: confirm with the operator first.
+            Request::ScriptWrite {
+                source,
+                type_name,
+                id,
+                props,
+            } => {
+                let verb = if id.is_some() { "UPDATE" } else { "CREATE" };
+                let target = id.clone().map(|i| format!(" {i}")).unwrap_or_default();
+                let message = format!(
+                    "script '{source}' wants to {verb} {type_name}{target}\n{}\n\napply?  y / n",
+                    compact_props(&props)
+                );
+                self.confirm = Some(Confirm {
+                    message,
+                    on_yes: Request::Save {
+                        type_name,
+                        record_id: id,
+                        props,
+                    },
+                });
+            }
             other => self.effects.push(other),
+        }
+    }
+
+    /// Keys while a confirm modal is open: `y`/Enter applies, `n`/Esc denies.
+    /// Either way the decision is logged (Notices + status).
+    fn confirm_key(&mut self, code: crossterm::event::KeyCode) {
+        use crossterm::event::KeyCode;
+        self.dirty = true;
+        match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                if let Some(c) = self.confirm.take() {
+                    self.push_alert("script", "mid", "write approved");
+                    self.effects.push(c.on_yes);
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.confirm = None;
+                self.push_alert("script", "low", "write denied");
+            }
+            _ => {}
         }
     }
 
@@ -1484,9 +1558,43 @@ impl App {
         if let Some(rel) = &self.relations {
             self.render_relations(f, rel);
         }
+        if let Some(c) = &self.confirm {
+            self.render_confirm(f, c);
+        }
         if self.help {
             self.render_help(f);
         }
+    }
+
+    /// The gated-write confirm modal — a bordered box with the message + y/n.
+    fn render_confirm(&self, f: &mut Frame, c: &Confirm) {
+        use ratatui::layout::Rect;
+        use ratatui::widgets::{Block, BorderType, Borders, Clear};
+        let area = f.area();
+        let w = 60u16.min(area.width.saturating_sub(4));
+        let lines: Vec<&str> = c.message.lines().collect();
+        let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+        let rect = Rect {
+            x: (area.width.saturating_sub(w)) / 2,
+            y: (area.height.saturating_sub(h)) / 2,
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, rect);
+        let block = Block::default()
+            .title(" confirm · script write ")
+            .title_style(self.theme.status(Severity::Warn))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Plain)
+            .border_style(self.theme.status(Severity::Warn))
+            .style(self.theme.panel());
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        let body: Vec<Line> = lines
+            .iter()
+            .map(|l| Line::styled((*l).to_string(), self.theme.title()))
+            .collect();
+        f.render_widget(Paragraph::new(body), inner);
     }
 
     /// The help overlay: the keybindings active in the current mode, plus the
@@ -1981,7 +2089,8 @@ fn run_effect(
         Request::New { .. }
         | Request::Edit { .. }
         | Request::Submit { .. }
-        | Request::SetConfig { .. } => {}
+        | Request::SetConfig { .. }
+        | Request::ScriptWrite { .. } => {}
         // A fired alert routes to BOTH the console log (Notices widget) and the
         // server notifier.
         Request::Alert {
@@ -2424,6 +2533,35 @@ mod tests {
         assert!(matches!(&app.tree, Tile::Split { focused: 1, .. }));
         app.handle_scroll(x0, y, true);
         assert!(matches!(&app.tree, Tile::Split { focused: 0, .. }));
+    }
+
+    #[test]
+    fn script_write_is_confirmed_before_applying() {
+        let mut app = sample_app();
+        let req = || super::widget::Request::ScriptWrite {
+            source: "watch".into(),
+            type_name: "note".into(),
+            id: None,
+            props: serde_json::json!({"text": "hi"}),
+        };
+        // A script write opens a confirm, not an immediate write.
+        app.dispatch_request(req());
+        assert!(app.confirm.is_some(), "opens a confirm modal");
+        assert!(app.take_effects().is_empty(), "nothing applied yet");
+        // Deny → dropped, no write.
+        app.confirm_key(KeyCode::Char('n'));
+        assert!(app.confirm.is_none());
+        assert!(app.take_effects().is_empty(), "denied → no write");
+        // Approve → a Save effect (the server-validated create) is queued.
+        app.dispatch_request(req());
+        app.confirm_key(KeyCode::Char('y'));
+        assert!(app.confirm.is_none());
+        let effects = app.take_effects();
+        assert_eq!(effects.len(), 1);
+        assert!(matches!(
+            &effects[0],
+            super::widget::Request::Save { type_name, record_id: None, .. } if type_name == "note"
+        ));
     }
 
     #[test]

@@ -413,7 +413,7 @@ pub struct Grid {
     script_name: Option<String>,
     listener: Option<Listener>,
     /// Notifications a listener hook produced, awaiting drain by the host.
-    pending: Vec<FiredAlert>,
+    pending: Vec<Action>,
     area_w: u16,
     area_h: u16,
     /// Config (persisted in the widget's config): hidden columns, filters,
@@ -926,22 +926,14 @@ impl Grid {
         self.listener = listener;
     }
 
-    /// Drain the notifications listener hooks have produced since the last call.
-    pub fn take_pending(&mut self) -> Vec<FiredAlert> {
+    /// Drain the actions listener hooks have produced since the last call.
+    pub fn take_pending(&mut self) -> Vec<Action> {
         std::mem::take(&mut self.pending)
     }
 
-    /// Convert listener actions into pending notifications.
+    /// Queue listener actions for the host to drain.
     fn push_actions(&mut self, actions: Vec<Action>) {
-        for a in actions {
-            match a {
-                Action::Notify { severity, message } => self.pending.push(FiredAlert {
-                    severity,
-                    message,
-                    row: String::new(),
-                }),
-            }
-        }
+        self.pending.extend(actions);
     }
 
     /// Fire `on_cursor` for the current cursor row, if a listener is attached.

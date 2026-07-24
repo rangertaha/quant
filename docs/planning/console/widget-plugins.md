@@ -147,17 +147,24 @@ hooks:
 
 A **row map** is `#{ key, <column>: <cell-text>, … }`.
 
-Each hook returns nothing, one **action**, or an array of actions. The only
-action is:
+Each hook returns nothing, one **action**, or an array of actions. Two actions
+are available:
 
 ```rhai
 #{ notify: #{ severity: "low"|"mid"|"high"|"critical", message: "…" } }
+#{ write:  #{ type: "note", id: "…"?, props: #{ … } } }
 ```
 
-which raises a console alert (Notices widget **and** the server notifier — the
-same firing path as an alert rule). **A listener has no other outward power** —
-it cannot write, order, or arm; those are compiled-trusted-only and unreachable
-from a script, exactly as for widget scripts.
+- **`notify`** raises a console alert (Notices widget **and** the server
+  notifier — the same firing path as an alert rule).
+- **`write`** requests an entity create (no `id`) or update (`id` given). It is
+  **never silent**: the console pops an operator **confirm** showing the target
+  and props, and only on approval does it go through the normal, RBAC-validated
+  entity API (which rejects reserved types). Denials and approvals are logged.
+
+**A listener has no other outward power** — it cannot place an order, arm money,
+or mint a reserved output type; those are compiled-trusted-only and unreachable
+from a script.
 
 **Non-blocking.** Listener hooks run on the UI thread but on a *tighter* Rhai
 operation budget than `view` (they fire on every key/alert). Combined with no
