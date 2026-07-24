@@ -17,5 +17,5 @@
 <text x="32" y="317" font-size="12.5" xml:space="preserve"><tspan fill="#263A5C">────────────────────────────────────────────────────────────────────────────────────────────────────────</tspan></text>
 <text x="32" y="336" font-size="12.5" xml:space="preserve"><tspan fill="#40C884"> ✓ refreshed</tspan><tspan fill="#6A7E9E">                                  </tspan><tspan fill="#40C884">PAPER · kill:ok · $10412.50</tspan><tspan fill="#6A7E9E"> · MONITOR · ▸ live </tspan></text>
 <text x="32" y="355" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E"> ⌕ : search · 1-9 menu</tspan><tspan fill="#6A7E9E">                                             n new · d delete · r relations · ? help </tspan></text>
-<text x="32" y="374" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">layout = Region grid (main col + sidebar); narrow terminals stack to one column</tspan></text>
+<text x="32" y="374" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">layout = the Tile tree (tiling.md); narrow terminals stack to one column</tspan></text>
 </svg>
