@@ -712,6 +712,11 @@ impl Grid {
             let ec = self.edit_cursor.min(items.len().saturating_sub(1));
             match chord.code {
                 KeyCode::Esc | KeyCode::Enter => self.mode = Mode::Normal,
+                // `v` leaves edit straight into visual (no Esc-to-normal first).
+                KeyCode::Char('v') => {
+                    self.mode = Mode::Visual;
+                    self.anchor = Some(self.cursor);
+                }
                 KeyCode::Char('j') | KeyCode::Down => {
                     self.edit_cursor = (ec + 1).min(items.len().saturating_sub(1));
                 }
@@ -777,10 +782,16 @@ impl Grid {
                 self.anchor = Some(self.cursor);
                 return GridEvent::Consumed;
             }
-            (Mode::Normal, KeyCode::Char('e')) | (Mode::Normal, KeyCode::Char('i')) => {
+            // `e`/`i` enter edit — from Normal OR directly from Visual (no need
+            // to Esc to Normal first). Leaving Visual clears the selection.
+            (Mode::Normal, KeyCode::Char('e'))
+            | (Mode::Normal, KeyCode::Char('i'))
+            | (Mode::Visual, KeyCode::Char('e'))
+            | (Mode::Visual, KeyCode::Char('i')) => {
                 self.mode = Mode::Edit;
                 self.edit_cursor = 0;
                 self.prompt = None;
+                self.anchor = None;
                 return GridEvent::Consumed;
             }
             (Mode::Visual, KeyCode::Esc) | (Mode::Visual, KeyCode::Char('v')) => {
@@ -1508,6 +1519,37 @@ mod tests {
         assert!(msgs.contains(&"watch") && msgs.contains(&"halt"));
         // A second poll with no change re-fires nothing (each stays de-duped).
         assert!(g.poll_alerts(&c, &r).is_empty());
+    }
+
+    #[test]
+    fn modes_transition_directly_without_escaping_first() {
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let c = cols(&["name"]);
+        let r = rows(&[("a", &["A"])]);
+        assert_eq!(g.mode, Mode::Normal);
+        g.handle_key(chord('v'), &c, &r);
+        assert_eq!(g.mode, Mode::Visual);
+        // Visual → Edit directly (previously needed Esc → Normal → e).
+        g.handle_key(chord('e'), &c, &r);
+        assert_eq!(g.mode, Mode::Edit);
+        // Edit → Visual directly.
+        g.handle_key(chord('v'), &c, &r);
+        assert_eq!(g.mode, Mode::Visual);
+        // Visual → Edit via `i` too.
+        g.handle_key(chord('i'), &c, &r);
+        assert_eq!(g.mode, Mode::Edit);
+        // Edit → Normal via Esc.
+        g.handle_key(
+            Chord {
+                code: KeyCode::Esc,
+                ctrl: false,
+                alt: false,
+            },
+            &c,
+            &r,
+        );
+        assert_eq!(g.mode, Mode::Normal);
     }
 
     #[test]

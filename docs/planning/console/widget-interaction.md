@@ -17,13 +17,14 @@ Companion: [widget-contract.md](widget-contract.md) (the `Widget` trait),
 Independent of the App-level i3 modes ([tiling.md §9](tiling.md)), each widget
 has its own mode, shown in its title (e.g. `bots · VISUAL`). `Esc` always
 returns to `normal`; from `normal`, `Esc` is ignored so it bubbles to the tile
-layer.
+layer. The mode keys switch **directly** between modes — `e`/`i` and `v` work
+from any mode, so visual↔edit needs no Esc-to-normal round-trip.
 
 | Mode | Keys |
 |------|------|
-| **normal** | `j`/`k` row, `h`/`l` column, `g`/`G` top/bottom, `Ctrl-d`/`Ctrl-u` page, `/` search, `n`/`N` next/prev match |
-| **visual** | `v` enter · `j`/`k` extend row selection · `Ctrl-v` column selection · `y`/`Enter` submit selection · `Esc` normal |
-| **edit** | `e`/`i` enter · edit filters / columns / highlight rules / alerts · `Esc`/`Enter` normal |
+| **normal** | `j`/`k` row, `h`/`l` column, `g`/`G` top/bottom, `Ctrl-d`/`Ctrl-u` page, `/` search, `n`/`N` next/prev match · `v` visual · `e`/`i` edit |
+| **visual** | `v` enter/exit · `j`/`k` extend row selection · `Ctrl-v` column selection · `y`/`Enter` submit selection · `e`/`i` → edit · `Esc` normal |
+| **edit** | `e`/`i` enter · edit filters / columns / highlight rules / alerts · `v` → visual · `Esc`/`Enter` normal |
 
 ## Capabilities
 
