@@ -63,11 +63,11 @@ The keystroke budget follows frequency:
 | 8 | Admin: users, groups, secrets *(names only)* | ADMIN | rare, permission-gated |
 | 9 | Safety commands: pause / flatten / kill | anywhere | typed confirm + 2FA; **arming live is CLI-only, never console** |
 
-## 3. The place model
+## 3. The default tabs (formerly "places"/"sections" — concept removed)
 
-Eight places. Each is a stack (Textual modes): switching places restores that
-place's stack; Esc pops one level; the bottom of every stack is the place's
-root screen.
+Eight SEED TABS of the root Tabbed container — not a fixed concept; each
+is a named child of the one tree (tiling.md), deletable/renamable, with
+per-container focus memory. Esc pops within a tab's tree.
 
 ```
 MONITOR   the landing dashboard: account, bots, brokers, activity   (rank-1 task)
@@ -110,8 +110,9 @@ Every screen decomposes the same five ways — the shared vocabulary for code,
 docs, and future `view` records:
 
 ```
-App                the console: chrome + one active section
-└─ Sections        the numbered menu places (1 MONITOR … 5 PLUGINS)
+App                the console: ONE Tile tree, root = Tabbed
+└─ Named tabs      children of the root (seed defaults: MONITOR … ALERTS);
+                   tabs nest anywhere — there is no "section" concept
    └─ Layouts      how a section arranges space: the Tile tree
                    (i3-copied — see tiling.md); single panes
                    (records/form/sheet) until they become widgets
