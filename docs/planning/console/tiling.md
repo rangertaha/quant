@@ -246,6 +246,15 @@ Scripts provide FOUR things, all as registrations over the TEA core
    the server's safety walls hold unchanged: reserved output types stay
    compiled-trusted-only, real-money arming remains operator-CLI-only —
    a script can reshape the no-money graph, never execute or arm.
+5. **Tree control** — `ctx.tile(cmd)` / `ctx.focus(target)`: scripts may
+   mutate the layout tree and move the operator's focus (e.g. a "triage"
+   action that assembles a debugging workspace, or jump-to-widget on an
+   event). Guardrails: these are `TileCmd` REQUESTS through the same
+   update loop (never direct tree access); focus moves are REFUSED while
+   a form/text input owns the keyboard (no focus stealing mid-keystroke);
+   every script tree/focus mutation lands in the ops log; the user config
+   can deny tree control per script (`"tree_control": false`); the danger
+   banner is untouchable.
 
 
 Same pattern as the dataflow engine's directory-loaded .rhai nodes: a
