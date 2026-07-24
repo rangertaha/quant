@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 328" font-family="ui-monospace,Menlo,monospace">
+<rect width="900" height="328" fill="#090E18"/>
+<text x="24" y="36" fill="#D6E1F0" font-size="17" font-weight="bold">09 · The composition hierarchy (operator taxonomy, fb0ea2b)</text>
+<text x="32" y="70" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold">App</tspan><tspan fill="#6A7E9E">            chrome (menu · truth-strip · search · actions) + one active section</tspan></text>
+<text x="32" y="89" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold"> └─ Sections</tspan><tspan fill="#6A7E9E">   the numbered menu: 1 MONITOR … 5 PLUGINS  (digit keys jump)</tspan></text>
+<text x="32" y="108" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold">     └─ Layouts</tspan><tspan fill="#6A7E9E">   how a section fills space — three kinds, one chrome:</tspan></text>
+<text x="32" y="127" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">         • static grid   </tspan><tspan fill="#6A7E9E">Region{Rows|Cols|Panel} — MONITOR&#x27;s main col + sidebar</tspan></text>
+<text x="32" y="146" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">         • dynamic deck  </tspan><tspan fill="#6A7E9E">push/pop Miller columns — entity traversal (yazi-style)</tspan></text>
+<text x="32" y="165" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0">         • single pane   </tspan><tspan fill="#6A7E9E">records table · form · sheet</tspan></text>
+<text x="32" y="184" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold">         └─ Panels</tspan><tspan fill="#6A7E9E">   the boxes in regions: BOTS · BROKERS · FLOW · a deck column</tspan></text>
+<text x="32" y="203" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold">             └─ Components</tspan><tspan fill="#6A7E9E">   table (content-fit Cols) · form · key/value list</tspan></text>
+<text x="32" y="222" font-size="12.5" xml:space="preserve"><tspan fill="#56AAFF" font-weight="bold">                 └─ Elements</tspan><tspan fill="#6A7E9E">   cells · editors (Text/Bool/◂Choice▸/Picker) · spans</tspan></text>
+<text x="32" y="241" font-size="12.5" xml:space="preserve"><tspan fill="#D6E1F0"></tspan></text>
+<text x="32" y="260" font-size="12.5" xml:space="preserve"><tspan fill="#F0B446" font-weight="bold">UI-AS-DATA overlays: </tspan><tspan fill="#6A7E9E">keybinding records ● · theme records ● · view records ○ (describe</tspan></text>
+<text x="32" y="279" font-size="12.5" xml:space="preserve"><tspan fill="#6A7E9E">Sections→Layouts→Panels→Components as data; the renderers are the interpreters)</tspan></text>
+</svg>
