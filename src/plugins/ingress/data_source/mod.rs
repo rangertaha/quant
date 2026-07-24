@@ -72,6 +72,84 @@ pub fn supports_quotes(venue: Venue) -> bool {
     matches!(venue, Venue::Coinbase)
 }
 
+/// How long a live feed may produce NOTHING before it is treated as dead.
+///
+/// Every venue read loop is `while let Some(msg) = ws.next().await`, which on a
+/// half-open socket (a NAT/load-balancer idle drop, a wedged venue process)
+/// stays pending FOREVER: no error, no EOF, so the reconnect wrapper — which
+/// only re-enters when the inner future *returns* — never fires. The feed goes
+/// silent and the engine keeps trading the last price it saw, with nothing in
+/// the log. This bound turns that invisible stall into an ordinary reconnect.
+///
+/// Generous by design: it must exceed the quietest legitimate gap between
+/// prints on a thin market/instrument, or a healthy-but-idle feed would flap.
+pub const FEED_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Run `stream` (a venue read loop that forwards items into the channel it is
+/// given) and fail it when nothing arrives for `idle`.
+///
+/// The inner loop sends into a private channel that this function forwards from,
+/// so "produced nothing" is observed WITHOUT touching any adapter: one place
+/// covers every venue and both feeds. A stall returns `VenueUnavailable`, which
+/// the resilient wrappers already handle — reconnect with backoff.
+async fn with_idle_timeout<T, F, Fut>(
+    idle: std::time::Duration,
+    tx: mpsc::Sender<T>,
+    stream: F,
+) -> Result<()>
+where
+    T: Send + 'static,
+    F: FnOnce(mpsc::Sender<T>) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let (inner_tx, mut inner_rx) = mpsc::channel::<T>(256);
+    let mut inner = std::pin::pin!(stream(inner_tx));
+    loop {
+        tokio::select! {
+            // The read loop ended on its own (clean close or error) — its
+            // verdict stands; the caller reconnects as before. Drain whatever
+            // it had already produced first: those items are real data the
+            // consumer must still get (the same "don't drop what was already
+            // produced" rule the frontier's lane retirement follows).
+            r = &mut inner => {
+                while let Ok(item) = inner_rx.try_recv() {
+                    if tx.send(item).await.is_err() {
+                        break;
+                    }
+                }
+                return r;
+            }
+            got = tokio::time::timeout(idle, inner_rx.recv()) => match got {
+                Ok(Some(item)) => {
+                    if tx.send(item).await.is_err() {
+                        return Ok(()); // consumer gone → clean stop
+                    }
+                }
+                // Sender dropped: the read loop is finishing. `recv` now returns
+                // None IMMEDIATELY every time, so looping here would spin the
+                // CPU — wait for the future's verdict instead, bounded by the
+                // same idle budget so a loop that drops its sender and then
+                // never returns still becomes a reconnect rather than a hang.
+                Ok(None) => {
+                    return match tokio::time::timeout(idle, &mut inner).await {
+                        Ok(r) => r,
+                        Err(_) => Err(Error::VenueUnavailable(format!(
+                            "stream ended but did not return within {}s",
+                            idle.as_secs()
+                        ))),
+                    }
+                }
+                Err(_elapsed) => {
+                    return Err(Error::VenueUnavailable(format!(
+                        "no data for {}s — treating the socket as half-open",
+                        idle.as_secs()
+                    )))
+                }
+            },
+        }
+    }
+}
+
 /// Stream trades with **reconnect + capped exponential backoff** — the resilience
 /// the live/paper loops need. A routine venue reset makes [`stream_trades`]
 /// return `Err`; without a reconnect loop that single error ends the whole
@@ -95,10 +173,18 @@ pub async fn stream_trades_resilient(venue: Venue, symbol: &Symbol, tx: mpsc::Se
     let mut backoff = 1u64;
     while !tx.is_closed() {
         let started = tokio::time::Instant::now();
-        match stream_trades(venue, symbol, tx.clone()).await {
+        // A silent (half-open) socket fails the idle bound and reconnects,
+        // instead of hanging forever with no error.
+        match with_idle_timeout(FEED_IDLE_TIMEOUT, tx.clone(), |itx| {
+            stream_trades(venue, symbol, itx)
+        })
+        .await
+        {
             // Clean stream end (server closed) or the receiver is gone. If the
             // receiver still wants data, reconnect; the loop guard sorts it out.
-            Ok(()) => {}
+            // Log it: a venue that accepts the handshake and immediately closes
+            // would otherwise reconnect in complete silence.
+            Ok(()) => tracing::info!("{venue} trade stream ended — reconnecting in {backoff}s"),
             Err(e) => tracing::error!("VENUE.UNAVAILABLE: {e} — reconnecting in {backoff}s"),
         }
         if tx.is_closed() {
@@ -140,8 +226,12 @@ pub async fn stream_quotes_resilient(venue: Venue, symbol: &Symbol, tx: mpsc::Se
     let mut backoff = 1u64;
     while !tx.is_closed() {
         let started = tokio::time::Instant::now();
-        match stream_quotes(venue, symbol, tx.clone()).await {
-            Ok(()) => {}
+        match with_idle_timeout(FEED_IDLE_TIMEOUT, tx.clone(), |itx| {
+            stream_quotes(venue, symbol, itx)
+        })
+        .await
+        {
+            Ok(()) => tracing::info!("{venue} quote stream ended — reconnecting in {backoff}s"),
             Err(e) => tracing::error!("VENUE.UNAVAILABLE: {e} — reconnecting quotes in {backoff}s"),
         }
         if tx.is_closed() {
@@ -213,6 +303,85 @@ mod tests {
             let (tx, _rx) = mpsc::channel(1);
             assert!(stream_trades(v, &sym(), tx).await.is_err());
         }
+    }
+
+    /// A HALF-OPEN socket — the read future stays pending forever with no error
+    /// or EOF — must fail the idle bound and become a reconnect, instead of
+    /// silently freezing the feed while the engine trades a stale price.
+    #[tokio::test]
+    async fn a_silent_feed_fails_the_idle_bound_instead_of_hanging() {
+        let (tx, _rx) = mpsc::channel::<Tick>(4);
+        // The true half-open shape: the read loop is alive and still HOLDS its
+        // sender (as every adapter does), but nothing ever arrives.
+        let r = with_idle_timeout(std::time::Duration::from_millis(50), tx, |itx| async move {
+            let _held = itx; // keep the channel open, like a live socket
+            std::future::pending::<Result<()>>().await
+        })
+        .await;
+        match r {
+            Err(Error::VenueUnavailable(m)) => {
+                assert!(m.contains("half-open"), "explains the stall: {m}")
+            }
+            other => panic!("a silent feed must fail, got {other:?}"),
+        }
+    }
+
+    /// A read loop that DROPS its sender and then never returns must not spin
+    /// the CPU (recv() then returns None instantly, forever) nor hang: the wait
+    /// for its verdict is bounded by the same idle budget.
+    #[tokio::test]
+    async fn a_stream_that_drops_its_sender_without_returning_is_bounded() {
+        let (tx, _rx) = mpsc::channel::<Tick>(4);
+        let started = std::time::Instant::now();
+        let r = with_idle_timeout(std::time::Duration::from_millis(50), tx, |_itx| async {
+            // `_itx` is dropped here — the channel closes immediately.
+            std::future::pending::<Result<()>>().await
+        })
+        .await;
+        assert!(
+            r.is_err(),
+            "a stream that never returns must fail, not hang"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "bounded, and did not busy-spin"
+        );
+    }
+
+    /// The idle bound must not fire while data keeps flowing, and items must
+    /// pass through unchanged (the wrapper forwards, it does not filter).
+    #[tokio::test]
+    async fn a_live_feed_passes_through_and_never_trips_the_bound() {
+        let (tx, mut rx) = mpsc::channel::<Tick>(8);
+        let idle = std::time::Duration::from_millis(400);
+        let task = tokio::spawn(async move {
+            with_idle_timeout(idle, tx, |itx| async move {
+                // Three ticks, each well inside the bound, then a clean end.
+                for i in 1..=3 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    let t = Tick {
+                        ts: chrono::Utc::now(),
+                        symbol: Symbol::new("BTC-USD").unwrap(),
+                        price: crate::core::Price(rust_decimal::Decimal::from(i)),
+                        size: crate::core::Quantity(rust_decimal::Decimal::from(1)),
+                    };
+                    if itx.send(t).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            })
+            .await
+        });
+        let mut seen = 0;
+        while let Some(_t) = rx.recv().await {
+            seen += 1;
+        }
+        assert_eq!(seen, 3, "every tick forwarded");
+        assert!(
+            matches!(task.await, Ok(Ok(()))),
+            "clean end, no idle failure"
+        );
     }
 
     /// The resilient wrapper must NOT spin forever on a venue with no feed —

@@ -423,27 +423,37 @@ fn parse_action(v: Dynamic) -> Option<Action> {
     // row query and column visibility. `#{ filter: "col op val" | [..] | () }`,
     // `#{ hide: "col" | [..] }`, `#{ show: "col" | [..] }`.
     if let Some(f) = obj.get("filter") {
-        return Some(Action::SetFilters(json_strings(f)));
+        return Some(Action::SetFilters(json_strings(f)?));
     }
     if let Some(h) = obj.get("hide") {
-        return Some(Action::HideColumns(json_strings(h)));
+        return Some(Action::HideColumns(json_strings(h)?));
     }
     if let Some(s) = obj.get("show") {
-        return Some(Action::ShowColumns(json_strings(s)));
+        return Some(Action::ShowColumns(json_strings(s)?));
     }
     None
 }
 
-/// A JSON value as a list of strings: a string → one; an array → its string
-/// elements (non-strings skipped); anything else (incl. null / `()`) → empty.
-fn json_strings(v: &Value) -> Vec<String> {
+/// A JSON value as a list of strings, STRICTLY: a string → one; an array of
+/// strings → those; `()`/null → the empty list (the documented "clear"). Any
+/// other shape — a number, a bool, a map, or an array with a single non-string
+/// element — yields `None`, which refuses the whole action.
+///
+/// Strictness is the point. Silently dropping a bad element would make
+/// `#{ filter: 42 }` and `#{ filter: [1, 2] }` indistinguishable from an
+/// explicit clear, so a listener that computed a value wrongly would WIPE (and
+/// persist over) the operator's saved filters; and a mixed array would apply
+/// half a query with no trace. Both are destructive, so neither is guessed at.
+fn json_strings(v: &Value) -> Option<Vec<String>> {
     match v {
-        Value::String(s) => vec![s.clone()],
+        Value::String(s) => Some(vec![s.clone()]),
+        // `()` in Rhai converts to null — the explicit "clear" form.
+        Value::Null => Some(Vec::new()),
         Value::Array(a) => a
             .iter()
-            .filter_map(|e| e.as_str().map(String::from))
-            .collect(),
-        _ => Vec::new(),
+            .map(|e| e.as_str().map(String::from))
+            .collect::<Option<Vec<String>>>(),
+        _ => None,
     }
 }
 
@@ -1060,15 +1070,47 @@ mod tests {
     }
 
     #[test]
-    fn json_strings_handles_string_array_and_other() {
-        assert_eq!(json_strings(&serde_json::json!("x")), vec!["x".to_string()]);
-        // non-string array elements are skipped
+    fn json_strings_is_strict_so_a_bad_value_cannot_look_like_a_clear() {
+        // The accepted shapes.
         assert_eq!(
-            json_strings(&serde_json::json!(["a", 3, "b"])),
-            vec!["a".to_string(), "b".to_string()]
+            json_strings(&serde_json::json!("x")),
+            Some(vec!["x".to_string()])
         );
-        assert!(json_strings(&Value::Null).is_empty());
-        assert!(json_strings(&serde_json::json!(5)).is_empty());
+        assert_eq!(
+            json_strings(&serde_json::json!(["a", "b"])),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        // `()` → null is the ONLY thing that means "clear".
+        assert_eq!(json_strings(&Value::Null), Some(Vec::new()));
+        assert_eq!(json_strings(&serde_json::json!([])), Some(Vec::new()));
+        // Everything else is refused rather than silently emptied/truncated —
+        // otherwise a miscomputed value would wipe the operator's filters.
+        assert_eq!(json_strings(&serde_json::json!(5)), None);
+        assert_eq!(json_strings(&serde_json::json!(true)), None);
+        assert_eq!(json_strings(&serde_json::json!({"a": 1})), None);
+        assert_eq!(json_strings(&serde_json::json!(["a", 3, "b"])), None);
+    }
+
+    #[test]
+    fn a_non_string_filter_value_yields_no_action_at_all() {
+        // A listener computing `#{ filter: <number> }` (e.g. from a numeric
+        // column) must NOT be read as "clear all filters".
+        for src in [
+            r#"fn on_key(k, r) { #{ filter: 42 } }"#,
+            r#"fn on_key(k, r) { #{ filter: [1, 2] } }"#,
+            r#"fn on_key(k, r) { #{ filter: #{ a: 1 } } }"#,
+            r#"fn on_key(k, r) { #{ filter: ["state eq STOP", 7] } }"#,
+            r#"fn on_key(k, r) { #{ hide: 3 } }"#,
+        ] {
+            let l = listener(src);
+            assert!(
+                l.on_key("f", None).is_empty(),
+                "a malformed view action produces nothing: {src}"
+            );
+        }
+        // ...while the documented clear still works.
+        let l = listener(r#"fn on_key(k, r) { #{ filter: () } }"#);
+        assert_eq!(l.on_key("f", None), vec![Action::SetFilters(vec![])]);
     }
 
     #[test]
