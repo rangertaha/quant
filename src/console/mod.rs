@@ -15,6 +15,10 @@ pub mod app;
 pub mod data;
 pub mod keymap;
 pub mod theme;
+// The tiling tree (build stage 1). Pure algebra, not yet wired to the UI —
+// allowed dead code until the render/keys stages consume it.
+#[allow(dead_code)]
+pub mod tile;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
