@@ -181,6 +181,139 @@ impl Node for EventLogSink {
     }
 }
 
+// -- ThresholdStrategy --------------------------------------------------------
+
+/// One unit of target fraction: `1_000_000` = fully allocated (1.0).
+pub const FRAC_ONE: i64 = 1_000_000;
+
+/// The stage-C strategy node: a threshold band on a scaled-integer price.
+///
+/// Below `buy_below` → emit a `target` of `FRAC_ONE` (fully long); above
+/// `sell_above` → a `target` of `0` (flat); inside the band → emit nothing (no
+/// decision, no churn). The target Event carries the deciding `px` so the risk
+/// node can size without re-joining the tick stream, and passes the input's
+/// tags through (symbol, venue). A strategy emits **`target` and nothing else**
+/// — it cannot mint an `approved_order`, by Ports and by the registry's
+/// reserved-Type rule.
+pub struct ThresholdStrategy {
+    input: String,
+    field: String,
+    buy_below: i64,
+    sell_above: i64,
+}
+
+impl ThresholdStrategy {
+    pub fn new(input: &str, field: &str, buy_below: i64, sell_above: i64) -> Self {
+        ThresholdStrategy {
+            input: input.into(),
+            field: field.into(),
+            buy_below,
+            sell_above,
+        }
+    }
+}
+
+impl Node for ThresholdStrategy {
+    fn ports(&self) -> Ports {
+        Ports::new(&[&self.input], &["target"])
+    }
+
+    fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+        let Some(px) = ev.get_int(&self.field) else {
+            return;
+        };
+        let frac = if px < self.buy_below {
+            FRAC_ONE
+        } else if px > self.sell_above {
+            0
+        } else {
+            return; // inside the band — no decision
+        };
+        let mut target = Event::new("target", ev.ts)
+            .field("frac", Value::Int(frac))
+            .field("px", Value::Int(px));
+        target.tags = ev.tags.clone();
+        out.push(target);
+    }
+}
+
+// -- RiskGate -----------------------------------------------------------------
+
+/// The stage-C risk node — **the only minter of `approved_order`**.
+///
+/// Consumes `target` Events and converts each into an order as a **delta from
+/// the position it tracks**, after the checks: kill switch (drops everything),
+/// fraction clamp (a runaway strategy cannot ask for more than `max_frac`), and
+/// a deadband (tiny drifts don't churn). Quantities and prices are scaled
+/// integers; sizing math runs in i128 so it cannot overflow.
+///
+/// **Paper-mode position (documented shortcut):** the gate assumes every
+/// approved order fills, and advances its own position accordingly. Real fill
+/// feedback (broker → fill → position) arrives with the egress stage and the
+/// re-entry design; nothing here reaches a venue.
+pub struct RiskGate {
+    /// Account equity in base units (scaled 1e6).
+    equity: i64,
+    /// Cap on |target fraction|, scaled like [`FRAC_ONE`].
+    max_frac: i64,
+    /// Minimum |qty delta| worth ordering, scaled 1e6.
+    deadband: i64,
+    /// When set, every target is refused.
+    kill_switch: bool,
+    /// Tracked position qty, scaled 1e6 (paper-mode: assumes fills).
+    position: i64,
+}
+
+impl RiskGate {
+    pub fn new(equity: i64, max_frac: i64, deadband: i64, kill_switch: bool) -> Self {
+        RiskGate {
+            equity,
+            max_frac: max_frac.clamp(0, FRAC_ONE),
+            deadband: deadband.max(0),
+            kill_switch,
+            position: 0,
+        }
+    }
+}
+
+impl Node for RiskGate {
+    fn ports(&self) -> Ports {
+        Ports::new(&["target"], &["approved_order"])
+    }
+
+    fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+        if self.kill_switch {
+            tracing::warn!("RISK.KILL_SWITCH: target refused");
+            return;
+        }
+        let (Some(frac), Some(px)) = (ev.get_int("frac"), ev.get_int("px")) else {
+            return; // malformed target — nothing to size
+        };
+        if px <= 0 {
+            tracing::warn!(px, "RISK.BAD_PRICE: target skipped");
+            return;
+        }
+        // Clamp the request, never trust the strategy.
+        let frac = frac.clamp(-self.max_frac, self.max_frac) as i128;
+
+        // desired qty = equity × frac / px  (all scaled 1e6; i128 throughout).
+        let desired = (self.equity as i128) * frac / (px as i128);
+        let delta = desired - self.position as i128;
+        if delta.abs() <= self.deadband as i128 {
+            return; // inside the deadband — not worth an order
+        }
+        let delta = delta as i64;
+
+        let mut order = Event::new("approved_order", ev.ts)
+            .field("qty", Value::Int(delta))
+            .field("px", Value::Int(px));
+        order.tags = ev.tags.clone();
+        out.push(order);
+        // Paper-mode: assume the fill.
+        self.position += delta;
+    }
+}
+
 // -- ScriptNode ---------------------------------------------------------------
 
 /// A function node whose behaviour is a **Rhai script loaded from a directory**
@@ -399,6 +532,72 @@ mod tests {
         let replay = ReplaySource::from_json(&json).unwrap();
         assert_eq!(replay.ports().outputs, vec!["tick"]);
         assert_eq!(replay.events.len(), 2);
+    }
+
+    #[test]
+    fn the_threshold_strategy_decides_only_outside_the_band() {
+        let mut s = ThresholdStrategy::new("tick", "px", 400_000, 600_000);
+        let mut out = Vec::new();
+        s.handle(&tick(300_000, 1), &mut out); // cheap → fully long
+        s.handle(&tick(500_000, 2), &mut out); // in band → silence
+        s.handle(&tick(700_000, 3), &mut out); // expensive → flat
+        let fracs: Vec<i64> = out.iter().filter_map(|e| e.get_int("frac")).collect();
+        assert_eq!(fracs, vec![FRAC_ONE, 0], "long, (no decision), flat");
+        // The deciding price rides along for the risk node.
+        assert_eq!(out[0].get_int("px"), Some(300_000));
+        assert_eq!(out[0].measurement, "target");
+    }
+
+    fn target(frac: i64, px: i64, ts: i64) -> Event {
+        Event::new("target", ts)
+            .field("frac", Value::Int(frac))
+            .field("px", Value::Int(px))
+    }
+
+    #[test]
+    fn the_risk_gate_sizes_deltas_from_its_position() {
+        // equity 1000.0 (1e9), no deadband. At px 0.5 a full allocation is
+        // qty 2000.0 (2e9, scaled 1e6).
+        let mut r = RiskGate::new(1_000_000_000, FRAC_ONE, 0, false);
+        let mut out = Vec::new();
+
+        r.handle(&target(FRAC_ONE, 500_000, 1), &mut out);
+        assert_eq!(out[0].measurement, "approved_order");
+        assert_eq!(out[0].get_int("qty"), Some(2_000_000_000), "full entry");
+
+        // Same target again: position already there → delta 0 → no order.
+        r.handle(&target(FRAC_ONE, 500_000, 2), &mut out);
+        assert_eq!(out.len(), 1, "idempotent at the same target");
+
+        // Flat: the exit is the mirror of the position.
+        r.handle(&target(0, 500_000, 3), &mut out);
+        assert_eq!(out[1].get_int("qty"), Some(-2_000_000_000), "full exit");
+    }
+
+    #[test]
+    fn the_risk_gate_clamps_deadbands_and_kills() {
+        // A runaway 5x request is clamped to max_frac (0.5 here).
+        let mut r = RiskGate::new(1_000_000_000, FRAC_ONE / 2, 0, false);
+        let mut out = Vec::new();
+        r.handle(&target(5 * FRAC_ONE, 500_000, 1), &mut out);
+        assert_eq!(
+            out[0].get_int("qty"),
+            Some(1_000_000_000),
+            "clamped to half allocation"
+        );
+
+        // Deadband: a drift smaller than the band is not worth an order.
+        let mut r = RiskGate::new(1_000_000_000, FRAC_ONE, 10_000_000, false);
+        let mut out = Vec::new();
+        r.handle(&target(FRAC_ONE, 500_000, 1), &mut out);
+        r.handle(&target(FRAC_ONE - 1_000, 500_000, 2), &mut out); // ~0.1% drift
+        assert_eq!(out.len(), 1, "the drift stayed inside the deadband");
+
+        // Kill switch: nothing gets through.
+        let mut r = RiskGate::new(1_000_000_000, FRAC_ONE, 0, true);
+        let mut out = Vec::new();
+        r.handle(&target(FRAC_ONE, 500_000, 1), &mut out);
+        assert!(out.is_empty(), "kill switch refuses every target");
     }
 
     /// The directory-loaded plugin: a .rhai file on disk becomes a graph node —

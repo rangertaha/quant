@@ -372,6 +372,67 @@ mod tests {
         assert_eq!(lines.lock().unwrap().len(), 3, "old graph survived intact");
     }
 
+    /// STAGE C, end to end with zero money: replayed ticks → threshold
+    /// strategy → risk gate → EventLog. The band decides, the gate sizes
+    /// delta-from-position, and only `approved_order` Events reach the sink —
+    /// the graph's types make a strategy→sink-of-orders edge impossible.
+    #[tokio::test]
+    async fn the_decision_slice_runs_ticks_to_approved_orders() {
+        use crate::dataflow::builtin::{RiskGate, ThresholdStrategy, FRAC_ONE};
+
+        // px walk: cheap (0.30) → in-band → expensive (0.70) → cheap again.
+        let ticks = vec![
+            tick(300_000, 1),
+            tick(500_000, 2),
+            tick(700_000, 3),
+            tick(250_000, 4),
+        ];
+        let sink = EventLogSink::new(&["approved_order"], None);
+        let lines = sink.lines();
+        let graph = GraphBuilder::new()
+            .node(
+                "strategy",
+                ThresholdStrategy::new("tick", "px", 400_000, 600_000),
+            )
+            .node("risk", RiskGate::new(1_000_000_000, FRAC_ONE, 0, false))
+            .node("log", sink)
+            .edge("strategy", "risk")
+            .edge("risk", "log")
+            .build()
+            .unwrap();
+
+        let rt = Runtime::start(
+            vec![(
+                "replay".into(),
+                Box::new(ReplaySource::new(ticks)) as Box<dyn Service>,
+            )],
+            graph,
+        );
+        let log = rt.run_to_completion().await;
+
+        // tick@1 (0.30, cheap): full entry — 1000/0.30 ≈ 3333.333 qty.
+        // tick@2 (0.50, band): no decision. tick@3 (0.70): exit everything.
+        // tick@4 (0.25): full entry again — 1000/0.25 = 4000 qty.
+        assert_eq!(
+            lines.lock().unwrap().as_slice(),
+            [
+                "approved_order px=300000i,qty=3333333333i 1",
+                "approved_order px=700000i,qty=-3333333333i 3",
+                "approved_order px=250000i,qty=4000000000i 4",
+            ],
+            "band in → sized entry, band out → mirror exit, re-entry re-sized"
+        );
+        // The EventLog carries the full lineage: ticks, targets, orders.
+        assert_eq!(log.iter().filter(|e| e.measurement == "tick").count(), 4);
+        assert_eq!(log.iter().filter(|e| e.measurement == "target").count(), 3);
+        assert_eq!(
+            log.iter()
+                .filter(|e| e.measurement == "approved_order")
+                .count(),
+            3
+        );
+    }
+
     /// THE frontier-merge payoff: TWO concurrent sources with interleaved and
     /// tying timestamps produce a bit-identical EventLog on every run — the
     /// scheduler cannot influence order, because a tier releases only when no

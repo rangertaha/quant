@@ -9,16 +9,30 @@
 
 use std::collections::HashMap;
 
-use crate::dataflow::builtin::{EventLogSink, ReplaySource, ScriptNode, Sma};
+use crate::dataflow::builtin::{
+    EventLogSink, ReplaySource, RiskGate, ScriptNode, Sma, ThresholdStrategy, FRAC_ONE,
+};
 use crate::dataflow::node::Node;
 use crate::dataflow::service::Service;
 use crate::store::entity::Entity;
+
+/// Types only trusted, compiled nodes may mint. `approved_order` is the money
+/// Type — only the risk gate emits it, which is what makes "a strategy cannot
+/// reach a broker" a structural guarantee. `target` is reserved too: only a
+/// strategy node decides. A config-defined script declaring either as an output
+/// is refused at build time, so the rule cannot be configured away.
+pub const RESERVED_OUTPUT_TYPES: &[&str] = &["approved_order", "target"];
 
 /// Why a config record would not become a plugin instance.
 #[derive(Debug, thiserror::Error)]
 pub enum FactoryError {
     #[error("PLUGIN.BAD_CONFIG: {id}: {msg}")]
     BadConfig { id: String, msg: String },
+    #[error(
+        "PLUGIN.RESERVED_TYPE: {id}: a script plugin may not emit '{ty}' — \
+         only the built-in risk/strategy nodes mint reserved Types"
+    )]
+    ReservedType { id: String, ty: String },
 }
 
 fn bad(ent: &Entity, msg: impl Into<String>) -> FactoryError {
@@ -42,6 +56,11 @@ fn num(ent: &Entity, key: &str) -> Option<usize> {
         .get(key)
         .and_then(|v| v.as_u64())
         .map(|v| v as usize)
+}
+
+/// Read a numeric property as i64 (scaled money/fraction fields).
+fn num_i64(ent: &Entity, key: &str) -> Option<i64> {
+    ent.props.get(key).and_then(|v| v.as_i64())
 }
 
 /// Split a comma-separated Types list ("tick,sma") into owned names.
@@ -100,12 +119,44 @@ impl Registry {
             Ok(Box::new(EventLogSink::new(&refs, path)))
         });
 
+        r.register_node("threshold_strategy", |ent| {
+            let buy = num_i64(ent, "buy_below").ok_or_else(|| bad(ent, "missing 'buy_below'"))?;
+            let sell =
+                num_i64(ent, "sell_above").ok_or_else(|| bad(ent, "missing 'sell_above'"))?;
+            let input = text(ent, "input").unwrap_or_else(|| "tick".into());
+            let field = text(ent, "field").unwrap_or_else(|| "px".into());
+            Ok(Box::new(ThresholdStrategy::new(&input, &field, buy, sell)))
+        });
+
+        r.register_node("risk", |ent| {
+            let equity = num_i64(ent, "equity").ok_or_else(|| bad(ent, "missing 'equity'"))?;
+            let max_frac = num_i64(ent, "max_frac").unwrap_or(FRAC_ONE);
+            let deadband = num_i64(ent, "deadband").unwrap_or(0);
+            let kill = ent
+                .props
+                .get("kill_switch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(Box::new(RiskGate::new(equity, max_frac, deadband, kill)))
+        });
+
         r.register_node("rhai_node", |ent| {
             let path = text(ent, "path").ok_or_else(|| bad(ent, "missing 'path'"))?;
             let inputs = types_list(&text(ent, "inputs").unwrap_or_default());
             let outputs = types_list(&text(ent, "outputs").unwrap_or_default());
             if inputs.is_empty() || outputs.is_empty() {
                 return Err(bad(ent, "a rhai_node needs 'inputs' and 'outputs'"));
+            }
+            // THE reserved-Type rule: a config-defined script cannot mint the
+            // money Types, no matter what its config claims.
+            if let Some(ty) = outputs
+                .iter()
+                .find(|o| RESERVED_OUTPUT_TYPES.contains(&o.as_str()))
+            {
+                return Err(FactoryError::ReservedType {
+                    id: ent.id.clone(),
+                    ty: ty.clone(),
+                });
             }
             let i: Vec<&str> = inputs.iter().map(String::as_str).collect();
             let o: Vec<&str> = outputs.iter().map(String::as_str).collect();
@@ -199,6 +250,55 @@ mod tests {
             svc.ports().outputs.is_empty(),
             "empty recording emits nothing"
         );
+    }
+
+    /// The reserved-Type rule: no config can make a script mint the money
+    /// Types — the refusal happens at build time, before anything runs.
+    #[test]
+    fn a_script_config_cannot_claim_a_reserved_output_type() {
+        let r = Registry::with_builtins();
+        for ty in super::RESERVED_OUTPUT_TYPES {
+            let err = r
+                .build_node(
+                    "rhai_node",
+                    &entity(
+                        "rhai_node",
+                        &[
+                            ("path", json!("/nonexistent.rhai")),
+                            ("inputs", json!("tick")),
+                            ("outputs", json!(*ty)),
+                        ],
+                    ),
+                )
+                .err()
+                .expect("reserved output must be refused")
+                .to_string();
+            assert!(err.contains("PLUGIN.RESERVED_TYPE"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_decision_nodes_build_from_config() {
+        let r = Registry::with_builtins();
+        let strat = r
+            .build_node(
+                "threshold_strategy",
+                &entity(
+                    "threshold_strategy",
+                    &[
+                        ("buy_below", json!(400_000)),
+                        ("sell_above", json!(600_000)),
+                    ],
+                ),
+            )
+            .unwrap();
+        assert!(strat.ports().emits("target"));
+
+        let risk = r
+            .build_node("risk", &entity("risk", &[("equity", json!(1_000_000_000))]))
+            .unwrap();
+        assert!(risk.ports().emits("approved_order"));
+        assert!(risk.ports().accepts("target"));
     }
 
     #[test]
