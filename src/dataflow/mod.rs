@@ -41,6 +41,7 @@
 
 pub mod builtin;
 pub mod event;
+pub mod feed;
 pub mod frontier;
 pub mod graph;
 pub mod mutate;
@@ -54,6 +55,7 @@ pub mod venue;
 pub mod watcher;
 
 pub use event::{Event, Value};
+pub use feed::LiveFeed;
 pub use frontier::FrontierMerge;
 pub use graph::{BuildError, Graph, GraphBuilder, NodeStats};
 pub use mutate::{apply_changeset, validate_only};

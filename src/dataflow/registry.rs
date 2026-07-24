@@ -144,6 +144,21 @@ impl Registry {
 
         r.register_node("paper_broker", |_ent| Ok(Box::new(PaperBroker)));
 
+        // A live venue feed: the resilient websocket streamer as a source.
+        r.register_service("live_feed", |ent| {
+            let venue: crate::core::Venue = text(ent, "venue")
+                .ok_or_else(|| bad(ent, "missing 'venue'"))?
+                .parse()
+                .map_err(|e| bad(ent, format!("bad venue: {e}")))?;
+            let symbol = crate::core::Symbol::new(
+                text(ent, "symbol").ok_or_else(|| bad(ent, "missing 'symbol'"))?,
+            )
+            .map_err(|e| bad(ent, format!("bad symbol: {e}")))?;
+            Ok(Box::new(crate::dataflow::feed::LiveFeed::new(
+                venue, symbol,
+            )))
+        });
+
         // The gated venue broker: signs via the real EIP-712 path, NEVER sends.
         // Credentials + wallet key come from the environment BY NAME
         // (POLYMARKET_*), never from config records — the by-name rule holds.

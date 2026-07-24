@@ -17,14 +17,19 @@
 //! late event) is kept but ordered AT the lane's watermark, and warned — data
 //! is never silently dropped, and order never goes backwards.
 //!
-//! Residual (documented): a stalled live source stalls the frontier. Finite
-//! sources (replay) finish and drop out. Live feeds will add bounded-lateness
-//! heartbeats when they land — a liveness/determinism trade the operator
-//! should choose, not a default.
+//! **Bounded lateness** (opt-in, for live feeds): a stalled live source would
+//! stall the frontier forever. With [`with_lateness`](FrontierMerge::with_lateness)
+//! set, a lane silent past the bound (and holding nothing) defers to the
+//! fastest lane — its watermark advances so the stream proceeds. This TRADES
+//! DETERMINISM FOR LIVENESS: a revived lane's older events are late-clamped
+//! (kept, warned, never reordered backwards). It is the operator's choice,
+//! never a default — replay/finite runs stay strict and deterministic.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::dataflow::event::Event;
 
@@ -37,6 +42,8 @@ struct Lane {
     watermark: i64,
     seq: u64,
     done: bool,
+    /// Last time this lane produced anything — drives the lateness bound.
+    last_activity: Instant,
 }
 
 /// Deterministic fan-in over per-service lanes.
@@ -44,6 +51,9 @@ pub struct FrontierMerge {
     lanes: Vec<Lane>,
     /// The highest tier ts released so far — where a lane added MID-RUN joins.
     released: i64,
+    /// Bounded lateness: a lane silent past this defers to the fastest lane.
+    /// `None` (the default) = strict determinism.
+    lateness: Option<Duration>,
 }
 
 impl FrontierMerge {
@@ -58,10 +68,24 @@ impl FrontierMerge {
                     watermark: i64::MIN,
                     seq: 0,
                     done: false,
+                    last_activity: Instant::now(),
                 })
                 .collect(),
             released: i64::MIN,
+            lateness: None,
         }
+    }
+
+    /// Opt in to bounded lateness — the liveness/determinism trade for live
+    /// feeds. See the module docs; never enabled for replay.
+    pub fn with_lateness(mut self, bound: Duration) -> Self {
+        self.lateness = Some(bound);
+        self
+    }
+
+    /// In-place variant of [`with_lateness`](Self::with_lateness).
+    pub fn set_lateness(&mut self, bound: Duration) {
+        self.lateness = Some(bound);
     }
 
     /// Add a lane MID-RUN (a live-reconciled source). It joins at the released
@@ -76,6 +100,7 @@ impl FrontierMerge {
             watermark: self.released,
             seq: 0,
             done: false,
+            last_activity: Instant::now(),
         });
     }
 
@@ -99,6 +124,7 @@ impl FrontierMerge {
             loop {
                 match lane.rx.try_recv() {
                     Ok(ev) => {
+                        lane.last_activity = Instant::now();
                         let eff = if ev.ts < lane.watermark {
                             tracing::warn!(
                                 lane = %lane.id,
@@ -119,6 +145,37 @@ impl FrontierMerge {
                         lane.done = true;
                         break;
                     }
+                }
+            }
+        }
+
+        // Bounded lateness: a lane silent past the bound, holding nothing,
+        // defers to the fastest lane so the stream proceeds. If EVERY lane is
+        // silent there is nothing to release anyway — nothing advances.
+        if let Some(bound) = self.lateness {
+            let now = Instant::now();
+            let Some(max_wm) = self
+                .lanes
+                .iter()
+                .filter(|l| !l.done)
+                .map(|l| l.watermark)
+                .max()
+            else {
+                return;
+            };
+            for lane in &mut self.lanes {
+                if !lane.done
+                    && lane.buf.is_empty()
+                    && lane.watermark < max_wm
+                    && now.duration_since(lane.last_activity) > bound
+                {
+                    tracing::warn!(
+                        lane = %lane.id,
+                        from = lane.watermark,
+                        to = max_wm,
+                        "FRONTIER.LANE_STALLED: watermark advanced (bounded lateness)"
+                    );
+                    lane.watermark = max_wm;
                 }
             }
         }
@@ -251,6 +308,37 @@ mod tests {
         let tier = m.next_tier();
         assert_eq!(tier.len(), 1, "all-done releases the remainder");
         assert!(m.drained());
+    }
+
+    /// Bounded lateness: a silent lane stops holding the frontier after the
+    /// bound — and a revived lane's older events are late-clamped, not lost.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_lane_stops_holding_after_the_lateness_bound() {
+        let (txs, m) = lanes(2);
+        let mut m = m.with_lateness(Duration::from_millis(100));
+
+        txs[0].send(ev("a", 5)).await.unwrap();
+        txs[0].send(ev("a", 6)).await.unwrap();
+        // Lane 1 is silent — strictly, ts 5 is held forever.
+        assert!(m.next_tier().is_empty(), "held while inside the bound");
+
+        // Past the bound, the stalled lane defers to the fastest.
+        tokio::time::advance(Duration::from_millis(150)).await;
+        let tier = m.next_tier();
+        assert_eq!(tier.len(), 1);
+        assert_eq!(tier[0].ts, 5, "the stream proceeds without lane1");
+
+        // Lane 1 revives with an OLDER ts: kept, late-clamped, never reordered.
+        txs[1].send(ev("b", 2)).await.unwrap();
+        drop(txs);
+        let mut rest = Vec::new();
+        while !m.drained() {
+            rest.extend(m.next_tier());
+        }
+        let ts: Vec<i64> = rest.iter().map(|e| e.ts).collect();
+        // a@6 drains, then b@2 — clamped to the advanced watermark (eff 6),
+        // ordered after, never rewinding the stream.
+        assert_eq!(ts, vec![6, 2], "late revival kept, order never regresses");
     }
 
     #[tokio::test]

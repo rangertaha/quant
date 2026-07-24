@@ -178,6 +178,13 @@ impl Runtime {
         self
     }
 
+    /// Opt in to the frontier's bounded-lateness heartbeat — for LIVE feeds
+    /// only (a stalled venue must not stall the stream); replay stays strict.
+    pub fn with_lateness(mut self, bound: std::time::Duration) -> Self {
+        self.merge.set_lateness(bound);
+        self
+    }
+
     /// A handle for mutating the live DAG while it runs.
     pub fn mutator(&self) -> Mutator {
         Mutator {
