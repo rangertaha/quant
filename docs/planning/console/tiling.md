@@ -39,7 +39,16 @@ Tab navigation instead: `g t` / `g T` next/prev (vim tab motion) and
 `:tab <name>` fuzzy. An operator who wants i3-style number jumps opts in
 via the keybinding config, choosing a leader so digits stay counts —
 e.g. `{ "keys": "g 1", "action": "tab 1" }` or `{ "keys": "<leader>2" }`.
-The console never seeds bare-digit tab bindings. Persistence collapses to ONE
+The console never seeds bare-digit tab bindings.
+
+**Number sequences address the tree by PATH.** When number-jumps are on,
+a run of digits after the leader descends nested Tabbed containers level
+by level: `<leader> 3 1 2` = root tab 3 → its tab 1 → its tab 2 (like a
+menu code). Each digit picks a child of the currently-addressed Tabbed
+container and, if that child is itself Tabbed, the next digit descends
+again; a non-Tabbed child ends the path (extra digits ignored, which-key
+shows the dead end). Enter/timeout commits; the leader keeps digits
+disjoint from counts. Out-of-range digit at any level = no-op, path held. Persistence collapses to ONE
 `view` record holding the whole tree.
 
 **Blank start (decided 2026-07-29): no seeds.** A fresh store boots to a
