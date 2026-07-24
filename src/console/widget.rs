@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use crossterm::event::KeyCode;
 use serde_json::Value;
 
+use super::grid::{Column, Grid, GridCell, GridRow};
 use super::trie::Chord;
 
 /// Text alignment of a cell.
@@ -192,8 +193,84 @@ fn sstr(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("—").to_string()
 }
 
-/// The bot fleet — one row per bot (widget-contract.md data catalog).
-pub struct BotsWidget;
+/// A grid column shorthand.
+fn gcol(key: &str, title: &str, align: Align) -> Column {
+    Column {
+        key: key.into(),
+        title: title.into(),
+        align,
+    }
+}
+
+/// Route a key through an embedded grid, mapping its event to a widget outcome
+/// (shared by every grid-backed widget).
+fn grid_key(
+    grid: &mut Grid,
+    key: Chord,
+    columns: &[Column],
+    rows: &[GridRow],
+    source: &str,
+) -> KeyOutcome {
+    use super::grid::GridEvent;
+    match grid.handle_key(key, columns, rows) {
+        GridEvent::Consumed => KeyOutcome::Consumed,
+        GridEvent::Ignored => KeyOutcome::Ignored,
+        GridEvent::Submit(keys) => KeyOutcome::Effect(vec![Request::Submit {
+            source: source.to_string(),
+            keys,
+        }]),
+        GridEvent::ConfigChanged(config) => KeyOutcome::Effect(vec![Request::SetConfig { config }]),
+    }
+}
+
+/// The bot fleet — one row per bot, on the shared Grid (scroll/search/visual/
+/// edit for free; `RUNNING` stays ok-toned).
+pub struct BotsWidget {
+    grid: Grid,
+}
+
+impl BotsWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> BotsWidget {
+        BotsWidget {
+            grid: Grid::from_config(config),
+        }
+    }
+    fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        let columns = vec![
+            gcol("name", "name", Align::Left),
+            gcol("instrument", "instrument", Align::Left),
+            gcol("state", "state", Align::Left),
+            gcol("position", "position", Align::Right),
+        ];
+        let rows = snap
+            .get("/bots")
+            .and_then(|v| v.get("bots"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|b| {
+                        let state = sstr(b, "state");
+                        let stone = if state == "RUNNING" {
+                            Tone::Ok
+                        } else {
+                            Tone::Muted
+                        };
+                        GridRow {
+                            key: sstr(b, "name"),
+                            cells: vec![
+                                GridCell::text(sstr(b, "name")),
+                                GridCell::text(sstr(b, "instrument")),
+                                GridCell::text(state).toned(stone),
+                                GridCell::text(sstr(b, "position")),
+                            ],
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (columns, rows)
+    }
+}
 
 impl Widget for BotsWidget {
     fn meta(&self) -> WidgetMeta {
@@ -206,37 +283,65 @@ impl Widget for BotsWidget {
         vec![DataKey::Route("/bots".into())]
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let Some(bots) = snap
-            .get("/bots")
-            .and_then(|v| v.get("bots"))
-            .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
-        bots.iter()
-            .map(|b| {
-                let state = sstr(b, "state");
-                let tone = if state == "RUNNING" {
-                    Tone::Ok
-                } else {
-                    Tone::Muted
-                };
-                Row {
-                    key: sstr(b, "name"),
-                    cells: vec![
-                        Cell::text(sstr(b, "name")),
-                        Cell::text(sstr(b, "instrument")),
-                        Cell::text(state).toned(tone),
-                        Cell::num(sstr(b, "position")),
-                    ],
-                }
-            })
-            .collect()
+        let (c, r) = self.data(snap);
+        self.grid.render(&c, &r)
+    }
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        grid_key(&mut self.grid, key, &c, &r, "bots")
+    }
+    fn on_area(&mut self, w: u16, h: u16) {
+        self.grid.set_area(w, h);
+    }
+    fn mode(&self) -> Option<&str> {
+        Some(self.grid.mode_str())
     }
 }
 
-/// The recent runs — id, kind, symbol, return (colored by sign).
-pub struct RunsWidget;
+/// The recent runs — id, kind, symbol, return (formatted `+x.xx%`, colored by
+/// sign), on the shared Grid.
+pub struct RunsWidget {
+    grid: Grid,
+}
+
+impl RunsWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> RunsWidget {
+        RunsWidget {
+            grid: Grid::from_config(config),
+        }
+    }
+    fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        let columns = vec![
+            gcol("id", "id", Align::Left),
+            gcol("kind", "kind", Align::Left),
+            gcol("symbol", "symbol", Align::Left),
+            gcol("return", "return", Align::Right),
+        ];
+        let rows = snap
+            .get("/runs")
+            .and_then(|v| v.get("runs"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|r| {
+                        let ret = r.get("total_return").and_then(Value::as_f64).unwrap_or(0.0);
+                        let tone = if ret >= 0.0 { Tone::Ok } else { Tone::Danger };
+                        GridRow {
+                            key: sstr(r, "id"),
+                            cells: vec![
+                                GridCell::text(sstr(r, "id")),
+                                GridCell::text(sstr(r, "kind")),
+                                GridCell::text(sstr(r, "symbol")),
+                                GridCell::text(format!("{:+.2}%", ret * 100.0)).toned(tone),
+                            ],
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (columns, rows)
+    }
+}
 
 impl Widget for RunsWidget {
     fn meta(&self) -> WidgetMeta {
@@ -249,29 +354,18 @@ impl Widget for RunsWidget {
         vec![DataKey::Route("/runs".into())]
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let Some(runs) = snap
-            .get("/runs")
-            .and_then(|v| v.get("runs"))
-            .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
-        runs.iter()
-            .take(8)
-            .map(|r| {
-                let ret = r.get("total_return").and_then(Value::as_f64).unwrap_or(0.0);
-                let tone = if ret >= 0.0 { Tone::Ok } else { Tone::Danger };
-                Row {
-                    key: sstr(r, "id"),
-                    cells: vec![
-                        Cell::text(sstr(r, "id")),
-                        Cell::text(sstr(r, "kind")),
-                        Cell::text(sstr(r, "symbol")),
-                        Cell::num(format!("{:+.2}%", ret * 100.0)).toned(tone),
-                    ],
-                }
-            })
-            .collect()
+        let (c, r) = self.data(snap);
+        self.grid.render(&c, &r)
+    }
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        grid_key(&mut self.grid, key, &c, &r, "runs")
+    }
+    fn on_area(&mut self, w: u16, h: u16) {
+        self.grid.set_area(w, h);
+    }
+    fn mode(&self) -> Option<&str> {
+        Some(self.grid.mode_str())
     }
 }
 
@@ -338,8 +432,65 @@ impl Widget for AccountWidget {
     }
 }
 
-/// The connectable brokers — link/mode/creds.
-pub struct BrokersWidget;
+/// The connectable brokers — link/mode/creds, on the shared Grid.
+pub struct BrokersWidget {
+    grid: Grid,
+}
+
+impl BrokersWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> BrokersWidget {
+        BrokersWidget {
+            grid: Grid::from_config(config),
+        }
+    }
+    fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        let columns = vec![
+            gcol("name", "name", Align::Left),
+            gcol("link", "link", Align::Left),
+            gcol("mode", "mode", Align::Left),
+            gcol("creds", "creds", Align::Left),
+        ];
+        let rows = snap
+            .get("/brokers")
+            .and_then(|v| v.get("brokers"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|b| {
+                        let connected =
+                            b.get("connected").and_then(Value::as_bool).unwrap_or(false);
+                        let paper = b.get("paper").and_then(Value::as_bool).unwrap_or(true);
+                        let creds = b
+                            .get("credentialsResolved")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        GridRow {
+                            key: sstr(b, "name"),
+                            cells: vec![
+                                GridCell::text(sstr(b, "name")),
+                                GridCell::text(if connected {
+                                    "● connected"
+                                } else {
+                                    "○ standby"
+                                })
+                                .toned(if connected {
+                                    Tone::Ok
+                                } else {
+                                    Tone::Muted
+                                }),
+                                GridCell::text(if paper { "paper" } else { "LIVE" })
+                                    .toned(if paper { Tone::Muted } else { Tone::Warn }),
+                                GridCell::text(if creds { "creds ok" } else { "—" })
+                                    .toned(if creds { Tone::Ok } else { Tone::Muted }),
+                            ],
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (columns, rows)
+    }
+}
 
 impl Widget for BrokersWidget {
     fn meta(&self) -> WidgetMeta {
@@ -352,49 +503,18 @@ impl Widget for BrokersWidget {
         one_route("/brokers")
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let Some(bs) = snap
-            .get("/brokers")
-            .and_then(|v| v.get("brokers"))
-            .and_then(Value::as_array)
-        else {
-            return Vec::new();
-        };
-        bs.iter()
-            .map(|b| {
-                let connected = b.get("connected").and_then(Value::as_bool).unwrap_or(false);
-                let paper = b.get("paper").and_then(Value::as_bool).unwrap_or(true);
-                let creds = b
-                    .get("credentialsResolved")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                Row {
-                    key: sstr(b, "name"),
-                    cells: vec![
-                        Cell::text(sstr(b, "name")),
-                        Cell::text(if connected {
-                            "● connected"
-                        } else {
-                            "○ standby"
-                        })
-                        .toned(if connected {
-                            Tone::Ok
-                        } else {
-                            Tone::Muted
-                        }),
-                        Cell::text(if paper { "paper" } else { "LIVE" }).toned(if paper {
-                            Tone::Muted
-                        } else {
-                            Tone::Warn
-                        }),
-                        Cell::text(if creds { "creds ok" } else { "—" }).toned(if creds {
-                            Tone::Ok
-                        } else {
-                            Tone::Muted
-                        }),
-                    ],
-                }
-            })
-            .collect()
+        let (c, r) = self.data(snap);
+        self.grid.render(&c, &r)
+    }
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        grid_key(&mut self.grid, key, &c, &r, "brokers")
+    }
+    fn on_area(&mut self, w: u16, h: u16) {
+        self.grid.set_area(w, h);
+    }
+    fn mode(&self) -> Option<&str> {
+        Some(self.grid.mode_str())
     }
 }
 
@@ -822,7 +942,7 @@ impl TableWidget {
 
     /// Build the grid's columns + rows from the snapshot (pure).
     fn data(&self, snap: &Snapshot) -> (Vec<super::grid::Column>, Vec<super::grid::GridRow>) {
-        use super::grid::{Column, GridRow};
+        use super::grid::{Column, GridCell, GridRow};
         let entities: Vec<&Value> = snap
             .get(&self.route())
             .and_then(|v| v.get("entities"))
@@ -863,11 +983,11 @@ impl TableWidget {
                     .unwrap_or("?")
                     .to_string();
                 let cells = if use_label {
-                    vec![entity_label(e)]
+                    vec![GridCell::text(entity_label(e))]
                 } else {
                     let props = e.get("props");
                     keys.iter()
-                        .map(|k| prop_str(props.and_then(|p| p.get(k))))
+                        .map(|k| GridCell::text(prop_str(props.and_then(|p| p.get(k)))))
                         .collect()
                 };
                 GridRow { key, cells }
@@ -892,19 +1012,9 @@ impl Widget for TableWidget {
         self.grid.render(&columns, &rows)
     }
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        use super::grid::GridEvent;
         let (columns, rows) = self.data(snap);
-        match self.grid.handle_key(key, &columns, &rows) {
-            GridEvent::Consumed => KeyOutcome::Consumed,
-            GridEvent::Ignored => KeyOutcome::Ignored,
-            GridEvent::Submit(keys) => KeyOutcome::Effect(vec![Request::Submit {
-                source: self.type_name.clone(),
-                keys,
-            }]),
-            GridEvent::ConfigChanged(config) => {
-                KeyOutcome::Effect(vec![Request::SetConfig { config }])
-            }
-        }
+        let source = self.type_name.clone();
+        grid_key(&mut self.grid, key, &columns, &rows, &source)
     }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
@@ -931,10 +1041,10 @@ fn prop_str(v: Option<&Value>) -> String {
 pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Widget>> {
     match kind {
         "account" => Some(Box::new(AccountWidget)),
-        "bots" => Some(Box::new(BotsWidget)),
-        "brokers" => Some(Box::new(BrokersWidget)),
+        "bots" => Some(Box::new(BotsWidget::new(config))),
+        "brokers" => Some(Box::new(BrokersWidget::new(config))),
         "flow" => Some(Box::new(FlowWidget)),
-        "runs" => Some(Box::new(RunsWidget)),
+        "runs" => Some(Box::new(RunsWidget::new(config))),
         "alerts" => Some(Box::new(AlertsWidget)),
         "records" => Some(Box::new(RecordsWidget::new(config))),
         "table" => Some(Box::new(TableWidget::new(config))),
@@ -966,17 +1076,14 @@ mod tests {
                 {"name": "sma-x", "instrument": "ETH-USD", "state": "PAUSED", "position": "0.00"}
             ]}),
         );
-        let rows = BotsWidget.view(&snap);
+        // The widget shapes columns + semantically-toned rows for the grid.
+        let (cols, rows) = BotsWidget::new(&BTreeMap::new()).data(&snap);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].key, "band1", "row key is identity, not index");
         assert_eq!(rows[0].cells[0].text, "band1");
         assert_eq!(rows[0].cells[2].tone, Tone::Ok, "RUNNING is ok-toned");
         assert_eq!(rows[1].cells[2].tone, Tone::Muted, "PAUSED is muted");
-        assert_eq!(
-            rows[0].cells[3].align,
-            Align::Right,
-            "position right-aligned"
-        );
+        assert_eq!(cols[3].align, Align::Right, "position right-aligned");
     }
 
     #[test]
@@ -989,7 +1096,7 @@ mod tests {
                 {"id": "6c1d", "kind": "backtest", "symbol": "ETH-USD", "total_return": -0.004}
             ]}),
         );
-        let rows = RunsWidget.view(&snap);
+        let (_cols, rows) = RunsWidget::new(&BTreeMap::new()).data(&snap);
         assert_eq!(rows[0].cells[3].text, "+2.10%");
         assert_eq!(rows[0].cells[3].tone, Tone::Ok);
         assert_eq!(rows[1].cells[3].tone, Tone::Danger);
@@ -1090,9 +1197,42 @@ mod tests {
     }
 
     #[test]
+    fn migrated_bots_widget_has_grid_interaction() {
+        use crate::console::trie::Chord;
+        use crossterm::event::KeyCode;
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/bots",
+            json!({"bots":[
+                {"name":"band1","instrument":"BTC-USD","state":"RUNNING","position":"0.02"},
+                {"name":"sma-x","instrument":"ETH-USD","state":"PAUSED","position":"0.00"}
+            ]}),
+        );
+        let mut w = BotsWidget::new(&BTreeMap::new());
+        w.on_area(40, 10);
+        // Renders a header + a row per bot.
+        let rows = w.view(&snap);
+        assert_eq!(rows[0].cells[0].text, "name", "header row");
+        assert!(rows
+            .iter()
+            .any(|r| r.cells.iter().any(|c| c.text == "band1")));
+        // It's a grid: it reports a mode and consumes navigation keys.
+        assert_eq!(w.mode(), Some("normal"));
+        let ch = |c| Chord {
+            code: KeyCode::Char(c),
+            ctrl: false,
+            alt: false,
+        };
+        assert_eq!(w.on_key(ch('j'), &snap), KeyOutcome::Consumed);
+        assert_eq!(w.on_key(ch('/'), &snap), KeyOutcome::Consumed);
+        assert_eq!(w.mode(), Some("search"));
+    }
+
+    #[test]
     fn missing_data_yields_no_rows_not_a_panic() {
-        assert!(BotsWidget.view(&Snapshot::default()).is_empty());
-        assert!(RunsWidget.view(&Snapshot::default()).is_empty());
+        let empty = Snapshot::default();
+        assert!(BotsWidget::new(&BTreeMap::new()).data(&empty).1.is_empty());
+        assert!(RunsWidget::new(&BTreeMap::new()).data(&empty).1.is_empty());
     }
 
     #[test]
@@ -1121,7 +1261,7 @@ mod tests {
         assert_eq!(acct[3].cells[1].tone, Tone::Danger);
 
         snap.insert("/brokers", json!({"brokers":[{"name":"coinbase","connected":true,"paper":false,"credentialsResolved":true}]}));
-        let brk = BrokersWidget.view(&snap);
+        let (_bc, brk) = BrokersWidget::new(&BTreeMap::new()).data(&snap);
         assert_eq!(brk[0].cells[2].text, "LIVE");
         assert_eq!(brk[0].cells[2].tone, Tone::Warn);
 

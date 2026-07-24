@@ -25,13 +25,34 @@ pub struct Column {
     pub align: Align,
 }
 
-/// One data row: a stable identity and one string per column (parallel to the
+/// One cell of a grid row: display text plus the host's semantic tone (e.g.
+/// `RUNNING` → ok). The grid overlays cursor/selection/highlight tones on top.
+#[derive(Debug, Clone)]
+pub struct GridCell {
+    pub text: String,
+    pub tone: Tone,
+}
+
+impl GridCell {
+    pub fn text(s: impl Into<String>) -> GridCell {
+        GridCell {
+            text: s.into(),
+            tone: Tone::Text,
+        }
+    }
+    pub fn toned(mut self, tone: Tone) -> GridCell {
+        self.tone = tone;
+        self
+    }
+}
+
+/// One data row: a stable identity and one cell per column (parallel to the
 /// host's column order).
 #[derive(Debug, Clone)]
 pub struct GridRow {
     /// Stable identity of the row (used for visual-mode selection/submit).
     pub key: String,
-    pub cells: Vec<String>,
+    pub cells: Vec<GridCell>,
 }
 
 /// The interaction mode of a grid (widget-interaction.md).
@@ -277,7 +298,7 @@ impl Grid {
         }
         let q = self.query.to_lowercase();
         rows.iter()
-            .filter(|r| r.cells.iter().any(|c| c.to_lowercase().contains(&q)))
+            .filter(|r| r.cells.iter().any(|c| c.text.to_lowercase().contains(&q)))
             .collect()
     }
 
@@ -500,16 +521,16 @@ impl Grid {
                 .clone()
                 .map(|ci| {
                     let src = self.source_index(columns, vcols[ci]);
-                    let text = src
-                        .and_then(|s| r.cells.get(s))
-                        .cloned()
-                        .unwrap_or_default();
+                    let gcell = src.and_then(|s| r.cells.get(s));
+                    let text = gcell.map(|c| c.text.clone()).unwrap_or_default();
+                    let host_tone = gcell.map(|c| c.tone).unwrap_or(Tone::Text);
                     let mut cell = Cell {
                         text,
                         align: vcols[ci].align,
-                        tone: Tone::Text,
+                        tone: host_tone,
                     };
-                    // Precedence: cursor > visual selection > highlight rule.
+                    // Precedence: cursor > visual selection > config highlight >
+                    // the host's own semantic tone.
                     if is_cursor {
                         cell.tone = Tone::Focus;
                     } else if is_selected {
@@ -534,7 +555,11 @@ impl Grid {
     fn highlight_for(&self, col: &Column, row: &GridRow, columns: &[Column]) -> Option<Tone> {
         for rule in &self.highlights {
             let target_idx = columns.iter().position(|c| c.key == rule.col)?;
-            let val = row.cells.get(target_idx).map(String::as_str).unwrap_or("");
+            let val = row
+                .cells
+                .get(target_idx)
+                .map(|c| c.text.as_str())
+                .unwrap_or("");
             if rule.op.test(val, &rule.value) && (rule.whole_row || rule.col == col.key) {
                 return Some(rule.tone);
             }
@@ -551,7 +576,7 @@ impl Grid {
                 let data = vis
                     .iter()
                     .filter_map(|r| src.and_then(|s| r.cells.get(s)))
-                    .map(|t| t.chars().count())
+                    .map(|cell| cell.text.chars().count())
                     .max()
                     .unwrap_or(0);
                 header.max(data)
@@ -644,7 +669,7 @@ mod tests {
         data.iter()
             .map(|(k, cs)| GridRow {
                 key: (*k).into(),
-                cells: cs.iter().map(|s| (*s).to_string()).collect(),
+                cells: cs.iter().map(|s| GridCell::text(*s)).collect(),
             })
             .collect()
     }
