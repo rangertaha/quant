@@ -168,6 +168,31 @@ only the spatial arrangement is local. Layout edits therefore bypass the
 GraphOp funnel — they are local file writes; widget CONTENT mutations
 still funnel through GraphOps as ever. `:tabs default` seeds the file.
 
+The JSON shape (settles the open question) — versioned, splits and
+leaves mutually exclusive, weights ppt:
+
+```json
+{ "version": 1,
+  "tree": {
+    "split": "tabbed", "name": null,
+    "children": [
+      { "split": "cols", "name": "monitor", "weights": [700, 300],
+        "focused": 0,
+        "children": [
+          { "widget": "bots", "config": {} },
+          { "widget": "records", "config": { "type": "asset",
+                                             "filter": "", "sort": "name" } }
+        ] },
+      { "widget": "script", "name": "funding",
+        "config": { "script": "funding-monitor" } }
+    ],
+    "focused": 0 }
+}
+```
+
+Unknown fields are ignored (forward-compatible); a malformed file renames
+to `tree.json.bad` and boots blank — never a crash.
+
 ## 6b. (superseded) the earlier record-based notes
 
 - Tree shape + widget kinds/configs serialize into the Section's `view`
