@@ -19,7 +19,7 @@ use super::render::render_tree;
 use super::theme::{Severity, Theme};
 use super::tile::{Dir, SplitLayout, Tile, WidgetSpec};
 use super::trie::{Chord, Keymap, Pending, Resolve};
-use super::widget::Snapshot;
+use super::widget::{self, Snapshot};
 use quant::core::Result;
 
 /// The layout file: `<config>/console/tree.json`.
@@ -31,6 +31,21 @@ fn tree_path() -> PathBuf {
 const POLL: Duration = Duration::from_millis(200);
 /// How often visible widgets are re-fetched.
 const REFRESH: Duration = Duration::from_secs(3);
+
+/// What a pending pick will do once a widget kind is chosen.
+#[derive(Clone, Copy)]
+enum Place {
+    Add,
+    SplitRows,
+    SplitCols,
+}
+
+/// The `Ctrl-w n` widget picker (modal): choose a kind to place.
+struct Picker {
+    items: Vec<String>,
+    sel: usize,
+    place: Place,
+}
 
 /// The console application state.
 pub struct App {
@@ -46,6 +61,8 @@ pub struct App {
     /// Layout edits don't persist in read-only mode (another console owns the
     /// file, or the file is newer than this build).
     pub read_only: bool,
+    /// The modal widget picker, when open.
+    picker: Option<Picker>,
 }
 
 impl App {
@@ -61,6 +78,7 @@ impl App {
             dirty: true,
             quit: false,
             read_only: false,
+            picker: None,
         }
     }
 
@@ -74,10 +92,60 @@ impl App {
             self.help = false;
             return;
         }
+        if self.picker.is_some() {
+            self.picker_key(k.code);
+            return;
+        }
         let chord = Chord::from_event(&k);
         match self.keymap.resolve("normal", &mut self.pending, chord) {
             Resolve::Action { name, count } => self.do_action(&name, count),
             Resolve::Pending | Resolve::None => {}
+        }
+    }
+
+    /// Open the widget picker for a pending placement.
+    fn open_picker(&mut self, place: Place) {
+        self.picker = Some(Picker {
+            items: widget::catalog().iter().map(|s| s.to_string()).collect(),
+            sel: 0,
+            place,
+        });
+    }
+
+    /// Keys while the picker is open: j/k move, Enter places, Esc cancels.
+    fn picker_key(&mut self, code: crossterm::event::KeyCode) {
+        use crossterm::event::KeyCode;
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Char('j') | KeyCode::Down => {
+                picker.sel = (picker.sel + 1).min(picker.items.len().saturating_sub(1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                picker.sel = picker.sel.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                let Some(kind) = picker.items.get(picker.sel).cloned() else {
+                    self.picker = None;
+                    return;
+                };
+                let place = picker.place;
+                self.picker = None;
+                match place {
+                    Place::Add => self.tree.add_widget(WidgetSpec::new(kind)),
+                    Place::SplitRows => {
+                        self.tree
+                            .wrap_split(SplitLayout::Rows, WidgetSpec::new(kind));
+                    }
+                    Place::SplitCols => {
+                        self.tree
+                            .wrap_split(SplitLayout::Cols, WidgetSpec::new(kind));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -93,14 +161,10 @@ impl App {
             "move-right" => drop(self.tree.move_focused(Dir::Right)),
             "move-up" => drop(self.tree.move_focused(Dir::Up)),
             "move-down" => drop(self.tree.move_focused(Dir::Down)),
-            // split/add drop an empty placeholder until the picker lands (3d+).
-            "split-rows" => self
-                .tree
-                .wrap_split(SplitLayout::Rows, WidgetSpec::new("empty")),
-            "split-cols" => self
-                .tree
-                .wrap_split(SplitLayout::Cols, WidgetSpec::new("empty")),
-            "add" => self.tree.add_widget(WidgetSpec::new("empty")),
+            // split/add open the widget picker; the chosen kind is placed.
+            "split-rows" => self.open_picker(Place::SplitRows),
+            "split-cols" => self.open_picker(Place::SplitCols),
+            "add" => self.open_picker(Place::Add),
             "close" => drop(self.tree.close_focused()),
             "equalize" => drop(self.tree.equalize_focused()),
             "resize-grow" => drop(self.tree.resize_focused(Dir::Right, step)),
@@ -164,6 +228,47 @@ impl App {
                 bar,
             );
         }
+
+        if let Some(picker) = &self.picker {
+            self.render_picker(f, picker);
+        }
+    }
+
+    fn render_picker(&self, f: &mut Frame, picker: &Picker) {
+        use ratatui::layout::Rect;
+        use ratatui::widgets::{Block, BorderType, Borders, Clear};
+        let area = f.area();
+        let w = 34u16.min(area.width.saturating_sub(4));
+        let h = (picker.items.len() as u16 + 2).min(area.height.saturating_sub(2));
+        let rect = Rect {
+            x: (area.width.saturating_sub(w)) / 2,
+            y: (area.height.saturating_sub(h)) / 2,
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, rect);
+        let block = Block::default()
+            .title(" add widget ")
+            .title_style(self.theme.title())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(self.theme.border(true))
+            .style(self.theme.panel());
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        let lines: Vec<Line> = picker
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                if i == picker.sel {
+                    Line::styled(format!("▸ {kind}"), self.theme.focus())
+                } else {
+                    Line::raw(format!("  {kind}"))
+                }
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), inner);
     }
 }
 
@@ -286,19 +391,60 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_w_v_splits_and_focus_moves() {
+    fn ctrl_w_v_splits_via_picker_and_focus_moves() {
         let mut app = sample_app();
         app.handle_key(key(KeyCode::Char('w'), true));
         assert!(app.pending.is_active(), "Ctrl-w pending");
-        app.handle_key(key(KeyCode::Char('v'), false)); // split cols
-                                                        // the tab now holds a Cols split of [bots, empty]; focus on the new one
-        assert!(matches!(app.tree.focused_leaf(),
-            Some(Tile::Leaf { widget, .. }) if widget.kind == "empty"));
-        // Ctrl-w h focuses left → back to bots
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('h'), false));
+        app.handle_key(key(KeyCode::Char('v'), false)); // split cols -> picker
+        assert!(app.picker.is_some(), "split opens the picker");
+        app.handle_key(key(KeyCode::Enter, false)); // pick first (bots)
+                                                    // the tab now holds a Cols split of [bots, bots]; focus on the new one
         assert!(matches!(app.tree.focused_leaf(),
             Some(Tile::Leaf { widget, .. }) if widget.kind == "bots"));
+        // Ctrl-w h focuses left -> a different node
+        let before = app.tree.focused_leaf().map(Tile::id);
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('h'), false));
+        assert_ne!(app.tree.focused_leaf().map(Tile::id), before, "focus moved");
+    }
+
+    #[test]
+    fn ctrl_w_n_opens_picker_and_places_chosen_widget() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('n'), false)); // add → picker opens
+        assert!(app.picker.is_some());
+        let f = frame(&app, 100, 16);
+        assert!(
+            f.contains("add widget") && f.contains("bots"),
+            "picker overlay: {f}"
+        );
+        // move to 'runs' (second item) and place it
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.picker.is_none(), "picker closed");
+        // a 'runs' leaf was added beside the original 'bots'
+        let mut kinds = Vec::new();
+        fn walk(t: &Tile, out: &mut Vec<String>) {
+            match t {
+                Tile::Leaf { widget, .. } => out.push(widget.kind.clone()),
+                Tile::Split { children, .. } => children.iter().for_each(|c| walk(c, out)),
+            }
+        }
+        walk(&app.tree, &mut kinds);
+        assert!(
+            kinds.contains(&"runs".to_string()),
+            "placed runs: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn picker_esc_cancels() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('n'), false));
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(app.picker.is_none());
     }
 
     #[test]
