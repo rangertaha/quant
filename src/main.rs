@@ -1753,8 +1753,19 @@ async fn serve(
     // the operator's to manage (env). Without it, only the break-glass QUANT_TOKEN
     // authenticates, exactly as before this feature. JWT login additionally needs
     // QUANT_JWT_SECRET; API tokens + bootstrap work without it.
-    let auth = match std::env::var("QUANT_AUTH_PEPPER") {
-        Ok(pepper) if !pepper.is_empty() => {
+    // The token-HMAC pepper: an explicit QUANT_AUTH_PEPPER wins; otherwise a
+    // per-user pepper is auto-generated and persisted on first run. This keeps
+    // the auth store always available so local session discovery works with
+    // zero config (the console auto-connects) — without it, the protected
+    // routes would demand a token no one had published.
+    let auth = match quant::paths::resolve_or_create_pepper() {
+        Ok((pepper, created)) => {
+            if created {
+                println!(
+                    "  auth · generated a local server pepper at {} (owner-only)",
+                    quant::paths::pepper_path().display()
+                );
+            }
             match quant::store::auth::AuthStore::open(data_dir.join("auth.db"), pepper).await {
                 Ok(store) => {
                     let n = store.count_users().await.unwrap_or(0);
@@ -1767,7 +1778,10 @@ async fn serve(
                 }
             }
         }
-        _ => None,
+        Err(e) => {
+            eprintln!("⚠ could not resolve auth pepper: {e} — QUANT_TOKEN only");
+            None
+        }
     };
     // JWT session tokens: 1-hour TTL. `None` when QUANT_JWT_SECRET is unset.
     let jwt = quant::server::jwt::Jwt::from_env(3600).map(Arc::new);

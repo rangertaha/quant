@@ -83,6 +83,52 @@ pub fn config_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("./config"))
 }
 
+/// The path of the auto-generated server pepper (the token-HMAC key). Lives in
+/// the config dir, owner-only, SEPARATE from `auth.db` in the data dir so a
+/// leak of the database alone cannot forge tokens. An explicit
+/// `QUANT_AUTH_PEPPER` env var overrides this file entirely.
+pub fn pepper_path() -> PathBuf {
+    config_dir().join("pepper")
+}
+
+/// Resolve the token-HMAC pepper for `serve`, enabling zero-config local auth:
+/// an explicit `QUANT_AUTH_PEPPER` wins (operator-managed, not persisted);
+/// otherwise read the persisted per-user pepper; otherwise generate a random
+/// one, persist it owner-only, and return it (the `bool` is `true` when a new
+/// pepper was created, so the caller can announce it). The pepper must be
+/// STABLE across restarts — this file provides that stability without the
+/// operator managing an env var.
+pub fn resolve_or_create_pepper() -> Result<(String, bool)> {
+    let env = std::env::var("QUANT_AUTH_PEPPER")
+        .ok()
+        .filter(|s| !s.is_empty());
+    resolve_pepper_at(env, &pepper_path())
+}
+
+/// The pure logic behind [`resolve_or_create_pepper`], with the env value and
+/// file path passed in so it is deterministic to test.
+fn resolve_pepper_at(env: Option<String>, path: &Path) -> Result<(String, bool)> {
+    if let Some(env) = env {
+        return Ok((env, false));
+    }
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let trimmed = existing.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok((trimmed, false));
+        }
+    }
+    // Generate 32 random bytes → hex, persist owner-only.
+    let mut bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    let pepper: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::Other(anyhow::anyhow!("config dir {parent:?}: {e}")))?;
+    }
+    write_owner_only(path, pepper.as_bytes())?;
+    Ok((pepper, true))
+}
+
 /// The path of the local session file. A superuser writes `/run/quant`; a
 /// per-user server prefers an OS runtime dir (Linux tmpfs) and otherwise its
 /// per-user local data dir (Windows/macOS, where no runtime dir exists).
@@ -270,6 +316,37 @@ mod tests {
     fn a_non_root_data_dir_flag_always_wins() {
         let explicit = PathBuf::from("/tmp/quant-explicit");
         assert_eq!(data_dir(Some(explicit.clone())), explicit);
+    }
+
+    #[test]
+    fn pepper_env_wins_then_file_then_generate() {
+        let dir = std::env::temp_dir().join(format!("quant-pepper-{}", std::process::id()));
+        let path = dir.join("pepper");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. an explicit env value wins and is NOT persisted.
+        let (p, created) = resolve_pepper_at(Some("env-pepper".into()), &path).unwrap();
+        assert_eq!(p, "env-pepper");
+        assert!(!created);
+        assert!(!path.exists(), "env pepper is not written to disk");
+
+        // 2. no env, no file → generate + persist (created == true), owner-only.
+        let (gen, created) = resolve_pepper_at(None, &path).unwrap();
+        assert!(created && gen.len() == 64, "32 random bytes as hex");
+        assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "pepper file is owner-only");
+        }
+
+        // 3. no env, file present → read it back, stable, not re-created.
+        let (again, created) = resolve_pepper_at(None, &path).unwrap();
+        assert_eq!(again, gen, "pepper is stable across restarts");
+        assert!(!created);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
