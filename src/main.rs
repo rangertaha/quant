@@ -16,8 +16,8 @@ use quant::cli::{parse_bot_spec, parse_date};
 use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
 
+mod console;
 mod tui;
-mod tui_console;
 mod tui_plugin;
 
 /// The `quant` wordmark in ASCII (figlet, "slant"). Shown at the top of `--help`
@@ -903,7 +903,7 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Tui { url, interval } => tui::run(url.as_deref(), interval).await,
-        Command::Console { url } => tui_console::run(url.as_deref()).await,
+        Command::Console { url } => console::run(url.as_deref()).await,
         Command::Plugin { cmd } => match cmd {
             PluginCmd::List { url } => tui_plugin::list(url.as_deref()).await,
             PluginCmd::Get { plugin, url } => tui_plugin::show(&plugin, url.as_deref()).await,

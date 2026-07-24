@@ -1,0 +1,91 @@
+//! `quant console` — the schema-driven operator console, on ratatui.
+//!
+//! Composition (each layer reusable, every visual element traced to schema):
+//! [`theme`] semantic color tokens → [`keymap`] bindings-as-data (+ database
+//! `keybinding` overrides) → [`data`] the client, schema-generated forms, and
+//! the [`data::GraphOp`] mutation funnel → [`app`] the state machine and
+//! immediate-mode renderer.
+//!
+//! Dynamic: an idle tick re-polls the API (records changed by the watcher or
+//! another operator appear live, cursor preserved). Responsive: the layout is
+//! constraint-driven per frame — the nav rail scales with the terminal and
+//! collapses on narrow screens; resizes reflow on the next draw.
+
+pub mod app;
+pub mod data;
+pub mod keymap;
+pub mod theme;
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyEventKind};
+
+use quant::core::Result;
+
+use app::{App, Pane};
+use theme::Severity;
+
+/// How long the input poll waits before an idle tick.
+const POLL: Duration = Duration::from_millis(200);
+/// How often an idle console re-polls the API for fresh data.
+const REFRESH: Duration = Duration::from_secs(3);
+
+/// Run the console against the resolved server (`--url` → `QUANT_SERVER` →
+/// local session → default).
+pub async fn run(url_flag: Option<&str>) -> Result<()> {
+    let client = data::Client::resolve(url_flag);
+    let mut app = App {
+        client,
+        keymap: keymap::Keymap::default(),
+        theme: theme::Theme::dark(),
+        nodes: Vec::new(),
+        types: Vec::new(),
+        records: BTreeMap::new(),
+        sel: 0,
+        in_pane: false,
+        pane: Pane::Message("loading…".into()),
+        status: (
+            "? help · keys map to graph transformations".into(),
+            Severity::Info,
+        ),
+        dirty: false,
+        pending_cancel: false,
+        help: false,
+        quit: false,
+    };
+
+    // First fetch before entering the alternate screen, so a dead server fails
+    // as a plain error message, not a corrupted terminal.
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(app.client.list_types())
+    })?;
+    app.reload_all();
+
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, &mut app);
+    ratatui::restore();
+    result
+}
+
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
+    let oops = crate::tui_plugin::oops;
+    let mut last_refresh = Instant::now();
+    loop {
+        terminal.draw(|f| app::render(app, f)).map_err(oops)?;
+        if event::poll(POLL).map_err(oops)? {
+            match event::read().map_err(oops)? {
+                Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k),
+                // A resize needs no handling: the next draw re-runs the
+                // constraint layout against the new frame area.
+                _ => {}
+            }
+        } else if last_refresh.elapsed() >= REFRESH {
+            app.tick_refresh();
+            last_refresh = Instant::now();
+        }
+        if app.quit {
+            return Ok(());
+        }
+    }
+}
