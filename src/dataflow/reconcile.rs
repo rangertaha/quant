@@ -18,7 +18,8 @@
 //! database write mutating the RUNNING graph — is [`crate::dataflow::watcher`],
 //! which diffs [`desired_nodes`] against what runs on every change ping.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use crate::dataflow::graph::{BuildError, Graph, GraphBuilder};
 use crate::dataflow::node::Node;
@@ -29,6 +30,39 @@ use crate::store::entity::{Entity, EntityStore};
 
 /// The dependency edge name every plugin schema uses for wiring.
 pub const FEEDS: &str = "feeds";
+
+/// The one node type whose config `path` names a SOURCE file it compiles (a
+/// `.rhai` script), so an on-disk edit must be detected as a change even when
+/// the DB record is untouched. Must match the factory name in
+/// [`crate::dataflow::registry`] (pinned by a test). Other `path`-bearing types
+/// (e.g. `event_log`, whose `path` is a write target) are NOT reloaded.
+const SCRIPT_NODE_TYPE: &str = "rhai_node";
+
+/// Change-detection fingerprint for a node: its config props, PLUS — for a
+/// script node — the current bytes of the `.rhai` file it compiles. Without the
+/// file fold, editing the script on disk (the whole point of a scripted plugin)
+/// would leave `config_hash` unchanged, so [`GraphSpec::diff`] would emit no
+/// replace and the live graph would keep the stale compiled AST forever. An
+/// unreadable path leaves the base hash (the build surfaces the load error; a
+/// later fix that makes it readable changes the fingerprint → replace).
+fn node_fingerprint(type_name: &str, props: &BTreeMap<String, serde_json::Value>) -> u64 {
+    let base = config_hash(props);
+    if type_name != SCRIPT_NODE_TYPE {
+        return base;
+    }
+    let Some(path) = props.get("path").and_then(|v| v.as_str()) else {
+        return base;
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            base.hash(&mut h);
+            bytes.hash(&mut h);
+            h.finish()
+        }
+        Err(_) => base,
+    }
+}
 
 /// Why the desired state would not reconcile into a runnable slice.
 #[derive(Debug, thiserror::Error)]
@@ -115,7 +149,7 @@ async fn gather(store: &EntityStore, registry: &Registry) -> Result<Gathered, Re
             node_specs.push(NodeSpec {
                 id: ent.id.clone(),
                 type_name: def.name.clone(),
-                config_hash: config_hash(&ent.props),
+                config_hash: node_fingerprint(&def.name, &ent.props),
             });
             for rel in def.relations.iter().filter(|r| r.edge == FEEDS) {
                 for target in store
@@ -243,6 +277,47 @@ mod tests {
             ptype,
             required: false,
         }
+    }
+
+    #[test]
+    fn node_fingerprint_folds_the_script_file_for_rhai_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("strat.rhai");
+        std::fs::write(&path, b"fn on(ev) { }").unwrap();
+        let mut props = BTreeMap::new();
+        props.insert("path".to_string(), json!(path.to_str().unwrap()));
+        props.insert("inputs".to_string(), json!("tick"));
+        props.insert("outputs".to_string(), json!("sma"));
+
+        let h1 = node_fingerprint(SCRIPT_NODE_TYPE, &props);
+        // Editing the .rhai on disk — WITHOUT touching props — changes the
+        // fingerprint, so the live watcher replaces the stale compiled AST.
+        std::fs::write(&path, b"fn on(ev) { emit(ev) }").unwrap();
+        let h2 = node_fingerprint(SCRIPT_NODE_TYPE, &props);
+        assert_ne!(h1, h2, "a script-file edit is detected as a change");
+        assert_eq!(
+            h2,
+            node_fingerprint(SCRIPT_NODE_TYPE, &props),
+            "stable when unchanged"
+        );
+
+        // A non-script node with the same props ignores the file (its `path` is
+        // a WRITE target, not a source) — hashed by props alone.
+        assert_eq!(
+            node_fingerprint("event_log", &props),
+            config_hash(&props),
+            "non-script nodes hash by props only"
+        );
+    }
+
+    #[test]
+    fn script_node_type_name_matches_the_registry() {
+        // Pins the fingerprint special-case to the actual factory name: if the
+        // `rhai_node` factory is renamed, this fails so the const is updated.
+        assert!(
+            Registry::with_builtins().has_node(SCRIPT_NODE_TYPE),
+            "registry registers the script-node factory under SCRIPT_NODE_TYPE"
+        );
     }
 
     fn feeds(target: &str) -> RelationDef {
