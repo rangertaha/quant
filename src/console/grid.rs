@@ -282,12 +282,13 @@ fn json_value_str(v: Option<&Value>) -> String {
     }
 }
 
+/// Alert severities, escalating: `low` < `mid` < `high` < `critical`.
 fn valid_severity(s: &str) -> Option<&'static str> {
     match s.to_ascii_lowercase().as_str() {
-        "info" => Some("info"),
-        "ok" => Some("ok"),
-        "warn" => Some("warn"),
-        "danger" => Some("danger"),
+        "low" => Some("low"),
+        "mid" | "medium" => Some("mid"),
+        "high" => Some("high"),
+        "critical" | "crit" => Some("critical"),
         _ => None,
     }
 }
@@ -361,7 +362,7 @@ impl RuleKind {
         match self {
             RuleKind::Filter => "filter (col op value)",
             RuleKind::Highlight => "highlight (col op value tone [row|cell])",
-            RuleKind::Alert => "alert (col op value severity [msg])",
+            RuleKind::Alert => "alert (col op value low|mid|high|critical [msg])",
         }
     }
 }
@@ -372,6 +373,15 @@ enum EditItem {
     Filter(usize),
     Highlight(usize),
     Alert(usize),
+}
+
+/// An alert that just started matching — handed to the host to route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiredAlert {
+    pub severity: String,
+    pub message: String,
+    /// The row that triggered it (its stable key).
+    pub row: String,
 }
 
 /// The grid's persistent interaction + config state.
@@ -390,6 +400,9 @@ pub struct Grid {
     edit_cursor: usize,
     /// An active rule-entry prompt (edit mode): its kind + typed buffer.
     prompt: Option<(RuleKind, String)>,
+    /// Alert `rule|row` keys currently matching — an alert fires once per
+    /// crossing (re-arms when the row stops matching).
+    fired: BTreeSet<String>,
     area_w: u16,
     area_h: u16,
     /// Config (persisted in the widget's config): hidden columns, filters,
@@ -447,6 +460,7 @@ impl Grid {
             anchor: None,
             edit_cursor: 0,
             prompt: None,
+            fired: BTreeSet::new(),
             area_w: 0,
             area_h: 0,
             hidden,
@@ -691,6 +705,39 @@ impl Grid {
             Some((lo, hi)) => vis[lo..=hi].iter().map(|r| r.key.clone()).collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Evaluate alert rules against ALL rows; return the alerts that NEWLY match
+    /// this poll. An alert fires once per crossing — it re-arms only after the
+    /// row stops matching — so a persistent condition is not re-fired every tick.
+    pub fn poll_alerts(&mut self, columns: &[Column], rows: &[GridRow]) -> Vec<FiredAlert> {
+        let mut current = BTreeSet::new();
+        let mut newly = Vec::new();
+        for a in &self.alerts {
+            let Some(i) = columns.iter().position(|c| c.key == a.col) else {
+                continue;
+            };
+            for r in rows {
+                let Some(cell) = r.cells.get(i) else { continue };
+                if a.op.test(&cell.text, &a.value) {
+                    let key = format!("{}|{}|{}|{}", a.col, a.op.as_str(), a.value, r.key);
+                    if !self.fired.contains(&key) {
+                        newly.push(FiredAlert {
+                            severity: a.severity.clone(),
+                            message: if a.message.is_empty() {
+                                format!("{} {} {}", a.col, a.op.as_str(), a.value)
+                            } else {
+                                a.message.clone()
+                            },
+                            row: r.key.clone(),
+                        });
+                    }
+                    current.insert(key);
+                }
+            }
+        }
+        self.fired = current;
+        newly
     }
 
     /// The grid's editable config as JSON, to merge into the widget's persisted
@@ -1222,13 +1269,13 @@ mod tests {
         g.handle_key(chord_key(KeyCode::Enter), &c, &r);
         // Alert: a bad state.
         g.handle_key(chord('a'), &c, &r);
-        typ(&mut g, "state = STOP danger halt", &c, &r);
+        typ(&mut g, "state = STOP high halt", &c, &r);
         let ev = g.handle_key(chord_key(KeyCode::Enter), &c, &r);
         match ev {
             GridEvent::ConfigChanged(cfg) => {
                 assert_eq!(cfg["highlights"].as_array().unwrap().len(), 1);
                 let a = &cfg["alerts"].as_array().unwrap()[0];
-                assert_eq!(a["severity"], "danger");
+                assert_eq!(a["severity"], "high");
                 assert_eq!(a["message"], "halt");
             }
             other => panic!("expected ConfigChanged, got {other:?}"),
@@ -1278,6 +1325,30 @@ mod tests {
             }
             other => panic!("expected ConfigChanged, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn poll_alerts_fires_once_per_crossing_and_rearms() {
+        let cfg: BTreeMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "alerts": [ {"col":"state","op":"eq","value":"STOP","severity":"high","message":"halt"} ]
+        }))
+        .unwrap();
+        let mut g = Grid::from_config(&cfg);
+        let c = cols(&["name", "state"]);
+        let stopped = rows(&[("a", &["Ada", "RUN"]), ("b", &["Bob", "STOP"])]);
+        // First crossing fires once.
+        let fired = g.poll_alerts(&c, &stopped);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].severity, "high");
+        assert_eq!(fired[0].message, "halt");
+        assert_eq!(fired[0].row, "b");
+        // Still matching → no re-fire.
+        assert!(g.poll_alerts(&c, &stopped).is_empty());
+        // Row stops matching → alert re-arms.
+        let running = rows(&[("a", &["Ada", "RUN"]), ("b", &["Bob", "RUN"])]);
+        assert!(g.poll_alerts(&c, &running).is_empty());
+        // …and fires again on the next crossing.
+        assert_eq!(g.poll_alerts(&c, &stopped).len(), 1);
     }
 
     #[test]

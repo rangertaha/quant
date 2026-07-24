@@ -147,6 +147,13 @@ pub enum Request {
     /// Edit-mode config change: merge `config`'s keys into the focused leaf's
     /// widget config (so it persists to the layout file).
     SetConfig { config: Value },
+    /// An alert rule matched a row — the app logs it locally (the Notices
+    /// widget) and forwards it to the server notifier.
+    Alert {
+        source: String,
+        severity: String,
+        message: String,
+    },
 }
 
 /// The result of routing a key to the focused widget.
@@ -180,6 +187,11 @@ pub trait Widget {
     /// (`normal`/`visual`/`edit`). Default: no mode chrome.
     fn mode(&self) -> Option<&str> {
         None
+    }
+    /// Called after each data refresh so a widget can raise effects on its own
+    /// (e.g. a grid firing alert rules). Default: no effects.
+    fn poll(&mut self, _snap: &Snapshot) -> Vec<Request> {
+        Vec::new()
     }
 }
 
@@ -221,6 +233,19 @@ fn grid_key(
         }]),
         GridEvent::ConfigChanged(config) => KeyOutcome::Effect(vec![Request::SetConfig { config }]),
     }
+}
+
+/// Evaluate a grid's alert rules against its data, as `Alert` requests (shared
+/// by every grid-backed widget's `poll`).
+fn grid_poll(grid: &mut Grid, columns: &[Column], rows: &[GridRow], source: &str) -> Vec<Request> {
+    grid.poll_alerts(columns, rows)
+        .into_iter()
+        .map(|fa| Request::Alert {
+            source: source.to_string(),
+            severity: fa.severity,
+            message: format!("{} [{}]", fa.message, fa.row),
+        })
+        .collect()
 }
 
 /// The bot fleet — one row per bot, on the shared Grid (scroll/search/visual/
@@ -289,6 +314,10 @@ impl Widget for BotsWidget {
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
         let (c, r) = self.data(snap);
         grid_key(&mut self.grid, key, &c, &r, "bots")
+    }
+    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
+        let (c, r) = self.data(snap);
+        grid_poll(&mut self.grid, &c, &r, "bots")
     }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
@@ -360,6 +389,10 @@ impl Widget for RunsWidget {
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
         let (c, r) = self.data(snap);
         grid_key(&mut self.grid, key, &c, &r, "runs")
+    }
+    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
+        let (c, r) = self.data(snap);
+        grid_poll(&mut self.grid, &c, &r, "runs")
     }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
@@ -510,6 +543,10 @@ impl Widget for BrokersWidget {
         let (c, r) = self.data(snap);
         grid_key(&mut self.grid, key, &c, &r, "brokers")
     }
+    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
+        let (c, r) = self.data(snap);
+        grid_poll(&mut self.grid, &c, &r, "brokers")
+    }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
     }
@@ -635,6 +672,90 @@ impl Widget for AlertsWidget {
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
         let (c, r) = self.data(snap);
         grid_key(&mut self.grid, key, &c, &r, "alerts")
+    }
+    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
+        let (c, r) = self.data(snap);
+        grid_poll(&mut self.grid, &c, &r, "alerts")
+    }
+    fn on_area(&mut self, w: u16, h: u16) {
+        self.grid.set_area(w, h);
+    }
+    fn mode(&self) -> Option<&str> {
+        Some(self.grid.mode_str())
+    }
+}
+
+/// Map an alert severity (`low`/`mid`/`high`/`critical`) to a display tone.
+pub(crate) fn severity_tone(sev: &str) -> Tone {
+    match sev.to_ascii_lowercase().as_str() {
+        "low" => Tone::Muted,
+        "mid" => Tone::Warn,
+        "high" | "critical" => Tone::Danger,
+        _ => Tone::Text,
+    }
+}
+
+/// Console-local notices — the alerts this console has fired from grid rules,
+/// newest first. Reads the synthetic `/console/alerts` the app maintains (no
+/// server route), on the shared Grid.
+pub struct NoticesWidget {
+    grid: Grid,
+}
+
+impl NoticesWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> NoticesWidget {
+        NoticesWidget {
+            grid: Grid::from_config(config),
+        }
+    }
+    fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        let columns = vec![
+            gcol("severity", "severity", Align::Left),
+            gcol("source", "source", Align::Left),
+            gcol("message", "message", Align::Left),
+        ];
+        let rows = snap
+            .get("/console/alerts")
+            .and_then(|v| v.get("alerts"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|a| {
+                        let sev = sstr(a, "severity");
+                        GridRow {
+                            key: snum(a, "seq"),
+                            cells: vec![
+                                GridCell::text(sev.clone()).toned(severity_tone(&sev)),
+                                GridCell::text(sstr(a, "source")),
+                                GridCell::text(sstr(a, "message")),
+                            ],
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (columns, rows)
+    }
+}
+
+impl Widget for NoticesWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta {
+            min_w: 24,
+            min_h: 2,
+        }
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        // Local, app-maintained data — nothing to fetch from the server.
+        Vec::new()
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let (c, r) = self.data(snap);
+        self.grid.render(&c, &r)
+    }
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        grid_key(&mut self.grid, key, &c, &r, "notices")
     }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
@@ -786,6 +907,11 @@ impl Widget for RecordsWidget {
     }
     fn mode(&self) -> Option<&str> {
         Some(self.grid.mode_str())
+    }
+    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
+        let (c, r) = self.data(snap);
+        let source = self.type_name.clone();
+        grid_poll(&mut self.grid, &c, &r, &source)
     }
 }
 
@@ -1025,6 +1151,11 @@ impl Widget for TableWidget {
         let source = self.type_name.clone();
         grid_key(&mut self.grid, key, &columns, &rows, &source)
     }
+    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
+        let (c, r) = self.data(snap);
+        let source = self.type_name.clone();
+        grid_poll(&mut self.grid, &c, &r, &source)
+    }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
     }
@@ -1057,6 +1188,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         "alerts" => Some(Box::new(AlertsWidget::new(config))),
         "records" => Some(Box::new(RecordsWidget::new(config))),
         "table" => Some(Box::new(TableWidget::new(config))),
+        "notices" => Some(Box::new(NoticesWidget::new(config))),
         "plugins" => Some(Box::new(PluginsWidget::new())),
         "empty" => Some(Box::new(EmptyWidget)),
         _ => None,
@@ -1066,7 +1198,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
 /// The built-in widget kinds, for the `Ctrl-w n` picker.
 pub fn catalog() -> &'static [&'static str] {
     &[
-        "account", "bots", "brokers", "flow", "runs", "alerts", "plugins",
+        "account", "bots", "brokers", "flow", "runs", "alerts", "notices", "plugins",
     ]
 }
 
@@ -1255,10 +1387,15 @@ mod tests {
         let w = build("bots", &cfg).expect("bots is a kind");
         assert_eq!(w.data_needs(), vec![DataKey::Route("/bots".into())]);
         assert!(build("nope", &cfg).is_none());
-        // every catalog kind builds and declares a route.
+        // every catalog kind builds; all but the local Notices widget declare a
+        // server route.
         for kind in catalog() {
             let w = build(kind, &cfg).unwrap_or_else(|| panic!("catalog kind {kind} builds"));
-            assert!(!w.data_needs().is_empty(), "{kind} declares data");
+            if *kind == "notices" {
+                assert!(w.data_needs().is_empty(), "notices is local, no route");
+            } else {
+                assert!(!w.data_needs().is_empty(), "{kind} declares data");
+            }
         }
     }
 

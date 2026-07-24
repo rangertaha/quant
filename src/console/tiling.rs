@@ -47,6 +47,16 @@ fn ref_options(snap: &Snapshot, target: &str) -> Vec<(String, String)> {
     opts
 }
 
+/// Map an alert severity (`low`/`mid`/`high`/`critical`) to a status tone.
+fn alert_severity(sev: &str) -> Severity {
+    match sev.to_ascii_lowercase().as_str() {
+        "low" => Severity::Info,
+        "mid" => Severity::Warn,
+        "high" | "critical" => Severity::Error,
+        _ => Severity::Info,
+    }
+}
+
 fn spec_from_pick(pick: &str) -> WidgetSpec {
     for kind in ["table", "records"] {
         if let Some(type_name) = pick.strip_prefix(&format!("{kind}:")) {
@@ -477,7 +487,15 @@ pub struct App {
     trust: super::script::Trust,
     /// The loaded, trusted scripted widgets (kind `script:<name>`).
     scripts: super::script::Registry,
+    /// Alerts this console has fired from grid rules, newest first (bounded).
+    /// Mirrored into the snapshot as `/console/alerts` for the Notices widget.
+    alert_log: std::collections::VecDeque<serde_json::Value>,
+    /// Monotonic id for fired alerts (a stable row key for the Notices grid).
+    alert_seq: u64,
 }
+
+/// Cap on the console's fired-alert log (bounds memory; newest are kept).
+const ALERT_LOG_CAP: usize = 200;
 
 impl App {
     pub fn new(tree: Tile) -> App {
@@ -504,7 +522,39 @@ impl App {
             widgets_dir: quant::paths::config_dir().join("console").join("widgets"),
             trust: super::script::Trust::default(),
             scripts: super::script::Registry::empty(),
+            alert_log: std::collections::VecDeque::new(),
+            alert_seq: 0,
         }
+    }
+
+    /// Poll every widget for self-raised effects (grid alert rules). Disjoint
+    /// borrows: the store (mut) and the snapshot (read).
+    fn poll_widgets(&mut self) -> Vec<super::widget::Request> {
+        let snap = &self.snapshot;
+        self.store.values_mut().flat_map(|w| w.poll(snap)).collect()
+    }
+
+    /// Record a fired alert: prepend to the log (bounded), mirror it into the
+    /// snapshot for the Notices widget, and flash the status line.
+    fn push_alert(&mut self, source: &str, severity: &str, message: &str) {
+        self.alert_seq += 1;
+        self.alert_log.push_front(serde_json::json!({
+            "seq": self.alert_seq.to_string(),
+            "severity": severity,
+            "source": source,
+            "message": message,
+        }));
+        while self.alert_log.len() > ALERT_LOG_CAP {
+            self.alert_log.pop_back();
+        }
+        let mirror: Vec<serde_json::Value> = self.alert_log.iter().cloned().collect();
+        self.snapshot
+            .insert("/console/alerts", serde_json::json!({ "alerts": mirror }));
+        self.status = (
+            format!("⚑ {severity}: {source} — {message}"),
+            alert_severity(severity),
+        );
+        self.dirty = true;
     }
 
     /// Reload the scripted-widget registry from disk under the current trust
@@ -1676,6 +1726,10 @@ fn event_loop(
         if fetcher.drain(&mut app.snapshot) {
             app.dirty = true;
             app.last_ok = Some(Instant::now());
+            // Fresh data: let widgets raise alerts (grid rules), routed as
+            // effects below (console log + notifier).
+            let raised = app.poll_widgets();
+            app.effects.extend(raised);
         }
         if event::poll(POLL).map_err(oops)? {
             match event::read().map_err(oops)? {
@@ -1711,6 +1765,16 @@ fn run_effect(
         | Request::Edit { .. }
         | Request::Submit { .. }
         | Request::SetConfig { .. } => {}
+        // A fired alert routes to BOTH the console log (Notices widget) and the
+        // server notifier.
+        Request::Alert {
+            source,
+            severity,
+            message,
+        } => {
+            app.push_alert(&source, &severity, &message);
+            let _ = block_on(client.notify(&severity, &source, &message));
+        }
         Request::Delete { id, .. } => match block_on(client.delete_record(&id)) {
             Ok(()) => {
                 app.status = (format!("deleted {id}"), Severity::Ok);
@@ -2593,6 +2657,60 @@ mod tests {
             app.dirty,
             "config change marks the tree dirty for persistence"
         );
+    }
+
+    #[test]
+    fn fired_alert_logs_to_console_and_notices_widget() {
+        // A table with an alert rule fires, and push_alert mirrors it to the
+        // Notices widget's synthetic route.
+        let mut spec = spec_from_pick("table:trader");
+        spec.config.insert(
+            "alerts".into(),
+            serde_json::json!([{"col":"state","op":"eq","value":"STOP","severity":"high","message":"halt"}]),
+        );
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[{"id":"entity:b1","props":{"state":"STOP"}}]}),
+        );
+        app.sync_store();
+        // Poll raises an Alert request; run it through the effect path.
+        let reqs = app.poll_widgets();
+        assert_eq!(reqs.len(), 1, "one alert fired: {reqs:?}");
+        for req in reqs {
+            match req {
+                super::widget::Request::Alert {
+                    source,
+                    severity,
+                    message,
+                } => app.push_alert(&source, &severity, &message),
+                other => panic!("expected Alert, got {other:?}"),
+            }
+        }
+        // The console log + status reflect it.
+        assert_eq!(app.alert_log.len(), 1);
+        assert!(matches!(app.status.1, Severity::Error), "high → error tone");
+        assert!(app.status.0.contains("halt"));
+        // The Notices widget renders it from the mirrored /console/alerts.
+        let mut notices = super::widget::build("notices", &Default::default()).unwrap();
+        notices.on_area(60, 10);
+        let rows = notices.view(&app.snapshot);
+        assert!(
+            rows.iter()
+                .any(|r| r.cells.iter().any(|c| c.text == "high")),
+            "notices shows the severity: {rows:?}"
+        );
+        assert!(rows
+            .iter()
+            .any(|r| r.cells.iter().any(|c| c.text.contains("halt"))));
     }
 
     #[test]

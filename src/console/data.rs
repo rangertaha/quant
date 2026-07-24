@@ -113,6 +113,21 @@ impl Client {
         .await
     }
 
+    /// Raise a console alert on the server notifier (best-effort). Severity is
+    /// `low`/`mid`/`high`/`critical`.
+    pub(crate) async fn notify(&self, severity: &str, source: &str, message: &str) -> Result<()> {
+        self.send(
+            self.req(reqwest::Method::POST, "/notify")
+                .json(&serde_json::json!({
+                    "severity": severity,
+                    "source": source,
+                    "message": message,
+                })),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Save a plugin's override config (enabled + config; secrets unchanged).
     pub(crate) async fn put_plugin_override(&self, name: &str, body: &Value) -> Result<Value> {
         self.send(

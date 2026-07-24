@@ -928,6 +928,7 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/alerts", post(create_alert))
         .route("/alerts/{id}", delete(remove_alert))
+        .route("/notify", post(console_notify))
         // Metrics reveal money-path activity (order/fill/reject counts), so the
         // scrape endpoint is authenticated like every other operational read —
         // a Prometheus scraper sends the bearer via its `authorization` config.
@@ -1088,6 +1089,43 @@ async fn list_alerts(
 /// A malformed `op` (not `above`/`below`) fails body deserialization as a `422`;
 /// a non-positive/non-finite price or blank symbol is a `400` — a rule that
 /// could never fire correctly is refused rather than stored.
+/// Map a console alert severity (`low`/`mid`/`high`/`critical`) to the core
+/// [`Severity`](crate::core::Severity) the notifier bus filters on.
+fn console_severity(s: &str) -> crate::core::Severity {
+    use crate::core::Severity;
+    match s.to_ascii_lowercase().as_str() {
+        "mid" => Severity::Warn,
+        "high" => Severity::Error,
+        "critical" => Severity::Critical,
+        _ => Severity::Info,
+    }
+}
+
+/// `POST /notify { severity, source, message }` — raise a console-originated
+/// alert onto the server notifier (log/webhook per `[notifier]`). Deduping is
+/// the client's job; this just forwards to the bus.
+async fn console_notify(
+    State(state): State<Shared>,
+    Extension(identity): Extension<Identity>,
+    Json(body): Json<serde_json::Value>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    identity.require(crate::store::auth::Permission::RunCommands)?;
+    let severity = body
+        .get("severity")
+        .and_then(|v| v.as_str())
+        .unwrap_or("low");
+    let source = body
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("console");
+    let message = body.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    {
+        let sup = state.supervisor.lock().expect("supervisor lock");
+        sup.notify_console(console_severity(severity), source, message);
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 async fn create_alert(
     State(state): State<Shared>,
     Extension(identity): Extension<Identity>,

@@ -181,6 +181,22 @@ impl Supervisor {
         self.notify_throttled(code, "risk halt", body.into());
     }
 
+    /// Raise a console-originated notification with an EXPLICIT severity onto the
+    /// bus (a no-op if no notifier is attached). Not throttled: console alerts
+    /// are already deduped per crossing on the client. The bus still filters by
+    /// its configured severity threshold.
+    pub fn notify_console(&self, severity: crate::core::Severity, source: &str, message: &str) {
+        if let Some(bus) = &self.notifier {
+            bus.notify(Notification {
+                code: format!("console.{source}"),
+                severity,
+                title: format!("console alert · {source}"),
+                body: message.to_string(),
+                ts: Utc::now(),
+            });
+        }
+    }
+
     /// Send an alert for `code`, rate-limited to at most one per
     /// [`Self::ALERT_COOLDOWN`] so a persistent condition does not storm the
     /// webhook. A no-op with no notifier attached. The clock (and the alert
