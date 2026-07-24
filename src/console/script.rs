@@ -329,48 +329,66 @@ fn arity(hook: &str) -> usize {
     }
 }
 
-/// Parse a hook's return into actions: unit → none, a map → one, an array → many.
+/// Parse a hook's return into actions: unit → none, a map → one, an array →
+/// many. Consumes `out` without cloning it — a listener can return a value
+/// nested thousands deep, and Rhai's `Clone` is recursive, so a `.clone()` here
+/// would overflow the stack before any depth guard could run.
 fn parse_actions(out: Dynamic) -> Vec<Action> {
     if out.is_unit() {
         return Vec::new();
     }
-    if let Some(arr) = out.clone().try_cast::<Array>() {
-        return arr.into_iter().filter_map(parse_action).collect();
+    if out.is::<Array>() {
+        return out
+            .try_cast::<Array>()
+            .map(|arr| arr.into_iter().filter_map(parse_action).collect())
+            .unwrap_or_default();
     }
     parse_action(out).into_iter().collect()
 }
 
 fn parse_action(v: Dynamic) -> Option<Action> {
-    let map = v.try_cast::<Map>()?;
+    let mut map = v.try_cast::<Map>()?;
     // `#{ notify: #{ severity, message } }`
-    if let Some(notify) = map.get("notify").and_then(|n| n.clone().try_cast::<Map>()) {
+    if map.contains_key("notify") {
+        let notify = map.remove("notify")?.try_cast::<Map>()?;
         let severity = notify
             .get("severity")
             .and_then(|s| s.clone().into_string().ok())
             .unwrap_or_else(|| "low".to_string());
-        let message = notify
-            .get("message")
-            .map(dynamic_to_display)
-            .unwrap_or_default();
+        // A `message` is meant to be a string; a nested container is not a
+        // message — dismantle it iteratively (never recurse into it) and drop.
+        let message = match notify.get("message") {
+            Some(m) if m.is::<Map>() || m.is::<Array>() => String::new(),
+            Some(m) => dynamic_to_display(m),
+            None => String::new(),
+        };
         if message.is_empty() {
             return None;
         }
         return Some(Action::Notify { severity, message });
     }
     // `#{ write: #{ type, id?, props } }` — a gated entity write.
-    if let Some(write) = map.get("write").and_then(|w| w.clone().try_cast::<Map>()) {
+    if map.contains_key("write") {
+        let mut write = map.remove("write")?.try_cast::<Map>()?;
         let type_name = write.get("type")?.clone().into_string().ok()?;
-        if type_name.is_empty() {
+        // A listener controls `type`/`id`; refuse anything that could escape the
+        // `/entity/…` URL prefix (a `../` is collapsed by URL normalization and
+        // would redirect a confirmed write to another endpoint, e.g. `/orders`).
+        if !safe_entity_ref(&type_name) {
             return None;
         }
         let id = write
             .get("id")
             .and_then(|i| i.clone().into_string().ok())
             .filter(|s| !s.is_empty());
-        let props = write
-            .get("props")
-            .map(|p| dynamic_to_json(p.clone()))
-            .unwrap_or(Value::Null);
+        if id.as_deref().is_some_and(|i| !safe_entity_ref(i)) {
+            return None;
+        }
+        // Take `props` by move (no clone) and convert with a depth cap.
+        let props = match write.remove("props") {
+            Some(p) => dynamic_to_json(p),
+            None => Value::Null,
+        };
         return Some(Action::Write {
             type_name,
             id,
@@ -380,8 +398,37 @@ fn parse_action(v: Dynamic) -> Option<Action> {
     None
 }
 
-/// Convert a Rhai value back to JSON (for a write action's props).
+/// A type/id string that cannot escape the `/entity/…` URL prefix: non-empty,
+/// no path separators, no `..` traversal, no control characters. The Rhai
+/// op-cap bounds *building* a value but not the host-side URL it lands in, so
+/// this is the boundary that keeps a script write on the entity API.
+fn safe_entity_ref(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(['/', '\\'])
+        && !s.contains("..")
+        && !s.chars().any(|c| c.is_control())
+}
+
+/// Cap on nesting depth when converting a Rhai value to JSON. The op-cap bounds
+/// how much a listener can *build*, but a value nested thousands deep (e.g. a
+/// `while` loop wrapping a map in a map) would overflow the UI thread's stack —
+/// both this conversion AND Rhai's recursive `Drop` — so at this depth the
+/// branch is truncated and its remainder is torn down iteratively.
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Convert a Rhai value back to JSON (for a write action's props). Consumes `v`
+/// (no clone) and never recurses deeper than [`MAX_JSON_DEPTH`].
 fn dynamic_to_json(v: Dynamic) -> Value {
+    dynamic_to_json_at(v, 0)
+}
+
+fn dynamic_to_json_at(v: Dynamic, depth: usize) -> Value {
+    if depth >= MAX_JSON_DEPTH {
+        // Pathologically deep — truncate, and dismantle the remainder without
+        // recursing (a recursive Drop of the deep subtree would overflow).
+        dismantle(v);
+        return Value::Null;
+    }
     if v.is_unit() {
         Value::Null
     } else if let Ok(b) = v.as_bool() {
@@ -392,16 +439,39 @@ fn dynamic_to_json(v: Dynamic) -> Value {
         serde_json::Number::from_f64(f)
             .map(Value::Number)
             .unwrap_or(Value::Null)
-    } else if let Some(m) = v.clone().try_cast::<Map>() {
+    } else if v.is::<Map>() {
+        // `is::<T>` first so `cast` never consumes-then-drops a mismatch
+        // (dropping a deep array while probing for a map would itself recurse).
+        let m = v.cast::<Map>();
         Value::Object(
             m.into_iter()
-                .map(|(k, val)| (k.to_string(), dynamic_to_json(val)))
+                .map(|(k, val)| (k.to_string(), dynamic_to_json_at(val, depth + 1)))
                 .collect(),
         )
-    } else if let Some(a) = v.clone().try_cast::<Array>() {
-        Value::Array(a.into_iter().map(dynamic_to_json).collect())
+    } else if v.is::<Array>() {
+        let a = v.cast::<Array>();
+        Value::Array(
+            a.into_iter()
+                .map(|e| dynamic_to_json_at(e, depth + 1))
+                .collect(),
+        )
     } else {
         Value::String(dynamic_to_display(&v))
+    }
+}
+
+/// Consume a Rhai value iteratively, breaking any nested maps/arrays onto an
+/// explicit work-list so its (otherwise recursive) `Drop` runs at O(1) stack
+/// depth — used to discard subtrees deeper than [`MAX_JSON_DEPTH`] safely.
+fn dismantle(v: Dynamic) {
+    let mut stack = vec![v];
+    while let Some(d) = stack.pop() {
+        if d.is::<Map>() {
+            stack.extend(d.cast::<Map>().into_values());
+        } else if d.is::<Array>() {
+            stack.extend(d.cast::<Array>());
+        }
+        // Scalars (and the now-emptied containers) drop shallowly here.
     }
 }
 
@@ -749,6 +819,92 @@ mod tests {
         // A write with no type is rejected (no action).
         let bad = listener(r#"fn on_submit(rows) { #{ write: #{ props: #{ text: "x" } } } }"#);
         assert!(bad.on_submit(&[]).is_empty());
+    }
+
+    #[test]
+    fn listener_write_rejects_path_traversal_in_type_or_id() {
+        // A `../` in `type`/`id` would be collapsed by URL normalization and
+        // redirect a confirmed write off the entity API (e.g. to `/orders`);
+        // such a write action must not form at all.
+        let esc_type =
+            listener(r#"fn on_submit(rows) { #{ write: #{ type: "../../orders", props: #{} } } }"#);
+        assert!(
+            esc_type.on_submit(&[]).is_empty(),
+            "a traversal `type` yields no write action"
+        );
+        let esc_id = listener(
+            r#"fn on_submit(rows) { #{ write: #{ type: "note", id: "../../plugins/x/override", props: #{} } } }"#,
+        );
+        assert!(
+            esc_id.on_submit(&[]).is_empty(),
+            "a traversal `id` yields no write action"
+        );
+        // A slash anywhere in the segment is refused too.
+        let slash = listener(r#"fn on_submit(rows) { #{ write: #{ type: "a/b", props: #{} } } }"#);
+        assert!(slash.on_submit(&[]).is_empty());
+    }
+
+    #[test]
+    fn safe_entity_ref_accepts_normal_ids_rejects_escapes() {
+        assert!(safe_entity_ref("note"));
+        assert!(safe_entity_ref("position:abc123")); // SurrealDB-style id
+        assert!(!safe_entity_ref(""));
+        assert!(!safe_entity_ref("a/b"));
+        assert!(!safe_entity_ref("..\\etc"));
+        assert!(!safe_entity_ref("x/../y"));
+        assert!(!safe_entity_ref("bad\nline"));
+    }
+
+    #[test]
+    fn dynamic_to_json_caps_depth_and_dismantles_the_rest() {
+        // A listener can construct a value nested far deeper than the call/expr
+        // limits (they cap literal/call depth, not runtime-constructed data).
+        // Build one by MOVING at each level (no clone, no recursion) so the test
+        // itself never overflows, then convert: the JSON must be capped at the
+        // limit and the deep remainder dismantled iteratively — no host-stack
+        // overflow in the conversion OR the drop. (Values so deep that Rhai's
+        // OWN recursive construction/drop overflows remain a trusted-script
+        // concern bounded by the engine's stack — our conversion adds nothing.)
+        let mut d = Dynamic::from(1_i64);
+        for _ in 0..5000 {
+            let mut m = Map::new();
+            m.insert("n".into(), d);
+            d = Dynamic::from(m);
+        }
+        let json = dynamic_to_json(d);
+        let mut depth = 0;
+        let mut cur = &json;
+        while let Some(next) = cur.get("n") {
+            depth += 1;
+            cur = next;
+        }
+        assert_eq!(
+            depth, MAX_JSON_DEPTH,
+            "converted depth is capped at the limit"
+        );
+        assert!(
+            cur.is_null(),
+            "the truncated tail is Null, not the deep subtree"
+        );
+    }
+
+    #[test]
+    fn dynamic_to_json_round_trips_shallow_values() {
+        let l = listener(
+            r#"fn on_submit(rows) {
+                #{ write: #{ type: "note", props: #{ text: "hi", n: 3, ok: true, xs: [1, 2] } } }
+            }"#,
+        );
+        let acts = l.on_submit(&[]);
+        match &acts[0] {
+            Action::Write { props, .. } => {
+                assert_eq!(props["text"], "hi");
+                assert_eq!(props["n"], 3);
+                assert_eq!(props["ok"], true);
+                assert_eq!(props["xs"], serde_json::json!([1, 2]));
+            }
+            other => panic!("expected Write, got {other:?}"),
+        }
     }
 
     #[test]

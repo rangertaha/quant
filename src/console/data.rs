@@ -9,6 +9,22 @@ use serde_json::Value;
 use crate::tui_plugin::oops;
 use quant::core::Result;
 
+/// Reject a URL path segment that could escape the endpoint it is spliced into.
+/// Entity `type`/`id` values reach `format!("/entity/…/{seg}")`; a `/`, `\`,
+/// `..`, or control char would let URL normalization redirect the request to
+/// another endpoint (a defence-in-depth backstop to the script-boundary check —
+/// the entity-API client must never leave `/entity/…`).
+fn safe_segment(seg: &str) -> Result<()> {
+    if seg.is_empty()
+        || seg.contains(['/', '\\'])
+        || seg.contains("..")
+        || seg.chars().any(|c| c.is_control())
+    {
+        return Err(oops(format!("refusing unsafe entity reference: {seg:?}")));
+    }
+    Ok(())
+}
+
 /// A minimal authenticated client, resolved the standard way (`--url` →
 /// `QUANT_SERVER` → local session → default; bearer from `QUANT_TOKEN` or the
 /// session). Cheap to clone (reqwest's inner client is an `Arc`) so fetch
@@ -90,6 +106,7 @@ impl Client {
 
     /// Delete an entity record (the console's first write path).
     pub(crate) async fn delete_record(&self, id: &str) -> Result<()> {
+        safe_segment(id)?;
         self.send(self.req(reqwest::Method::DELETE, &format!("/entity/record/{id}")))
             .await
             .map(|_| ())
@@ -97,6 +114,7 @@ impl Client {
 
     /// Create a record of `type_name` from a props object.
     pub(crate) async fn create_record(&self, type_name: &str, props: &Value) -> Result<Value> {
+        safe_segment(type_name)?;
         self.send(
             self.req(reqwest::Method::POST, &format!("/entity/of/{type_name}"))
                 .json(props),
@@ -106,6 +124,7 @@ impl Client {
 
     /// Update a record's props.
     pub(crate) async fn update_record(&self, id: &str, props: &Value) -> Result<Value> {
+        safe_segment(id)?;
         self.send(
             self.req(reqwest::Method::PUT, &format!("/entity/record/{id}"))
                 .json(props),

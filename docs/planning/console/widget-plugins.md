@@ -161,6 +161,10 @@ are available:
   **never silent**: the console pops an operator **confirm** showing the target
   and props, and only on approval does it go through the normal, RBAC-validated
   entity API (which rejects reserved types). Denials and approvals are logged.
+  The `type`/`id` are validated to keep the request on the entity API — a value
+  containing `/`, `\`, or `..` is refused, so a script can't use URL
+  normalization to redirect a confirmed write to another endpoint (e.g.
+  `/orders`). The `props` are converted with a bounded nesting depth.
 
 **A listener has no other outward power** — it cannot place an order, arm money,
 or mint a reserved output type; those are compiled-trusted-only and unreachable
@@ -169,7 +173,10 @@ from a script.
 **Non-blocking.** Listener hooks run on the UI thread but on a *tighter* Rhai
 operation budget than `view` (they fire on every key/alert). Combined with no
 filesystem/network access and `eval` disabled, a hook cannot do blocking I/O or
-hang — a runaway hook hits the cap and returns no actions. Example:
+hang — a runaway hook hits the cap and returns no actions. A hook's return value
+is consumed without deep-cloning and converted with a depth cap (the deep
+remainder is torn down iteratively), so a pathologically nested value can't
+overflow the console's stack via the conversion. Example:
 [`examples/console-widgets/escalate.rhai`](../../../examples/console-widgets/escalate.rhai).
 
 ## Adding a *built-in* widget
