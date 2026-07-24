@@ -32,9 +32,14 @@ workspaces-as-records):** i3's Tabbed layout already gives us
 `required_permission`), and the ROOT of the one tree is a `Tabbed` split
 whose named children are the former sections. The tab row is not chrome:
 it is the root container rendering its tabs. Tabs nest anywhere (tabs
-inside tiles inside tabs, exactly i3). Jump keys are just bindings that
-target a name or index (`1`..`9` seeded; `keybinding` records may bind
-any sequence to any named container). Persistence collapses to ONE
+inside tiles inside tabs, exactly i3). **Numbered tab-jumps are OPTIONAL (decided 2026-07-30), off by default.**
+This frees bare digits to be vim COUNTS (resolves the count-vs-jump
+ambiguity — digits are never standalone commands, exactly like vim).
+Tab navigation instead: `g t` / `g T` next/prev (vim tab motion) and
+`:tab <name>` fuzzy. An operator who wants i3-style number jumps opts in
+via the keybinding config, choosing a leader so digits stay counts —
+e.g. `{ "keys": "g 1", "action": "tab 1" }` or `{ "keys": "<leader>2" }`.
+The console never seeds bare-digit tab bindings. Persistence collapses to ONE
 `view` record holding the whole tree.
 
 **Blank start (decided 2026-07-29): no seeds.** A fresh store boots to a
