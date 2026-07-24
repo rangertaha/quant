@@ -29,23 +29,32 @@ pub struct Column {
 /// host's column order).
 #[derive(Debug, Clone)]
 pub struct GridRow {
-    /// Stable identity of the row (read by `selected_key` in the visual stage).
-    #[allow(dead_code)]
+    /// Stable identity of the row (used for visual-mode selection/submit).
     pub key: String,
     pub cells: Vec<String>,
 }
 
-/// The interaction mode of a grid (widget-interaction.md). Stage 1 drives
-/// `Normal`; `Visual`/`Edit` are wired in later stages.
+/// The interaction mode of a grid (widget-interaction.md). `Edit` is wired in
+/// the edit-mode stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
-    /// Row/column selection (wired in the visual-mode stage).
-    #[allow(dead_code)]
+    /// Row selection: `j`/`k` extend, `y`/`Enter` submit.
     Visual,
     /// In-widget config editor (wired in the edit-mode stage).
     #[allow(dead_code)]
     Edit,
+}
+
+/// The result of routing a key to the grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GridEvent {
+    /// The grid handled the key.
+    Consumed,
+    /// The grid did not handle it (let the tile layer see it).
+    Ignored,
+    /// Visual-mode submit: the selected row keys, to hand to a host action.
+    Submit(Vec<String>),
 }
 
 impl Mode {
@@ -139,6 +148,8 @@ pub struct Grid {
     /// Search query; empty when inactive. `searching` = currently typing it.
     query: String,
     searching: bool,
+    /// Visual-mode selection anchor (the other end is the cursor).
+    anchor: Option<usize>,
     area_w: u16,
     area_h: u16,
     /// Config (persisted in the widget's config): hidden columns + highlights.
@@ -180,6 +191,7 @@ impl Grid {
             col: 0,
             query: String::new(),
             searching: false,
+            anchor: None,
             area_w: 0,
             area_h: 0,
             hidden,
@@ -238,8 +250,8 @@ impl Grid {
             .collect()
     }
 
-    /// Handle a key in the current mode. Returns whether it was consumed.
-    pub fn handle_key(&mut self, chord: Chord, columns: &[Column], rows: &[GridRow]) -> bool {
+    /// Handle a key in the current mode.
+    pub fn handle_key(&mut self, chord: Chord, columns: &[Column], rows: &[GridRow]) -> GridEvent {
         // While typing a search, keys build the query.
         if self.searching {
             match chord.code {
@@ -255,12 +267,32 @@ impl Grid {
                 _ => {}
             }
             self.clamp(columns, rows);
-            return true;
+            return GridEvent::Consumed;
         }
         let vis = self.filtered(columns, rows);
         let n = vis.len();
         let vcols = self.visible_columns(columns).len();
         let page = (self.area_h.saturating_sub(1) / 2).max(1) as usize;
+        // Visual-mode-only keys: enter/leave and submit.
+        match (self.mode, chord.code) {
+            (Mode::Normal, KeyCode::Char('v')) => {
+                self.mode = Mode::Visual;
+                self.anchor = Some(self.cursor);
+                return GridEvent::Consumed;
+            }
+            (Mode::Visual, KeyCode::Esc) | (Mode::Visual, KeyCode::Char('v')) => {
+                self.mode = Mode::Normal;
+                self.anchor = None;
+                return GridEvent::Consumed;
+            }
+            (Mode::Visual, KeyCode::Enter) | (Mode::Visual, KeyCode::Char('y')) => {
+                let keys = self.selected_keys(columns, rows);
+                self.mode = Mode::Normal;
+                self.anchor = None;
+                return GridEvent::Submit(keys);
+            }
+            _ => {}
+        }
         let consumed = match chord.code {
             KeyCode::Char('j') | KeyCode::Down if !chord.ctrl => {
                 self.cursor = (self.cursor + 1).min(n.saturating_sub(1));
@@ -294,7 +326,8 @@ impl Grid {
                 self.col = self.col.saturating_sub(1);
                 true
             }
-            KeyCode::Char('/') => {
+            // Search only makes sense in normal mode.
+            KeyCode::Char('/') if self.mode == Mode::Normal => {
                 self.searching = true;
                 self.query.clear();
                 true
@@ -302,7 +335,31 @@ impl Grid {
             _ => false,
         };
         self.clamp(columns, rows);
-        consumed
+        if consumed {
+            GridEvent::Consumed
+        } else {
+            GridEvent::Ignored
+        }
+    }
+
+    /// The inclusive `[lo, hi]` row range currently selected in visual mode.
+    fn selection_range(&self, len: usize) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        if self.mode != Mode::Visual || len == 0 {
+            return None;
+        }
+        let cur = self.cursor.min(len - 1);
+        let a = anchor.min(len - 1);
+        Some((a.min(cur), a.max(cur)))
+    }
+
+    /// The keys of the rows selected in visual mode (empty if not visual).
+    fn selected_keys(&self, columns: &[Column], rows: &[GridRow]) -> Vec<String> {
+        let vis = self.filtered(columns, rows);
+        match self.selection_range(vis.len()) {
+            Some((lo, hi)) => vis[lo..=hi].iter().map(|r| r.key.clone()).collect(),
+            None => Vec::new(),
+        }
     }
 
     fn clamp(&mut self, columns: &[Column], rows: &[GridRow]) {
@@ -345,8 +402,10 @@ impl Grid {
                 .collect(),
         ));
 
+        let selection = self.selection_range(vis.len());
         for (ri, r) in vis.iter().enumerate().skip(top).take(body_h) {
             let is_cursor = ri == cursor;
+            let is_selected = !is_cursor && selection.is_some_and(|(lo, hi)| ri >= lo && ri <= hi);
             let cells = col_window
                 .clone()
                 .map(|ci| {
@@ -360,8 +419,11 @@ impl Grid {
                         align: vcols[ci].align,
                         tone: Tone::Text,
                     };
+                    // Precedence: cursor > visual selection > highlight rule.
                     if is_cursor {
                         cell.tone = Tone::Focus;
+                    } else if is_selected {
+                        cell.tone = Tone::Selected;
                     } else if let Some(t) = self.highlight_for(vcols[ci], r, columns) {
                         cell.tone = t;
                     }
@@ -515,7 +577,7 @@ mod tests {
             ("b", &["B", "STOP"]),
             ("c", &["C", "RUN"]),
         ]);
-        assert!(g.handle_key(chord('j'), &c, &r));
+        assert_eq!(g.handle_key(chord('j'), &c, &r), GridEvent::Consumed);
         assert_eq!(g.selected_key(&c, &r).as_deref(), Some("b"));
         g.handle_key(chord('G'), &c, &r);
         assert_eq!(g.selected_key(&c, &r).as_deref(), Some("c"));
@@ -594,5 +656,59 @@ mod tests {
         let out = g.render(&c, &r);
         assert_eq!(out[0].cells.len(), 1, "only 'name' column shows");
         assert_eq!(out[0].cells[0].text, "name");
+    }
+
+    fn chord_key(code: KeyCode) -> Chord {
+        Chord {
+            code,
+            ctrl: false,
+            alt: false,
+        }
+    }
+
+    #[test]
+    fn visual_mode_selects_a_range_and_submits() {
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let c = cols(&["name"]);
+        let r = rows(&[("a", &["A"]), ("b", &["B"]), ("c", &["C"]), ("d", &["D"])]);
+        // Enter visual on row 0, extend down two rows → selection {a,b,c}.
+        assert_eq!(g.handle_key(chord('v'), &c, &r), GridEvent::Consumed);
+        assert_eq!(g.mode_str(), "visual");
+        g.handle_key(chord('j'), &c, &r);
+        g.handle_key(chord('j'), &c, &r);
+        // Selected rows (not the cursor) render with the Selected tone.
+        let out = g.render(&c, &r);
+        // out: header + 4 rows; rows a,b are selected, c is cursor.
+        assert_eq!(out[1].cells[0].tone, Tone::Selected, "row a selected");
+        assert_eq!(out[2].cells[0].tone, Tone::Selected, "row b selected");
+        assert_eq!(out[3].cells[0].tone, Tone::Focus, "row c is the cursor");
+        // Submit yields the three selected keys and returns to normal.
+        let ev = g.handle_key(chord('y'), &c, &r);
+        assert_eq!(
+            ev,
+            GridEvent::Submit(vec!["a".into(), "b".into(), "c".into()])
+        );
+        assert_eq!(g.mode_str(), "normal");
+    }
+
+    #[test]
+    fn visual_escape_clears_selection() {
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        let c = cols(&["name"]);
+        let r = rows(&[("a", &["A"]), ("b", &["B"])]);
+        g.handle_key(chord('v'), &c, &r);
+        g.handle_key(chord('j'), &c, &r);
+        assert_eq!(
+            g.handle_key(chord_key(KeyCode::Esc), &c, &r),
+            GridEvent::Consumed
+        );
+        assert_eq!(g.mode_str(), "normal");
+        // Nothing selected now → a plain render, no Selected tone.
+        let out = g.render(&c, &r);
+        assert!(out
+            .iter()
+            .all(|row| row.cells.iter().all(|c| c.tone != Tone::Selected)));
     }
 }

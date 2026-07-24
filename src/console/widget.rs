@@ -30,8 +30,7 @@ pub enum Tone {
     /// The grid cursor row — the whole row is toned this, so the renderer
     /// paints a continuous focus bar.
     Focus,
-    /// A visual-mode selected row (wired in the visual-mode stage).
-    #[allow(dead_code)]
+    /// A visual-mode selected row.
     Selected,
 }
 
@@ -139,6 +138,11 @@ pub enum Request {
         edge: String,
         to: String,
     },
+    /// Visual-mode selection submitted from a grid — `source` names the widget's
+    /// data (e.g. the entity type), `keys` are the selected row identities. The
+    /// set of actions a selection can drive is defined later; for now the
+    /// runtime surfaces it.
+    Submit { source: String, keys: Vec<String> },
 }
 
 /// The result of routing a key to the focused widget.
@@ -885,11 +889,15 @@ impl Widget for TableWidget {
         self.grid.render(&columns, &rows)
     }
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        use super::grid::GridEvent;
         let (columns, rows) = self.data(snap);
-        if self.grid.handle_key(key, &columns, &rows) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
+        match self.grid.handle_key(key, &columns, &rows) {
+            GridEvent::Consumed => KeyOutcome::Consumed,
+            GridEvent::Ignored => KeyOutcome::Ignored,
+            GridEvent::Submit(keys) => KeyOutcome::Effect(vec![Request::Submit {
+                source: self.type_name.clone(),
+                keys,
+            }]),
         }
     }
     fn on_area(&mut self, w: u16, h: u16) {

@@ -836,6 +836,14 @@ impl App {
                     .unwrap_or_default();
                 self.form = Some(Form::build(&self.snapshot, &type_name, Some(id), &props));
             }
+            // Visual-mode submit: no destination action is defined yet, so
+            // surface the selection. (The custom-function wiring comes later.)
+            Request::Submit { source, keys } => {
+                self.status = (
+                    format!("submitted {} record(s) from {source}", keys.len()),
+                    Severity::Ok,
+                );
+            }
             other => self.effects.push(other),
         }
     }
@@ -1667,8 +1675,9 @@ fn run_effect(
     use super::widget::Request;
     app.dirty = true;
     match req {
-        // New/Edit open the form in the app; they never reach here.
-        Request::New { .. } | Request::Edit { .. } => {}
+        // New/Edit open the form, Submit sets status — both handled in the app,
+        // never reaching here.
+        Request::New { .. } | Request::Edit { .. } | Request::Submit { .. } => {}
         Request::Delete { id, .. } => match block_on(client.delete_record(&id)) {
             Ok(()) => {
                 app.status = (format!("deleted {id}"), Severity::Ok);
@@ -2480,6 +2489,36 @@ mod tests {
         app.handle_key(key(KeyCode::Char('/'), false));
         let out = frame(&mut app, 60, 12);
         assert!(out.contains("SEARCH"), "search mode in title: {out}");
+    }
+
+    #[test]
+    fn table_visual_select_submits_status() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[
+                {"id":"entity:a1","props":{"name":"Ada"}},
+                {"id":"entity:g1","props":{"name":"Grace"}}
+            ]}),
+        );
+        app.sync_store();
+        // v (visual) → j (extend) → y (submit) routes through the grid.
+        app.handle_key(key(KeyCode::Char('v'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Char('y'), false));
+        assert!(
+            app.status.0.contains("submitted 2 record(s) from trader"),
+            "submit status: {}",
+            app.status.0
+        );
     }
 
     #[test]
