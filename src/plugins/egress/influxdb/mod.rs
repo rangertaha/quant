@@ -147,9 +147,14 @@ fn escape_key(s: &str, with_equals: bool) -> String {
     for c in s.chars() {
         match c {
             // A literal newline has no line-protocol escape and would break the
-            // record; replace with a space (itself then escaped below is fine —
-            // here we just neutralize the line break).
-            '\n' | '\r' => out.push(' '),
+            // record, so it becomes a space — which must itself be ESCAPED:
+            // match arms are exclusive, so a raw space here would never reach
+            // the escape arm below and would split the key, making InfluxDB
+            // reject the entire batch (up to MAX_BATCH points) with a 400.
+            '\n' | '\r' => {
+                out.push('\\');
+                out.push(' ');
+            }
             '\\' | ',' | ' ' => {
                 out.push('\\');
                 out.push(c);
@@ -371,6 +376,27 @@ mod tests {
             p.to_line(),
             r#"m\ x,a\ b=c\,d note="a \"quote\" and \\ slash",n=3i 1704117600"#
         );
+    }
+
+    #[test]
+    fn a_newline_in_a_key_becomes_an_escaped_space() {
+        // A raw space here would split the key and make InfluxDB reject the
+        // WHOLE batch (up to MAX_BATCH points) with a 400 — the newline
+        // replacement must be escaped like any other space.
+        let p = Point::new("m", ts())
+            .tag("bot", "alpha\nv2")
+            .field_i64("n", 1);
+        let line = p.to_line();
+        assert_eq!(line, r"m,bot=alpha\ v2 n=1i 1704117600");
+        assert!(!line.contains('\n'), "no raw newline: {line:?}");
+        // The tag section (between the measurement and the first unescaped
+        // space) must contain no UNESCAPED space, or the line is malformed.
+        let tags = line.split(" n=1i").next().unwrap();
+        let mut prev = '\0';
+        for c in tags.chars() {
+            assert!(c != ' ' || prev == '\\', "unescaped space in key: {line:?}");
+            prev = c;
+        }
     }
 
     #[test]
