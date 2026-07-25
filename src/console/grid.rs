@@ -456,6 +456,21 @@ impl Grid {
         }
     }
 
+    /// Whether a chrome label means the grid is being CONFIGURED — edit mode
+    /// itself, or one of its rule prompts.
+    ///
+    /// A prompt reports its own label (`filter?`) rather than `edit`, because
+    /// the title has to say what is being typed. Consumers that ask "is this
+    /// widget being edited" must not compare against `"edit"` alone: the config
+    /// editor did, so opening a rule prompt made it vanish and the operator
+    /// typed the rule blind, with the buffer rendered nowhere.
+    ///
+    /// Colocated with [`mode_str`](Self::mode_str), which produces these
+    /// labels, so a new prompt kind cannot be added to one without the other.
+    pub fn chrome_means_editing(label: Option<&str>) -> bool {
+        matches!(label, Some(l) if l == "edit" || l.ends_with('?'))
+    }
+
     pub fn mode_str(&self) -> &'static str {
         if let Some((kind, _)) = &self.prompt {
             kind.label()

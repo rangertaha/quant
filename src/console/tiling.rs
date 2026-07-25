@@ -1080,7 +1080,7 @@ impl App {
             .focused_leaf()
             .map(Tile::id)
             .and_then(|id| self.store.get(&id))
-            .is_some_and(|w| w.mode() == Some("edit"))
+            .is_some_and(|w| super::grid::Grid::chrome_means_editing(w.mode()))
     }
 
     fn modal_open(&self) -> bool {
@@ -2091,7 +2091,7 @@ impl App {
                 _ => String::new(),
             };
             if let Some(w) = self.store.get(&id) {
-                if w.mode() == Some("edit") {
+                if super::grid::Grid::chrome_means_editing(w.mode()) {
                     if let Some(cfg) = w.config_json() {
                         // The LEAF's persisted config carries `type` and
                         // `script`; the grid's live config carries the rules it
@@ -3683,6 +3683,37 @@ mod tests {
         app.handle_key(key(KeyCode::Esc, false));
         assert!(app.find.is_none(), "esc closes");
         assert_eq!(app.tree.focused_leaf().map(Tile::id), before, "no action");
+    }
+
+    #[test]
+    fn the_config_editor_stays_open_while_a_rule_prompt_is_typed() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        let open = frame(&mut app, 90, 26);
+        assert!(open.contains("config"), "editor opens: {open}");
+
+        // `f` starts a filter prompt. The grid reports "filter?" rather than
+        // "edit" so the title can say what is being typed — the editor used to
+        // disappear here, leaving the operator typing a rule blind.
+        app.handle_key(key(KeyCode::Char('f'), false));
+        let prompting = frame(&mut app, 90, 26);
+        assert!(
+            prompting.contains("config"),
+            "the editor stays open while the rule is typed: {prompting}"
+        );
+
+        // Esc ends the prompt, still in edit mode, still open.
+        app.handle_key(key(KeyCode::Esc, false));
+        let after = frame(&mut app, 90, 26);
+        assert!(after.contains("config"), "{after}");
     }
 
     #[test]
