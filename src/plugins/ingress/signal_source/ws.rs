@@ -202,9 +202,7 @@ async fn connect_and_stream(
     tx: &mpsc::Sender<SignalValue>,
     connected_at: &mut Option<tokio::time::Instant>,
 ) -> Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(&source.url)
-        .await
-        .map_err(|e| Error::VenueUnavailable(format!("ws connect: {e}")))?;
+    let mut ws = crate::net::ws_connect(source.url.as_str(), "signal_ws").await?;
 
     if let Some(frame) = &source.subscribe {
         ws.send(Message::Text(frame.clone().into()))
@@ -496,7 +494,10 @@ mod tests {
         let mut connected_at = None;
         match connect_and_stream(&src, &tx, &mut connected_at).await {
             Err(Error::VenueUnavailable(msg)) => {
-                assert!(msg.contains("ws connect"), "names the connect stage: {msg}")
+                assert!(
+                    msg.contains("websocket connect"),
+                    "names the connect stage: {msg}"
+                )
             }
             other => panic!("expected a connect failure, got {other:?}"),
         }

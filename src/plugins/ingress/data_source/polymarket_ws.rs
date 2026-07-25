@@ -195,9 +195,7 @@ where
     // Resolve the token up front so a malformed symbol fails before connecting.
     let token = token_id(symbol)?;
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(|e| Error::VenueUnavailable(format!("polymarket connect: {e}")))?;
+    let mut ws = crate::net::ws_connect(url, "polymarket").await?;
 
     ws.send(Message::Text(subscribe_frame(token).to_string().into()))
         .await

@@ -27,7 +27,6 @@
 //!   exchange convention of strings) and a millisecond window-start.
 
 use std::io::Read;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::DateTime;
@@ -55,11 +54,7 @@ impl Default for Massive {
 
 impl Massive {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("reqwest client builds with valid settings");
+        let http = crate::net::http_client(crate::net::Profile::Bulk);
         Massive {
             http,
             base: BASE.to_string(),

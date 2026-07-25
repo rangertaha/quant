@@ -43,9 +43,7 @@ async fn stream_trades_at(
     symbol: &Symbol,
     tx: mpsc::Sender<Tick>,
 ) -> Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(|e| Error::VenueUnavailable(format!("websocket connect: {e}")))?;
+    let mut ws = crate::net::ws_connect(url, "massive").await?;
 
     let auth = json!({ "action": "auth", "params": key });
     ws.send(Message::Text(auth.to_string().into()))

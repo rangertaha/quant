@@ -83,11 +83,7 @@ impl NewsSource {
     pub fn new(feeds: impl IntoIterator<Item = String>) -> Self {
         NewsSource {
             feeds: feeds.into_iter().filter(|u| !u.trim().is_empty()).collect(),
-            http: reqwest::Client::builder()
-                .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .expect("reqwest client builds with valid settings"),
+            http: crate::net::http_client(crate::net::Profile::Egress),
         }
     }
 

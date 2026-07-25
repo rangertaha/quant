@@ -209,9 +209,7 @@ pub async fn stream_book(symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Resul
 /// The body of [`stream_book`] with the endpoint injected, so a test can point it
 /// at an in-process server. Production callers go through `stream_book`.
 async fn stream_book_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(|e| Error::VenueUnavailable(format!("kraken connect: {e}")))?;
+    let mut ws = crate::net::ws_connect(url, "kraken").await?;
 
     let subscribe = subscribe_frame(&to_ws_symbol(symbol));
     ws.send(Message::Text(subscribe.to_string().into()))

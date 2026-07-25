@@ -780,10 +780,7 @@ async fn status_cmd(url: Option<&str>) -> Result<()> {
     let base = ep.base;
     // Bounded: a hung/black-holing server must not leave the CLI hanging with
     // no way out (the TUI client learned this the hard way — see tui.rs).
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .unwrap_or_default();
+    let http = quant::net::http_client(quant::net::Profile::Control);
     let mut req = http.get(format!("{base}/account"));
     if let Some(t) = &ep.token {
         req = req.bearer_auth(t);

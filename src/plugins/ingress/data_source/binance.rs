@@ -19,8 +19,6 @@
 //!   JSON body, and a rate limit is 429 (a ban, 418) — status-code-driven, the
 //!   opposite of Kraken's HTTP-200 error envelope.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use rust_decimal::Decimal;
@@ -51,11 +49,7 @@ impl Default for Binance {
 
 impl Binance {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("reqwest client builds with valid settings");
+        let http = crate::net::http_client(crate::net::Profile::Venue);
         Binance {
             http,
             base: BASE.to_string(),

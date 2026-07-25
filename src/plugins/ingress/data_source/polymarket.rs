@@ -16,8 +16,6 @@
 //!
 //! See docs/planning/prediction-markets.md.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use rust_decimal::prelude::FromPrimitive;
@@ -64,14 +62,7 @@ impl Default for Polymarket {
 
 impl Polymarket {
     pub fn new(venue: Venue) -> Self {
-        let http = reqwest::Client::builder()
-            // A descriptive User-Agent and a timeout, matching the other HTTP
-            // adapters: venues reject anonymous clients and a hung connection
-            // must not stall the process.
-            .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("reqwest client builds with valid settings");
+        let http = crate::net::http_client(crate::net::Profile::Venue);
         Polymarket {
             http,
             base: BASE.to_string(),

@@ -41,9 +41,7 @@ pub async fn stream_trades(symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()
 /// The public entry passes the hardcoded [`WS_BASE`].
 async fn stream_trades_at(base: &str, symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()> {
     let url = format!("{base}/{}@trade", to_binance_symbol_lower(symbol));
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .map_err(|e| Error::VenueUnavailable(format!("websocket connect: {e}")))?;
+    let mut ws = crate::net::ws_connect(url.as_str(), "binance").await?;
 
     while let Some(msg) = ws.next().await {
         let msg = msg.map_err(|e| Error::VenueUnavailable(format!("stream: {e}")))?;
@@ -101,9 +99,7 @@ pub async fn stream_book(symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Resul
 /// host. The public entry passes the hardcoded [`WS_BASE`].
 async fn stream_book_at(base: &str, symbol: &Symbol, tx: mpsc::Sender<MarketData>) -> Result<()> {
     let url = format!("{base}/{}{DEPTH_STREAM}", to_binance_symbol_lower(symbol));
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .map_err(|e| Error::VenueUnavailable(format!("websocket connect: {e}")))?;
+    let mut ws = crate::net::ws_connect(url.as_str(), "binance").await?;
 
     while let Some(msg) = ws.next().await {
         let msg = msg.map_err(|e| Error::VenueUnavailable(format!("stream: {e}")))?;

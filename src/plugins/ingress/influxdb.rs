@@ -70,11 +70,7 @@ impl InfluxDbIngress {
     /// `base` is the server root (e.g. `http://localhost:8086`); `token` is the
     /// v2 API read token, read by name from the environment by the caller.
     pub fn new(base: impl Into<String>, org: impl Into<String>, token: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("reqwest client builds with valid settings");
+        let http = crate::net::http_client(crate::net::Profile::Bulk);
         InfluxDbIngress {
             base: base.into(),
             org: org.into(),

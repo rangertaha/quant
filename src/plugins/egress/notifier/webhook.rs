@@ -36,13 +36,7 @@ impl WebhookNotifier {
     /// `threshold` is the lowest severity worth a POST. A phone-style webhook
     /// passes `Severity::Critical`; a firehose channel passes `Severity::Info`.
     pub fn new(name: impl Into<String>, url: impl Into<String>, threshold: Severity) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-            // A short timeout: a slow endpoint must not tie up the drain worker
-            // for long, and a dropped alert beats a wedged queue.
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .expect("reqwest client builds with valid settings");
+        let http = crate::net::http_client(crate::net::Profile::Control);
         WebhookNotifier {
             name: name.into(),
             url: url.into(),

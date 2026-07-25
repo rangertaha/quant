@@ -27,9 +27,7 @@ pub async fn stream_trades(symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()
 /// [`stream_trades`] against an explicit URL — the seam a test points at an
 /// in-process server. The public entry passes the hardcoded [`WS_URL`].
 async fn stream_trades_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<Tick>) -> Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(|e| Error::VenueUnavailable(format!("websocket connect: {e}")))?;
+    let mut ws = crate::net::ws_connect(url, "coinbase").await?;
 
     let subscribe = serde_json::json!({
         "type": "subscribe",
@@ -66,9 +64,7 @@ pub async fn stream_quotes(symbol: &Symbol, tx: mpsc::Sender<Quote>) -> Result<(
 /// [`stream_quotes`] against an explicit URL — the seam a test points at an
 /// in-process server. The public entry passes the hardcoded [`WS_URL`].
 async fn stream_quotes_at(url: &str, symbol: &Symbol, tx: mpsc::Sender<Quote>) -> Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(|e| Error::VenueUnavailable(format!("websocket connect: {e}")))?;
+    let mut ws = crate::net::ws_connect(url, "coinbase").await?;
 
     let subscribe = serde_json::json!({
         "type": "subscribe",

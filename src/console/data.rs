@@ -44,10 +44,7 @@ impl Client {
     pub(crate) fn resolve(url_flag: Option<&str>) -> Self {
         let ep = quant::paths::resolve_client(url_flag);
         Client {
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .expect("reqwest client builds with valid settings"),
+            http: quant::net::http_client(quant::net::Profile::Control),
             base: ep.base,
             token: ep.token,
         }

@@ -197,25 +197,6 @@ impl KalshiBook {
     }
 }
 
-/// Classify a failed WS upgrade: a rejected signed handshake (401/403 — a
-/// revoked/expired/mistyped key) is a named, non-retryable `VENUE.AUTH_FAILED`,
-/// distinct from every other failure (DNS, TCP, TLS, a non-auth HTTP status),
-/// which stays the retryable `VenueUnavailable` a transient network blip is.
-/// Before this, EVERY handshake failure folded into `VenueUnavailable` — the
-/// resilient driver would retry a bad key forever with no named error, the
-/// exact silent-forever-reconnect the Massive feed was already fixed for.
-fn connect_error(e: tokio_tungstenite::tungstenite::Error) -> Error {
-    if let tokio_tungstenite::tungstenite::Error::Http(resp) = &e {
-        let status = resp.status();
-        if status == 401 || status == 403 {
-            return Error::Other(anyhow::anyhow!(
-                "VENUE.AUTH_FAILED: Kalshi rejected the signed handshake ({status})"
-            ));
-        }
-    }
-    Error::VenueUnavailable(format!("kalshi connect: {e}"))
-}
-
 /// Stream one Kalshi market's live order book over `tx`.
 ///
 /// Connects with the signed auth headers (`creds`), subscribes the
@@ -260,9 +241,7 @@ async fn stream_book_at(
         }
     }
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(connect_error)?;
+    let mut ws = crate::net::ws_connect(request, "kalshi").await?;
 
     let subscribe = serde_json::json!({
         "id": 1,

@@ -84,11 +84,7 @@ impl HttpSignalSource {
             )));
         }
 
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-            .timeout(StdDuration::from_secs(15))
-            .build()
-            .expect("reqwest client builds with valid settings");
+        let http = crate::net::http_client(crate::net::Profile::Egress);
 
         Ok(HttpSignalSource {
             spec,

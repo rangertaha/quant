@@ -51,10 +51,7 @@ impl Client {
     fn resolve(url_flag: Option<&str>) -> Self {
         let ep = quant::paths::resolve_client(url_flag);
         Client {
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .expect("reqwest client builds with valid settings"),
+            http: quant::net::http_client(quant::net::Profile::Control),
             base: ep.base,
             token: ep.token,
         }
@@ -388,7 +385,7 @@ pub async fn login(username: &str, url: Option<&str>) -> Result<()> {
     // Discover the endpoint like every other client (flag → QUANT_SERVER →
     // session → default). Login itself is public, so only the base is needed.
     let base = quant::paths::resolve_client(url).base;
-    let resp = reqwest::Client::new()
+    let resp = quant::net::http_client(quant::net::Profile::Control)
         .post(format!("{base}/login"))
         .json(&serde_json::json!({ "username": username, "secret": secret }))
         .send()

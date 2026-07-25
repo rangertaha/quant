@@ -110,11 +110,7 @@ pub struct PolymarketBroker {
 impl PolymarketBroker {
     pub fn new(venue: Venue) -> Self {
         PolymarketBroker {
-            http: reqwest::Client::builder()
-                .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .expect("client builds"),
+            http: crate::net::http_client(crate::net::Profile::Egress),
             base: BASE.to_string(),
             venue,
             credentials: None,

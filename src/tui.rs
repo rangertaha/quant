@@ -87,10 +87,7 @@ impl Client {
             // `.await` that never returns leaves no in-app way to quit. 5s is
             // well short of a poll cycle's patience yet generous for a local
             // control-plane call.
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .expect("reqwest client builds with valid settings"),
+            http: quant::net::http_client(quant::net::Profile::Ui),
             base: ep.base,
             token: ep.token,
         }

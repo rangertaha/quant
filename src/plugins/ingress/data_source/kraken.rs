@@ -15,8 +15,6 @@
 //! - **Row order is OHLC, not the Coinbase LHOC.** `[time, open, high, low,
 //!   close, vwap, volume, count]`. Getting it wrong is silent.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use rust_decimal::Decimal;
@@ -42,11 +40,7 @@ impl Default for Kraken {
 
 impl Kraken {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("reqwest client builds with valid settings");
+        let http = crate::net::http_client(crate::net::Profile::Venue);
         Kraken {
             http,
             base: BASE.to_string(),

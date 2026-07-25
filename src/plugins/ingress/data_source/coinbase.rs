@@ -5,8 +5,6 @@
 //! dependency rule from docs/architecture/index.md, and it is what allows a second
 //! venue to be added without touching anything upstream.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use rust_decimal::prelude::FromPrimitive;
@@ -35,13 +33,7 @@ impl Default for Coinbase {
 
 impl Coinbase {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            // Exchanges reject requests without a descriptive User-Agent, and a
-            // timeout stops a hung connection stalling the process.
-            .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("reqwest client builds with valid settings");
+        let http = crate::net::http_client(crate::net::Profile::Venue);
         Coinbase {
             http,
             base: BASE.to_string(),

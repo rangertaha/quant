@@ -91,11 +91,7 @@ pub struct CoinbaseBroker {
 impl CoinbaseBroker {
     pub fn new() -> Self {
         CoinbaseBroker {
-            http: reqwest::Client::builder()
-                .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .expect("client builds"),
+            http: crate::net::http_client(crate::net::Profile::Egress),
             base: BASE.to_string(),
             credentials: None,
             gates: ArmingGates::default(),

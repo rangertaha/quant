@@ -10,6 +10,7 @@ pub mod core;
 pub mod data;
 pub mod dataflow;
 pub mod engine;
+pub mod net;
 pub mod observability;
 pub mod paths;
 pub mod plugins;

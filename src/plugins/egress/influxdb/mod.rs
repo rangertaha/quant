@@ -227,13 +227,7 @@ impl InfluxDbEgress {
         bucket: impl Into<String>,
         token: impl Into<String>,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("quant/", env!("CARGO_PKG_VERSION")))
-            // A short timeout: a slow InfluxDB must not tie up the drain worker,
-            // and a dropped batch beats a wedged queue.
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .expect("reqwest client builds with valid settings");
+        let http = crate::net::http_client(crate::net::Profile::Control);
         InfluxDbEgress {
             base: base.into(),
             org: org.into(),
