@@ -160,6 +160,11 @@ pub struct NodeStats {
     pub events_in: u64,
     /// Events this node emitted.
     pub events_out: u64,
+    /// Events this node PANICKED on. Quarantined by `run`: the event is
+    /// skipped and the graph continues, so a compiled node's bug degrades one
+    /// pipeline instead of stopping every pipeline. Non-zero means the node's
+    /// internal state may be inconsistent — treat it as needing a restart.
+    pub panics: u64,
 }
 
 /// A validated, runnable dataflow graph.
@@ -218,7 +223,31 @@ impl Graph {
             let batch: Vec<Event> = queues[i].drain(..).collect();
             for ev in &batch {
                 let mut out = Vec::new();
-                self.nodes[i].handle(ev, &mut out);
+                // QUARANTINE: a compiled node's `handle` returns no Result and
+                // is not sandboxed, so a panic would otherwise unwind out of
+                // `run` and take the whole round (and the runtime task) with it
+                // — one bad node stopping every other pipeline. Catch it, drop
+                // just this event, and keep the DAG running, mirroring what a
+                // scripted node already does with a script error.
+                //
+                // Deterministic: the same input panics the same way, so a
+                // replay skips the same event. State inside the panicking node
+                // may be inconsistent afterwards, which is why the panic is
+                // counted and logged loudly rather than silently swallowed.
+                let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.nodes[i].handle(ev, &mut out);
+                }));
+                if handled.is_err() {
+                    tracing::error!(
+                        node = %self.ids[i],
+                        event_type = %ev.measurement,
+                        "NODE.PANIC: node panicked handling an event — event skipped, \
+                         graph continues (node state may be inconsistent)"
+                    );
+                    crate::observability::node_panic(&self.ids[i]);
+                    self.stats[i].panics += 1;
+                    continue;
+                }
                 // The collar: every node is instrumented by the kernel, not by
                 // itself — counts only, so the EventLog stays deterministic.
                 self.stats[i].events_in += 1;
@@ -329,6 +358,77 @@ mod tests {
                 out.push(Event::new(self.out.clone(), ev.ts + k).field("n", Value::Int(k)));
             }
         }
+    }
+
+    /// A node that panics on every event it sees — a buggy COMPILED plugin
+    /// (a script cannot do this; its errors are caught by the Rhai host).
+    struct Exploding {
+        in_m: String,
+        out_m: String,
+    }
+    impl Node for Exploding {
+        fn ports(&self) -> Ports {
+            Ports::new(&[&self.in_m], &[&self.out_m])
+        }
+        fn handle(&mut self, _ev: &Event, _out: &mut Vec<Event>) {
+            panic!("boom");
+        }
+    }
+
+    /// A panicking node must be QUARANTINED: its event is skipped and it is
+    /// counted, while every OTHER pipeline in the graph still completes. Before
+    /// the quarantine the panic unwound out of `run` and took the whole round
+    /// (and the runtime task) with it — one bad node stopping everything.
+    #[test]
+    fn a_panicking_node_is_quarantined_and_the_graph_completes() {
+        // Two independent pipelines from one source: one explodes, one works.
+        let mut g = GraphBuilder::new()
+            .node(
+                "src",
+                Source {
+                    out: "tick".into(),
+                    count: 2,
+                },
+            )
+            .node(
+                "boom",
+                Exploding {
+                    in_m: "tick".into(),
+                    out_m: "dead".into(),
+                },
+            )
+            .node(
+                "ok",
+                Scale {
+                    in_m: "tick".into(),
+                    out_m: "scaled".into(),
+                },
+            )
+            .edge("src", "boom")
+            .edge("src", "ok")
+            .build()
+            .expect("wires up");
+
+        // The panic hook would print two backtraces; silence it for the test.
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let log = g.run(vec![Event::new("pulse", 1)]);
+        std::panic::set_hook(prev);
+
+        // The healthy pipeline produced its events...
+        let scaled: Vec<i64> = log
+            .iter()
+            .filter(|e| e.measurement == "scaled")
+            .filter_map(|e| e.get_int("n"))
+            .collect();
+        assert_eq!(scaled, vec![0, 10], "the healthy pipeline still completed");
+        // ...the exploding one produced none...
+        assert!(!log.iter().any(|e| e.measurement == "dead"));
+        // ...and the panics were counted, not swallowed.
+        let stats = g.stats();
+        let boom = stats.iter().find(|(id, _)| *id == "boom").unwrap().1;
+        assert_eq!(boom.panics, 2, "one panic per event, both quarantined");
+        assert_eq!(boom.events_out, 0);
     }
 
     /// A function operator: maps `in_m` → `out_m`, scaling field `n` by 10.

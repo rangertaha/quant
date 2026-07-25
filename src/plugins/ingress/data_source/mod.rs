@@ -4,6 +4,7 @@ pub mod binance;
 pub mod binance_ws;
 pub mod coinbase;
 pub mod coinbase_ws;
+pub mod generator;
 pub mod kalshi;
 pub mod kalshi_auth;
 pub mod kalshi_ws;

@@ -383,6 +383,16 @@ where
 /// "the network is fine" and "something is wrong upstream".
 pub const SLOW_CALL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Count one node panic quarantined by the graph. Unlike the throughput
+/// counters this is NOT gated on DEBUG: a panicking node is an error every
+/// operator must see, whatever the log level.
+#[inline]
+pub fn node_panic(node: &str) {
+    if is_enabled() {
+        metrics::counter!("quant.node.panics", "node" => node.to_string()).increment(1);
+    }
+}
+
 /// Count events flowing THROUGH one dataflow node: one in, `emitted` out,
 /// labelled by node id and the Type consumed.
 ///
