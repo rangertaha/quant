@@ -35,7 +35,8 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 
 use crate::core::{Bar, Error, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue};
-use crate::plugins::ingress::data_source::source::DataSource;
+use crate::plugins::sdk::managed::{CandleSource, SourceMeta};
+use crate::plugins::sdk::Context;
 
 const BASE: &str = "https://api.polygon.io";
 const MAX_LIMIT: usize = 50_000;
@@ -138,25 +139,29 @@ impl Massive {
 }
 
 #[async_trait]
-impl DataSource for Massive {
-    fn venue(&self) -> Venue {
-        Venue::Massive
+impl CandleSource for Massive {
+    fn meta(&self) -> SourceMeta {
+        SourceMeta {
+            venue: Venue::Massive,
+            name: "massive",
+            timeframes: &[
+                Timeframe::M1,
+                Timeframe::M5,
+                Timeframe::M15,
+                Timeframe::H1,
+                Timeframe::H6,
+                Timeframe::D1,
+            ],
+        }
     }
 
-    fn supported_timeframes(&self) -> &'static [Timeframe] {
-        &[
-            Timeframe::M1,
-            Timeframe::M5,
-            Timeframe::M15,
-            Timeframe::H1,
-            Timeframe::H6,
-            Timeframe::D1,
-        ]
-    }
-
-    async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>> {
-        self.ensure_supported(tf)?;
-
+    async fn fetch(
+        &self,
+        _cx: &Context,
+        symbol: &Symbol,
+        tf: Timeframe,
+        range: TimeRange,
+    ) -> Result<Vec<Bar>> {
         let end_ms = range.end.timestamp_millis();
         let mut cursor = tf.bucket_start(range.start).timestamp_millis();
         let step = tf_millis(tf);
@@ -183,10 +188,8 @@ impl DataSource for Massive {
             cursor = next;
         }
 
-        // The whole boundary contract in one call: malformed dropped,
-        // oldest-first, deduped, clamped. Hand-rolling it here is how the
-        // malformed filter came to be missing.
-        Ok(crate::plugins::sdk::finalize_bars(out, range))
+        // Raw rows: the wrapper sorts, dedupes, clamps, drops malformed.
+        Ok(out)
     }
 }
 
@@ -316,6 +319,28 @@ fn parse_aggregates(body: &Value, symbol: &Symbol, tf: Timeframe) -> Vec<Bar> {
 
 #[cfg(test)]
 mod tests {
+    // The wrapper implements the port; the trait must be in scope to call it.
+    use crate::plugins::ingress::data_source::source::DataSource;
+
+    /// Build the adapter EXACTLY as production does — wrapped by the SDK — so
+    /// these tests exercise the real retry/contract/instrumentation path.
+    fn massive_at(uri: String) -> crate::plugins::sdk::managed::Managed<Massive> {
+        // Massive requires an API key; supply a test one (the real `new()`
+        // reads it from the environment, which tests must not depend on).
+        let inner = Massive {
+            http: crate::net::http_client(crate::net::Profile::Venue),
+            base: uri,
+            key: Some("test-key".into()),
+        };
+        crate::plugins::sdk::managed::Managed::new(inner, crate::net::Profile::Venue).with_retry(
+            crate::plugins::sdk::managed::Retry {
+                attempts: 0,
+                base: std::time::Duration::from_millis(1),
+                max: std::time::Duration::from_millis(1),
+            },
+        )
+    }
+
     use super::*;
     use flate2::{write::GzEncoder, Compression};
     use rust_decimal_macros::dec;
@@ -338,7 +363,7 @@ mod tests {
 
     #[test]
     fn every_timeframe_has_a_span_and_a_stride() {
-        for &tf in Massive::new().supported_timeframes() {
+        for &tf in Massive::new().meta().timeframes {
             let (m, s) = aggregate_span(tf);
             assert!(m >= 1 && !s.is_empty());
             assert!(tf_millis(tf) > 0);
@@ -452,16 +477,6 @@ mod tests {
             Utc.timestamp_opt(to, 0).unwrap(),
         )
         .unwrap()
-    }
-
-    /// A Massive struct pointed at a mock server, with a key so the request path
-    /// (which requires one) can be exercised.
-    fn massive_at(uri: String) -> Massive {
-        Massive {
-            http: reqwest::Client::new(),
-            base: uri,
-            key: Some("test-key".into()),
-        }
     }
 
     /// The documented aggregates body is `{"results":[{"t":ms,"o","h","l","c",
@@ -626,11 +641,14 @@ mod tests {
     /// before any network call is made.
     #[tokio::test]
     async fn candles_without_a_key_fails_named_before_any_request() {
-        let m = Massive {
-            http: reqwest::Client::new(),
-            base: "http://127.0.0.1:0".into(),
-            key: None,
-        };
+        let m = crate::plugins::sdk::managed::Managed::new(
+            Massive {
+                http: reqwest::Client::new(),
+                base: "http://127.0.0.1:0".into(),
+                key: None,
+            },
+            crate::net::Profile::Venue,
+        );
         let t0 = 1_704_067_200;
         let err = m
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))

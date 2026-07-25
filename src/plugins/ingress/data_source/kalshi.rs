@@ -26,6 +26,15 @@ impl Kalshi {
 }
 
 #[async_trait]
+/// Deliberately NOT wrapped in [`Managed`](crate::plugins::sdk::managed::Managed),
+/// unlike every other adapter.
+///
+/// The wrapper's value is in what it does *around* a candle fetch — retry, the
+/// bar contract, malformed-row reporting — and Kalshi has no candle fetch to
+/// wrap. Worse, the wrapper's `ensure_supported` would reject first against an
+/// empty timeframe menu, replacing the explanatory error below ("use the L1/L2
+/// book feed") with a generic "venue does not offer timeframe". Wrapping it
+/// would cost information and buy nothing.
 impl DataSource for Kalshi {
     fn venue(&self) -> Venue {
         Venue::Kalshi

@@ -27,7 +27,8 @@ use serde_json::Value;
 use crate::core::{
     Bar, Error, MarketDataLevel, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue,
 };
-use crate::plugins::ingress::data_source::source::DataSource;
+use crate::plugins::sdk::managed::{CandleSource, SourceMeta};
+use crate::plugins::sdk::Context;
 
 // Binance's public **market-data** host, not the trading API. It serves klines
 // keyless and — unlike `api.binance.com`, which answers 451 from restricted
@@ -112,33 +113,35 @@ impl Binance {
 }
 
 #[async_trait]
-impl DataSource for Binance {
-    fn venue(&self) -> Venue {
-        Venue::Binance
+impl CandleSource for Binance {
+    /// Binance offers a 6-hour candle (Coinbase does, Kraken does not).
+    fn meta(&self) -> SourceMeta {
+        SourceMeta {
+            venue: Venue::Binance,
+            name: "binance",
+            timeframes: &[
+                Timeframe::M1,
+                Timeframe::M5,
+                Timeframe::M15,
+                Timeframe::H1,
+                Timeframe::H6,
+                Timeframe::D1,
+            ],
+        }
     }
 
-    /// Binance offers a 6-hour candle (Coinbase does, Kraken does not) — one more
-    /// reason the menu is a per-venue method and not a shared constant.
-    fn supported_timeframes(&self) -> &'static [Timeframe] {
-        &[
-            Timeframe::M1,
-            Timeframe::M5,
-            Timeframe::M15,
-            Timeframe::H1,
-            Timeframe::H6,
-            Timeframe::D1,
-        ]
-    }
-
-    /// Binance streams a keyless L2 book — the `@depth20@100ms` partial-book depth
-    /// feed wired in [`super::binance_ws::stream_book`].
-    fn supported_levels(&self) -> &'static [MarketDataLevel] {
+    /// Binance streams a keyless L2 book (`@depth20@100ms`).
+    fn levels(&self) -> &'static [MarketDataLevel] {
         &[MarketDataLevel::L2]
     }
 
-    async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>> {
-        self.ensure_supported(tf)?;
-
+    async fn fetch(
+        &self,
+        _cx: &Context,
+        symbol: &Symbol,
+        tf: Timeframe,
+        range: TimeRange,
+    ) -> Result<Vec<Bar>> {
         let end_ms = range.end.timestamp_millis();
         let mut cursor = tf.bucket_start(range.start).timestamp_millis();
         let step = tf_millis(tf);
@@ -169,10 +172,8 @@ impl DataSource for Binance {
             cursor = next;
         }
 
-        // The whole boundary contract in one call: malformed dropped,
-        // oldest-first, deduped, clamped. Hand-rolling it here is how the
-        // malformed filter came to be missing.
-        Ok(crate::plugins::sdk::finalize_bars(out, range))
+        // Raw rows: the wrapper sorts, dedupes, clamps, drops malformed.
+        Ok(out)
     }
 }
 
@@ -257,6 +258,23 @@ fn parse_klines(body: &Value, symbol: &Symbol, tf: Timeframe) -> Vec<Bar> {
 
 #[cfg(test)]
 mod tests {
+    // The wrapper implements the port; the trait must be in scope to call it.
+    use crate::plugins::ingress::data_source::source::DataSource;
+
+    /// Build the adapter EXACTLY as production does — wrapped by the SDK — so
+    /// these tests exercise the real retry/contract/instrumentation path.
+    fn binance_at(uri: String) -> crate::plugins::sdk::managed::Managed<Binance> {
+        crate::plugins::sdk::managed::Managed::new(
+            Binance::new().with_base(uri),
+            crate::net::Profile::Venue,
+        )
+        .with_retry(crate::plugins::sdk::managed::Retry {
+            attempts: 0,
+            base: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(1),
+        })
+    }
+
     use super::*;
     use rust_decimal_macros::dec;
 
@@ -279,7 +297,7 @@ mod tests {
 
     #[test]
     fn intervals_and_millis_cover_every_supported_timeframe() {
-        for &tf in Binance::new().supported_timeframes() {
+        for &tf in Binance::new().meta().timeframes {
             assert!(!binance_interval(tf).is_empty());
             assert!(tf_millis(tf) > 0);
         }
@@ -329,8 +347,10 @@ mod tests {
     /// them all — the guard exists for venues with a narrower menu (Kraken).
     #[test]
     fn ensure_supported_accepts_every_offered_timeframe() {
-        let b = Binance::new();
-        for &tf in b.supported_timeframes() {
+        // The guard now lives in the wrapper (that is the point): assert it
+        // through the same path production uses.
+        let b = binance_at("http://127.0.0.1:1".into());
+        for &tf in Binance::new().meta().timeframes {
             assert!(b.ensure_supported(tf).is_ok());
         }
     }
@@ -389,7 +409,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let b = Binance::new().with_base(server.uri());
+        let b = binance_at(server.uri());
         let t0 = t0_ms / 1000;
         let step = step_ms / 1000;
         let r = range(t0, t0 + 3 * step);
@@ -421,7 +441,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let b = Binance::new().with_base(server.uri());
+        let b = binance_at(server.uri());
         let t0 = t0_ms / 1000;
         let step = step_ms / 1000;
         let bars = b
@@ -471,7 +491,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let b = Binance::new().with_base(server.uri());
+        let b = binance_at(server.uri());
         let t0 = t0_ms / 1000;
         let step = step_ms / 1000;
         let end = t0 + (MAX_LIMIT as i64 + 2) * step;
@@ -497,7 +517,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
             .mount(&server)
             .await;
-        let b = Binance::new().with_base(server.uri());
+        let b = binance_at(server.uri());
         let t0 = 1_704_067_200;
         let bars = b
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
@@ -514,7 +534,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(429))
             .mount(&server)
             .await;
-        let b = Binance::new().with_base(server.uri());
+        let b = binance_at(server.uri());
         let t0 = 1_704_067_200;
         let err = b
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
@@ -532,7 +552,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(418))
             .mount(&server)
             .await;
-        let b = Binance::new().with_base(server.uri());
+        let b = binance_at(server.uri());
         let t0 = 1_704_067_200;
         let err = b
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
@@ -553,7 +573,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let b = Binance::new().with_base(server.uri());
+        let b = binance_at(server.uri());
         let t0 = 1_704_067_200;
         let err = b
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
@@ -577,7 +597,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("this is not json"))
             .mount(&server)
             .await;
-        let b = Binance::new().with_base(server.uri());
+        let b = binance_at(server.uri());
         let t0 = 1_704_067_200;
         assert!(b
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))

@@ -25,7 +25,8 @@ use serde::Deserialize;
 use crate::core::{
     Bar, Error, MarketDataLevel, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue,
 };
-use crate::plugins::ingress::data_source::source::DataSource;
+use crate::plugins::sdk::managed::{CandleSource, SourceMeta};
+use crate::plugins::sdk::Context;
 
 const BASE: &str = "https://clob.polymarket.com";
 
@@ -78,20 +79,21 @@ impl Polymarket {
 }
 
 #[async_trait]
-impl DataSource for Polymarket {
-    fn venue(&self) -> Venue {
-        self.venue
-    }
-
+impl CandleSource for Polymarket {
     /// Polymarket's `fidelity` is a bucket size in minutes, so only whole-minute
     /// timeframes are offered — minute, hour, and day.
-    fn supported_timeframes(&self) -> &'static [Timeframe] {
-        &[Timeframe::M1, Timeframe::H1, Timeframe::D1]
+    fn meta(&self) -> SourceMeta {
+        SourceMeta {
+            // Dynamic: one adapter serves both the US and International entities.
+            venue: self.venue,
+            name: "polymarket",
+            timeframes: &[Timeframe::M1, Timeframe::H1, Timeframe::D1],
+        }
     }
 
     /// L1 + L2: the public CLOB market websocket streams a live order book (see
     /// [`super::polymarket_ws`]), from which top-of-book (L1) collapses.
-    fn supported_levels(&self) -> &'static [MarketDataLevel] {
+    fn levels(&self) -> &'static [MarketDataLevel] {
         &[MarketDataLevel::L1, MarketDataLevel::L2]
     }
 
@@ -102,8 +104,13 @@ impl DataSource for Polymarket {
     /// each `{t,p}` becomes a degenerate single-price bar. The result is sorted
     /// oldest-first, de-duplicated by `ts_open`, clamped to `range`, and stripped
     /// of malformed bars — the same post-conditions every adapter honours.
-    async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>> {
-        self.ensure_supported(tf)?;
+    async fn fetch(
+        &self,
+        _cx: &Context,
+        symbol: &Symbol,
+        tf: Timeframe,
+        range: TimeRange,
+    ) -> Result<Vec<Bar>> {
         let token = token_id(symbol)?;
 
         let url = format!(
@@ -203,6 +210,22 @@ fn point_to_bar(venue: Venue, symbol: &Symbol, tf: Timeframe, pt: &HistPoint) ->
 
 #[cfg(test)]
 mod tests {
+    // The wrapper implements the port; the trait must be in scope to call it.
+    use crate::plugins::ingress::data_source::source::DataSource;
+
+    /// Build the adapter EXACTLY as production does — wrapped by the SDK.
+    fn polymarket_at(uri: String) -> crate::plugins::sdk::managed::Managed<Polymarket> {
+        crate::plugins::sdk::managed::Managed::new(
+            Polymarket::new(Venue::PolymarketUs).with_base(uri),
+            crate::net::Profile::Venue,
+        )
+        .with_retry(crate::plugins::sdk::managed::Retry {
+            attempts: 0,
+            base: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(1),
+        })
+    }
+
     use super::*;
 
     /// A realistic long-decimal Polymarket token_id.
@@ -320,7 +343,8 @@ mod tests {
 
     #[tokio::test]
     async fn candles_reject_an_unsupported_timeframe() {
-        let pm = Polymarket::new(Venue::PolymarketUs);
+        // The guard lives in the wrapper now — assert it through the same path.
+        let pm = polymarket_at("http://127.0.0.1:1".into());
         // M5 is not in the minute/hour/day menu.
         let err = pm
             .candles(
@@ -364,7 +388,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pm = Polymarket::new(Venue::PolymarketUs).with_base(server.uri());
+        let pm = polymarket_at(server.uri());
         let bars = pm
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 2 * step))
             .await
@@ -386,7 +410,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pm = Polymarket::new(Venue::PolymarketIntl).with_base(server.uri());
+        let pm = crate::plugins::sdk::managed::Managed::new(
+            Polymarket::new(Venue::PolymarketIntl).with_base(server.uri()),
+            crate::net::Profile::Venue,
+        );
         let t0 = 1_704_117_600;
         let err = pm
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3_600))
@@ -404,7 +431,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pm = Polymarket::new(Venue::PolymarketUs).with_base(server.uri());
+        let pm = polymarket_at(server.uri());
         let t0 = 1_704_117_600;
         let err = pm
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3_600))
@@ -429,7 +456,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pm = Polymarket::new(Venue::PolymarketUs).with_base(server.uri());
+        let pm = polymarket_at(server.uri());
         let t0 = 1_704_117_600;
         assert!(pm
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3_600))

@@ -90,16 +90,35 @@ pub trait DataSource: Send + Sync {
 /// rather than a fake adapter forced into the match.
 pub fn for_venue(venue: Venue) -> Result<Box<dyn DataSource>> {
     match venue {
-        Venue::Coinbase => Ok(Box::new(super::Coinbase::new())),
-        Venue::Kraken => Ok(Box::new(super::Kraken::new())),
-        Venue::Binance => Ok(Box::new(super::Binance::new())),
-        Venue::Massive => Ok(Box::new(super::Massive::new())),
+        Venue::Coinbase => Ok(Box::new(crate::plugins::sdk::managed::Managed::new(
+            super::Coinbase::new(),
+            crate::net::Profile::Venue,
+        ))),
+        // Wrapped: the SDK supplies retry/backoff, the bar contract, and
+        // instrumentation; the adapter only fetches raw rows.
+        Venue::Kraken => Ok(Box::new(crate::plugins::sdk::managed::Managed::new(
+            super::Kraken::new(),
+            crate::net::Profile::Venue,
+        ))),
+        Venue::Binance => Ok(Box::new(crate::plugins::sdk::managed::Managed::new(
+            super::Binance::new(),
+            crate::net::Profile::Venue,
+        ))),
+        Venue::Massive => Ok(Box::new(crate::plugins::sdk::managed::Managed::new(
+            super::Massive::new(),
+            crate::net::Profile::Venue,
+        ))),
         // Book-first: Kalshi serves L1/L2 via the websocket book feed, not
         // candles — `candles` on it returns a clear error.
         Venue::Kalshi => Ok(Box::new(super::Kalshi::new())),
         // Candle-serving: Polymarket's public CLOB exposes a probability price
         // series (`prices-history`); one adapter serves both entities.
-        Venue::PolymarketUs | Venue::PolymarketIntl => Ok(Box::new(super::Polymarket::new(venue))),
+        Venue::PolymarketUs | Venue::PolymarketIntl => {
+            Ok(Box::new(crate::plugins::sdk::managed::Managed::new(
+                super::Polymarket::new(venue),
+                crate::net::Profile::Venue,
+            )))
+        }
     }
 }
 

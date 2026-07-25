@@ -13,7 +13,8 @@ use rust_decimal::Decimal;
 use crate::core::{
     Bar, Error, MarketDataLevel, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue,
 };
-use crate::plugins::ingress::data_source::source::DataSource;
+use crate::plugins::sdk::managed::{CandleSource, SourceMeta};
+use crate::plugins::sdk::Context;
 
 const BASE: &str = "https://api.exchange.coinbase.com";
 
@@ -101,47 +102,44 @@ impl Coinbase {
 }
 
 #[async_trait]
-impl DataSource for Coinbase {
-    fn venue(&self) -> Venue {
-        Venue::Coinbase
-    }
-
+impl CandleSource for Coinbase {
     /// Coinbase offers the full menu, including a 6-hour candle Kraken lacks.
-    fn supported_timeframes(&self) -> &'static [Timeframe] {
-        &[
-            Timeframe::M1,
-            Timeframe::M5,
-            Timeframe::M15,
-            Timeframe::H1,
-            Timeframe::H6,
-            Timeframe::D1,
-        ]
+    fn meta(&self) -> SourceMeta {
+        SourceMeta {
+            venue: Venue::Coinbase,
+            name: "coinbase",
+            timeframes: &[
+                Timeframe::M1,
+                Timeframe::M5,
+                Timeframe::M15,
+                Timeframe::H1,
+                Timeframe::H6,
+                Timeframe::D1,
+            ],
+        }
     }
 
-    /// L1 quotes via the `ticker` channel are wired (`coinbase_ws::stream_quotes`).
-    /// L2 (`level2`) exists at the venue but is not streamed yet, so it is not
-    /// advertised until it is.
-    fn supported_levels(&self) -> &'static [MarketDataLevel] {
+    /// L1 quotes via the `ticker` channel are wired; L2 exists at the venue
+    /// but is not streamed yet, so it is not advertised until it is.
+    fn levels(&self) -> &'static [MarketDataLevel] {
         &[MarketDataLevel::L1]
     }
 
-    /// Fetch every bar in `range`, paginating as needed.
-    ///
-    /// Coinbase caps a response at 300 candles, so a multi-year backfill is
-    /// many requests. See [`candle_pages`] for the window arithmetic.
-    async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>> {
-        self.ensure_supported(tf)?;
-
+    async fn fetch(
+        &self,
+        _cx: &Context,
+        symbol: &Symbol,
+        tf: Timeframe,
+        range: TimeRange,
+    ) -> Result<Vec<Bar>> {
         let mut out: Vec<Bar> = Vec::new();
         for (start, end) in candle_pages(range, tf) {
             let mut chunk = self.fetch_window(symbol, tf, start, end).await?;
             out.append(&mut chunk);
         }
 
-        // The whole boundary contract in one call: malformed dropped,
-        // oldest-first, deduped, clamped. Hand-rolling it here is how the
-        // malformed filter came to be missing.
-        Ok(crate::plugins::sdk::finalize_bars(out, range))
+        // Raw rows: the wrapper sorts, dedupes, clamps, drops malformed.
+        Ok(out)
     }
 }
 
@@ -209,6 +207,23 @@ fn row_to_bar(symbol: &Symbol, tf: Timeframe, row: &[f64; 6]) -> Option<Bar> {
 
 #[cfg(test)]
 mod tests {
+    // The wrapper implements the port; the trait must be in scope to call it.
+    use crate::plugins::ingress::data_source::source::DataSource;
+
+    /// Build the adapter EXACTLY as production does — wrapped by the SDK — so
+    /// these tests exercise the real retry/contract/instrumentation path.
+    fn coinbase_at(uri: String) -> crate::plugins::sdk::managed::Managed<Coinbase> {
+        crate::plugins::sdk::managed::Managed::new(
+            Coinbase::new().with_base(uri),
+            crate::net::Profile::Venue,
+        )
+        .with_retry(crate::plugins::sdk::managed::Retry {
+            attempts: 0,
+            base: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(1),
+        })
+    }
+
     use super::*;
 
     fn sym() -> Symbol {
@@ -376,7 +391,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let cb = Coinbase::new().with_base(server.uri());
+        let cb = coinbase_at(server.uri());
         let bars = cb
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 2 * step))
             .await
@@ -398,7 +413,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let cb = Coinbase::new().with_base(server.uri());
+        let cb = coinbase_at(server.uri());
         let t0 = 1_704_117_600;
         let err = cb
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
@@ -416,7 +431,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let cb = Coinbase::new().with_base(server.uri());
+        let cb = coinbase_at(server.uri());
         let t0 = 1_704_117_600;
         let err = cb
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
@@ -441,7 +456,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let cb = Coinbase::new().with_base(server.uri());
+        let cb = coinbase_at(server.uri());
         let t0 = 1_704_117_600;
         assert!(cb
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))

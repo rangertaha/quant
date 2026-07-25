@@ -23,7 +23,8 @@ use serde_json::Value;
 use crate::core::{
     Bar, Error, MarketDataLevel, Price, Quantity, Result, Symbol, TimeRange, Timeframe, Venue,
 };
-use crate::plugins::ingress::data_source::source::DataSource;
+use crate::plugins::sdk::managed::{CandleSource, SourceMeta};
+use crate::plugins::sdk::Context;
 
 const BASE: &str = "https://api.kraken.com";
 
@@ -101,27 +102,27 @@ impl Kraken {
 }
 
 #[async_trait]
-impl DataSource for Kraken {
-    fn venue(&self) -> Venue {
-        Venue::Kraken
-    }
-
+impl CandleSource for Kraken {
     /// No `H6`: Kraken's next step above one hour is four hours, which the
     /// engine has no timeframe for. This is the concrete reason the menu is a
-    /// per-venue method and not a shared constant.
-    fn supported_timeframes(&self) -> &'static [Timeframe] {
-        &[
-            Timeframe::M1,
-            Timeframe::M5,
-            Timeframe::M15,
-            Timeframe::H1,
-            Timeframe::D1,
-        ]
+    /// per-venue declaration and not a shared constant.
+    fn meta(&self) -> SourceMeta {
+        SourceMeta {
+            venue: Venue::Kraken,
+            name: "kraken",
+            timeframes: &[
+                Timeframe::M1,
+                Timeframe::M5,
+                Timeframe::M15,
+                Timeframe::H1,
+                Timeframe::D1,
+            ],
+        }
     }
 
     /// L1 + L2 via the websocket book feed (`kraken_ws::stream_book`) — a full
     /// depth book serves both the top of book and the aggregated depth.
-    fn supported_levels(&self) -> &'static [MarketDataLevel] {
+    fn levels(&self) -> &'static [MarketDataLevel] {
         &[MarketDataLevel::L1, MarketDataLevel::L2]
     }
 
@@ -132,9 +133,13 @@ impl DataSource for Kraken {
     /// cursor for the next page. Pagination therefore advances by `last` and
     /// stops when the cursor fails to progress (the venue has no newer data) or
     /// crosses `range.end`.
-    async fn candles(&self, symbol: &Symbol, tf: Timeframe, range: TimeRange) -> Result<Vec<Bar>> {
-        self.ensure_supported(tf)?;
-
+    async fn fetch(
+        &self,
+        _cx: &Context,
+        symbol: &Symbol,
+        tf: Timeframe,
+        range: TimeRange,
+    ) -> Result<Vec<Bar>> {
         let mut out: Vec<Bar> = Vec::new();
         let mut since = tf.bucket_start(range.start).timestamp();
         let end = range.end.timestamp();
@@ -157,8 +162,8 @@ impl DataSource for Kraken {
             }
         }
 
-        // The whole boundary contract in one call (see plugins::sdk).
-        Ok(crate::plugins::sdk::finalize_bars(out, range))
+        // Raw rows: the wrapper sorts, dedupes, clamps, and drops malformed.
+        Ok(out)
     }
 }
 
@@ -286,6 +291,26 @@ fn row_to_bar(symbol: &Symbol, tf: Timeframe, row: &[Value]) -> Option<Bar> {
 
 #[cfg(test)]
 mod tests {
+    // The wrapper is what implements the port; the trait must be in scope to
+    // call it.
+    use crate::plugins::ingress::data_source::source::DataSource;
+
+    /// Build the adapter EXACTLY as production does — wrapped by the SDK — so
+    /// these tests exercise the same retry/contract/instrumentation path the
+    /// engine uses, not a bare inner struct nothing runs.
+    fn kraken_at(uri: String) -> crate::plugins::sdk::managed::Managed<Kraken> {
+        crate::plugins::sdk::managed::Managed::new(
+            Kraken::new().with_base(uri),
+            crate::net::Profile::Venue,
+        )
+        // No waiting in unit tests: a transient failure should surface at once.
+        .with_retry(crate::plugins::sdk::managed::Retry {
+            attempts: 0,
+            base: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(1),
+        })
+    }
+
     use super::*;
     use rust_decimal_macros::dec;
     use serde_json::json;
@@ -471,7 +496,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let k = Kraken::new().with_base(server.uri());
+        let k = kraken_at(server.uri());
         let bars = k
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 2 * step))
             .await
@@ -524,7 +549,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let k = Kraken::new().with_base(server.uri());
+        let k = kraken_at(server.uri());
         let bars = k
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 4 * step))
             .await
@@ -546,7 +571,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let k = Kraken::new().with_base(server.uri());
+        let k = kraken_at(server.uri());
         let t0 = 1_704_117_600i64;
         let err = k
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
@@ -565,7 +590,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(429))
             .mount(&server)
             .await;
-        let k = Kraken::new().with_base(server.uri());
+        let k = kraken_at(server.uri());
         let t0 = 1_704_117_600i64;
         let err = k
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
@@ -582,7 +607,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(502).set_body_string("bad gateway"))
             .mount(&server)
             .await;
-        let k = Kraken::new().with_base(server.uri());
+        let k = kraken_at(server.uri());
         let t0 = 1_704_117_600i64;
         let err = k
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
@@ -605,7 +630,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>"))
             .mount(&server)
             .await;
-        let k = Kraken::new().with_base(server.uri());
+        let k = kraken_at(server.uri());
         let t0 = 1_704_117_600i64;
         assert!(k
             .candles(&sym(), Timeframe::H1, range(t0, t0 + 3600))
