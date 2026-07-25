@@ -262,15 +262,17 @@ impl InfluxDbEgress {
         )
         .map_err(|e| Error::VenueUnavailable(format!("influxdb url: {e}")))?;
 
-        let resp = self
-            .http
-            .post(url)
-            .header("Authorization", format!("Token {}", self.token))
-            .header("Content-Type", "text/plain; charset=utf-8")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| Error::VenueUnavailable(format!("influxdb write failed: {e}")))?;
+        let resp = crate::observability::timed_call("influxdb", "write", async {
+            self.http
+                .post(url)
+                .header("Authorization", format!("Token {}", self.token))
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .body(body)
+                .send()
+                .await
+        })
+        .await
+        .map_err(|e| Error::VenueUnavailable(format!("influxdb write failed: {e}")))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();

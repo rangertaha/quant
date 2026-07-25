@@ -187,10 +187,142 @@ pub fn feed_item(venue: &'static str) {
     }
 }
 
+/// Record one **inbound** API request: its latency and its outcome.
+///
+/// `route` is the matched route PATTERN (`/runs/{id}`), never the concrete path,
+/// so label cardinality stays bounded no matter how many ids are requested.
+pub fn api_request(route: String, method: &'static str, status: u16, elapsed: std::time::Duration) {
+    if !is_enabled() {
+        return;
+    }
+    // Bucket the status as a class as well as the exact code: dashboards alert
+    // on "5xx rising", not on one specific code.
+    let class = match status {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        _ => "5xx",
+    };
+    metrics::histogram!("quant.api.latency_seconds", "route" => route.clone(), "method" => method)
+        .record(elapsed.as_secs_f64());
+    metrics::counter!(
+        "quant.api.requests",
+        "route" => route,
+        "method" => method,
+        "class" => class,
+    )
+    .increment(1);
+}
+
+/// Record one **outbound** network call (a venue REST hit, a webhook, a
+/// telemetry write): how long it took and how it ended.
+///
+/// `outcome` is one of `ok`, `error`, or `timeout` — separating a timeout from
+/// an error is the point, because a timeout means the remote end went quiet
+/// rather than refusing, which is the failure mode that hides.
+pub fn net_call(
+    target: &'static str,
+    op: &'static str,
+    outcome: &'static str,
+    elapsed: std::time::Duration,
+) {
+    if !is_enabled() {
+        return;
+    }
+    metrics::histogram!("quant.net.latency_seconds", "target" => target, "op" => op)
+        .record(elapsed.as_secs_f64());
+    metrics::counter!("quant.net.calls", "target" => target, "op" => op, "outcome" => outcome)
+        .increment(1);
+}
+
+/// Time an outbound network call, record it, and log a slow one.
+///
+/// Wrap any request future: the latency histogram, the outcome counter, and a
+/// `WARN` for anything over [`SLOW_CALL`] all come from one place, so a slow
+/// dependency is visible in BOTH the metrics and the central log file without
+/// each call site remembering to instrument itself.
+pub async fn timed_call<T, E, F>(
+    target: &'static str,
+    op: &'static str,
+    fut: F,
+) -> std::result::Result<T, E>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+    E: std::fmt::Display,
+{
+    let started = std::time::Instant::now();
+    let out = fut.await;
+    let elapsed = started.elapsed();
+    let outcome = match &out {
+        Ok(_) => "ok",
+        // A timeout reports itself as such where the caller can tell; otherwise
+        // it is an error. Callers using `tokio::time::timeout` pass "timeout".
+        Err(e) if e.to_string().to_lowercase().contains("timeout") => "timeout",
+        Err(_) => "error",
+    };
+    net_call(target, op, outcome, elapsed);
+    if elapsed >= SLOW_CALL {
+        tracing::warn!(
+            target_host = target,
+            op,
+            ms = elapsed.as_millis() as u64,
+            outcome,
+            "NET.SLOW: outbound call exceeded the slow threshold"
+        );
+    } else {
+        tracing::debug!(
+            target_host = target,
+            op,
+            ms = elapsed.as_millis() as u64,
+            outcome,
+            "net call"
+        );
+    }
+    out
+}
+
+/// Outbound calls at or above this are logged at WARN — the threshold between
+/// "the network is fine" and "something is wrong upstream".
+pub const SLOW_CALL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Count events flowing THROUGH one dataflow node: one in, `emitted` out,
+/// labelled by node id and the Type consumed.
+///
+/// This is the "where did the events stop?" view: comparing `in` against `out`
+/// across the DAG shows which node went quiet or stopped emitting, which a
+/// single end-to-end counter cannot. Label cardinality is bounded by the graph
+/// (node ids and Types are both operator-defined and finite).
+#[inline]
+pub fn node_events(node: &str, event_type: &str, emitted: u64) {
+    if !is_enabled() {
+        return;
+    }
+    metrics::counter!(
+        "quant.node.events_in",
+        "node" => node.to_string(),
+        "type" => event_type.to_string(),
+    )
+    .increment(1);
+    if emitted > 0 {
+        metrics::counter!("quant.node.events_out", "node" => node.to_string()).increment(emitted);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    /// `ENABLED` is process-global, so the tests that toggle it must not run
+    /// concurrently: one flipping it off while another asserts "enabled" is a
+    /// flake. Every such test takes this lock first (poison-tolerant — a panic
+    /// in one test must not wedge the rest).
+    static FLAG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn flag_guard() -> std::sync::MutexGuard<'static, ()> {
+        FLAG_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    }
 
     /// Sum the counter values recorded for `name` in a debug snapshot.
     fn counter(
@@ -209,6 +341,66 @@ mod tests {
                 _ => None,
             })
             .sum()
+    }
+
+    /// The network/API/node surfaces are gated by the same flag and carry the
+    /// labels a dashboard groups by.
+    #[test]
+    fn network_api_and_node_metrics_record_their_labels() {
+        let _guard = flag_guard();
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        set_enabled(true);
+        metrics::with_local_recorder(&recorder, || {
+            api_request(
+                "/runs/{id}".into(),
+                "GET",
+                200,
+                std::time::Duration::from_millis(5),
+            );
+            api_request(
+                "/runs/{id}".into(),
+                "GET",
+                503,
+                std::time::Duration::from_millis(9),
+            );
+            net_call(
+                "influxdb",
+                "write",
+                "timeout",
+                std::time::Duration::from_millis(50),
+            );
+            node_events("sma-1", "tick", 1);
+            node_events("sink-1", "sma", 0);
+        });
+        set_enabled(false);
+        let snap = snapshotter.snapshot().into_vec();
+
+        assert_eq!(counter(&snap, "quant.api.requests"), 2);
+        assert_eq!(counter(&snap, "quant.net.calls"), 1);
+        // Two nodes handled one event each; only one emitted.
+        assert_eq!(counter(&snap, "quant.node.events_in"), 2);
+        assert_eq!(counter(&snap, "quant.node.events_out"), 1);
+        // The labels a dashboard/alert actually keys on survive.
+        let has = |name: &str, k: &str, v: &str| {
+            snap.iter().any(|(key, _, _, _)| {
+                key.key().name() == name
+                    && key.key().labels().any(|l| l.key() == k && l.value() == v)
+            })
+        };
+        assert!(has("quant.api.requests", "class", "5xx"), "status class");
+        assert!(
+            has("quant.api.requests", "route", "/runs/{id}"),
+            "route pattern, not a concrete id"
+        );
+        assert!(
+            has("quant.net.calls", "outcome", "timeout"),
+            "timeout is distinguishable from error"
+        );
+        assert!(
+            has("quant.node.events_in", "node", "sma-1"),
+            "per-node label"
+        );
     }
 
     /// The log level comes from the layered sources in the documented order,
@@ -269,6 +461,7 @@ mod tests {
     /// this is the only test that toggles the global enable flag.
     #[test]
     fn counters_are_gated_and_labelled() {
+        let _guard = flag_guard();
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
 

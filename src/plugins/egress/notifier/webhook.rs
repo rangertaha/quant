@@ -71,20 +71,18 @@ impl Notifier for WebhookNotifier {
             ts: n.ts.to_rfc3339(),
         };
 
-        let resp = self
-            .http
-            .post(&self.url)
-            .json(&payload)
-            .send()
-            .await
-            // `without_url()` strips the URL from the error before it is formatted
-            // into the message the bus logs: a webhook URL (Slack/Discord/Telegram)
-            // carries its secret in the path, and reqwest's error Display appends
-            // the full URL — so a plain `{e}` would leak that secret to the logs on
-            // any timeout/connect failure.
-            .map_err(|e| {
-                Error::VenueUnavailable(format!("webhook POST failed: {}", e.without_url()))
-            })?;
+        let resp = crate::observability::timed_call("webhook", "notify", async {
+            self.http.post(&self.url).json(&payload).send().await
+        })
+        .await
+        // `without_url()` strips the URL from the error before it is formatted
+        // into the message the bus logs: a webhook URL (Slack/Discord/Telegram)
+        // carries its secret in the path, and reqwest's error Display appends
+        // the full URL — so a plain `{e}` would leak that secret to the logs on
+        // any timeout/connect failure.
+        .map_err(|e| {
+            Error::VenueUnavailable(format!("webhook POST failed: {}", e.without_url()))
+        })?;
 
         // A non-2xx from the endpoint is a real delivery failure, surfaced as
         // an error so the bus logs it — but, being returned rather than

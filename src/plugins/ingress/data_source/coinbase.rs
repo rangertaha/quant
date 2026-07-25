@@ -70,12 +70,12 @@ impl Coinbase {
             end.to_rfc3339(),
         );
 
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
+        // Timed so a slow venue shows up as latency + a WARN, not just a stall.
+        let resp = crate::observability::timed_call("coinbase", "candles", async {
+            self.http.get(&url).send().await
+        })
+        .await
+        .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
 
         let status = resp.status();
         if status.as_u16() == 429 {

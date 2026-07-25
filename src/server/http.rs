@@ -956,7 +956,70 @@ pub fn router(state: Shared) -> Router {
         .route("/login", post(login))
         .route("/health", get(|| async { "ok" }));
 
-    protected.merge(public).with_state(state)
+    // Observability wraps EVERY route (protected and public): one place records
+    // request latency, status class, and a per-request id, so a slow or failing
+    // call is visible in the metrics and traceable in the central log file
+    // without each handler instrumenting itself.
+    protected
+        .merge(public)
+        .layer(middleware::from_fn(observe_request))
+        .with_state(state)
+}
+
+/// Per-request observability: a correlation id, a latency histogram, a status
+/// counter, and a log line whose level reflects the outcome.
+///
+/// The metric labels use the matched route PATTERN (`/runs/{id}`), never the
+/// concrete path, so an unbounded id space cannot explode label cardinality.
+async fn observe_request(request: Request, next: Next) -> Response {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let method: &'static str = match *request.method() {
+        axum::http::Method::GET => "GET",
+        axum::http::Method::POST => "POST",
+        axum::http::Method::PUT => "PUT",
+        axum::http::Method::DELETE => "DELETE",
+        axum::http::Method::PATCH => "PATCH",
+        _ => "OTHER",
+    };
+    // The matched pattern when the router knows it; else the raw path. Both are
+    // bounded — an unmatched request is a 404 on a handful of shapes.
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_else(|| request.uri().path().to_string());
+    let req_id = SEQ.fetch_add(1, Ordering::Relaxed);
+
+    // A SPAN, not just a field: every log line the handler (and anything it
+    // awaits) emits inherits `req_id`/`route`, so troubleshooting one request in
+    // the central log file means grepping one id instead of guessing which
+    // interleaved lines belong together.
+    let span = tracing::info_span!("api", req_id, method, route = %route);
+    let started = std::time::Instant::now();
+    let response = {
+        use tracing::Instrument as _;
+        next.run(request).instrument(span).await
+    };
+    let elapsed = started.elapsed();
+    let status = response.status().as_u16();
+
+    crate::observability::api_request(route.clone(), method, status, elapsed);
+
+    // Level by outcome so `--log-level warn` still surfaces the failures: a 5xx
+    // is ours, a 4xx is the caller's, everything else is routine detail.
+    let ms = elapsed.as_millis() as u64;
+    if status >= 500 {
+        tracing::error!(req_id, method, route, status, ms, "API request failed");
+    } else if status >= 400 {
+        tracing::warn!(req_id, method, route, status, ms, "API request rejected");
+    } else if elapsed >= crate::observability::SLOW_CALL {
+        tracing::warn!(req_id, method, route, status, ms, "API.SLOW: slow request");
+    } else {
+        tracing::debug!(req_id, method, route, status, ms, "API request");
+    }
+    response
 }
 
 /// The bearer-token gate for the protected routes, applied as a `route_layer`.

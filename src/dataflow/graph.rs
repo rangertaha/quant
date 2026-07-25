@@ -223,6 +223,11 @@ impl Graph {
                 // itself — counts only, so the EventLog stays deterministic.
                 self.stats[i].events_in += 1;
                 self.stats[i].events_out += out.len() as u64;
+                // Mirror the collar to the metrics exporter so per-node
+                // throughput is visible live (which node stopped passing
+                // events), not only in a post-hoc stats read. Counting only —
+                // no clocks — so replay determinism is untouched.
+                crate::observability::node_events(&self.ids[i], &ev.measurement, out.len() as u64);
                 for oev in out {
                     // Route to every downstream node that accepts this Type.
                     for &j in &self.adj[i] {
