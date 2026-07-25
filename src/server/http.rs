@@ -120,6 +120,16 @@ impl BarsCache {
 pub struct AppState {
     /// Shared with the feed runner: HTTP commands and market data drive the
     /// same supervisor, so a `flatten` lands against live positions.
+    /// The fleet. Every acquisition RECOVERS from poisoning
+    /// (`unwrap_or_else(|p| p.into_inner())`) rather than `expect`ing.
+    ///
+    /// A panic anywhere holding this guard — the runner holds it across the
+    /// whole gate/arithmetic path — poisons it forever, and `expect` then made
+    /// every later acquisition panic too. That took out `POST /commands`, so
+    /// the KILL SWITCH became unreachable exactly after the engine crashed,
+    /// which is precisely when an operator needs it. Recovering may observe
+    /// state a panic left half-updated; that is strictly better than having no
+    /// way to halt. `jobs` and `alerts` already recover this way.
     pub supervisor: Arc<Mutex<Supervisor>>,
     pub secrets: Mutex<SecretStore>,
     /// Bootstrap token. It comes from file or env — never from the API, which
@@ -1183,7 +1193,7 @@ async fn console_notify(
         .unwrap_or("console");
     let message = body.get("message").and_then(|v| v.as_str()).unwrap_or("");
     {
-        let sup = state.supervisor.lock().expect("supervisor lock");
+        let sup = state.supervisor.lock().unwrap_or_else(|p| p.into_inner());
         sup.notify_console(console_severity(severity), source, message);
     }
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -1665,7 +1675,7 @@ fn not_found(code: &'static str, message: String) -> ApiError {
 async fn list_bots(
     State(state): State<Shared>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    let sup = state.supervisor.lock().expect("supervisor lock");
+    let sup = state.supervisor.lock().unwrap_or_else(|p| p.into_inner());
     let bots: Vec<_> = sup
         .bots
         .iter()
@@ -1686,7 +1696,7 @@ async fn list_bots(
 async fn account(
     State(state): State<Shared>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    let sup = state.supervisor.lock().expect("supervisor lock");
+    let sup = state.supervisor.lock().unwrap_or_else(|p| p.into_inner());
     let price = *state.last_price.lock().expect("price lock");
     Ok(Json(json!({
         "equity": sup.equity.to_string(),
@@ -1713,7 +1723,7 @@ async fn list_brokers(
     // The venues bots on the running fleet are actually trading — the "active
     // broker(s)" half of the answer, read from the shared supervisor.
     let active_venues: Vec<String> = {
-        let sup = state.supervisor.lock().expect("supervisor lock");
+        let sup = state.supervisor.lock().unwrap_or_else(|p| p.into_inner());
         let mut v: Vec<String> = sup
             .bots
             .iter()
@@ -1901,12 +1911,19 @@ async fn run_command(
     Json(cmd): Json<Command>,
 ) -> std::result::Result<Response, ApiError> {
     use crate::store::auth::Permission;
-    // RBAC: the action decides the permission. flatten/kill are safety-critical
-    // (2FA-flagged); pause/resume/release are ordinary run commands.
+    // RBAC: the action decides the permission. flatten/kill/release are
+    // safety-critical (2FA-flagged); pause/resume are ordinary run commands.
+    //
+    // RELEASE carries the SAME permission as kill, deliberately. Undoing an
+    // emergency stop is at least as consequential as engaging one — it resumes
+    // opening positions — so it must not be reachable by a strictly weaker
+    // credential than the one that engaged it. It previously mapped to
+    // `RunCommands`, which is not 2FA-flagged, so a token without `Kill` and
+    // without an enrolled key could resume a halted fleet.
     let (perm, action_name) = match cmd.action {
         Action::Flatten => (Permission::Flatten, "flatten"),
         Action::Kill => (Permission::Kill, "kill"),
-        Action::Release => (Permission::RunCommands, "release"),
+        Action::Release => (Permission::Kill, "release"),
         Action::Pause => (Permission::RunCommands, "pause"),
         Action::Resume => (Permission::RunCommands, "resume"),
     };
@@ -1926,7 +1943,7 @@ async fn run_command(
     // identical retries (the common case behind a timeout) both find the key
     // absent, both apply, and flatten sells twice. With the check+record under
     // this one lock, the second retry blocks here and then replays.
-    let mut sup = state.supervisor.lock().expect("supervisor lock");
+    let mut sup = state.supervisor.lock().unwrap_or_else(|p| p.into_inner());
 
     let fingerprint = command_fingerprint(&cmd);
     if let Some(key) = &cmd.idempotency_key {
@@ -2732,7 +2749,7 @@ async fn get_bot_source(
     State(state): State<Shared>,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    let sup = state.supervisor.lock().expect("supervisor lock");
+    let sup = state.supervisor.lock().unwrap_or_else(|p| p.into_inner());
     let bot = sup.get(&name).ok_or_else(|| bot_not_found(&name))?;
     Ok(Json(json!({
         "name": name,
@@ -2764,7 +2781,7 @@ async fn put_bot_source(
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
     identity.require(crate::store::auth::Permission::RunCommands)?;
     audit(&state, &identity, "bot-source", Some(&name)).await;
-    let mut sup = state.supervisor.lock().expect("supervisor lock");
+    let mut sup = state.supervisor.lock().unwrap_or_else(|p| p.into_inner());
     if sup.get(&name).is_none() {
         return Err(bot_not_found(&name));
     }
@@ -2793,7 +2810,7 @@ async fn get_bot_actions(
     State(state): State<Shared>,
     Path(name): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    let sup = state.supervisor.lock().expect("supervisor lock");
+    let sup = state.supervisor.lock().unwrap_or_else(|p| p.into_inner());
     let bot = sup.get(&name).ok_or_else(|| bot_not_found(&name))?;
     Ok(Json(json!({ "name": name, "actions": bot.actions() })))
 }
@@ -2831,7 +2848,7 @@ async fn run_bot_action(
     )
     .await;
     let args = body.map(|b| b.0.args).unwrap_or(serde_json::Value::Null);
-    let mut sup = state.supervisor.lock().expect("supervisor lock");
+    let mut sup = state.supervisor.lock().unwrap_or_else(|p| p.into_inner());
     if sup.get(&name).is_none() {
         return Err(bot_not_found(&name));
     }

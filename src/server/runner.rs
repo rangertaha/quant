@@ -949,7 +949,7 @@ pub async fn run(
     // dashboard beside them and updates as bars close. Each write pings the
     // event bus so a watching dashboard refetches.
     let mut recorder = runs.map(|store| {
-        let starting = state.lock().expect("supervisor lock").equity;
+        let starting = state.lock().unwrap_or_else(|p| p.into_inner()).equity;
         LiveRecorder::new(store, &symbol, tf, starting, clock.now(), events)
     });
 
@@ -1035,7 +1035,7 @@ pub async fn run(
             // before the bar path reads `marked_equity`, so equity/fills/metrics
             // stay in step with what executed (and a replay reproduces this run).
             let outcome = {
-                let mut sup = state.lock().expect("supervisor lock");
+                let mut sup = state.lock().unwrap_or_else(|p| p.into_inner());
                 // Mark to market unconditionally so the day-anchor and per-second
                 // order-rate window roll on time even without a recorder — gating
                 // this on the recorder wedged the rate limit for a `runs = None`
@@ -1087,7 +1087,7 @@ pub async fn run(
             // Drive the bar and read the portfolio-level target in one lock, so
             // the recorded decision reflects the state that produced the fills.
             let (outcome, net_target, equity) = {
-                let mut sup = state.lock().expect("supervisor lock");
+                let mut sup = state.lock().unwrap_or_else(|p| p.into_inner());
                 // Mark the account to market BEFORE deciding, so the risk gate's
                 // daily-loss halt and concentration cap see live equity (not a
                 // frozen value), AND so the day-anchor / order-rate window roll on

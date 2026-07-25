@@ -70,10 +70,6 @@ impl Node for RiskGate {
             return;
         }
 
-        if self.kill_switch {
-            tracing::warn!("RISK.KILL_SWITCH: target refused");
-            return;
-        }
         let (Some(frac), Some(px)) = (ev.get_int("frac"), ev.get_int("px")) else {
             return; // malformed target — nothing to size
         };
@@ -99,6 +95,33 @@ impl Node for RiskGate {
             return;
         };
 
+        // THE KILL SWITCH STOPS RISK, IT DOES NOT TRAP IT.
+        //
+        // Checked here — after the delta is known — rather than above, where it
+        // refused every target including `frac = 0`. A halt that also blocks
+        // flattening strands whatever position is open and rides it down, and
+        // this node is the ONLY minter of `approved_order`, so there is no
+        // other way out. `engine::risk` has always allowed de-risking under a
+        // halt; the two gates disagreed, and this one was wrong.
+        //
+        // De-risking means strictly moving toward zero: the order's sign must
+        // oppose the held position and must not overshoot into a new position
+        // on the other side.
+        if self.kill_switch {
+            let held = self.position as i128;
+            let reduces = (held > 0 && delta < 0 && (delta as i128) >= -held)
+                || (held < 0 && delta > 0 && (delta as i128) <= -held);
+            if !reduces {
+                tracing::warn!(
+                    delta,
+                    position = self.position,
+                    "RISK.KILL_SWITCH: refused — only de-risking is permitted while halted"
+                );
+                return;
+            }
+            tracing::warn!(delta, "RISK.KILL_SWITCH: allowing a de-risking order");
+        }
+
         let mut order = Event::new("approved_order", ev.ts)
             .field("qty", Value::Int(delta))
             .field("px", Value::Int(px));
@@ -110,6 +133,64 @@ impl Node for RiskGate {
 
 #[cfg(test)]
 mod tests {
+    /// A halt stops RISK, it does not trap it. The gate is the only minter of
+    /// `approved_order`, so refusing a flatten under the kill switch strands
+    /// whatever is open and rides it to zero.
+    #[test]
+    fn a_halted_gate_still_lets_a_position_be_closed() {
+        // Long 2000 units (scaled 1e6), then halt.
+        let mut g = RiskGate::new(1_000_000_000, FRAC_ONE, 0, false);
+        let mut out = Vec::new();
+        g.handle(&target(FRAC_ONE, 500_000, 1), &mut out);
+        let opened = out[0].get_int("qty").expect("an opening order");
+        assert!(opened > 0, "opened long: {opened}");
+        // The fill converts in-flight into held.
+        g.handle(
+            &Event::new("fill", 2).field("qty", Value::Int(opened)),
+            &mut out,
+        );
+
+        g.kill_switch = true;
+        out.clear();
+
+        // Flatten: frac = 0 must still produce a closing order.
+        g.handle(&target(0, 500_000, 3), &mut out);
+        let closing = out
+            .first()
+            .and_then(|e| e.get_int("qty"))
+            .expect("a halted gate must still permit a flatten");
+        assert_eq!(closing, -opened, "closes exactly the held position");
+
+        // But it must NOT open, or add to, a position while halted.
+        out.clear();
+        let mut g2 = RiskGate::new(1_000_000_000, FRAC_ONE, 0, true);
+        g2.handle(&target(FRAC_ONE, 500_000, 4), &mut out);
+        assert!(out.is_empty(), "a halted gate opens nothing: {out:?}");
+    }
+
+    /// De-risking means moving toward zero, not through it: a halted gate must
+    /// not let a "flatten" overshoot into a fresh position on the other side.
+    #[test]
+    fn a_halted_gate_refuses_an_order_that_would_flip_the_position() {
+        let mut g = RiskGate::new(1_000_000_000, FRAC_ONE, 0, false);
+        let mut out = Vec::new();
+        g.handle(&target(FRAC_ONE, 500_000, 1), &mut out);
+        let opened = out[0].get_int("qty").expect("opened");
+        g.handle(
+            &Event::new("fill", 2).field("qty", Value::Int(opened)),
+            &mut out,
+        );
+
+        g.kill_switch = true;
+        out.clear();
+        // A full short target would sell twice the held position — past zero.
+        g.handle(&target(-FRAC_ONE, 500_000, 3), &mut out);
+        assert!(
+            out.is_empty(),
+            "halted: an order through zero is not de-risking: {out:?}"
+        );
+    }
+
     use super::*;
 
     fn target(frac: i64, px: i64, ts: i64) -> Event {

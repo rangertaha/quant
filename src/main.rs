@@ -1729,7 +1729,7 @@ async fn serve(
         tokio::spawn(worker);
         supervisor
             .lock()
-            .expect("supervisor lock")
+            .unwrap_or_else(|p| p.into_inner())
             .set_notifier(bus);
     }
 
@@ -1948,7 +1948,7 @@ async fn serve(
     // single-instrument fleet (many bots, one instrument) is fine. Multi-feed is
     // tracked separately.
     {
-        let sup = state.supervisor.lock().expect("supervisor lock");
+        let sup = state.supervisor.lock().unwrap_or_else(|p| p.into_inner());
         let mut instruments: Vec<&str> = sup.bots.iter().map(|b| b.instrument.as_str()).collect();
         instruments.sort();
         instruments.dedup();
@@ -1966,7 +1966,7 @@ async fn serve(
     let feed_instrument = state
         .supervisor
         .lock()
-        .expect("supervisor lock")
+        .unwrap_or_else(|p| p.into_inner())
         .bots
         .first()
         .map(|b| b.instrument.clone());
