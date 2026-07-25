@@ -8,6 +8,7 @@ pub mod event;
 pub mod fx;
 pub mod instrument;
 pub mod marketdata;
+pub mod order_update;
 pub mod signal;
 pub mod status;
 pub mod types;
