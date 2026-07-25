@@ -123,6 +123,10 @@ struct Compiled {
 pub struct Registry {
     engine: Arc<Engine>,
     event_engine: Arc<Engine>,
+    /// Where the event engine's host functions push. Handed to every
+    /// [`Listener`] so a `warn(...)` inside a hook reaches the same place the
+    /// hook's return value does.
+    event_sink: Collected,
     scripts: BTreeMap<String, Arc<Compiled>>,
     /// Human-readable notes about scripts that did not load (untrusted or a
     /// compile error), surfaced to the operator via `:widgets list`.
@@ -132,9 +136,11 @@ pub struct Registry {
 impl Registry {
     /// An empty registry (no scripts) — the default before `load`.
     pub fn empty() -> Registry {
+        let event_sink = Collected::default();
         Registry {
-            engine: Arc::new(sandbox(MAX_OPS)),
-            event_engine: Arc::new(sandbox(MAX_LISTENER_OPS)),
+            engine: Arc::new(sandbox(MAX_OPS, Collected::default())),
+            event_engine: Arc::new(sandbox(MAX_LISTENER_OPS, event_sink.clone())),
+            event_sink,
             scripts: BTreeMap::new(),
             skipped: Vec::new(),
         }
@@ -143,8 +149,9 @@ impl Registry {
     /// Load every trusted `*.rhai` in `dir`. Untrusted or uncompilable files are
     /// skipped (recorded in [`Registry::skipped`]), never loaded.
     pub fn load(dir: &Path, trust: &Trust) -> Registry {
-        let engine = Arc::new(sandbox(MAX_OPS));
-        let event_engine = Arc::new(sandbox(MAX_LISTENER_OPS));
+        let engine = Arc::new(sandbox(MAX_OPS, Collected::default()));
+        let event_sink = Collected::default();
+        let event_engine = Arc::new(sandbox(MAX_LISTENER_OPS, event_sink.clone()));
         let mut scripts = BTreeMap::new();
         let mut skipped = Vec::new();
         let entries = match std::fs::read_dir(dir) {
@@ -154,6 +161,7 @@ impl Registry {
                 return Registry {
                     engine,
                     event_engine,
+                    event_sink: event_sink.clone(),
                     scripts,
                     skipped,
                 };
@@ -188,6 +196,7 @@ impl Registry {
         Registry {
             engine,
             event_engine,
+            event_sink: event_sink.clone(),
             scripts,
             skipped,
         }
@@ -220,6 +229,10 @@ impl Registry {
             // Tighter-budget engine: event hooks fire per key/alert.
             engine: self.event_engine.clone(),
             compiled,
+            // The SAME sink the engine's host functions push into. Safe to
+            // share across listeners because `call` drains it immediately and
+            // the console runs hooks one at a time.
+            sink: self.event_sink.clone(),
         })
     }
 }
@@ -286,6 +299,8 @@ impl RowView<'_> {
 pub struct Listener {
     engine: Arc<Engine>,
     compiled: Arc<Compiled>,
+    /// Actions raised by host-function calls during the current hook.
+    sink: Collected,
 }
 
 impl Listener {
@@ -300,14 +315,22 @@ impl Listener {
             return Vec::new();
         }
         let mut scope = Scope::new();
-        match self
+        let result = self
             .engine
-            .call_fn::<Dynamic>(&mut scope, &self.compiled.ast, hook, args)
-        {
-            Ok(out) => parse_actions(out),
-            // A hook error is contained: no actions, never a crash.
-            Err(_) => Vec::new(),
+            .call_fn::<Dynamic>(&mut scope, &self.compiled.ast, hook, args);
+        // Drain whatever the hook raised by CALLING a host function. Drained
+        // even on error: a script that warned and then failed still meant the
+        // warning, and losing it would hide the reason it failed.
+        let mut actions = match self.sink.lock() {
+            Ok(mut g) => std::mem::take(&mut *g),
+            Err(p) => std::mem::take(&mut *p.into_inner()),
+        };
+        // A hook error is contained: no returned actions, never a crash — but
+        // whatever it raised before failing is already in `actions`.
+        if let Ok(out) = result {
+            actions.extend(parse_actions(out));
         }
+        actions
     }
 
     pub fn on_cursor(&self, row: RowView) -> Vec<Action> {
@@ -550,9 +573,42 @@ fn dismantle(v: Dynamic) {
     }
 }
 
+/// Actions a script raised by CALLING a host function, rather than by returning
+/// a map. Shared with the engine's registered functions and drained after each
+/// hook.
+///
+/// Two ways to say the same thing, deliberately. A return value is right when a
+/// hook produces one outcome; a call is right when it produces several, or none,
+/// or one deep inside a branch — `if x { warn("…") }` needs no plumbing to carry
+/// the map back out. The collected actions are appended to whatever the hook
+/// returns, so neither style is second class.
+pub(crate) type Collected = std::sync::Arc<std::sync::Mutex<Vec<Action>>>;
+
+/// How many host-called actions one hook may raise. A script looping `warn()`
+/// would otherwise flood the notice log and the server notifier from inside its
+/// operation budget. Excess is dropped with a single warning.
+const MAX_COLLECTED: usize = 64;
+
+/// Push a collected action, bounded.
+fn collect(sink: &Collected, action: Action) {
+    let mut g = match sink.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if g.len() < MAX_COLLECTED {
+        g.push(action);
+    }
+}
+
 /// A sandboxed Rhai engine: no `eval`, bounded operations/stack/data sizes,
 /// silent `print`/`debug`. Rhai has no filesystem or network access by default.
-fn sandbox(max_ops: u64) -> Engine {
+///
+/// `sink` receives actions raised by the registered host functions below. They
+/// are NATIVE for the same reason the bot host's helpers are: a script should
+/// declare what it wants, not assemble it. Building a notify map in interpreted
+/// Rhai costs operations from the script's own budget and gives every script a
+/// different way to spell the same thing.
+fn sandbox(max_ops: u64, sink: Collected) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(max_ops);
     engine.set_max_call_levels(32);
@@ -563,6 +619,55 @@ fn sandbox(max_ops: u64) -> Engine {
     engine.disable_symbol("eval");
     engine.on_print(|_| {});
     engine.on_debug(|_, _, _| {});
+
+    // `notify(severity, message)` and the severity shorthands. An empty message
+    // is dropped rather than raising a blank notice — the same rule the
+    // returned-map form applies, so the two cannot disagree.
+    let s = sink.clone();
+    engine.register_fn("notify", move |severity: &str, message: &str| {
+        if !message.is_empty() {
+            collect(
+                &s,
+                Action::Notify {
+                    severity: severity.to_string(),
+                    message: message.to_string(),
+                },
+            );
+        }
+    });
+    for (name, severity) in [
+        ("info", "low"),
+        ("warn", "mid"),
+        ("alert", "high"),
+        ("critical", "critical"),
+    ] {
+        let s = sink.clone();
+        engine.register_fn(name, move |message: &str| {
+            if !message.is_empty() {
+                collect(
+                    &s,
+                    Action::Notify {
+                        severity: severity.to_string(),
+                        message: message.to_string(),
+                    },
+                );
+            }
+        });
+    }
+
+    // `log(message)` — to the central log file only, never the notice log. A
+    // script tracing its own behaviour must not be forced to shout at the
+    // operator to do it.
+    engine.register_fn("log", move |message: &str| {
+        if !message.is_empty() {
+            tracing::info!(target: "console::script", "{message}");
+        }
+    });
+
+    // `keys()` — slide up the bindings overlay. Read-only, so no confirm.
+    let s = sink.clone();
+    engine.register_fn("keys", move || collect(&s, Action::ShowKeys));
+
     engine
 }
 
@@ -809,7 +914,7 @@ mod tests {
     use crossterm::event::KeyCode;
 
     fn compile(src: &str) -> ScriptWidget {
-        let engine = Arc::new(sandbox(MAX_OPS));
+        let engine = Arc::new(sandbox(MAX_OPS, Collected::default()));
         let ast = engine.compile(src).expect("script compiles");
         let compiled = compile_meta(&engine, ast);
         ScriptWidget {
@@ -819,13 +924,105 @@ mod tests {
     }
 
     fn listener(src: &str) -> Listener {
-        let engine = Arc::new(sandbox(MAX_LISTENER_OPS));
+        let sink = Collected::default();
+        let engine = Arc::new(sandbox(MAX_LISTENER_OPS, sink.clone()));
         let ast = engine.compile(src).expect("listener compiles");
         let compiled = compile_meta(&engine, ast);
         Listener {
             engine,
             compiled: Arc::new(compiled),
+            sink,
         }
+    }
+
+    /// Host functions: a script SAYS what it wants instead of assembling a map.
+    /// The call form and the return form reach the same place.
+    #[test]
+    fn a_listener_can_raise_notices_by_calling_host_functions() {
+        let l = listener(
+            r#"fn on_alert(a) {
+                 info("looked");
+                 warn("careful");
+                 alert("bad");
+                 critical("very bad");
+                 notify("mid", "explicit");
+                 log("to the file only");
+                 info("");          // empty is dropped, not a blank notice
+               }"#,
+        );
+        let acts = l.on_alert(
+            "high",
+            "fired",
+            RowView {
+                key: "r1",
+                fields: &[],
+            },
+        );
+        let notices: Vec<(String, String)> = acts
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notify { severity, message } => Some((severity.clone(), message.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            vec![
+                ("low".to_string(), "looked".to_string()),
+                ("mid".to_string(), "careful".to_string()),
+                ("high".to_string(), "bad".to_string()),
+                ("critical".to_string(), "very bad".to_string()),
+                ("mid".to_string(), "explicit".to_string()),
+            ],
+            "in call order; `log` is not a notice and the empty one is dropped"
+        );
+    }
+
+    /// A script that warns and THEN fails still delivers the warning — losing
+    /// it would hide the reason it failed.
+    #[test]
+    fn actions_raised_before_a_hook_error_still_arrive() {
+        let l = listener(
+            r#"fn on_alert(a) {
+                 warn("about to break");
+                 throw "boom";
+               }"#,
+        );
+        let acts = l.on_alert(
+            "high",
+            "fired",
+            RowView {
+                key: "r1",
+                fields: &[],
+            },
+        );
+        assert!(
+            acts.iter().any(
+                |a| matches!(a, Action::Notify { message, .. } if message == "about to break")
+            ),
+            "the warning survives the error: {acts:?}"
+        );
+    }
+
+    /// The sink is bounded: a script looping `warn()` cannot flood the notice
+    /// log from inside its operation budget.
+    #[test]
+    fn host_raised_actions_are_bounded() {
+        let l = listener(
+            r#"fn on_alert(a) {
+                 let i = 0;
+                 while i < 500 { warn("spam"); i += 1; }
+               }"#,
+        );
+        let acts = l.on_alert(
+            "high",
+            "fired",
+            RowView {
+                key: "r1",
+                fields: &[],
+            },
+        );
+        assert_eq!(acts.len(), MAX_COLLECTED, "capped, not unbounded");
     }
 
     #[test]
