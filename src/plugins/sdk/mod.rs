@@ -41,6 +41,7 @@
 //! # fn parse(_v: serde_json::Value) -> Vec<Bar> { Vec::new() }
 //! ```
 
+pub mod managed;
 pub mod testkit;
 
 use crate::core::{Bar, Result, TimeRange};
