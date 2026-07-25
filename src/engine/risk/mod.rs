@@ -135,7 +135,7 @@ pub trait RiskCheck: Send + Sync {
 /// The CHECKS are compiled in and cannot be removed; only their limits are
 /// configurable. That distinction matters: an operator may tighten a cap, but
 /// no configuration can produce a gate that always allows.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GateLimits {
     /// Max fraction of equity in one instrument, across every bot.
     pub max_concentration: Decimal,

@@ -1545,6 +1545,26 @@ async fn serve(
     // (risk/checks.rs), silently disabling them for the whole live session.
     let sup_equity = quant::backtest::validate_starting_balance(equity, "--equity")?;
     let mut sup = Supervisor::new(sup_equity);
+    // Portfolio limits from `[risk]`, applied before anything can trade. Live
+    // previously had NO knob: it always used the built-in 30% concentration cap
+    // while a single-strategy backtest relaxes it to 100%, so a bot with a
+    // sleeve above 30% backtested fully invested and then had every live order
+    // REJECTED (the check rejects, it does not clip) — it never took a position
+    // at all. Defaults are unchanged: this makes the decision available, not
+    // different.
+    {
+        let risk = quant::config::Config::load(config_path.as_deref(), &resolve_config_dir())
+            .map(|c| c.risk)
+            .unwrap_or_default();
+        let limits = risk.limits();
+        if limits != quant::engine::GateLimits::default() {
+            println!(
+                "  risk · concentration {} · daily loss {} · {} orders/s (from [risk])",
+                limits.max_concentration, limits.max_daily_loss, limits.max_orders_per_second
+            );
+        }
+        sup.set_limits(limits);
+    }
     // Each bot's (name, published specs, subscribed names) — collected so the
     // signal contract can be registered and cycle-checked once, after every bot
     // is added.

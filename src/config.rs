@@ -57,6 +57,73 @@ pub struct Config {
     pub routing: RoutingConfig,
     pub influxdb: InfluxDbConfig,
     pub entity: EntityConfig,
+    pub risk: RiskConfig,
+}
+
+/// Portfolio risk limits for the LIVE gate.
+///
+/// These exist because the live gate previously had no knob at all: it always
+/// used the built-in 30% concentration cap, while a single-strategy backtest
+/// relaxes that cap to 100% (a lone strategy deploying its whole allocation is
+/// not the failure the portfolio cap exists to catch). The consequence was a
+/// trap — a bot given a sleeve above 30% backtests fully invested, and live
+/// every one of its orders is REJECTED (the check rejects, it does not clip),
+/// so the bot never takes a position at all.
+///
+/// Setting these makes the difference an explicit operator decision instead of
+/// a silent asymmetry. Defaults are the previous built-in live values, so an
+/// existing deployment is unchanged.
+///
+/// TOML: `[risk]` with `max_concentration`, `max_daily_loss`,
+/// `max_orders_per_second`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RiskConfig {
+    /// Max fraction of equity in ONE instrument, across every bot (0.30 = 30%).
+    /// Raise it when running a single strategy whose sleeve exceeds it.
+    pub max_concentration: f64,
+    /// Max fraction of the day's starting equity that may be lost before the
+    /// gate halts opening orders (0.05 = 5%).
+    pub max_daily_loss: f64,
+    /// Max orders admitted per second, across every bot.
+    pub max_orders_per_second: u32,
+}
+
+impl Default for RiskConfig {
+    fn default() -> Self {
+        // The engine's own defaults — changing them here would silently change
+        // every existing deployment's risk posture.
+        let d = crate::engine::GateLimits::default();
+        RiskConfig {
+            max_concentration: d.max_concentration.try_into().unwrap_or(0.30),
+            max_daily_loss: d.max_daily_loss.try_into().unwrap_or(0.05),
+            max_orders_per_second: d.max_orders_per_second,
+        }
+    }
+}
+
+impl RiskConfig {
+    /// The engine limits these settings describe. A non-finite or negative
+    /// value falls back to the built-in default rather than disabling a check.
+    pub fn limits(&self) -> crate::engine::GateLimits {
+        let d = crate::engine::GateLimits::default();
+        let frac = |v: f64, fallback| {
+            if v.is_finite() && v > 0.0 {
+                rust_decimal::Decimal::try_from(v).unwrap_or(fallback)
+            } else {
+                fallback
+            }
+        };
+        crate::engine::GateLimits {
+            max_concentration: frac(self.max_concentration, d.max_concentration),
+            max_daily_loss: frac(self.max_daily_loss, d.max_daily_loss),
+            max_orders_per_second: if self.max_orders_per_second > 0 {
+                self.max_orders_per_second
+            } else {
+                d.max_orders_per_second
+            },
+        }
+    }
 }
 
 /// Entity/profile **types** to seed into the store on startup — so a fresh
@@ -416,6 +483,63 @@ mod tests {
             }
             other => panic!("expected S3, got {other:?}"),
         }
+    }
+
+    /// `[risk]` must default to the engine's own live limits (so an existing
+    /// deployment's risk posture is unchanged), parse an operator's overrides,
+    /// and refuse to DISABLE a check through a nonsense value.
+    #[test]
+    fn risk_limits_default_to_the_engine_and_parse_overrides() {
+        use crate::engine::GateLimits;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load(None, dir.path()).unwrap();
+        assert_eq!(
+            cfg.risk.limits(),
+            GateLimits::default(),
+            "an absent [risk] must not change anything"
+        );
+
+        // An operator running ONE strategy with a 0.5 sleeve raises the cap —
+        // the trap this section exists to escape.
+        let f = dir.path().join("config.toml");
+        std::fs::write(
+            &f,
+            r#"
+            [risk]
+            max_concentration = 0.60
+            max_orders_per_second = 25
+            "#,
+        )
+        .unwrap();
+        let limits = Config::load(Some(&f), dir.path()).unwrap().risk.limits();
+        assert_eq!(
+            limits.max_concentration,
+            rust_decimal::Decimal::try_from(0.60).unwrap()
+        );
+        assert_eq!(limits.max_orders_per_second, 25);
+        assert_eq!(
+            limits.max_daily_loss,
+            GateLimits::default().max_daily_loss,
+            "an unset field keeps the engine default"
+        );
+
+        // A nonsense value falls back rather than DISABLING a check — a zero or
+        // negative cap must never read as "no limit".
+        std::fs::write(
+            &f,
+            r#"
+            [risk]
+            max_concentration = 0.0
+            max_daily_loss = -1.0
+            max_orders_per_second = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(Some(&f), dir.path()).unwrap().risk.limits(),
+            GateLimits::default(),
+            "a nonsense value falls back to the default, it does not disable the check"
+        );
     }
 
     #[test]

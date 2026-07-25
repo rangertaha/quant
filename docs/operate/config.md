@@ -253,6 +253,17 @@ backend = "local"              # or "s3" (feature `aws`) / "gcs" (feature `gcp`)
 # region = "us-east-1"                        # environment, NEVER this file
 # prefix = "quant/"
 
+# [risk] — portfolio limits for the LIVE gate (optional; defaults shown)
+# The live gate always used these built-ins with no way to change them, while a
+# single-strategy BACKTEST relaxes concentration to 100%. A bot whose sleeve
+# exceeds max_concentration therefore backtests fully invested and has every
+# live order REJECTED (the check rejects, it does not clip) — raise the cap here
+# when you deliberately run one strategy large.
+# [risk]
+# max_concentration    = 0.30   # max fraction of equity in ONE instrument
+# max_daily_loss       = 0.05   # halt opening orders after this daily drawdown
+# max_orders_per_second = 10
+
 [observability]
 # log_level = "quant=debug,info"   # a full directive, or a bare level ("debug",
 #                                  # scoped to quant=). Precedence:

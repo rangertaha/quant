@@ -143,10 +143,24 @@ pub struct Supervisor {
 
 impl Supervisor {
     pub fn new(equity: Decimal) -> Self {
+        Supervisor::with_limits(equity, crate::engine::GateLimits::default())
+    }
+
+    /// Replace the portfolio limits after construction — `serve` builds the
+    /// supervisor before it has read config, and applies `[risk]` here before
+    /// any bar can drive a decision.
+    pub fn set_limits(&mut self, limits: crate::engine::GateLimits) {
+        self.gate = Gate::with_limits(limits);
+    }
+
+    /// Build with explicit portfolio limits (from `[risk]`), so an operator can
+    /// raise the concentration cap for a single-strategy deployment instead of
+    /// having every one of its orders rejected.
+    pub fn with_limits(equity: Decimal, limits: crate::engine::GateLimits) -> Self {
         Supervisor {
             bots: Vec::new(),
             allocator: Allocator::new(),
-            gate: Gate::new(),
+            gate: Gate::with_limits(limits),
             sizer: Sizer::new(SizerConfig::default()),
             equity,
             day_start_equity: equity,
