@@ -7,6 +7,7 @@
 //! point [`tiling::run`]). Layout persists locally via `persist`; `data` is
 //! the shared authenticated HTTP client.
 
+pub mod command;
 pub mod config_modal;
 pub mod data;
 pub mod fetch;

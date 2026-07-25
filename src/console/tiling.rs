@@ -1038,29 +1038,96 @@ impl App {
     }
 
     /// Parse and run a `:` command. Unknown verbs report to the status line.
+    ///
+    /// Aliases resolve through [`command::resolve`] BEFORE dispatch, so the
+    /// match below only ever sees canonical names and an alias is never a
+    /// second thing to keep in step.
     fn run_command(&mut self, cmd: &str) {
         let mut parts = cmd.split_whitespace();
         let Some(verb) = parts.next() else { return };
         let rest: Vec<&str> = parts.collect();
-        match verb {
-            "q" | "quit" | "q!" => self.quit = true,
-            "w" | "write" => self.save_layout_now(),
-            "wq" | "x" => {
+        let Some(c) = super::command::resolve(verb) else {
+            self.status = (
+                format!("unknown command: {verb} (`:commands` lists them)"),
+                Severity::Warn,
+            );
+            return;
+        };
+        self.run_action(c, &rest);
+    }
+
+    /// Run a resolved command. Reached from `:` and from a key binding, so the
+    /// two can never diverge.
+    fn run_action(&mut self, c: &'static super::command::Command, rest: &[&str]) {
+        match c.name {
+            "quit" => self.quit = true,
+            "write" => self.save_layout_now(),
+            "wq" => {
                 self.save_layout_now();
                 self.quit = true;
             }
-            "close" | "bd" => drop(self.tree.close_focused()),
-            "tab" => self.cmd_tab(&rest),
+            "close" => drop(self.tree.close_focused()),
+            "tab" => self.cmd_tab(rest),
             "new" => match rest.first() {
                 Some(t) => self.dispatch_request(super::widget::Request::New {
                     type_name: (*t).to_string(),
                 }),
-                None => self.status = ("usage: new <type>".into(), Severity::Warn),
+                None => self.status = (format!("usage: {}", c.usage()), Severity::Warn),
             },
-            "widgets" => self.cmd_widgets(&rest),
+            "widgets" => self.cmd_widgets(rest),
+            "search" => self.cmd_search(rest),
+            "commands" => self.cmd_commands(),
             "help" => self.show_keys(),
-            other => self.status = (format!("unknown command: {other}"), Severity::Warn),
+            // Unreachable while the table and this match agree; reported rather
+            // than ignored so a command added to one and not the other is
+            // visible instead of silently doing nothing.
+            other => {
+                self.status = (
+                    format!("command '{other}' is registered but not implemented"),
+                    Severity::Warn,
+                )
+            }
         }
+    }
+
+    /// `:search [term]` — set the focused widget's row search; no term clears
+    /// it. Global: it works on whatever is focused, via the one grid accessor
+    /// on the widget trait rather than a per-widget command.
+    fn cmd_search(&mut self, rest: &[&str]) {
+        let term = rest.join(" ");
+        let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+            self.status = ("nothing focused".into(), Severity::Warn);
+            return;
+        };
+        match self.store.get_mut(&id).and_then(|w| w.grid_mut()) {
+            Some(g) => {
+                g.set_query(&term);
+                // Report what the GRID holds, not what was typed — if the two
+                // ever differ, the status line should show the truth.
+                self.status = if g.query().is_empty() {
+                    ("search cleared".into(), Severity::Info)
+                } else {
+                    (format!("search: {}", g.query()), Severity::Info)
+                };
+            }
+            None => {
+                self.status = (
+                    "the focused widget has nothing to search".into(),
+                    Severity::Warn,
+                )
+            }
+        }
+    }
+
+    /// `:commands` — every command and what it does, from the registry, so the
+    /// list cannot fall behind what dispatch accepts.
+    fn cmd_commands(&mut self) {
+        let list = super::command::listing()
+            .into_iter()
+            .map(|(usage, help)| format!("{usage} — {help}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        self.status = (list, Severity::Info);
     }
 
     /// `:tab <n|name>` — focus a root tab by 1-based index or by leaf name.
@@ -1622,9 +1689,21 @@ impl App {
             "layout-stacked" => drop(self.tree.set_parent_layout(SplitLayout::Stacked)),
             "tab-next" => self.cycle_root_tab(1),
             "tab-prev" => self.cycle_root_tab(-1),
-            "help" => self.show_keys(),
-            "quit" => self.quit = true,
-            _ => {}
+            // Anything not a tree verb falls through to the COMMAND registry,
+            // so `{"keys": "/", "action": "search"}` binds a key to exactly the
+            // code path `:search` runs. One behaviour, two ways to reach it.
+            // An action naming nothing at all is reported rather than ignored,
+            // or a typo in keybindings.json would be a key that silently does
+            // nothing.
+            other => match super::command::resolve(other) {
+                Some(c) => self.run_action(c, &[]),
+                None => {
+                    self.status = (
+                        format!("binding '{other}' names no action or command"),
+                        Severity::Warn,
+                    )
+                }
+            },
         }
     }
 
@@ -3154,6 +3233,97 @@ mod tests {
         assert!(app.keys_since.is_none(), "the slide clock is reset");
         let after = frame(&mut app, 80, 24);
         assert!(!after.contains("help ·"), "{after}");
+    }
+
+    #[test]
+    fn a_global_search_command_filters_the_focused_widget() {
+        let mut app = sample_app();
+        // Widgets are instantiated into the store on the first render.
+        let _ = frame(&mut app, 90, 26);
+        // `:search` reaches whatever is focused, through the one grid accessor.
+        app.run_command("search RUNNING");
+        let id = app.tree.focused_leaf().map(Tile::id).expect("a focus");
+        assert_eq!(
+            app.store
+                .get_mut(&id)
+                .and_then(|w| w.grid_mut())
+                .map(|g| g.query().to_string()),
+            Some("RUNNING".to_string())
+        );
+        assert!(app.status.0.contains("RUNNING"), "{}", app.status.0);
+
+        // No term clears it, rather than searching for the empty string.
+        app.run_command("search");
+        assert_eq!(
+            app.store
+                .get_mut(&id)
+                .and_then(|w| w.grid_mut())
+                .map(|g| g.query().to_string()),
+            Some(String::new())
+        );
+
+        // The alias is the same command, not a second implementation.
+        app.run_command("s STOP");
+        assert_eq!(
+            app.store
+                .get_mut(&id)
+                .and_then(|w| w.grid_mut())
+                .map(|g| g.query().to_string()),
+            Some("STOP".to_string())
+        );
+
+        // A multi-word term survives being split and rejoined.
+        app.run_command("search two words");
+        assert_eq!(
+            app.store
+                .get_mut(&id)
+                .and_then(|w| w.grid_mut())
+                .map(|g| g.query().to_string()),
+            Some("two words".to_string())
+        );
+    }
+
+    /// Commands and bindings share one namespace: a binding whose action names
+    /// a command runs that command.
+    #[test]
+    fn a_key_binding_can_name_a_command() {
+        let mut app = sample_app();
+        app.keymap.overlay(super::super::trie::load_bindings(
+            r#"[{"mode":"normal","keys":"ctrl-f","action":"search"}]"#,
+        ));
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('f'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        assert!(
+            app.status.0.contains("search"),
+            "the binding ran the command: {}",
+            app.status.0
+        );
+
+        // A binding naming nothing is REPORTED — a silent no-op key would look
+        // like a broken keyboard.
+        app.keymap.overlay(super::super::trie::load_bindings(
+            r#"[{"mode":"normal","keys":"ctrl-g","action":"nonsense"}]"#,
+        ));
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        assert!(app.status.0.contains("nonsense"), "{}", app.status.0);
+    }
+
+    #[test]
+    fn an_unknown_command_points_at_the_listing() {
+        let mut app = sample_app();
+        app.run_command("frobnicate");
+        assert!(app.status.0.contains("unknown command"), "{}", app.status.0);
+        assert!(app.status.0.contains(":commands"), "{}", app.status.0);
+        // ...and the listing itself covers the whole registry.
+        app.run_command("commands");
+        for c in super::super::command::ALL {
+            assert!(app.status.0.contains(c.name), "{} listed", c.name);
+        }
     }
 
     #[test]

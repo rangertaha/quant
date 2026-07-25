@@ -502,6 +502,19 @@ impl Grid {
         }
     }
 
+    /// Set the row search query directly — the `:search` command's entry point,
+    /// as opposed to the interactive `/` prompt. An empty query clears it.
+    pub fn set_query(&mut self, q: &str) {
+        self.query = q.to_string();
+        self.searching = false;
+        self.cursor = 0;
+    }
+
+    /// The current search query, for reporting what a command did.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
     /// Move the cursor to the data row under a content-relative click `dy`.
     /// Returns whether the cursor moved. No-op in edit mode (whose rows are the
     /// config editor, not data) or on the header/search line.

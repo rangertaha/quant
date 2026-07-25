@@ -266,6 +266,10 @@ impl Widget for MockWidget {
     fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
         attach_grid(&mut self.grid, registry);
     }
+
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
+    }
 }
 
 #[cfg(test)]

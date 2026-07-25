@@ -90,6 +90,10 @@ impl Widget for BotsWidget {
     fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
         attach_grid(&mut self.grid, registry);
     }
+
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
+    }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
     }
@@ -189,6 +193,10 @@ impl Widget for RunsWidget {
     }
     fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
         attach_grid(&mut self.grid, registry);
+    }
+
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
     }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
@@ -360,6 +368,10 @@ impl Widget for BrokersWidget {
     fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
         attach_grid(&mut self.grid, registry);
     }
+
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
+    }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
     }
@@ -518,6 +530,10 @@ impl Widget for AlertsWidget {
     fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
         attach_grid(&mut self.grid, registry);
     }
+
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
+    }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
     }
@@ -612,6 +628,10 @@ impl Widget for NoticesWidget {
     }
     fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
         attach_grid(&mut self.grid, registry);
+    }
+
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
     }
     fn on_area(&mut self, w: u16, h: u16) {
         self.grid.set_area(w, h);
@@ -841,6 +861,10 @@ impl Widget for RecordsWidget {
     }
     fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
         attach_grid(&mut self.grid, registry);
+    }
+
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
     }
     fn selection(&self, snap: &Snapshot) -> Option<Value> {
         let (c, r) = self.data(snap);
@@ -1077,6 +1101,10 @@ impl Widget for TableWidget {
     }
     fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
         attach_grid(&mut self.grid, registry);
+    }
+
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
     }
     fn selection(&self, snap: &Snapshot) -> Option<Value> {
         let (c, r) = self.data(snap);

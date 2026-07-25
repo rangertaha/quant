@@ -258,6 +258,17 @@ pub trait Widget {
     /// Attach any trusted listener scripts the widget's config asks for, from
     /// the console's script registry. Default: no scripts. Called by the app.
     fn attach_scripts(&mut self, _registry: &super::script::Registry) {}
+
+    /// This widget's [`Grid`], if it is grid-backed.
+    ///
+    /// ONE accessor rather than a method per operation: `:search` is the first
+    /// consumer, and every future grid-wide command (sort, clear filters, jump
+    /// to a row) reaches the grid through the same door instead of growing the
+    /// trait each time. A widget with no grid answers `None` and the command
+    /// reports that politely.
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        None
+    }
     /// Is the widget capturing free text this frame (e.g. a grid search or rule
     /// prompt)? When true the app feeds it raw keys, bypassing its own key
     /// leaders. Default: false.
