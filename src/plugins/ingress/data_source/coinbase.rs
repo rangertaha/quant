@@ -138,12 +138,10 @@ impl DataSource for Coinbase {
             out.append(&mut chunk);
         }
 
-        // Oldest-first, de-duplicated, clamped: overlapping windows and venue
-        // quirks both produce repeats.
-        out.sort_by_key(|b| b.ts_open);
-        out.dedup_by_key(|b| b.ts_open);
-        out.retain(|b| range.contains(b.ts_open));
-        Ok(out)
+        // The whole boundary contract in one call: malformed dropped,
+        // oldest-first, deduped, clamped. Hand-rolling it here is how the
+        // malformed filter came to be missing.
+        Ok(crate::plugins::sdk::finalize_bars(out, range))
     }
 }
 

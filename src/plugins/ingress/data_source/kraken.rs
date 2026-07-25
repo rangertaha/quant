@@ -157,10 +157,8 @@ impl DataSource for Kraken {
             }
         }
 
-        out.sort_by_key(|b| b.ts_open);
-        out.dedup_by_key(|b| b.ts_open);
-        out.retain(|b| range.contains(b.ts_open));
-        Ok(out)
+        // The whole boundary contract in one call (see plugins::sdk).
+        Ok(crate::plugins::sdk::finalize_bars(out, range))
     }
 }
 

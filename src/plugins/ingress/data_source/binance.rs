@@ -169,10 +169,10 @@ impl DataSource for Binance {
             cursor = next;
         }
 
-        out.sort_by_key(|b| b.ts_open);
-        out.dedup_by_key(|b| b.ts_open);
-        out.retain(|b| range.contains(b.ts_open));
-        Ok(out)
+        // The whole boundary contract in one call: malformed dropped,
+        // oldest-first, deduped, clamped. Hand-rolling it here is how the
+        // malformed filter came to be missing.
+        Ok(crate::plugins::sdk::finalize_bars(out, range))
     }
 }
 
@@ -364,6 +364,44 @@ mod tests {
             "0",
             "0"
         ])
+    }
+
+    /// A venue row that is arithmetically impossible must be DROPPED at the
+    /// boundary, exactly as `DataSource::candles` documents.
+    ///
+    /// This adapter used to hand-roll sort/dedup/clamp and simply omitted the
+    /// malformed filter, so a `low = 0` kline reached the catalogue — and a bar
+    /// with a zero low later marks a position at zero. Routing the tail through
+    /// `sdk::finalize_bars` is what fixes it; this test is what proves it, and
+    /// `testkit::assert_bar_contract` checks the whole contract at once.
+    #[tokio::test]
+    async fn candles_drop_a_malformed_row_at_the_boundary() {
+        let server = MockServer::start().await;
+        let step_ms = tf_millis(Timeframe::H1);
+        let t0_ms = 1_704_067_200_000i64;
+        // A good bar, then one with low = 0 (impossible), then another good one.
+        let mut bad = kline(t0_ms + step_ms);
+        bad[3] = serde_json::json!("0"); // low
+        let body = serde_json::json!([kline(t0_ms), bad, kline(t0_ms + 2 * step_ms)]);
+        Mock::given(method("GET"))
+            .and(path("/api/v3/klines"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let b = Binance::new().with_base(server.uri());
+        let t0 = t0_ms / 1000;
+        let step = step_ms / 1000;
+        let r = range(t0, t0 + 3 * step);
+        let bars = b.candles(&sym(), Timeframe::H1, r).await.unwrap();
+
+        assert_eq!(bars.len(), 2, "the impossible row was dropped: {bars:?}");
+        assert!(
+            bars.iter().all(|b| b.low.0 > rust_decimal::Decimal::ZERO),
+            "no zero-priced bar survives to mark a position at zero"
+        );
+        // And the full contract holds, not just this clause.
+        crate::plugins::sdk::testkit::assert_bar_contract(&bars, r);
     }
 
     /// The documented `/api/v3/klines` response is a JSON array of positional
