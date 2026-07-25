@@ -124,6 +124,12 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
 /// before the process exits. Hold it for the lifetime of the program.
 pub struct LogGuard {
     sink: Option<LogSink>,
+    /// Told to the writer thread explicitly. Channel disconnect CANNOT be the
+    /// stop condition: the sink is cloned into the global tracing subscriber,
+    /// which is a process-lifetime static and is never dropped, so a sender
+    /// always outlives this guard and `recv()` would block forever. That is a
+    /// process that will not exit — which is exactly what it did.
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -135,8 +141,12 @@ impl Drop for LogGuard {
                 // NOT via tracing: logging about the logger would re-enter it.
                 eprintln!("⚠ {dropped} log record(s) dropped (log writer fell behind)");
             }
-            drop(sink); // disconnect so the writer thread finishes
+            drop(sink); // release this guard's own sender
         }
+        // Ask the thread to stop, then wait for it. It polls the flag, so this
+        // returns within one poll interval whether or not any other sender is
+        // still alive.
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -145,9 +155,15 @@ impl Drop for LogGuard {
 
 /// Start the log-writer thread that owns `file`, returning the non-blocking
 /// sink to install as the layer's writer plus a guard that flushes on exit.
+/// How often the writer thread checks whether it has been told to stop. Bounds
+/// how long process exit can wait on it.
+const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub fn spawn_log_writer(file: std::fs::File) -> (LogSink, LogGuard) {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(LOG_QUEUE_CAP);
     let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_w = std::sync::Arc::clone(&stop);
     let join = std::thread::Builder::new()
         .name("quant-log".into())
         .spawn(move || {
@@ -155,12 +171,35 @@ pub fn spawn_log_writer(file: std::fs::File) -> (LogSink, LogGuard) {
             let mut out = std::io::BufWriter::new(file);
             // Batch under load, flush when idle — the file must stay readable
             // live (tail -f) without a write syscall per record.
-            while let Ok(first) = rx.recv() {
-                let _ = out.write_all(&first);
-                while let Ok(next) = rx.try_recv() {
-                    let _ = out.write_all(&next);
+            //
+            // `recv_timeout`, not `recv`: the stop flag has to be noticed even
+            // when no record ever arrives again, and a blocking `recv` would
+            // wait on a sender that outlives the process's interest in logging.
+            loop {
+                match rx.recv_timeout(STOP_POLL) {
+                    Ok(first) => {
+                        let _ = out.write_all(&first);
+                        while let Ok(next) = rx.try_recv() {
+                            let _ = out.write_all(&next);
+                        }
+                        let _ = out.flush();
+                        if stop_w.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if stop_w.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                let _ = out.flush();
+            }
+            // Whatever was queued when the stop arrived still belongs in the
+            // file: shutting down is not a reason to lose the last records,
+            // which are usually the interesting ones.
+            while let Ok(next) = rx.try_recv() {
+                let _ = out.write_all(&next);
             }
             let _ = out.flush();
         })
@@ -171,6 +210,7 @@ pub fn spawn_log_writer(file: std::fs::File) -> (LogSink, LogGuard) {
     };
     let guard = LogGuard {
         sink: Some(sink.clone()),
+        stop,
         join,
     };
     (sink, guard)
@@ -427,6 +467,47 @@ pub fn node_events(node: &str, event_type: &str, emitted: u64) {
 
 #[cfg(test)]
 mod tests {
+    /// THE process-will-not-exit bug: the sink is cloned into the global
+    /// tracing subscriber, which is a static that never drops, so a sender
+    /// outlives the guard forever. When the writer stopped on channel
+    /// disconnect, `LogGuard::drop` joined a thread that could never finish and
+    /// neither `quant serve` nor `quant console` would terminate.
+    ///
+    /// The guard must return even while another sender is alive.
+    #[test]
+    fn dropping_the_log_guard_returns_even_with_a_sender_still_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quant.log");
+        let file = super::open_log_file(&path).expect("open");
+        let (sink, guard) = super::spawn_log_writer(file);
+
+        // Stand in for the global subscriber: a clone that is never dropped.
+        let leaked = Box::leak(Box::new(sink));
+        {
+            use std::io::Write as _;
+            leaked.write_all(b"before shutdown\n").unwrap();
+        }
+
+        // Let the writer drain that record and PARK waiting for the next one.
+        // Without this the test is a race: the writer might still be awake when
+        // the stop arrives and exit for the wrong reason, passing even when the
+        // blocking-forever bug is present.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(guard);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the guard must not block on a sender it does not own");
+
+        // And the record written before shutdown still reached the file —
+        // stopping is not a reason to lose the last lines.
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("before shutdown"), "{body:?}");
+    }
+
     use super::*;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
