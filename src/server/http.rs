@@ -2902,10 +2902,36 @@ pub async fn serve(
         }
     }
 
-    let result = axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| Error::Other(e.into()));
+    // Graceful shutdown waits for in-flight requests — but `/events` is an
+    // INFINITE SSE stream, so a single connected client (a console, a browser
+    // tab) would make Ctrl-C hang forever. Bound the wait: give real requests a
+    // moment to finish, then stop regardless and let the long-lived streams be
+    // dropped. A server that cannot be stopped is worse than one that drops a
+    // stream on the way out.
+    let (sig_tx, mut sig_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = sig_tx.send(true);
+    });
+    let mut grace_rx = sig_rx.clone();
+    let serving = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+        let _ = sig_rx.changed().await;
+        println!("\n  shutting down…");
+    });
+    let result = tokio::select! {
+        r = serving => r.map_err(|e| Error::Other(e.into())),
+        _ = async {
+            let _ = grace_rx.changed().await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => {
+            tracing::warn!(
+                grace_s = SHUTDOWN_GRACE.as_secs(),
+                "SHUTDOWN.FORCED: in-flight connections did not finish (a live SSE \
+                 stream never does) — stopping anyway"
+            );
+            Ok(())
+        }
+    };
 
     // Tear down the published session so a stopped server does not advertise a
     // token that no longer authenticates anywhere.
@@ -2914,6 +2940,11 @@ pub async fn serve(
     }
     result
 }
+
+/// How long a stopping server waits for in-flight requests before dropping
+/// what is left. Long enough for a normal request to finish, short enough that
+/// an operator's Ctrl-C is never mistaken for a hang.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Resolve when the OS asks the server to stop, so `with_graceful_shutdown` can
 /// run the session-file cleanup on the way out. Catches Ctrl-C everywhere and,

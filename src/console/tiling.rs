@@ -833,6 +833,21 @@ impl App {
 
     pub fn handle_key(&mut self, k: KeyEvent) {
         self.dirty = true;
+        // Ctrl-C quits, from ANY state — modal, text prompt, or normal.
+        //
+        // In raw mode the terminal does not deliver SIGINT: Ctrl-C arrives as
+        // an ordinary key event, so an app that does not handle it simply
+        // ignores the one keystroke every operator reaches for. Handled first,
+        // before the modal guards and before a widget can capture it as raw
+        // text, so it can never be swallowed. The layout still saves on the way
+        // out (the run loop's normal exit path).
+        if k.code == crossterm::event::KeyCode::Char('c')
+            && k.modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL)
+        {
+            self.quit = true;
+            return;
+        }
         if self.help {
             self.help = false;
             return;
@@ -2100,6 +2115,16 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     }
     let mut fetcher = Fetcher::new(client.clone());
 
+    // A panic in the draw/update path would otherwise leave the terminal in raw
+    // mode on the alternate screen — no echo, no prompt, and the panic message
+    // invisible. Restore first, then print.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
+        ratatui::restore();
+        prev_hook(info);
+    }));
+
     let mut terminal = ratatui::init();
     // Capture mouse events (tab clicks); disabled again on restore.
     let _ = crossterm::execute!(std::io::stdout(), event::EnableMouseCapture);
@@ -2762,6 +2787,41 @@ mod tests {
             first,
             "focus moved to the clicked pane"
         );
+    }
+
+    /// Ctrl-C must quit from ANY state. In raw mode the terminal delivers no
+    /// SIGINT — Ctrl-C is just a key event — so an app that does not handle it
+    /// ignores the one keystroke every operator reaches for.
+    #[test]
+    fn ctrl_c_quits_from_every_state() {
+        // Normal mode.
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('c'), true));
+        assert!(app.quit, "quits from normal");
+
+        // With a modal open (the confirm owns input, but Ctrl-C still wins).
+        let mut app = sample_app();
+        app.confirm = Some(Confirm {
+            message: "apply?".into(),
+            on_yes: super::super::widget::Request::Save {
+                type_name: "t".into(),
+                record_id: None,
+                props: serde_json::Value::Null,
+            },
+        });
+        app.handle_key(key(KeyCode::Char('c'), true));
+        assert!(app.quit, "quits even with a modal open");
+
+        // While the command line is capturing text.
+        let mut app = sample_app();
+        app.cmdline = Some(String::new());
+        app.handle_key(key(KeyCode::Char('c'), true));
+        assert!(app.quit, "quits even while capturing text");
+
+        // A PLAIN 'c' must not quit — only the chord does.
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('c'), false));
+        assert!(!app.quit, "a bare 'c' is not a quit");
     }
 
     #[test]
