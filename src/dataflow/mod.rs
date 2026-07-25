@@ -50,6 +50,7 @@ pub mod reconcile;
 pub mod registry;
 pub mod runtime;
 pub mod service;
+pub mod signal;
 pub mod spec;
 pub mod venue;
 pub mod watcher;

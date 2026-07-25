@@ -17,3 +17,4 @@ pub mod plugins;
 pub mod script;
 pub mod server;
 pub mod store;
+pub mod synth;

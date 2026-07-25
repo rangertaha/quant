@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::dataflow::event::Event;
 use crate::dataflow::frontier::FrontierMerge;
@@ -107,6 +107,12 @@ impl Mutator {
 /// A re-entry cascade longer than this within one tier is a wiring bug (an
 /// echo loop), not a workload — the pending events are dropped with a warning.
 const REENTRY_CASCADE_CAP: u32 = 16;
+
+/// How many buffered frontier tiers a shutdown will flush before giving up. A
+/// bound, not a budget: shutdown must finish, and an unbounded flush over a deep
+/// backlog would turn "stop" into "wait indefinitely". Truncation is logged, so
+/// it is never a silent loss.
+const FLUSH_TIER_CAP: u32 = 100_000;
 
 /// A running slice: services + graph, driven until the sources finish.
 pub struct Runtime {
@@ -304,11 +310,43 @@ impl Runtime {
     /// drained, then shut down and return the EventLog — external inputs plus
     /// everything the nodes emitted, in flow order.
     ///
-    /// Meant for finite sources (replay, tests). Long-running deployments will
-    /// get a `run_until_shutdown` sibling when live feeds arrive.
-    pub async fn run_to_completion(mut self) -> Vec<Event> {
+    /// For FINITE sources (replay, tests): a source that never ends — a live
+    /// feed, or a stalled one — never satisfies the exit condition, so a
+    /// long-running deployment wants [`run_until_shutdown`](Self::run_until_shutdown)
+    /// instead.
+    pub async fn run_to_completion(self) -> Vec<Event> {
+        self.run_until(None).await
+    }
+
+    /// Drive the graph until every service finishes **or** `stop` goes true,
+    /// whichever comes first — then shut down through the same drain path.
+    ///
+    /// This is the deployment entry point. Stopping is not an abort: the loop
+    /// breaks at a ROUND BOUNDARY and falls into the ordinary exit path, so
+    /// services still get the signal and drain, in-flight emissions are still
+    /// processed, and the node metrics are still emitted. Aborting the task
+    /// instead would skip all of that.
+    ///
+    /// A dropped `stop` sender counts as a stop: the owner is gone, and the
+    /// alternative is a runtime nothing can ever reach.
+    pub async fn run_until_shutdown(self, stop: watch::Receiver<bool>) -> Vec<Event> {
+        self.run_until(Some(stop)).await
+    }
+
+    /// The one round loop. `stop` is `None` for [`run_to_completion`], which is
+    /// how the two entry points stay a single implementation rather than two
+    /// that drift. (`None` rather than a never-firing channel: a `watch` whose
+    /// sender has been dropped resolves `changed()` IMMEDIATELY, so a
+    /// never-firing signal is a live footgun.)
+    async fn run_until(mut self, mut stop: Option<watch::Receiver<bool>>) -> Vec<Event> {
         let mut log = Vec::new();
         loop {
+            // A stop that arrives while the graph is busy takes effect at the
+            // next round boundary — checked here rather than only in the idle
+            // branch, or a saturated graph would never notice.
+            if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+                break;
+            }
             // Mutations apply between rounds — never mid-flight.
             self.apply_pending_mutations().await;
             // Emissions from IO services (frontier-exempt) queue for a round.
@@ -340,7 +378,21 @@ impl Runtime {
                     if self.merge.drained() {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    // Idle: wait for work, but stay reachable. A bare sleep here
+                    // is what made a stalled lane unstoppable — the loop would
+                    // tick forever with nothing able to interrupt it.
+                    let stopped = async {
+                        match stop.as_mut() {
+                            Some(rx) => {
+                                let _ = rx.changed().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        _ = stopped => break,
+                        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                    }
                     continue;
                 }
                 self.cascade = 0;
@@ -374,6 +426,34 @@ impl Runtime {
         // fill emitted on the way out still updates positions instead of being
         // a log-only straggler. No forwarding: the services are gone.
         self.bridge.inputs.clear();
+
+        // Flush whatever the frontier still holds. A tier is withheld until no
+        // lane can still produce it, so a run that stops EARLY — a shutdown
+        // signal rather than exhausted sources — leaves accepted Events buffered
+        // behind that watermark. Dropping them would make a graceful stop lose
+        // data the runtime had already taken ownership of, which is exactly the
+        // difference between stopping and aborting. Every lane is closed by now,
+        // so this terminates.
+        let mut flush_guard = 0u32;
+        while !self.merge.drained() && flush_guard < FLUSH_TIER_CAP {
+            flush_guard += 1;
+            let tier = self.merge.next_tier();
+            if tier.is_empty() {
+                // Not drained, yet nothing releasable with every lane closed:
+                // report it rather than spin, since it would mean the frontier
+                // and the lanes disagree about who is finished.
+                tracing::warn!("RUNTIME.FLUSH_STALLED: frontier withholding with all lanes closed");
+                break;
+            }
+            self.run_round(tier, false, false, &mut log);
+        }
+        if flush_guard >= FLUSH_TIER_CAP {
+            tracing::warn!(
+                cap = FLUSH_TIER_CAP,
+                "RUNTIME.FLUSH_TRUNCATED: too many buffered tiers at shutdown"
+            );
+        }
+
         let mut guard = 0u32;
         while (!self.pending_external.is_empty() || !self.pending.is_empty())
             && guard < 2 * REENTRY_CASCADE_CAP
