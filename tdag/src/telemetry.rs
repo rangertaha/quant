@@ -25,3 +25,35 @@ pub fn node_events(node: &str, event_type: &str, out: u64) {
 pub fn node_panic(node: &str) {
     tracing::error!(node, "node.panic");
 }
+
+/// A plugin panicked handling an Event. `handled` is how many it had processed
+/// successfully, which distinguishes "broken from the first Event" (a wiring or
+/// config fault) from "broke after a million" (a data-dependent one).
+pub fn plugin_panic(node: &str, event_type: &str, handled: u64, failures: u64) {
+    tracing::error!(
+        node,
+        event_type,
+        handled,
+        failures,
+        "plugin.panic: event skipped, state kept"
+    );
+}
+
+/// A plugin's state was reset after repeated failures.
+///
+/// Reported at WARN rather than ERROR: the kernel recovered. It is still worth
+/// seeing, because a plugin that resets repeatedly is not healthy — it is being
+/// held up by the supervisor.
+pub fn plugin_reset(node: &str, failures: u64, resets: u64) {
+    tracing::warn!(node, failures, resets, "plugin.reset: state discarded");
+}
+
+/// A plugin exhausted its budget and was detached. Terminal.
+pub fn plugin_removed(node: &str, failures: u64, reason: &str) {
+    tracing::error!(
+        node,
+        failures,
+        reason,
+        "plugin.removed: detached, will not run again"
+    );
+}
