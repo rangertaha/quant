@@ -129,17 +129,8 @@ impl CandleSource for Polymarket {
             .await
             .map_err(|e| Error::VenueUnavailable(e.to_string()))?;
 
-        let status = resp.status();
-        if status.as_u16() == 429 {
-            return Err(Error::VenueRateLimited);
-        }
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(Error::VenueRejected {
-                status: status.as_u16(),
-                body,
-            });
-        }
+        // One shared mapping for every venue (rate limit / auth / rejection).
+        let resp = crate::plugins::sdk::ok_or_venue_error(resp).await?;
 
         let parsed: HistResponse = resp
             .json()

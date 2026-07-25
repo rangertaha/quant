@@ -119,6 +119,54 @@ impl Context {
     }
 }
 
+/// Map a venue's HTTP response onto the engine's error taxonomy, or hand it
+/// back for parsing.
+///
+/// Every adapter used to re-implement this, and the small differences mattered:
+/// a status the engine should treat as *transient* (and therefore retry) versus
+/// one it must not. Doing it once means [`managed::is_transient`] classifies
+/// every venue consistently.
+///
+/// - **429**, and **418** (some venues' "you are banned for now") → `VenueRateLimited`
+/// - **401/403** → a named `VENUE.AUTH_FAILED`, which is permanent, not retryable
+/// - any other non-2xx → `VenueRejected` carrying the venue's own body, which is
+///   usually the only explanation of what was wrong with the request
+/// - 2xx → the response, unread, for the caller to parse
+pub async fn ok_or_venue_error(resp: reqwest::Response) -> Result<reqwest::Response> {
+    let status = resp.status().as_u16();
+    if status == 429 || status == 418 {
+        return Err(crate::core::Error::VenueRateLimited);
+    }
+    // Massive already classified these; folding it in here upgrades every
+    // adapter. An auth failure is permanent — naming it stops it being read as
+    // a generic rejection and keeps `is_transient` correct.
+    if status == 401 || status == 403 {
+        return Err(crate::core::Error::Other(anyhow::anyhow!(
+            "VENUE.AUTH_FAILED: venue rejected the credentials (HTTP {status})"
+        )));
+    }
+    if !resp.status().is_success() {
+        // The body is the venue's explanation; losing it turns a fixable
+        // request error into a bare status code.
+        let body = resp.text().await.unwrap_or_default();
+        return Err(crate::core::Error::VenueRejected { status, body });
+    }
+    Ok(resp)
+}
+
+/// Read a JSON body, reporting a parse failure as a named venue error.
+///
+/// `what` names the payload (`"candle JSON"`), so a malformed response says
+/// which one — a bare serde message does not.
+pub async fn json_body<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    what: &str,
+) -> Result<T> {
+    resp.json::<T>()
+        .await
+        .map_err(|e| crate::core::Error::VenueUnavailable(format!("malformed {what}: {e}")))
+}
+
 /// Apply the **bar boundary contract** every [`DataSource`] promises but each
 /// used to re-implement: oldest-first, de-duplicated by `ts_open`, clamped to
 /// the requested range, and — the step adapters kept forgetting — malformed
@@ -213,6 +261,57 @@ mod tests {
             out[0].is_well_formed(),
             "the good bar survived, not the bad one"
         );
+    }
+
+    /// One mapping for every venue: the status classes an adapter used to
+    /// re-implement, including the auth case only ONE adapter had.
+    #[tokio::test]
+    async fn the_shared_mapping_classifies_every_status_class() {
+        use crate::core::Error;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        async fn hit(status: u16, body: &str) -> Result<reqwest::Response> {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .mount(&server)
+                .await;
+            let resp = crate::net::http_client(Profile::Venue)
+                .get(server.uri())
+                .send()
+                .await
+                .unwrap();
+            ok_or_venue_error(resp).await
+        }
+
+        // Rate limits are TRANSIENT — the wrapper retries these.
+        assert!(matches!(hit(429, "").await, Err(Error::VenueRateLimited)));
+        assert!(
+            matches!(hit(418, "").await, Err(Error::VenueRateLimited)),
+            "418 is a venue ban-for-now, not a teapot"
+        );
+        // Auth is PERMANENT and named, so it is never retried.
+        match hit(401, "").await {
+            Err(Error::Other(e)) => assert!(e.to_string().contains("VENUE.AUTH_FAILED")),
+            other => panic!("expected a named auth failure, got {other:?}"),
+        }
+        // Any other non-2xx carries the venue's own explanation.
+        match hit(400, "bad granularity").await {
+            Err(Error::VenueRejected { status, body }) => {
+                assert_eq!(status, 400);
+                assert!(body.contains("granularity"), "the venue's words survive");
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        // 2xx passes through unread for the caller to parse.
+        assert!(hit(200, "{}").await.is_ok());
+        // And the transient/permanent split matches what the wrapper retries.
+        assert!(managed::is_transient(&Error::VenueRateLimited));
+        assert!(!managed::is_transient(&Error::VenueRejected {
+            status: 400,
+            body: String::new()
+        }));
     }
 
     #[test]
