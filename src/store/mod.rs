@@ -22,6 +22,7 @@
 pub mod auth;
 pub mod entity;
 pub mod event_store;
+pub mod keyed_lock;
 pub mod overrides;
 #[cfg(feature = "postgres")]
 pub mod postgres;

@@ -73,6 +73,11 @@ pub struct Catalog {
     /// need a `Path` (the sibling `RunStore`, `--data-dir` display). Best-effort
     /// for a non-local backend.
     root: PathBuf,
+    /// Serializes the read-merge-write in [`Catalog::write`] per year file.
+    /// Without it two concurrent backfills of the same series each read the old
+    /// file and the later write discards the earlier one's bars — a lost update
+    /// that stays invisible until a `verify` reports the gap.
+    write_locks: std::sync::Arc<crate::store::keyed_lock::KeyedLock>,
 }
 
 impl Catalog {
@@ -90,6 +95,7 @@ impl Catalog {
             prefix,
             base_url: Url::parse("file:///").expect("valid file url"),
             root,
+            write_locks: Default::default(),
         }
     }
 
@@ -123,6 +129,7 @@ impl Catalog {
             prefix,
             base_url,
             root: PathBuf::new(),
+            write_locks: Default::default(),
         }
     }
 
@@ -208,6 +215,9 @@ impl Catalog {
         let mut written = 0;
         for (year, incoming) in by_year {
             let key = self.file(venue, &symbol, tf, year);
+            // Held across the WHOLE read-merge-write: releasing after the read
+            // would be the same race with extra steps.
+            let _guard = self.write_locks.lock(key.as_ref()).await;
             // INCOMING FIRST. `sort_by_key` is stable and `dedup_by_key` keeps
             // the FIRST of each run, so ordering the fresh bars ahead of the
             // stored ones is what makes a re-fetch replace rather than be
@@ -593,6 +603,60 @@ mod tests {
 
     fn sym() -> Symbol {
         Symbol::new("BTC-USD").unwrap()
+    }
+
+    /// Two writers of the SAME series must not lose each other's bars.
+    ///
+    /// `write` reads the year file, merges, and writes it back. Unlocked, two
+    /// concurrent backfills of one series both read the old contents and the
+    /// later write discards the earlier one's rows — and because backfill only
+    /// re-fetches what the gap report asks for, the loss stays invisible until a
+    /// much later `verify`.
+    #[tokio::test]
+    async fn concurrent_writers_to_one_series_do_not_lose_bars() {
+        use chrono::{DateTime, Utc};
+        fn bar_at(ts: i64) -> Bar {
+            Bar {
+                ts_open: DateTime::<Utc>::from_timestamp(ts, 0).unwrap(),
+                ts_close: DateTime::<Utc>::from_timestamp(ts + 3600, 0).unwrap(),
+                open: Price(dec!(100)),
+                high: Price(dec!(110)),
+                low: Price(dec!(90)),
+                close: Price(dec!(105)),
+                volume: Quantity(dec!(1)),
+                symbol: Symbol::new("BTC-USD").unwrap(),
+                venue: Venue::Coinbase,
+                timeframe: Timeframe::H1,
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cat = std::sync::Arc::new(Catalog::new(dir.path()));
+        // Eight tasks, each writing a DISTINCT hour of the same year file.
+        let base = 1_704_067_200i64; // 2024-01-01
+        let mut tasks = Vec::new();
+        for i in 0..8i64 {
+            let cat = cat.clone();
+            tasks.push(tokio::spawn(async move {
+                cat.write(&[bar_at(base + i * 3600)]).await.unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        let back = cat
+            .read(Venue::Coinbase, &sym(), Timeframe::H1)
+            .await
+            .unwrap();
+        assert_eq!(
+            back.len(),
+            8,
+            "every concurrent write survived; got {:?}",
+            back.iter()
+                .map(|b| b.ts_open.timestamp())
+                .collect::<Vec<_>>()
+        );
     }
 
     /// **A cloud backend with a prefix must not double it in `series_url`.** The
