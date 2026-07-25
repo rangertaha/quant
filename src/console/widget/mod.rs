@@ -139,6 +139,8 @@ impl Snapshot {
 /// performs I/O itself).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
+    /// Slide up the key-bindings overlay. Read-only, so it needs no confirm.
+    ShowKeys,
     /// Open the create form for a new record of `type_name`.
     New { type_name: String },
     /// Open the edit form for an existing record.
@@ -420,6 +422,7 @@ pub(crate) fn pending_alerts(grid: &mut Grid, source: &str) -> Vec<Request> {
                 id,
                 props,
             }),
+            Action::ShowKeys => Some(Request::ShowKeys),
             // View-reshaping actions are applied inside the grid (push_actions)
             // and never queued to pending; nothing to route here.
             Action::SetFilters(_) | Action::HideColumns(_) | Action::ShowColumns(_) => None,

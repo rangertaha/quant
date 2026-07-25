@@ -14,6 +14,7 @@ pub mod grid;
 pub mod persist;
 pub mod render;
 pub mod script;
+pub mod settings;
 pub mod theme;
 pub mod tile;
 pub mod tiling;

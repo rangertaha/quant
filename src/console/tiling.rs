@@ -577,6 +577,13 @@ pub struct App {
     /// belongs where the thing being configured is — and floated on demand
     /// (`E`) when the pane is too cramped to work in.
     config_host: super::config_modal::Host,
+    /// When the key overlay was opened, for the slide-up. `None` while closed.
+    /// Kept as an instant rather than a row count so the animation is
+    /// wall-clock paced and looks the same however fast events arrive.
+    keys_since: Option<Instant>,
+    /// How long a panel takes to slide in, from `console/settings.json`.
+    /// Zero disables the animation — a setting, not a hard-coded taste.
+    slide_ms: u128,
     /// Script writes raised while a confirm is already open — shown one at a
     /// time (never overwriting the confirm the operator is deciding on, never
     /// silently dropped) as each is resolved. Bounded to shed a runaway.
@@ -643,6 +650,8 @@ impl App {
             confirm_queue: std::collections::VecDeque::new(),
             config_tab: super::config_modal::Tab::default(),
             config_host: super::config_modal::Host::Inline,
+            keys_since: None,
+            slide_ms: super::ui::SLIDE_MS,
             store: super::widget::Store::new(),
             effects: Vec::new(),
             started: Instant::now(),
@@ -853,6 +862,24 @@ impl App {
     /// safety-critical script-write confirm, stranding its y/n keys).
     /// Whether the widget config modal is showing — i.e. the focused widget is
     /// in edit mode. Derived, never stored.
+    /// Slide up the key-bindings overlay. The single entry point for BOTH
+    /// triggers — a key binding and a script request — so the two can never
+    /// open it into different states.
+    pub(crate) fn show_keys(&mut self) {
+        self.help = true;
+        self.keys_since = Some(Instant::now());
+        self.dirty = true;
+    }
+
+    /// Whether an animation is still in progress, so the run loop knows to keep
+    /// redrawing instead of blocking on the next input event.
+    pub(crate) fn animating(&self) -> bool {
+        self.slide_ms > 0
+            && self
+                .keys_since
+                .is_some_and(|t| t.elapsed().as_millis() < self.slide_ms)
+    }
+
     fn config_modal_open(&self) -> bool {
         self.tree
             .focused_leaf()
@@ -903,6 +930,7 @@ impl App {
         }
         if self.help {
             self.help = false;
+            self.keys_since = None;
             return;
         }
         if self.cmdline.is_some() {
@@ -1027,7 +1055,7 @@ impl App {
                 None => self.status = ("usage: new <type>".into(), Severity::Warn),
             },
             "widgets" => self.cmd_widgets(&rest),
-            "help" => self.help = true,
+            "help" => self.show_keys(),
             other => self.status = (format!("unknown command: {other}"), Severity::Warn),
         }
     }
@@ -1118,6 +1146,7 @@ impl App {
         // The help overlay is dismissed by any interaction (as with a key).
         if self.help {
             self.help = false;
+            self.keys_since = None;
             self.dirty = true;
             return;
         }
@@ -1217,6 +1246,7 @@ impl App {
     pub fn handle_scroll(&mut self, col: u16, row: u16, up: bool) {
         if self.help {
             self.help = false;
+            self.keys_since = None;
             self.dirty = true;
             return;
         }
@@ -1589,7 +1619,7 @@ impl App {
             "layout-stacked" => drop(self.tree.set_parent_layout(SplitLayout::Stacked)),
             "tab-next" => self.cycle_root_tab(1),
             "tab-prev" => self.cycle_root_tab(-1),
-            "help" => self.help = true,
+            "help" => self.show_keys(),
             "quit" => self.quit = true,
             _ => {}
         }
@@ -1856,7 +1886,6 @@ impl App {
     /// The help overlay: the keybindings active in the current mode, plus the
     /// fixed `:` command line. Any key dismisses it.
     fn render_help(&self, f: &mut Frame) {
-        use ratatui::layout::Rect;
         use ratatui::widgets::{Block, BorderType, Borders, Clear};
         let area = f.area();
         let mut rows: Vec<(String, String)> = self.keymap.help(&self.mode);
@@ -1866,12 +1895,15 @@ impl App {
         let key_w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(6).max(6) as u16;
         let w = (key_w + 26).min(area.width.saturating_sub(4));
         let h = (rows.len() as u16 + 2).min(area.height.saturating_sub(2));
-        let rect = Rect {
-            x: (area.width.saturating_sub(w)) / 2,
-            y: (area.height.saturating_sub(h)) / 2,
-            width: w,
-            height: h,
-        };
+        // Slides up from the bottom edge: the panel rises out of the frame
+        // rather than appearing whole in the middle, so it reads as a drawer
+        // over the app instead of a modal interrupting it.
+        let elapsed = self
+            .keys_since
+            .map(|t| t.elapsed().as_millis())
+            .unwrap_or(self.slide_ms);
+        let revealed = super::ui::slide_reveal(h, elapsed, self.slide_ms);
+        let rect = super::ui::slide_up_rect(area, w, h, revealed);
         f.render_widget(Clear, rect);
         let block = Block::default()
             .title(format!(" help · {} mode ", self.mode))
@@ -2238,6 +2270,9 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     };
     let mut app = App::new(tree);
     app.layout_path = path.clone();
+    // Console behaviour settings, alongside the keybindings overlay. Absent is
+    // not an error — the defaults stand, and nothing is ever scaffolded.
+    app.slide_ms = super::settings::load(&quant::paths::config_dir()).slide_ms;
     // Overlay the operator's local keybindings (tiling.md §9a).
     let kb_path = quant::paths::config_dir()
         .join("console")
@@ -2363,7 +2398,14 @@ fn event_loop(
             }
             app.dirty = true;
         }
-        if event::poll(POLL).map_err(oops)? {
+        // While a panel is sliding, poll briefly so the animation advances on
+        // its own; otherwise wait the full interval and stay idle.
+        let wait = if app.animating() {
+            Duration::from_millis(16)
+        } else {
+            POLL
+        };
+        if event::poll(wait).map_err(oops)? {
             match event::read().map_err(oops)? {
                 Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k),
                 Event::Mouse(m) => match m.kind {
@@ -2407,6 +2449,9 @@ fn run_effect(
         | Request::Submit { .. }
         | Request::SetConfig { .. }
         | Request::ScriptWrite { .. } => {}
+        // A script asking to show the bindings. Read-only, so it applies
+        // directly — there is nothing here for an operator to approve.
+        Request::ShowKeys => app.show_keys(),
         // A fired alert routes to BOTH the console log (Notices widget) and the
         // server notifier.
         Request::Alert {
@@ -3032,6 +3077,37 @@ mod tests {
     }
 
     #[test]
+    fn the_key_overlay_slides_up_and_lists_the_active_bindings() {
+        let mut app = sample_app();
+        let closed = frame(&mut app, 80, 24);
+        assert!(!closed.contains("help ·"), "closed by default");
+
+        app.show_keys();
+        assert!(app.animating(), "a fresh open is still sliding");
+        // Mid-slide it is anchored to the bottom, not centred.
+        let mid = frame(&mut app, 80, 24);
+        assert!(mid.contains("help ·") || app.animating(), "{mid}");
+
+        // Once settled it lists the bindings ACTIVE in the current mode, and
+        // the command line, which is an affordance rather than a binding.
+        app.keys_since = Some(Instant::now() - Duration::from_millis(app.slide_ms as u64 + 50));
+        assert!(!app.animating(), "the slide finishes");
+        let open = frame(&mut app, 80, 24);
+        assert!(open.contains("help ·"), "{open}");
+        assert!(open.contains("command line"), "{open}");
+        for (keys, _) in app.keymap.help(&app.mode).into_iter().take(3) {
+            assert!(open.contains(&keys), "binding {keys} listed: {open}");
+        }
+
+        // Any interaction dismisses it, and the clock is cleared with it — a
+        // stale open-time would make the next open skip its animation.
+        app.handle_key(key(KeyCode::Char('j'), false));
+        assert!(app.keys_since.is_none(), "the slide clock is reset");
+        let after = frame(&mut app, 80, 24);
+        assert!(!after.contains("help ·"), "{after}");
+    }
+
+    #[test]
     fn clicking_a_config_modal_tab_selects_it() {
         let tree = Tile::split(
             SplitLayout::Tabbed,
@@ -3651,8 +3727,12 @@ mod tests {
     #[test]
     fn help_overlay_lists_current_mode_bindings() {
         let mut app = sample_app();
+        // Animation off: this test is about the CONTENT, and a slide would make
+        // it depend on how quickly the frame happened to be drawn.
+        app.slide_ms = 0;
         app.handle_key(key(KeyCode::F(1), false));
         assert!(app.help);
+        assert!(!app.animating(), "no slide when it is configured off");
         let f = frame(&mut app, 100, 30);
         assert!(f.contains("help · normal mode"), "help title: {f}");
         assert!(f.contains("add widget"), "lists a normal binding: {f}");

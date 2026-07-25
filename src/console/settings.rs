@@ -1,0 +1,94 @@
+//! Console **behaviour settings** — the operator's `console/settings.json`.
+//!
+//! Sits beside `console/keybindings.json` and follows the same rules: read if
+//! present, defaults if not, and never scaffolded. A missing or malformed file
+//! is not an error — a console that refused to start because a preferences file
+//! had a typo would be a worse console.
+//!
+//! Kept deliberately small. Anything here is a *preference*, never a safety
+//! control: nothing in this file can widen what the console is allowed to do.
+
+use std::path::Path;
+
+use serde::Deserialize;
+
+/// Every configurable console behaviour.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// How long a sliding panel takes to open, in milliseconds. `0` disables
+    /// the animation — for a test, a screen reader, a slow terminal, or simply
+    /// an operator who does not want motion.
+    pub slide_ms: u128,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            slide_ms: super::ui::SLIDE_MS,
+        }
+    }
+}
+
+/// The settings file's path under a config directory.
+pub fn path(config_dir: &Path) -> std::path::PathBuf {
+    config_dir.join("console").join("settings.json")
+}
+
+/// Load the settings, falling back to defaults for anything not set.
+///
+/// A parse failure warns on stderr and yields defaults rather than propagating:
+/// the console must still start. Silence would be worse — an operator whose
+/// settings are being ignored deserves to know why.
+pub fn load(config_dir: &Path) -> Settings {
+    let p = path(config_dir);
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        return Settings::default();
+    };
+    match serde_json::from_str::<Settings>(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("⚠ {}: {e} — console defaults used", p.display());
+            Settings::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, body: &str) {
+        let p = path(dir);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    #[test]
+    fn an_absent_file_is_the_defaults_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(dir.path()), Settings::default());
+        assert_eq!(Settings::default().slide_ms, super::super::ui::SLIDE_MS);
+    }
+
+    #[test]
+    fn a_setting_overrides_its_default_and_the_rest_stand() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), r#"{ "slide_ms": 0 }"#);
+        assert_eq!(load(dir.path()).slide_ms, 0, "animation configured off");
+        write(dir.path(), "{}");
+        assert_eq!(load(dir.path()), Settings::default(), "empty = defaults");
+    }
+
+    /// A typo must not stop the console starting — and must not pass silently
+    /// either, or an operator would wonder why their setting does nothing.
+    #[test]
+    fn a_malformed_file_falls_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "{ not json");
+        assert_eq!(load(dir.path()), Settings::default());
+        // An unknown key is a typo, not a feature — refused, defaults used.
+        write(dir.path(), r#"{ "slyde_ms": 10 }"#);
+        assert_eq!(load(dir.path()), Settings::default());
+    }
+}

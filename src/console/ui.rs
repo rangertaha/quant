@@ -106,6 +106,45 @@ pub fn tab_hits(labels: &[&str]) -> Vec<(u16, u16)> {
     out
 }
 
+/// How long a panel takes to slide fully into view, unless configured
+/// otherwise. Zero disables the animation entirely — which is what a test, a
+/// screen reader, or an operator who simply does not want motion should get.
+pub const SLIDE_MS: u128 = 140;
+
+/// How many of `height` rows are revealed `elapsed_ms` into a slide of
+/// `slide_ms`. A `slide_ms` of zero reveals everything at once.
+///
+/// Time-based, not frame-based: the console redraws on events, so a per-frame
+/// step would run at whatever rate the terminal happens to deliver them and the
+/// same animation would take a different wall-clock time on every machine.
+/// Always reveals at least one row, so the panel is never invisible-but-open.
+pub fn slide_reveal(height: u16, elapsed_ms: u128, slide_ms: u128) -> u16 {
+    if slide_ms == 0 || elapsed_ms >= slide_ms {
+        return height;
+    }
+    let frac = elapsed_ms as f64 / slide_ms as f64;
+    ((height as f64 * frac).round() as u16).clamp(1, height)
+}
+
+/// The rect for a panel of `height` sliding up from the bottom of `area`, with
+/// `revealed` rows currently on screen. Anchored to the bottom edge, so the
+/// panel appears to rise out of it rather than being clipped in place.
+pub fn slide_up_rect(
+    area: ratatui::layout::Rect,
+    width: u16,
+    height: u16,
+    revealed: u16,
+) -> ratatui::layout::Rect {
+    let h = revealed.min(height).min(area.height);
+    let w = width.min(area.width);
+    ratatui::layout::Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + area.height.saturating_sub(h),
+        width: w,
+        height: h,
+    }
+}
+
 /// A horizontal rule the width of an area — a section divider.
 pub fn rule(theme: &Theme, width: u16) -> Line<'static> {
     Line::from(Span::styled(
@@ -673,6 +712,50 @@ mod tests {
         let line = buttons(&theme(), &["Save", "Cancel"], 1);
         let t = text_of(&line);
         assert!(t.contains("Save") && t.contains("Cancel"));
+    }
+
+    #[test]
+    fn a_slide_reveals_over_time_and_is_never_invisible() {
+        // Never zero rows: an "open" panel showing nothing looks like a bug.
+        assert_eq!(slide_reveal(10, 0, SLIDE_MS), 1);
+        assert_eq!(slide_reveal(10, SLIDE_MS / 2, SLIDE_MS), 5);
+        assert_eq!(slide_reveal(10, SLIDE_MS, SLIDE_MS), 10);
+        assert_eq!(
+            slide_reveal(10, SLIDE_MS * 10, SLIDE_MS),
+            10,
+            "never overshoots"
+        );
+        // Configured off: fully open immediately, no animation at all.
+        assert_eq!(slide_reveal(10, 0, 0), 10, "zero disables the slide");
+    }
+
+    #[test]
+    fn a_slide_up_panel_is_anchored_to_the_bottom_edge() {
+        let area = ratatui::layout::Rect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 24,
+        };
+        // Partly revealed: it sits ON the bottom edge, so it reads as rising
+        // out of the frame rather than being clipped in place.
+        let part = slide_up_rect(area, 40, 10, 3);
+        assert_eq!(part.height, 3);
+        assert_eq!(part.y + part.height, area.height, "flush with the bottom");
+        // Fully revealed: same anchor, full height, still centred.
+        let full = slide_up_rect(area, 40, 10, 10);
+        assert_eq!(full.height, 10);
+        assert_eq!(full.y + full.height, area.height);
+        assert_eq!(full.x, part.x, "does not slide sideways as it grows");
+        // Never larger than the screen it is drawn on.
+        let tiny = ratatui::layout::Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 4,
+        };
+        let clamped = slide_up_rect(tiny, 40, 10, 10);
+        assert!(clamped.width <= tiny.width && clamped.height <= tiny.height);
     }
 
     #[test]

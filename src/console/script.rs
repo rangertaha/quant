@@ -254,6 +254,10 @@ pub enum Action {
     HideColumns(Vec<String>),
     /// Show (un-hide) these columns.
     ShowColumns(Vec<String>),
+    /// Slide up the key-bindings overlay. Read-only and dismissible, so unlike
+    /// `Write` it needs no operator confirm — a script showing the operator
+    /// which keys are live cannot change anything.
+    ShowKeys,
 }
 
 /// A row handed to a listener hook: its stable key plus `(column, cell-text)`
@@ -393,6 +397,15 @@ fn parse_action(v: Dynamic) -> Option<Action> {
             return None;
         }
         return Some(Action::Notify { severity, message });
+    }
+    // `#{ keys: true }` — slide up the bindings overlay. Committal like
+    // `notify`: a `keys` key means "this is a keys action", so a malformed one
+    // is rejected rather than falling through to a sibling write.
+    if let Some(v) = obj.get("keys") {
+        return match v {
+            Value::Bool(true) => Some(Action::ShowKeys),
+            _ => None,
+        };
     }
     // `#{ write: #{ type, id?, props } }` — a gated entity write.
     if let Some(write) = obj.get("write").and_then(Value::as_object) {
@@ -772,6 +785,26 @@ fn json_to_dynamic(v: &Value) -> Dynamic {
 
 #[cfg(test)]
 mod tests {
+    /// The second trigger for the key overlay: a widget script asks for it.
+    /// Read-only, so unlike a `write` it needs no operator confirm.
+    #[test]
+    fn a_listener_can_ask_for_the_key_overlay() {
+        let engine = rhai::Engine::new();
+        let show = |src: &str| -> Option<super::Action> {
+            let v: rhai::Dynamic = engine.eval(src).expect("evaluates");
+            super::parse_action(v)
+        };
+        assert!(matches!(
+            show("#{ keys: true }"),
+            Some(super::Action::ShowKeys)
+        ));
+        // Committal: a malformed `keys` is REFUSED rather than falling through
+        // to a sibling write, exactly as `notify` behaves.
+        assert!(show("#{ keys: 1 }").is_none());
+        assert!(show(r#"#{ keys: "yes" }"#).is_none());
+        assert!(show("#{ keys: false }").is_none());
+    }
+
     use super::*;
     use crossterm::event::KeyCode;
 
