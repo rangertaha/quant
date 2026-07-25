@@ -97,6 +97,7 @@ is reference you reach for when you need it.
 | Area | Covers | |
 |---|---|---|
 | [planning/roadmap.md](planning/roadmap.md) | M0–M11, done-criteria, and where each milestone stands | ● |
+| [planning/kernel-and-execution.md](planning/kernel-and-execution.md) | The kernel as an OS, and where the analogy breaks — static graph, signal-only bots, one execution layer, a bidirectional broker, in-band halt | ○ |
 | [planning/completion.md](planning/completion.md) | The active completion roadmap — converge → control surface → cutover → operator-gated money boundary | ● |
 | [planning/backend-plan.md](planning/backend-plan.md) | Forward plan for the API / backend / CLI surfaces — the built-but-unwired backlog, phased | ◐ |
 | [planning/training.md](planning/training.md) | Model-driven bots: train as a job, serve as a signal | ○ |
