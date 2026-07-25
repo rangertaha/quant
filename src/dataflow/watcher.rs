@@ -280,7 +280,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let registry = Arc::new(Registry::with_builtins());
+        let registry = Arc::new(crate::plugins::dataflow::registry());
 
         // Schemas: sma (with input/output overrides) + sink. No services in the
         // DB — the test drives ticks through a gated source.
@@ -438,7 +438,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let registry = Arc::new(Registry::with_builtins());
+        let registry = Arc::new(crate::plugins::dataflow::registry());
 
         for def in [
             TypeDef {
@@ -608,7 +608,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let registry = Arc::new(Registry::with_builtins());
+        let registry = Arc::new(crate::plugins::dataflow::registry());
 
         // Schemas: the sma→sink pipeline (nodes) + the replay_source service.
         for def in [

@@ -25,6 +25,7 @@
 //! - [`egress`] — data goes **out** (`notifier`, `broker`).
 //! - [`process`] — transforms in the **middle** (`strategy`).
 
+pub mod dataflow;
 pub mod egress;
 pub mod ingress;
 pub mod process;

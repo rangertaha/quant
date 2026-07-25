@@ -160,6 +160,70 @@ impl Service for SignalSource {
     }
 }
 
+// -- transform ----------------------------------------------------------------
+
+/// The generic one-in-one-out transform: read a numeric field, apply an affine
+/// function, emit it under a new Type.
+///
+/// Deliberately the dullest possible node. Its job is to be the *middle* of a
+/// graph so a topology can be built and asserted without borrowing a node from
+/// some application — which is what made every kernel test reach for a moving
+/// average and drag a domain into the kernel with it.
+///
+/// Tags and timestamp pass through unchanged, so a downstream sink can still
+/// attribute an Event to its source and detect gaps: a transform must not
+/// destroy the provenance the kernel relies on.
+pub struct Map {
+    input: String,
+    output: String,
+    field: String,
+    scale: f64,
+    offset: f64,
+}
+
+impl Map {
+    pub fn new(input: &str, output: &str, field: &str, scale: f64, offset: f64) -> Map {
+        Map {
+            input: input.into(),
+            output: output.into(),
+            field: field.into(),
+            scale,
+            offset,
+        }
+    }
+
+    /// The identity transform — a pure relay, for testing topology alone.
+    pub fn relay(input: &str, output: &str) -> Map {
+        Map::new(input, output, VALUE_FIELD, 1.0, 0.0)
+    }
+}
+
+impl Node for Map {
+    fn ports(&self) -> Ports {
+        Ports::new(&[&self.input], &[&self.output])
+    }
+
+    fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+        // A malformed Event contributes nothing rather than a NaN that would
+        // poison everything downstream of it.
+        let Some(v) = ev.get_f64(&self.field) else {
+            return;
+        };
+        let mapped = v * self.scale + self.offset;
+        if !mapped.is_finite() {
+            tracing::warn!(node = %self.output, "MAP.NON_FINITE: dropped");
+            return;
+        }
+        let mut next = Event::new(&self.output, ev.ts).field(VALUE_FIELD, Value::Float(mapped));
+        next.tags = ev.tags.clone();
+        // Carry the sequence so gap/duplicate detection survives a hop.
+        if let Some(seq) = ev.get_int(SEQ_FIELD) {
+            next = next.field(SEQ_FIELD, Value::Int(seq));
+        }
+        out.push(next);
+    }
+}
+
 // -- sink ---------------------------------------------------------------------
 
 /// What a [`SignalSink`] observed. Enough to assert that a graph delivered what

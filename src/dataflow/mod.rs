@@ -41,7 +41,6 @@
 
 pub mod builtin;
 pub mod event;
-pub mod feed;
 pub mod frontier;
 pub mod graph;
 pub mod mutate;
@@ -52,11 +51,9 @@ pub mod runtime;
 pub mod service;
 pub mod signal;
 pub mod spec;
-pub mod venue;
 pub mod watcher;
 
 pub use event::{Event, Value};
-pub use feed::LiveFeed;
 pub use frontier::FrontierMerge;
 pub use graph::{BuildError, Graph, GraphBuilder, NodeStats};
 pub use mutate::{apply_changeset, validate_only};
@@ -68,5 +65,4 @@ pub use registry::Registry;
 pub use runtime::{MutateError, Mutator, Runtime};
 pub use service::{Service, Supervisor};
 pub use spec::{config_hash, diff_ids, ChangeSet, GraphSpec, NodeSpec};
-pub use venue::GatedVenueBroker;
 pub use watcher::{spawn_watcher, AppliedState, WatcherHandle};

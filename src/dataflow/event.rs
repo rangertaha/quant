@@ -24,6 +24,17 @@ pub enum Value {
 
 impl Value {
     /// The `i64` behind an [`Value::Int`] (money in base units), else `None`.
+    /// This value as `f64` — an Int widens, a Float passes through, anything
+    /// else is `None`. Lossy above 2^53 by construction, which is why money
+    /// stays on [`as_int`](Self::as_int).
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int(v) => Some(*v as f64),
+            Value::Float(v) => Some(*v),
+            _ => None,
+        }
+    }
+
     pub fn as_int(&self) -> Option<i64> {
         match self {
             Value::Int(v) => Some(*v),
@@ -72,6 +83,16 @@ impl Event {
     /// Read an integer field (money base units), if present and integer-typed.
     pub fn get_int(&self, key: &str) -> Option<i64> {
         self.fields.get(key).and_then(Value::as_int)
+    }
+
+    /// A numeric field as `f64`, whether it was stored as an Int or a Float.
+    /// Generic nodes work in `f64` because they cannot know a domain's scaling
+    /// convention; a domain node that needs exactness reads [`get_int`] instead
+    /// and keeps its scaled-integer arithmetic.
+    ///
+    /// [`get_int`]: Self::get_int
+    pub fn get_f64(&self, key: &str) -> Option<f64> {
+        self.fields.get(key).and_then(Value::as_f64)
     }
 
     /// Render as InfluxDB line protocol — proof the shape is exactly that, and a

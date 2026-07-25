@@ -20,11 +20,11 @@ use tokio::task::JoinHandle;
 
 use crate::core::event::Side;
 use crate::core::{Price, Quantity, Symbol};
-use crate::dataflow::builtin::FRAC_ONE;
 use crate::dataflow::event::{Event, Value};
 use crate::dataflow::node::Ports;
 use crate::dataflow::service::{Service, ServiceIo};
 use crate::engine::broker::Order;
+use crate::plugins::dataflow::strategy::FRAC_ONE;
 use crate::plugins::egress::broker::PolymarketBroker;
 
 /// An input-consuming service that SIGNS approved orders and refuses to send.

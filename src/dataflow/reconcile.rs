@@ -315,7 +315,7 @@ mod tests {
         // Pins the fingerprint special-case to the actual factory name: if the
         // `rhai_node` factory is renamed, this fails so the const is updated.
         assert!(
-            Registry::with_builtins().has_node(SCRIPT_NODE_TYPE),
+            crate::plugins::dataflow::registry().has_node(SCRIPT_NODE_TYPE),
             "registry registers the script-node factory under SCRIPT_NODE_TYPE"
         );
     }
@@ -411,7 +411,9 @@ mod tests {
         let log_path = dir.path().join("events.lp");
         seed(&store, "sma", log_path.to_str().unwrap()).await;
 
-        let reconciled = reconcile(&store, &Registry::with_builtins()).await.unwrap();
+        let reconciled = reconcile(&store, &crate::plugins::dataflow::registry())
+            .await
+            .unwrap();
         assert_eq!(reconciled.services.len(), 1, "one replay service");
         assert_eq!(reconciled.graph.len(), 2, "sma + sink nodes");
 
@@ -451,7 +453,9 @@ mod tests {
             .await
             .unwrap();
 
-        let reconciled = reconcile(&store, &Registry::with_builtins()).await.unwrap();
+        let reconciled = reconcile(&store, &crate::plugins::dataflow::registry())
+            .await
+            .unwrap();
         assert_eq!(reconciled.graph.len(), 1, "only the sink remains");
     }
 
@@ -459,7 +463,8 @@ mod tests {
     /// its node half (the service branch won every entity). Now a hard error.
     #[tokio::test]
     async fn a_dual_registered_schema_is_refused() {
-        use crate::dataflow::builtin::{ReplaySource, Sma};
+        use crate::dataflow::builtin::ReplaySource;
+        use crate::plugins::dataflow::indicator::Sma;
         let dir = tempfile::tempdir().unwrap();
         let store = EntityStore::open(dir.path().join("entities.db"))
             .await
@@ -503,7 +508,7 @@ mod tests {
         let log_path = dir.path().join("events.lp");
         seed(&store, "tick", log_path.to_str().unwrap()).await;
 
-        let err = reconcile(&store, &Registry::with_builtins())
+        let err = reconcile(&store, &crate::plugins::dataflow::registry())
             .await
             .err()
             .expect("mismatched wiring must fail");
