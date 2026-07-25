@@ -22,13 +22,20 @@ use crate::backtest::{run as run_backtest, BacktestConfig, Metrics};
 use crate::core::{Bar, Error, Result, Symbol, Timeframe, Venue};
 use crate::data::{Catalog, Storage};
 use crate::engine::{FillConfig, GateLimits, SizerConfig};
-use crate::plugins::process::strategy::{SmaCross, Strategy};
+use crate::plugins::process::strategy::SmaCross;
 use crate::server::jobs::data::{
     from_field, parse_symbol, parse_timeframe, parse_venue, required_str, symbol_field,
     timeframe_field, to_field, venue_field,
 };
 use crate::server::jobs::{param, Job, JobCtx, JobOutcome};
 use crate::server::plugins::{FieldKind, FieldSpec};
+
+/// The most `(fast, slow)` pairs one sweep may run.
+///
+/// Bounds both the memory to hold the grid and the CPU to replay it. Each combo
+/// is a full backtest over the whole bar set, so this is a real work bound, not
+/// just an allocation one — a grid an operator can wait for.
+const MAX_SWEEP_COMBOS: usize = 10_000;
 use crate::server::runs::{RunArtifact, RunStore};
 
 // -- shared: bars, config, and the built-in strategy ------------------------
@@ -223,26 +230,49 @@ impl Job for BacktestJob {
         let bars = load_bars(&catalog, venue, &symbol, tf, &params).await?;
         let config = build_config(&params)?;
 
-        // Build the strategy before reporting progress so a bad script or bad
-        // periods fail as JOB.BAD_PARAMS rather than mid-replay.
-        let mut sma;
-        let mut scripted;
-        let (strategy, label): (&mut dyn Strategy, String) =
-            match params.get("bot").and_then(|v| v.as_str()) {
-                Some(source) => {
-                    scripted = crate::script::RhaiBot::compile("bot", source)?;
-                    (&mut scripted, "bot".to_string())
-                }
-                None => {
-                    let fast = u64_field(&params, "fast", 20);
-                    let slow = u64_field(&params, "slow", 50);
-                    sma = make_sma(fast, slow)?;
-                    (&mut sma, format!("sma_cross({fast},{slow})"))
-                }
-            };
+        // Validate the strategy HERE so a bad script or bad periods fail as
+        // JOB.BAD_PARAMS rather than mid-replay; it is rebuilt inside the
+        // blocking task below (a compile is trivial next to a replay, and the
+        // Rhai bot is not Send).
+        let bot_src: Option<String> = params
+            .get("bot")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let fast = u64_field(&params, "fast", 20);
+        let slow = u64_field(&params, "slow", 50);
+        match &bot_src {
+            Some(src) => {
+                crate::script::RhaiBot::compile("bot", src)?;
+            }
+            None => {
+                make_sma(fast, slow)?;
+            }
+        }
 
         ctx.progress(0.4, format!("replaying {} bars", bars.len()));
-        let result = run_backtest(&bars, strategy, &config)?;
+        // Replay on a BLOCKING thread, like the sweep beside it. `run_backtest`
+        // is CPU-bound (millions of bars, up to MAX_OPS of script per bar); run
+        // on a runtime worker it starves every other task on that runtime —
+        // including the live loop's `rx.recv()` and, critically, the `kill`
+        // command, which becomes unreachable exactly when it is needed.
+        let (result, label, bars) = tokio::task::spawn_blocking(move || {
+            let out = match &bot_src {
+                Some(src) => {
+                    let mut bot = crate::script::RhaiBot::compile("bot", src)?;
+                    (run_backtest(&bars, &mut bot, &config)?, "bot".to_string())
+                }
+                None => {
+                    let mut sma = make_sma(fast, slow)?;
+                    (
+                        run_backtest(&bars, &mut sma, &config)?,
+                        format!("sma_cross({fast},{slow})"),
+                    )
+                }
+            };
+            Ok::<_, Error>((out.0, out.1, bars))
+        })
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("JOB.PANIC: replay task failed: {e}")))??;
 
         // Persist the run as an artifact so the dashboard renders it exactly as
         // it renders a paper or live run (docs/planning/ui.md) — same shape, keyed by id.
@@ -365,6 +395,22 @@ impl Job for SweepJob {
 
         let fasts = parse_grid(&params, "fast")?;
         let slows = parse_grid(&params, "slow")?;
+        // Bound the CROSS-PRODUCT before building it. `parse_grid` bounds each
+        // element but not the array length, and the pairs are materialized
+        // before any total is known: two 100k-element arrays (a ~1.4 MB body,
+        // well under the request limit) are ~5e9 pairs ≈ 80 GB. An allocation
+        // failure is an uncatchable `abort`, so it would take the whole serve
+        // process down — the live loop and any open position with it. This is
+        // the same hazard `make_sma` guards per-period; the pairing was missed.
+        let pairs = fasts.len().saturating_mul(slows.len());
+        if pairs > MAX_SWEEP_COMBOS {
+            return Err(Error::Other(anyhow::anyhow!(
+                "JOB.BAD_PARAMS: the grid is {pairs} combinations ({} × {}), over the \
+                 limit of {MAX_SWEEP_COMBOS} — narrow the ranges",
+                fasts.len(),
+                slows.len(),
+            )));
+        }
         // Only valid pairs — `fast >= slow` is not a strategy, and pre-filtering
         // keeps the grid honest rather than counting combinations it will skip.
         let combos: Vec<(usize, usize)> = fasts

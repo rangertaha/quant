@@ -73,12 +73,19 @@ pub struct Catalog {
     /// need a `Path` (the sibling `RunStore`, `--data-dir` display). Best-effort
     /// for a non-local backend.
     root: PathBuf,
-    /// Serializes the read-merge-write in [`Catalog::write`] per year file.
-    /// Without it two concurrent backfills of the same series each read the old
-    /// file and the later write discards the earlier one's bars — a lost update
-    /// that stays invisible until a `verify` reports the gap.
-    write_locks: std::sync::Arc<crate::store::keyed_lock::KeyedLock>,
 }
+
+/// Serializes the read-merge-write in [`Catalog::write`] per year file.
+///
+/// **Process-wide, deliberately.** A per-`Catalog` lock would be useless here:
+/// `Catalog` is not shared — every job and every HTTP read constructs its own
+/// (`BackfillJob::run`, `ReconcileJob::run`, `/bars`, …), so two concurrent
+/// backfills of one series would take locks on two DIFFERENT maps, both
+/// succeed immediately, and the later write would still discard the earlier
+/// one's bars. Keying on the store path in one static is what actually
+/// serializes them.
+static WRITE_LOCKS: std::sync::LazyLock<crate::store::keyed_lock::KeyedLock> =
+    std::sync::LazyLock::new(crate::store::keyed_lock::KeyedLock::new);
 
 impl Catalog {
     /// A catalogue over the local filesystem rooted at `dir` — the zero-config
@@ -95,7 +102,6 @@ impl Catalog {
             prefix,
             base_url: Url::parse("file:///").expect("valid file url"),
             root,
-            write_locks: Default::default(),
         }
     }
 
@@ -129,7 +135,6 @@ impl Catalog {
             prefix,
             base_url,
             root: PathBuf::new(),
-            write_locks: Default::default(),
         }
     }
 
@@ -217,7 +222,7 @@ impl Catalog {
             let key = self.file(venue, &symbol, tf, year);
             // Held across the WHOLE read-merge-write: releasing after the read
             // would be the same race with extra steps.
-            let _guard = self.write_locks.lock(key.as_ref()).await;
+            let _guard = WRITE_LOCKS.lock(key.as_ref()).await;
             // INCOMING FIRST. `sort_by_key` is stable and `dedup_by_key` keeps
             // the FIRST of each run, so ordering the fresh bars ahead of the
             // stored ones is what makes a re-fetch replace rather than be
@@ -631,13 +636,18 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let cat = std::sync::Arc::new(Catalog::new(dir.path()));
-        // Eight tasks, each writing a DISTINCT hour of the same year file.
+        // SEPARATE Catalog instances — what actually happens in production:
+        // every job and every HTTP read constructs its own (BackfillJob::run,
+        // ReconcileJob::run, /bars, …). A per-instance lock would take two
+        // different maps here and serialize nothing, which is why the lock is
+        // process-wide.
+        let root = dir.path().to_path_buf();
         let base = 1_704_067_200i64; // 2024-01-01
         let mut tasks = Vec::new();
         for i in 0..8i64 {
-            let cat = cat.clone();
+            let root = root.clone();
             tasks.push(tokio::spawn(async move {
+                let cat = Catalog::new(&root);
                 cat.write(&[bar_at(base + i * 3600)]).await.unwrap();
             }));
         }
@@ -645,7 +655,7 @@ mod tests {
             t.await.unwrap();
         }
 
-        let back = cat
+        let back = Catalog::new(dir.path())
             .read(Venue::Coinbase, &sym(), Timeframe::H1)
             .await
             .unwrap();
