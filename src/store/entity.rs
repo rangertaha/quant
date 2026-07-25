@@ -384,32 +384,38 @@ impl EntityStore {
 
     /// Create a relationship edge `from -[edge]-> to`, validated against the FROM
     /// entity type's [`RelationDef`]: the edge must be declared, the target entity
-    /// must exist and be of the declared `target_type`, and a `One` cardinality
+    /// must exist and be of a declared `target_type`, and a `One` cardinality
     /// permits at most one edge of that name. Idempotent — relating an already
     /// related pair is a no-op, not a duplicate edge.
+    ///
+    /// A type may declare the SAME edge name several times with different
+    /// targets, and the matching relation is the one whose `target_type` is the
+    /// target's actual type. That is what makes fan-out expressible: a dataflow
+    /// node feeding both a strategy and an event log declares `feeds` twice, and
+    /// [`crate::dataflow::reconcile`] already walks every `feeds` relation. Were
+    /// the lookup by edge name alone, the first declaration would win and the
+    /// second target would be rejected as a bad target type.
     pub async fn relate(&self, from_id: &str, edge: &str, to_id: &str) -> Result<()> {
         check_ident("relation edge", edge)?;
         let from = self.require_entity(from_id).await?;
         let def = self.require_type(&from.type_name).await?;
-        let rel = def
-            .relations
-            .iter()
-            .find(|r| r.edge == edge)
-            .ok_or_else(|| {
-                Error::Other(anyhow::anyhow!(
-                    "ENTITY.UNKNOWN_RELATION: type '{}' declares no edge '{edge}'",
-                    from.type_name
-                ))
-            })?;
-
-        let to = self.require_entity(to_id).await?;
-        if to.type_name != rel.target_type {
+        let declared: Vec<&RelationDef> = def.relations.iter().filter(|r| r.edge == edge).collect();
+        if declared.is_empty() {
             return Err(Error::Other(anyhow::anyhow!(
-                "ENTITY.BAD_RELATION_TARGET: edge '{edge}' points to '{}', but {to_id} is '{}'",
-                rel.target_type,
-                to.type_name
+                "ENTITY.UNKNOWN_RELATION: type '{}' declares no edge '{edge}'",
+                from.type_name
             )));
         }
+
+        let to = self.require_entity(to_id).await?;
+        let Some(rel) = declared.iter().find(|r| r.target_type == to.type_name) else {
+            let allowed: Vec<&str> = declared.iter().map(|r| r.target_type.as_str()).collect();
+            return Err(Error::Other(anyhow::anyhow!(
+                "ENTITY.BAD_RELATION_TARGET: edge '{edge}' points to '{}', but {to_id} is '{}'",
+                allowed.join("' or '"),
+                to.type_name
+            )));
+        };
 
         // Idempotent, and enforce `One` against a DIFFERENT existing target.
         let existing = self.related_ids(from_id, edge).await?;
@@ -849,6 +855,69 @@ mod tests {
         assert!(
             err.to_string().contains("ENTITY.BAD_RELATION_TARGET"),
             "{err}"
+        );
+    }
+
+    /// One edge name, several declared targets — the shape a dataflow fan-out
+    /// needs (`sma` feeds both the strategy AND the event log). Looking the
+    /// relation up by edge name alone would let the first declaration win and
+    /// reject every other target as wrongly typed.
+    #[tokio::test]
+    async fn one_edge_name_may_declare_several_targets() {
+        let s = store().await;
+        for (name, relations) in [
+            (
+                "sma",
+                vec![
+                    RelationDef {
+                        edge: "feeds".into(),
+                        target_type: "strategy".into(),
+                        cardinality: Cardinality::Many,
+                    },
+                    RelationDef {
+                        edge: "feeds".into(),
+                        target_type: "event_log".into(),
+                        cardinality: Cardinality::Many,
+                    },
+                ],
+            ),
+            ("strategy", vec![]),
+            ("event_log", vec![]),
+        ] {
+            s.define_type(&TypeDef {
+                name: name.into(),
+                kind: EntityKind::Thing,
+                properties: vec![],
+                relations,
+            })
+            .await
+            .unwrap();
+        }
+        let sma = s.create_entity("sma", BTreeMap::new()).await.unwrap();
+        let strat = s.create_entity("strategy", BTreeMap::new()).await.unwrap();
+        let log = s.create_entity("event_log", BTreeMap::new()).await.unwrap();
+
+        s.relate(&sma.id, "feeds", &strat.id).await.unwrap();
+        s.relate(&sma.id, "feeds", &log.id).await.unwrap();
+        assert_eq!(s.list_related(&sma.id, "feeds").await.unwrap().len(), 2);
+
+        // A target of no declared type is still refused, and the message names
+        // every target the edge does accept.
+        s.define_type(&TypeDef {
+            name: "other".into(),
+            kind: EntityKind::Thing,
+            properties: vec![],
+            relations: vec![],
+        })
+        .await
+        .unwrap();
+        let other = s.create_entity("other", BTreeMap::new()).await.unwrap();
+        let err = s.relate(&sma.id, "feeds", &other.id).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ENTITY.BAD_RELATION_TARGET"), "{msg}");
+        assert!(
+            msg.contains("strategy") && msg.contains("event_log"),
+            "{msg}"
         );
     }
 
