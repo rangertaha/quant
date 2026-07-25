@@ -197,6 +197,41 @@ enum Place {
     SplitCols,
 }
 
+/// One thing the find palette can take you to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FindItem {
+    /// An open pane — selecting it moves focus there.
+    Pane { id: u64, label: String },
+    /// A placeable widget kind — selecting it adds one.
+    Widget { kind: String },
+}
+
+impl FindItem {
+    /// What is matched against, and shown.
+    fn label(&self) -> &str {
+        match self {
+            FindItem::Pane { label, .. } => label,
+            FindItem::Widget { kind } => kind,
+        }
+    }
+
+    /// A one-word category, so a list mixing panes and widgets is readable.
+    fn kind_str(&self) -> &'static str {
+        match self {
+            FindItem::Pane { .. } => "pane",
+            FindItem::Widget { .. } => "widget",
+        }
+    }
+}
+
+/// The find palette's state.
+struct Find {
+    query: String,
+    /// Index into the FILTERED list, not the full one — the selection follows
+    /// what is on screen, which is the only thing the operator can see.
+    sel: usize,
+}
+
 /// The `Ctrl-w n` widget picker (modal): choose a kind to place.
 struct Picker {
     items: Vec<String>,
@@ -581,6 +616,9 @@ pub struct App {
     /// Kept as an instant rather than a row count so the animation is
     /// wall-clock paced and looks the same however fast events arrive.
     keys_since: Option<Instant>,
+    /// The find palette, when open: a live query over the tile tree and the
+    /// widget catalog, shown in the same sliding drawer as the key overlay.
+    find: Option<Find>,
     /// How long a panel takes to slide in, from `console/settings.json`.
     /// Zero disables the animation — a setting, not a hard-coded taste.
     slide_ms: u128,
@@ -653,6 +691,7 @@ impl App {
             config_tab: super::config_modal::Tab::default(),
             config_host: super::config_modal::Host::Inline,
             keys_since: None,
+            find: None,
             slide_ms: super::ui::SLIDE_MS,
             keys_height_pct: 75,
             store: super::widget::Store::new(),
@@ -883,6 +922,159 @@ impl App {
                 .is_some_and(|t| t.elapsed().as_millis() < self.slide_ms)
     }
 
+    /// Everything the palette can find: the open panes first (you are more
+    /// often going somewhere than adding something), then the placeable widget
+    /// kinds.
+    fn find_items(&self) -> Vec<FindItem> {
+        let mut out = Vec::new();
+        // One walk, here rather than a new Tile method: the label is a console
+        // presentation concern (a pane's given name, falling back to its widget
+        // kind), not something the tile tree should have an opinion about.
+        fn walk(t: &Tile, out: &mut Vec<FindItem>) {
+            match t {
+                Tile::Leaf {
+                    id, name, widget, ..
+                } => out.push(FindItem::Pane {
+                    id: *id,
+                    label: name.clone().unwrap_or_else(|| widget.kind.clone()),
+                }),
+                Tile::Split { children, .. } => {
+                    for c in children {
+                        walk(c, out);
+                    }
+                }
+            }
+        }
+        walk(&self.tree, &mut out);
+        for kind in widget::catalog() {
+            out.push(FindItem::Widget {
+                kind: kind.to_string(),
+            });
+        }
+        for t in widget::entity_types(&self.snapshot) {
+            out.push(FindItem::Widget {
+                kind: format!("table:{t}"),
+            });
+            out.push(FindItem::Widget {
+                kind: format!("records:{t}"),
+            });
+        }
+        for name in self.scripts.names() {
+            out.push(FindItem::Widget {
+                kind: format!("script:{name}"),
+            });
+        }
+        out
+    }
+
+    /// The items matching the current query. Case-insensitive substring, not
+    /// fuzzy: a predictable match is easier to aim at than a clever one, and an
+    /// empty query lists everything so the palette doubles as a directory.
+    fn find_matches(&self) -> Vec<FindItem> {
+        let Some(f) = &self.find else {
+            return Vec::new();
+        };
+        let q = f.query.to_ascii_lowercase();
+        self.find_items()
+            .into_iter()
+            .filter(|i| q.is_empty() || i.label().to_ascii_lowercase().contains(&q))
+            .collect()
+    }
+
+    /// Open the find palette, reusing the drawer's slide.
+    pub(crate) fn open_find(&mut self, query: &str) {
+        self.find = Some(Find {
+            query: query.to_string(),
+            sel: 0,
+        });
+        self.help = false;
+        self.keys_since = Some(Instant::now());
+        self.dirty = true;
+    }
+
+    /// Route a key while the palette is open. Returns false if it is not open.
+    fn find_key(&mut self, code: crossterm::event::KeyCode) -> bool {
+        use crossterm::event::KeyCode;
+        if self.find.is_none() {
+            return false;
+        }
+        let n = self.find_matches().len();
+        let f = self.find.as_mut().expect("open");
+        match code {
+            KeyCode::Esc => {
+                self.find = None;
+                self.keys_since = None;
+            }
+            KeyCode::Backspace => {
+                f.query.pop();
+                f.sel = 0;
+            }
+            KeyCode::Down => f.sel = if n == 0 { 0 } else { (f.sel + 1) % n },
+            KeyCode::Up => f.sel = if n == 0 { 0 } else { (f.sel + n - 1) % n },
+            KeyCode::Enter => self.find_confirm(),
+            KeyCode::Char(c) => {
+                f.query.push(c);
+                // The selection is an index into the FILTERED list, so it has
+                // to reset when the filter changes or it would point at
+                // whatever now happens to sit at that position.
+                f.sel = 0;
+            }
+            _ => {}
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Act on the selected item and close.
+    fn find_confirm(&mut self) {
+        let matches = self.find_matches();
+        let sel = self.find.as_ref().map(|f| f.sel).unwrap_or(0);
+        let Some(item) = matches.get(sel).cloned() else {
+            self.status = ("nothing matched".into(), Severity::Warn);
+            self.find = None;
+            self.keys_since = None;
+            return;
+        };
+        self.find = None;
+        self.keys_since = None;
+        match item {
+            FindItem::Pane { id, label } => {
+                if self.tree.focus_leaf(id) {
+                    self.status = (format!("focused {label}"), Severity::Info);
+                }
+            }
+            FindItem::Widget { kind } => {
+                // Selecting always NAVIGATES to the thing selected: an existing
+                // pane is focused, and a new one is focused after being placed.
+                // Adding a widget and leaving the operator somewhere else would
+                // make the palette feel like it had ignored them.
+                let before: Vec<u64> = self
+                    .find_items()
+                    .into_iter()
+                    .filter_map(|i| match i {
+                        FindItem::Pane { id, .. } => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                self.tree.add_widget(spec_from_pick(&kind));
+                // Focus whichever pane is new — found by diffing, so it does
+                // not depend on where `add_widget` chose to put it.
+                let new_id = self
+                    .find_items()
+                    .into_iter()
+                    .filter_map(|i| match i {
+                        FindItem::Pane { id, .. } => Some(id),
+                        _ => None,
+                    })
+                    .find(|id| !before.contains(id));
+                if let Some(id) = new_id {
+                    self.tree.focus_leaf(id);
+                }
+                self.status = (format!("added {kind}"), Severity::Info);
+            }
+        }
+    }
+
     fn config_modal_open(&self) -> bool {
         self.tree
             .focused_leaf()
@@ -934,6 +1126,11 @@ impl App {
         if self.help {
             self.help = false;
             self.keys_since = None;
+            return;
+        }
+        // The palette owns every key while it is open: it is a text prompt, so
+        // a stray binding must not fire from what the operator is typing.
+        if self.find_key(k.code) {
             return;
         }
         if self.cmdline.is_some() {
@@ -1076,6 +1273,7 @@ impl App {
             },
             "widgets" => self.cmd_widgets(rest),
             "search" => self.cmd_search(rest),
+            "find" => self.open_find(&rest.join(" ")),
             "commands" => self.cmd_commands(),
             "help" => self.show_keys(),
             // Unreachable while the table and this match agree; reported rather
@@ -1929,6 +2127,9 @@ impl App {
         if let Some(c) = &self.confirm {
             self.render_confirm(f, c);
         }
+        if self.find.is_some() {
+            self.render_find(f, body);
+        }
         if self.help {
             // `body`, not the whole frame: the overlay rises from the TOP of
             // the input bar and must never cover it (the operator has to see
@@ -1936,6 +2137,64 @@ impl App {
             // safety signal that nothing may obscure).
             self.render_help(f, body);
         }
+    }
+
+    /// The find palette, in the same sliding drawer as the key overlay — same
+    /// geometry, same cap, same anchor above the input bar.
+    fn render_find(&self, f: &mut Frame, area: ratatui::layout::Rect) {
+        use ratatui::text::{Line, Span};
+        use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+        let Some(find) = &self.find else { return };
+        let matches = self.find_matches();
+
+        let w = 60u16.min(area.width.saturating_sub(2));
+        let cap = (area.height as u32 * self.keys_height_pct as u32 / 100) as u16;
+        // query line + matches, inside a border.
+        let want = matches.len() as u16 + 3;
+        let h = want.min(cap.max(3)).min(area.height);
+        let elapsed = self
+            .keys_since
+            .map(|t| t.elapsed().as_millis())
+            .unwrap_or(self.slide_ms);
+        let revealed = super::ui::slide_reveal(h, elapsed, self.slide_ms);
+        let rect = super::ui::slide_up_rect(area, w, h, revealed);
+
+        f.render_widget(Clear, rect);
+        let block = Block::default()
+            .title(format!(" find · {} match(es) ", matches.len()))
+            .title_style(self.theme.title())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Plain)
+            .border_style(self.theme.border(true))
+            .style(self.theme.panel());
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.height == 0 {
+            return;
+        }
+
+        let mut lines: Vec<Line> = Vec::new();
+        lines.push(Line::from(vec![
+            Span::styled("/ ", self.theme.title()),
+            Span::raw(find.query.clone()),
+            Span::styled("▏", self.theme.focus()),
+        ]));
+        // Window the list so the selection is always on screen — a selection
+        // scrolled out of view is indistinguishable from no selection at all.
+        let rows = inner.height.saturating_sub(1) as usize;
+        let top = find.sel.saturating_sub(rows.saturating_sub(1));
+        for (i, item) in matches.iter().enumerate().skip(top).take(rows) {
+            let style = if i == find.sel {
+                self.theme.focus()
+            } else {
+                self.theme.base()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{:<7} ", item.kind_str()), self.theme.title()),
+                Span::styled(item.label().to_string(), style),
+            ]));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     /// The gated-write confirm modal — a bordered box with the message + y/n.
@@ -3324,6 +3583,96 @@ mod tests {
         for c in super::super::command::ALL {
             assert!(app.status.0.contains(c.name), "{} listed", c.name);
         }
+    }
+
+    #[test]
+    fn the_find_palette_searches_panes_and_widgets_and_navigates() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 30);
+
+        app.open_find("");
+        let all = app.find_matches();
+        assert!(
+            all.iter().any(|i| matches!(i, FindItem::Pane { .. })),
+            "open panes are findable"
+        );
+        assert!(
+            all.iter().any(|i| matches!(i, FindItem::Widget { .. })),
+            "placeable widgets are findable"
+        );
+
+        // Typing filters, case-insensitively, and the drawer shows the result.
+        let target = all
+            .iter()
+            .find_map(|i| match i {
+                FindItem::Pane { label, id } => Some((label.clone(), *id)),
+                _ => None,
+            })
+            .expect("a pane");
+        for c in target.0.to_uppercase().chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        let shown = frame(&mut app, 100, 30);
+        assert!(shown.contains("find ·"), "drawn in the drawer: {shown}");
+        assert!(
+            app.find_matches().iter().any(|i| i.label() == target.0),
+            "case-insensitive match"
+        );
+
+        // Enter NAVIGATES to it and closes the palette.
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.find.is_none(), "closed on select");
+        assert_eq!(
+            app.tree.focused_leaf().map(Tile::id),
+            Some(target.1),
+            "the app navigated to the selection"
+        );
+    }
+
+    #[test]
+    fn selecting_a_widget_places_it_and_focuses_it() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 30);
+        let before = app.tree.focused_leaf().map(Tile::id);
+
+        app.open_find("");
+        // Select the first WIDGET entry.
+        let matches = app.find_matches();
+        let idx = matches
+            .iter()
+            .position(|i| matches!(i, FindItem::Widget { .. }))
+            .expect("a widget entry");
+        app.find.as_mut().unwrap().sel = idx;
+        app.handle_key(key(KeyCode::Enter, false));
+
+        assert!(app.find.is_none());
+        let after = app.tree.focused_leaf().map(Tile::id);
+        assert_ne!(after, before, "focus moved to the newly placed widget");
+    }
+
+    /// The palette is a text prompt: keys must not leak into bindings, and Esc
+    /// closes it without acting.
+    #[test]
+    fn the_palette_owns_its_keys_and_esc_cancels() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 30);
+        let before = app.tree.focused_leaf().map(Tile::id);
+
+        app.open_find("");
+        // 'q' would quit if it leaked to the binding layer.
+        app.handle_key(key(KeyCode::Char('q'), false));
+        assert!(!app.quit, "typing does not fire bindings");
+        assert_eq!(app.find.as_ref().map(|f| f.query.as_str()), Some("q"));
+
+        app.handle_key(key(KeyCode::Backspace, false));
+        assert_eq!(app.find.as_ref().map(|f| f.query.as_str()), Some(""));
+
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(app.find.is_none(), "esc closes");
+        assert_eq!(app.tree.focused_leaf().map(Tile::id), before, "no action");
     }
 
     #[test]

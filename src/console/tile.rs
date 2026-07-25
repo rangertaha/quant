@@ -263,7 +263,7 @@ impl Tile {
 
     /// Every leaf id, in tree order (test/util).
     #[cfg(test)]
-    fn leaf_ids(&self, out: &mut Vec<u64>) {
+    pub(crate) fn leaf_ids(&self, out: &mut Vec<u64>) {
         match self {
             Tile::Leaf { id, .. } => out.push(*id),
             Tile::Split { children, .. } => {

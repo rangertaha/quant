@@ -89,6 +89,12 @@ pub const ALL: &[Command] = &[
         help: "search the focused widget; no term clears it",
     },
     Command {
+        name: "find",
+        aliases: &["f"],
+        args: "[term]",
+        help: "find a pane or widget and go to it",
+    },
+    Command {
         name: "commands",
         aliases: &[],
         args: "",
