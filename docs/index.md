@@ -39,7 +39,6 @@ to its components.
 | **Market Data store** | Parquet catalogue + DataFusion over a pluggable object store | [10](diagrams/10-market-data-db.svg) | **[stores components](concepts/architecture/stores.md)** |
 | **Analysis store** | *(partly built)* SurrealDB — entities · relations · news · config · secrets built; RAG planned | [11](diagrams/11-analysis-db.svg) | [stores components](concepts/architecture/stores.md) |
 | **Orders store** | append-only event store (SQLite \| PostgreSQL) → projections | [12](diagrams/12-orders-db.svg) | [stores components](concepts/architecture/stores.md) |
-| **Desktop UI** | a consumer, not a stage — registry-driven TradingView-style client over the API | [18](diagrams/18-ui-registries.svg) · [19](diagrams/19-ui-shell.svg) | [ui architecture](concepts/architecture/ui.md) · [ui components](concepts/architecture/ui-components.md) |
 
 ## Documentation map
 
@@ -101,8 +100,6 @@ is reference you reach for when you need it.
 | [planning/completion.md](planning/completion.md) | The active completion roadmap — converge → control surface → cutover → operator-gated money boundary | ● |
 | [planning/backend-plan.md](planning/backend-plan.md) | Forward plan for the API / backend / CLI surfaces — the built-but-unwired backlog, phased | ◐ |
 | [planning/training.md](planning/training.md) | Model-driven bots: train as a job, serve as a signal | ○ |
-| [planning/ui.md](planning/ui.md) | Dashboard + Tauri desktop app (post-M5) | ○ |
-| [planning/desktop-app-plan.md](planning/desktop-app-plan.md) | The Tauri desktop client — phased plan | ○ |
 | [planning/data-platform.md](planning/data-platform.md) | Heterogeneous dimensional storage — InfluxDB model, per-shape stores, entity resolution | ○ |
 | [planning/dataflow-engine/](planning/dataflow-engine/plan.md) | The typed live-DAG microkernel refactor — one Event bus, plugin nodes, reconcile-from-DB, live mutation, frontier merge; 12 diagrams. Kernel + no-money pipeline built | ◐ |
 | [planning/console/](planning/console/architecture.md) | Operator console — the i3-style tiling TUI. Diagram-first [architecture](planning/console/architecture.md) + [tiling spec](planning/console/tiling.md) + [plan](planning/console/plan.md). Operator builds their own UI from widgets; base built, tiling on hold | ◐ |

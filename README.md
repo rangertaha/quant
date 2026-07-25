@@ -187,7 +187,6 @@ document **● built · ◐ mixed · ○ design**. Shortest path in:
 | [config](docs/operate/config.md) | Locations, first run, conf.d signal sources | ○ |
 | [status-codes](docs/reference/status-codes.md) | Lifecycles, severity, the code catalogue | ◐ |
 | [security](docs/operate/security.md) | Credentials, arming gates, the kill switch | ◐ |
-| [ui](docs/planning/ui.md) | Dashboard and Tauri app (Lightweight Charts) | ○ |
 | [testing](docs/operate/testing.md) | Coverage policy, invariant catalogue, mutation testing | ◐ |
 | [extending](docs/build/guide/extending.md) | Recipes: adding a venue, indicator, risk check, job | ◐ |
 | [rust](docs/reference/rust.md) | Guided tour of the Rust patterns used | ● |

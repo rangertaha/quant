@@ -3,7 +3,7 @@
 > Status: current through M7 (signals, jobs); post-M7 shipped work (SurrealDB
 > stores, auth + 2FA, Polymarket paper + gated signing, smart routing, metrics,
 > the dataflow engine) is tracked in docs/index.md and
-> [dataflow-engine/plan.md](dataflow-engine/plan.md). M4 met; M8–M9 (desktop app) in
+> [dataflow-engine/plan.md](dataflow-engine/plan.md). M4 met; M8 (console) in
 > progress. See [index.md](../index.md).
 
 Deliberately front-loads the end-to-end path. **M1 is the milestone v1 never
@@ -21,7 +21,7 @@ reached**, and it comes before any server, plugin registry, or scripting layer.
 | M5 | Server | ◐ supervisor, commands, secrets, **jobs** done; no watched directory, no `POST /bots` |
 | M6 | Live | ◐ signing and arming done; **submission deliberately unbuilt** |
 | M7 | Signals & plugins | ● sources, point-in-time history, second venue, jobs, bot-to-bot signals, and the **notifier** (severity-routed alerts to log/webhook, wired into `serve`) all done |
-| M8–M9 | UI / desktop | ◐ desktop app (Tauri) in progress; the built-in HTML dashboard was retired in favour of it |
+| M8 | Operator console | ◐ the terminal console (`quant console`); the built-in HTML dashboard was retired |
 
 Each milestone below carries the same marker, with the specific gaps named. A
 milestone is not "done" because the code exists — it is done when its stated
@@ -292,54 +292,6 @@ Adds `GET /bars` and `GET /runs/*`.
 **Done when:** the *same screen* renders a completed backtest run and a live
 session, differing only by run id — and the reconciliation panel shows internal
 vs venue position with sync age.
-
-See [ui.md](ui.md).
-
----
-
-### M9 — Desktop app (Tauri) ○
-Not started. The same Lightweight Charts frontend packaged natively. **The app is always a
-client; the engine is never inside it** — a trading engine must outlive the
-window.
-
-- **Remote mode** — attaches to a `quant-server` on a VPS
-- **Local mode** — supervises a bundled `quant` sidecar for research/backtests
-
-Adds native notifications (`RISK.DAILY_LOSS_HALT`, `VENUE.RECONCILE_MISMATCH`,
-bot `FAILED`), a system tray with flatten-all always one click away, and OS
-keyring backing for `SecretStore`.
-
-**Done when:** closing the window never abandons a position, every app action
-has a `quant cmd` equivalent, and the engine runs fully with the app never
-installed.
-
-Tauri v2 mobile is a follow-up: monitoring and the kill switch, not bot
-authoring.
-
----
-
-### M10 — Trading Terminal in the desktop app *(later)*
-TradingView Trading Terminal hosted inside the Tauri app, implementing
-`IBrokerTerminal` against quant's HTTP API — chart-driven discretionary order
-entry, which is the one capability Lightweight Charts does not cover.
-
-Cheaper than it looks: the [`Broker` conformance suite](../operate/testing.md#the-broker-conformance-suite)
-is already derived from that spec, so the port satisfies the contract before the
-adapter is written.
-
-`placeOrder` routes through the `manual` operator bot — allocator, sizer, risk
-gate — so the chart is a client of the risk gate, not a direct line to the
-exchange. Accepting that the gate can reject a hand-placed order is the design
-decision to make consciously.
-
-Gates: Trading Terminal is **licensed** (application required), a datafeed
-implementation is needed separately, and it depends on M5 + M8. Sequence it
-read-only first — datafeed, then positions/orders/executions — which gives a
-live chart with **no new order paths**. `placeOrder` last.
-
-See [ui.md](ui.md#later-trading-terminal-inside-the-tauri-app-m10).
-
----
 
 ### M11 — Model-driven bots (training) ○
 Classic ML models fit over catalogue features, saved as versioned artifacts, and

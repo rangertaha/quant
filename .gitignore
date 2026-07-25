@@ -54,9 +54,6 @@ dist/
 .vite/
 *.tsbuildinfo
 
-# ---- Desktop app (M9, Tauri) -------------------------------------------------
-/src-tauri/target/
-/src-tauri/gen/
 
 # ---- Profiling & coverage ----------------------------------------------------
 *.profraw

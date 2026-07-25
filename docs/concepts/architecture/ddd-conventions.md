@@ -48,11 +48,11 @@ unchanged — **inner layers know nothing of outer ones.**
 | **Domain** | the model + the rules; no I/O, no framework | `core/` (model) · `engine/` (services) · `script/` (policy edge) | nothing outward (std + serde) |
 | **Application** | use cases; orchestrates the domain; owns the driven **ports** | `backtest/` · parts of `server/` (`supervisor`, `runner`, `commands`, `jobs/`) | Domain |
 | **Infrastructure** | adapters implementing the ports; persistence, feeds, vendors | `store/` · `data/` · `plugins/` | Domain (+ the port it implements) |
-| **Interface** | driving adapters — how the outside drives the app | `server/http` (REST) · `cli/` · `tui.rs` · `src-tauri/` + `ui/` | anything |
+| **Interface** | driving adapters — how the outside drives the app | `server/http` (REST) · `cli/` · `tui.rs` | anything |
 
 ```mermaid
 flowchart RL
-    IF["Interface<br/>REST · CLI · TUI · desktop"] --> APP["Application<br/>use cases · ports"]
+    IF["Interface<br/>REST · CLI · TUI"] --> APP["Application<br/>use cases · ports"]
     APP --> DOM["Domain<br/>model · services"]
     INFRA["Infrastructure<br/>store · data · plugins"] --> DOM
     INFRA -. implements ports .-> APP

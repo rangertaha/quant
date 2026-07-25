@@ -16,8 +16,6 @@
 - [Process — the components](process.md) — bots · allocator · sizer · risk gate · portfolio · supervisor (block zoom, level 2)
 - [Egress — the components](egress.md) — the Broker/Notifier ports, router, brokers, notifiers, alerts (block zoom, level 2)
 - [Stores — the components](stores.md) — Market Data · Analysis (planned) · Orders event store (block zoom, level 2)
-- [UI — the architecture](ui.md) — the registry-driven desktop client: registries, data layer, theming (level 2)
-- [UI — the component catalog](ui-components.md) — every panel and TradingView-style component (level 2)
 - [Core types & crash-only recovery](recovery.md) — data and recovery
 - [Layout](layout.md) — where code lives, and what may import what
 - [DDD naming & layering conventions](ddd-conventions.md) — the current→DDD vocabulary mapping (convention only)
@@ -37,7 +35,7 @@ layers, state, plugins, source tree) is in [diagrams/](../../diagrams/index.md).
 The top-level topology: an **API façade** over a three-stage pipeline —
 **Input → Process → Output** — backed by a shared **Database** and **Secrets**
 store. Input and Output each speak multiple transports (REST, sockets); the API
-fronts all three stages so a client (the desktop app, the CLI) sees one surface.
+fronts all three stages so a client (the CLI, the console TUI) sees one surface.
 The [core/plugin view below](#the-shape) zooms into *Process*.
 
 ```mermaid

@@ -187,35 +187,6 @@ config-path: ## Print every resolved config and data location
 # it confirms interactively and must be typed on purpose. See docs/cli.md.
 
 # ---------------------------------------------------------------------------
-# Desktop app (Tauri + React) — src-tauri/ + ui/. A thin HTTP client to the
-# control-plane server; see docs/desktop-app-plan.md.
-# ---------------------------------------------------------------------------
-
-.PHONY: app
-app: ## Run the desktop app (installs deps if missing, then Vite + Tauri window)
-	@[ -d ui/node_modules ] || npm --prefix ui install
-	cargo tauri dev
-
-.PHONY: app-install
-app-install: ## Install the desktop app's frontend dependencies
-	npm --prefix ui install
-
-.PHONY: app-dev
-app-dev: ## Run the desktop app in dev mode (Vite + Tauri window)
-	cargo tauri dev
-
-.PHONY: app-build
-app-build: ## Build the desktop app bundle (release)
-	cargo tauri build
-
-.PHONY: app-check
-app-check: ## Lint, test, typecheck + build the frontend and check the Tauri backend
-	npm --prefix ui run lint
-	npm --prefix ui test
-	npm --prefix ui run build
-	cd src-tauri && $(CARGO) check
-
-# ---------------------------------------------------------------------------
 # Housekeeping
 # ---------------------------------------------------------------------------
 

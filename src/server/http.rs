@@ -1069,7 +1069,7 @@ async fn require_auth(
 /// reads — a ping carries only a run id, never a secret.
 ///
 /// A permissive `Access-Control-Allow-Origin: *` is attached because the desktop
-/// app consumes this with the browser's native `EventSource` (the Tauri HTTP
+/// A browser client consumes this with the native `EventSource` (the HTTP
 /// plugin buffers responses and so cannot stream). CORS is safe here precisely
 /// because the stream is public and secret-free — no authenticated route carries
 /// this header.

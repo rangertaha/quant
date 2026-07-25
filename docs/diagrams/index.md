@@ -71,7 +71,7 @@ an object store for blobs. See [planning/data-platform.md](../planning/data-plat
 ## 6 · Source tree — nested folders
 
 Where the code lives: one Rust crate of modules (`src/…`, `plugins/<kind>/…`)
-plus the Tauri desktop app (`ui/` + `src-tauri/`).
+
 
 ![Source tree](06-source-tree.svg)
 
@@ -160,13 +160,11 @@ logged before dispatch, so a crash mid-flight is recoverable.
 
 Each registry is a data table the workspace reads; adding a chart type,
 indicator, tool, panel, or command is one entry. See
-[UI components](../concepts/architecture/ui.md).
+the console TUI (`src/console/`).
 
 ![UI registries](18-ui-registries.svg)
 
 ### 19 · UI shell — a workspace over a thin data layer
 
-The Tauri "Quant Terminal" is a TradingView-style shell; a small client polls and
-streams the quant server — no business logic in the UI.
 
 ![UI shell](19-ui-shell.svg)
