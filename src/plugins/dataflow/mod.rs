@@ -187,6 +187,30 @@ mod tests {
                 "{ty}: {err}"
             );
 
+            // ...a SOURCE, which mints straight into the graph. This one was
+            // unchecked: `output: "approved_order"` reached the broker, and the
+            // gated venue broker signed it.
+            let e = ent("signal_source", &[("output", json!(ty))]);
+            let err = r
+                .build_service("signal_source", &e)
+                .err()
+                .expect("a reserved source output must be refused");
+            assert!(
+                err.to_string().contains("PLUGIN.RESERVED_TYPE"),
+                "{ty}: {err}"
+            );
+
+            // ...and a `map`, whose output is equally config-chosen.
+            let e = ent("map", &[("input", json!("signal")), ("output", json!(ty))]);
+            let err = r
+                .build_node("map", &e)
+                .err()
+                .expect("a reserved map output must be refused");
+            assert!(
+                err.to_string().contains("PLUGIN.RESERVED_TYPE"),
+                "{ty}: {err}"
+            );
+
             // ...and the same for a replay that would forge them into the stream.
             let e = ent(
                 "replay_source",

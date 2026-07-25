@@ -1121,7 +1121,15 @@ impl App {
         // work). Handled here rather than in the grid because the HOST is a
         // property of the layout, not of the widget — the widget only knows it
         // is being edited, not where the form is drawn.
-        if k.code == crossterm::event::KeyCode::Char('E') && self.config_modal_open() {
+        // Not while the grid is capturing text: `chrome_means_editing` now
+        // reports true during a rule prompt (so the editor stays open), which
+        // brought this toggle live during typing — swallowing the `E` of
+        // "Exchange=NYSE" and silently committing a rule naming a column that
+        // does not exist.
+        if k.code == crossterm::event::KeyCode::Char('E')
+            && self.config_modal_open()
+            && !self.focused_wants_raw()
+        {
             self.config_host = match self.config_host {
                 super::config_modal::Host::Inline => super::config_modal::Host::Float,
                 super::config_modal::Host::Float => super::config_modal::Host::Inline,

@@ -198,6 +198,20 @@ pub async fn stream_trades_resilient(venue: Venue, symbol: &Symbol, tx: mpsc::Se
                 if !e.to_string().contains("half-open") {
                     crate::observability::feed_disconnect(venue.as_str(), "error");
                 }
+                // STOP on a failure reconnecting cannot fix. Revoked
+                // credentials, a bad symbol, an unsupported timeframe: retrying
+                // hammers the venue forever, keeps a dead feed looking alive,
+                // and buries the real cause under a stream of the wrong error
+                // code. The classification already exists (`net.rs` names auth
+                // failures precisely so they are not retried) — this loop was
+                // discarding it and reconnecting on everything.
+                if !e.retryable() {
+                    tracing::error!(
+                        venue = %venue,
+                        "FEED.PERMANENT: {e} — not reconnecting; fix the cause and restart"
+                    );
+                    return;
+                }
                 tracing::error!("VENUE.UNAVAILABLE: {e} — reconnecting in {backoff}s");
             }
         }

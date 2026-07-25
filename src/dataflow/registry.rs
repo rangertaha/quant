@@ -174,8 +174,16 @@ impl Registry {
         let reserved = r.reserved.clone();
         let reserved_for_map = reserved.clone();
 
-        r.register_service("signal_source", |ent| {
+        let reserved_for_source = reserved.clone();
+        r.register_service("signal_source", move |ent| {
             let output = text(ent, "output").unwrap_or_else(|| DEFAULT_TYPE.into());
+            // A source picks its output Type from config, so it is subject to
+            // the reserved rule like every other free-form output. It was NOT
+            // checked, and it is a source — so `output: "approved_order"` put
+            // synthetic values straight into the graph, where the broker
+            // consumes them and the gated venue broker signs them. Every
+            // sibling factory checked; this one did not even capture the policy.
+            reserved_for_source.check(ent, &output)?;
             let spec = signal_spec(ent)?;
             let src = SignalSource::new(&ent.id, &output, spec);
             let start_ts = num_i64(ent, "start_ts").unwrap_or(0);
