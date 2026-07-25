@@ -340,6 +340,13 @@ impl Runtime {
     /// never-firing signal is a live footgun.)
     async fn run_until(mut self, mut stop: Option<watch::Receiver<bool>>) -> Vec<Event> {
         let mut log = Vec::new();
+        // Service failures observed during the run. Kept here rather than read
+        // from the supervisor at the end, because `shutdown` drains it — a
+        // service that died mid-run would otherwise vanish from the report.
+        let mut service_health: std::collections::BTreeMap<
+            String,
+            crate::dataflow::supervision::Health,
+        > = std::collections::BTreeMap::new();
         loop {
             // A stop that arrives while the graph is busy takes effect at the
             // next round boundary — checked here rather than only in the idle
@@ -349,6 +356,12 @@ impl Runtime {
             }
             // Mutations apply between rounds — never mid-flight.
             self.apply_pending_mutations().await;
+            // Detect services whose task died. A panicked source leaves the
+            // same closed lane as one that finished cleanly, so without this
+            // the difference between a crash and an end of data is invisible.
+            for (id, health) in self.supervisor.reap().await {
+                service_health.insert(id, health);
+            }
             // Emissions from IO services (frontier-exempt) queue for a round.
             while let Ok(ev) = self.bridge.emissions.try_recv() {
                 self.pending_external.push(ev);
@@ -471,8 +484,18 @@ impl Runtime {
         // stamped at the last timestamp that flowed. Deterministic counts, so
         // the EventLog equality guarantee holds across replays.
         let last_ts = log.last().map(|e| e.ts).unwrap_or(0);
+        // One last reap before the report: a service that died in the final
+        // rounds still has to be accounted for.
+        for (id, health) in self.supervisor.reap().await {
+            service_health.insert(id, health);
+        }
         let graph = self.graph.as_ref().expect("graph present");
         log.extend(graph.metrics_events(last_ts));
+        log.extend(
+            service_health.iter().map(|(id, h)| {
+                crate::dataflow::supervision::health_event(id, h, "service", last_ts)
+            }),
+        );
         // Supervision's report half: any node the kernel degraded or detached
         // says so IN BAND, so a sink learns about it the same way it learns
         // anything else rather than the fact living only in a log file.

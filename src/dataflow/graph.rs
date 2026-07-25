@@ -362,24 +362,12 @@ impl Graph {
     /// living only in a log file nobody is tailing. Counts only, no clocks, so
     /// the EventLog stays replay-deterministic.
     pub fn health_events(&self, ts: i64) -> Vec<Event> {
-        use crate::dataflow::event::Value;
         self.health()
             .into_iter()
             // Only nodes with something to report: a graph of healthy nodes
             // should not pay a per-node Event every run.
             .filter(|(_, h)| !matches!(h, crate::dataflow::supervision::Health::Ok))
-            .map(|(id, h)| {
-                let ev = Event::new("node_health", ts)
-                    .tag("node", id)
-                    .tag("state", h.as_str())
-                    .field("failures", Value::Int(h.failures() as i64));
-                match h {
-                    crate::dataflow::supervision::Health::Removed { reason, .. } => {
-                        ev.tag("reason", reason.as_str())
-                    }
-                    _ => ev,
-                }
-            })
+            .map(|(id, h)| crate::dataflow::supervision::health_event(id, h, "node", ts))
             .collect()
     }
 

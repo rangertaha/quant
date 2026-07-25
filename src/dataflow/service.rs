@@ -44,14 +44,32 @@ pub trait Service: Send {
 
     /// Start the service's task.
     fn spawn(self: Box<Self>, io: ServiceIo, shutdown: watch::Receiver<bool>) -> JoinHandle<()>;
+
+    /// What the kernel should do if this service's task DIES — see
+    /// [`Node::recovery`](crate::dataflow::node::Node::recovery) for why the
+    /// default is to detach rather than restart. A service usually holds more
+    /// state than a node, not less: a connection, a subscription, a stream
+    /// position. Restarting one silently re-subscribes and may re-deliver or
+    /// skip, so it is opt-in here too.
+    fn recovery(&self) -> crate::dataflow::supervision::Recovery {
+        crate::dataflow::supervision::Recovery::default()
+    }
 }
 
 /// One running service, by id — with its OWN stop signal, so one service can be
 /// drained and replaced without touching the rest.
 struct Running {
     id: String,
-    handle: JoinHandle<()>,
+    /// `None` once the task has been reaped — a `JoinHandle` yields its outcome
+    /// exactly once, so it is taken rather than polled repeatedly.
+    handle: Option<JoinHandle<()>>,
     stop: watch::Sender<bool>,
+    /// Declared at spawn, because the service value is consumed by `spawn` and
+    /// the policy still has to be available when its task dies much later.
+    recovery: crate::dataflow::supervision::Recovery,
+    health: crate::dataflow::supervision::Health,
+    /// Whether the task has ended, however it ended.
+    finished: bool,
 }
 
 /// The runtime's side of input-consuming services: their emissions (one shared
@@ -117,6 +135,7 @@ impl Supervisor {
         emissions_tx: mpsc::Sender<Event>,
     ) -> Spawned {
         let ports = svc.ports();
+        let recovery = svc.recovery();
         let (stop, stop_rx) = watch::channel(false);
         let (in_tx, in_rx) = mpsc::channel(FAN_IN_CAPACITY);
         let (spawned, emit) = if ports.inputs.is_empty() {
@@ -127,8 +146,11 @@ impl Supervisor {
         };
         self.running.push(Running {
             id,
-            handle: svc.spawn(ServiceIo { emit, input: in_rx }, stop_rx),
+            handle: Some(svc.spawn(ServiceIo { emit, input: in_rx }, stop_rx)),
             stop,
+            recovery,
+            health: crate::dataflow::supervision::Health::Ok,
+            finished: false,
         });
         spawned
     }
@@ -145,23 +167,90 @@ impl Supervisor {
         let Some(pos) = self.running.iter().position(|r| r.id == id) else {
             return false;
         };
-        let r = self.running.remove(pos);
+        let mut r = self.running.remove(pos);
         let _ = r.stop.send(true);
-        let _ = r.handle.await;
+        if let Some(h) = r.handle.take() {
+            let _ = h.await;
+        }
         true
     }
 
-    /// `(id, finished)` for every service — the health view.
+    /// Collect the outcome of every task that has ENDED since the last call,
+    /// and return the services whose health changed.
+    ///
+    /// This is the detection half of service supervision, and it exists because
+    /// `is_finished()` cannot tell "finished its work" from "panicked". Both
+    /// leave a closed lane behind, so before this a source that died took its
+    /// lane down and the frontier simply saw a stream that ended — a crash and
+    /// a clean end of data were literally the same observation.
+    ///
+    /// Cheap: it only awaits handles that already report `is_finished()`, so
+    /// the await resolves immediately and the round loop never blocks on it.
+    pub async fn reap(&mut self) -> Vec<(String, crate::dataflow::supervision::Health)> {
+        let mut changed = Vec::new();
+        for r in &mut self.running {
+            if r.finished {
+                continue;
+            }
+            let Some(handle) = r.handle.as_mut() else {
+                continue;
+            };
+            if !handle.is_finished() {
+                continue;
+            }
+            r.finished = true;
+            let outcome = r.handle.take().expect("checked above").await;
+            match outcome {
+                Ok(()) => {
+                    // A clean end is not a failure: a finite source finishing
+                    // its recording is the normal case, not an incident.
+                    tracing::debug!(service = %r.id, "service finished");
+                }
+                Err(e) if e.is_cancelled() => {
+                    tracing::debug!(service = %r.id, "service task cancelled");
+                }
+                Err(_panic) => {
+                    r.health = r.health.after_failure(r.recovery);
+                    tracing::error!(
+                        service = %r.id,
+                        failures = r.health.failures(),
+                        state = r.health.as_str(),
+                        "SERVICE.PANIC: service task panicked — its lane is closed; \
+                         the graph continues on the remaining lanes"
+                    );
+                    crate::observability::node_panic(&r.id);
+                    changed.push((r.id.clone(), r.health.clone()));
+                }
+            }
+        }
+        changed
+    }
+
+    /// Health per service, for the report.
+    pub fn health(&self) -> Vec<(&str, &crate::dataflow::supervision::Health)> {
+        self.running
+            .iter()
+            .map(|r| (r.id.as_str(), &r.health))
+            .collect()
+    }
+
+    /// `(id, finished)` for every service. Says only whether the task ENDED —
+    /// see [`health`](Self::health) for whether it ended well.
     pub fn statuses(&self) -> Vec<(&str, bool)> {
         self.running
             .iter()
-            .map(|r| (r.id.as_str(), r.handle.is_finished()))
+            .map(|r| {
+                let ended = r.finished || r.handle.as_ref().is_some_and(|h| h.is_finished());
+                (r.id.as_str(), ended)
+            })
             .collect()
     }
 
     /// Whether every service task has exited.
     pub fn all_finished(&self) -> bool {
-        self.running.iter().all(|r| r.handle.is_finished())
+        self.running
+            .iter()
+            .all(|r| r.finished || r.handle.as_ref().is_some_and(|h| h.is_finished()))
     }
 
     /// Signal shutdown to every service and wait for all tasks to exit.
@@ -169,9 +258,120 @@ impl Supervisor {
         for r in &self.running {
             let _ = r.stop.send(true);
         }
-        for r in self.running.drain(..) {
-            let _ = r.handle.await;
+        for mut r in self.running.drain(..) {
+            if let Some(h) = r.handle.take() {
+                let _ = h.await;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod supervision_tests {
+    use super::*;
+    use crate::dataflow::event::Event;
+    use crate::dataflow::supervision::{Health, RemovedFor};
+
+    /// A service whose task panics after emitting `before` events.
+    struct Crashing {
+        before: usize,
+    }
+
+    impl Service for Crashing {
+        fn ports(&self) -> Ports {
+            Ports::new(&[], &["tick"])
+        }
+        fn spawn(self: Box<Self>, io: ServiceIo, _stop: watch::Receiver<bool>) -> JoinHandle<()> {
+            let tx = io.emit;
+            tokio::spawn(async move {
+                for i in 0..self.before {
+                    if tx.send(Event::new("tick", i as i64)).await.is_err() {
+                        return;
+                    }
+                }
+                panic!("service boom");
+            })
+        }
+    }
+
+    /// A service that just ends when its work is done.
+    struct Finite;
+
+    impl Service for Finite {
+        fn ports(&self) -> Ports {
+            Ports::new(&[], &["tick"])
+        }
+        fn spawn(self: Box<Self>, io: ServiceIo, _stop: watch::Receiver<bool>) -> JoinHandle<()> {
+            let tx = io.emit;
+            tokio::spawn(async move {
+                let _ = tx.send(Event::new("tick", 1)).await;
+            })
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// THE hole this closes: before reaping, a panicked service and a service
+    /// that finished its work were the same observation — both just left a
+    /// closed lane. Now the crash is detected, counted and reported.
+    #[tokio::test]
+    async fn a_panicked_service_is_detected_and_detached() {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let (mut sup, mut lanes, _bridge) = Supervisor::start(vec![(
+            "crash".into(),
+            Box::new(Crashing { before: 2 }) as Box<dyn Service>,
+        )]);
+        // Drain the lane so the task can reach its panic.
+        let (_id, rx) = lanes.remove(0);
+        let mut rx = rx;
+        let mut seen = 0;
+        while rx.recv().await.is_some() {
+            seen += 1;
+        }
+        assert_eq!(seen, 2, "what it produced before dying still arrived");
+        settle().await;
+        std::panic::set_hook(prev);
+
+        let changed = sup.reap().await;
+        assert_eq!(changed.len(), 1, "the crash was detected");
+        assert_eq!(changed[0].0, "crash");
+        // It declared no policy, so it is treated as stateful and detached.
+        assert_eq!(
+            changed[0].1,
+            Health::Removed {
+                failures: 1,
+                reason: RemovedFor::Stateful
+            }
+        );
+        // Reaping is idempotent — a handle yields its outcome once, and a
+        // second pass must not double-count the same death.
+        assert!(sup.reap().await.is_empty(), "reaped exactly once");
+    }
+
+    /// A service ending its work is NOT a failure. Conflating the two would
+    /// make every finite source look like an incident.
+    #[tokio::test]
+    async fn a_service_that_finishes_cleanly_is_not_a_failure() {
+        let (mut sup, mut lanes, _bridge) = Supervisor::start(vec![(
+            "finite".into(),
+            Box::new(Finite) as Box<dyn Service>,
+        )]);
+        let (_id, mut rx) = lanes.remove(0);
+        while rx.recv().await.is_some() {}
+        settle().await;
+
+        assert!(
+            sup.reap().await.is_empty(),
+            "a clean end is not an incident"
+        );
+        assert_eq!(sup.health(), vec![("finite", &Health::Ok)]);
+        assert!(sup.all_finished());
     }
 }
 

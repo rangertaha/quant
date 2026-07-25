@@ -144,6 +144,29 @@ impl Health {
     }
 }
 
+/// One supervision report Event, for a node or a service.
+///
+/// Both kinds go through this so the report has a single shape: one
+/// measurement, a `kind` tag distinguishing them, and the same fields. A
+/// consumer that learns to read one has learned to read both.
+pub fn health_event(
+    id: &str,
+    health: &Health,
+    kind: &str,
+    ts: i64,
+) -> crate::dataflow::event::Event {
+    use crate::dataflow::event::{Event, Value};
+    let ev = Event::new("node_health", ts)
+        .tag("node", id)
+        .tag("kind", kind)
+        .tag("state", health.as_str())
+        .field("failures", Value::Int(health.failures() as i64));
+    match health {
+        Health::Removed { reason, .. } => ev.tag("reason", reason.as_str()),
+        _ => ev,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
