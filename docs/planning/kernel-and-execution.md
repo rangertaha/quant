@@ -221,6 +221,87 @@ advance past its timestamp. This is a real change to the merge, and it is the
 part to think hardest about, because the frontier's guarantee is what everything
 else rests on.
 
+## Decision 6 — unknown state fails closed
+
+A check that cannot evaluate its input **refuses**. It does not permit.
+
+Today the opposite is written in several places, and each one is a missing-input
+path choosing permissive:
+
+- the daily-loss halt returns `Allow` when the day's starting equity is `<= 0` —
+  the one day it exists for
+- the concentration check does the same
+- equity valuation **skips a position whose mark is zero**, so the "cannot value
+  it, do not trade it" fail-safe never fires
+- a broker entry with no `paper` flag is treated as paper — the safe-*looking*
+  value rather than the safe one
+
+None of these is a bug in isolation; each is a local judgement about what to do
+with absent state, and they were made separately. Stating the policy once
+removes the judgement: **absent, degenerate, or unvaluable input is a refusal**,
+and the refusal is reported rather than silently applied.
+
+This is the same instinct as `Recovery::Remove` being the supervision default
+and as reserved Types being deny-by-default. The system already prefers to fail
+closed where someone thought about it; this makes it the rule.
+
+## Decision 7 — one limit-evaluation path
+
+Backtest, paper and live evaluate limits through **the same code, against the
+same account snapshot**.
+
+Two defects follow from having three paths:
+
+- **Order rate can never fire in backtest or paper.** Both construct a fresh
+  provisional state per order, so the counter is always zero when the check
+  reads it. Live seeds and persists it across ticks — deliberately, with a
+  comment explaining that a fresh state made the limit inert. The same
+  discovery, made once and applied to one of three call sites.
+- **The backtest approves at the bar close and fills at the next open.** The
+  approved quantity is fixed at close price; the notional that lands is
+  `qty x next_open`, which the cap never saw. A gap up therefore executes an
+  order the live gate would have rejected.
+
+The parity claim — that a backtest tells you what live would do — is currently
+false in at least these two checks, and it is false *quietly*.
+
+Related, and the reason this is a class rather than two bugs: **a limit is a
+property of accumulated state, not of a single event.** A cap on the order is
+not a cap on the position; N individually-allowed orders stack to N times the
+limit. A net exposure cap is not a gross exposure cap; offsetting signals
+accumulate leverage invisibly. Limits take the account snapshot, never the order
+alone.
+
+## Decision 8 — a trust boundary at ingress
+
+Venue responses are currently *parsed*, not *validated*. Each adapter decides
+what to check, so the checks differ, and what one venue guards another does not.
+
+Observed consequences, all from trusting a response's shape or magnitude:
+
+- no bound on parsed price magnitude, so two `Decimal::MAX` quotes make
+  `Quote::mid()` **panic inside an HTTP handler**
+- two paginators walk without a page cap — a venue that always returns a full
+  page advances one bar per request and exhausts memory. `sdk::MAX_PAGES` exists
+  precisely for this and both hand-roll past it
+- no HTTP response body size limit anywhere, so a large body is buffered whole
+  before parsing and the request timeout never fires because data keeps arriving
+- one order book grows without bound because only some adapters cap depth
+- one REST adapter accepts an **arbitrary key** from the response envelope
+  (alphabetically first, since the JSON map is ordered), so another market's
+  candles can be stored under your symbol with no error and no log
+
+The fix is a validation layer with **bounds as data** — magnitude, cardinality,
+page count, body size, depth — applied at the boundary rather than re-decided
+per adapter. An adapter's job is to translate a venue's shape; deciding what is
+plausible is not a per-venue question.
+
+The rule that makes this concrete: **a value that crosses the trust boundary is
+bounded before it is stored, and rejected loudly if it cannot be.** Coercing a
+corrupt value to a default (a NaN price to zero, a bad timestamp to 1970) is the
+same class of mistake as failing open — it converts a detectable fault into a
+silent one.
+
 ---
 
 ## When a drain cannot complete
@@ -260,6 +341,10 @@ operate than one that stops and says so.
 4. **The execution layer** consolidates exposure and account-wide limits.
 5. **Static graph + fail-stop**, deleting the mutation machinery.
 6. **In-band halt + egress deadline.**
+
+Decisions 6-8 are independent of that ordering and can land at any point;
+Decision 8 in particular is the cheapest large risk reduction available, because
+it closes two panics reachable from a hostile or merely buggy venue.
 
 Steps 1–3 are the foundation: until an order has a lifecycle instead of a
 synchronous return value, in-flight exposure cannot be released, cleanup cannot
