@@ -191,17 +191,6 @@ fn rule_json(rule: &Rule) -> Value {
     })
 }
 
-fn rule_display(r: &Rule) -> String {
-    format!(
-        "{} {} {} → {} ({})",
-        r.col,
-        r.op.as_str(),
-        r.value,
-        tone_str(r.tone),
-        if r.whole_row { "row" } else { "cell" }
-    )
-}
-
 /// A row filter: rows are kept only where `col <op> value` (all filters AND).
 #[derive(Debug, Clone)]
 pub struct Filter {
@@ -212,10 +201,6 @@ pub struct Filter {
 
 fn filter_json(f: &Filter) -> Value {
     serde_json::json!({ "col": f.col, "op": f.op.as_str(), "value": f.value })
-}
-
-fn filter_display(f: &Filter) -> String {
-    format!("{} {} {}", f.col, f.op.as_str(), f.value)
 }
 
 fn parse_filter(v: &Value) -> Option<Filter> {
@@ -242,22 +227,6 @@ fn alert_json(a: &Alert) -> Value {
         "col": a.col, "op": a.op.as_str(), "value": a.value,
         "severity": a.severity, "message": a.message,
     })
-}
-
-fn alert_display(a: &Alert) -> String {
-    let msg = if a.message.is_empty() {
-        String::new()
-    } else {
-        format!(" \"{}\"", a.message)
-    };
-    format!(
-        "{} {} {} → {}{}",
-        a.col,
-        a.op.as_str(),
-        a.value,
-        a.severity,
-        msg
-    )
 }
 
 fn parse_alert(v: &Value) -> Option<Alert> {
@@ -357,13 +326,6 @@ impl RuleKind {
             RuleKind::Filter => "filter?",
             RuleKind::Highlight => "highlight?",
             RuleKind::Alert => "alert?",
-        }
-    }
-    fn hint(self) -> &'static str {
-        match self {
-            RuleKind::Filter => "filter (col op value)",
-            RuleKind::Highlight => "highlight (col op value tone [row|cell])",
-            RuleKind::Alert => "alert (col op value low|mid|high|critical [msg])",
         }
     }
 }
@@ -1198,58 +1160,15 @@ impl Grid {
         self.col = self.col.min(vcols.saturating_sub(1));
     }
 
-    /// Render the edit-mode sectioned editor (columns/filters/highlights/alerts)
-    /// plus the active rule-entry prompt and a key hint.
-    fn render_edit(&self, columns: &[Column]) -> Vec<Row> {
-        let items = self.edit_items(columns);
-        let ec = self.edit_cursor.min(items.len().saturating_sub(1));
-        let mut out = Vec::new();
-        // The active prompt, or the key hint.
-        if let Some((kind, buf)) = &self.prompt {
-            out.push(row_of(vec![
-                Cell::text(format!("{}: {buf}▏", kind.hint())).toned(Tone::Focus)
-            ]));
-        } else {
-            out.push(row_of(vec![Cell::text(
-                "space toggle · [ ] reorder · f/h/a add · d delete · esc done",
-            )
-            .toned(Tone::Muted)]));
-        }
-        let ordered = self.ordered_columns(columns);
-        let mut section = "";
-        for (idx, item) in items.iter().enumerate() {
-            let (sec, text) = match item {
-                EditItem::Col(i) => {
-                    let c = ordered[*i];
-                    let mark = if self.hidden.contains(&c.key) {
-                        "[ ]"
-                    } else {
-                        "[x]"
-                    };
-                    ("COLUMNS", format!("{mark} {}", c.title))
-                }
-                EditItem::Filter(i) => ("FILTERS", filter_display(&self.filters[*i])),
-                EditItem::Highlight(i) => ("HIGHLIGHTS", rule_display(&self.highlights[*i])),
-                EditItem::Alert(i) => ("ALERTS", alert_display(&self.alerts[*i])),
-            };
-            if sec != section {
-                out.push(row_of(vec![Cell::text(sec).toned(Tone::Muted)]));
-                section = sec;
-            }
-            let tone = if idx == ec { Tone::Focus } else { Tone::Text };
-            out.push(row_of(vec![Cell::text(format!("  {text}")).toned(tone)]));
-        }
-        out
-    }
-
     /// Render the grid to semantic rows: a header, then the visible row window,
     /// with the cursor row toned `Focus` and highlight rules applied elsewhere.
+    /// The pane keeps showing its DATA in every mode, including edit. The
+    /// config editor is the floating modal
+    /// ([`super::config_modal`]), which draws over the layout — so an operator
+    /// editing a filter can still see the rows it applies to. The grid used to
+    /// replace its own content with a sectioned editor here, which hid exactly
+    /// the data being configured.
     pub fn render(&self, columns: &[Column], rows: &[GridRow]) -> Vec<Row> {
-        // Edit mode: a sectioned editor for columns / filters / highlights /
-        // alerts.
-        if self.mode == Mode::Edit {
-            return self.render_edit(columns);
-        }
         let vcols = self.visible_columns(columns);
         if vcols.is_empty() {
             return vec![row_of(vec![Cell::text("no columns").toned(Tone::Muted)])];
@@ -1821,12 +1740,18 @@ mod tests {
         g.set_area(40, 10);
         let c = cols(&["name", "state"]);
         let r = rows(&[("a", &["Ada", "RUN"])]);
-        // e enters edit mode; the sectioned editor renders (hint, COLUMNS, …).
+        // `e` enters edit mode. The pane keeps rendering its DATA — the config
+        // editor is the floating modal now, so the rows being configured stay
+        // visible instead of being replaced by a sectioned editor.
         assert_eq!(g.handle_key(chord('e'), &c, &r), GridEvent::Consumed);
         assert_eq!(g.mode_str(), "edit");
         let out = g.render(&c, &r);
-        assert_eq!(out[1].cells[0].text, "COLUMNS");
-        assert!(out[2].cells[0].text.contains("[x] name"));
+        assert_eq!(out[0].cells[0].text, "NAME", "still the data header");
+        assert!(
+            out.iter()
+                .any(|row| row.cells.iter().any(|c| c.text == "Ada")),
+            "the data is still on screen while editing: {out:?}"
+        );
         // Move to 'state' and toggle it hidden → ConfigChanged with hidden set.
         g.handle_key(chord('j'), &c, &r);
         let ev = g.handle_key(chord_key(KeyCode::Char(' ')), &c, &r);

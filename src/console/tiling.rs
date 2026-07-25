@@ -596,6 +596,10 @@ pub struct App {
     layout_path: PathBuf,
     /// Clickable root-tab hitboxes from the last render: `(x0, x1, y, index)`.
     tab_hits: Vec<(u16, u16, u16, usize)>,
+    /// Where the CONFIG MODAL's tabs were last drawn, so they can be clicked.
+    /// Refreshed every frame — a stale hit map after a resize would send clicks
+    /// to the wrong tab.
+    config_tab_hits: Vec<super::config_modal::TabHit>,
     /// Clickable leaf hitboxes (box + content area + id) from the last render.
     leaf_hits: Vec<super::render::LeafHit>,
     /// The previous content click `(leaf, dy, when)`, for double-click detection.
@@ -644,6 +648,7 @@ impl App {
             scripts: super::script::Registry::empty(),
             layout_path: layout_path(None),
             tab_hits: Vec::new(),
+            config_tab_hits: Vec::new(),
             leaf_hits: Vec::new(),
             last_click: None,
             alert_log: std::collections::VecDeque::new(),
@@ -1097,6 +1102,25 @@ impl App {
         if self.help {
             self.help = false;
             self.dirty = true;
+            return;
+        }
+        // The widget config modal is floating: its tab strip is clickable, so a
+        // tab is reachable with the mouse alone. Checked BEFORE the modal guard
+        // because the config modal is derived from the widget's edit mode and
+        // is deliberately not one of the input-owning overlays.
+        if self.config_modal_open() {
+            if let Some(&(.., tab)) = self
+                .config_tab_hits
+                .iter()
+                .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
+            {
+                if self.config_tab != tab {
+                    self.config_tab = tab;
+                    self.dirty = true;
+                }
+            }
+            // Everything else under an open config modal is inert — a click
+            // must not drive the pane the operator is configuring.
             return;
         }
         // A modal overlay owns all input — the tree behind it is inert (mirrors
@@ -1754,7 +1778,7 @@ impl App {
                                 m.insert(k.clone(), v.clone());
                             }
                         }
-                        super::config_modal::render(
+                        self.config_tab_hits = super::config_modal::render(
                             f,
                             &self.theme,
                             self.config_tab,
@@ -2937,6 +2961,71 @@ mod tests {
     /// The feature as asked for: entering edit mode opens the config modal
     /// floating over the layout; leaving edit mode closes it. Because the modal
     /// is DERIVED from the widget's mode, the two can never disagree.
+    #[test]
+    fn clicking_a_config_modal_tab_selects_it() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        let _ = frame(&mut app, 90, 26); // draw once so the hit map exists
+        assert!(!app.config_tab_hits.is_empty(), "tabs are hit-tested");
+
+        // Clicking ALERTS selects it — reachable with the mouse alone, without
+        // knowing the keyboard binding.
+        let (x0, _, y, _) = *app
+            .config_tab_hits
+            .iter()
+            .find(|(.., t)| *t == super::super::config_modal::Tab::Alerts)
+            .expect("an ALERTS tab");
+        app.handle_mouse(x0, y);
+        assert_eq!(app.config_tab, super::super::config_modal::Tab::Alerts);
+        let shown = frame(&mut app, 90, 26);
+        assert!(shown.contains("ALERTS"), "{shown}");
+
+        // A click elsewhere in the modal changes nothing — the tree behind it
+        // stays inert, which is what the modal guard is for.
+        let before = app.config_tab;
+        app.handle_mouse(x0, y + 5);
+        assert_eq!(app.config_tab, before, "only the tab strip is clickable");
+    }
+
+    #[test]
+    fn the_pane_keeps_showing_its_data_while_the_config_modal_is_open() {
+        let mut spec = spec_from_pick("table:trader");
+        spec.config.insert("filters".into(), serde_json::json!([]));
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[{"id":"entity:a1","props":{"state":"RUNNING"}}]}),
+        );
+        let normal = frame(&mut app, 90, 26);
+        assert!(normal.contains("RUNNING"), "data shows normally");
+
+        // Edit mode used to REPLACE the pane with a sectioned editor, hiding
+        // the very rows being configured. The modal floats over instead.
+        app.handle_key(key(KeyCode::Char('e'), false));
+        let editing = frame(&mut app, 90, 26);
+        assert!(editing.contains("config"), "the modal is open: {editing}");
+        assert!(
+            editing.contains("RUNNING"),
+            "the pane still shows its data: {editing}"
+        );
+    }
+
     #[test]
     fn the_config_modal_opens_on_edit_mode_and_closes_on_exit() {
         let mut spec = spec_from_pick("table:trader");

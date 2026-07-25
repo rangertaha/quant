@@ -64,14 +64,22 @@ impl Tab {
 /// `filters`, `highlights`, `alerts`, `script`, `type`), so the modal always
 /// shows what would actually be saved — it cannot drift from the widget's real
 /// state because it has no copy of its own.
-pub fn render(f: &mut Frame, theme: &Theme, tab: Tab, title: &str, config: &Value) {
+/// Where a tab label sits on screen: `(x0, x1, y, tab)`, absolute columns/rows,
+/// so a click can be matched against it.
+pub type TabHit = (u16, u16, u16, Tab);
+
+/// Draw the modal and return the on-screen position of each tab, so clicks can
+/// be routed to them. Returned rather than stored because the position is a
+/// property of the frame just drawn — keeping a copy elsewhere would let it go
+/// stale the moment the terminal is resized.
+pub fn render(f: &mut Frame, theme: &Theme, tab: Tab, title: &str, config: &Value) -> Vec<TabHit> {
     let area = f.area();
     // Big enough to be usable, but always inside the terminal (ui::centered
     // clamps, so a small terminal cannot push it off-screen).
     let rect = ui::centered(area, 64, 18);
     let inner = ui::modal_frame(f, theme, rect, &format!("{title} · config"));
     if inner.height < 3 {
-        return; // too small to say anything useful
+        return Vec::new(); // too small to say anything useful
     }
 
     let labels: Vec<&str> = Tab::ALL.iter().map(|t| t.as_str()).collect();
@@ -79,6 +87,12 @@ pub fn render(f: &mut Frame, theme: &Theme, tab: Tab, title: &str, config: &Valu
     let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
     lines.push(ui::tabs(theme, &labels, active));
     lines.push(ui::rule(theme, inner.width));
+    // The tab strip is the first line of the modal's inner area.
+    let hits: Vec<TabHit> = ui::tab_hits(&labels)
+        .into_iter()
+        .zip(Tab::ALL)
+        .map(|((x0, x1), t)| (inner.x + x0, inner.x + x1, inner.y, t))
+        .collect();
 
     // The body: as many rows as fit, leaving one line for the footer.
     let body_h = inner.height.saturating_sub(3) as usize;
@@ -100,6 +114,7 @@ pub fn render(f: &mut Frame, theme: &Theme, tab: Tab, title: &str, config: &Valu
     ));
 
     f.render_widget(Paragraph::new(lines), inner);
+    hits
 }
 
 fn muted(theme: &Theme, s: impl Into<String>) -> Line<'static> {
@@ -299,8 +314,10 @@ mod tests {
         let backend = ratatui::backend::TestBackend::new(70, 22);
         let mut term = ratatui::Terminal::new(backend).unwrap();
         let theme = Theme::dark();
-        term.draw(|f| render(f, &theme, tab, "position", config))
-            .unwrap();
+        term.draw(|f| {
+            render(f, &theme, tab, "position", config);
+        })
+        .unwrap();
         let buf = term.backend().buffer().clone();
         let mut s = String::new();
         for y in 0..buf.area.height {
@@ -373,7 +390,9 @@ mod tests {
         let backend = ratatui::backend::TestBackend::new(12, 4);
         let mut term = ratatui::Terminal::new(backend).unwrap();
         let theme = Theme::dark();
-        term.draw(|f| render(f, &theme, Tab::Data, "x", &sample()))
-            .unwrap();
+        term.draw(|f| {
+            render(f, &theme, Tab::Data, "x", &sample());
+        })
+        .unwrap();
     }
 }
