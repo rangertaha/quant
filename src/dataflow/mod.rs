@@ -45,6 +45,7 @@ pub mod frontier;
 pub mod graph;
 pub mod mutate;
 pub mod node;
+pub mod pattern;
 pub mod reconcile;
 pub mod registry;
 pub mod runtime;
