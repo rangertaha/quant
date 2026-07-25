@@ -20,12 +20,18 @@ pub struct Settings {
     /// the animation — for a test, a screen reader, a slow terminal, or simply
     /// an operator who does not want motion.
     pub slide_ms: u128,
+    /// How much of the space ABOVE the input bar a sliding panel may occupy, as
+    /// a percentage. The panel's bottom edge sits at the top of the bar and it
+    /// grows upward from there, so the bar — and the danger banner above it —
+    /// stay visible whatever this is set to.
+    pub keys_height_pct: u16,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             slide_ms: super::ui::SLIDE_MS,
+            keys_height_pct: 75,
         }
     }
 }
@@ -75,7 +81,13 @@ mod tests {
     fn a_setting_overrides_its_default_and_the_rest_stand() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), r#"{ "slide_ms": 0 }"#);
-        assert_eq!(load(dir.path()).slide_ms, 0, "animation configured off");
+        let s = load(dir.path());
+        assert_eq!(s.slide_ms, 0, "animation configured off");
+        assert_eq!(
+            s.keys_height_pct,
+            Settings::default().keys_height_pct,
+            "an unset field keeps its default"
+        );
         write(dir.path(), "{}");
         assert_eq!(load(dir.path()), Settings::default(), "empty = defaults");
     }

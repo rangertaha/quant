@@ -584,6 +584,8 @@ pub struct App {
     /// How long a panel takes to slide in, from `console/settings.json`.
     /// Zero disables the animation — a setting, not a hard-coded taste.
     slide_ms: u128,
+    /// How much of the space above the input bar the key overlay may occupy.
+    keys_height_pct: u16,
     /// Script writes raised while a confirm is already open — shown one at a
     /// time (never overwriting the confirm the operator is deciding on, never
     /// silently dropped) as each is resolved. Bounded to shed a runaway.
@@ -652,6 +654,7 @@ impl App {
             config_host: super::config_modal::Host::Inline,
             keys_since: None,
             slide_ms: super::ui::SLIDE_MS,
+            keys_height_pct: 75,
             store: super::widget::Store::new(),
             effects: Vec::new(),
             started: Instant::now(),
@@ -1848,7 +1851,11 @@ impl App {
             self.render_confirm(f, c);
         }
         if self.help {
-            self.render_help(f);
+            // `body`, not the whole frame: the overlay rises from the TOP of
+            // the input bar and must never cover it (the operator has to see
+            // what they are typing) nor the danger banner above it (a forced
+            // safety signal that nothing may obscure).
+            self.render_help(f, body);
         }
     }
 
@@ -1885,16 +1892,18 @@ impl App {
 
     /// The help overlay: the keybindings active in the current mode, plus the
     /// fixed `:` command line. Any key dismisses it.
-    fn render_help(&self, f: &mut Frame) {
+    fn render_help(&self, f: &mut Frame, area: ratatui::layout::Rect) {
         use ratatui::widgets::{Block, BorderType, Borders, Clear};
-        let area = f.area();
         let mut rows: Vec<(String, String)> = self.keymap.help(&self.mode);
         // The command line is a fixed affordance, not a keymap binding — list it
         // first so it stays visible even if the binding list overflows.
         rows.insert(0, (":".to_string(), "command line".to_string()));
         let key_w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(6).max(6) as u16;
         let w = (key_w + 26).min(area.width.saturating_sub(4));
-        let h = (rows.len() as u16 + 2).min(area.height.saturating_sub(2));
+        // At most a fraction of the space above the bar, so the app it is
+        // drawn over is never entirely hidden.
+        let cap = (area.height as u32 * self.keys_height_pct as u32 / 100) as u16;
+        let h = (rows.len() as u16 + 2).min(cap.max(3)).min(area.height);
         // Slides up from the bottom edge: the panel rises out of the frame
         // rather than appearing whole in the middle, so it reads as a drawer
         // over the app instead of a modal interrupting it.
@@ -2272,7 +2281,11 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     app.layout_path = path.clone();
     // Console behaviour settings, alongside the keybindings overlay. Absent is
     // not an error — the defaults stand, and nothing is ever scaffolded.
-    app.slide_ms = super::settings::load(&quant::paths::config_dir()).slide_ms;
+    {
+        let s = super::settings::load(&quant::paths::config_dir());
+        app.slide_ms = s.slide_ms;
+        app.keys_height_pct = s.keys_height_pct;
+    }
     // Overlay the operator's local keybindings (tiling.md §9a).
     let kb_path = quant::paths::config_dir()
         .join("console")
@@ -3074,6 +3087,42 @@ mod tests {
             .expect("a SCRIPTS tab");
         app.handle_mouse(x0, y);
         assert_eq!(app.config_tab, super::super::config_modal::Tab::Scripts);
+    }
+
+    #[test]
+    fn the_key_overlay_never_covers_the_input_bar_and_is_capped() {
+        let mut app = sample_app();
+        app.slide_ms = 0; // about geometry, not motion
+        app.show_keys();
+
+        let top_of = |f: &str| -> usize {
+            f.lines()
+                .position(|l| l.contains("help ·"))
+                .expect("the overlay is drawn")
+        };
+        let f = frame(&mut app, 100, 30);
+        let lines: Vec<String> = f.lines().map(str::to_string).collect();
+        // The LAST line is the status/input bar and must be untouched — the
+        // operator has to be able to see what they are typing.
+        assert!(
+            !lines.last().expect("a bar line").contains("help"),
+            "the overlay must not reach the input bar: {:?}",
+            lines.last()
+        );
+        // Capped: it starts far enough down that the app is never fully
+        // hidden. 30 rows, 75% => it may not begin above row ~7.
+        let big = top_of(&f);
+        assert!(
+            big >= 30 - (30 * app.keys_height_pct as usize / 100) - 1,
+            "began at row {big}, above the {}% cap",
+            app.keys_height_pct
+        );
+
+        // The cap is a setting, not a hard-coded taste: a smaller one starts
+        // the overlay lower down.
+        app.keys_height_pct = 25;
+        let small = top_of(&frame(&mut app, 100, 30));
+        assert!(small > big, "a lower cap starts lower ({small} vs {big})");
     }
 
     #[test]
