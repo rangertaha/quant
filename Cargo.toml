@@ -1,3 +1,10 @@
+# `tdag` is the kernel, in its own crate on purpose: it depends on nothing of
+# the application's, so "the kernel knows nothing of the domain" is checked by
+# the compiler instead of by convention. Every leak found in review this session
+# was possible because the boundary was a directory.
+[workspace]
+members = ["tdag"]
+
 [package]
 name = "quant"
 version = "0.0.0"
@@ -9,6 +16,9 @@ repository = "https://github.com/Rangertaha/quant"
 description = "An event-driven algorithmic trading system"
 
 [dependencies]
+# The kernel. A separate crate so it cannot reach back into the application —
+# see tdag/src/lib.rs.
+tdag = { path = "tdag" }
 # --- errors ---
 anyhow = "1"
 thiserror = "2"

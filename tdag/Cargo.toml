@@ -1,0 +1,23 @@
+[package]
+name = "tdag"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+authors = ["Rangertaha"]
+description = "A typed dataflow kernel: events, nodes, ports, supervision"
+
+# The kernel's dependency list is its specification. It has NO dependency on the
+# application crate, so a domain type cannot leak in by accident — the boundary
+# is enforced by the compiler rather than by review.
+[dependencies]
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rhai = { version = "1", features = ["sync", "no_custom_syntax"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
+tempfile = "3"

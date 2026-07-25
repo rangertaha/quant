@@ -17,4 +17,6 @@ pub mod plugins;
 pub mod script;
 pub mod server;
 pub mod store;
-pub mod synth;
+/// Synthetic signal generation — moved into the kernel crate, re-exported
+/// here so existing `quant::synth::…` paths keep working.
+pub use tdag::synth;
