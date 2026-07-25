@@ -547,10 +547,21 @@ async fn main() {
                 .to_string_lossy()
                 .into_owned()
         });
-    let log_file = if log_file_setting.is_empty() {
-        None
-    } else {
-        quant::observability::open_log_file(std::path::Path::new(&log_file_setting))
+    // The file layer writes through a NON-BLOCKING sink: a `debug!` on the money
+    // path or in a feed loop must never perform disk I/O on the thread that
+    // logged it, or observability would stall the very dataflow it observes.
+    // `_log_guard` flushes the writer thread when main returns.
+    let (log_file, _log_guard) = match (log_file_setting.is_empty(), ()) {
+        (true, ()) => (None, None),
+        (false, ()) => {
+            match quant::observability::open_log_file(std::path::Path::new(&log_file_setting)) {
+                Some(f) => {
+                    let (sink, guard) = quant::observability::spawn_log_writer(f);
+                    (Some(sink), Some(guard))
+                }
+                None => (None, None),
+            }
+        }
     };
 
     {

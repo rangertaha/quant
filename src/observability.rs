@@ -79,6 +79,103 @@ fn expand_bare_level(s: &str) -> String {
     }
 }
 
+/// How many pending log records may queue for the writer thread. Bounds memory
+/// when the disk cannot keep up; beyond it records are dropped and counted
+/// rather than blocking the thread that logged.
+const LOG_QUEUE_CAP: usize = 16_384;
+
+/// A **non-blocking** sink for the file log layer.
+///
+/// This exists so observability cannot interfere with the system it observes:
+/// `fmt::layer().with_writer(File)` writes SYNCHRONOUSLY on whichever thread
+/// emitted the record, so a `debug!` on the money path or in a feed loop would
+/// perform disk I/O on a tokio worker — and a slow or full disk would stall the
+/// dataflow itself. Here `write` only hands bytes to a channel; a dedicated
+/// thread owns the file. A backed-up disk costs dropped log lines, never a
+/// stalled engine.
+#[derive(Clone)]
+pub struct LogSink {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // try_send, never send: blocking here would defeat the entire point.
+        if self.tx.try_send(buf.to_vec()).is_err() {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(()) // the writer thread flushes when its queue goes idle
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+    type Writer = LogSink;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Joins the log-writer thread on drop so buffered records reach the file
+/// before the process exits. Hold it for the lifetime of the program.
+pub struct LogGuard {
+    sink: Option<LogSink>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        if let Some(sink) = self.sink.take() {
+            let dropped = sink.dropped.load(std::sync::atomic::Ordering::Relaxed);
+            if dropped > 0 {
+                // NOT via tracing: logging about the logger would re-enter it.
+                eprintln!("⚠ {dropped} log record(s) dropped (log writer fell behind)");
+            }
+            drop(sink); // disconnect so the writer thread finishes
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// Start the log-writer thread that owns `file`, returning the non-blocking
+/// sink to install as the layer's writer plus a guard that flushes on exit.
+pub fn spawn_log_writer(file: std::fs::File) -> (LogSink, LogGuard) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(LOG_QUEUE_CAP);
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let join = std::thread::Builder::new()
+        .name("quant-log".into())
+        .spawn(move || {
+            use std::io::Write as _;
+            let mut out = std::io::BufWriter::new(file);
+            // Batch under load, flush when idle — the file must stay readable
+            // live (tail -f) without a write syscall per record.
+            while let Ok(first) = rx.recv() {
+                let _ = out.write_all(&first);
+                while let Ok(next) = rx.try_recv() {
+                    let _ = out.write_all(&next);
+                }
+                let _ = out.flush();
+            }
+            let _ = out.flush();
+        })
+        .ok();
+    let sink = LogSink {
+        tx,
+        dropped: dropped.clone(),
+    };
+    let guard = LogGuard {
+        sink: Some(sink.clone()),
+        join,
+    };
+    (sink, guard)
+}
+
 /// Open the central log file for appending, creating its directory. Returns
 /// `None` (and warns on stderr) when it cannot be opened — logging to the
 /// terminal must never be lost because a log FILE is unavailable.
@@ -298,6 +395,15 @@ pub fn node_events(node: &str, event_type: &str, emitted: u64) {
     if !is_enabled() {
         return;
     }
+    // HOT PATH: this runs once per event per node. The label strings must be
+    // allocated to be recorded, so the highest-frequency instrumentation is
+    // additionally gated on DEBUG being enabled — the log level is the one dial
+    // that controls how much observability costs. At the default INFO you get
+    // the money-path, feed, and API metrics; turn on debug to also see
+    // per-node throughput.
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     metrics::counter!(
         "quant.node.events_in",
         "node" => node.to_string(),
@@ -370,17 +476,36 @@ mod tests {
                 "timeout",
                 std::time::Duration::from_millis(50),
             );
+            // Hot-path node metrics are ALSO gated on DEBUG: with no subscriber
+            // enabling it they cost nothing and record nothing.
             node_events("sma-1", "tick", 1);
-            node_events("sink-1", "sma", 0);
         });
         set_enabled(false);
         let snap = snapshotter.snapshot().into_vec();
 
         assert_eq!(counter(&snap, "quant.api.requests"), 2);
         assert_eq!(counter(&snap, "quant.net.calls"), 1);
-        // Two nodes handled one event each; only one emitted.
-        assert_eq!(counter(&snap, "quant.node.events_in"), 2);
-        assert_eq!(counter(&snap, "quant.node.events_out"), 1);
+        assert_eq!(
+            counter(&snap, "quant.node.events_in"),
+            0,
+            "per-event node metrics stay off below DEBUG — the log level is the \
+             dial that controls how much observability costs"
+        );
+
+        // With DEBUG enabled, the SAME calls do record per-node throughput.
+        let deep = DebuggingRecorder::new();
+        let deep_snap = deep.snapshotter();
+        set_enabled(true);
+        tracing::subscriber::with_default(tracing_subscriber::registry(), || {
+            metrics::with_local_recorder(&deep, || {
+                node_events("sma-1", "tick", 1);
+                node_events("sink-1", "sma", 0);
+            });
+        });
+        set_enabled(false);
+        let snap2 = deep_snap.snapshot().into_vec();
+        assert_eq!(counter(&snap2, "quant.node.events_in"), 2);
+        assert_eq!(counter(&snap2, "quant.node.events_out"), 1);
         // The labels a dashboard/alert actually keys on survive.
         let has = |name: &str, k: &str, v: &str| {
             snap.iter().any(|(key, _, _, _)| {
@@ -397,8 +522,15 @@ mod tests {
             has("quant.net.calls", "outcome", "timeout"),
             "timeout is distinguishable from error"
         );
+        // The per-node label lives in the DEBUG-enabled snapshot.
         assert!(
-            has("quant.node.events_in", "node", "sma-1"),
+            snap2.iter().any(|(key, _, _, _)| {
+                key.key().name() == "quant.node.events_in"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l| l.key() == "node" && l.value() == "sma-1")
+            }),
             "per-node label"
         );
     }
