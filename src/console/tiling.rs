@@ -1092,6 +1092,11 @@ impl App {
             || self.relations.is_some()
             || self.picker.is_some()
             || self.confirm.is_some()
+            // The find palette owns KEYS (see `handle_key`), so it must own the
+            // mouse too. Without this a click passed through the drawer and
+            // drove the pane underneath — and a double-click could open a form
+            // BEHIND the palette, unreachable while the palette ate every key.
+            || self.find.is_some()
     }
 
     pub fn handle_key(&mut self, k: KeyEvent) {
@@ -2752,6 +2757,11 @@ fn event_loop(
         // While a panel is sliding, poll briefly so the animation advances on
         // its own; otherwise wait the full interval and stay idle.
         let wait = if app.animating() {
+            // A sliding panel needs a frame per step. Without this the loop
+            // spun at 62Hz drawing NOTHING: `dirty` was set once when the panel
+            // opened, so it appeared as a one-row sliver and only reached full
+            // height when an unrelated redraw happened to land.
+            app.dirty = true;
             Duration::from_millis(16)
         } else {
             POLL

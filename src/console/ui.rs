@@ -119,7 +119,12 @@ pub const SLIDE_MS: u128 = 140;
 /// same animation would take a different wall-clock time on every machine.
 /// Always reveals at least one row, so the panel is never invisible-but-open.
 pub fn slide_reveal(height: u16, elapsed_ms: u128, slide_ms: u128) -> u16 {
-    if slide_ms == 0 || elapsed_ms >= slide_ms {
+    // A zero-height panel has nothing to reveal. Checked FIRST because the
+    // clamp below is `clamp(1, height)`, and `Ord::clamp` PANICS when min > max
+    // — so `height == 0` mid-animation crashed inside `Terminal::draw`, which
+    // also leaves the terminal in raw mode. Reachable on a 1-2 row terminal, or
+    // on any terminal while the danger banner is up.
+    if height == 0 || slide_ms == 0 || elapsed_ms >= slide_ms {
         return height;
     }
     let frac = elapsed_ms as f64 / slide_ms as f64;
@@ -718,6 +723,10 @@ mod tests {
     fn a_slide_reveals_over_time_and_is_never_invisible() {
         // Never zero rows: an "open" panel showing nothing looks like a bug.
         assert_eq!(slide_reveal(10, 0, SLIDE_MS), 1);
+        // A zero-height panel: nothing to reveal, and no panic. `clamp(1, 0)`
+        // would abort inside the draw call and strand the terminal in raw mode.
+        assert_eq!(slide_reveal(0, 0, SLIDE_MS), 0);
+        assert_eq!(slide_reveal(0, SLIDE_MS / 2, SLIDE_MS), 0);
         assert_eq!(slide_reveal(10, SLIDE_MS / 2, SLIDE_MS), 5);
         assert_eq!(slide_reveal(10, SLIDE_MS, SLIDE_MS), 10);
         assert_eq!(
