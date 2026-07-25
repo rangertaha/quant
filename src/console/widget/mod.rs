@@ -223,6 +223,12 @@ pub trait Widget {
     fn mode(&self) -> Option<&str> {
         None
     }
+    /// This widget's editable configuration, if it has one. The config modal
+    /// renders THIS rather than a copy of its own, so what it shows is always
+    /// what would be saved.
+    fn config_json(&self) -> Option<serde_json::Value> {
+        None
+    }
     /// Called after each data refresh so a widget can raise effects on its own
     /// (e.g. a grid firing alert rules). Default: no effects.
     fn poll(&mut self, _snap: &Snapshot) -> Vec<Request> {

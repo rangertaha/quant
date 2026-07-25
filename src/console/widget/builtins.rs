@@ -96,6 +96,9 @@ impl Widget for BotsWidget {
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
     }
+    fn config_json(&self) -> Option<Value> {
+        Some(self.grid.config_json())
+    }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
     }
@@ -192,6 +195,9 @@ impl Widget for RunsWidget {
     }
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
+    }
+    fn config_json(&self) -> Option<Value> {
+        Some(self.grid.config_json())
     }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
@@ -360,6 +366,9 @@ impl Widget for BrokersWidget {
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
     }
+    fn config_json(&self) -> Option<Value> {
+        Some(self.grid.config_json())
+    }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
     }
@@ -515,6 +524,9 @@ impl Widget for AlertsWidget {
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
     }
+    fn config_json(&self) -> Option<Value> {
+        Some(self.grid.config_json())
+    }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
     }
@@ -606,6 +618,9 @@ impl Widget for NoticesWidget {
     }
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
+    }
+    fn config_json(&self) -> Option<Value> {
+        Some(self.grid.config_json())
     }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
@@ -796,6 +811,9 @@ impl Widget for RecordsWidget {
     }
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
+    }
+    fn config_json(&self) -> Option<Value> {
+        Some(self.grid.config_json())
     }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()
@@ -1070,6 +1088,9 @@ impl Widget for TableWidget {
     }
     fn mode(&self) -> Option<&str> {
         self.grid.mode_chrome()
+    }
+    fn config_json(&self) -> Option<Value> {
+        Some(self.grid.config_json())
     }
     fn wants_raw_keys(&self) -> bool {
         self.grid.is_capturing()

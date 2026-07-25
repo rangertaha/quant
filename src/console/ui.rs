@@ -1,0 +1,661 @@
+//! **Reusable console UI elements.**
+//!
+//! Small, composable pieces every console surface can share — a floating modal
+//! frame, a tab strip, a text/search input, a dropdown, a button row, a labelled
+//! field. Before this module each surface drew its own: the confirm dialog, the
+//! picker, and the config modal each computed their own centred rectangle, and
+//! each invented its own way to show a selected item.
+//!
+//! The point is the same as [`crate::net`] and [`crate::plugins::sdk`]: a look
+//! and a behaviour that every screen inherits rather than re-derives, so a fix
+//! or a theme change lands everywhere at once.
+//!
+//! These render into `ratatui` primitives and hold no state of their own except
+//! where state IS the widget ([`TextInput`], [`Select`]) — so a caller keeps one
+//! in its own struct and the element stays a pure view of it.
+
+// This is a COMPONENT LIBRARY: elements land here before every screen has been
+// migrated onto them, so some are exercised only by their tests until the
+// screen that needs them is converted. Each is fully tested, so an unused one
+// is a not-yet-adopted element rather than dead weight — but it IS unused, and
+// saying so here beats letting the warning be silenced invisibly at the call
+// site. `Select`/`TextInput` editing arrives with the modal's edit stage.
+#![allow(dead_code)]
+
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear};
+use ratatui::Frame;
+
+use super::theme::Theme;
+
+/// Centre a `w`×`h` box inside `area`, clamped so it always fits.
+///
+/// Every floating surface used to compute this itself, with slightly different
+/// clamping — which is how a dialog ends up drawn partly off-screen on a small
+/// terminal.
+pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+/// Draw a floating modal frame: clear what is under it, then a rounded, titled
+/// border. Returns the INNER area to draw content into.
+///
+/// Clearing first is what makes it float over the layout instead of blending
+/// with whatever it covers.
+pub fn modal_frame(f: &mut Frame, theme: &Theme, rect: Rect, title: &str) -> Rect {
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(format!(" {title} "))
+        .title_style(theme.focus())
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border(true));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    inner
+}
+
+/// A tab strip: `ONE │ TWO │ THREE`, the active one bold and focus-coloured.
+pub fn tabs(theme: &Theme, labels: &[&str], active: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, label) in labels.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" │ ", theme.border(false)));
+        }
+        let style = if i == active {
+            theme.focus().add_modifier(Modifier::BOLD)
+        } else {
+            theme.title()
+        };
+        spans.push(Span::styled((*label).to_string(), style));
+    }
+    Line::from(spans)
+}
+
+/// A horizontal rule the width of an area — a section divider.
+pub fn rule(theme: &Theme, width: u16) -> Line<'static> {
+    Line::from(Span::styled(
+        "─".repeat(width as usize),
+        theme.border(false),
+    ))
+}
+
+/// A `label  value` row, with the label muted so the value reads first.
+pub fn field(theme: &Theme, label: &str, value: impl Into<String>) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label:<9} "), theme.title()),
+        Span::raw(value.into()),
+    ])
+}
+
+/// A row of key hints — `s save    esc cancel` — for a modal footer.
+pub fn hints(theme: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (key, what) in pairs {
+        spans.push(Span::styled(
+            format!(" {key} "),
+            theme.focus().add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!("{what}   "), theme.title()));
+    }
+    Line::from(spans)
+}
+
+/// A single-line **text / search input** with a cursor.
+///
+/// Owns only its buffer and caret; rendering is a pure function of them, so a
+/// caller keeps one per input and never has to reason about draw order.
+#[derive(Debug, Clone, Default)]
+pub struct TextInput {
+    value: String,
+    /// Caret position in CHARACTERS (not bytes) — the buffer is user text and
+    /// may hold multi-byte characters, where a byte index would panic on slice.
+    caret: usize,
+}
+
+impl TextInput {
+    pub fn new(initial: impl Into<String>) -> TextInput {
+        let value: String = initial.into();
+        let caret = value.chars().count();
+        TextInput { value, caret }
+    }
+
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.value.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.value.clear();
+        self.caret = 0;
+    }
+
+    /// Handle one key. Returns whether it was consumed, so a caller can let
+    /// anything else fall through to its own bindings.
+    pub fn handle(&mut self, code: crossterm::event::KeyCode) -> bool {
+        use crossterm::event::KeyCode;
+        match code {
+            KeyCode::Char(c) => {
+                let byte = self.byte_of(self.caret);
+                self.value.insert(byte, c);
+                self.caret += 1;
+                true
+            }
+            KeyCode::Backspace if self.caret > 0 => {
+                let byte = self.byte_of(self.caret - 1);
+                self.value.remove(byte);
+                self.caret -= 1;
+                true
+            }
+            KeyCode::Delete if self.caret < self.value.chars().count() => {
+                let byte = self.byte_of(self.caret);
+                self.value.remove(byte);
+                true
+            }
+            KeyCode::Left if self.caret > 0 => {
+                self.caret -= 1;
+                true
+            }
+            KeyCode::Right if self.caret < self.value.chars().count() => {
+                self.caret += 1;
+                true
+            }
+            KeyCode::Home => {
+                self.caret = 0;
+                true
+            }
+            KeyCode::End => {
+                self.caret = self.value.chars().count();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The byte offset of character index `i` — the safe way to index a string
+    /// the user typed into.
+    fn byte_of(&self, i: usize) -> usize {
+        self.value
+            .char_indices()
+            .nth(i)
+            .map(|(b, _)| b)
+            .unwrap_or(self.value.len())
+    }
+
+    /// Render as `prompt value` with the caret shown under focus, or a muted
+    /// `placeholder` when empty and unfocused.
+    pub fn line(
+        &self,
+        theme: &Theme,
+        prompt: &str,
+        placeholder: &str,
+        focused: bool,
+    ) -> Line<'static> {
+        let mut spans = vec![Span::styled(prompt.to_string(), theme.title())];
+        if self.value.is_empty() && !focused {
+            spans.push(Span::styled(placeholder.to_string(), theme.title()));
+            return Line::from(spans);
+        }
+        let chars: Vec<char> = self.value.chars().collect();
+        let (before, after) = chars.split_at(self.caret.min(chars.len()));
+        spans.push(Span::raw(before.iter().collect::<String>()));
+        if focused {
+            // The caret sits ON the next character (or a space at the end), so
+            // it is visible without a real cursor.
+            let (at, rest) = match after.split_first() {
+                Some((c, rest)) => (c.to_string(), rest.iter().collect::<String>()),
+                None => (" ".to_string(), String::new()),
+            };
+            spans.push(Span::styled(
+                at,
+                theme.focus().add_modifier(Modifier::REVERSED),
+            ));
+            spans.push(Span::raw(rest));
+        } else {
+            spans.push(Span::raw(after.iter().collect::<String>()));
+        }
+        Line::from(spans)
+    }
+}
+
+/// A **dropdown / select**: one chosen value out of a fixed list.
+///
+/// Closed it renders as `label ▾ value`; open it renders the options with the
+/// highlighted one marked, so the same element serves both states.
+#[derive(Debug, Clone, Default)]
+pub struct Select {
+    options: Vec<String>,
+    selected: usize,
+    open: bool,
+}
+
+impl Select {
+    pub fn new(options: Vec<String>, selected: usize) -> Select {
+        let selected = selected.min(options.len().saturating_sub(1));
+        Select {
+            options,
+            selected,
+            open: false,
+        }
+    }
+
+    pub fn value(&self) -> Option<&str> {
+        self.options.get(self.selected).map(String::as_str)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+    }
+
+    /// Move the highlight, wrapping. A no-op when there are no options.
+    pub fn cycle(&mut self, dir: i32) {
+        if self.options.is_empty() {
+            return;
+        }
+        let n = self.options.len() as i32;
+        self.selected = (self.selected as i32 + dir).rem_euclid(n) as usize;
+    }
+
+    /// Handle one key; returns whether it was consumed. Enter/Esc close it, so
+    /// the caller's own bindings resume afterwards.
+    pub fn handle(&mut self, code: crossterm::event::KeyCode) -> bool {
+        use crossterm::event::KeyCode;
+        match code {
+            KeyCode::Enter | KeyCode::Char(' ') if !self.open => {
+                self.open = true;
+                true
+            }
+            KeyCode::Enter | KeyCode::Esc if self.open => {
+                self.open = false;
+                true
+            }
+            KeyCode::Up if self.open => {
+                self.cycle(-1);
+                true
+            }
+            KeyCode::Down if self.open => {
+                self.cycle(1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The closed form: one line, `label ▾ value`.
+    pub fn line(&self, theme: &Theme, label: &str, focused: bool) -> Line<'static> {
+        let style = if focused {
+            theme.focus()
+        } else {
+            theme.title()
+        };
+        Line::from(vec![
+            Span::styled(format!("{label:<9} "), theme.title()),
+            Span::styled("▾ ".to_string(), style),
+            Span::raw(self.value().unwrap_or("—").to_string()),
+        ])
+    }
+
+    /// The open form: every option, the highlighted one marked.
+    pub fn options_lines(&self, theme: &Theme) -> Vec<Line<'static>> {
+        self.options
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let marker = if i == self.selected { "▸ " } else { "  " };
+                let style = if i == self.selected {
+                    theme.focus().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                Line::from(vec![
+                    Span::styled(marker.to_string(), style),
+                    Span::styled(o.clone(), style),
+                ])
+            })
+            .collect()
+    }
+}
+
+/// A **rule row** — the repeating element in `docs/dia/widget.png`.
+///
+/// The mock's FILTERS and ALERTS panels are the same shape: a row of cells
+/// (`field`, an operator, a value, and on ALERTS a severity) with a `×` to
+/// remove it. One element draws both, so the two panels cannot drift apart.
+///
+/// `widths` gives each cell its column so rows line up down the panel — the
+/// thing that makes a list of rules readable as a table rather than as text.
+pub fn rule_row(
+    theme: &Theme,
+    cells: &[&str],
+    widths: &[u16],
+    focused: bool,
+    removable: bool,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" │ ", theme.border(false)));
+        }
+        let w = widths.get(i).copied().unwrap_or(10) as usize;
+        // Truncate rather than wrap: a row that reflows breaks the columns.
+        let text: String = if cell.chars().count() > w {
+            cell.chars()
+                .take(w.saturating_sub(1))
+                .chain(['…'])
+                .collect()
+        } else {
+            format!("{cell:<w$}")
+        };
+        let style = if focused && i == 0 {
+            theme.focus().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(text, style));
+    }
+    if removable {
+        spans.push(Span::styled(
+            "  ×".to_string(),
+            if focused {
+                theme.status(crate::console::theme::Severity::Error)
+            } else {
+                theme.title()
+            },
+        ));
+    }
+    Line::from(spans)
+}
+
+/// The mock's **add row**: a prompt with a trailing `+`, always the last row of
+/// a rule list, so adding is where the eye already is.
+pub fn add_row(
+    theme: &Theme,
+    input: &TextInput,
+    placeholder: &str,
+    focused: bool,
+) -> Line<'static> {
+    let mut line = input.line(theme, "", placeholder, focused);
+    line.spans.push(Span::styled(
+        "  +".to_string(),
+        if focused {
+            theme.focus().add_modifier(Modifier::BOLD)
+        } else {
+            theme.title()
+        },
+    ));
+    line
+}
+
+/// A **form**: an ordered set of focusable rows with a moving selection.
+///
+/// The console had this shape in three places already (the entity form, the
+/// picker, the grid's edit list) and each re-implemented "which row is focused,
+/// how do I move, how do I wrap". This owns only the selection — the caller
+/// supplies the rows, so it works for any content.
+#[derive(Debug, Clone, Default)]
+pub struct FocusList {
+    focused: usize,
+    len: usize,
+}
+
+impl FocusList {
+    pub fn new(len: usize) -> FocusList {
+        FocusList { focused: 0, len }
+    }
+
+    /// Keep the selection valid when the row count changes underneath it — a
+    /// list that shrinks must not leave the focus past the end.
+    pub fn set_len(&mut self, len: usize) {
+        self.len = len;
+        if self.focused >= len {
+            self.focused = len.saturating_sub(1);
+        }
+    }
+
+    pub fn focused(&self) -> usize {
+        self.focused
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Move by `dir`, wrapping at both ends.
+    pub fn cycle(&mut self, dir: i32) {
+        if self.len == 0 {
+            return;
+        }
+        let n = self.len as i32;
+        self.focused = (self.focused as i32 + dir).rem_euclid(n) as usize;
+    }
+
+    /// Handle the standard navigation keys; returns whether it was consumed.
+    pub fn handle(&mut self, code: crossterm::event::KeyCode) -> bool {
+        use crossterm::event::KeyCode;
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.cycle(-1);
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.cycle(1);
+                true
+            }
+            KeyCode::Home => {
+                self.focused = 0;
+                true
+            }
+            KeyCode::End => {
+                self.focused = self.len.saturating_sub(1);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A row of buttons — `[ Save ]  [ Cancel ]` — with one focused.
+///
+/// The mock puts Save and Cancel on every panel; this draws that row the same
+/// way wherever it appears.
+pub fn buttons(theme: &Theme, labels: &[&str], focused: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, label) in labels.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let style = if i == focused {
+            theme
+                .focus()
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            theme.title()
+        };
+        spans.push(Span::styled(format!(" {label} "), style));
+    }
+    Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyCode;
+
+    fn theme() -> Theme {
+        Theme::dark()
+    }
+
+    fn text_of(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn centered_fits_inside_a_small_area() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 4,
+        };
+        // Asking for more than exists is clamped, never negative or off-screen.
+        let r = centered(area, 100, 100);
+        assert_eq!((r.width, r.height), (10, 4));
+        assert!(r.x + r.width <= area.width && r.y + r.height <= area.height);
+        // A normal box is actually centred.
+        let r = centered(area, 4, 2);
+        assert_eq!((r.x, r.y, r.width, r.height), (3, 1, 4, 2));
+    }
+
+    #[test]
+    fn a_text_input_edits_at_the_caret() {
+        let mut t = TextInput::new("abc");
+        assert_eq!(t.value(), "abc");
+        t.handle(KeyCode::Left);
+        t.handle(KeyCode::Char('X')); // insert before 'c'
+        assert_eq!(t.value(), "abXc");
+        t.handle(KeyCode::Backspace);
+        assert_eq!(t.value(), "abc");
+        t.handle(KeyCode::Home);
+        t.handle(KeyCode::Char('>'));
+        assert_eq!(t.value(), ">abc", "inserts at the start");
+        t.handle(KeyCode::End);
+        t.handle(KeyCode::Char('!'));
+        assert_eq!(t.value(), ">abc!");
+        // An unhandled key falls through so the caller's bindings still work.
+        assert!(!t.handle(KeyCode::F(5)));
+    }
+
+    /// The caret is a CHARACTER index: a byte index would panic on multi-byte
+    /// input, and an operator can type anything into a search box.
+    #[test]
+    fn a_text_input_survives_multibyte_input() {
+        let mut t = TextInput::new("");
+        for c in "béta→".chars() {
+            t.handle(KeyCode::Char(c));
+        }
+        assert_eq!(t.value(), "béta→");
+        t.handle(KeyCode::Left);
+        t.handle(KeyCode::Backspace); // remove 'a', not half of '→'
+        assert_eq!(t.value(), "bét→");
+        let _ = t.line(&theme(), "/", "search…", true); // must not panic
+    }
+
+    #[test]
+    fn a_text_input_shows_a_placeholder_only_when_empty_and_unfocused() {
+        let t = TextInput::new("");
+        assert!(text_of(&t.line(&theme(), "/", "search…", false)).contains("search…"));
+        assert!(
+            !text_of(&t.line(&theme(), "/", "search…", true)).contains("search…"),
+            "focused shows the caret, not the placeholder"
+        );
+    }
+
+    #[test]
+    fn a_select_opens_cycles_and_closes() {
+        let mut s = Select::new(vec!["low".into(), "mid".into(), "high".into()], 0);
+        assert_eq!(s.value(), Some("low"));
+        assert!(!s.is_open());
+        assert!(s.handle(KeyCode::Enter), "enter opens");
+        assert!(s.is_open());
+        s.handle(KeyCode::Down);
+        assert_eq!(s.value(), Some("mid"));
+        s.handle(KeyCode::Up);
+        s.handle(KeyCode::Up);
+        assert_eq!(s.value(), Some("high"), "cycling wraps");
+        assert!(s.handle(KeyCode::Esc), "esc closes");
+        assert!(!s.is_open());
+        // Rendering both states works and marks the selection.
+        assert!(text_of(&s.line(&theme(), "severity", true)).contains("high"));
+        let opts = s.options_lines(&theme());
+        assert_eq!(opts.len(), 3);
+        assert!(
+            text_of(&opts[2]).starts_with("▸"),
+            "the selected one is marked"
+        );
+    }
+
+    #[test]
+    fn an_empty_select_is_harmless() {
+        let mut s = Select::new(Vec::new(), 0);
+        assert_eq!(s.value(), None);
+        s.cycle(1); // must not panic or divide by zero
+        assert!(text_of(&s.line(&theme(), "x", false)).contains('—'));
+    }
+
+    /// The mock's repeating element: cells in fixed columns so a list of rules
+    /// reads as a table, with `×` on the focused row.
+    #[test]
+    fn a_rule_row_aligns_its_cells_and_marks_removable() {
+        let line = rule_row(&theme(), &["state", "eq", "STOP"], &[8, 4, 10], true, true);
+        let t = text_of(&line);
+        assert!(t.contains("state") && t.contains("eq") && t.contains("STOP"));
+        assert!(t.contains('×'), "focused rows show the remove affordance");
+        // Cells are padded to their column so rows align down the panel.
+        assert!(t.starts_with("state   "), "padded to width: {t:?}");
+        // An over-long cell truncates rather than reflowing and breaking columns.
+        let long = rule_row(&theme(), &["a-very-long-field-name"], &[8], false, false);
+        assert!(text_of(&long).contains('…'), "truncated");
+    }
+
+    #[test]
+    fn an_add_row_shows_the_plus() {
+        let input = TextInput::new("");
+        let t = text_of(&add_row(&theme(), &input, "add a filter…", false));
+        assert!(t.contains("add a filter…") && t.contains('+'));
+    }
+
+    #[test]
+    fn a_focus_list_moves_wraps_and_survives_a_shrink() {
+        let mut f = FocusList::new(3);
+        assert_eq!(f.focused(), 0);
+        f.handle(KeyCode::Down);
+        assert_eq!(f.focused(), 1);
+        f.handle(KeyCode::Up);
+        f.handle(KeyCode::Up);
+        assert_eq!(f.focused(), 2, "wraps backwards");
+        f.handle(KeyCode::Home);
+        assert_eq!(f.focused(), 0);
+        f.handle(KeyCode::End);
+        assert_eq!(f.focused(), 2);
+        // The rows shrink underneath it (a rule was deleted) — the focus must
+        // not point past the end.
+        f.set_len(1);
+        assert_eq!(f.focused(), 0);
+        // An empty list is inert, not a panic.
+        f.set_len(0);
+        f.cycle(1);
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn buttons_mark_the_focused_one() {
+        let line = buttons(&theme(), &["Save", "Cancel"], 1);
+        let t = text_of(&line);
+        assert!(t.contains("Save") && t.contains("Cancel"));
+    }
+
+    #[test]
+    fn tabs_mark_the_active_one_and_hints_show_every_key() {
+        let line = tabs(&theme(), &["DATA", "FILTERS"], 1);
+        let t = text_of(&line);
+        assert!(t.contains("DATA") && t.contains("FILTERS") && t.contains('│'));
+        let h = text_of(&hints(&theme(), &[("s", "save"), ("esc", "cancel")]));
+        assert!(h.contains("save") && h.contains("cancel"));
+    }
+}

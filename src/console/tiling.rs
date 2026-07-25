@@ -569,6 +569,10 @@ pub struct App {
     relations: Option<RelationsView>,
     /// A modal yes/no confirm (a script's gated write), when open.
     confirm: Option<Confirm>,
+    /// Which tab the widget config modal shows. Kept on the App (not the grid)
+    /// because it is pure presentation — switching tabs must never touch what
+    /// would be saved.
+    config_tab: super::config_modal::Tab,
     /// Script writes raised while a confirm is already open — shown one at a
     /// time (never overwriting the confirm the operator is deciding on, never
     /// silently dropped) as each is resolved. Bounded to shed a runaway.
@@ -629,6 +633,7 @@ impl App {
             relations: None,
             confirm: None,
             confirm_queue: std::collections::VecDeque::new(),
+            config_tab: super::config_modal::Tab::default(),
             store: super::widget::Store::new(),
             effects: Vec::new(),
             started: Instant::now(),
@@ -820,6 +825,16 @@ impl App {
     /// background tree is inert to keyboard AND mouse — otherwise a click could
     /// drive the tree behind a modal (e.g. open a second modal on top of the
     /// safety-critical script-write confirm, stranding its y/n keys).
+    /// Whether the widget config modal is showing — i.e. the focused widget is
+    /// in edit mode. Derived, never stored.
+    fn config_modal_open(&self) -> bool {
+        self.tree
+            .focused_leaf()
+            .map(Tile::id)
+            .and_then(|id| self.store.get(&id))
+            .is_some_and(|w| w.mode() == Some("edit"))
+    }
+
     fn modal_open(&self) -> bool {
         // `help` is intentionally excluded — it's a lightweight overlay
         // dismissed by any interaction (see handle_mouse/handle_scroll), not an
@@ -870,6 +885,24 @@ impl App {
         }
         if self.confirm.is_some() {
             self.confirm_key(k.code);
+            return;
+        }
+        // While the config modal is open (the focused widget is in edit mode),
+        // ←/→ switch its tabs. Taken before the widget sees the key so the two
+        // cannot fight over the arrows; every other key still reaches the grid,
+        // so the existing edit bindings keep working.
+        if self.config_modal_open()
+            && matches!(
+                k.code,
+                crossterm::event::KeyCode::Left | crossterm::event::KeyCode::Right
+            )
+        {
+            let dir = if k.code == crossterm::event::KeyCode::Right {
+                1
+            } else {
+                -1
+            };
+            self.config_tab = self.config_tab.cycle(dir);
             return;
         }
         // In a non-normal mode, Esc returns to normal (i3/vim convention),
@@ -1669,6 +1702,29 @@ impl App {
         }
         if let Some(rel) = &self.relations {
             self.render_relations(f, rel);
+        }
+        // The widget config modal: shown exactly when the FOCUSED widget is in
+        // edit mode, so entering edit opens it and leaving closes it. Derived
+        // from the widget's own mode — there is no second flag that could
+        // disagree with the widget about whether it is being edited.
+        if let Some(leaf) = self.tree.focused_leaf() {
+            let id = leaf.id();
+            let title = match leaf {
+                Tile::Leaf { widget, .. } => widget
+                    .config
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(widget.kind.as_str())
+                    .to_string(),
+                _ => String::new(),
+            };
+            if let Some(w) = self.store.get(&id) {
+                if w.mode() == Some("edit") {
+                    if let Some(cfg) = w.config_json() {
+                        super::config_modal::render(f, &self.theme, self.config_tab, &title, &cfg);
+                    }
+                }
+            }
         }
         if let Some(c) = &self.confirm {
             self.render_confirm(f, c);
@@ -2792,6 +2848,66 @@ mod tests {
     /// Ctrl-C must quit from ANY state. In raw mode the terminal delivers no
     /// SIGINT — Ctrl-C is just a key event — so an app that does not handle it
     /// ignores the one keystroke every operator reaches for.
+    /// The feature as asked for: entering edit mode opens the config modal
+    /// floating over the layout; leaving edit mode closes it. Because the modal
+    /// is DERIVED from the widget's mode, the two can never disagree.
+    #[test]
+    fn the_config_modal_opens_on_edit_mode_and_closes_on_exit() {
+        let mut spec = spec_from_pick("table:trader");
+        spec.config.insert(
+            "filters".into(),
+            serde_json::json!([
+                {"col":"state","op":"eq","value":"STOP"}
+            ]),
+        );
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[{"id":"entity:a1","props":{"state":"STOP"}}]}),
+        );
+
+        // Not in edit mode: no modal.
+        let before = frame(&mut app, 90, 26);
+        assert!(
+            !before.contains("config"),
+            "closed until edit mode: {before}"
+        );
+
+        // `e` enters edit mode on the grid → the modal appears, centred, with
+        // its tabs and both exits.
+        app.handle_key(key(KeyCode::Char('e'), false));
+        let open = frame(&mut app, 90, 26);
+        assert!(open.contains("config"), "opens with edit mode: {open}");
+        for t in ["DATA", "FILTERS", "ALERTS", "SCRIPTS"] {
+            assert!(open.contains(t), "tab {t} shown");
+        }
+        assert!(
+            open.contains("save") && open.contains("cancel"),
+            "both exits"
+        );
+
+        // → switches tab (presentation only — it must not touch the config).
+        app.handle_key(key(KeyCode::Right, false));
+        let filters = frame(&mut app, 90, 26);
+        assert!(filters.contains("state"), "the FILTERS tab shows the query");
+
+        // Esc leaves edit mode → the modal closes.
+        app.handle_key(key(KeyCode::Esc, false));
+        let closed = frame(&mut app, 90, 26);
+        assert!(
+            !closed.contains("· config"),
+            "closes with edit mode: {closed}"
+        );
+    }
+
     #[test]
     fn ctrl_c_quits_from_every_state() {
         // Normal mode.
