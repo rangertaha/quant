@@ -84,10 +84,23 @@ impl Quote {
         Price(self.ask.0 - self.bid.0)
     }
 
-    /// A crossed (or locked) book: `bid >= ask`. A data anomaly — worth
-    /// detecting rather than marking a mid that sits outside the spread.
+    /// A **crossed** book: `bid > ask`. Genuinely impossible in a consistent
+    /// book — it means the data is wrong (a dropped or mis-ordered delta), so a
+    /// feed should resync rather than mark a mid outside the spread.
+    ///
+    /// A *locked* book (`bid == ask`) is NOT crossed: it is legal, common on
+    /// thin or fast markets, and usually momentary. Conflating the two made
+    /// feeds tear down a healthy connection — see [`is_locked`].
+    ///
+    /// [`is_locked`]: Self::is_locked
     pub fn is_crossed(&self) -> bool {
-        self.bid.0 >= self.ask.0
+        self.bid.0 > self.ask.0
+    }
+
+    /// A **locked** book: `bid == ask`. Legal and transient; worth noticing
+    /// (a mid is still well defined) but never a reason to drop a feed.
+    pub fn is_locked(&self) -> bool {
+        self.bid.0 == self.ask.0
     }
 }
 
@@ -128,7 +141,18 @@ impl BookSnapshot {
     /// should resync (re-snapshot) rather than trust it.
     pub fn is_crossed(&self) -> bool {
         match (self.best_bid(), self.best_ask()) {
-            (Some(bid), Some(ask)) => bid.price.0 >= ask.price.0,
+            (Some(bid), Some(ask)) => bid.price.0 > ask.price.0,
+            _ => false,
+        }
+    }
+
+    /// A **locked** book: best bid == best ask. Legal and transient — applying
+    /// deltas one frame at a time produces it routinely (the frame adding a bid
+    /// at the ask arrives before the frame removing that ask), so treating it
+    /// as a desync flaps the feed for no reason.
+    pub fn is_locked(&self) -> bool {
+        match (self.best_bid(), self.best_ask()) {
+            (Some(bid), Some(ask)) => bid.price.0 == ask.price.0,
             _ => false,
         }
     }
@@ -264,12 +288,20 @@ mod tests {
     }
 
     #[test]
-    fn a_crossed_book_is_detected() {
+    fn a_crossed_book_is_distinguished_from_a_locked_one() {
+        // Crossed: impossible, the data is wrong.
         assert!(quote(dec!(102), dec!(100)).is_crossed());
+        assert!(!quote(dec!(102), dec!(100)).is_locked());
+        // Locked: legal and transient. It must NOT read as crossed, or a feed
+        // tears down a healthy connection on an ordinary market state.
+        assert!(quote(dec!(100), dec!(100)).is_locked());
         assert!(
-            quote(dec!(100), dec!(100)).is_crossed(),
-            "locked counts too"
+            !quote(dec!(100), dec!(100)).is_crossed(),
+            "locked is not crossed"
         );
+        // Normal.
+        assert!(!quote(dec!(100), dec!(101)).is_crossed());
+        assert!(!quote(dec!(100), dec!(101)).is_locked());
     }
 
     #[test]
@@ -332,11 +364,34 @@ mod tests {
         }
     }
 
+    /// The distinction is not academic: two live feeds treated `bid >= ask` as
+    /// a fatal desync and dropped the connection, so an ordinary locked book —
+    /// which applying deltas one frame at a time produces routinely — flapped
+    /// the feed into a reconnect/backoff cycle. Only a STRICT cross is a desync.
     #[test]
-    fn a_crossed_or_locked_book_is_flagged() {
+    fn a_locked_book_still_yields_a_usable_quote() {
+        let locked = book(dec!(100), dec!(100));
+        assert!(locked.is_locked() && !locked.is_crossed());
+        let q = locked
+            .to_quote()
+            .expect("a locked book still has both sides");
+        assert_eq!(q.mid(), Price(dec!(100)), "the mid is well defined");
+        assert_eq!(
+            q.spread(),
+            Price(dec!(0)),
+            "a zero spread, not a negative one"
+        );
+    }
+
+    #[test]
+    fn a_crossed_book_is_distinguished_from_a_locked_book() {
         assert!(!book(dec!(100), dec!(101)).is_crossed(), "normal book");
         assert!(book(dec!(101), dec!(100)).is_crossed(), "crossed");
-        assert!(book(dec!(100), dec!(100)).is_crossed(), "locked");
+        assert!(
+            !book(dec!(100), dec!(100)).is_crossed(),
+            "locked is legal, not a desync"
+        );
+        assert!(book(dec!(100), dec!(100)).is_locked(), "locked is detected");
         // A book missing a side cannot be crossed.
         let one_sided = BookSnapshot {
             asks: vec![],

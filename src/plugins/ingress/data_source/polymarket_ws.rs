@@ -211,12 +211,15 @@ where
         };
         if apply_message(&mut book, &v, Utc::now()) {
             let snap = book.snapshot();
-            // A crossed book (best bid >= best ask) means a dropped or mis-ordered
+            // A crossed book (best bid > best ask) means a dropped or mis-ordered
             // delta desynced the local copy; reconnect for a fresh snapshot rather
             // than emit or compound it.
+            // Strictly crossed only: a LOCKED book (bid == ask) is legal and
+            // routine when deltas arrive one frame at a time, and tearing the
+            // connection down for it flapped the feed into a backoff cycle.
             if snap.is_crossed() {
                 return Err(Error::VenueUnavailable(format!(
-                    "polymarket {} book crossed (best bid >= best ask) — resyncing",
+                    "polymarket {} book crossed (best bid > best ask) — resyncing",
                     symbol.as_str()
                 )));
             }
