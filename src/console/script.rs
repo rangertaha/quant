@@ -617,6 +617,17 @@ fn sandbox(max_ops: u64, sink: Collected) -> Engine {
     engine.set_max_array_size(50_000);
     engine.set_max_map_size(50_000);
     engine.disable_symbol("eval");
+    // NO filesystem reach. `Engine::new` installs rhai's FileModuleResolver
+    // unless the `no_module` feature is on, and it is not — so `import "…"`
+    // read and EXECUTED any .rhai file on disk, including ones the trust ledger
+    // had explicitly refused to load. That is a straight bypass of the
+    // supply-chain containment: only the importing file's bytes are hashed, so
+    // editing an imported file changed behaviour with no `:widgets trust`.
+    // Both halves are needed — the dummy resolver so no path resolves, and the
+    // disabled keyword so the failure is at compile time with a clear message
+    // rather than at every call.
+    engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
+    engine.disable_symbol("import");
     engine.on_print(|_| {});
     engine.on_debug(|_, _, _| {});
 
@@ -890,6 +901,22 @@ fn json_to_dynamic(v: &Value) -> Dynamic {
 
 #[cfg(test)]
 mod tests {
+    /// The trust ledger must contain the whole supply chain: a trusted script
+    /// must not be able to pull in code the ledger never saw.
+    #[test]
+    fn a_script_cannot_import_another_file() {
+        let engine = sandbox(MAX_OPS, Collected::default());
+        let err = engine
+            .compile(r#"import "/etc/passwd" as x; fn view(d) { [] }"#)
+            .expect_err("import must not compile");
+        assert!(
+            !format!("{err}").is_empty(),
+            "refused at compile time, not at every call"
+        );
+        // And even reached dynamically there is no resolver to serve it.
+        assert!(engine.compile(r#"fn f() { import "x" as y; }"#).is_err());
+    }
+
     /// The second trigger for the key overlay: a widget script asks for it.
     /// Read-only, so unlike a `write` it needs no operator confirm.
     #[test]

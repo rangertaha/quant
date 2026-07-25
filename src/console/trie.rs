@@ -241,7 +241,17 @@ impl Keymap {
                 let is_count_digit = c != '0' || pending.count.is_some();
                 if is_count_digit {
                     let d = c.to_digit(10).expect("ascii digit");
-                    pending.count = Some(pending.count.unwrap_or(0).saturating_mul(10) + d);
+                    // Saturating on BOTH operations. The multiply was guarded
+                    // and the add was not, so ten `9`s overflowed: a panic in
+                    // debug builds (taking the TUI down) and a silent wrap to a
+                    // small count in release.
+                    pending.count = Some(
+                        pending
+                            .count
+                            .unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add(d),
+                    );
                     return Resolve::Pending;
                 }
             }
@@ -377,6 +387,23 @@ fn default_bindings() -> Vec<Binding> {
 
 #[cfg(test)]
 mod tests {
+    /// A long digit run must saturate, not overflow. Ten `9`s panicked the TUI
+    /// in debug builds and wrapped to a small count in release.
+    #[test]
+    fn a_huge_repeat_count_saturates_instead_of_overflowing() {
+        let km = Keymap::default();
+        let mut pending = Pending::default();
+        for _ in 0..12 {
+            let nine = Chord {
+                code: KeyCode::Char('9'),
+                ctrl: false,
+                alt: false,
+            };
+            let _ = km.resolve("normal", &mut pending, nine);
+        }
+        assert_eq!(pending.count, Some(u32::MAX), "saturated, no panic or wrap");
+    }
+
     use super::*;
 
     fn ev(code: KeyCode, ctrl: bool) -> Chord {
