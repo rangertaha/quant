@@ -653,6 +653,22 @@ impl App {
 
     /// Poll every widget for self-raised effects (grid alert rules). Disjoint
     /// borrows: the store (mut) and the snapshot (read).
+    /// The shortest cadence any VISIBLE widget asked for, or `None` when none
+    /// animates — in which case the loop does no extra work at all.
+    fn tick_due(&self) -> Option<std::time::Duration> {
+        self.store.values().filter_map(|w| w.tick_interval()).min()
+    }
+
+    /// Advance every self-updating widget and mark the frame dirty.
+    fn tick_widgets(&mut self) {
+        for w in self.store.values_mut() {
+            if w.tick_interval().is_some() {
+                w.on_tick();
+            }
+        }
+        self.dirty = true;
+    }
+
     fn poll_widgets(&mut self) -> Vec<super::widget::Request> {
         // Keep each widget's leaf id with its requests: `SetConfig` carries no
         // id, and the store key is the only place it exists. Without this a
@@ -2209,6 +2225,7 @@ fn event_loop(
     let mut last_refresh = Instant::now() - REFRESH; // fetch immediately
     let mut last_reconnect = Instant::now();
     let mut reconnecting = false; // showing the "reconnecting…" status
+    let mut last_tick = Instant::now();
     loop {
         if app.dirty {
             app.refresh_form_refs(); // fill reference pickers from fresh data
@@ -2216,6 +2233,14 @@ fn event_loop(
             app.update_selection(); // publish the focused record for Detail panes
             terminal.draw(|f| app.render(f)).map_err(oops)?;
             app.dirty = false;
+        }
+        // Advance self-updating widgets (the mock stream) on the shortest
+        // cadence any of them asked for. Costs nothing when none animates.
+        if let Some(every) = app.tick_due() {
+            if last_tick.elapsed() >= every {
+                app.tick_widgets();
+                last_tick = Instant::now();
+            }
         }
         // Schedule fetches for the visible widgets on the idle cadence.
         if last_refresh.elapsed() >= REFRESH {
@@ -2906,6 +2931,37 @@ mod tests {
             !closed.contains("· config"),
             "closes with edit mode: {closed}"
         );
+    }
+
+    /// A self-streaming widget declares a cadence and the app advances it —
+    /// and a layout with no such widget asks for no ticks at all, so the
+    /// animation support costs nothing when unused.
+    #[test]
+    fn the_app_ticks_only_self_updating_widgets() {
+        // A layout of ordinary widgets wants no ticks.
+        let mut app = sample_app();
+        app.sync_store();
+        assert_eq!(app.tick_due(), None, "nothing animates → no extra work");
+
+        // A mock widget streams every half second.
+        let tree = Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("mock")]);
+        let mut app = App::new(tree);
+        app.sync_store();
+        assert_eq!(
+            app.tick_due(),
+            Some(super::super::widget::mock_tick()),
+            "the widget's declared cadence"
+        );
+
+        let before = frame(&mut app, 80, 16);
+        app.tick_widgets();
+        assert!(app.dirty, "a tick marks the frame dirty so it repaints");
+        let after = frame(&mut app, 80, 16);
+        assert_ne!(before, after, "the table changed on its own");
+        // It renders the requested columns.
+        for col in ["ASSET", "TREND", "PRICE", "LOW", "HIGH", "OPEN", "CLOSE"] {
+            assert!(after.contains(col), "column {col} shown: {after}");
+        }
     }
 
     #[test]

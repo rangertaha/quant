@@ -23,7 +23,15 @@ use super::grid::{Column, Grid, GridRow};
 use super::trie::Chord;
 
 mod builtins;
+mod mock;
 pub(crate) use builtins::*;
+pub(crate) use mock::MockWidget;
+
+/// The mock widget's stream cadence, for tests that assert the app honours it.
+#[cfg(test)]
+pub(crate) fn mock_tick() -> std::time::Duration {
+    mock::TICK
+}
 
 /// Text alignment of a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +231,17 @@ pub trait Widget {
     fn mode(&self) -> Option<&str> {
         None
     }
+    /// How often this widget changes ON ITS OWN, if it does.
+    ///
+    /// The console redraws when something happens; a widget that streams its
+    /// own data has nothing to trigger that, so it declares a cadence here and
+    /// the run loop ticks it. `None` (the default) means the widget only
+    /// changes when its data or a key does — which costs nothing.
+    fn tick_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// Advance a self-updating widget. Called on the cadence it declared.
+    fn on_tick(&mut self) {}
     /// This widget's editable configuration, if it has one. The config modal
     /// renders THIS rather than a copy of its own, so what it shows is always
     /// what would be saved.
@@ -521,6 +540,9 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         "table" => Some(Box::new(TableWidget::new(config))),
         "notices" => Some(Box::new(NoticesWidget::new(config))),
         "detail" => Some(Box::new(DetailWidget)),
+        // A self-streaming demo table — needs no server, so the console can be
+        // driven and designed with nothing running.
+        "mock" => Some(Box::new(MockWidget::new(config))),
         "plugins" => Some(Box::new(PluginsWidget::new())),
         "empty" => Some(Box::new(EmptyWidget)),
         _ => None,
@@ -531,6 +553,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
 pub fn catalog() -> &'static [&'static str] {
     &[
         "account", "bots", "brokers", "flow", "runs", "alerts", "notices", "detail", "plugins",
+        "mock",
     ]
 }
 
@@ -776,11 +799,12 @@ mod tests {
         let w = build("bots", &cfg).expect("bots is a kind");
         assert_eq!(w.data_needs(), vec![DataKey::Route("/bots".into())]);
         assert!(build("nope", &cfg).is_none());
-        // every catalog kind builds; all but the local Notices widget declare a
-        // server route.
+        // Every catalog kind builds. All but the LOCAL-DATA widgets declare a
+        // server route: notices/detail read console state, and `mock` generates
+        // its own stream — needing no server is the whole point of it.
         for kind in catalog() {
             let w = build(kind, &cfg).unwrap_or_else(|| panic!("catalog kind {kind} builds"));
-            if matches!(*kind, "notices" | "detail") {
+            if matches!(*kind, "notices" | "detail" | "mock") {
                 assert!(w.data_needs().is_empty(), "{kind} is local, no route");
             } else {
                 assert!(!w.data_needs().is_empty(), "{kind} declares data");
