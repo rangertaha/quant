@@ -149,12 +149,7 @@ impl Health {
 /// Both kinds go through this so the report has a single shape: one
 /// measurement, a `kind` tag distinguishing them, and the same fields. A
 /// consumer that learns to read one has learned to read both.
-pub fn health_event(
-    id: &str,
-    health: &Health,
-    kind: &str,
-    ts: i64,
-) -> crate::event::Event {
+pub fn health_event(id: &str, health: &Health, kind: &str, ts: i64) -> crate::event::Event {
     use crate::event::{Event, Value};
     let ev = Event::new("node_health", ts)
         .tag("node", id)

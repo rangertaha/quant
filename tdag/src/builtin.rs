@@ -304,11 +304,12 @@ impl ScriptNode {
         engine.set_max_string_size(64 * 1024);
         engine.set_max_array_size(4_096);
         engine.set_max_map_size(1_024);
-        let ast = engine.compile(source).map_err(|e| {
-            ScriptError(format!("PLUGIN.BAD_SCRIPT: {name}: {e}"))
-        })?;
+        let ast = engine
+            .compile(source)
+            .map_err(|e| ScriptError(format!("PLUGIN.BAD_SCRIPT: {name}: {e}")))?;
         if !ast.iter_functions().any(|f| f.name == "on_event") {
-            return Err(ScriptError(format!("PLUGIN.BAD_SCRIPT: {name}: script defines no on_event(ev)"
+            return Err(ScriptError(format!(
+                "PLUGIN.BAD_SCRIPT: {name}: script defines no on_event(ev)"
             )));
         }
         Ok(ScriptNode {

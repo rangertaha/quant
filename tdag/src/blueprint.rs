@@ -65,9 +65,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::graph::{Graph, GraphBuilder};
+use crate::registry::PluginConfig as Entity;
 use crate::registry::Registry;
 use crate::service::Service;
-use crate::registry::PluginConfig as Entity;
 
 /// One declared node: an id unique within the blueprint, the registry type that
 /// builds it, and where its settings live.

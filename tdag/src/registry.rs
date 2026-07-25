@@ -21,7 +21,6 @@ use crate::node::Node;
 use crate::service::Service;
 use crate::signal::{Map, SignalSink, SignalSource};
 
-
 /// One plugin's configuration: what to build, and with what settings.
 ///
 /// The kernel's OWN config record, deliberately — it was previously the

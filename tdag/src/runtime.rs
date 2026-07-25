@@ -343,10 +343,8 @@ impl Runtime {
         // Service failures observed during the run. Kept here rather than read
         // from the supervisor at the end, because `shutdown` drains it — a
         // service that died mid-run would otherwise vanish from the report.
-        let mut service_health: std::collections::BTreeMap<
-            String,
-            crate::supervision::Health,
-        > = std::collections::BTreeMap::new();
+        let mut service_health: std::collections::BTreeMap<String, crate::supervision::Health> =
+            std::collections::BTreeMap::new();
         loop {
             // A stop that arrives while the graph is busy takes effect at the
             // next round boundary — checked here rather than only in the idle
@@ -492,9 +490,9 @@ impl Runtime {
         let graph = self.graph.as_ref().expect("graph present");
         log.extend(graph.metrics_events(last_ts));
         log.extend(
-            service_health.iter().map(|(id, h)| {
-                crate::supervision::health_event(id, h, "service", last_ts)
-            }),
+            service_health
+                .iter()
+                .map(|(id, h)| crate::supervision::health_event(id, h, "service", last_ts)),
         );
         // Supervision's report half: any node the kernel degraded or detached
         // says so IN BAND, so a sink learns about it the same way it learns
