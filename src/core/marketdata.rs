@@ -74,14 +74,39 @@ pub struct Quote {
 impl Quote {
     /// Midpoint `(bid + ask) / 2` — the usual mark for a quoted instrument.
     pub fn mid(&self) -> Price {
-        Price((self.bid.0 + self.ask.0) / rust_decimal::Decimal::TWO)
+        // CHECKED. `Decimal`'s operators PANIC on overflow, and both operands
+        // come from a venue response — two near-`Decimal::MAX` quotes made this
+        // abort inside an HTTP handler. Halving each side first keeps the sum
+        // representable for any pair of valid prices, and the checked fallback
+        // means even a pathological pair degrades to a value rather than
+        // killing the process. A panic here takes the server down; a bounded
+        // answer does not.
+        let two = rust_decimal::Decimal::TWO;
+        match self.bid.0.checked_add(self.ask.0) {
+            Some(sum) => Price(sum / two),
+            // Unrepresentable sum: average the halves instead — and check that
+            // too, since halving rounds and `MAX/2 + MAX/2` can itself exceed
+            // `MAX`. Saturating is the last resort: a number, not an abort.
+            None => Price(
+                (self.bid.0 / two)
+                    .checked_add(self.ask.0 / two)
+                    .unwrap_or(rust_decimal::Decimal::MAX),
+            ),
+        }
     }
 
     /// `ask - bid`. Negative only for a crossed book (see [`is_crossed`]).
     ///
     /// [`is_crossed`]: Self::is_crossed
     pub fn spread(&self) -> Price {
-        Price(self.ask.0 - self.bid.0)
+        // Checked for the same reason as `mid`: both operands are venue data,
+        // and a subtraction that overflows would abort the caller.
+        Price(
+            self.ask
+                .0
+                .checked_sub(self.bid.0)
+                .unwrap_or(rust_decimal::Decimal::MAX),
+        )
     }
 
     /// A **crossed** book: `bid > ask`. Genuinely impossible in a consistent
@@ -257,6 +282,39 @@ impl From<BookDelta> for MarketData {
 
 #[cfg(test)]
 mod tests {
+    /// Both operands come from a venue. `Decimal`'s operators PANIC on
+    /// overflow, so two extreme quotes aborted the caller — and one caller is
+    /// an HTTP handler, so a hostile or merely buggy venue could take the
+    /// server down by quoting large numbers.
+    #[test]
+    fn an_extreme_quote_does_not_panic_the_process() {
+        let q = Quote {
+            ts: chrono::Utc::now(),
+            symbol: Symbol::new("TEST-USD").unwrap(),
+            bid: Price(rust_decimal::Decimal::MAX),
+            ask: Price(rust_decimal::Decimal::MAX),
+            bid_size: Quantity(dec!(1)),
+            ask_size: Quantity(dec!(1)),
+        };
+        // The point is that these RETURN. The values are degraded, not exact —
+        // that is the correct trade against aborting the process.
+        let _ = q.mid();
+        let _ = q.spread();
+
+        // And the ordinary case is unchanged: halving must not lose precision
+        // for prices anyone actually trades.
+        let ok = Quote {
+            ts: chrono::Utc::now(),
+            symbol: Symbol::new("TEST-USD").unwrap(),
+            bid: Price(dec!(100.25)),
+            ask: Price(dec!(100.75)),
+            bid_size: Quantity(dec!(1)),
+            ask_size: Quantity(dec!(1)),
+        };
+        assert_eq!(ok.mid(), Price(dec!(100.5)));
+        assert_eq!(ok.spread(), Price(dec!(0.5)));
+    }
+
     use super::*;
     use chrono::TimeZone;
     use rust_decimal_macros::dec;

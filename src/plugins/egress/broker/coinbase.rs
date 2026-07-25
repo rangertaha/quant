@@ -411,7 +411,15 @@ impl CoinbaseBroker {
             symbol: order.symbol.clone(),
             side: order.side,
             qty: crate::core::Quantity(filled),
-            price: Price(value / filled),
+            // CHECKED: `Decimal`'s Div panics on overflow, and both operands
+            // are venue-supplied. A dust `filled_size` against a large
+            // `executed_value` overflows and would unwind the order task with
+            // an order of unknown state in flight — the worst moment to panic.
+            price: Price(value.checked_div(filled).ok_or_else(|| {
+                crate::core::Error::VenueUnavailable(format!(
+                    "coinbase: fill price {value}/{filled} is not representable"
+                ))
+            })?),
             fee: Price(fee),
         })
     }
