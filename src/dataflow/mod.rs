@@ -39,6 +39,7 @@
 //! assert_eq!(log.len(), 1);
 //! ```
 
+pub mod blueprint;
 pub mod builtin;
 pub mod event;
 pub mod frontier;
