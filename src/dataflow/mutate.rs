@@ -34,6 +34,13 @@ pub fn apply_changeset(
 ) -> (Graph, Result<(), BuildError>) {
     // Snapshot the old wiring before dismantling.
     let old_edges = graph.edges_by_id();
+    // Supervision state, keyed by ID, taken BEFORE the graph is dismantled.
+    // A rebuild renumbers, and node state is addressed by index — so without
+    // this a survivor inherits whatever now occupies its old slot, and a node
+    // the kernel DETACHED comes back reading `Ok` with its restart budget
+    // reset. "Removal is terminal" was true of the type and false of the
+    // running system.
+    let prior_health = graph.health_by_id();
     let mut built: HashMap<String, Box<dyn Node>> = built.into_iter().collect();
 
     // Partition the old nodes: survivors keep state; removed/replaced drop.
@@ -79,7 +86,13 @@ pub fn apply_changeset(
     }
 
     match builder.build() {
-        Ok(new_graph) => (new_graph, Ok(())),
+        Ok(mut new_graph) => {
+            // Carry supervision forward by id. Ids absent from `prior` start
+            // healthy (a genuinely new node); ids in `prior` that this graph
+            // no longer contains are ignored, because removal is terminal.
+            new_graph.restore_health(&prior_health);
+            (new_graph, Ok(()))
+        }
         Err(err) => {
             // REVERT: the new wiring was rejected. The original graph was
             // valid, but its surviving nodes were consumed into the failed
@@ -159,6 +172,74 @@ pub fn validate_only(
 
 #[cfg(test)]
 mod tests {
+    /// A mutation must not resurrect a node supervision detached.
+    ///
+    /// `apply_changeset` dismantles the graph and reassembles it, and node
+    /// state is addressed by INDEX — so before health was carried by id, every
+    /// survivor came back reading `Ok`. A risk gate the kernel had given up on
+    /// would resume minting orders because an UNRELATED node's config changed,
+    /// with nothing logged and nothing reported.
+    #[tokio::test]
+    async fn a_mutation_does_not_resurrect_a_detached_node() {
+        use crate::dataflow::supervision::{Health, RemovedFor};
+
+        struct Boom;
+        impl Node for Boom {
+            fn ports(&self) -> crate::dataflow::node::Ports {
+                crate::dataflow::node::Ports::new(&["tick"], &["boom"])
+            }
+            fn handle(&mut self, _ev: &Event, _out: &mut Vec<Event>) {
+                panic!("always");
+            }
+        }
+
+        let mut graph = GraphBuilder::new()
+            .node("boom", Boom)
+            .node("keep", crate::dataflow::signal::Map::relay("tick", "kept"))
+            .build()
+            .expect("builds");
+
+        // Detach `boom` by making it fail.
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        graph.run(vec![Event::new("tick", 1)]);
+        std::panic::set_hook(prev);
+        assert!(
+            matches!(graph.health_of("boom"), Some(Health::Removed { .. })),
+            "detached first"
+        );
+
+        // Mutate something else entirely.
+        let cs = ChangeSet {
+            add_nodes: vec![crate::dataflow::spec::NodeSpec {
+                id: "extra".into(),
+                type_name: "map".into(),
+                config_hash: 0,
+            }],
+            ..Default::default()
+        };
+        let built: Vec<(String, Box<dyn Node>)> = vec![(
+            "extra".into(),
+            Box::new(crate::dataflow::signal::Map::relay("tick", "extra_out")),
+        )];
+        let (graph, result) = apply_changeset(graph, &cs, built);
+        assert!(result.is_ok(), "the unrelated mutation applies");
+
+        assert_eq!(
+            graph.health_of("boom"),
+            Some(&Health::Removed {
+                failures: 1,
+                reason: RemovedFor::Stateful
+            }),
+            "the detached node STAYS detached across a rebuild"
+        );
+        assert_eq!(
+            graph.health_of("extra"),
+            Some(&crate::dataflow::supervision::Health::Ok),
+            "a genuinely new node starts healthy"
+        );
+    }
+
     use super::*;
     use crate::dataflow::event::{Event, Value};
     use crate::dataflow::node::Ports;

@@ -409,6 +409,39 @@ impl Graph {
     pub fn into_nodes(self) -> Vec<(String, Box<dyn Node>)> {
         self.ids.into_iter().zip(self.nodes).collect()
     }
+
+    /// Supervision state keyed by node ID, for carrying across a rebuild.
+    ///
+    /// Node state lives in vectors parallel to `nodes`, so it is addressed by
+    /// INDEX — and a rebuild renumbers. Anything that dismantles a graph and
+    /// reassembles it must therefore move state by id, or a survivor silently
+    /// inherits whatever now occupies its old slot, and a node the kernel
+    /// DETACHED comes back reading `Ok`.
+    ///
+    /// The kernel is static today; this exists so that when topology changes
+    /// arrive, the mechanism that carries state forward already exists and is
+    /// tested, rather than being invented under time pressure next to the money
+    /// path.
+    pub fn health_by_id(&self) -> Vec<(String, crate::dataflow::supervision::Health)> {
+        self.ids
+            .iter()
+            .cloned()
+            .zip(self.health.iter().cloned())
+            .collect()
+    }
+
+    /// Restore supervision state onto a freshly built graph, by id.
+    ///
+    /// Ids absent from `prior` keep the default (`Ok`) — a genuinely new node
+    /// starts healthy. Ids in `prior` that this graph does not contain are
+    /// ignored: they were removed, and removal is terminal.
+    pub fn restore_health(&mut self, prior: &[(String, crate::dataflow::supervision::Health)]) {
+        for (id, health) in prior {
+            if let Some(i) = self.ids.iter().position(|n| n == id) {
+                self.health[i] = health.clone();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
