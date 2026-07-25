@@ -482,6 +482,19 @@ impl Grid {
         self.searching || self.prompt.is_some()
     }
 
+    /// Whether the GRID owns the next key, so a host widget must not act on it.
+    ///
+    /// Broader than [`is_capturing`](Self::is_capturing): it also covers edit
+    /// and visual mode, where the grid's own bindings (`d` deletes a RULE, `y`
+    /// yanks a selection) collide with a host's CRUD keys. A widget that asked
+    /// only "is it capturing text" still stole `d` in edit mode and turned
+    /// "delete this filter" into "delete this record from the server".
+    ///
+    /// One predicate, so every host asks the same question.
+    pub fn owns_keys(&self) -> bool {
+        self.is_capturing() || self.mode != Mode::Normal
+    }
+
     /// Scroll the cursor by a few rows (mouse wheel). Returns whether it moved.
     pub fn scroll(&mut self, up: bool, columns: &[Column], rows: &[GridRow]) -> bool {
         let n = self.filtered(columns, rows).len();

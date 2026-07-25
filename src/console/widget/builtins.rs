@@ -718,7 +718,10 @@ pub struct RecordsWidget {
     type_name: String,
     grid: Grid,
     /// First `d` of a `dd` delete (armed until the next key).
-    delete_armed: bool,
+    /// The record id the first `d` armed on — not a bare flag. A refresh can
+    /// reorder the rows between the two presses, and an index-based cursor
+    /// would then delete a DIFFERENT record than the one the operator saw.
+    delete_armed: Option<String>,
 }
 
 impl RecordsWidget {
@@ -730,7 +733,7 @@ impl RecordsWidget {
                 .unwrap_or("")
                 .to_string(),
             grid: Grid::from_config(config),
-            delete_armed: false,
+            delete_armed: None,
         }
     }
 
@@ -782,18 +785,23 @@ impl Widget for RecordsWidget {
         self.grid.render(&c, &r)
     }
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let (columns, rows) = self.data(snap);
+        // FIRST, before any CRUD key: if the grid owns this key, it gets it.
+        // Checked ahead of `n` too — typing "nasdaq" into a search used to open
+        // the create form on the first character. And `owns_keys` rather than
+        // "is it searching": in EDIT mode `d` deletes a filter rule, and this
+        // widget used to intercept it and delete the RECORD from the server
+        // with no confirm.
+        if self.grid.owns_keys() {
+            self.delete_armed = None;
+            return grid_key(&mut self.grid, key, &columns, &rows, &self.type_name);
+        }
         // 'n' (create) works even with no records.
         if key.code == KeyCode::Char('n') {
-            self.delete_armed = false;
+            self.delete_armed = None;
             return KeyOutcome::Effect(vec![Request::New {
                 type_name: self.type_name.clone(),
             }]);
-        }
-        let (columns, rows) = self.data(snap);
-        // While typing a search, every key belongs to the grid.
-        if self.grid.mode_str() == "search" {
-            self.delete_armed = false;
-            return grid_key(&mut self.grid, key, &columns, &rows, &self.type_name);
         }
         let current = self.grid.selected_key(&columns, &rows);
         let armed = std::mem::take(&mut self.delete_armed);
@@ -813,12 +821,19 @@ impl Widget for RecordsWidget {
                 None => KeyOutcome::Consumed,
             },
             KeyCode::Char('d') => match (armed, current) {
-                (true, Some(id)) => KeyOutcome::Effect(vec![Request::Delete {
-                    type_name: self.type_name.clone(),
-                    id,
-                }]),
-                _ => {
-                    self.delete_armed = true; // first d: arm
+                // Confirm the SAME record is still selected. The cursor is a
+                // position, so a refresh landing between the two presses can
+                // slide a different row under it — re-arming on the new one is
+                // the safe answer, and the operator presses `d` again having
+                // seen what is now selected.
+                (Some(armed_id), Some(id)) if armed_id == id => {
+                    KeyOutcome::Effect(vec![Request::Delete {
+                        type_name: self.type_name.clone(),
+                        id,
+                    }])
+                }
+                (_, current) => {
+                    self.delete_armed = current; // first d: arm on this record
                     KeyOutcome::Consumed
                 }
             },
@@ -1138,5 +1153,124 @@ impl Widget for TableWidget {
         } else {
             KeyOutcome::Ignored
         }
+    }
+}
+
+#[cfg(test)]
+mod records_key_tests {
+    use super::*;
+    use crate::console::grid::Mode;
+
+    fn cfg(t: &str) -> BTreeMap<String, Value> {
+        BTreeMap::from([("type".to_string(), Value::from(t))])
+    }
+
+    fn chord(c: char) -> Chord {
+        Chord {
+            code: KeyCode::Char(c),
+            ctrl: false,
+            alt: false,
+        }
+    }
+
+    fn snap_with(ids: &[&str]) -> Snapshot {
+        let mut s = Snapshot::default();
+        let entities: Vec<Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "props": {"name": id}}))
+            .collect();
+        s.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities": entities}),
+        );
+        s
+    }
+
+    /// The grid owns its keys. Before this, `d` in EDIT mode — where the grid's
+    /// own `d` deletes a filter RULE — was intercepted here and deleted the
+    /// RECORD from the server, with no confirm anywhere.
+    #[test]
+    fn crud_keys_never_fire_while_the_grid_owns_the_key() {
+        let snap = snap_with(&["entity:a", "entity:b"]);
+        let mut w = RecordsWidget::new(&cfg("trader"));
+        let _ = w.view(&snap);
+
+        w.on_key(chord('i'), &snap); // enter the grid's edit mode
+        assert_eq!(w.grid.mode_str(), "edit");
+        assert!(w.grid.owns_keys());
+
+        for c in ['d', 'e', 'n', 'r'] {
+            if let KeyOutcome::Effect(reqs) = w.on_key(chord(c), &snap) {
+                panic!("'{c}' escaped to the server as {reqs:?}");
+            }
+        }
+        assert!(
+            w.delete_armed.is_none(),
+            "never armed while the grid owns keys"
+        );
+    }
+
+    /// Arming remembers WHICH record. The cursor is a position, so a refresh
+    /// between the two presses can slide a different row under it — deleting
+    /// that one would destroy a record the operator never looked at.
+    #[test]
+    fn a_second_d_on_a_different_record_re_arms_instead_of_deleting() {
+        let snap = snap_with(&["entity:a", "entity:b"]);
+        let mut w = RecordsWidget::new(&cfg("trader"));
+        let _ = w.view(&snap);
+
+        assert!(matches!(w.on_key(chord('d'), &snap), KeyOutcome::Consumed));
+        let armed = w
+            .delete_armed
+            .clone()
+            .expect("armed on the selected record");
+
+        // The row under the cursor changes identity before the second press.
+        let moved = snap_with(&["entity:z", "entity:a", "entity:b"]);
+        if let KeyOutcome::Effect(reqs) = w.on_key(chord('d'), &moved) {
+            panic!("deleted a record the operator never selected: {reqs:?}");
+        }
+        assert_ne!(
+            w.delete_armed.as_deref(),
+            Some(armed.as_str()),
+            "re-armed on whatever is selected now"
+        );
+
+        // The ordinary path still works: same record twice deletes it.
+        let mut w2 = RecordsWidget::new(&cfg("trader"));
+        let _ = w2.view(&snap);
+        assert!(matches!(w2.on_key(chord('d'), &snap), KeyOutcome::Consumed));
+        assert!(matches!(
+            w2.on_key(chord('d'), &snap),
+            KeyOutcome::Effect(_)
+        ));
+    }
+
+    /// Typing a search must not fire CRUD: the first character of "nasdaq" used
+    /// to open the create form.
+    #[test]
+    fn typing_a_search_does_not_open_the_create_form() {
+        let snap = snap_with(&["entity:a"]);
+        let mut w = RecordsWidget::new(&cfg("trader"));
+        let _ = w.view(&snap);
+        w.on_key(chord('/'), &snap);
+        assert!(w.grid.is_capturing());
+        for c in "nasdaq".chars() {
+            if let KeyOutcome::Effect(reqs) = w.on_key(chord(c), &snap) {
+                panic!("'{c}' escaped while typing: {reqs:?}");
+            }
+        }
+    }
+
+    /// Sanity: in NORMAL mode the widget still owns its CRUD keys.
+    #[test]
+    fn crud_keys_still_work_in_normal_mode() {
+        let snap = snap_with(&["entity:a"]);
+        let mut w = RecordsWidget::new(&cfg("trader"));
+        let _ = w.view(&snap);
+        assert_eq!(w.grid.mode_str(), "normal");
+        assert!(matches!(w.on_key(chord('n'), &snap), KeyOutcome::Effect(_)));
+        assert!(matches!(w.on_key(chord('e'), &snap), KeyOutcome::Effect(_)));
+        let _ = Mode::Normal; // the import documents what "owns_keys" excludes
     }
 }
