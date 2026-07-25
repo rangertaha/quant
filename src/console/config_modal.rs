@@ -72,11 +72,59 @@ pub type TabHit = (u16, u16, u16, Tab);
 /// be routed to them. Returned rather than stored because the position is a
 /// property of the frame just drawn — keeping a copy elsewhere would let it go
 /// stale the moment the terminal is resized.
-pub fn render(f: &mut Frame, theme: &Theme, tab: Tab, title: &str, config: &Value) -> Vec<TabHit> {
-    let area = f.area();
-    // Big enough to be usable, but always inside the terminal (ui::centered
-    // clamps, so a small terminal cannot push it off-screen).
-    let rect = ui::centered(area, 64, 18);
+/// The size the floated form wants. `ui::centered` clamps it inside the
+/// terminal, so a small screen cannot push it off-screen.
+pub const FLOAT_W: u16 = 64;
+pub const FLOAT_H: u16 = 18;
+
+/// A pane smaller than this cannot host the editor legibly, so an inline edit
+/// floats instead — better to cover the layout than to draw a form nobody can
+/// read.
+pub const MIN_INLINE_W: u16 = 34;
+pub const MIN_INLINE_H: u16 = 10;
+
+/// Where the editor is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Host {
+    /// Over the widget's own pane — the default, so configuration sits where
+    /// the thing being configured is.
+    #[default]
+    Inline,
+    /// Floating and centred, for when the operator wants room.
+    Float,
+}
+
+/// The rect the editor should occupy: the pane itself, or a centred float when
+/// asked for — or when the pane is too small to host a legible form.
+pub fn host_rect(
+    host: Host,
+    screen: ratatui::layout::Rect,
+    pane: ratatui::layout::Rect,
+) -> ratatui::layout::Rect {
+    let too_small = pane.width < MIN_INLINE_W || pane.height < MIN_INLINE_H;
+    if host == Host::Float || too_small {
+        ui::centered(screen, FLOAT_W, FLOAT_H)
+    } else {
+        pane
+    }
+}
+
+/// Draw the editor into `rect` and return the on-screen position of each tab,
+/// so clicks can be routed to them. Returned rather than stored because the
+/// position is a property of the frame just drawn — a kept copy would go stale
+/// the moment the terminal is resized.
+///
+/// ONE editor, two hosts: the caller decides whether `rect` is the widget's own
+/// pane or a centred float, and everything below this line is identical either
+/// way — so the two placements cannot drift into two different forms.
+pub fn render(
+    f: &mut Frame,
+    theme: &Theme,
+    tab: Tab,
+    title: &str,
+    config: &Value,
+    rect: ratatui::layout::Rect,
+) -> Vec<TabHit> {
     let inner = ui::modal_frame(f, theme, rect, &format!("{title} · config"));
     if inner.height < 3 {
         return Vec::new(); // too small to say anything useful
@@ -110,7 +158,12 @@ pub fn render(f: &mut Frame, theme: &Theme, tab: Tab, title: &str, config: &Valu
     }
     lines.push(ui::hints(
         theme,
-        &[("s", "save"), ("esc", "cancel"), ("←/→", "tab")],
+        &[
+            ("s", "save"),
+            ("esc", "cancel"),
+            ("←/→", "tab"),
+            ("E", "float"),
+        ],
     ));
 
     f.render_widget(Paragraph::new(lines), inner);
@@ -315,7 +368,8 @@ mod tests {
         let mut term = ratatui::Terminal::new(backend).unwrap();
         let theme = Theme::dark();
         term.draw(|f| {
-            render(f, &theme, tab, "position", config);
+            let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
+            render(f, &theme, tab, "position", config, r);
         })
         .unwrap();
         let buf = term.backend().buffer().clone();
@@ -391,7 +445,8 @@ mod tests {
         let mut term = ratatui::Terminal::new(backend).unwrap();
         let theme = Theme::dark();
         term.draw(|f| {
-            render(f, &theme, Tab::Data, "x", &sample());
+            let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
+            render(f, &theme, Tab::Data, "x", &sample(), r);
         })
         .unwrap();
     }

@@ -573,6 +573,10 @@ pub struct App {
     /// because it is pure presentation — switching tabs must never touch what
     /// would be saved.
     config_tab: super::config_modal::Tab,
+    /// Where the widget config editor is drawn. Inline by default — config
+    /// belongs where the thing being configured is — and floated on demand
+    /// (`E`) when the pane is too cramped to work in.
+    config_host: super::config_modal::Host,
     /// Script writes raised while a confirm is already open — shown one at a
     /// time (never overwriting the confirm the operator is deciding on, never
     /// silently dropped) as each is resolved. Bounded to shed a runaway.
@@ -638,6 +642,7 @@ impl App {
             confirm: None,
             confirm_queue: std::collections::VecDeque::new(),
             config_tab: super::config_modal::Tab::default(),
+            config_host: super::config_modal::Host::Inline,
             store: super::widget::Store::new(),
             effects: Vec::new(),
             started: Instant::now(),
@@ -882,6 +887,18 @@ impl App {
                 .contains(crossterm::event::KeyModifiers::CONTROL)
         {
             self.quit = true;
+            return;
+        }
+        // `E` moves the widget config editor between its two hosts: over the
+        // pane (where the thing being configured is) and floating (room to
+        // work). Handled here rather than in the grid because the HOST is a
+        // property of the layout, not of the widget — the widget only knows it
+        // is being edited, not where the form is drawn.
+        if k.code == crossterm::event::KeyCode::Char('E') && self.config_modal_open() {
+            self.config_host = match self.config_host {
+                super::config_modal::Host::Inline => super::config_modal::Host::Float,
+                super::config_modal::Host::Float => super::config_modal::Host::Inline,
+            };
             return;
         }
         if self.help {
@@ -1778,12 +1795,20 @@ impl App {
                                 m.insert(k.clone(), v.clone());
                             }
                         }
+                        let pane = self
+                            .leaf_hits
+                            .iter()
+                            .find(|h| h.id == id)
+                            .map(|h| h.outer)
+                            .unwrap_or(body);
+                        let rect = super::config_modal::host_rect(self.config_host, f.area(), pane);
                         self.config_tab_hits = super::config_modal::render(
                             f,
                             &self.theme,
                             self.config_tab,
                             &title,
                             &merged,
+                            rect,
                         );
                     }
                 }
@@ -2962,6 +2987,51 @@ mod tests {
     /// floating over the layout; leaving edit mode closes it. Because the modal
     /// is DERIVED from the widget's mode, the two can never disagree.
     #[test]
+    fn the_config_editor_hosts_inline_by_default_and_floats_on_demand() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[{"id":"entity:a1","props":{"state":"RUNNING"}}]}),
+        );
+        app.handle_key(key(KeyCode::Char('e'), false));
+        let _ = frame(&mut app, 90, 26);
+        assert_eq!(app.config_host, super::super::config_modal::Host::Inline);
+        // Inline: the editor occupies the pane, so it starts at the pane's own
+        // left edge rather than somewhere in the middle of the screen.
+        let inline_x = app.config_tab_hits[0].0;
+
+        app.handle_key(key(KeyCode::Char('E'), false));
+        let _ = frame(&mut app, 90, 26);
+        assert_eq!(app.config_host, super::super::config_modal::Host::Float);
+        let float_x = app.config_tab_hits[0].0;
+        assert!(
+            float_x > inline_x,
+            "floating is centred, inline hugs the pane ({float_x} vs {inline_x})"
+        );
+
+        // It toggles back, and the tabs stay clickable in BOTH hosts — one
+        // editor, two frames.
+        app.handle_key(key(KeyCode::Char('E'), false));
+        let _ = frame(&mut app, 90, 26);
+        assert_eq!(app.config_host, super::super::config_modal::Host::Inline);
+        let (x0, _, y, _) = *app
+            .config_tab_hits
+            .iter()
+            .find(|(.., t)| *t == super::super::config_modal::Tab::Scripts)
+            .expect("a SCRIPTS tab");
+        app.handle_mouse(x0, y);
+        assert_eq!(app.config_tab, super::super::config_modal::Tab::Scripts);
+    }
+
+    #[test]
     fn clicking_a_config_modal_tab_selects_it() {
         let tree = Tile::split(
             SplitLayout::Tabbed,
@@ -2996,7 +3066,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pane_keeps_showing_its_data_while_the_config_modal_is_open() {
+    fn the_editor_covers_the_pane_inline_and_reveals_it_when_floated() {
         let mut spec = spec_from_pick("table:trader");
         spec.config.insert("filters".into(), serde_json::json!([]));
         let tree = Tile::split(
@@ -3015,14 +3085,21 @@ mod tests {
         let normal = frame(&mut app, 90, 26);
         assert!(normal.contains("RUNNING"), "data shows normally");
 
-        // Edit mode used to REPLACE the pane with a sectioned editor, hiding
-        // the very rows being configured. The modal floats over instead.
+        // Inline (the default): the editor sits where the thing being
+        // configured is, so it takes the pane over.
         app.handle_key(key(KeyCode::Char('e'), false));
-        let editing = frame(&mut app, 90, 26);
-        assert!(editing.contains("config"), "the modal is open: {editing}");
+        let inline = frame(&mut app, 90, 26);
+        assert!(inline.contains("config"), "the editor is open: {inline}");
+        assert!(inline.contains("FILTERS"), "{inline}");
+
+        // Floated: the same editor, smaller and centred — so the rows it
+        // applies to are visible again around it.
+        app.handle_key(key(KeyCode::Char('E'), false));
+        let floated = frame(&mut app, 90, 26);
+        assert!(floated.contains("config"), "still open: {floated}");
         assert!(
-            editing.contains("RUNNING"),
-            "the pane still shows its data: {editing}"
+            floated.contains("RUNNING"),
+            "floating reveals the data behind it: {floated}"
         );
     }
 
