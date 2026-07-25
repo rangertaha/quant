@@ -201,6 +201,79 @@ pub fn finalize_bars_reporting(mut raw: Vec<Bar>, range: TimeRange) -> (Vec<Bar>
     (raw, malformed)
 }
 
+/// One page of a venue walk: the rows it yielded and where to continue.
+pub struct Page<C> {
+    pub rows: Vec<Bar>,
+    /// The next cursor, or `None` when the venue has no more data.
+    pub next: Option<C>,
+}
+
+/// How many pages a single walk may fetch before stopping.
+///
+/// Kraken's `since` walk had no cap at all: a venue that keeps handing back an
+/// advancing cursor would loop until the process died. A bound turns that into
+/// a reported truncation.
+pub const MAX_PAGES: usize = 10_000;
+
+/// Drive a cursor-paginated venue walk.
+///
+/// Every adapter hand-rolled this loop, and each carried its own version of the
+/// same two guards — "stop if the cursor did not advance" (or refetch the same
+/// page forever) and "stop once past the requested end". One of them also
+/// forgot the page cap entirely.
+///
+/// `keep` filters rows AS THEY ARRIVE rather than accumulating everything and
+/// filtering at the end: on a long backfill that is the difference between
+/// holding one page and holding the whole range, and it lets the walk stop as
+/// soon as a page runs past what was asked for.
+///
+/// Stops when: the venue reports no next cursor, the cursor fails to advance,
+/// a page yields nothing, `stop_after` says the walk has passed the range, or
+/// [`MAX_PAGES`] is reached (logged — a truncated backfill must never look
+/// like a complete one).
+pub async fn paginate<C, F, Fut, K, S>(
+    venue: &str,
+    start: C,
+    mut fetch: F,
+    keep: K,
+    stop_after: S,
+) -> Result<Vec<Bar>>
+where
+    C: Copy + PartialOrd + std::fmt::Debug,
+    F: FnMut(C) -> Fut,
+    Fut: std::future::Future<Output = Result<Page<C>>>,
+    K: Fn(&Bar) -> bool,
+    S: Fn(C) -> bool,
+{
+    let mut cursor = start;
+    let mut out: Vec<Bar> = Vec::new();
+    for page_no in 0..MAX_PAGES {
+        let page = fetch(cursor).await?;
+        let empty = page.rows.is_empty();
+        // Filter during the walk, not after it.
+        out.extend(page.rows.into_iter().filter(&keep));
+        match page.next {
+            // The cursor MUST advance; otherwise the same page repeats forever.
+            Some(next) if next > cursor && !empty => {
+                cursor = next;
+                if stop_after(next) {
+                    return Ok(out);
+                }
+            }
+            _ => return Ok(out),
+        }
+        if page_no + 1 == MAX_PAGES {
+            tracing::warn!(
+                venue,
+                pages = MAX_PAGES,
+                ?cursor,
+                "PLUGIN.PAGE_CAP: stopped at the page cap — the result is TRUNCATED"
+            );
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +385,89 @@ mod tests {
             status: 400,
             body: String::new()
         }));
+    }
+
+    /// The walk's guards are the point: a cursor that does not advance must not
+    /// loop forever, rows are filtered AS THEY ARRIVE, and the walk stops as
+    /// soon as it passes what was asked for.
+    #[tokio::test]
+    async fn the_paginator_advances_filters_and_stops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. A normal walk: three pages, filtered to the requested range.
+        let calls = AtomicUsize::new(0);
+        let out = paginate(
+            "test",
+            0i64,
+            |cursor| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(Page {
+                        rows: vec![bar(cursor * 1_000 + 1_000, dec!(90))],
+                        next: Some(cursor + 1),
+                    })
+                }
+            },
+            |b| b.ts_open.timestamp() <= 2_000, // the filter
+            |c| c >= 3,                         // stop once past the range
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "stopped as soon as it passed"
+        );
+        assert_eq!(
+            out.iter()
+                .map(|b| b.ts_open.timestamp())
+                .collect::<Vec<_>>(),
+            vec![1_000, 2_000],
+            "the third page's row was filtered out during the walk"
+        );
+
+        // 2. A cursor that does NOT advance must terminate, not spin forever.
+        let calls = AtomicUsize::new(0);
+        let out = paginate(
+            "stuck",
+            0i64,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(Page {
+                        rows: vec![bar(1_000, dec!(90))],
+                        next: Some(0), // same cursor — a venue bug
+                    })
+                }
+            },
+            |_| true,
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "refused to refetch the same page"
+        );
+        assert_eq!(out.len(), 1, "kept what that page did yield");
+
+        // 3. An empty page ends the walk (the venue has no more data).
+        let out = paginate(
+            "empty",
+            0i64,
+            |_| async move {
+                Ok(Page {
+                    rows: Vec::new(),
+                    next: Some(1),
+                })
+            },
+            |_| true,
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert!(out.is_empty());
     }
 
     #[test]

@@ -131,27 +131,22 @@ impl CandleSource for Kraken {
         tf: Timeframe,
         range: TimeRange,
     ) -> Result<Vec<Bar>> {
-        let mut out: Vec<Bar> = Vec::new();
-        let mut since = tf.bucket_start(range.start).timestamp();
+        // The cursor walk, its progress guard, its page cap and its
+        // range-filtering all live in the SDK — this only says how to fetch one
+        // page and when the walk has passed the range.
         let end = range.end.timestamp();
-
-        loop {
-            let (bars, last) = self.fetch_since(symbol, tf, since).await?;
-            let empty = bars.is_empty();
-            out.extend(bars);
-
-            // Stop on no data, on a cursor that did not advance (else we would
-            // refetch the same page forever), or once past the requested end.
-            match last {
-                Some(next) if next > since && !empty => {
-                    since = next;
-                    if next >= end {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
+        let out = crate::plugins::sdk::paginate(
+            "kraken",
+            tf.bucket_start(range.start).timestamp(),
+            |since| async move {
+                let (rows, next) = self.fetch_since(symbol, tf, since).await?;
+                Ok(crate::plugins::sdk::Page { rows, next })
+            },
+            // Keep only what was asked for, as it arrives.
+            |b| range.contains(b.ts_open),
+            |next| next >= end,
+        )
+        .await?;
 
         // Raw rows: the wrapper sorts, dedupes, clamps, and drops malformed.
         Ok(out)
