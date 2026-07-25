@@ -1737,7 +1737,30 @@ impl App {
             if let Some(w) = self.store.get(&id) {
                 if w.mode() == Some("edit") {
                     if let Some(cfg) = w.config_json() {
-                        super::config_modal::render(f, &self.theme, self.config_tab, &title, &cfg);
+                        // The LEAF's persisted config carries `type` and
+                        // `script`; the grid's live config carries the rules it
+                        // owns. The modal needs BOTH — passing only the grid's
+                        // half made the DATA and SCRIPTS tabs permanently read
+                        // "(this widget's own feed)" / "no script attached",
+                        // even when a source and a listener were configured.
+                        let mut merged = match leaf {
+                            Tile::Leaf { widget, .. } => serde_json::Value::Object(
+                                widget.config.clone().into_iter().collect(),
+                            ),
+                            _ => serde_json::json!({}),
+                        };
+                        if let (Some(m), Some(live)) = (merged.as_object_mut(), cfg.as_object()) {
+                            for (k, v) in live {
+                                m.insert(k.clone(), v.clone());
+                            }
+                        }
+                        super::config_modal::render(
+                            f,
+                            &self.theme,
+                            self.config_tab,
+                            &title,
+                            &merged,
+                        );
                     }
                 }
             }
@@ -2873,6 +2896,44 @@ mod tests {
     /// Ctrl-C must quit from ANY state. In raw mode the terminal delivers no
     /// SIGINT — Ctrl-C is just a key event — so an app that does not handle it
     /// ignores the one keystroke every operator reaches for.
+    /// The DATA and SCRIPTS tabs must show the widget's REAL source and
+    /// listener. `Grid::config_json` emits only the rules it owns
+    /// (hidden/columns/filters/highlights/alerts) — `type` and `script` live on
+    /// the leaf — so passing only the grid's half left both tabs permanently
+    /// reading "no source" / "no script attached". (The original test missed it
+    /// by hand-building a config shape no widget produces.)
+    #[test]
+    fn the_modal_shows_the_widgets_real_source_and_script() {
+        let mut spec = spec_from_pick("table:trader");
+        spec.config
+            .insert("script".into(), serde_json::json!("viewshape"));
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode → modal opens
+
+        let data = frame(&mut app, 90, 26);
+        assert!(
+            data.contains("trader"),
+            "DATA names the real source, not a placeholder: {data}"
+        );
+        // →→→ to the SCRIPTS tab.
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Right, false));
+        }
+        let scripts = frame(&mut app, 90, 26);
+        assert!(
+            scripts.contains("viewshape"),
+            "SCRIPTS names the attached listener: {scripts}"
+        );
+    }
+
     /// The feature as asked for: entering edit mode opens the config modal
     /// floating over the layout; leaving edit mode closes it. Because the modal
     /// is DERIVED from the widget's mode, the two can never disagree.
@@ -2962,6 +3023,41 @@ mod tests {
         for col in ["ASSET", "TREND", "PRICE", "LOW", "HIGH", "OPEN", "CLOSE"] {
             assert!(after.contains(col), "column {col} shown: {after}");
         }
+    }
+
+    /// A self-updating widget's ALERT RULES must be able to fire. Alerts are
+    /// evaluated in `poll`, which otherwise runs only after a server fetch
+    /// delivers data — and a self-streaming widget has no fetch, so its rules
+    /// could never match no matter how long it ran.
+    #[test]
+    fn a_self_updating_widget_can_raise_alerts_without_a_server() {
+        let mut spec = super::super::tile::WidgetSpec::new("mock");
+        // Any streamed price is over 1 — the rule matches on the first poll.
+        spec.config.insert(
+            "alerts".into(),
+            serde_json::json!([
+                {"col":"price","op":"gt","value":"1","severity":"high","message":"streaming"}
+            ]),
+        );
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.sync_store();
+        // The tick path is what a server-less console runs on.
+        app.tick_widgets();
+        let raised = app.poll_widgets();
+        assert!(
+            raised
+                .iter()
+                .any(|r| matches!(r, super::widget::Request::Alert { .. })),
+            "the rule fired from the tick path: {raised:?}"
+        );
     }
 
     #[test]
