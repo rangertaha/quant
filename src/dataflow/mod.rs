@@ -51,6 +51,7 @@ pub mod runtime;
 pub mod service;
 pub mod signal;
 pub mod spec;
+pub mod supervision;
 pub mod watcher;
 
 pub use event::{Event, Value};

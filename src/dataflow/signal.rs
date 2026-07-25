@@ -203,6 +203,13 @@ impl Node for Map {
         Ports::new(&[&self.input], &[&self.output])
     }
 
+    /// A pure function of one Event: rebuilding it loses nothing, so it is safe
+    /// to restart. (The sink deliberately does NOT opt in — its counters ARE
+    /// its state, and resetting them would silently falsify what it reports.)
+    fn recovery(&self) -> crate::dataflow::supervision::Recovery {
+        crate::dataflow::supervision::Recovery::STATELESS
+    }
+
     fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
         // A malformed Event contributes nothing rather than a NaN that would
         // poison everything downstream of it.

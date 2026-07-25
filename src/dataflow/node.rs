@@ -52,6 +52,19 @@ pub trait Node: Send {
 
     /// React to one input Event, appending any output Events to `out`.
     fn handle(&mut self, ev: &Event, out: &mut Vec<Event>);
+
+    /// What the kernel should do if this node fails.
+    ///
+    /// Defaults to [`Recovery::Remove`]: a node that has not thought about it
+    /// is assumed to hold state whose loss would change its behaviour, so it is
+    /// detached rather than silently restarted with a blank slate. A node that
+    /// is a pure function of its input opts in with [`Recovery::STATELESS`].
+    ///
+    /// [`Recovery::Remove`]: crate::dataflow::supervision::Recovery::Remove
+    /// [`Recovery::STATELESS`]: crate::dataflow::supervision::Recovery::STATELESS
+    fn recovery(&self) -> crate::dataflow::supervision::Recovery {
+        crate::dataflow::supervision::Recovery::default()
+    }
 }
 
 /// A boxed node is a node — so factories can hand `Box<dyn Node>` straight to
@@ -62,5 +75,8 @@ impl Node for Box<dyn Node> {
     }
     fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
         (**self).handle(ev, out)
+    }
+    fn recovery(&self) -> crate::dataflow::supervision::Recovery {
+        (**self).recovery()
     }
 }

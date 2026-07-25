@@ -471,12 +471,12 @@ impl Runtime {
         // stamped at the last timestamp that flowed. Deterministic counts, so
         // the EventLog equality guarantee holds across replays.
         let last_ts = log.last().map(|e| e.ts).unwrap_or(0);
-        log.extend(
-            self.graph
-                .as_ref()
-                .expect("graph present")
-                .metrics_events(last_ts),
-        );
+        let graph = self.graph.as_ref().expect("graph present");
+        log.extend(graph.metrics_events(last_ts));
+        // Supervision's report half: any node the kernel degraded or detached
+        // says so IN BAND, so a sink learns about it the same way it learns
+        // anything else rather than the fact living only in a log file.
+        log.extend(graph.health_events(last_ts));
         log
     }
 }

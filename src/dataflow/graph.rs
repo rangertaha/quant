@@ -142,6 +142,7 @@ impl GraphBuilder {
         let nodes: Vec<Box<dyn Node>> = self.specs.into_iter().map(|s| s.node).collect();
         let stats = vec![NodeStats::default(); nodes.len()];
         Ok(Graph {
+            health: vec![crate::dataflow::supervision::Health::Ok; nodes.len()],
             ids,
             nodes,
             ports,
@@ -169,6 +170,10 @@ pub struct NodeStats {
 
 /// A validated, runnable dataflow graph.
 pub struct Graph {
+    /// Supervision state per node, parallel to `nodes`. A node that fails is
+    /// detached here rather than being called again forever — the kernel keeps
+    /// running either way.
+    health: Vec<crate::dataflow::supervision::Health>,
     /// Node ids, parallel to `nodes` — the identity live mutation keys on.
     ids: Vec<String>,
     nodes: Vec<Box<dyn Node>>,
@@ -208,8 +213,8 @@ impl Graph {
 
         // Seed: an external Event enters at every node that accepts its Type.
         for ev in inputs {
-            for (queue, ports) in queues.iter_mut().zip(&self.ports) {
-                if ports.accepts(&ev.measurement) {
+            for ((queue, ports), health) in queues.iter_mut().zip(&self.ports).zip(&self.health) {
+                if health.attached() && ports.accepts(&ev.measurement) {
                     queue.push_back(ev.clone());
                 }
             }
@@ -218,6 +223,14 @@ impl Graph {
         let mut log = Vec::new();
         let order = self.order.clone();
         for i in order {
+            // A detached node takes no further part: nothing is delivered to it
+            // and it is never called again. Without this, a node that panics on
+            // every Event would be invoked forever, once per Event, for the
+            // life of the process.
+            if !self.health[i].attached() {
+                queues[i].clear();
+                continue;
+            }
             // Drain everything queued for this node (populated by upstream nodes,
             // which come earlier in topological order).
             let batch: Vec<Event> = queues[i].drain(..).collect();
@@ -238,14 +251,43 @@ impl Graph {
                     self.nodes[i].handle(ev, &mut out);
                 }));
                 if handled.is_err() {
-                    tracing::error!(
-                        node = %self.ids[i],
-                        event_type = %ev.measurement,
-                        "NODE.PANIC: node panicked handling an event — event skipped, \
-                         graph continues (node state may be inconsistent)"
-                    );
                     crate::observability::node_panic(&self.ids[i]);
                     self.stats[i].panics += 1;
+                    // Detect -> act on the declared policy -> report. The
+                    // policy decides between "detach now" (the default, for a
+                    // node whose state matters) and "degrade until the failure
+                    // budget runs out".
+                    let policy = self.nodes[i].recovery();
+                    self.health[i] = self.health[i].after_failure(policy);
+                    match &self.health[i] {
+                        crate::dataflow::supervision::Health::Removed { reason, failures } => {
+                            tracing::error!(
+                                node = %self.ids[i],
+                                event_type = %ev.measurement,
+                                failures = failures,
+                                reason = reason.as_str(),
+                                "NODE.REMOVED: node panicked and was detached — it \
+                                 receives no further Events; the graph continues"
+                            );
+                        }
+                        health => {
+                            tracing::error!(
+                                node = %self.ids[i],
+                                event_type = %ev.measurement,
+                                failures = health.failures(),
+                                "NODE.PANIC: node panicked handling an event — event \
+                                 skipped, graph continues (node state may be \
+                                 inconsistent; awaiting restart)"
+                            );
+                        }
+                    }
+                    if !self.health[i].attached() {
+                        // Drop whatever else was queued for it: those Events
+                        // would be delivered to a node the kernel has given up
+                        // on.
+                        queues[i].clear();
+                        break;
+                    }
                     continue;
                 }
                 // The collar: every node is instrumented by the kernel, not by
@@ -293,6 +335,50 @@ impl Graph {
                     .tag("node", id)
                     .field("in", Value::Int(s.events_in as i64))
                     .field("out", Value::Int(s.events_out as i64))
+            })
+            .collect()
+    }
+
+    /// Supervision state per node, by id — the report half of the supervision
+    /// contract.
+    pub fn health(&self) -> Vec<(&str, &crate::dataflow::supervision::Health)> {
+        self.ids
+            .iter()
+            .map(String::as_str)
+            .zip(self.health.iter())
+            .collect()
+    }
+
+    /// The health of one node, if it is in this graph.
+    pub fn health_of(&self, id: &str) -> Option<&crate::dataflow::supervision::Health> {
+        self.ids
+            .iter()
+            .position(|n| n == id)
+            .map(|i| &self.health[i])
+    }
+
+    /// Health as Events, so supervision is visible IN BAND — a sink sees a node
+    /// being detached the same way it sees anything else, rather than the fact
+    /// living only in a log file nobody is tailing. Counts only, no clocks, so
+    /// the EventLog stays replay-deterministic.
+    pub fn health_events(&self, ts: i64) -> Vec<Event> {
+        use crate::dataflow::event::Value;
+        self.health()
+            .into_iter()
+            // Only nodes with something to report: a graph of healthy nodes
+            // should not pay a per-node Event every run.
+            .filter(|(_, h)| !matches!(h, crate::dataflow::supervision::Health::Ok))
+            .map(|(id, h)| {
+                let ev = Event::new("node_health", ts)
+                    .tag("node", id)
+                    .tag("state", h.as_str())
+                    .field("failures", Value::Int(h.failures() as i64));
+                match h {
+                    crate::dataflow::supervision::Health::Removed { reason, .. } => {
+                        ev.tag("reason", reason.as_str())
+                    }
+                    _ => ev,
+                }
             })
             .collect()
     }
@@ -360,6 +446,81 @@ mod tests {
         }
     }
 
+    /// A node that panics only on its FIRST event, then behaves — a transient
+    /// bug, the case a restart policy exists for. It declares itself stateless.
+    struct FlakyOnce {
+        in_m: String,
+        out_m: String,
+        seen: u64,
+    }
+
+    impl Node for FlakyOnce {
+        fn ports(&self) -> Ports {
+            Ports::new(&[&self.in_m], &[&self.out_m])
+        }
+        fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+            self.seen += 1;
+            if self.seen == 1 {
+                panic!("transient");
+            }
+            out.push(Event::new(&self.out_m, ev.ts));
+        }
+        fn recovery(&self) -> crate::dataflow::supervision::Recovery {
+            crate::dataflow::supervision::Recovery::STATELESS
+        }
+    }
+
+    /// A node that declares itself stateless stays ATTACHED after a failure and
+    /// keeps working — it is degraded, not detached. Without a per-node policy
+    /// the kernel would have to choose one behaviour for every plugin, and
+    /// either drop recoverable nodes or silently reset stateful ones.
+    #[test]
+    fn a_stateless_node_is_degraded_not_detached() {
+        let mut g = GraphBuilder::new()
+            .node(
+                "src",
+                Source {
+                    out: "tick".into(),
+                    count: 3,
+                },
+            )
+            .node(
+                "flaky",
+                FlakyOnce {
+                    in_m: "tick".into(),
+                    out_m: "ok".into(),
+                    seen: 0,
+                },
+            )
+            .edge("src", "flaky")
+            .build()
+            .expect("wires up");
+
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let log = g.run(vec![Event::new("pulse", 1)]);
+        std::panic::set_hook(prev);
+
+        // The first Event was lost to the panic; the rest still got through.
+        assert_eq!(
+            log.iter().filter(|e| e.measurement == "ok").count(),
+            2,
+            "it kept working after the transient failure"
+        );
+        assert_eq!(
+            g.health_of("flaky"),
+            Some(&crate::dataflow::supervision::Health::Degraded { failures: 1 }),
+            "attached, but the kernel knows it is not clean"
+        );
+        // Degraded is reported too — silence would look like health.
+        let report = g.health_events(1);
+        assert_eq!(report.len(), 1);
+        assert_eq!(
+            report[0].tags.get("state").map(String::as_str),
+            Some("degraded")
+        );
+    }
+
     /// A node that panics on every event it sees — a buggy COMPILED plugin
     /// (a script cannot do this; its errors are caught by the Rhai host).
     struct Exploding {
@@ -424,11 +585,35 @@ mod tests {
         assert_eq!(scaled, vec![0, 10], "the healthy pipeline still completed");
         // ...the exploding one produced none...
         assert!(!log.iter().any(|e| e.measurement == "dead"));
-        // ...and the panics were counted, not swallowed.
+        // ...and the panic was counted, not swallowed.
         let stats = g.stats();
         let boom = stats.iter().find(|(id, _)| *id == "boom").unwrap().1;
-        assert_eq!(boom.panics, 2, "one panic per event, both quarantined");
         assert_eq!(boom.events_out, 0);
+        // The node declares no recovery policy, so it is treated as stateful:
+        // ONE panic detaches it. It is not called again for the second Event,
+        // which is the whole point — before supervision it would have been
+        // invoked once per Event forever.
+        assert_eq!(boom.panics, 1, "detached after the first failure");
+        assert_eq!(
+            g.health_of("boom"),
+            Some(&crate::dataflow::supervision::Health::Removed {
+                failures: 1,
+                reason: crate::dataflow::supervision::RemovedFor::Stateful,
+            })
+        );
+        // And it is reported in band, not only to a log nobody is reading.
+        let report = g.health_events(7);
+        assert_eq!(report.len(), 1, "only the unhealthy node reports");
+        assert_eq!(report[0].measurement, "node_health");
+        assert_eq!(report[0].tags.get("node").map(String::as_str), Some("boom"));
+        assert_eq!(
+            report[0].tags.get("state").map(String::as_str),
+            Some("removed")
+        );
+        assert_eq!(
+            report[0].tags.get("reason").map(String::as_str),
+            Some("stateful")
+        );
     }
 
     /// A function operator: maps `in_m` → `out_m`, scaling field `n` by 10.
