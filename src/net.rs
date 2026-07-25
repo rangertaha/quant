@@ -115,11 +115,24 @@ pub async fn ws_connect<R>(
 where
     R: tokio_tungstenite::tungstenite::client::IntoClientRequest + Unpin,
 {
+    ws_connect_within(request, target, WS_CONNECT_TIMEOUT).await
+}
+
+/// [`ws_connect`] with an explicit bound. Production callers use `ws_connect`
+/// (one bound, system-wide); this exists so the timeout path itself can be
+/// tested in milliseconds instead of being taken on trust.
+pub async fn ws_connect_within<R>(
+    request: R,
+    target: &'static str,
+    within: Duration,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+>
+where
+    R: tokio_tungstenite::tungstenite::client::IntoClientRequest + Unpin,
+{
     let started = std::time::Instant::now();
-    let attempt = tokio::time::timeout(
-        WS_CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(request),
-    );
+    let attempt = tokio::time::timeout(within, tokio_tungstenite::connect_async(request));
     let outcome = match attempt.await {
         Ok(Ok((ws, _resp))) => {
             crate::observability::net_call(target, "ws_connect", "ok", started.elapsed());
@@ -141,8 +154,10 @@ where
         }
         Ok(Err(e)) => Err(Error::VenueUnavailable(format!("websocket connect: {e}"))),
         Err(_elapsed) => Err(Error::VenueUnavailable(format!(
-            "websocket connect timed out after {}s",
-            WS_CONNECT_TIMEOUT.as_secs()
+            // Milliseconds, not seconds: a sub-second bound would otherwise
+            // report "timed out after 0s".
+            "websocket connect timed out after {}ms",
+            within.as_millis()
         ))),
     };
     let label = if matches!(&outcome, Err(Error::VenueUnavailable(m)) if m.contains("timed out")) {
@@ -184,17 +199,49 @@ mod tests {
         assert!(Profile::Venue.timeout() < Profile::Bulk.timeout());
     }
 
-    /// A websocket connect to a black hole must fail on OUR bound rather than
-    /// hang. Uses a reserved-for-documentation address that does not respond.
+    /// A refused connection is reported as a named venue error.
     #[tokio::test]
-    async fn ws_connect_is_bounded() {
-        // Port 1 on loopback refuses immediately: proves the error path is
-        // reported (the timeout path shares the same bound, exercised by the
-        // constant above rather than by waiting 20s here).
+    async fn ws_connect_reports_a_refused_connection() {
         let r = ws_connect("ws://127.0.0.1:1/", "test").await;
         match r {
             Err(Error::VenueUnavailable(m)) => assert!(m.contains("websocket connect"), "{m}"),
             other => panic!("expected a venue error, got {other:?}"),
         }
+    }
+
+    /// THE case the bound exists for: a host that ACCEPTS the TCP connection and
+    /// then never completes the handshake. Without a bound this waits on the OS
+    /// default — minutes, or forever — and the feed never starts or reconnects.
+    #[tokio::test]
+    async fn ws_connect_times_out_on_a_black_hole_host() {
+        // A listener that accepts and then says nothing, ever.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _accepter = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock); // keep it open, never respond
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let r = ws_connect_within(
+            format!("ws://{addr}/").as_str(),
+            "blackhole",
+            Duration::from_millis(150),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        match r {
+            Err(Error::VenueUnavailable(m)) => {
+                assert!(m.contains("timed out"), "named as a timeout: {m}")
+            }
+            other => panic!("a silent host must time out, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "failed on OUR bound, not the OS default: {elapsed:?}"
+        );
     }
 }
