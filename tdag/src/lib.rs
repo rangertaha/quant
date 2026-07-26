@@ -19,6 +19,7 @@ pub mod pattern;
 pub mod plugin;
 pub mod registry;
 pub mod runtime;
+pub mod series;
 pub mod service;
 pub mod signal;
 pub mod spec;
