@@ -66,8 +66,19 @@ pub const BAND: usize = 2;
 pub enum TnnError {
     #[error("TNN.EMPTY: a cascade needs at least one stage")]
     Empty,
-    #[error("TNN.DUPLICATE_STAGE: '{0}' is declared more than once")]
+    #[error("TNN.DUPLICATE_STAGE: id '{0}' is declared more than once")]
     DuplicateStage(String),
+    #[error("TNN.DUPLICATE_NAME: name '{0}' is used by more than one stage")]
+    DuplicateName(String),
+    #[error(
+        "TNN.NAME_SHADOWS_ID: stage '{named}' is named '{name}', which is also the ID \
+         of stage '{shadowed}' — a reference to it would be ambiguous"
+    )]
+    NameShadowsId {
+        name: String,
+        named: String,
+        shadowed: String,
+    },
     #[error(
         "TNN.OUT_OF_BAND: stage '{consumer}' (position {consumer_at}) wants '{ty}', \
          emitted by '{producer}' at position {producer_at} — {distance} stages away, \
@@ -83,6 +94,19 @@ pub enum TnnError {
     },
     #[error(transparent)]
     Build(#[from] crate::graph::BuildError),
+}
+
+/// How to name a stage when asking for it.
+///
+/// Explicit rather than a bare string, because "by name or id" is a resolution
+/// question and getting it wrong silently addresses the wrong node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ref<'a> {
+    Id(&'a str),
+    Name(&'a str),
+    /// Either — id checked first. Safe because [`Tnn::build`] refuses a cascade
+    /// in which a name could shadow another stage's id.
+    Either(&'a str),
 }
 
 /// How one stage is connected to another.
@@ -108,6 +132,8 @@ pub struct Connection {
 /// An ordered cascade. Position in the vector IS the stage order.
 pub struct Tnn {
     ids: Vec<String>,
+    /// Human-facing labels, parallel to `ids`. Defaults to the id.
+    names: Vec<String>,
     ports: Vec<Ports>,
     nodes: Vec<Box<dyn Node>>,
 }
@@ -122,18 +148,61 @@ impl Tnn {
     pub fn new() -> Tnn {
         Tnn {
             ids: Vec::new(),
+            names: Vec::new(),
             ports: Vec::new(),
             nodes: Vec::new(),
         }
     }
 
-    /// Append a stage. Order matters: it defines the band.
+    /// Append a stage. Order matters: it defines the band. The name defaults to
+    /// the id until [`rename`](Self::rename) says otherwise.
     pub fn stage(mut self, id: impl Into<String>, node: impl Node + 'static) -> Tnn {
         let node = Box::new(node);
-        self.ids.push(id.into());
+        let id = id.into();
+        self.names.push(id.clone());
+        self.ids.push(id);
         self.ports.push(node.ports());
         self.nodes.push(node);
         self
+    }
+
+    /// Give a stage a human-facing name, keeping its id.
+    ///
+    /// **This is the whole reason the two are separate.** Wiring, supervision
+    /// health and telemetry all key on the ID, so renaming changes what an
+    /// operator reads and touches nothing the kernel relies on. Were they one
+    /// field, a rename would be a rewire — and a rewire of a running money path
+    /// to relabel a chart is not a trade anyone should be offered.
+    pub fn rename(&mut self, r: Ref<'_>, name: impl Into<String>) -> bool {
+        match self.resolve(r) {
+            Some(i) => {
+                self.names[i] = name.into();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Resolve a reference to a position.
+    pub fn resolve(&self, r: Ref<'_>) -> Option<usize> {
+        match r {
+            Ref::Id(id) => self.ids.iter().position(|i| i == id),
+            Ref::Name(n) => self.names.iter().position(|m| m == n),
+            // Id first: it is the stable one, so a lookup that could mean
+            // either should mean the thing that cannot change underneath the
+            // caller. `build` refuses a cascade where this could be ambiguous,
+            // so the fallback is only ever reached when there is one answer.
+            Ref::Either(s) => self
+                .ids
+                .iter()
+                .position(|i| i == s)
+                .or_else(|| self.names.iter().position(|m| m == s)),
+        }
+    }
+
+    /// The human-facing names, in order.
+    pub fn names(&self) -> &[String] {
+        &self.names
     }
 
     /// Every connection implied by the declared Ports, forward and feedback.
@@ -181,6 +250,28 @@ impl Tnn {
                 return Err(TnnError::DuplicateStage(id.clone()));
             }
         }
+        // Names must be unique too, or referring to one is ambiguous.
+        let mut named = std::collections::BTreeSet::new();
+        for name in &self.names {
+            if !named.insert(name.as_str()) {
+                return Err(TnnError::DuplicateName(name.clone()));
+            }
+        }
+        // And no name may shadow a DIFFERENT stage's id. Without this,
+        // `Ref::Either` would silently address one of two stages depending on a
+        // resolution order the caller cannot see — so the ambiguity is refused
+        // at build rather than resolved at lookup.
+        for (i, name) in self.names.iter().enumerate() {
+            if let Some(j) = self.ids.iter().position(|id| id == name) {
+                if i != j {
+                    return Err(TnnError::NameShadowsId {
+                        name: name.clone(),
+                        named: self.ids[i].clone(),
+                        shadowed: self.ids[j].clone(),
+                    });
+                }
+            }
+        }
 
         // The band check. A connection either goes forward one, or reaches back
         // at most BAND — anything else is refused with both ends named, because
@@ -226,10 +317,34 @@ impl Tnn {
     pub fn insert(mut self, at: usize, id: impl Into<String>, node: impl Node + 'static) -> Tnn {
         let at = at.min(self.ids.len());
         let node = Box::new(node);
+        let id = id.into();
         self.ports.insert(at, node.ports());
-        self.ids.insert(at, id.into());
+        self.names.insert(at, id.clone());
+        self.ids.insert(at, id);
         self.nodes.insert(at, node);
         self
+    }
+
+    /// Place a stage directly after another, by reference.
+    ///
+    /// The useful form when adding to an existing cascade: position is what
+    /// defines the band, so "after the deriver" is a statement about meaning,
+    /// while "at index 3" is a statement about the current shape that stops
+    /// being true the next time something is inserted.
+    ///
+    /// Appends if the anchor is not found — a caller building up a cascade
+    /// should not have to special-case the first stage.
+    pub fn insert_after(
+        self,
+        anchor: Ref<'_>,
+        id: impl Into<String>,
+        node: impl Node + 'static,
+    ) -> Tnn {
+        let at = self
+            .resolve(anchor)
+            .map(|i| i + 1)
+            .unwrap_or(self.ids.len());
+        self.insert(at, id, node)
     }
 
     /// Append to the end. The common case: extending a cascade.
@@ -247,11 +362,12 @@ impl Tnn {
     /// Returns whether the stage was there. Removing something absent is not an
     /// error: a caller reconciling toward a desired shape should be able to say
     /// "not this one" without checking first.
-    pub fn remove(&mut self, id: &str) -> bool {
-        let Some(at) = self.ids.iter().position(|i| i == id) else {
+    pub fn remove(&mut self, r: Ref<'_>) -> bool {
+        let Some(at) = self.resolve(r) else {
             return false;
         };
         self.ids.remove(at);
+        self.names.remove(at);
         self.ports.remove(at);
         self.nodes.remove(at);
         true
@@ -434,11 +550,11 @@ mod tests {
             .push("a", Stage::new(&["in"], "x"))
             .push("b", Stage::new(&["x"], "y"))
             .push("c", Stage::new(&["y", "x"], "z")); // c can also take x
-        assert!(t.remove("b"));
+        assert!(t.remove(Ref::Either("b")));
         assert_eq!(t.ids(), ["a", "c"]);
         // Removing something absent is not an error — a caller reconciling
         // toward a shape should not have to check first.
-        assert!(!t.remove("nope"));
+        assert!(!t.remove(Ref::Either("nope")));
 
         let g = t.build().expect("still valid");
         assert_eq!(
@@ -498,7 +614,7 @@ mod tests {
             .push("b", Stage::new(&["x"], "y"))
             .push("c", Stage::new(&["y"], "z"))
             .push("d", Stage::new(&["y"], "w"));
-        assert!(near.remove("c"));
+        assert!(near.remove(Ref::Either("c")));
         assert_eq!(near.ids(), ["a", "b", "d"]);
         assert!(near.build().is_ok(), "a→d is now within band");
     }
@@ -512,7 +628,7 @@ mod tests {
             .push("a", Stage::new(&["in"], "x"))
             .push("b", Stage::new(&["x"], "y"))
             .push("c", Stage::new(&["y"], "z"));
-        assert!(t.remove("b"));
+        assert!(t.remove(Ref::Either("b")));
 
         let orphans = t.orphaned_inputs();
         assert!(
@@ -522,6 +638,85 @@ mod tests {
         // `in` is orphaned too — it comes from outside the cascade, which is
         // exactly why this reports rather than refuses.
         assert!(orphans.contains(&("a".to_string(), "in".to_string())));
+    }
+
+    /// The reason the two are separate: a rename changes what an OPERATOR
+    /// reads and touches nothing the kernel keys on. Were they one field, a
+    /// rename would be a rewire.
+    #[test]
+    fn renaming_leaves_the_wiring_untouched() {
+        let mut t = Tnn::new()
+            .push("n1", Stage::new(&["in"], "x"))
+            .push("n2", Stage::new(&["x"], "y"));
+        assert_eq!(t.names(), ["n1", "n2"], "name defaults to the id");
+
+        assert!(t.rename(Ref::Id("n1"), "fast ema"));
+        assert_eq!(t.names(), ["fast ema", "n2"]);
+        assert_eq!(t.ids(), ["n1", "n2"], "ids are untouched");
+
+        // Reachable under either, and the wiring still keys on the id.
+        assert_eq!(t.resolve(Ref::Name("fast ema")), Some(0));
+        assert_eq!(t.resolve(Ref::Id("n1")), Some(0));
+        let g = t.build().expect("builds");
+        assert_eq!(
+            g.edges_by_id(),
+            vec![("n1".to_string(), "n2".to_string())],
+            "edges reference IDs, not names"
+        );
+    }
+
+    /// An ambiguous reference is refused at BUILD rather than resolved at
+    /// lookup: `Ref::Either` would otherwise silently address one of two stages
+    /// by a rule the caller cannot see.
+    #[test]
+    fn a_name_shadowing_another_stages_id_is_refused() {
+        let mut t = Tnn::new()
+            .push("a", Stage::new(&["in"], "x"))
+            .push("b", Stage::new(&["x"], "y"));
+        // Move `a` out of the way first, so the NAMES stay unique — this is
+        // specifically the shadowing case, not a duplicate-name one.
+        assert!(t.rename(Ref::Id("a"), "first"));
+        // Now name `b` "a": names are unique, but "a" is also a stage's ID.
+        assert!(t.rename(Ref::Id("b"), "a"));
+        match t.build() {
+            Err(TnnError::NameShadowsId {
+                name,
+                named,
+                shadowed,
+            }) => {
+                assert_eq!(name, "a");
+                assert_eq!(named, "b");
+                assert_eq!(shadowed, "a");
+            }
+            other => panic!("expected NameShadowsId, got {other:?}"),
+        }
+    }
+
+    /// Two stages sharing a name makes referring to either ambiguous.
+    #[test]
+    fn duplicate_names_are_refused() {
+        let mut t = Tnn::new()
+            .push("n1", Stage::new(&["in"], "x"))
+            .push("n2", Stage::new(&["x"], "y"));
+        assert!(t.rename(Ref::Id("n1"), "sma"));
+        assert!(t.rename(Ref::Id("n2"), "sma"));
+        assert_eq!(t.build().err(), Some(TnnError::DuplicateName("sma".into())));
+    }
+
+    /// Remove takes a reference, so a stage can be dropped by either handle.
+    #[test]
+    fn a_stage_can_be_removed_by_name_or_by_id() {
+        let mut t = Tnn::new()
+            .push("n1", Stage::new(&["in"], "x"))
+            .push("n2", Stage::new(&["x"], "y"))
+            .push("n3", Stage::new(&["y"], "z"));
+        assert!(t.rename(Ref::Id("n2"), "middle"));
+
+        assert!(t.remove(Ref::Name("middle")));
+        assert_eq!(t.ids(), ["n1", "n3"]);
+        assert!(t.remove(Ref::Id("n3")));
+        assert_eq!(t.ids(), ["n1"]);
+        assert!(!t.remove(Ref::Name("middle")), "already gone");
     }
 
     #[test]
