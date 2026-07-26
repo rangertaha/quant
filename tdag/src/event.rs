@@ -123,31 +123,71 @@ impl Event {
     /// Render as InfluxDB line protocol — proof the shape is exactly that, and a
     /// ready-made sink format. `measurement,tag=v field=xi ts`.
     pub fn to_line_protocol(&self) -> String {
-        let mut out = self.measurement.clone();
+        let mut out = escape(&self.measurement, MEASUREMENT);
         for (k, v) in &self.tags {
             out.push(',');
-            out.push_str(k);
+            out.push_str(&escape(k, KEY));
             out.push('=');
-            out.push_str(v);
+            out.push_str(&escape(v, KEY));
         }
         let mut first = true;
         for (k, v) in &self.fields {
             out.push(if first { ' ' } else { ',' });
             first = false;
-            out.push_str(k);
+            out.push_str(&escape(k, KEY));
             out.push('=');
             match v {
                 // Integer fields carry an `i` suffix, as line protocol requires.
                 Value::Int(i) => out.push_str(&format!("{i}i")),
                 Value::Float(f) => out.push_str(&format!("{f}")),
                 Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-                Value::Str(s) => out.push_str(&format!("\"{s}\"")),
+                Value::Str(s) => {
+                    out.push('"');
+                    out.push_str(&escape(s, STRING));
+                    out.push('"');
+                }
             }
         }
         out.push(' ');
         out.push_str(&self.ts.to_string());
         out
     }
+}
+
+/// Characters line protocol treats as structure in a **measurement**: a comma
+/// starts the tag set, a space starts the field set.
+const MEASUREMENT: &[char] = &[',', ' '];
+/// …and in a **tag key, tag value or field key**, where `=` also separates.
+const KEY: &[char] = &[',', '=', ' '];
+/// …and inside a **quoted string field**, where the quote ends it.
+const STRING: &[char] = &['"', '\\'];
+
+/// Escape `s` for the part of a line-protocol point it appears in.
+///
+/// Without this an ordinary tag value — an instrument name with a space, a
+/// description with a comma — produces a line that parses as something else
+/// entirely, or is rejected by the server. It is not a corruption the writer
+/// can see: the Event is fine, only its rendering is wrong, so it shows up as
+/// points silently missing from a dashboard.
+///
+/// Newlines and carriage returns terminate a point, so they are escaped
+/// everywhere rather than only in strings — a tag value containing one would
+/// split a single point into a valid one and a malformed fragment.
+fn escape(s: &str, structural: &[char]) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if structural.contains(&c) => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -214,5 +254,56 @@ mod tests {
             .field("value", Value::Float(1.5))
             .to_line_protocol();
         assert_eq!(line, "signal,symbol=BTC value=1.5 42");
+    }
+
+    /// A tag value with a space or a comma is ordinary — an instrument name, a
+    /// venue description. Unescaped it produces a line that parses as something
+    /// else entirely, and the Event itself looks fine, so it shows up as points
+    /// silently missing from a dashboard.
+    #[test]
+    fn structural_characters_are_escaped_not_emitted() {
+        let line = Event::new("odd measurement,name", 1)
+            .tag("tag key", "a b,c=d")
+            .field("field key", Value::Float(1.5))
+            .to_line_protocol();
+        assert_eq!(
+            line,
+            r"odd\ measurement\,name,tag\ key=a\ b\,c\=d field\ key=1.5 1"
+        );
+    }
+
+    /// A quote ends a string field; a backslash escapes. Both have to survive.
+    #[test]
+    fn a_string_field_keeps_its_quotes_and_backslashes() {
+        let line = Event::new("m", 2)
+            .field("s", Value::Str(r#"has "quotes" and \ backslash"#.into()))
+            .to_line_protocol();
+        assert_eq!(line, "m s=\"has \\\"quotes\\\" and \\\\ backslash\" 2");
+    }
+
+    /// A newline TERMINATES a point. One in a tag value would split a single
+    /// point into a valid one and a malformed fragment, so it is escaped
+    /// everywhere rather than only inside strings.
+    #[test]
+    fn a_newline_cannot_split_a_point_in_two() {
+        let line = Event::new("m", 3)
+            .tag("note", "first\nsecond")
+            .field("s", Value::Str("a\r\nb".into()))
+            .to_line_protocol();
+        assert!(!line.contains('\n'), "no raw newline: {line:?}");
+        assert!(!line.contains('\r'), "no raw carriage return: {line:?}");
+        assert_eq!(line, r#"m,note=first\nsecond s="a\r\nb" 3"#);
+    }
+
+    /// The ordinary case is untouched — escaping must not decorate a clean
+    /// point.
+    #[test]
+    fn a_clean_point_renders_unchanged() {
+        let line = Event::new("tick", 1_700)
+            .tag("symbol", "BTC")
+            .field("px", Value::Int(50_000))
+            .field("ok", Value::Bool(true))
+            .to_line_protocol();
+        assert_eq!(line, "tick,symbol=BTC ok=true,px=50000i 1700");
     }
 }
