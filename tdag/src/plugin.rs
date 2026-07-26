@@ -196,8 +196,27 @@ impl<P: Plugin> Managed<P> {
     /// The node can do this for ANY plugin because the bound guarantees it —
     /// there is no "this one cannot be checkpointed" case to handle at the call
     /// site, which is the whole reason the bound is required rather than opt-in.
+    ///
+    /// **Exact for floats.** `serde_json`'s default parser is not
+    /// correctly-rounded — it lands a unit in the last place away on roughly one
+    /// value in eight — so a restored plugin would compute *nearly* what it
+    /// computed before, and a replay would diverge from the run it was meant to
+    /// reproduce. The crate enables `float_roundtrip` for this reason; see
+    /// `a_checkpoint_of_floats_restores_bit_for_bit`.
+    ///
+    /// **Verified before it is returned.** JSON has no way to write a NaN or an
+    /// infinity, so `serde_json` emits `null` and the snapshot silently becomes
+    /// one that `restore` will refuse. Writing it succeeds, restoring it fails,
+    /// and by then the state it was supposed to preserve is gone. So the
+    /// snapshot is parsed back here and the error surfaces at the point where
+    /// the operator can still do something about it — the state is still in
+    /// memory, and a plugin whose numbers have gone non-finite is worth knowing
+    /// about anyway. Costs a second pass over the snapshot, which is affordable
+    /// because checkpointing is not on the event path.
     pub fn checkpoint(&self) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(&self.state)
+        let bytes = serde_json::to_vec(&self.state)?;
+        serde_json::from_slice::<P::State>(&bytes)?;
+        Ok(bytes)
     }
 
     /// Restore state from a snapshot, replacing whatever is held.
@@ -543,5 +562,81 @@ mod tests {
         });
         assert!(node.ports().accepts("n"));
         assert!(node.ports().emits("total"));
+    }
+
+    /// **Every plugin holding an `f64` depends on this.** A checkpoint that
+    /// comes back a ULP off is worse than one that fails: the plugin resumes
+    /// and computes something slightly different for the rest of its life, and
+    /// a replay silently stops reproducing the run it is replaying.
+    ///
+    /// `serde_json`'s default float parser is not correctly-rounded. Without
+    /// the crate's `float_roundtrip` feature roughly one value in eight fails
+    /// this — verified by removing the feature and watching it go red.
+    #[test]
+    fn a_checkpoint_of_floats_restores_bit_for_bit() {
+        // Awkward on purpose: irrational, subnormal, tiny, negative zero, and
+        // the two that actually failed when this was found.
+        let awkward: Vec<f64> = vec![
+            -0.011_453_528_921_683_843,
+            0.189_353_130_424_897_38,
+            std::f64::consts::PI,
+            std::f64::consts::E * 1e-17,
+            1.0 / 3.0,
+            f64::MIN_POSITIVE,
+            -0.0,
+            5e-324, // smallest subnormal
+        ];
+        let json = serde_json::to_vec(&awkward).expect("serialises");
+        let back: Vec<f64> = serde_json::from_slice(&json).expect("deserialises");
+        for (i, (a, b)) in awkward.iter().zip(&back).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "element {i}: {a:?} came back as {b:?}"
+            );
+        }
+
+        // And through the real path, on a plugin whose state is a float: a
+        // restored plugin must continue from EXACTLY where it stopped.
+        let mut node = Managed::new(Summing {
+            output: "total".into(),
+        });
+        let seen = drive(&mut node, &awkward);
+        let snapshot = node.checkpoint().expect("checkpoints");
+
+        let mut restored = Managed::new(Summing {
+            output: "total".into(),
+        });
+        restored.restore(&snapshot).expect("restores");
+        assert_eq!(
+            restored.state().0.to_bits(),
+            seen.last().expect("summed").to_bits()
+        );
+    }
+
+    /// JSON cannot write a NaN or an infinity — `serde_json` emits `null`, and
+    /// the snapshot becomes one `restore` will refuse. Discovering that at
+    /// restore time is too late: the state is already gone. So it fails at
+    /// checkpoint time, while there is still something to save.
+    #[test]
+    fn a_checkpoint_that_could_not_be_restored_fails_when_it_is_taken() {
+        let mut node = Managed::new(Summing {
+            output: "total".into(),
+        });
+        drive(&mut node, &[f64::MAX, f64::MAX]); // overflows to +inf
+        assert!(node.state().0.is_infinite(), "state has gone non-finite");
+
+        let err = node.checkpoint().expect_err("refused");
+        assert!(
+            err.to_string().contains("null"),
+            "names what went wrong: {err}"
+        );
+
+        // A finite plugin is unaffected — the check costs a pass, not a case.
+        let mut ok = Managed::new(Summing {
+            output: "total".into(),
+        });
+        drive(&mut ok, &[1.5, 2.5]);
+        assert!(ok.checkpoint().is_ok());
     }
 }
