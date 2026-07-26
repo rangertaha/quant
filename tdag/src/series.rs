@@ -337,6 +337,73 @@ impl Plugin for Persistence {
     }
 }
 
+/// The **truth** for a prediction made one Event ago.
+///
+/// A next-event prediction cannot be scored when it is made — the answer has
+/// not happened yet. `Target` holds the previous Event per subject and, when the
+/// next one arrives, emits the realised per-field change between them. That
+/// vector is what the prediction made at the previous Event was trying to be, so
+/// it is stamped with the PREVIOUS timestamp: it belongs to that moment, not to
+/// the one that revealed it.
+///
+/// It must reach the learner BEFORE the new features do, or the learner
+/// overwrites the forward pass this target was meant to answer. Wiring it
+/// earlier in topological order is what arranges that.
+pub struct Target {
+    input: String,
+    output: String,
+    fields: Vec<String>,
+}
+
+impl Target {
+    pub fn new(input: &str, output: &str, fields: &[&str]) -> Target {
+        Target {
+            input: input.into(),
+            output: output.into(),
+            fields: fields.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+impl Plugin for Target {
+    type State = Last;
+
+    fn ports(&self) -> Ports {
+        Ports::new(&[&self.input], &[&self.output])
+    }
+
+    fn handle(&self, state: &mut Last, ev: &Event, out: &mut Vec<Event>) {
+        let mut row = Vec::with_capacity(self.fields.len());
+        for f in &self.fields {
+            let Some(v) = ev.fields.get(f).and_then(Value::as_f64) else {
+                state.skipped += 1;
+                return;
+            };
+            row.push(v);
+        }
+        let key = subject(ev);
+        if let Some((prev_ts, prev)) = state.by_subject.get(&key) {
+            if !prev.contains(&0.0) {
+                let realised: Vec<f64> = row.iter().zip(prev).map(|(n, p)| n / p - 1.0).collect();
+                match vector::pack_from(ev, &self.output, &realised) {
+                    Ok(mut packed) => {
+                        packed.ts = *prev_ts; // it belongs to the moment predicted FROM
+                        state.decoded += 1;
+                        out.push(packed);
+                    }
+                    Err(err) => {
+                        state.skipped += 1;
+                        tracing::warn!(error = %err, "SERIES.UNWRITABLE: target not packed");
+                    }
+                }
+            } else {
+                state.skipped += 1;
+            }
+        }
+        state.by_subject.insert(key, (ev.ts, row));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,5 +650,40 @@ mod tests {
         assert_eq!(out[0].tags, now.tags);
         assert_eq!(out[0].fields, now.fields, "the naive answer: no change");
         assert_eq!(n, 1);
+    }
+
+    /// The truth is stamped with the moment it was predicted FROM, not the
+    /// moment that revealed it — otherwise it identifies with the wrong
+    /// prediction.
+    #[test]
+    fn a_target_is_the_realised_change_stamped_at_the_prediction() {
+        let t = Target::new("bar", "truth", &["close"]);
+        let mut s = Last::default();
+
+        assert!(
+            fire(&t, &mut s, &bar("BTC", 1_000, 100.0, 1.0)).is_empty(),
+            "the first Event has nothing before it to be the truth about"
+        );
+        let out = fire(&t, &mut s, &bar("BTC", 2_000, 101.0, 1.0));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ts, 1_000, "belongs to the moment predicted from");
+        let v = vector::unpack(&out[0]).expect("unpacks");
+        assert!((v[0] - 0.01).abs() < 1e-12, "a 1% rise: {v:?}");
+        assert_eq!(out[0].tags.get("symbol").map(String::as_str), Some("BTC"));
+    }
+
+    /// One subject's truth is never another's.
+    #[test]
+    fn targets_do_not_cross_subjects() {
+        let t = Target::new("bar", "truth", &["close"]);
+        let mut s = Last::default();
+        fire(&t, &mut s, &bar("BTC", 1, 100.0, 1.0));
+        assert!(
+            fire(&t, &mut s, &bar("ETH", 2, 5.0, 1.0)).is_empty(),
+            "ETH's first bar is not a truth about BTC"
+        );
+        let out = fire(&t, &mut s, &bar("ETH", 3, 5.5, 1.0));
+        let v = vector::unpack(&out[0]).expect("unpacks");
+        assert!((v[0] - 0.1).abs() < 1e-12, "ETH's own 10%: {v:?}");
     }
 }

@@ -9,6 +9,7 @@
 
 pub mod blueprint;
 pub mod builtin;
+pub mod collatz;
 pub mod event;
 pub mod frontier;
 pub mod graph;
@@ -26,6 +27,7 @@ pub mod spec;
 pub mod supervision;
 pub mod synth;
 pub mod tnn;
+pub mod train;
 
 /// Counters and spans the kernel emits about ITSELF.
 ///

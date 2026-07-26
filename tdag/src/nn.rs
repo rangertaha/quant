@@ -158,6 +158,28 @@ impl Activation {
         }
     }
 
+    /// The slope, computed from the activation's OWN OUTPUT rather than from
+    /// the pre-activation.
+    ///
+    /// Backpropagation needs `act'(z)`, but caching `z` as well as `a` doubles
+    /// what a layer has to remember for no gain: every activation here can be
+    /// differentiated from its output. ReLU is `a > 0` (exact — `relu(z) > 0`
+    /// exactly when `z > 0`, and at `z = 0` the output is 0 and the slope is
+    /// taken as 0), and tanh is the identity `1 - a²`.
+    pub fn slope_from_output(self, a: f64) -> f64 {
+        match self {
+            Activation::Linear => 1.0,
+            Activation::Relu => {
+                if a > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Activation::Tanh => 1.0 - a * a,
+        }
+    }
+
     /// The initialisation this activation wants, as a standard deviation.
     ///
     /// **He** for ReLU (`√(2/fan_in)`), which compensates for ReLU discarding
@@ -165,7 +187,7 @@ impl Activation {
     /// which keeps variance stable in both directions. Choosing by activation
     /// rather than by a flag means a layer cannot be configured into the pairing
     /// that makes deep stacks vanish.
-    fn init_std(self, fan_in: usize, fan_out: usize) -> f64 {
+    pub fn init_std(self, fan_in: usize, fan_out: usize) -> f64 {
         match self {
             Activation::Relu => (2.0 / fan_in.max(1) as f64).sqrt(),
             _ => (2.0 / (fan_in + fan_out).max(1) as f64).sqrt(),
@@ -710,5 +732,25 @@ mod tests {
             .expect("packs")
             .tag("symbol", "BTC");
         assert_eq!(ev.to_line_protocol(), "act,symbol=BTC len=1i,v0000=0.5 99");
+    }
+
+    /// Backprop differentiates each activation from its own output, so the two
+    /// have to agree with the real slope.
+    #[test]
+    fn a_slope_matches_a_numerical_derivative() {
+        let eps = 1e-6;
+        for act in [Activation::Linear, Activation::Relu, Activation::Tanh] {
+            for z in [-2.0, -0.5, 0.5, 2.0] {
+                let numeric = (act.apply(z + eps) - act.apply(z - eps)) / (2.0 * eps);
+                let analytic = act.slope_from_output(act.apply(z));
+                assert!(
+                    (numeric - analytic).abs() < 1e-5,
+                    "{act:?} at {z}: numeric {numeric}, analytic {analytic}"
+                );
+            }
+        }
+        // ReLU at exactly zero: the slope is taken as 0, which is the
+        // convention and is what `a > 0` gives.
+        assert_eq!(Activation::Relu.slope_from_output(0.0), 0.0);
     }
 }
