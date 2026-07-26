@@ -315,6 +315,27 @@ impl Tnn {
     /// why this revalidates rather than assuming a previously-valid cascade
     /// stays valid — inserting is not an additive change.
     pub fn insert(mut self, at: usize, id: impl Into<String>, node: impl Node + 'static) -> Tnn {
+        self.insert_at(at, id, node);
+        self
+    }
+
+    /// Insert in place, returning the stages whose SEQUENCE NUMBER changed.
+    ///
+    /// An insert moves everything after it, and the forward chain re-forms
+    /// around the new order at [`build`](Self::build) — so an insert changes
+    /// both the sequence and the wiring. The returned list is what an operator
+    /// needs to see: `#3` before an insert and `#3` after are different stages,
+    /// and anything keyed on position now refers to something else.
+    ///
+    /// This is precisely why supervision keys on the ID rather than the
+    /// position — otherwise one insert would silently reattribute every
+    /// failure downstream of it.
+    pub fn insert_at(
+        &mut self,
+        at: usize,
+        id: impl Into<String>,
+        node: impl Node + 'static,
+    ) -> Vec<String> {
         let at = at.min(self.ids.len());
         let node = Box::new(node);
         let id = id.into();
@@ -322,7 +343,19 @@ impl Tnn {
         self.names.insert(at, id.clone());
         self.ids.insert(at, id);
         self.nodes.insert(at, node);
-        self
+        // Everything AFTER the new stage shifted; the new one has no previous
+        // number to have changed from.
+        self.ids[at + 1..].to_vec()
+    }
+
+    /// `(id, sequence number)` in order — the positions everything is measured
+    /// against, and the thing an insert rewrites.
+    pub fn sequence(&self) -> Vec<(&str, usize)> {
+        self.ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect()
     }
 
     /// Place a stage directly after another, by reference.
@@ -363,14 +396,23 @@ impl Tnn {
     /// error: a caller reconciling toward a desired shape should be able to say
     /// "not this one" without checking first.
     pub fn remove(&mut self, r: Ref<'_>) -> bool {
-        let Some(at) = self.resolve(r) else {
-            return false;
-        };
+        self.remove_reporting(r).is_some()
+    }
+
+    /// Remove, returning the stages whose sequence number changed — the mirror
+    /// of [`insert_at`](Self::insert_at). Everything after the gap shifts UP,
+    /// so a removal renumbers just as an insert does.
+    ///
+    /// `None` when the stage was not there. That is not an error: a caller
+    /// reconciling toward a desired shape should be able to say "not this one"
+    /// without checking first.
+    pub fn remove_reporting(&mut self, r: Ref<'_>) -> Option<Vec<String>> {
+        let at = self.resolve(r)?;
         self.ids.remove(at);
         self.names.remove(at);
         self.ports.remove(at);
         self.nodes.remove(at);
-        true
+        Some(self.ids[at..].to_vec())
     }
 
     /// Types some stage consumes that NOTHING in the cascade emits.
@@ -717,6 +759,79 @@ mod tests {
         assert!(t.remove(Ref::Id("n3")));
         assert_eq!(t.ids(), ["n1"]);
         assert!(!t.remove(Ref::Name("middle")), "already gone");
+    }
+
+    /// An insert changes the SEQUENCE, and the sequence is what the wiring is
+    /// measured against — so an insert into a TYPED chain does not splice
+    /// silently. `b` still wants `a`'s Type, and there is now a stage between
+    /// them.
+    ///
+    /// This is the difference between a structural band (re-formed from the
+    /// order, so nothing can break) and a DECLARED one (derived from Types, so
+    /// an insert can separate two stages that still refer to each other).
+    /// The kernel has the second, which is why `build` revalidates.
+    #[test]
+    fn an_insert_renumbers_and_a_typed_chain_must_be_rewired() {
+        let mut t = Tnn::new()
+            .push("a", Stage::new(&["in"], "x"))
+            .push("b", Stage::new(&["x"], "y"))
+            .push("c", Stage::new(&["y"], "z"));
+        assert_eq!(t.sequence(), vec![("a", 0), ("b", 1), ("c", 2)]);
+
+        let moved = t.insert_at(1, "mid", Stage::new(&["x"], "m"));
+        assert_eq!(moved, vec!["b", "c"], "both shifted down one");
+        assert_eq!(t.sequence(), vec![("a", 0), ("mid", 1), ("b", 2), ("c", 3)]);
+
+        // `#1` meant `b` before and means `mid` after — which is exactly why
+        // supervision keys on the ID rather than the position.
+        match t.build() {
+            Err(TnnError::OutOfBand {
+                consumer,
+                producer,
+                distance,
+                ty,
+                ..
+            }) => {
+                assert_eq!((consumer.as_str(), producer.as_str()), ("b", "a"));
+                assert_eq!((distance, ty.as_str()), (2, "x"));
+            }
+            other => panic!("an unrewired insert must be refused, got {other:?}"),
+        }
+
+        // Rewire `b` onto the new stage's output and the chain is whole again.
+        let fixed = Tnn::new()
+            .push("a", Stage::new(&["in"], "x"))
+            .push("mid", Stage::new(&["x"], "m"))
+            .push("b", Stage::new(&["m"], "y"))
+            .push("c", Stage::new(&["y"], "z"));
+        let g = fixed.build().expect("builds once b consumes the new Type");
+        assert_eq!(
+            g.edges_by_id(),
+            vec![
+                ("a".to_string(), "mid".to_string()),
+                ("mid".into(), "b".into()),
+                ("b".into(), "c".into()),
+            ],
+            "the chain follows the new order"
+        );
+    }
+
+    /// Removal is the mirror: everything after the gap shifts UP.
+    #[test]
+    fn a_removal_renumbers_everything_after_the_gap() {
+        let mut t = Tnn::new()
+            .push("a", Stage::new(&["in"], "x"))
+            .push("b", Stage::new(&["x"], "y"))
+            .push("c", Stage::new(&["y", "x"], "z"));
+        assert_eq!(
+            t.remove_reporting(Ref::Id("b")),
+            Some(vec!["c".to_string()]),
+            "c moved up"
+        );
+        assert_eq!(t.sequence(), vec![("a", 0), ("c", 1)]);
+        // Absent is not an error — a caller reconciling toward a shape should
+        // not have to check first.
+        assert_eq!(t.remove_reporting(Ref::Id("gone")), None);
     }
 
     #[test]
