@@ -207,20 +207,44 @@ impl Graph {
     /// starve it of the external feed. Outputs then flow downstream along the
     /// edges. Deterministic: topological order + FIFO queues, no clock, no
     /// concurrency.
+    ///
+    /// Inputs **stream**: each one travels from the first node to the last, and
+    /// everything it causes settles, before the next one is seeded. See
+    /// [`stream`](Self::stream) for why that ordering is the one that matters —
+    /// and note it changes nothing for a round holding a single Event, which is
+    /// what the frontier normally releases.
     pub fn run(&mut self, inputs: Vec<Event>) -> Vec<Event> {
+        let mut log = Vec::new();
+        for ev in inputs {
+            self.stream(ev, &mut log);
+        }
+        log
+    }
+
+    /// Push ONE Event and everything it causes all the way through the graph,
+    /// before the next Event starts.
+    ///
+    /// The alternative — drain every Event through node 1, then every Event
+    /// through node 2 — is a batched sweep, and it reorders effects ACROSS
+    /// Events: at a node where two branches meet, it arrives as `p1, p2, q1,
+    /// q2`, both of one branch's outputs before either of the other's. Anything
+    /// pairing the branches up then pairs Event 1's main path with Event 2's
+    /// skip path, silently. Streaming keeps one Event's effects together, which
+    /// is the ordering a reader assumes.
+    ///
+    /// For a round holding ONE Event — the common case, since the frontier
+    /// releases one timestamp tier at a time — the two are identical.
+    fn stream(&mut self, input: Event, log: &mut Vec<Event>) {
         let n = self.nodes.len();
         let mut queues: Vec<VecDeque<Event>> = vec![VecDeque::new(); n];
 
         // Seed: an external Event enters at every node that accepts its Type.
-        for ev in inputs {
-            for ((queue, ports), health) in queues.iter_mut().zip(&self.ports).zip(&self.health) {
-                if health.attached() && ports.accepts(&ev.measurement) {
-                    queue.push_back(ev.clone());
-                }
+        for ((queue, ports), health) in queues.iter_mut().zip(&self.ports).zip(&self.health) {
+            if health.attached() && ports.accepts(&input.measurement) {
+                queue.push_back(input.clone());
             }
         }
 
-        let mut log = Vec::new();
         let order = self.order.clone();
         for i in order {
             // A detached node takes no further part: nothing is delivered to it
@@ -310,7 +334,6 @@ impl Graph {
                 }
             }
         }
-        log
     }
 
     /// The collar's counters, per node id — deterministic event counts.
@@ -806,5 +829,191 @@ mod tests {
             .build()
             .unwrap_err();
         assert_eq!(err, BuildError::DuplicateNode("a".into()));
+    }
+}
+
+#[cfg(test)]
+mod streaming {
+    use super::*;
+    use crate::event::Event;
+    use crate::node::Ports;
+
+    struct Relay {
+        out: String,
+    }
+    impl Node for Relay {
+        fn ports(&self) -> Ports {
+            Ports::new(&["in"], &[&self.out])
+        }
+        fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+            out.push(Event::new(&self.out, ev.ts));
+        }
+    }
+    struct Pass {
+        input: String,
+        out: String,
+    }
+    impl Node for Pass {
+        fn ports(&self) -> Ports {
+            Ports::new(&[&self.input], &[&self.out])
+        }
+        fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+            out.push(Event::new(&self.out, ev.ts));
+        }
+    }
+    fn trace(log: &[Event]) -> Vec<String> {
+        log.iter()
+            .map(|e| format!("{}{}", e.measurement, e.ts))
+            .collect()
+    }
+
+    /// An Event reaches the last node before the next Event starts. A batched
+    /// sweep would give `x1,x2,x3, y1,y2,y3, z1,z2,z3`.
+    #[test]
+    fn an_event_reaches_the_last_node_before_the_next_event_starts() {
+        let mut g = GraphBuilder::new()
+            .node("a", Relay { out: "x".into() })
+            .node(
+                "b",
+                Pass {
+                    input: "x".into(),
+                    out: "y".into(),
+                },
+            )
+            .node(
+                "c",
+                Pass {
+                    input: "y".into(),
+                    out: "z".into(),
+                },
+            )
+            .edge("a", "b")
+            .edge("b", "c")
+            .build()
+            .expect("builds");
+
+        let log = g.run(vec![
+            Event::new("in", 1),
+            Event::new("in", 2),
+            Event::new("in", 3),
+        ]);
+        assert_eq!(
+            trace(&log),
+            ["x1", "y1", "z1", "x2", "y2", "z2", "x3", "y3", "z3"],
+            "each Event completes its journey before the next begins"
+        );
+    }
+
+    /// The reason it matters. A batched sweep delivers `p1,p2,q1,q2` to a join
+    /// — both of one branch's outputs before either of the other's — so
+    /// anything pairing the branches pairs Event 1's main path with Event 2's
+    /// skip path. This is the ordering a network with a skip connection would
+    /// get wrong, silently, and only when more than one Event shares a round.
+    #[test]
+    fn a_join_sees_both_branches_of_one_event_before_the_next() {
+        struct Join {
+            seen: Vec<String>,
+        }
+        impl Node for Join {
+            fn ports(&self) -> Ports {
+                Ports::new(&["p", "q"], &["seen"])
+            }
+            fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+                self.seen.push(format!("{}{}", ev.measurement, ev.ts));
+                let mut e = Event::new("seen", ev.ts);
+                e.tags.insert("order".into(), self.seen.join(","));
+                out.push(e);
+            }
+        }
+
+        let mut g = GraphBuilder::new()
+            .node("a", Relay { out: "x".into() })
+            .node(
+                "p",
+                Pass {
+                    input: "x".into(),
+                    out: "p".into(),
+                },
+            )
+            .node(
+                "q",
+                Pass {
+                    input: "x".into(),
+                    out: "q".into(),
+                },
+            )
+            .node("j", Join { seen: vec![] })
+            .edge("a", "p")
+            .edge("a", "q")
+            .edge("p", "j")
+            .edge("q", "j")
+            .build()
+            .expect("builds");
+
+        let log = g.run(vec![Event::new("in", 1), Event::new("in", 2)]);
+        assert_eq!(
+            log.last()
+                .expect("emitted")
+                .tags
+                .get("order")
+                .map(String::as_str),
+            Some("p1,q1,p2,q2"),
+            "not p1,p2,q1,q2 — one Event's branches stay together"
+        );
+    }
+
+    /// The common case — the frontier releases one timestamp tier at a time —
+    /// is identical either way. Locked in, so this cannot be read as having
+    /// changed normal running.
+    #[test]
+    fn one_event_behaves_exactly_as_before() {
+        let mut g = GraphBuilder::new()
+            .node("a", Relay { out: "x".into() })
+            .node(
+                "b",
+                Pass {
+                    input: "x".into(),
+                    out: "y".into(),
+                },
+            )
+            .edge("a", "b")
+            .build()
+            .expect("builds");
+        assert_eq!(trace(&g.run(vec![Event::new("in", 9)])), ["x9", "y9"]);
+    }
+
+    /// Streaming must not hand a node a fresh world per Event: its own state
+    /// and the kernel's counters carry across.
+    #[test]
+    fn state_and_counters_carry_across_streamed_events() {
+        struct Counting {
+            n: u64,
+        }
+        impl Node for Counting {
+            fn ports(&self) -> Ports {
+                Ports::new(&["in"], &["count"])
+            }
+            fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+                self.n += 1;
+                let mut e = Event::new("count", ev.ts);
+                e.tags.insert("n".into(), self.n.to_string());
+                out.push(e);
+            }
+        }
+        let mut g = GraphBuilder::new()
+            .node("c", Counting { n: 0 })
+            .build()
+            .expect("builds");
+        let log = g.run(vec![
+            Event::new("in", 1),
+            Event::new("in", 2),
+            Event::new("in", 3),
+        ]);
+        let ns: Vec<&str> = log
+            .iter()
+            .filter_map(|e| e.tags.get("n").map(String::as_str))
+            .collect();
+        assert_eq!(ns, ["1", "2", "3"], "one node, one running state");
+        assert_eq!(g.stats()[0].1.events_in, 3);
     }
 }
