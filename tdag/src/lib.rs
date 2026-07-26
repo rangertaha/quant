@@ -13,6 +13,7 @@ pub mod event;
 pub mod frontier;
 pub mod graph;
 pub mod mutate;
+pub mod nn;
 pub mod node;
 pub mod pattern;
 pub mod plugin;
