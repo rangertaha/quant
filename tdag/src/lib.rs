@@ -23,6 +23,7 @@ pub mod signal;
 pub mod spec;
 pub mod supervision;
 pub mod synth;
+pub mod tnn;
 
 /// Counters and spans the kernel emits about ITSELF.
 ///

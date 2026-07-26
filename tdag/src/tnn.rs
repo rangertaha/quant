@@ -1,0 +1,550 @@
+//! **TNN** — an ordered cascade with bounded feedback.
+//!
+//! ```text
+//!   forward    a ──▶ b ──▶ c ──▶ d ──▶ e        i → i+1
+//!   back one   a ◀── b ◀── c ◀── d ◀── e        i ← i+1
+//!   back two   a ◀──── c   b ◀──── d   c ◀──── e   i ← i+2
+//! ```
+//!
+//! Every stage feeds **forward one** and hears **back two**. Nothing reaches
+//! further, and that bound is the whole point.
+//!
+//! ## Why the bound matters
+//!
+//! | | connections |
+//! |---|---|
+//! | complete graph | `n(n-1)` — quadratic |
+//! | TNN | `3n - 4` — linear |
+//! | edges the builder sorts | `n - 1` |
+//!
+//! At twenty stages a complete graph is 380 connections and unreadable; a TNN is
+//! 56, and **any stage's neighbourhood is still five things** — two behind, one
+//! ahead, two behind me — whatever `n` is. The local view stays constant as the
+//! system grows, which is what makes a large one comprehensible.
+//!
+//! ## It is cyclic, and that is fine
+//!
+//! A TNN is strongly connected: forward along the chain, back along the
+//! feedback. It is not a DAG. The kernel makes it tractable by unrolling it in
+//! **time** — acyclic within a round, cyclic across rounds:
+//!
+//! ```text
+//!   round n     a ──▶ b ──▶ c ──▶ d      a DAG: sorts, runs, terminates
+//!                            │
+//!                            ▼ feedback crosses the round boundary
+//!   round n+1   a ──▶ b ──▶ c ──▶ d
+//! ```
+//!
+//! So a back-connection is not an edge — it is an Event delivered to a later
+//! round. That has a physical justification rather than being a modelling
+//! convenience: you send an order, the venue acts, the fill arrives later. A
+//! zero-delay cycle would model something that cannot happen.
+//!
+//! The cost is that **feedback is always at least one round stale**, which is
+//! why a stage sized against "held plus in-flight" is doing real work: held is
+//! behind.
+//!
+//! ## The band is checked, not conventional
+//!
+//! [`Tnn::build`] REFUSES a stage that declares an interest in a Type emitted
+//! more than [`BAND`] stages downstream. A rule nobody enforces is a rule that
+//! lapses — the one hole ever found in the reserved-Type rule was a factory that
+//! simply did not call the check. Reaching further is also exactly what turns
+//! `3n` into `n²`, so the bound is what keeps the shape linear.
+//!
+//! When a stage genuinely needs something from further back, the fix is a **new
+//! Type carrying that summary forward**, not a longer reach backward.
+
+use crate::graph::{Graph, GraphBuilder};
+use crate::node::{Node, Ports};
+
+/// How many stages back a stage may hear from.
+pub const BAND: usize = 2;
+
+/// Why a cascade is not a valid TNN.
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum TnnError {
+    #[error("TNN.EMPTY: a cascade needs at least one stage")]
+    Empty,
+    #[error("TNN.DUPLICATE_STAGE: '{0}' is declared more than once")]
+    DuplicateStage(String),
+    #[error(
+        "TNN.OUT_OF_BAND: stage '{consumer}' (position {consumer_at}) wants '{ty}', \
+         emitted by '{producer}' at position {producer_at} — {distance} stages away, \
+         past the band of {BAND}. Carry a summary FORWARD instead of reaching back."
+    )]
+    OutOfBand {
+        consumer: String,
+        consumer_at: usize,
+        producer: String,
+        producer_at: usize,
+        ty: String,
+        distance: usize,
+    },
+    #[error(transparent)]
+    Build(#[from] crate::graph::BuildError),
+}
+
+/// How one stage is connected to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// `i → i+1`. A real edge: the builder holds it and sorts it.
+    Forward,
+    /// `i ← i+1` or `i ← i+2`. Not an edge — an Event delivered to a later
+    /// round, by re-entry or by declared interest.
+    Feedback,
+}
+
+/// One connection in the cascade, for reporting. The graph only ever holds the
+/// forward ones, so this is the only place the whole shape is visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub from: String,
+    pub to: String,
+    pub ty: String,
+    pub link: Link,
+}
+
+/// An ordered cascade. Position in the vector IS the stage order.
+pub struct Tnn {
+    ids: Vec<String>,
+    ports: Vec<Ports>,
+    nodes: Vec<Box<dyn Node>>,
+}
+
+impl Default for Tnn {
+    fn default() -> Self {
+        Tnn::new()
+    }
+}
+
+impl Tnn {
+    pub fn new() -> Tnn {
+        Tnn {
+            ids: Vec::new(),
+            ports: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
+
+    /// Append a stage. Order matters: it defines the band.
+    pub fn stage(mut self, id: impl Into<String>, node: impl Node + 'static) -> Tnn {
+        let node = Box::new(node);
+        self.ids.push(id.into());
+        self.ports.push(node.ports());
+        self.nodes.push(node);
+        self
+    }
+
+    /// Every connection implied by the declared Ports, forward and feedback.
+    ///
+    /// Derived from what the stages actually declare rather than from a wiring
+    /// list, so it cannot disagree with what the kernel will do.
+    pub fn connections(&self) -> Vec<Connection> {
+        let mut out = Vec::new();
+        for (to, to_ports) in self.ports.iter().enumerate() {
+            for ty in &to_ports.inputs {
+                for (from, from_ports) in self.ports.iter().enumerate() {
+                    if from == to || !from_ports.emits(ty) {
+                        continue;
+                    }
+                    out.push(Connection {
+                        from: self.ids[from].clone(),
+                        to: self.ids[to].clone(),
+                        ty: ty.clone(),
+                        // Forward means strictly one step down the cascade.
+                        // Everything else — including a longer forward reach —
+                        // cannot be an edge without breaking the band.
+                        link: if from + 1 == to {
+                            Link::Forward
+                        } else {
+                            Link::Feedback
+                        },
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Validate the band and build the forward chain.
+    ///
+    /// Only `i → i+1` becomes an edge. Feedback is left to re-entry and
+    /// delivery-by-interest, which is what keeps the built graph acyclic.
+    pub fn build(self) -> Result<Graph, TnnError> {
+        if self.ids.is_empty() {
+            return Err(TnnError::Empty);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for id in &self.ids {
+            if !seen.insert(id.as_str()) {
+                return Err(TnnError::DuplicateStage(id.clone()));
+            }
+        }
+
+        // The band check. A connection either goes forward one, or reaches back
+        // at most BAND — anything else is refused with both ends named, because
+        // "out of band" without positions is not actionable.
+        for c in self.connections() {
+            let to = self.position(&c.to);
+            let from = self.position(&c.from);
+            let ok = if from < to {
+                to - from == 1 // forward: exactly one step
+            } else {
+                from - to <= BAND // backward: within the band
+            };
+            if !ok {
+                return Err(TnnError::OutOfBand {
+                    consumer: c.to,
+                    consumer_at: to,
+                    producer: c.from,
+                    producer_at: from,
+                    ty: c.ty,
+                    distance: from.abs_diff(to),
+                });
+            }
+        }
+
+        let mut b = GraphBuilder::new();
+        let n = self.ids.len();
+        for (id, node) in self.ids.iter().zip(self.nodes) {
+            b = b.node(id.clone(), node);
+        }
+        for i in 0..n.saturating_sub(1) {
+            b = b.edge(self.ids[i].clone(), self.ids[i + 1].clone());
+        }
+        Ok(b.build()?)
+    }
+
+    /// Insert a stage at `at`, shifting everything after it down.
+    ///
+    /// **Positions are relative, so an insertion can push a connection OUT of
+    /// band.** Two stages that were neighbours are now two apart; two that were
+    /// two apart are now three, and the second case is no longer legal. That is
+    /// why this revalidates rather than assuming a previously-valid cascade
+    /// stays valid — inserting is not an additive change.
+    pub fn insert(mut self, at: usize, id: impl Into<String>, node: impl Node + 'static) -> Tnn {
+        let at = at.min(self.ids.len());
+        let node = Box::new(node);
+        self.ports.insert(at, node.ports());
+        self.ids.insert(at, id.into());
+        self.nodes.insert(at, node);
+        self
+    }
+
+    /// Append to the end. The common case: extending a cascade.
+    pub fn push(self, id: impl Into<String>, node: impl Node + 'static) -> Tnn {
+        let at = self.ids.len();
+        self.insert(at, id, node)
+    }
+
+    /// Remove a stage by id, closing the chain over the gap.
+    ///
+    /// `a → b → c` with `b` removed becomes `a → c`. Positions shift UP, so a
+    /// removal can bring a connection back INTO band that was previously out of
+    /// it — removal is not purely subtractive either.
+    ///
+    /// Returns whether the stage was there. Removing something absent is not an
+    /// error: a caller reconciling toward a desired shape should be able to say
+    /// "not this one" without checking first.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let Some(at) = self.ids.iter().position(|i| i == id) else {
+            return false;
+        };
+        self.ids.remove(at);
+        self.ports.remove(at);
+        self.nodes.remove(at);
+        true
+    }
+
+    /// Types some stage consumes that NOTHING in the cascade emits.
+    ///
+    /// Removing a stage silently starves whoever depended on its output — the
+    /// consumer keeps running and simply never fires again, which is
+    /// indistinguishable from a quiet market. Call this after a removal: an
+    /// orphaned input is a question for the caller, not necessarily an error
+    /// (an external source may supply it).
+    pub fn orphaned_inputs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (i, ports) in self.ports.iter().enumerate() {
+            for ty in &ports.inputs {
+                if !self.ports.iter().any(|p| p.emits(ty)) {
+                    out.push((self.ids[i].clone(), ty.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The stages, in order.
+    pub fn ids(&self) -> &[String] {
+        &self.ids
+    }
+
+    fn position(&self, id: &str) -> usize {
+        self.ids.iter().position(|i| i == id).unwrap_or(usize::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::Event;
+
+    /// Consumes some Types, emits one. Enough to shape a cascade.
+    struct Stage {
+        inputs: Vec<String>,
+        output: String,
+    }
+
+    impl Stage {
+        fn new(inputs: &[&str], output: &str) -> Stage {
+            Stage {
+                inputs: inputs.iter().map(|s| s.to_string()).collect(),
+                output: output.into(),
+            }
+        }
+    }
+
+    impl Node for Stage {
+        fn ports(&self) -> Ports {
+            let refs: Vec<&str> = self.inputs.iter().map(String::as_str).collect();
+            Ports::new(&refs, &[&self.output])
+        }
+        fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
+            out.push(Event::new(&self.output, ev.ts));
+        }
+    }
+
+    /// a → b → c, with b hearing back from c. Builds, and only the forward
+    /// chain becomes edges.
+    #[test]
+    fn a_cascade_with_feedback_builds_as_a_forward_chain() {
+        let t = Tnn::new()
+            .stage("a", Stage::new(&["in"], "x"))
+            .stage("b", Stage::new(&["x", "z"], "y")) // hears back from c
+            .stage("c", Stage::new(&["y"], "z"));
+
+        let conns = t.connections();
+        let forward = conns.iter().filter(|c| c.link == Link::Forward).count();
+        let feedback = conns.iter().filter(|c| c.link == Link::Feedback).count();
+        assert_eq!(forward, 2, "a→b and b→c");
+        assert_eq!(feedback, 1, "c→b is not an edge");
+
+        let g = t.build().expect("builds");
+        assert_eq!(g.len(), 3);
+        assert_eq!(
+            g.edges_by_id().len(),
+            2,
+            "only the forward chain is held: {:?}",
+            g.edges_by_id()
+        );
+    }
+
+    /// Reaching back exactly BAND is allowed — that is the shape's whole point.
+    #[test]
+    fn reaching_back_two_stages_is_within_the_band() {
+        let t = Tnn::new()
+            .stage("a", Stage::new(&["in", "z"], "x")) // hears back from c: 2
+            .stage("b", Stage::new(&["x"], "y"))
+            .stage("c", Stage::new(&["y"], "z"));
+        assert!(t.build().is_ok());
+    }
+
+    /// Reaching back three is REFUSED, and the error names both ends and the
+    /// distance — "out of band" without positions is not actionable.
+    #[test]
+    fn reaching_back_three_stages_is_refused() {
+        let t = Tnn::new()
+            .stage("a", Stage::new(&["in", "w"], "x")) // hears back from d: 3
+            .stage("b", Stage::new(&["x"], "y"))
+            .stage("c", Stage::new(&["y"], "z"))
+            .stage("d", Stage::new(&["z"], "w"));
+
+        match t.build() {
+            Err(TnnError::OutOfBand {
+                consumer,
+                producer,
+                distance,
+                ty,
+                ..
+            }) => {
+                assert_eq!(consumer, "a");
+                assert_eq!(producer, "d");
+                assert_eq!(distance, 3);
+                assert_eq!(ty, "w");
+            }
+            other => panic!("expected OutOfBand, got {other:?}"),
+        }
+    }
+
+    /// A long FORWARD reach is refused too. It would have to become an edge
+    /// that skips a stage, and the band bounds both directions.
+    #[test]
+    fn skipping_forward_is_refused() {
+        let t = Tnn::new()
+            .stage("a", Stage::new(&["in"], "x"))
+            .stage("b", Stage::new(&["x"], "y"))
+            .stage("c", Stage::new(&["x"], "z")); // reaches forward-2 from a
+        assert!(matches!(t.build(), Err(TnnError::OutOfBand { .. })));
+    }
+
+    /// The connection count is `3n - 4` for a fully-banded cascade — linear,
+    /// which is the property that makes a large one comprehensible.
+    #[test]
+    fn a_fully_banded_cascade_is_linear_in_connections() {
+        // a→b→c→d, each hearing back one and two.
+        let t = Tnn::new()
+            .stage("a", Stage::new(&["in", "y", "z"], "x"))
+            .stage("b", Stage::new(&["x", "z", "w"], "y"))
+            .stage("c", Stage::new(&["y", "w"], "z"))
+            .stage("d", Stage::new(&["z"], "w"));
+
+        let conns = t.connections();
+        assert_eq!(conns.len(), 3 * 4 - 4, "3n-4 for n=4");
+        assert_eq!(
+            conns.iter().filter(|c| c.link == Link::Forward).count(),
+            3,
+            "n-1 edges"
+        );
+        t.build().expect("a fully-banded cascade is valid");
+    }
+
+    /// Nodes join in the ORDER THEY ARE ADDED, and that order is the cascade.
+    #[test]
+    fn stages_take_their_position_from_the_order_they_are_added() {
+        let t = Tnn::new()
+            .push("a", Stage::new(&["in"], "x"))
+            .push("b", Stage::new(&["x"], "y"))
+            .push("c", Stage::new(&["y"], "z"));
+        assert_eq!(t.ids(), ["a", "b", "c"]);
+        let g = t.build().expect("builds");
+        assert_eq!(
+            g.edges_by_id(),
+            vec![("a".to_string(), "b".to_string()), ("b".into(), "c".into())],
+            "the chain follows insertion order"
+        );
+    }
+
+    /// Removing a middle stage closes the chain over the gap: a → b → c with b
+    /// gone is a → c, not two fragments.
+    #[test]
+    fn removing_a_stage_closes_the_chain() {
+        let mut t = Tnn::new()
+            .push("a", Stage::new(&["in"], "x"))
+            .push("b", Stage::new(&["x"], "y"))
+            .push("c", Stage::new(&["y", "x"], "z")); // c can also take x
+        assert!(t.remove("b"));
+        assert_eq!(t.ids(), ["a", "c"]);
+        // Removing something absent is not an error — a caller reconciling
+        // toward a shape should not have to check first.
+        assert!(!t.remove("nope"));
+
+        let g = t.build().expect("still valid");
+        assert_eq!(
+            g.edges_by_id(),
+            vec![("a".to_string(), "c".to_string())],
+            "the gap closed"
+        );
+    }
+
+    /// POSITIONS ARE RELATIVE, so inserting is not an additive change: two
+    /// stages that were within band can be pushed out of it by a stage added
+    /// between them.
+    #[test]
+    fn inserting_can_push_a_connection_out_of_band() {
+        // a hears back from c — exactly 2, legal.
+        let t = Tnn::new()
+            .push("a", Stage::new(&["in", "z"], "x"))
+            .push("b", Stage::new(&["x"], "y"))
+            .push("c", Stage::new(&["y"], "z"));
+        assert!(Tnn::new()
+            .push("a", Stage::new(&["in", "z"], "x"))
+            .push("b", Stage::new(&["x"], "y"))
+            .push("c", Stage::new(&["y"], "z"))
+            .build()
+            .is_ok());
+
+        // Insert between a and b: a↔c is now 3 apart.
+        let widened = t.insert(1, "mid", Stage::new(&["x"], "m"));
+        assert_eq!(widened.ids(), ["a", "mid", "b", "c"]);
+        assert!(
+            matches!(
+                widened.build(),
+                Err(TnnError::OutOfBand { distance: 3, .. })
+            ),
+            "the insertion pushed a→c past the band"
+        );
+    }
+
+    /// And removal is not purely subtractive: taking a stage out can bring a
+    /// connection back INTO band.
+    #[test]
+    fn removing_can_bring_a_connection_into_band() {
+        // a hears back from d — 3 apart, refused.
+        let far = Tnn::new()
+            .push("a", Stage::new(&["in", "w"], "x"))
+            .push("b", Stage::new(&["x"], "y"))
+            .push("c", Stage::new(&["y"], "z"))
+            .push("d", Stage::new(&["z"], "w"));
+        assert!(matches!(
+            far.build(),
+            Err(TnnError::OutOfBand { distance: 3, .. })
+        ));
+
+        // Drop the middle stage and rewire d onto b's output: a↔d is now 2.
+        let mut near = Tnn::new()
+            .push("a", Stage::new(&["in", "w"], "x"))
+            .push("b", Stage::new(&["x"], "y"))
+            .push("c", Stage::new(&["y"], "z"))
+            .push("d", Stage::new(&["y"], "w"));
+        assert!(near.remove("c"));
+        assert_eq!(near.ids(), ["a", "b", "d"]);
+        assert!(near.build().is_ok(), "a→d is now within band");
+    }
+
+    /// Removing a producer STARVES its consumers — they keep running and simply
+    /// never fire again, which looks exactly like a quiet market. Reported so a
+    /// caller can decide, rather than refused: an external source may supply it.
+    #[test]
+    fn removing_a_producer_reports_the_inputs_it_orphaned() {
+        let mut t = Tnn::new()
+            .push("a", Stage::new(&["in"], "x"))
+            .push("b", Stage::new(&["x"], "y"))
+            .push("c", Stage::new(&["y"], "z"));
+        assert!(t.remove("b"));
+
+        let orphans = t.orphaned_inputs();
+        assert!(
+            orphans.contains(&("c".to_string(), "y".to_string())),
+            "c still wants `y`, which nothing emits now: {orphans:?}"
+        );
+        // `in` is orphaned too — it comes from outside the cascade, which is
+        // exactly why this reports rather than refuses.
+        assert!(orphans.contains(&("a".to_string(), "in".to_string())));
+    }
+
+    #[test]
+    fn an_empty_or_duplicated_cascade_is_refused() {
+        assert_eq!(Tnn::new().build().err(), Some(TnnError::Empty));
+        let dup = Tnn::new()
+            .stage("a", Stage::new(&["in"], "x"))
+            .stage("a", Stage::new(&["x"], "y"));
+        assert_eq!(
+            dup.build().err(),
+            Some(TnnError::DuplicateStage("a".into()))
+        );
+    }
+
+    /// One stage is a valid cascade: it emits, nothing consumes. Same as a
+    /// source alone in a graph.
+    #[test]
+    fn a_single_stage_is_a_valid_cascade() {
+        let g = Tnn::new()
+            .stage("only", Stage::new(&["in"], "out"))
+            .build()
+            .expect("builds");
+        assert_eq!(g.len(), 1);
+        assert!(g.edges_by_id().is_empty());
+    }
+}
