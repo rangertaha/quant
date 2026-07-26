@@ -6,7 +6,8 @@
 //!   back two   a ◀──── c   b ◀──── d   c ◀──── e   i ← i+2
 //! ```
 //!
-//! Every stage feeds **forward one** and hears **back two**. Nothing reaches
+//! Every stage feeds **forward one** and hears **back at most [`DEFAULT_BAND`]**
+//! — or whatever [`Tnn::with_band`] sets for that cascade. Nothing reaches
 //! further, and that bound is the whole point.
 //!
 //! ## Why the bound matters
@@ -14,13 +15,16 @@
 //! | | connections |
 //! |---|---|
 //! | complete graph | `n(n-1)` — quadratic |
-//! | TNN | `3n - 4` — linear |
+//! | TNN at band B | `(B+1)n - (1 + B(B+1)/2)` — linear |
 //! | edges the builder sorts | `n - 1` |
 //!
-//! At twenty stages a complete graph is 380 connections and unreadable; a TNN is
-//! 56, and **any stage's neighbourhood is still five things** — two behind, one
-//! ahead, two behind me — whatever `n` is. The local view stays constant as the
-//! system grows, which is what makes a large one comprehensible.
+//! At twenty stages a complete graph is 380 connections and unreadable; a TNN at
+//! band 2 is 56, and **any stage's neighbourhood is still five things** — one
+//! ahead, two behind, two hearing it — whatever `n` is. The local view stays
+//! constant as the system grows, which is what makes a large one comprehensible.
+//!
+//! Widening the band does not break that: it stays linear at every band (see
+//! [`connections_at`]). What it costs is the local view, `2B` neighbours.
 //!
 //! ## It is cyclic, and that is fine
 //!
@@ -40,21 +44,31 @@
 //! convenience: you send an order, the venue acts, the fill arrives later. A
 //! zero-delay cycle would model something that cannot happen.
 //!
-//! The cost is that **feedback is always at least one round stale**, which is
-//! why a stage sized against "held plus in-flight" is doing real work: held is
-//! behind.
+//! ## Two things to build, two things to run
+//!
+//! [`Tnn::build`] gives the forward chain — **one round**, acyclic, feedback
+//! dropped. [`Tnn::walk`] gives a [`Walk`]: the same chain plus the routing that
+//! carries backward values across the round boundary. A `Graph` alone runs a
+//! cascade with its feedback silently discarded, which is why the two are named
+//! differently rather than one being a convenience over the other.
+//!
+//! The cost of the unrolling is that **feedback is always exactly one round
+//! stale** — see [`Delivery::age`]. Not `k` rounds for a back-`k` connection:
+//! a round is a full sweep, so every backward value crosses exactly one
+//! boundary regardless of how far it reaches. A stage sized against "held plus
+//! in-flight" is therefore doing real work, because held is one round behind.
 //!
 //! ## The band is checked, not conventional
 //!
 //! [`Tnn::build`] REFUSES a stage that declares an interest in a Type emitted
-//! more than [`BAND`] stages downstream. A rule nobody enforces is a rule that
-//! lapses — the one hole ever found in the reserved-Type rule was a factory that
-//! simply did not call the check. Reaching further is also exactly what turns
-//! `3n` into `n²`, so the bound is what keeps the shape linear.
+//! more than the cascade's band downstream. A rule nobody enforces is a rule
+//! that lapses — the one hole ever found in the reserved-Type rule was a factory
+//! that simply did not call the check.
 //!
 //! When a stage genuinely needs something from further back, the fix is a **new
 //! Type carrying that summary forward**, not a longer reach backward.
 
+use crate::event::Event;
 use crate::graph::{Graph, GraphBuilder};
 use crate::node::{Node, Ports};
 
@@ -69,9 +83,12 @@ pub const DEFAULT_BAND: usize = 2;
 ///
 /// **Linear at every band.** Widening B changes the constant, not the growth —
 /// only a complete graph is quadratic at `n(n-1)`. So the argument for a small
-/// band is not the total; it is the LOCAL view (`2B` neighbours, the number a
-/// person holds in their head) and STALENESS: a back-`k` connection carries
-/// information from `k` rounds ago, so a wide band means acting on older news.
+/// band is not the total; it is the LOCAL view — `2B` neighbours, the number a
+/// person can hold in their head.
+///
+/// It is NOT staleness. Every backward value is exactly one round old whatever
+/// the distance ([`Delivery::age`]); what a longer reach buys is derivation
+/// depth, not older news.
 pub fn connections_at(n: usize, band: usize) -> usize {
     if n < 2 {
         return 0;
@@ -114,6 +131,27 @@ pub enum TnnError {
         /// the limit that was actually applied, or it sends the reader to the
         /// wrong place to change it.
         band: usize,
+    },
+    #[error(
+        "TNN.BOTH_DIRECTIONS: Type '{ty}' flows forward to '{forward_to}' AND back to \
+         '{feedback_to}'. Carrying it back re-enters it as an input, so '{forward_to}' \
+         would receive it again a round stale and could not tell it from a fresh \
+         value. Give the backward value its own Type."
+    )]
+    BothDirections {
+        ty: String,
+        forward_to: String,
+        feedback_to: String,
+    },
+    #[error(
+        "TNN.TWO_PRODUCERS: feedback Type '{ty}' is emitted by both '{first}' and \
+         '{second}' — an arriving value cannot be attributed to the stage that made \
+         it. Give each producer its own Type."
+    )]
+    TwoProducers {
+        ty: String,
+        first: String,
+        second: String,
     },
     #[error(transparent)]
     Build(#[from] crate::graph::BuildError),
@@ -279,11 +317,12 @@ impl Tnn {
         out
     }
 
-    /// Validate the band and build the forward chain.
+    /// Every rule a cascade must satisfy before it can be built OR walked.
     ///
-    /// Only `i → i+1` becomes an edge. Feedback is left to re-entry and
-    /// delivery-by-interest, which is what keeps the built graph acyclic.
-    pub fn build(self) -> Result<Graph, TnnError> {
+    /// Shared rather than duplicated in both, because a rule enforced in one
+    /// path and not the other is worse than no rule: it makes the SAME cascade
+    /// legal or illegal depending on which entry point the caller reached for.
+    fn validate(&self) -> Result<(), TnnError> {
         if self.ids.is_empty() {
             return Err(TnnError::Empty);
         }
@@ -340,6 +379,20 @@ impl Tnn {
             }
         }
 
+        Ok(())
+    }
+
+    /// Build the forward chain — **one round of the cascade**.
+    ///
+    /// Only `i → i+1` becomes an edge, so the result is acyclic and
+    /// `GraphBuilder` accepts it. The backward connections are real but they
+    /// are not edges: nothing here carries them. A `Graph` on its own runs the
+    /// cascade with its feedback silently dropped, which is a legitimate thing
+    /// to want (a single sweep, a test of the forward path) and a trap if you
+    /// expected feedback. Use [`walk`](Self::walk) when you want the cascade
+    /// running, not one sweep of it.
+    pub fn build(self) -> Result<Graph, TnnError> {
+        self.validate()?;
         let mut b = GraphBuilder::new();
         let n = self.ids.len();
         for (id, node) in self.ids.iter().zip(self.nodes) {
@@ -486,36 +539,270 @@ impl Tnn {
     fn position(&self, id: &str) -> usize {
         self.ids.iter().position(|i| i == id).unwrap_or(usize::MAX)
     }
+
+    /// The backward connections, as the routing table a [`Walk`] carries across
+    /// the round boundary.
+    ///
+    /// Two extra rules apply here that do NOT apply to [`build`](Self::build),
+    /// because they are created by re-entry rather than by the shape:
+    ///
+    /// - A Type may not flow **both** ways. Carrying it back means re-entering
+    ///   it as an input, and an input reaches every stage that declares it — so
+    ///   a Type that is also consumed forward would arrive at its forward
+    ///   consumer a second time, one round stale, indistinguishable from a
+    ///   fresh value.
+    /// - A feedback Type may have only **one** producer. With two, an arriving
+    ///   value cannot be attributed to the stage that made it, and the trace
+    ///   would name a producer that may not be the one responsible.
+    ///
+    /// Both are refused rather than resolved, because either resolution is a
+    /// guess about which stage the operator meant.
+    fn feedback_table(&self) -> Result<Vec<Hop>, TnnError> {
+        let conns = self.connections();
+        let mut hops: Vec<Hop> = Vec::new();
+        for c in conns.iter().filter(|c| c.link == Link::Feedback) {
+            if let Some(fwd) = conns
+                .iter()
+                .find(|o| o.link == Link::Forward && o.ty == c.ty)
+            {
+                return Err(TnnError::BothDirections {
+                    ty: c.ty.clone(),
+                    forward_to: fwd.to.clone(),
+                    feedback_to: c.to.clone(),
+                });
+            }
+            if let Some(other) = hops.iter().find(|h| h.ty == c.ty && h.from != c.from) {
+                return Err(TnnError::TwoProducers {
+                    ty: c.ty.clone(),
+                    first: other.from.clone(),
+                    second: c.from.clone(),
+                });
+            }
+            hops.push(Hop {
+                ty: c.ty.clone(),
+                distance: self.position(&c.from) - self.position(&c.to),
+                from: c.from.clone(),
+                to: c.to.clone(),
+            });
+        }
+        Ok(hops)
+    }
+
+    /// Turn the cascade into something that **runs**: the forward chain plus
+    /// the feedback routing the chain cannot express.
+    pub fn walk(self) -> Result<Walk, TnnError> {
+        self.validate()?;
+        let hops = self.feedback_table()?;
+        Ok(Walk {
+            graph: self.build()?,
+            hops,
+            round: 0,
+            pending: Vec::new(),
+        })
+    }
+}
+
+/// One backward connection: a Type, and how far back it reaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hop {
+    pub ty: String,
+    /// The stage that produces it.
+    pub from: String,
+    /// The stage that hears it, one round later.
+    pub to: String,
+    /// How many stages back — between 1 and the cascade's band.
+    pub distance: usize,
+}
+
+/// One feedback value crossing a round boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    pub ty: String,
+    pub from: String,
+    pub to: String,
+    pub distance: usize,
+    /// The round the value was produced in.
+    pub produced_in: u64,
+    /// The round it is consumed in. Always `produced_in + 1`.
+    pub delivered_in: u64,
+}
+
+impl Delivery {
+    /// How stale the value is, in rounds. **Always 1, whatever the distance.**
+    ///
+    /// This is the property most easily got wrong when reasoning about the
+    /// band. A back-3 connection is not three rounds behind a back-1 one: both
+    /// cross exactly one boundary. What the longer reach buys is DERIVATION —
+    /// the value passed through three stages of work instead of one — and what
+    /// it costs is the wider local view every stage in band must reconcile.
+    pub fn age(&self) -> u64 {
+        self.delivered_in - self.produced_in
+    }
+}
+
+/// What one round did.
+#[derive(Debug, Clone)]
+pub struct Round {
+    pub round: u64,
+    /// Every Event emitted this round, in execution order.
+    pub log: Vec<Event>,
+    /// Feedback that entered this round, produced in the one before it. Empty
+    /// on the first round — there was no round before it to hear from.
+    pub delivered: Vec<Delivery>,
+    /// Feedback produced this round, leaving for the next.
+    pub queued: Vec<Delivery>,
+}
+
+/// A cascade, running.
+///
+/// The forward chain is a `Graph` and runs as one topological sweep per round.
+/// Feedback cannot ride that sweep: by the time stage `i+k` produces, stage `i`
+/// has already run. `Walk` is the thing that holds those values at the round
+/// boundary and re-enters them at the start of the next one — which is what
+/// makes a shape with cycles executable by a kernel that only accepts DAGs.
+///
+/// It drives [`Graph::run`] directly and does not touch timestamps: a re-entered
+/// Event keeps the `ts` it was emitted with. Ordering across lanes belongs to
+/// `FrontierMerge` on the [`Runtime`](crate::runtime::Runtime) path, not here —
+/// `Walk` is the round structure, deterministic and clock-free.
+pub struct Walk {
+    graph: Graph,
+    hops: Vec<Hop>,
+    round: u64,
+    /// Produced last round, not yet delivered: the Event and the round it came
+    /// from. This vector IS the round boundary — a value in it is, by
+    /// construction, invisible to the round that produced it.
+    pending: Vec<(Event, u64)>,
+}
+
+impl std::fmt::Debug for Walk {
+    /// The round position and the backward routing — not the graph. What you
+    /// want when a walk surprises you is where it is and what it carries.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Walk")
+            .field("round", &self.round)
+            .field("stages", &self.graph.len())
+            .field("pending", &self.pending.len())
+            .field("hops", &self.hops)
+            .finish()
+    }
+}
+
+impl Walk {
+    /// Run one round: everything queued from last round, plus `inputs`, swept
+    /// through the forward chain once.
+    ///
+    /// Note a stage fires **once per Event it receives**, not once per round —
+    /// so a stage with both a forward input and a feedback input produces twice
+    /// in the rounds where both arrive. That is the kernel's delivery model
+    /// showing through, and it is deliberate: collapsing them would mean
+    /// deciding on the stage's behalf that two inputs are one observation.
+    pub fn round(&mut self, inputs: Vec<Event>) -> Round {
+        let r = self.round;
+        let carried = std::mem::take(&mut self.pending);
+        let delivered = carried
+            .iter()
+            .flat_map(|(ev, produced)| self.deliveries(&ev.measurement, *produced, r))
+            .collect();
+
+        let mut batch = inputs;
+        batch.extend(carried.into_iter().map(|(ev, _)| ev));
+        let log = self.graph.run(batch);
+
+        // Hold back anything the cascade routes backward. Collected AFTER the
+        // sweep returns, so there is no path by which this round could see it.
+        let mut queued = Vec::new();
+        let mut held = Vec::new();
+        for ev in &log {
+            if self.hops.iter().any(|h| h.ty == ev.measurement) {
+                queued.extend(self.deliveries(&ev.measurement, r, r + 1));
+                held.push((ev.clone(), r));
+            }
+        }
+        self.pending = held;
+        self.round += 1;
+        Round {
+            round: r,
+            log,
+            delivered,
+            queued,
+        }
+    }
+
+    fn deliveries(&self, ty: &str, produced_in: u64, delivered_in: u64) -> Vec<Delivery> {
+        self.hops
+            .iter()
+            .filter(|h| h.ty == ty)
+            .map(|h| Delivery {
+                ty: h.ty.clone(),
+                from: h.from.clone(),
+                to: h.to.clone(),
+                distance: h.distance,
+                produced_in,
+                delivered_in,
+            })
+            .collect()
+    }
+
+    /// The round the next call to [`round`](Self::round) will be.
+    pub fn round_number(&self) -> u64 {
+        self.round
+    }
+
+    /// The backward routing this cascade carries.
+    pub fn hops(&self) -> &[Hop] {
+        &self.hops
+    }
+
+    /// How many feedback Events are waiting for the next round.
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::Event;
 
     /// Consumes some Types, emits one. Enough to shape a cascade.
     struct Stage {
         inputs: Vec<String>,
-        output: String,
+        outputs: Vec<String>,
     }
 
     impl Stage {
         fn new(inputs: &[&str], output: &str) -> Stage {
+            Stage::emitting(inputs, &[output])
+        }
+
+        fn emitting(inputs: &[&str], outputs: &[&str]) -> Stage {
             Stage {
                 inputs: inputs.iter().map(|s| s.to_string()).collect(),
-                output: output.into(),
+                outputs: outputs.iter().map(|s| s.to_string()).collect(),
             }
         }
     }
 
     impl Node for Stage {
         fn ports(&self) -> Ports {
-            let refs: Vec<&str> = self.inputs.iter().map(String::as_str).collect();
-            Ports::new(&refs, &[&self.output])
+            let ins: Vec<&str> = self.inputs.iter().map(String::as_str).collect();
+            let outs: Vec<&str> = self.outputs.iter().map(String::as_str).collect();
+            Ports::new(&ins, &outs)
         }
         fn handle(&mut self, ev: &Event, out: &mut Vec<Event>) {
-            out.push(Event::new(&self.output, ev.ts));
+            for ty in &self.outputs {
+                out.push(Event::new(ty, ev.ts));
+            }
         }
+    }
+
+    /// How many Events of a Type a round emitted.
+    fn count(r: &Round, ty: &str) -> usize {
+        r.log.iter().filter(|e| e.measurement == ty).count()
     }
 
     /// a → b → c, with b hearing back from c. Builds, and only the forward
@@ -981,5 +1268,168 @@ mod tests {
             .expect("builds");
         assert_eq!(g.len(), 1);
         assert!(g.edges_by_id().is_empty());
+    }
+
+    // ---- walking ---------------------------------------------------------
+
+    /// a → b → c, with a hearing back from c. The feedback c produces in round 0
+    /// must NOT reach a in round 0 — a has already run by then.
+    #[test]
+    fn feedback_is_invisible_to_the_round_that_produced_it() {
+        let mut w = Tnn::new()
+            .stage("a", Stage::new(&["in", "z"], "x"))
+            .stage("b", Stage::new(&["x"], "y"))
+            .stage("c", Stage::new(&["y"], "z"))
+            .walk()
+            .expect("walks");
+
+        let r0 = w.round(vec![Event::new("in", 1)]);
+        // One sweep: a fired once, even though c produced `z` during the round.
+        // If the boundary leaked, a would have fired a second time.
+        assert_eq!(count(&r0, "x"), 1, "a fired once: {:?}", r0.log);
+        assert!(r0.delivered.is_empty(), "nothing precedes round 0");
+        assert_eq!(
+            r0.queued,
+            vec![Delivery {
+                ty: "z".into(),
+                from: "c".into(),
+                to: "a".into(),
+                distance: 2,
+                produced_in: 0,
+                delivered_in: 1,
+            }]
+        );
+        assert_eq!(w.pending(), 1, "held at the boundary");
+
+        // Round 1 with NO external input at all. It still runs a full sweep,
+        // which is only possible if the carried feedback drove it.
+        let r1 = w.round(vec![]);
+        assert_eq!(r1.delivered, r0.queued, "what was queued is what arrived");
+        assert_eq!(r1.delivered[0].age(), 1);
+        assert_eq!(count(&r1, "x"), 1, "the feedback drove a: {:?}", r1.log);
+        assert_eq!(count(&r1, "z"), 1, "and the loop sustains itself");
+    }
+
+    /// The whole reason to be careful about the band is usually stated as
+    /// staleness. It is not: a round is a full sweep, so a back-3 value and a
+    /// back-1 value are both exactly one round old.
+    #[test]
+    fn the_distance_does_not_change_the_age() {
+        let mut near = Tnn::new()
+            .with_band(1)
+            .stage("a", Stage::new(&["in", "y"], "x"))
+            .stage("b", Stage::new(&["x"], "y"))
+            .walk()
+            .expect("walks");
+        let mut far = Tnn::new()
+            .with_band(3)
+            .stage("a", Stage::new(&["in", "w"], "x"))
+            .stage("b", Stage::new(&["x"], "y"))
+            .stage("c", Stage::new(&["y"], "z"))
+            .stage("d", Stage::new(&["z"], "w"))
+            .walk()
+            .expect("walks");
+
+        near.round(vec![Event::new("in", 1)]);
+        far.round(vec![Event::new("in", 1)]);
+        let n1 = near.round(vec![]);
+        let f1 = far.round(vec![]);
+
+        assert_eq!(n1.delivered[0].distance, 1);
+        assert_eq!(f1.delivered[0].distance, 3);
+        assert_eq!(
+            n1.delivered[0].age(),
+            f1.delivered[0].age(),
+            "three stages back is not three rounds back"
+        );
+        assert_eq!(f1.delivered[0].age(), 1);
+    }
+
+    /// A `Graph` runs ONE round. Its feedback goes nowhere — which is fine, and
+    /// is exactly the trap `walk` exists to close.
+    #[test]
+    fn a_graph_drops_the_feedback_a_walk_carries() {
+        let cascade = || {
+            Tnn::new()
+                .stage("a", Stage::new(&["in", "z"], "x"))
+                .stage("b", Stage::new(&["x"], "y"))
+                .stage("c", Stage::new(&["y"], "z"))
+        };
+        let mut g = cascade().build().expect("builds");
+        g.run(vec![Event::new("in", 1)]);
+        // Nothing external, and the graph holds nothing back: silence.
+        assert!(
+            g.run(vec![]).is_empty(),
+            "a bare graph forgets its feedback"
+        );
+
+        let mut w = cascade().walk().expect("walks");
+        w.round(vec![Event::new("in", 1)]);
+        assert!(!w.round(vec![]).log.is_empty(), "a walk remembers it");
+    }
+
+    /// Carrying a Type back re-enters it as an input, and an input reaches every
+    /// stage declaring it — so a Type that ALSO flows forward would arrive at
+    /// its forward consumer twice, once stale. Refused at `walk`, not at
+    /// `build`: the shape is legal, it is the carrying that is ambiguous.
+    #[test]
+    fn a_type_that_flows_both_ways_is_refused_by_walk_only() {
+        let cascade = || {
+            Tnn::new()
+                .stage("a", Stage::new(&["in", "y"], "x")) // hears y from b...
+                .stage("b", Stage::new(&["x"], "y"))
+                .stage("c", Stage::new(&["y"], "z")) // ...and so does c, forward
+        };
+        assert!(cascade().build().is_ok(), "the shape itself is in band");
+        assert_eq!(
+            cascade().walk().unwrap_err(),
+            TnnError::BothDirections {
+                ty: "y".into(),
+                forward_to: "c".into(),
+                feedback_to: "a".into(),
+            }
+        );
+    }
+
+    /// Two stages emitting the same feedback Type cannot be told apart once the
+    /// value arrives, so the trace would name a producer that may not be the one
+    /// responsible. Refused rather than guessed.
+    #[test]
+    fn a_feedback_type_with_two_producers_is_refused() {
+        let err = Tnn::new()
+            .stage("a", Stage::new(&["in", "z"], "x"))
+            .stage("b", Stage::emitting(&["x"], &["y", "z"]))
+            .stage("c", Stage::emitting(&["y"], &["z"]))
+            .walk()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            TnnError::TwoProducers {
+                ty: "z".into(),
+                first: "b".into(),
+                second: "c".into(),
+            }
+        );
+    }
+
+    /// A stage fires once per Event, not once per round — so a stage receiving
+    /// both a forward input and a feedback input produces twice. Deliberate:
+    /// collapsing them would decide on the stage's behalf that two inputs are
+    /// one observation.
+    #[test]
+    fn a_stage_fires_once_per_event_not_once_per_round() {
+        let mut w = Tnn::new()
+            .stage("a", Stage::new(&["in", "z"], "x"))
+            .stage("b", Stage::new(&["x"], "y"))
+            .stage("c", Stage::new(&["y"], "z"))
+            .walk()
+            .expect("walks");
+
+        w.round(vec![Event::new("in", 1)]);
+        // Round 1 gets BOTH a fresh external `in` and the carried `z`.
+        let r1 = w.round(vec![Event::new("in", 2)]);
+        assert_eq!(r1.delivered.len(), 1);
+        assert_eq!(count(&r1, "x"), 2, "two inputs, two firings: {:?}", r1.log);
+        assert_eq!(w.pending(), 2, "and two feedback values held");
     }
 }
