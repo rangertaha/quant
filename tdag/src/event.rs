@@ -69,6 +69,31 @@ impl Event {
     }
 
     /// Add a dimension tag (builder style).
+    /// A new Event **about the same thing**: fresh measurement, the source's
+    /// timestamp and tags, no fields.
+    ///
+    /// Tags are the dimensions that say WHICH thing an Event describes — which
+    /// instrument, which venue, which account. A node that builds its output
+    /// with [`new`](Self::new) silently drops them, and from there on nothing
+    /// downstream can tell one subject from another: a stateful node fed two
+    /// instruments merges them into one series and every value it reports is
+    /// wrong in a way that looks plausible.
+    ///
+    /// Fields are NOT carried. A field is the value this node computed; a tag is
+    /// what the value is about. Inheriting fields would mean an output claiming
+    /// its input's numbers as its own.
+    ///
+    /// Reach for this in any node that TRANSFORMS an Event. A source has nothing
+    /// to derive from and should use [`new`](Self::new).
+    pub fn derive(&self, measurement: impl Into<String>) -> Self {
+        Event {
+            measurement: measurement.into(),
+            tags: self.tags.clone(),
+            fields: BTreeMap::new(),
+            ts: self.ts,
+        }
+    }
+
     pub fn tag(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
         self.tags.insert(key.into(), val.into());
         self
@@ -151,5 +176,43 @@ mod tests {
         // A float field is not readable as money — the money path only trusts Int.
         let bad = Event::new("fill", 1).field("px", Value::Float(0.535));
         assert_eq!(bad.get_int("px"), None);
+    }
+
+    /// Tags say WHICH thing an Event is about. A transform that drops them
+    /// makes two subjects indistinguishable from one, and everything
+    /// downstream keeps computing as if that were fine.
+    #[test]
+    fn derive_keeps_the_subject_and_not_the_numbers() {
+        let src = Event::new("tick", 1_700)
+            .tag("symbol", "ETH")
+            .tag("venue", "kraken")
+            .field("px", Value::Int(2_000));
+
+        let next = src.derive("sma");
+        assert_eq!(next.measurement, "sma");
+        assert_eq!(next.ts, src.ts, "same moment");
+        assert_eq!(next.tags, src.tags, "same subject");
+        assert!(
+            next.fields.is_empty(),
+            "the source's numbers are not this node's answer: {:?}",
+            next.fields
+        );
+
+        // And it is a copy, not a share: tagging the derived Event does not
+        // reach back into the one it came from.
+        let tagged = next.tag("stage", "smoothed");
+        assert_eq!(tagged.tags.len(), 3);
+        assert_eq!(src.tags.len(), 2);
+    }
+
+    /// A derived Event is still a valid line-protocol point, tags and all.
+    #[test]
+    fn a_derived_event_still_renders_as_a_point() {
+        let line = Event::new("tick", 42)
+            .tag("symbol", "BTC")
+            .derive("signal")
+            .field("value", Value::Float(1.5))
+            .to_line_protocol();
+        assert_eq!(line, "signal,symbol=BTC value=1.5 42");
     }
 }

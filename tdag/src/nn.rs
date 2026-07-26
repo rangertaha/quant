@@ -82,12 +82,28 @@ pub mod vector {
         NotNumeric { index: usize },
     }
 
-    /// Write `v` onto a new Event of `measurement` at `ts`.
+    /// Write `v` onto a new Event of `measurement` at `ts`, about nothing in
+    /// particular. For a layer's OUTPUT use [`pack_from`], which keeps the
+    /// subject the input was about.
     pub fn pack(measurement: &str, ts: i64, v: &[f64]) -> Result<Event, TensorError> {
+        write(Event::new(measurement, ts), v)
+    }
+
+    /// Write `v` onto an Event **about the same thing as `src`** — same tags,
+    /// same timestamp, new measurement.
+    ///
+    /// An activation that has lost its tags cannot be told apart from any other
+    /// instrument's activation, and a stateful layer downstream would fold two
+    /// subjects into one series. The layer is the last place that information
+    /// exists, so it is the layer's job to carry it.
+    pub fn pack_from(src: &Event, measurement: &str, v: &[f64]) -> Result<Event, TensorError> {
+        write(src.derive(measurement), v)
+    }
+
+    fn write(mut ev: Event, v: &[f64]) -> Result<Event, TensorError> {
         if v.len() > MAX {
             return Err(TensorError::TooLong { len: v.len() });
         }
-        let mut ev = Event::new(measurement, ts);
         ev.fields.insert(LEN.into(), Value::Int(v.len() as i64));
         for (i, x) in v.iter().enumerate() {
             ev.fields.insert(key(i), Value::Float(*x));
@@ -324,7 +340,7 @@ impl Plugin for Dense {
             return;
         }
         let y = self.forward(state, &x);
-        match vector::pack(&self.output, ev.ts, &y) {
+        match vector::pack_from(ev, &self.output, &y) {
             Ok(ev) => {
                 state.forwards += 1;
                 out.push(ev);
@@ -631,5 +647,68 @@ mod tests {
             !log.iter().any(|e| e.measurement == "out"),
             "the second layer produced nothing: {log:?}"
         );
+    }
+
+    /// The failure this prevents: two instruments on one stream. Without tags
+    /// on the activation, a downstream stateful node folds them into one series
+    /// and every value it reports is wrong in a way that looks plausible.
+    #[test]
+    fn an_activation_stays_attached_to_what_it_is_about() {
+        let d = Dense::new("x", "y", 2, 2).with_seed(3);
+        let mut w = Weights::default();
+
+        let src = vector::pack("x", 1_700, &[1.0, 2.0])
+            .expect("packs")
+            .tag("symbol", "BTC")
+            .tag("venue", "kraken");
+        let mut out = Vec::new();
+        d.handle(&mut w, &src, &mut out);
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].measurement, "y");
+        assert_eq!(out[0].tags, src.tags, "the activation is still about BTC");
+        assert_eq!(out[0].ts, src.ts);
+        // The vector is the layer's own answer, not the input's.
+        assert_ne!(vector::unpack(&out[0]).expect("unpacks"), vec![1.0, 2.0]);
+    }
+
+    /// Tags survive a whole cascade, not just one hop — the property only holds
+    /// if EVERY layer carries them.
+    #[test]
+    fn tags_survive_every_layer_of_a_cascade() {
+        let mut g = Tnn::new()
+            .stage(
+                "l1",
+                Managed::new(Dense::new("in", "h", 2, 3).with_seed(1)).with_id("l1"),
+            )
+            .stage(
+                "l2",
+                Managed::new(Dense::new("h", "out", 3, 1).with_seed(2)).with_id("l2"),
+            )
+            .build()
+            .expect("builds");
+
+        let log = g.run(vec![vector::pack("in", 5, &[1.0, -1.0])
+            .expect("packs")
+            .tag("symbol", "SOL")]);
+        assert_eq!(log.len(), 2, "one per layer");
+        for ev in &log {
+            assert_eq!(
+                ev.tags.get("symbol").map(String::as_str),
+                Some("SOL"),
+                "{} lost the subject",
+                ev.measurement
+            );
+        }
+    }
+
+    /// An activation is a line-protocol point like anything else — it is not a
+    /// separate kind of traffic, and an exporter needs no special case for it.
+    #[test]
+    fn an_activation_renders_as_an_influx_point() {
+        let ev = vector::pack("act", 99, &[0.5])
+            .expect("packs")
+            .tag("symbol", "BTC");
+        assert_eq!(ev.to_line_protocol(), "act,symbol=BTC len=1i,v0000=0.5 99");
     }
 }

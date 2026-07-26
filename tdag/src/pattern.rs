@@ -126,8 +126,7 @@ impl Node for Gated {
             return;
         }
         self.seen += 1;
-        let mut next = Event::new(&self.output, ev.ts);
-        next.tags = ev.tags.clone();
+        let mut next = ev.derive(&self.output);
         if let Some(v) = ev.get_f64("value") {
             next = next.field("value", Value::Float(v));
         }

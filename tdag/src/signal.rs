@@ -221,8 +221,9 @@ impl Node for Map {
             tracing::warn!(node = %self.output, "MAP.NON_FINITE: dropped");
             return;
         }
-        let mut next = Event::new(&self.output, ev.ts).field(VALUE_FIELD, Value::Float(mapped));
-        next.tags = ev.tags.clone();
+        let mut next = ev
+            .derive(&self.output)
+            .field(VALUE_FIELD, Value::Float(mapped));
         // Carry the sequence so gap/duplicate detection survives a hop.
         if let Some(seq) = ev.get_int(SEQ_FIELD) {
             next = next.field(SEQ_FIELD, Value::Int(seq));
