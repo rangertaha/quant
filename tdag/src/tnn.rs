@@ -58,8 +58,27 @@
 use crate::graph::{Graph, GraphBuilder};
 use crate::node::{Node, Ports};
 
-/// How many stages back a stage may hear from.
-pub const BAND: usize = 2;
+/// How many stages back a stage may hear from, unless a cascade says otherwise.
+///
+/// Two is the default because it is the smallest band that lets a stage see both
+/// its own consequence and the one after it — enough for a decision to learn
+/// what happened to it, without the reach that makes a cascade unreadable.
+pub const DEFAULT_BAND: usize = 2;
+
+/// Connections in a fully-banded cascade of `n` stages: `(B+1)n - (1 + B(B+1)/2)`.
+///
+/// **Linear at every band.** Widening B changes the constant, not the growth —
+/// only a complete graph is quadratic at `n(n-1)`. So the argument for a small
+/// band is not the total; it is the LOCAL view (`2B` neighbours, the number a
+/// person holds in their head) and STALENESS: a back-`k` connection carries
+/// information from `k` rounds ago, so a wide band means acting on older news.
+pub fn connections_at(n: usize, band: usize) -> usize {
+    if n < 2 {
+        return 0;
+    }
+    let b = band.min(n - 1);
+    (n - 1) + (1..=b).map(|k| n - k).sum::<usize>()
+}
 
 /// Why a cascade is not a valid TNN.
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -82,7 +101,7 @@ pub enum TnnError {
     #[error(
         "TNN.OUT_OF_BAND: stage '{consumer}' (position {consumer_at}) wants '{ty}', \
          emitted by '{producer}' at position {producer_at} — {distance} stages away, \
-         past the band of {BAND}. Carry a summary FORWARD instead of reaching back."
+         past the band of {band}. Carry a summary FORWARD instead of reaching back."
     )]
     OutOfBand {
         consumer: String,
@@ -91,6 +110,10 @@ pub enum TnnError {
         producer_at: usize,
         ty: String,
         distance: usize,
+        /// This cascade's band, not a global constant — the message has to name
+        /// the limit that was actually applied, or it sends the reader to the
+        /// wrong place to change it.
+        band: usize,
     },
     #[error(transparent)]
     Build(#[from] crate::graph::BuildError),
@@ -131,6 +154,10 @@ pub struct Connection {
 
 /// An ordered cascade. Position in the vector IS the stage order.
 pub struct Tnn {
+    /// How far back this cascade permits a stage to hear. Per-cascade rather
+    /// than global: a wide band is a real cost, and one cascade needing it is
+    /// not a reason to grant it to every other.
+    band: usize,
     ids: Vec<String>,
     /// Human-facing labels, parallel to `ids`. Defaults to the id.
     names: Vec<String>,
@@ -147,11 +174,27 @@ impl Default for Tnn {
 impl Tnn {
     pub fn new() -> Tnn {
         Tnn {
+            band: DEFAULT_BAND,
             ids: Vec::new(),
             names: Vec::new(),
             ports: Vec::new(),
             nodes: Vec::new(),
         }
+    }
+
+    /// Set how many stages back this cascade may reach.
+    ///
+    /// Clamped to at least 1: a band of zero would forbid all feedback, which is
+    /// a pipeline, not a TNN — and it would be expressed by declaring no
+    /// backward Types rather than by a limit that makes the shape impossible.
+    pub fn with_band(mut self, band: usize) -> Tnn {
+        self.band = band.max(1);
+        self
+    }
+
+    /// This cascade's band.
+    pub fn band(&self) -> usize {
+        self.band
     }
 
     /// Append a stage. Order matters: it defines the band. The name defaults to
@@ -282,7 +325,7 @@ impl Tnn {
             let ok = if from < to {
                 to - from == 1 // forward: exactly one step
             } else {
-                from - to <= BAND // backward: within the band
+                from - to <= self.band // backward: within THIS cascade's band
             };
             if !ok {
                 return Err(TnnError::OutOfBand {
@@ -292,6 +335,7 @@ impl Tnn {
                     producer_at: from,
                     ty: c.ty,
                     distance: from.abs_diff(to),
+                    band: self.band,
                 });
             }
         }
@@ -832,6 +876,87 @@ mod tests {
         // Absent is not an error — a caller reconciling toward a shape should
         // not have to check first.
         assert_eq!(t.remove_reporting(Ref::Id("gone")), None);
+    }
+
+    /// The band is per-cascade. A wide band is a real cost, so one cascade
+    /// needing it is not a reason to grant it to every other.
+    #[test]
+    fn the_band_is_set_per_cascade() {
+        // a hears back from d — 3 stages. Refused at the default band of 2...
+        let build = |band: usize| {
+            Tnn::new()
+                .with_band(band)
+                .push("a", Stage::new(&["in", "w"], "x"))
+                .push("b", Stage::new(&["x"], "y"))
+                .push("c", Stage::new(&["y"], "z"))
+                .push("d", Stage::new(&["z"], "w"))
+                .build()
+        };
+        match build(DEFAULT_BAND) {
+            Err(TnnError::OutOfBand { distance, band, .. }) => {
+                assert_eq!((distance, band), (3, 2));
+            }
+            other => panic!("expected OutOfBand at the default band, got {other:?}"),
+        }
+        // ...and permitted at 3. Same cascade, different declared limit.
+        assert!(build(3).is_ok());
+    }
+
+    /// The error names THIS cascade's band, not a global constant — otherwise it
+    /// sends the reader to the wrong place to change it.
+    #[test]
+    fn the_refusal_names_the_band_that_was_applied() {
+        let t = Tnn::new()
+            .with_band(1)
+            .push("a", Stage::new(&["in", "z"], "x"))
+            .push("b", Stage::new(&["x"], "y"))
+            .push("c", Stage::new(&["y"], "z"));
+        let msg = t.build().unwrap_err().to_string();
+        assert!(msg.contains("past the band of 1"), "{msg}");
+    }
+
+    /// A band of zero would forbid all feedback — a pipeline, not a TNN. That
+    /// shape is expressed by declaring no backward Types, not by a limit that
+    /// makes the shape impossible.
+    #[test]
+    fn a_band_of_zero_is_clamped_to_one() {
+        assert_eq!(Tnn::new().with_band(0).band(), 1);
+    }
+
+    /// Linear at EVERY band: widening B changes the constant, not the growth.
+    /// Only a complete graph is quadratic.
+    #[test]
+    fn connections_stay_linear_as_the_band_widens() {
+        assert_eq!(connections_at(4, 2), 3 * 4 - 4); // 8
+        assert_eq!(connections_at(4, 3), 4 * 4 - 7); // 9
+        assert_eq!(connections_at(5, 2), 3 * 5 - 4); // 11
+        assert_eq!(connections_at(5, 3), 4 * 5 - 7); // 13
+        assert_eq!(connections_at(5, 4), 5 * 5 - 11); // 14
+
+        // Doubling n doubles the count, plus a fixed correction that depends on
+        // the band alone and not on n: the `1 + B(B+1)/2` constant term, which
+        // is subtracted once at n and once at 2n. Linear growth, exactly.
+        for band in 1..=4usize {
+            let constant = 1 + band * (band + 1) / 2;
+            assert_eq!(
+                connections_at(20, band),
+                2 * connections_at(10, band) + constant,
+                "band {band}"
+            );
+        }
+
+        // And the gap against a complete graph widens without limit: at 100
+        // stages a band of 4 is a few hundred connections where complete is
+        // nearly ten thousand.
+        let complete = 100 * 99;
+        assert!(
+            connections_at(100, 4) * 20 < complete,
+            "{} vs {complete}",
+            connections_at(100, 4)
+        );
+        // A band wider than the cascade is capped by the cascade itself.
+        assert_eq!(connections_at(3, 9), connections_at(3, 2));
+        assert_eq!(connections_at(1, 4), 0);
     }
 
     #[test]
