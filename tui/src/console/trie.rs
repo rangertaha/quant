@@ -34,13 +34,27 @@ impl Chord {
     pub fn parse(tok: &str) -> Option<Chord> {
         let mut ctrl = false;
         let mut alt = false;
-        let parts: Vec<&str> = tok.split('-').collect();
-        // A lone "-" token is the minus key; otherwise the last part is the key.
-        let (mods, key) = if tok == "-" {
-            (&[][..], "-")
-        } else {
-            let (last, rest) = parts.split_last()?;
-            (rest, *last)
+        // The KEY may itself be `-`, which is also the modifier separator. A
+        // token ending in `-` therefore names the minus key: `-` alone,
+        // `alt--`, `ctrl--`.
+        //
+        // Only a lone `-` used to be handled, so every modified form was
+        // unspellable — `Chord::parse("alt--")` split to `["alt", "", ""]`,
+        // took `""` as the key and refused it. That made a whole class of
+        // binding impossible to write, and since the DEFAULTS are built through
+        // `expect`, putting one there would have panicked the console on
+        // startup rather than merely being ignored.
+        let owned: Vec<&str>;
+        let (mods, key): (&[&str], &str) = match tok.strip_suffix('-') {
+            Some(rest) => {
+                owned = rest.split('-').filter(|p| !p.is_empty()).collect();
+                (&owned, "-")
+            }
+            None => {
+                owned = tok.split('-').collect();
+                let (last, rest) = owned.split_last()?;
+                (rest, *last)
+            }
         };
         for m in mods {
             match m.to_ascii_lowercase().as_str() {
@@ -487,37 +501,56 @@ fn b(mode: &str, keys: &str, action: &str, help: &str) -> Binding {
 /// The built-in defaults. `normal` = the tile/window layer + global keys.
 fn default_bindings() -> Vec<Binding> {
     vec![
+        // THE MOD KEY IS ALT.
+        //
+        // i3 binds its window commands to `$mod+key`, one chord, and these are
+        // the most-used motions in a tiling console — reaching a pane happens
+        // far more often than anything that rearranges them. A `ctrl-w` leader
+        // made every one of them two keystrokes for no benefit.
+        //
+        // Alt rather than Ctrl: the console's own text editing already owns the
+        // Ctrl chords that matter (`ctrl-w` delete-word, `ctrl-u` kill-line,
+        // `ctrl-n`/`ctrl-p` browse) in five different prompts, and rebinding
+        // those would break the `:` line, the finder, the picker, rename and
+        // both grid prompts. Alt is what i3 itself defaults to (`Mod1`), and a
+        // TUI otherwise barely uses it.
+        //
+        // The cost, stated plainly: some terminal emulators consume some Alt
+        // chords before the program sees them, and on macOS Option composes
+        // characters. A binding that never arrives is indistinguishable from one
+        // that was never loaded — `:events` reports the second, not the first.
+        //
         // window focus / move
-        b("normal", "ctrl-w h", "focus-left", "focus ←"),
-        b("normal", "ctrl-w j", "focus-down", "focus ↓"),
-        b("normal", "ctrl-w k", "focus-up", "focus ↑"),
-        b("normal", "ctrl-w l", "focus-right", "focus →"),
-        b("normal", "ctrl-w H", "move-left", "move ←"),
-        b("normal", "ctrl-w J", "move-down", "move ↓"),
-        b("normal", "ctrl-w K", "move-up", "move ↑"),
-        b("normal", "ctrl-w L", "move-right", "move →"),
+        b("normal", "alt-h", "focus-left", "focus ←"),
+        b("normal", "alt-j", "focus-down", "focus ↓"),
+        b("normal", "alt-k", "focus-up", "focus ↑"),
+        b("normal", "alt-l", "focus-right", "focus →"),
+        b("normal", "alt-H", "move-left", "move ←"),
+        b("normal", "alt-J", "move-down", "move ↓"),
+        b("normal", "alt-K", "move-up", "move ↑"),
+        b("normal", "alt-L", "move-right", "move →"),
         // structure
-        b("normal", "ctrl-w s", "split-rows", "split rows"),
-        b("normal", "ctrl-w v", "split-cols", "split cols"),
-        b("normal", "ctrl-w q", "close", "close"),
-        b("normal", "ctrl-w n", "add", "add widget"),
-        b("normal", "ctrl-w =", "equalize", "equalize"),
-        b("normal", "ctrl-w +", "resize-grow", "grow"),
-        b("normal", "ctrl-w -", "resize-shrink", "shrink"),
+        b("normal", "alt-s", "split-rows", "split rows"),
+        b("normal", "alt-v", "split-cols", "split cols"),
+        b("normal", "alt-q", "close", "close"),
+        b("normal", "alt-n", "add", "add widget"),
+        b("normal", "alt-=", "equalize", "equalize"),
+        b("normal", "alt-+", "resize-grow", "grow"),
+        b("normal", "alt--", "resize-shrink", "shrink"),
         // i3 binds `$mod+e` to `layout toggle split`, so the same letter under
         // the window leader means the same thing here.
-        b("normal", "ctrl-w e", "layout-toggle-split", "split ⇄"),
+        b("normal", "alt-e", "layout-toggle-split", "split ⇄"),
         // i3: `$mod+Shift+space` floats a window, `$mod+space` moves focus
         // between the layers. Same idea under the window leader.
-        b("normal", "ctrl-w f", "float-toggle", "float ⇄ tile"),
-        b("normal", "ctrl-w F", "float-focus", "focus float"),
-        b("normal", "ctrl-w b", "layout-tabbed", "tabbed"),
-        b("normal", "ctrl-w B", "layout-stacked", "stacked"),
+        b("normal", "alt-f", "float-toggle", "float ⇄ tile"),
+        b("normal", "alt-F", "float-focus", "focus float"),
+        b("normal", "alt-b", "layout-tabbed", "tabbed"),
+        b("normal", "alt-B", "layout-stacked", "stacked"),
         // Rename, in place. `,` on each leader, the way `tmux` spells
         // rename-window: the leader says WHAT is being renamed, so the same
         // finger movement means "name this pane" under the window leader and
         // "name this tab" under the tab leader.
-        b("normal", "ctrl-w ,", "rename widget", "rename pane"),
+        b("normal", "alt-,", "rename widget", "rename pane"),
         // The fuzzy finder over what is open, on its own key rather than under
         // the `ctrl-w` window leader: it is how you GET to a pane, which is
         // reached far more often than any of the commands that rearrange them,
@@ -533,12 +566,12 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "g T", "tab-prev", "prev tab"),
         b("normal", "g ,", "rename tab", "rename tab"),
         // help + quit
-        b("normal", "ctrl-w ?", "help", "help"),
+        b("normal", "alt-?", "help", "help"),
         b("normal", "f1", "help", "help"),
         // Quit (the layout still saves on exit). Also `:q` on the command line.
-        b("normal", "ctrl-w Q", "quit", "quit"),
+        b("normal", "alt-Q", "quit", "quit"),
         // enter the i3-style resize sub-mode; Enter/Esc leaves it.
-        b("normal", "ctrl-w r", "mode:resize", "resize mode"),
+        b("normal", "alt-r", "mode:resize", "resize mode"),
         b("resize", "h", "shrink-width", "width −"),
         b("resize", "l", "grow-width", "width +"),
         b("resize", "j", "grow-height", "height +"),
@@ -594,12 +627,17 @@ mod tests {
     }
 
     #[test]
-    fn resolves_a_ctrl_w_sequence() {
-        let km = Keymap::default();
+    fn resolves_a_multi_chord_sequence() {
+        // Built here rather than taken from the defaults: this is a test of the
+        // TRIE, and pinning it to whichever keys happen to be bound today made
+        // it fail when the window leader moved to a single Alt chord.
+        let mut km = Keymap::default();
+        km.overlay(vec![b("normal", "ctrl-w h", "focus-left", "focus ←")]);
         let mut p = Pending::default();
         assert_eq!(
             km.resolve("normal", &mut p, ev(KeyCode::Char('w'), true)),
-            Resolve::Pending
+            Resolve::Pending,
+            "a prefix waits for the rest"
         );
         assert!(p.is_active());
         assert_eq!(
@@ -610,6 +648,35 @@ mod tests {
             }
         );
         assert!(!p.is_active(), "reset after firing");
+    }
+
+    /// The window commands are ONE chord now. A leader that had to be typed
+    /// first made the most-used motions in a tiling console two keystrokes.
+    #[test]
+    fn the_window_commands_fire_on_a_single_alt_chord() {
+        let km = Keymap::default();
+        let mut p = Pending::default();
+        assert_eq!(
+            km.resolve("normal", &mut p, Chord { code: KeyCode::Char('h'), ctrl: false, alt: true }),
+            Resolve::Action {
+                name: "focus-left".into(),
+                count: None
+            },
+            "alt-h focuses left immediately"
+        );
+        assert!(!p.is_active(), "nothing is left pending");
+        // And the modified minus is spellable, which it was not: `alt--` split
+        // to an empty key and was refused, and the defaults build through
+        // `expect`, so it would have panicked the console on startup.
+        assert_eq!(
+            Chord::parse("alt--"),
+            Some(Chord { code: KeyCode::Char('-'), ctrl: false, alt: true })
+        );
+        assert_eq!(
+            Chord::parse("ctrl--"),
+            Some(Chord { code: KeyCode::Char('-'), ctrl: true, alt: false })
+        );
+        assert_eq!(Chord::parse("-"), Some(Chord { code: KeyCode::Char('-'), ctrl: false, alt: false }));
     }
 
     #[test]
@@ -666,14 +733,15 @@ mod tests {
 
     #[test]
     fn which_key_lists_completions() {
+        // `g` is the remaining multi-chord prefix: the window commands are one
+        // Alt chord now, so there is nothing to complete after them.
         let km = Keymap::default();
         let mut p = Pending::default();
-        km.resolve("normal", &mut p, ev(KeyCode::Char('w'), true));
+        km.resolve("normal", &mut p, ch('g'));
         let wk = km.which_key_entries("normal", &p);
-        assert!(wk.iter().any(|e| e.key == "h"), "{wk:?}");
-        assert!(wk.iter().any(|e| e.key == "q"), "{wk:?}");
-        // Under `C-w` everything is one more chord away, so nothing here is a
-        // group.
+        assert!(wk.iter().any(|e| e.key == "t"), "{wk:?}");
+        assert!(wk.iter().any(|e| e.key == "T"), "{wk:?}");
+        // One chord in, everything left is a leaf.
         assert!(wk.iter().all(|e| e.group == 0), "{wk:?}");
     }
 
@@ -683,12 +751,23 @@ mod tests {
     fn the_root_listing_marks_prefixes_as_groups() {
         let km = Keymap::default();
         let root = km.which_key_entries("normal", &Pending::default());
-        let cw = root
+        // `g` is the remaining prefix — the window commands fire on one Alt
+        // chord and so are leaves at the root.
+        let g = root
             .iter()
-            .find(|e| e.key == "C-w")
-            .expect("the window prefix is offered at the root");
-        assert!(cw.group > 5, "it counts what is under it: {cw:?}");
-        assert_eq!(cw.display(), format!("+{} keys", cw.group));
+            .find(|e| e.key == "g")
+            .expect("the tab prefix is offered at the root");
+        assert!(g.group > 1, "it counts what is under it: {g:?}");
+        assert_eq!(g.display(), format!("+{} keys", g.group));
+
+        // And a single-chord window command IS a leaf, showing its own help
+        // rather than a count — that is the whole point of dropping the leader.
+        let focus = root
+            .iter()
+            .find(|e| e.key == "A-h")
+            .expect("alt-h is offered at the root");
+        assert_eq!(focus.group, 0, "{focus:?}");
+        assert_eq!(focus.display(), "focus ←");
 
         let f1 = root.iter().find(|e| e.key == "F1").expect("help is a leaf");
         assert_eq!(f1.group, 0);

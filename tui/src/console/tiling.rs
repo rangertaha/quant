@@ -2096,7 +2096,15 @@ impl App {
         // Uppercase always navigates, and neither fires while the grid is
         // capturing text — typing a rule's value must never move the tab out
         // from under it.
-        if editing_keys && !self.focused_wants_raw() {
+        // A MODIFIED key is never a mnemonic. The rail claims bare letters, and
+        // with the window leader moved to a single Alt chord, `Alt-h` is
+        // "focus left" — reading it as HELP meant the editor swallowed a
+        // navigation key whenever it happened to be open, which is most of the
+        // time an operator is configuring something.
+        let bare = !k.modifiers.intersects(
+            crossterm::event::KeyModifiers::ALT | crossterm::event::KeyModifiers::CONTROL,
+        );
+        if editing_keys && bare && !self.focused_wants_raw() {
             if let crossterm::event::KeyCode::Char(c) = k.code {
                 if let Some(tab) = super::config_modal::Tab::from_key(c) {
                     if c.is_ascii_uppercase() || !self.tab_claims_key(c) {
@@ -5742,6 +5750,16 @@ mod tests {
         }
     }
 
+    /// An `Alt`-modified key — the window leader is one chord now.
+    fn alt(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::ALT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
     fn sample_app() -> App {
         let tree = Tile::split(
             SplitLayout::Tabbed,
@@ -5905,8 +5923,7 @@ mod tests {
     #[test]
     fn a_binding_action_carries_its_arguments() {
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char(','), false));
+        app.handle_key(alt(KeyCode::Char(',')));
         assert!(
             matches!(app.rename, Some(ref r) if matches!(r.target, super::super::render::RenameTarget::Pane(_))),
             "ctrl-w , renames the PANE: {:?}",
@@ -6270,8 +6287,7 @@ mod tests {
 
         // Focus the second pane, edit it, and go to HELP.
         app.run_action(super::super::command::resolve("tab").expect("cmd"), &["1"]);
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('l'), false));
+        app.handle_key(alt(KeyCode::Char('l')));
         app.handle_key(key(KeyCode::Char('e'), false));
         app.handle_key(key(KeyCode::Char('H'), false));
         assert_eq!(app.config_tab(), Tab::Help);
@@ -6286,8 +6302,7 @@ mod tests {
         assert!(f.contains("ALERTS") && f.contains("HELP"), "{f}");
 
         // Going back to the first pane finds it where it was left.
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('h'), false));
+        app.handle_key(alt(KeyCode::Char('h')));
         assert_eq!(app.config_tab(), Tab::Alerts, "the tab was remembered");
 
         // Leaving edit mode forgets it, so a later pane cannot inherit a tab.
@@ -6618,8 +6633,7 @@ mod tests {
         assert!(scrolled > 0, "A is scrolled");
 
         // Editor B: opened fresh, on DETAIL, cursor moved to MODE.
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('l'), false));
+        app.handle_key(alt(KeyCode::Char('l')));
         app.handle_key(key(KeyCode::Char('e'), false));
         assert_eq!(app.config_scroll, 0, "B opens at ITS top, not A's offset");
         app.handle_key(key(KeyCode::Char('D'), false));
@@ -6628,15 +6642,13 @@ mod tests {
         let _ = frame(&mut app, 120, 24);
 
         // Back to A: its tab, its scroll, untouched by anything B did.
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('h'), false));
+        app.handle_key(alt(KeyCode::Char('h')));
         assert_eq!(app.config_tab(), Tab::Source, "A's tab");
         assert_eq!(app.config_scroll, scrolled, "A's scroll");
         assert_eq!(app.detail_focus, Field::default(), "A's own field cursor");
 
         // And B still has its own when we go back.
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('l'), false));
+        app.handle_key(alt(KeyCode::Char('l')));
         assert_eq!(app.config_tab(), Tab::Detail, "B's tab");
         assert_eq!(app.detail_focus, Field::Mode, "B's field cursor");
         assert_eq!(app.config_scroll, 0);
@@ -6656,9 +6668,9 @@ mod tests {
     #[test]
     fn ctrl_w_v_splits_via_picker_and_focus_moves() {
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('w'), true));
-        assert!(app.pending.is_active(), "Ctrl-w pending");
-        app.handle_key(key(KeyCode::Char('v'), false)); // split cols -> picker
+        // One chord now — the window commands do not wait for a second key.
+        app.handle_key(alt(KeyCode::Char('v'))); // split cols -> picker
+        assert!(!app.pending.is_active(), "nothing left pending");
         assert!(app.picker.is_some(), "split opens the picker");
         let first = widget::catalog()[0].to_string();
         app.handle_key(key(KeyCode::Enter, false)); // pick the first catalog item
@@ -6667,8 +6679,7 @@ mod tests {
             Some(Tile::Leaf { widget, .. }) if widget.kind == first));
         // Ctrl-w h focuses left -> a different node
         let before = app.tree.focused_leaf().map(Tile::id);
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('h'), false));
+        app.handle_key(alt(KeyCode::Char('h')));
         assert_ne!(app.tree.focused_leaf().map(Tile::id), before, "focus moved");
     }
 
@@ -6740,8 +6751,7 @@ mod tests {
         ));
         assert_eq!(app.mode, "normal");
         // Ctrl-w r → resize mode
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('r'), false));
+        app.handle_key(alt(KeyCode::Char('r')));
         assert_eq!(app.mode, "resize");
         let f = frame(&mut app, 100, 16);
         // The status bar's mode block carries this now — `R` for resize, the
@@ -6769,8 +6779,7 @@ mod tests {
     #[test]
     fn ctrl_w_n_opens_picker_and_places_chosen_widget() {
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('n'), false)); // add → picker opens
+        app.handle_key(alt(KeyCode::Char('n'))); // add → picker opens
         assert!(app.picker.is_some());
         let f = frame(&mut app, 100, 16);
         assert!(f.contains("add widget"), "picker overlay: {f}");
@@ -7528,8 +7537,7 @@ mod tests {
     #[test]
     fn up_and_down_navigate_the_widget_picker() {
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('n'), false));
+        app.handle_key(alt(KeyCode::Char('n')));
         assert!(app.picker.is_some(), "the picker is open");
 
         // Which kind carries the ▸ marker in the drawn frame.
@@ -7910,12 +7918,10 @@ mod tests {
     fn float_app() -> App {
         let mut app = sample_app();
         app.slide_ms = 0;
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('v'), false));
+        app.handle_key(alt(KeyCode::Char('v')));
         app.handle_key(key(KeyCode::Enter, false));
         let _ = frame(&mut app, 120, 30);
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('f'), false));
+        app.handle_key(alt(KeyCode::Char('f')));
         let _ = frame(&mut app, 120, 30);
         assert_eq!(app.float_rects.len(), 1, "one float, drawn");
         app
@@ -7930,14 +7936,12 @@ mod tests {
         let mut app = sample_app();
         app.slide_ms = 0;
         // Two panes, so taking one out leaves a tiling layer behind.
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('v'), false));
+        app.handle_key(alt(KeyCode::Char('v')));
         app.handle_key(key(KeyCode::Enter, false));
         let _ = frame(&mut app, 110, 24);
         let id = app.focused_pane().map(Tile::id).expect("a pane");
 
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('f'), false));
+        app.handle_key(alt(KeyCode::Char('f')));
         assert_eq!(app.floats.len(), 1, "it left the tree");
         assert_eq!(app.float_focus, Some(0), "and took the keyboard with it");
         assert_eq!(
@@ -7950,8 +7954,7 @@ mod tests {
         assert!(app.store.contains_key(&id), "the instance was not dropped");
 
         // Back again.
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('f'), false));
+        app.handle_key(alt(KeyCode::Char('f')));
         assert!(app.floats.is_empty(), "returned to the tree");
         assert_eq!(app.float_focus, None);
         assert_eq!(app.focused_pane().map(Tile::id), Some(id));
@@ -7965,12 +7968,10 @@ mod tests {
     fn a_float_is_drawn_on_top_and_clicks_land_on_it() {
         let mut app = sample_app();
         app.slide_ms = 0;
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('v'), false));
+        app.handle_key(alt(KeyCode::Char('v')));
         app.handle_key(key(KeyCode::Enter, false));
         let _ = frame(&mut app, 110, 24);
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('f'), false));
+        app.handle_key(alt(KeyCode::Char('f')));
         let floated = app.focused_pane().map(Tile::id).expect("floating");
         let _ = frame(&mut app, 110, 24);
 
@@ -8100,15 +8101,12 @@ mod tests {
     fn floats_survive_a_save_and_reload() {
         let mut app = sample_app();
         app.slide_ms = 0;
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('v'), false));
+        app.handle_key(alt(KeyCode::Char('v')));
         app.handle_key(key(KeyCode::Enter, false));
         let _ = frame(&mut app, 110, 24);
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('f'), false));
+        app.handle_key(alt(KeyCode::Char('f')));
         // Move it somewhere distinctive, so "restored" means the PLACE too.
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('H'), false)); // move ←
+        app.handle_key(alt(KeyCode::Char('H'))); // move ←
         let place = app.floats[0].place;
 
         assert_eq!(app.floats.len(), 1, "there is a float to save");
@@ -8125,14 +8123,12 @@ mod tests {
     fn ctrl_w_e_toggles_the_split_orientation() {
         let mut app = sample_app();
         // A real split to act on.
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('v'), false)); // split cols
+        app.handle_key(alt(KeyCode::Char('v'))); // split cols
         app.handle_key(key(KeyCode::Enter, false)); // take the picker's choice
         let before = app.tree.parent_layout();
         assert!(before.is_some(), "there is a parent split now");
 
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(alt(KeyCode::Char('e')));
         let after = app.tree.parent_layout();
         assert_ne!(after, before, "ctrl-w e swapped the orientation");
         assert!(
@@ -8141,8 +8137,7 @@ mod tests {
         );
 
         // And back.
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(alt(KeyCode::Char('e')));
         assert_eq!(app.tree.parent_layout(), before);
     }
 
@@ -8983,8 +8978,7 @@ mod tests {
     #[test]
     fn ctrl_w_shift_q_quits() {
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('Q'), false));
+        app.handle_key(alt(KeyCode::Char('Q')));
         assert!(app.quit, "Ctrl-w Q quits");
     }
 
@@ -9241,8 +9235,7 @@ mod tests {
     #[test]
     fn picker_esc_cancels() {
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('n'), false));
+        app.handle_key(alt(KeyCode::Char('n')));
         app.handle_key(key(KeyCode::Esc, false));
         assert!(app.picker.is_none());
     }
@@ -9250,14 +9243,14 @@ mod tests {
     #[test]
     fn which_key_preview_appears_while_pending() {
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('w'), true));
-        // Roomy enough for the whole `ctrl-w` family — a cramped drawer is a
-        // separate question, asserted in `chrome`.
+        // `g` is the remaining multi-chord prefix: the window commands fire on
+        // a single Alt chord, so they have nothing to preview.
+        app.handle_key(key(KeyCode::Char('g'), false));
         let f = frame(&mut app, 140, 24);
         // A half-typed sequence opens the drawer on what can come next.
-        assert!(f.contains("C-w"), "the drawer names the prefix: {f}");
-        assert!(f.contains("focus ←"), "and lists what follows it: {f}");
-        assert!(f.contains("close"), "and how to get out: {f}");
+        assert!(f.contains(" g "), "the drawer names the prefix: {f}");
+        assert!(f.contains("next tab"), "and lists what follows it: {f}");
+        assert!(f.contains("Esc"), "and how to get out: {f}");
     }
 
     /// Space opens the same drawer with nothing typed — the whole keymap.
@@ -9266,8 +9259,14 @@ mod tests {
         let mut app = sample_app();
         app.handle_key(key(KeyCode::Char(' '), false));
         assert!(app.drawer);
-        let f = frame(&mut app, 100, 20);
-        assert!(f.contains("C-w"), "the window prefix is offered: {f}");
+        // Roomy: the root keymap is ~28 entries now that the window commands
+        // are single chords, and a cramped drawer is asserted in `chrome`.
+        let f = frame(&mut app, 170, 40);
+        // The window commands are single Alt chords, so they are LEAVES at the
+        // root and show their own help rather than a count.
+        assert!(f.contains("A-h"), "the window keys are offered: {f}");
+        assert!(f.contains("focus ←"), "as leaves, with their help: {f}");
+        // `g` is still a prefix, and prefixes read as groups.
         assert!(f.contains("keys"), "prefixes read as groups: {f}");
 
         // Esc closes it, and the console is back to normal.
@@ -9276,15 +9275,14 @@ mod tests {
 
         // Backspace walks back UP a level rather than closing outright.
         app.handle_key(key(KeyCode::Char(' '), false));
-        app.handle_key(key(KeyCode::Char('w'), true));
-        assert!(app.pending.is_active(), "descended into the window layer");
+        app.handle_key(key(KeyCode::Char('g'), false));
+        assert!(app.pending.is_active(), "descended into the tab layer");
         app.handle_key(key(KeyCode::Backspace, false));
         assert!(!app.pending.is_active(), "back at the root");
         assert!(app.drawer, "still open");
 
         // A key with a binding under it fires and closes the drawer.
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('v'), false));
+        app.handle_key(alt(KeyCode::Char('v')));
         assert!(!app.drawer, "acting on a binding closes the drawer");
     }
 
@@ -9296,8 +9294,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('x'), false)); // any key closes help
         assert!(!app.help);
         // Ctrl-w q closes the focused pane (down to empty root, exempt).
-        app.handle_key(key(KeyCode::Char('w'), true));
-        app.handle_key(key(KeyCode::Char('q'), false));
+        app.handle_key(alt(KeyCode::Char('q')));
         assert!(matches!(app.tree, Tile::Split { ref children, .. } if children.is_empty()));
     }
 
