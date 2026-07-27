@@ -1005,7 +1005,18 @@ impl App {
             if self.built.get(&id) == Some(&(kind.clone(), config.clone())) {
                 continue;
             }
-            if let Some(w) = super::widget::build(&kind, &config) {
+            if let Some(mut w) = super::widget::build(&kind, &config) {
+                // The rebuild carries the operator's interaction state across.
+                // A widget is rebuilt because its CONFIG changed; nothing about
+                // that means they stopped typing into it, and a fresh Grid
+                // arrives in Normal mode with the cursor at the top — which
+                // closed the config editor on the keystroke that made the edit.
+                if let (Some(prev), Some(next)) = (
+                    self.store.get(&id).and_then(|p| p.grid()),
+                    w.grid_mut(),
+                ) {
+                    next.adopt_interaction(prev);
+                }
                 self.store.insert(id, w);
                 self.built.insert(id, (kind, config));
             }
@@ -4754,6 +4765,12 @@ mod tests {
     }
 
     fn frame(app: &mut App, w: u16, h: u16) -> String {
+        // EXACTLY what the run loop does before a draw (see `run`): the widget
+        // instances are re-synced from the tree, then the frame is rendered.
+        // Drawing without `sync_store` puts the test in a state the console is
+        // never in, and hides every bug whose trigger is the rebuild.
+        app.sync_store();
+        app.update_selection();
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| app.render(f)).unwrap();
         let buf = term.backend().buffer().clone();
@@ -6707,6 +6724,95 @@ mod tests {
             drawn > 0 && drawn <= quarter,
             "{drawn} rows drawn, a quarter of {h} is {quarter}"
         );
+    }
+
+    /// Changing a widget's config FROM its editor must not close the editor.
+    ///
+    /// A widget is rebuilt whenever its config changes — some cache config at
+    /// construction, and one that kept reading the old config was a real bug.
+    /// But a rebuilt widget arrived with a fresh Grid in Normal mode, so the
+    /// editor vanished on the keystroke that made the edit. Every path that
+    /// writes a config from inside the editor is exercised here, because the
+    /// old guard (`mark_configured`) had to be REMEMBERED per call site and
+    /// four of the five sites forgot it.
+    #[test]
+    fn every_edit_made_from_the_config_editor_keeps_it_open() {
+        // (name, the keys that make the change from an open editor)
+        type Path = (&'static str, Box<dyn Fn(&mut App)>);
+        let paths: Vec<Path> = vec![
+            (
+                "stepping the refresh interval",
+                Box::new(|app: &mut App| app.handle_key(key(KeyCode::Char('+'), false))),
+            ),
+            (
+                "committing a DESCRIPTION",
+                Box::new(|app: &mut App| {
+                    app.handle_key(key(KeyCode::Char('d'), false)); // DETAIL tab
+                    app.handle_key(key(KeyCode::Char('j'), false)); // → MODE
+                    app.handle_key(key(KeyCode::Char('j'), false)); // → DESCRIPTION
+                    app.handle_key(key(KeyCode::Enter, false));
+                    for c in "why this pane".chars() {
+                        app.handle_key(key(KeyCode::Char(c), false));
+                    }
+                    app.handle_key(key(KeyCode::Enter, false));
+                }),
+            ),
+            (
+                "choosing a MODE",
+                Box::new(|app: &mut App| {
+                    app.handle_key(key(KeyCode::Char('d'), false)); // DETAIL tab
+                    app.handle_key(key(KeyCode::Char('j'), false)); // → MODE
+                    app.handle_key(key(KeyCode::Enter, false)); // drop the list
+                    app.handle_key(key(KeyCode::Enter, false)); // take the choice
+                }),
+            ),
+        ];
+
+        for (what, act) in paths {
+            let mut app = sample_app();
+            app.handle_key(key(KeyCode::Char('e'), false)); // open the editor
+            assert!(app.config_modal_open(), "{what}: the editor opened");
+            act(&mut app);
+            // A REAL frame — the run loop re-syncs the widget instances from
+            // the tree before every draw, which is where the rebuild happens.
+            let f = frame(&mut app, 90, 26);
+            assert!(
+                app.config_modal_open(),
+                "{what}: the editor closed on the keystroke that made the edit"
+            );
+            assert!(f.contains("config"), "{what}: and it is still drawn: {f}");
+        }
+    }
+
+    /// A rebuild keeps the operator's place, and keeps the config it was
+    /// rebuilt FOR — the two halves that used to be in tension.
+    #[test]
+    fn a_rebuilt_widget_keeps_its_cursor_but_takes_the_new_config() {
+        let mut app = sample_app();
+        let id = app.tree.focused_leaf().map(Tile::id).expect("a pane");
+        let _ = frame(&mut app, 90, 26);
+
+        // Move the cursor off the top, and search for something.
+        app.handle_key(key(KeyCode::Char('j'), false));
+        let before = app
+            .store
+            .get(&id)
+            .and_then(|w| w.grid())
+            .map(|g| g.query().to_string());
+
+        // A config change from OUTSIDE the widget forces the rebuild.
+        app.set_leaf_config(id, &serde_json::json!({"description": "changed"}));
+        let _ = frame(&mut app, 90, 26);
+
+        // The instance was rebuilt for the new config...
+        assert_eq!(app.focused_description(), "changed");
+        // ...and the interaction state came across rather than resetting.
+        let after = app
+            .store
+            .get(&id)
+            .and_then(|w| w.grid())
+            .map(|g| g.query().to_string());
+        assert_eq!(before, after, "the search survived the rebuild");
     }
 
     /// `Ctrl-R` opens the finder — the reverse-search reflex, on its own key

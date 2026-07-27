@@ -1442,6 +1442,54 @@ impl Grid {
         newly
     }
 
+    /// Take over the INTERACTION state of the grid this one replaces.
+    ///
+    /// A widget is rebuilt whenever its config changes, because some widgets
+    /// cache config at construction (`SourceWidget` holds its source name), and
+    /// one that kept reading the old config after the operator changed it was a
+    /// real bug. But a rebuilt widget arrives with a fresh `Grid` — Normal mode,
+    /// cursor at the top, nothing fired — so the rebuild silently threw away
+    /// everything the operator was doing.
+    ///
+    /// The two requirements only look opposed. The config half of a grid SHOULD
+    /// come from the new config; the interaction half should survive, because
+    /// the operator did not stop interacting. So the rebuild carries it over and
+    /// neither has to give way.
+    ///
+    /// This is why no call site has to remember anything. Suppressing the
+    /// rebuild instead — which is what `mark_configured` does — has to be
+    /// remembered at every place that writes a config, and four of the five
+    /// places forgot: stepping the refresh interval, choosing a source, and
+    /// committing a MODE or a DESCRIPTION each dropped the editor the operator
+    /// was typing into, on the keystroke that made the edit.
+    ///
+    /// `fired` comes across too. It is the alert dedup set, and a grid that
+    /// forgot it re-raised every already-matching alert the moment any config
+    /// changed — each one a blocking notifier round trip.
+    pub fn adopt_interaction(&mut self, prev: &Grid) {
+        self.mode = prev.mode;
+        self.cursor = prev.cursor;
+        self.sel = prev.sel.clone();
+        self.col = prev.col;
+        self.highlight = prev.highlight;
+        self.query = prev.query.clone();
+        self.searching = prev.searching;
+        self.anchor = prev.anchor;
+        self.anchor_key = prev.anchor_key.clone();
+        self.edit_cursor = prev.edit_cursor;
+        self.last_ncols = prev.last_ncols;
+        self.top = prev.top;
+        self.prompt = prev.prompt.clone();
+        self.fired = prev.fired.clone();
+        self.area_w = prev.area_w;
+        self.area_h = prev.area_h;
+        // NOT carried, on purpose: `hidden`, `filters`, `highlights`, `alerts`,
+        // `columns_cfg` and `unparsed` are the CONFIG half — taking those from
+        // the old grid is exactly the "kept reading the old config" bug. Nor
+        // `notices`, which belong to the new config's own parse, nor
+        // `tail_at_top`, which the widget's constructor sets from what it is.
+    }
+
     /// Drain the config notices this grid has raised since the last call.
     pub fn take_notices(&mut self) -> Vec<FiredAlert> {
         std::mem::take(&mut self.notices)
