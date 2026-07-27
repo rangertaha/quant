@@ -111,6 +111,10 @@ pub fn all(config_dir: &Path) -> Vec<File> {
             path: super::command::path(config_dir),
             default: super::command::default_file(),
         },
+        File {
+            path: super::action::path(config_dir),
+            default: super::action::default_file(),
+        },
     ]
 }
 

@@ -17,6 +17,7 @@ pub(crate) fn oops(e: impl std::fmt::Display) -> Error {
     Error::Other(anyhow::anyhow!("console: {e}"))
 }
 
+pub mod action;
 pub mod chrome;
 pub mod command;
 pub mod complete;

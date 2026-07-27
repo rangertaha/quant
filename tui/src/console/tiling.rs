@@ -887,6 +887,9 @@ pub struct App {
     descriptions: super::command::Descriptions,
     /// Frame and widget timings. Always collecting — see [`super::perf`].
     perf: super::perf::Perf,
+    /// Row actions offered on every grid, from `console/actions.toml`. A pane's
+    /// own are merged over these at menu time — see [`super::action`].
+    default_actions: Vec<super::action::Action>,
     /// The container an operator SELECTED with `focus parent`, by id.
     ///
     /// By id, not by a level count, because the selection has to expire when
@@ -1147,6 +1150,7 @@ impl App {
             float_rects: Vec::new(),
             descriptions: super::command::Descriptions::builtin(),
             perf: super::perf::Perf::new(),
+            default_actions: Vec::new(),
             selected: None,
             drag: None,
             key_echo: false,
@@ -6128,6 +6132,12 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         app.theme = super::theme::load(&dir);
         // The data sources a grid can read from — built-ins unless configured.
         app.sources = super::sources::load(&dir);
+        // The row actions every grid offers.
+        let (actions, action_problems) = super::action::load(&dir);
+        app.default_actions = actions;
+        for p in action_problems {
+            app.status = (p, Severity::Warn);
+        }
         // And the operator's own words for what each command does.
         let (descriptions, problems) = super::command::load(&dir);
         app.descriptions = descriptions;

@@ -659,6 +659,9 @@ pub struct Grid {
     filters: Vec<Filter>,
     highlights: Vec<Rule>,
     alerts: Vec<Alert>,
+    /// This pane's own row actions — see [`super::action`]. The file's defaults
+    /// are merged in at menu time, so they are NOT here.
+    actions: Vec<super::action::Action>,
     /// Explicit column order/inclusion; empty = infer from the data.
     columns_cfg: Vec<String>,
     /// Persisted rules this grid could NOT read, kept verbatim under their
@@ -701,6 +704,15 @@ impl Grid {
         let highlights = read_rules(config, "highlights", parse_rule, &mut unparsed);
         let filters = read_rules(config, "filters", parse_filter, &mut unparsed);
         let alerts = read_rules(config, "alerts", parse_alert, &mut unparsed);
+        // This pane's own row actions — merged with the file's defaults by the
+        // app at menu time, not here, so editing `actions.toml` reaches panes
+        // that are already open.
+        let actions = read_rules(
+            config,
+            "actions",
+            super::action::Action::parse,
+            &mut unparsed,
+        );
         // One notice per unreadable rule, drained by the host like any other:
         // an inactive rule the operator believes is armed is exactly the state
         // an alert exists to prevent.
@@ -715,6 +727,7 @@ impl Grid {
             })
             .collect();
         Grid {
+            actions,
             mode: Mode::Normal,
             cursor: 0,
             sel: None,
@@ -994,6 +1007,16 @@ impl Grid {
     pub fn set_area(&mut self, w: u16, h: u16) {
         self.area_w = w;
         self.area_h = h;
+    }
+
+    /// This pane's own row actions, before the file's defaults are merged in.
+    pub fn actions(&self) -> &[super::action::Action] {
+        &self.actions
+    }
+
+    /// Replace this pane's actions — the ACTIONS tab's write path.
+    pub fn set_actions(&mut self, actions: Vec<super::action::Action>) {
+        self.actions = actions;
     }
 
     /// Whether the live search line is drawn at all.
@@ -1550,6 +1573,10 @@ impl Grid {
             "filters": self.with_unparsed("filters", self.filters.iter().map(filter_json)),
             "highlights": self.with_unparsed("highlights", self.highlights.iter().map(rule_json)),
             "alerts": self.with_unparsed("alerts", self.alerts.iter().map(alert_json)),
+            "actions": self.with_unparsed(
+                "actions",
+                self.actions.iter().map(super::action::Action::to_value),
+            ),
         })
     }
 
