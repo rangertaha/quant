@@ -432,7 +432,25 @@ enum RuleKind {
     Alert,
 }
 
+/// What marks a mode label as a rule PROMPT rather than a plain mode.
+///
+/// Load-bearing, not decoration. The config editor is derived from the focused
+/// widget's mode label, and `chrome_means_editing` keeps it open across a
+/// prompt by recognising this suffix — so a rule kind whose label lacked it
+/// would make the editor vanish the moment that prompt opened, and the operator
+/// would type a rule blind. That is the bug `chrome_means_editing` exists to
+/// prevent, and it would come back silently.
+///
+/// Named here and asserted by a test over every [`RuleKind`], so a kind added
+/// later cannot forget it.
+const PROMPT_SUFFIX: char = '?';
+
 impl RuleKind {
+    /// Every kind, so a test can hold the invariants over all of them — a list
+    /// that is written down is one a new variant has to be added to.
+    #[cfg(test)]
+    const ALL: [RuleKind; 3] = [RuleKind::Filter, RuleKind::Highlight, RuleKind::Alert];
+
     fn label(self) -> &'static str {
         match self {
             RuleKind::Filter => "filter?",
@@ -702,7 +720,7 @@ impl Grid {
     /// Colocated with [`mode_str`](Self::mode_str), which produces these
     /// labels, so a new prompt kind cannot be added to one without the other.
     pub fn chrome_means_editing(label: Option<&str>) -> bool {
-        matches!(label, Some(l) if l == "edit" || l.ends_with('?'))
+        matches!(label, Some(l) if l == "edit" || l.ends_with(PROMPT_SUFFIX))
     }
 
     pub fn mode_str(&self) -> &'static str {
@@ -3194,6 +3212,43 @@ mod tests {
         // A click past the last row clamps to the last.
         assert!(g.click_row(9, &c, &r));
         assert_eq!(g.selected_key(&c, &r).as_deref(), Some("c"));
+    }
+
+    /// The config editor stays open while a rule is being typed, and that is
+    /// held up by the label's `?`.
+    ///
+    /// The editor is DERIVED from the focused widget's mode label, and the
+    /// label doubles as the prompt's display text. `chrome_means_editing`
+    /// bridges the two by recognising the suffix — so a rule kind whose label
+    /// lacked it would make the editor vanish the moment that prompt opened and
+    /// the operator would type a rule blind, which is exactly the bug that
+    /// function exists to prevent.
+    ///
+    /// One truth in two places, held by a convention. Until a widget can simply
+    /// SAY it is editing, this is what stops the convention being forgotten.
+    #[test]
+    fn every_rule_prompt_keeps_the_config_editor_open() {
+        for kind in RuleKind::ALL {
+            let label = kind.label();
+            assert!(
+                label.ends_with(PROMPT_SUFFIX),
+                "{kind:?}: {label:?} does not mark itself as a prompt"
+            );
+            assert!(
+                Grid::chrome_means_editing(Some(label)),
+                "{kind:?}: opening this prompt would close the editor over it"
+            );
+            // And the grammar is shown when it will not parse — a rejection
+            // with no shape to aim at is a prompt an operator cannot satisfy.
+            assert!(!kind.grammar().is_empty(), "{kind:?} has no grammar");
+        }
+        // Plain edit mode counts; ordinary modes do not, or the editor would be
+        // drawn over a widget nobody is configuring.
+        assert!(Grid::chrome_means_editing(Some("edit")));
+        for other in ["normal", "visual", "search", ""] {
+            assert!(!Grid::chrome_means_editing(Some(other)), "{other}");
+        }
+        assert!(!Grid::chrome_means_editing(None));
     }
 
     /// A poll cannot raise an unbounded number of alerts.
