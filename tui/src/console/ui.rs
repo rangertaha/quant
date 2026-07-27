@@ -214,8 +214,60 @@ impl TextInput {
         self.caret = 0;
     }
 
-    /// Handle one key. Returns whether it was consumed, so a caller can let
-    /// anything else fall through to its own bindings.
+    /// Handle one key event, modifiers included. Returns whether it was
+    /// consumed, so a caller can let anything else fall through to its own
+    /// bindings.
+    ///
+    /// The readline edits every terminal user has in their fingers — `Ctrl-W`
+    /// delete-word, `Ctrl-U` kill-to-start, `Ctrl-K` kill-to-end, `Ctrl-A`/
+    /// `Ctrl-E` for the ends — because a field that answers `Ctrl-W` by
+    /// inserting a `w` is worse than one that ignores it: the reflex is
+    /// universal, and the damage lands in the middle of what was typed. Any
+    /// OTHER control chord is refused rather than inserted, for the same
+    /// reason.
+    pub fn handle_key(&mut self, k: &crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            return match k.code {
+                KeyCode::Char('w') => {
+                    let head: String = self.value.chars().take(self.caret).collect();
+                    let kept = head.trim_end();
+                    let cut = kept
+                        .rfind(char::is_whitespace)
+                        .map(|i| kept[..i].chars().count() + 1)
+                        .unwrap_or(0);
+                    let tail: String = self.value.chars().skip(self.caret).collect();
+                    let head: String = head.chars().take(cut).collect();
+                    self.caret = head.chars().count();
+                    self.value = head + &tail;
+                    true
+                }
+                KeyCode::Char('u') => {
+                    self.value = self.value.chars().skip(self.caret).collect();
+                    self.caret = 0;
+                    true
+                }
+                KeyCode::Char('k') => {
+                    self.value = self.value.chars().take(self.caret).collect();
+                    true
+                }
+                KeyCode::Char('a') => {
+                    self.caret = 0;
+                    true
+                }
+                KeyCode::Char('e') => {
+                    self.caret = self.value.chars().count();
+                    true
+                }
+                // Not ours — and NOT a character to insert.
+                _ => false,
+            };
+        }
+        self.handle(k.code)
+    }
+
+    /// Handle one key by code alone, for callers that have no modifiers to
+    /// pass. Prefer [`handle_key`](Self::handle_key).
     pub fn handle(&mut self, code: crossterm::event::KeyCode) -> bool {
         use crossterm::event::KeyCode;
         match code {

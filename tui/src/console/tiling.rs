@@ -1264,8 +1264,13 @@ impl App {
     /// every CLICK, leaving only Ctrl-C: the console had to be killed. Rather
     /// than teach the owner to tolerate the stale state, the state is not
     /// allowed to persist.
+    /// The tab is the second way to orphan it, and it is one click away: the
+    /// click path reaches the config rail BEFORE the modal guard, so clicking
+    /// SOURCE mid-Name leaves a buffer whose tab is no longer showing.
     fn drop_orphaned_detail_edit(&mut self) {
-        if self.detail_edit.is_some() && !self.config_modal_open() {
+        let orphaned = !self.config_modal_open()
+            || self.config_tab() != super::config_modal::Tab::Detail;
+        if self.detail_edit.is_some() && orphaned {
             self.detail_edit = None;
         }
     }
@@ -1324,7 +1329,7 @@ impl App {
                 return;
             }
             Owner::Form => {
-                self.form_key(k.code);
+                self.form_key(&k);
                 return;
             }
             Owner::Relations => {
@@ -1341,9 +1346,17 @@ impl App {
                 self.source_picker_key(k.code);
                 return;
             }
+            // The return value is the point: a handler that DECLINES the key
+            // must not have swallowed it. `detail_key` refuses under three
+            // conditions and this arm used to return regardless, so any state
+            // the owner claimed but the handler would not serve ate every
+            // keystroke — Esc and `:` included — until the console was killed.
+            // Both known routes into that state are closed above; this makes
+            // the next one a fall-through instead of a lockup.
             Owner::DetailField => {
-                self.detail_key(&k);
-                return;
+                if self.detail_key(&k) {
+                    return;
+                }
             }
             // The grid's own search / rule prompt: the app's `:`/`g`/digit
             // leaders must not steal characters meant for its buffer.
@@ -1612,7 +1625,22 @@ impl App {
                 }
                 self.refresh_completion();
             }
-            KeyCode::Char(c) => {
+            // The readline edits, on the line's end (there is no caret here):
+            // `Ctrl-W` deletes the last word, `Ctrl-U` clears the line. Both are
+            // reflexes, and before this they typed a `w` and a `u` into the
+            // middle of a command instead.
+            KeyCode::Char('w') if ctrl => {
+                let kept = buf.trim_end();
+                let cut = kept.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                buf.truncate(cut);
+                self.refresh_completion();
+            }
+            KeyCode::Char('u') if ctrl => {
+                buf.clear();
+                self.refresh_completion();
+            }
+            // Any OTHER control chord is not a character to insert.
+            KeyCode::Char(c) if !ctrl => {
                 buf.push(c);
                 self.refresh_completion();
             }
@@ -2083,7 +2111,11 @@ impl App {
             } => children
                 .iter()
                 .enumerate()
-                .map(|(i, c)| super::render::tab_label(c, i))
+                // The STORED name, not the shouted label: completing `MONITOR`
+                // into the line would insert a value `:tab` had to match
+                // case-insensitively to accept — the same trap `:rename`
+                // documents avoiding.
+                .map(|(i, c)| super::render::tab_name(c, i))
                 .collect(),
             _ => Vec::new(),
         };
@@ -2117,6 +2149,13 @@ impl App {
             // one key rather than starting over.
             KeyCode::Backspace => {
                 if self.pending.chords.pop().is_none() {
+                    // The COUNT is pending state too. Popping only the chords
+                    // left a `5` armed with nothing on screen saying so: the
+                    // drawer stayed drawn (it renders on `pending.is_active()`)
+                    // while no longer taking keys, and the next action ran five
+                    // times — a resize five times as far — with no visible
+                    // cause. Esc already resets both.
+                    self.pending.reset();
                     self.drawer = false;
                 }
             }
@@ -2470,11 +2509,22 @@ impl App {
                 // Match a named leaf OR a named split — the default layout's
                 // tabs are named splits (monitor/activity), and the tab strip
                 // shows those names, so `:tab <name>` must resolve them too.
-                children.iter().position(|c| {
-                    matches!(c,
-                        Tile::Leaf { name: Some(nm), .. } | Tile::Split { name: Some(nm), .. }
-                        if nm == arg)
-                })
+                let named = |c: &Tile| match c {
+                    Tile::Leaf { name, .. } | Tile::Split { name, .. } => name.clone(),
+                };
+                // Exact first, then case-insensitively: the tab STRIP shows the
+                // name shouted (`MONITOR`), so an operator typing what they can
+                // see, and tab-completion offering it, must both resolve. An
+                // exact match still wins, so two tabs differing only in case
+                // stay addressable.
+                children
+                    .iter()
+                    .position(|c| named(c).as_deref() == Some(arg))
+                    .or_else(|| {
+                        children.iter().position(|c| {
+                            named(c).is_some_and(|nm| nm.eq_ignore_ascii_case(arg))
+                        })
+                    })
             }
         } else {
             None
@@ -2810,8 +2860,9 @@ impl App {
 
     /// Keys while the form is open: navigate fields, edit the focused one,
     /// Enter on Save collects + submits, Esc cancels.
-    fn form_key(&mut self, code: crossterm::event::KeyCode) {
+    fn form_key(&mut self, k: &KeyEvent) {
         use crossterm::event::KeyCode;
+        let code = k.code;
         let Some(form) = &mut self.form else { return };
         let n = form.fields.len();
         match code {
@@ -2865,7 +2916,7 @@ impl App {
                         // false for anything else, so Tab/Enter/Esc still reach
                         // the form's own handling above.
                         FieldInput::Text(t) => {
-                            t.handle(code);
+                            t.handle_key(k);
                         }
                         FieldInput::Bool(b) => {
                             if matches!(code, KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right) {
@@ -4598,6 +4649,142 @@ mod tests {
         );
     }
 
+    /// A control chord does not type its letter into the `:` line.
+    ///
+    /// Regression: every Ctrl chord fell through to the insert arm with its
+    /// modifier dropped, so `Ctrl-W` — the universal delete-word — appended a
+    /// `w`, emptied the completion popup, and submitted a command nobody typed.
+    #[test]
+    fn control_chords_edit_the_command_line_rather_than_typing_into_it() {
+        let mut app = sample_app();
+        for c in ":new team".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        assert_eq!(app.cmdline.as_deref(), Some("new team"));
+
+        app.handle_key(key(KeyCode::Char('w'), true)); // delete the word
+        assert_eq!(app.cmdline.as_deref(), Some("new "));
+        app.handle_key(key(KeyCode::Char('u'), true)); // kill the line
+        assert_eq!(app.cmdline.as_deref(), Some(""));
+        // An unbound control chord is ignored, not typed.
+        app.handle_key(key(KeyCode::Char('x'), true));
+        assert_eq!(app.cmdline.as_deref(), Some(""));
+    }
+
+    /// The same reflexes work in a form field, where there IS a caret.
+    #[test]
+    fn control_chords_edit_a_form_field_rather_than_typing_into_it() {
+        let mut t = super::super::ui::TextInput::new("delta neutral bot");
+        assert!(t.handle_key(&key(KeyCode::Char('w'), true)));
+        assert_eq!(t.value(), "delta neutral ");
+        assert!(t.handle_key(&key(KeyCode::Char('u'), true)));
+        assert_eq!(t.value(), "");
+
+        let mut t = super::super::ui::TextInput::new("abc");
+        assert!(t.handle_key(&key(KeyCode::Char('a'), true)), "to the start");
+        assert!(t.handle_key(&key(KeyCode::Char('k'), true)), "kill to end");
+        assert_eq!(t.value(), "");
+
+        let mut t = super::super::ui::TextInput::new("keep");
+        assert!(
+            !t.handle_key(&key(KeyCode::Char('x'), true)),
+            "an unbound control chord is refused"
+        );
+        assert_eq!(t.value(), "keep", "and types nothing");
+    }
+
+    /// Backspacing out of the which-key drawer leaves no armed count behind.
+    ///
+    /// Regression: Backspace popped the pending CHORDS and, finding none, shut
+    /// the drawer — while a typed count survived. The drawer then stayed drawn
+    /// (it renders on `pending.is_active()`) but no longer took keys, nothing
+    /// on screen showed the count, and the next action ran that many times.
+    #[test]
+    fn backspacing_out_of_the_drawer_disarms_the_count() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char(' '), false)); // open the drawer
+        assert!(app.drawer, "the drawer is open");
+        app.handle_key(key(KeyCode::Char('5'), false)); // arm a count
+        assert!(app.pending.is_active(), "the count took");
+        app.handle_key(key(KeyCode::Backspace, false)); // back out of it
+
+        assert!(!app.drawer);
+        assert!(
+            !app.pending.is_active(),
+            "nothing is still armed: {:?}",
+            app.pending
+        );
+    }
+
+    /// What Tab-completion inserts into `:tab` is a value `:tab` accepts.
+    ///
+    /// The offer pool was the DRAWN label, which the tab strip shouts, while
+    /// the command matched the stored name exactly: completing `:tab mon` gave
+    /// `:tab MONITOR`, and Enter then answered "no tab: MONITOR". The pool is
+    /// now the stored name, and the command also accepts what the strip shows,
+    /// so typing what is on screen works too.
+    #[test]
+    fn tab_completion_inserts_a_name_the_command_accepts() {
+        let mut app = sample_app();
+        let offers = app.completion_sources().tabs;
+        assert_eq!(offers, vec!["monitor".to_string()], "the stored name");
+
+        for c in ":tab ".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        app.handle_key(key(KeyCode::Char('m'), false));
+        app.handle_key(key(KeyCode::Tab, false));
+        assert_eq!(app.cmdline.as_deref(), Some("tab monitor"));
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(
+            !app.status.0.starts_with("no tab"),
+            "the completed line resolved: {}",
+            app.status.0
+        );
+
+        // And the label as DRAWN resolves as well.
+        app.run_command("tab MONITOR");
+        assert!(!app.status.0.starts_with("no tab"), "{}", app.status.0);
+        app.run_command("tab nosuchtab");
+        assert!(app.status.0.starts_with("no tab"), "{}", app.status.0);
+    }
+
+    /// Clicking another config tab while typing a DETAIL field does not wedge
+    /// the console.
+    ///
+    /// `input_owner` claims every key for the field while `detail_edit` is
+    /// `Some`, and `detail_key` refuses to serve unless the editor is on the
+    /// DETAIL tab — so with the tab changed underneath it, every keystroke was
+    /// swallowed by a handler that declined to handle it. Esc, Enter, `:`, all
+    /// dead; only Ctrl-C got out. The click path reaches the tab strip before
+    /// the modal guard, so this is one click away from a normal edit.
+    #[test]
+    fn changing_the_config_tab_while_typing_a_field_does_not_eat_every_key() {
+        use super::super::config_modal::Tab;
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
+        app.handle_key(key(KeyCode::Char('D'), false)); // DETAIL
+        app.handle_key(key(KeyCode::Enter, false)); // start typing NAME
+        assert!(app.detail_edit.is_some(), "a field is open");
+
+        // Click another tab in the config rail.
+        let _ = frame(&mut app, 90, 24);
+        let (x, _, y, tab) = *app
+            .config_tab_hits
+            .iter()
+            .find(|(.., t)| *t != Tab::Detail)
+            .expect("another tab is drawn");
+        app.handle_mouse(x, y);
+        assert_eq!(app.config_tab(), tab, "the click landed");
+
+        // The console still answers its keys.
+        app.handle_key(key(KeyCode::Char(':'), false));
+        assert!(
+            app.input_owner_is_command_line(),
+            "`:` still opens the command line"
+        );
+    }
+
     /// DETAIL is the operator's own labelling: what this widget is CALLED and
     /// what it is for. The name it writes is the one the pane's border shows —
     /// the same value `:rename` sets, not a second name that could disagree.
@@ -5665,7 +5852,7 @@ mod tests {
         ));
 
         for c in "Grcae".chars() {
-            app.form_key(KeyCode::Char(c));
+            app.form_key(&key(KeyCode::Char(c), false));
         }
         let val = |app: &App| match &app.form.as_ref().expect("form").fields[0].input {
             FieldInput::Text(t) => t.value().to_string(),
@@ -5675,20 +5862,20 @@ mod tests {
 
         // Fix the transposition in the MIDDLE: walk left and re-type.
         for _ in 0..3 {
-            app.form_key(KeyCode::Left);
+            app.form_key(&key(KeyCode::Left, false));
         }
-        app.form_key(KeyCode::Delete);
-        app.form_key(KeyCode::Delete);
-        app.form_key(KeyCode::Char('a'));
-        app.form_key(KeyCode::Char('c'));
+        app.form_key(&key(KeyCode::Delete, false));
+        app.form_key(&key(KeyCode::Delete, false));
+        app.form_key(&key(KeyCode::Char('a'), false));
+        app.form_key(&key(KeyCode::Char('c'), false));
         assert_eq!(val(&app), "Grace", "edited in place, not retyped");
 
         // Home/End reach both ends.
-        app.form_key(KeyCode::Home);
-        app.form_key(KeyCode::Char('>'));
+        app.form_key(&key(KeyCode::Home, false));
+        app.form_key(&key(KeyCode::Char('>'), false));
         assert_eq!(val(&app), ">Grace");
-        app.form_key(KeyCode::End);
-        app.form_key(KeyCode::Char('<'));
+        app.form_key(&key(KeyCode::End, false));
+        app.form_key(&key(KeyCode::Char('<'), false));
         assert_eq!(val(&app), ">Grace<");
     }
 
@@ -5706,14 +5893,14 @@ mod tests {
             &serde_json::Map::new(),
         ));
         let focus = |app: &App| app.form.as_ref().expect("form").focus;
-        app.form_key(KeyCode::Tab);
-        app.form_key(KeyCode::Tab);
+        app.form_key(&key(KeyCode::Tab, false));
+        app.form_key(&key(KeyCode::Tab, false));
         assert_eq!(focus(&app), 2);
-        app.form_key(KeyCode::BackTab);
+        app.form_key(&key(KeyCode::BackTab, false));
         assert_eq!(focus(&app), 1);
         // And it stops at the top rather than wrapping past it.
-        app.form_key(KeyCode::BackTab);
-        app.form_key(KeyCode::BackTab);
+        app.form_key(&key(KeyCode::BackTab, false));
+        app.form_key(&key(KeyCode::BackTab, false));
         assert_eq!(focus(&app), 0);
     }
 
