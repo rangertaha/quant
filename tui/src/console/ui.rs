@@ -61,7 +61,15 @@ pub fn modal_frame(f: &mut Frame, theme: &Theme, rect: Rect, title: &str) -> Rec
         .title_style(theme.focus())
         .borders(Borders::ALL)
         .border_type(theme.border_type)
-        .border_style(theme.border(true));
+        .border_style(theme.border(true))
+        // The interior is PANEL, the lifted ground every floating surface sits
+        // on. Left unpainted it was the page ground, while the rows drawn into
+        // it — `result_spans`, the dropdown, the config bodies — all use panel,
+        // so every modal had rows a shade off its own background. Painting it
+        // here fixes the help page, the finder and the picker at once, because
+        // the mismatch was never in any of them: it was in the frame they
+        // share.
+        .style(Style::default().bg(theme.panel));
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     inner
@@ -929,6 +937,43 @@ mod tests {
             ctrl,
             alt: false,
         }
+    }
+
+    /// Every floating surface sits on the SAME ground as the rows drawn into
+    /// it.
+    ///
+    /// The frame painted nothing, so a modal's interior was the page ground
+    /// while `result_spans`, the dropdown and the config bodies all drew on
+    /// panel — every modal had rows a shade off its own background. The
+    /// mismatch was never in the help page, the finder or the picker: it was in
+    /// the frame all three share.
+    #[test]
+    fn a_modal_and_the_rows_inside_it_share_one_background() {
+        let theme = Theme::dark();
+        let backend = ratatui::backend::TestBackend::new(30, 6);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            let inner = modal_frame(f, &theme, f.area(), "box");
+            f.render_widget(
+                ratatui::widgets::Paragraph::new(Line::from(result_spans(
+                    &theme,
+                    "  ",
+                    "a row",
+                    &[],
+                    false,
+                    inner.width as usize,
+                ))),
+                inner,
+            );
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        // The cell under an unselected row and a bare cell of the frame's
+        // interior are the same colour — otherwise the row reads as a band.
+        let row_bg = buf[(2, 1)].style().bg;
+        let empty_bg = buf[(2, 3)].style().bg;
+        assert_eq!(row_bg, Some(theme.panel), "the row is on panel");
+        assert_eq!(empty_bg, row_bg, "and so is the frame it sits in");
     }
 
     /// `Ctrl-W` cuts to where the last word begins, trailing space and all.
