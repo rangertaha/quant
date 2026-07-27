@@ -4061,10 +4061,13 @@ impl App {
         use ratatui::widgets::Clear;
         let area = f.area();
         let matches = picker.matches();
-        let w = 44u16.min(area.width.saturating_sub(4));
-        // Query line + the matches + the frame, bounded by the screen.
-        let h = (matches.len() as u16 + 3)
-            .max(6)
+        // Wide enough for the hint row AND for a qualified kind name like
+        // `records:instrument`, which the entity types make routine.
+        let w = 56u16.min(area.width.saturating_sub(4));
+        // Query line + the matches + the hint row + the frame, bounded by the
+        // screen.
+        let h = (matches.len() as u16 + 4)
+            .max(7)
             .min(area.height.saturating_sub(2));
         let rect = super::ui::centered(area, w, h);
         f.render_widget(Clear, rect);
@@ -4085,7 +4088,9 @@ impl App {
         ])];
         // Window the list so the selection is always on screen — a selection
         // scrolled out of view is indistinguishable from no selection at all.
-        let rows = inner.height.saturating_sub(1) as usize;
+        // The query line and the hint row are chrome, so neither is a row the
+        // list may use.
+        let rows = inner.height.saturating_sub(2) as usize;
         let top = picker.sel.saturating_sub(rows.saturating_sub(1));
         for (i, (kind, matched)) in matches.iter().enumerate().skip(top).take(rows) {
             let on = i == picker.sel;
@@ -4112,6 +4117,31 @@ impl App {
             lines.push(Line::from(spans));
         }
         f.render_widget(Paragraph::new(lines), inner);
+        // The keys, on the bottom row of the box.
+        //
+        // A search box does not announce that it is one, and `↑`/`↓` navigating
+        // a list you are also TYPING into is exactly the pairing an operator
+        // has no reason to assume works — so they do not try it, and a key that
+        // is never tried may as well not exist. The hint costs one row and
+        // answers the question where it is asked, rather than in a help page a
+        // tab away.
+        //
+        // `ui::hints` is the console's row-of-keys element, written and then
+        // left unused. This is the modal footer it was for.
+        if inner.height >= 2 {
+            f.render_widget(
+                Paragraph::new(super::ui::hints(
+                    &self.theme,
+                    &[
+                        ("type", "filter"),
+                        ("↑↓", "move"),
+                        ("⏎", "place"),
+                        ("esc", "cancel"),
+                    ],
+                )),
+                Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+            );
+        }
     }
 }
 
@@ -6423,6 +6453,100 @@ mod tests {
             app.picker.as_ref().expect("open").query.ends_with('j'),
             "`j` is typed, not a motion"
         );
+    }
+
+    /// `↑`/`↓` navigate the picker, end to end: opened by the real key
+    /// sequence, driven by real key events, asserted on what is DRAWN.
+    ///
+    /// Asserted on the rendered marker rather than on `sel`, because a
+    /// selection that moves in the state and not on screen is the same bug as
+    /// one that does not move at all.
+    #[test]
+    fn up_and_down_navigate_the_widget_picker() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('n'), false));
+        assert!(app.picker.is_some(), "the picker is open");
+
+        // Which kind carries the ▸ marker in the drawn frame.
+        let marked = |app: &mut App| -> String {
+            frame(app, 80, 24)
+                .lines()
+                .find(|l| l.contains('▸'))
+                .map(|l| {
+                    l.split('▸')
+                        .nth(1)
+                        .unwrap_or_default()
+                        .trim_matches(|c: char| c == ' ' || c == '│')
+                        .to_string()
+                })
+                .unwrap_or_default()
+        };
+
+        let first = marked(&mut app);
+        assert!(!first.is_empty(), "something is marked to begin with");
+
+        app.handle_key(key(KeyCode::Down, false));
+        let second = marked(&mut app);
+        assert_ne!(second, first, "↓ moved the selection");
+
+        app.handle_key(key(KeyCode::Down, false));
+        let third = marked(&mut app);
+        assert_ne!(third, second, "↓ again");
+
+        app.handle_key(key(KeyCode::Up, false));
+        assert_eq!(marked(&mut app), second, "↑ walked it back");
+
+        // Key REPEAT navigates too — holding an arrow down delivers Repeat, and
+        // the run loop passes everything that is not a Release.
+        let mut held = key(KeyCode::Down, false);
+        held.kind = KeyEventKind::Repeat;
+        app.handle_key(held);
+        assert_eq!(marked(&mut app), third, "a held arrow keeps moving");
+
+        // Wrapping, so the end of the list is not a dead end: from the top,
+        // ↑ goes to the last entry.
+        while marked(&mut app) != *app.picker.as_ref().unwrap().items.first().unwrap() {
+            app.handle_key(key(KeyCode::Up, false));
+        }
+        app.handle_key(key(KeyCode::Up, false));
+        assert_eq!(
+            marked(&mut app),
+            *app.picker.as_ref().unwrap().items.last().unwrap(),
+            "↑ from the top wraps to the end"
+        );
+
+        // And Enter places what is marked.
+        let chosen = marked(&mut app);
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.picker.is_none(), "closed");
+        let mut kinds = Vec::new();
+        fn walk(t: &Tile, out: &mut Vec<String>) {
+            match t {
+                Tile::Leaf { widget, .. } => out.push(widget.kind.clone()),
+                Tile::Split { children, .. } => children.iter().for_each(|c| walk(c, out)),
+            }
+        }
+        walk(&app.tree, &mut kinds);
+        assert!(kinds.contains(&chosen), "placed {chosen}: {kinds:?}");
+    }
+
+    /// The box says what keys work. `↑`/`↓` navigating a list you are also
+    /// typing into is not something an operator has reason to assume, so a key
+    /// with no hint is a key nobody tries.
+    #[test]
+    fn the_picker_names_its_keys() {
+        let mut app = sample_app();
+        app.open_picker(Place::Add);
+        let f = frame(&mut app, 80, 24);
+        for hint in ["type", "filter", "↑↓", "move", "place", "esc", "cancel"] {
+            assert!(f.contains(hint), "the box names {hint:?}: {f}");
+        }
+        // The hint is chrome, not a row the list may draw over: the last
+        // matching kind still has a row of its own.
+        let items = app.picker.as_ref().unwrap().items.clone();
+        let shown = items.iter().filter(|k| f.contains(k.as_str())).count();
+        assert!(shown > 0, "kinds are still listed: {f}");
     }
 
     /// Enter on a query that matches nothing says so and stays open — closing
