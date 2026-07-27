@@ -360,16 +360,23 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let file_name = path.file_name().and_then(|f| f.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!("{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    // A staging file that never made it to its destination is litter — and the
+    // name is unique per attempt, so a full disk or a cross-device rename would
+    // otherwise leave a new one in the directory on every save.
+    let staged = |e: std::io::Error, what: &str| {
+        let _ = std::fs::remove_file(&tmp);
+        Error::Other(anyhow::anyhow!("{what} {tmp:?}: {e}"))
+    };
     {
         let mut f = std::fs::File::create(&tmp)
             .map_err(|e| Error::Other(anyhow::anyhow!("create {tmp:?}: {e}")))?;
-        f.write_all(bytes)
-            .map_err(|e| Error::Other(anyhow::anyhow!("write {tmp:?}: {e}")))?;
-        f.sync_all()
-            .map_err(|e| Error::Other(anyhow::anyhow!("sync {tmp:?}: {e}")))?;
+        f.write_all(bytes).map_err(|e| staged(e, "write"))?;
+        f.sync_all().map_err(|e| staged(e, "sync"))?;
     }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| Error::Other(anyhow::anyhow!("rename {tmp:?} -> {path:?}: {e}")))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        Error::Other(anyhow::anyhow!("rename {tmp:?} -> {path:?}: {e}"))
+    })?;
     // Persist the rename itself: fsync the containing directory. Best-effort by
     // design — some filesystems don't support it, and a failure here must never
     // fail a write whose file data is already durable.

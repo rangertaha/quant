@@ -1,10 +1,13 @@
 //! Layout persistence — the console's Tile tree ⇄ local `tree.json`
 //! (tiling.md §6). The console is self-contained: layout lives on the local
 //! machine, not the server. Serialization is via a DTO so the runtime node
-//! ids never hit disk and unknown (newer) fields are PRESERVED across a
-//! rewrite (review 6.1); the version policy refuses to overwrite a
-//! newer-than-known file (6.2); a malformed file is set aside as
-//! `tree.json.bad-<n>` rather than lost (6.2).
+//! ids never hit disk and unknown (newer) fields are TOLERATED rather than
+//! rejected — a file carrying keys this build has never heard of still loads.
+//! They are not carried back out: a rewrite emits what this build knows, so
+//! what actually protects a newer file is the version policy, which refuses to
+//! overwrite it at all (6.2). A malformed file is set aside as
+//! `tree.json.bad-<n>` rather than lost, and if it cannot be set aside the
+//! console runs read-only so nothing overwrites it (6.2).
 
 use std::path::{Path, PathBuf};
 
@@ -25,7 +28,9 @@ struct TreeFile {
 }
 
 /// One node, tagged by which of `split`/`widget` is present. Unknown fields
-/// land in `extra` and round-trip unchanged.
+/// land in `extra`, which is what keeps an unfamiliar key from failing the
+/// parse; the tree they become has nowhere to hold them, so a rewrite does not
+/// carry them back out.
 #[derive(Serialize, Deserialize, Default)]
 struct NodeDto {
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -91,7 +96,18 @@ fn from_dto(d: NodeDto) -> Option<Tile> {
         ))
     } else if let Some(split) = d.split {
         let layout = SplitLayout::parse(&split)?;
-        let children: Vec<Tile> = d.children.into_iter().filter_map(from_dto).collect();
+        // A child that will not parse FAILS THE FILE. `filter_map` dropped it
+        // instead, and silently: one mistyped layout name ("columns") took its
+        // whole subtree — every pane and every widget config under it — the
+        // load reported nothing wrong, and the next save wrote the truncated
+        // tree back over the original. Failing here routes the file to
+        // `set_aside`, which is what this module promises for anything it
+        // cannot read.
+        let children: Vec<Tile> = d
+            .children
+            .into_iter()
+            .map(from_dto)
+            .collect::<Option<Vec<_>>>()?;
         Some(Tile::split_full(
             layout,
             d.name,
@@ -188,7 +204,11 @@ pub fn load(path: &Path) -> Loaded {
             let bad = set_aside(path);
             Loaded {
                 tree: blank(),
-                read_only: false,
+                // Only writable once the original is safely out of the way. If
+                // it could NOT be set aside (999 prior `.bad-N` files, a rename
+                // that failed), booting writable meant the next save overwrote
+                // the very file the set-aside existed to preserve.
+                read_only: bad.is_none(),
                 note: Some(match bad {
                     Some(p) => format!("unreadable layout set aside as {}", p.display()),
                     None => "layout file was unreadable — started blank".into(),
@@ -202,9 +222,13 @@ pub fn load(path: &Path) -> Loaded {
 /// Atomically write the tree to `path` (unique temp per process + rename, so
 /// two consoles cannot tear each other's writes — review 3.1).
 pub fn save(path: &Path, root: &Tile) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, to_json(root))?;
-    std::fs::rename(&tmp, path)
+    // The crate's own atomic writer rather than a second one here: it fsyncs
+    // the temp before the rename and the directory after it, so a crash cannot
+    // leave a zero-length `tree.json` where a layout used to be, and it cleans
+    // up its temp instead of leaving `tree.tmp.<pid>` in the config directory
+    // when the rename fails.
+    crate::client::paths::write_atomic(path, to_json(root).as_bytes())
+        .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 /// The single-instance lock path for a layout file.
@@ -216,17 +240,39 @@ pub fn lock_path(tree: &Path) -> PathBuf {
 /// process now owns writes; `false` when another live console holds it (the
 /// caller then runs read-only). A stale lock from a dead process is taken over.
 pub fn try_acquire(lock: &Path) -> bool {
-    if let Ok(s) = std::fs::read_to_string(lock) {
-        if let Ok(pid) = s.trim().parse::<u32>() {
-            if pid != std::process::id() && pid_alive(pid) {
-                return false;
-            }
-        }
-    }
     if let Some(parent) = lock.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(lock, std::process::id().to_string()).is_ok()
+    // CREATE_NEW, not read-then-write: read, decide, write is a race two
+    // consoles started together both win. Both found no lock, both wrote their
+    // pid, both ran writable, and the second to quit saved its older tree over
+    // the first's work. Only one process can create the file.
+    if create_lock(lock) {
+        return true;
+    }
+    // It exists. Ours, or a dead console's? Anything else owns it.
+    let held_by_live = std::fs::read_to_string(lock)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .is_some_and(|pid| pid != std::process::id() && pid_alive(pid));
+    if held_by_live {
+        return false;
+    }
+    // Take over a stale one. The window here is inherent without a real file
+    // lock, and it is only reachable when the recorded owner is already gone.
+    let _ = std::fs::remove_file(lock);
+    create_lock(lock)
+}
+
+/// Create the lock file only if it does not exist, writing our pid into it.
+fn create_lock(lock: &Path) -> bool {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock)
+        .and_then(|mut f| f.write_all(std::process::id().to_string().as_bytes()))
+        .is_ok()
 }
 
 /// Release a held lock (best-effort; a leftover file is reclaimed as stale).
@@ -252,9 +298,14 @@ fn pid_alive(pid: u32) -> bool {
 /// Rename an unreadable file to the first free `tree.json.bad-<n>` (never
 /// clobbering a prior one). Returns the path it went to.
 fn set_aside(path: &Path) -> Option<PathBuf> {
-    let base = path.as_os_str().to_string_lossy().to_string();
     for n in 1..1000 {
-        let cand = PathBuf::from(format!("{base}.bad-{n}"));
+        // Built on the OsString, not on `to_string_lossy`: a non-UTF-8 path
+        // component becomes U+FFFD in a lossy copy, so the candidate named a
+        // DIFFERENT (non-existent) directory — the rename failed, and the
+        // caller then booted writable over the file it meant to save.
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".bad-{n}"));
+        let cand = PathBuf::from(name);
         if !cand.exists() {
             return std::fs::rename(path, &cand).ok().map(|()| cand);
         }
@@ -266,6 +317,55 @@ fn set_aside(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// A child that will not parse takes the FILE down, not just itself.
+    ///
+    /// Regression: an unreadable node was filtered out of its parent's child
+    /// list, so one mistyped layout name deleted its whole subtree — panes,
+    /// names, widget configs — with `load` reporting success and the next save
+    /// making it permanent.
+    #[test]
+    fn an_unreadable_child_is_not_quietly_dropped() {
+        let json = r#"{"version":1,"tree":{"split":"tabbed","children":[
+            {"split":"columns","children":[{"widget":"account"},{"widget":"bots"}]},
+            {"widget":"runs"}]}}"#;
+        assert!(
+            matches!(from_json(json), Err(LoadError::Parse)),
+            "`columns` is not a layout — the file is unreadable, not two thirds readable"
+        );
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("tree.json");
+        std::fs::write(&path, json).expect("write");
+        let loaded = load(&path);
+        assert!(loaded.recovered, "it boots the default workspace");
+        assert!(
+            !path.exists(),
+            "and the original was set aside rather than left to be overwritten"
+        );
+        assert!(loaded.note.is_some_and(|n| n.contains("set aside")));
+    }
+
+    /// A file that could not be set aside is never written over.
+    #[test]
+    fn an_unreadable_file_that_cannot_be_moved_boots_read_only() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("tree.json");
+        std::fs::write(&path, "{ this is not json").expect("write");
+        // Occupy every set-aside name, so the rename has nowhere to go.
+        for n in 1..1000 {
+            std::fs::write(dir.path().join(format!("tree.json.bad-{n}")), "").expect("occupy");
+        }
+        let loaded = load(&path);
+        assert!(
+            loaded.read_only,
+            "the layout must not be saved over a file we could not preserve"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("still there"),
+            "{ this is not json"
+        );
+    }
 
     /// A structural fingerprint (ignores runtime ids) for round-trip checks.
     fn fp(t: &Tile) -> String {
@@ -317,13 +417,16 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fields_are_preserved() {
-        // A newer build wrote an extra node field; an older build must not
-        // strip it on the next save (review 6.1).
+    fn unknown_fields_do_not_break_the_parse() {
+        // A newer build wrote a field this one has never heard of. It must
+        // still load — the version gate, not this, is what stops an older build
+        // from overwriting a newer file.
         let json = r#"{"version":1,"tree":{"widget":"bots","future_field":42}}"#;
-        let file: TreeFile = serde_json::from_str(json).unwrap();
-        let out = serde_json::to_string(&file).unwrap();
-        assert!(out.contains("future_field"), "{out}");
+        let tree = from_json(json).expect("loads anyway");
+        assert!(matches!(tree, Tile::Leaf { .. }));
+        // What it does NOT do is carry the key back out — the tree has nowhere
+        // to hold it. Asserted so the module doc and the code agree.
+        assert!(!to_json(&tree).contains("future_field"));
     }
 
     #[test]
@@ -375,6 +478,24 @@ mod tests {
         // release removes it.
         release(&lock);
         assert!(!lock.exists());
+    }
+
+    /// Two consoles starting together: exactly one gets write access.
+    ///
+    /// Regression: the lock was read, judged, then written — so both processes
+    /// found it free and both wrote their pid. Both ran writable, and the one
+    /// that quit second saved its older tree over the other's work.
+    #[test]
+    fn only_one_holder_can_take_a_free_lock() {
+        let dir = tempdir().unwrap();
+        let lock = dir.path().join("tree.lock");
+        assert!(create_lock(&lock), "the first creation wins");
+        assert!(
+            !create_lock(&lock),
+            "a second creation of the same lock cannot succeed"
+        );
+        // Our OWN lock is still ours on a re-acquire (a reload, not a rival).
+        assert!(try_acquire(&lock));
     }
 
     #[test]
