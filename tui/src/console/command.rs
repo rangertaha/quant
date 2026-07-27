@@ -47,6 +47,12 @@ pub const ALL: &[Command] = &[
         help: "leave the console",
     },
     Command {
+        name: "sources",
+        aliases: &[],
+        args: "[start|stop|restart NAME]",
+        help: "list the data-source services, or drive one",
+    },
+    Command {
         name: "write",
         aliases: &["w"],
         args: "",

@@ -14,20 +14,46 @@ use super::data::Client;
 use super::tile::Tile;
 use super::widget::{self, DataKey, Snapshot};
 
-/// The routes the currently-VISIBLE widgets need (perf: hidden tabs fetch
-/// nothing — only the focused child of a Tabbed/Stacked split is descended).
-pub fn visible_routes(tree: &Tile) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    collect(tree, &mut set);
-    set.into_iter().collect()
+/// What the currently-VISIBLE widgets need: routes to poll, and sources to run.
+///
+/// ONE walk for both. The rule about what counts as visible — only the focused
+/// child of a Tabbed/Stacked split is descended, so hidden tabs cost nothing —
+/// is subtle enough that a second copy for sources would eventually disagree
+/// with this one about which widgets are live.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Needs {
+    pub routes: Vec<String>,
+    pub sources: Vec<String>,
 }
 
-fn collect(t: &Tile, set: &mut BTreeSet<String>) {
+pub fn visible_needs(tree: &Tile) -> Needs {
+    let mut routes = BTreeSet::new();
+    let mut sources = BTreeSet::new();
+    collect(tree, &mut routes, &mut sources);
+    Needs {
+        routes: routes.into_iter().collect(),
+        sources: sources.into_iter().collect(),
+    }
+}
+
+/// The routes half, for callers that only poll.
+pub fn visible_routes(tree: &Tile) -> Vec<String> {
+    visible_needs(tree).routes
+}
+
+fn collect(t: &Tile, routes: &mut BTreeSet<String>, sources: &mut BTreeSet<String>) {
     match t {
         Tile::Leaf { widget, .. } => {
             if let Some(w) = widget::build(&widget.kind, &widget.config) {
-                for DataKey::Route(r) in w.data_needs() {
-                    set.insert(r);
+                for need in w.data_needs() {
+                    match need {
+                        DataKey::Route(r) => {
+                            routes.insert(r);
+                        }
+                        DataKey::Source(s) => {
+                            sources.insert(s);
+                        }
+                    }
                 }
             }
         }
@@ -39,11 +65,11 @@ fn collect(t: &Tile, set: &mut BTreeSet<String>) {
         } => {
             if layout.orientation() == super::tile::Orientation::Stack {
                 if let Some(c) = children.get(*focused) {
-                    collect(c, set);
+                    collect(c, routes, sources);
                 }
             } else {
                 for c in children {
-                    collect(c, set);
+                    collect(c, routes, sources);
                 }
             }
         }
@@ -172,6 +198,52 @@ mod tests {
             visible_routes(&t),
             vec!["/bots".to_string(), "/runs".to_string()]
         );
+    }
+
+    /// One walk, both ingresses. A widget reading a data source must not also
+    /// be counted as a route to poll, and the visibility rule must be the same
+    /// for both — a second traversal would eventually disagree about which
+    /// widgets are live.
+    #[test]
+    fn one_walk_separates_routes_from_sources_and_honours_visibility() {
+        use crate::console::tile::WidgetSpec;
+        let mut src = WidgetSpec::new("source");
+        src.config
+            .insert("source".into(), serde_json::json!("books"));
+        let mut hidden = WidgetSpec::new("source");
+        hidden
+            .config
+            .insert("source".into(), serde_json::json!("ledger"));
+
+        let mut t = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::split(
+                    SplitLayout::Cols,
+                    vec![Tile::leaf("bots"), Tile::leaf_named(None, src)],
+                ),
+                Tile::leaf_named(None, hidden),
+            ],
+        );
+        if let Tile::Split { focused, .. } = &mut t {
+            *focused = 0;
+        }
+        let needs = visible_needs(&t);
+        assert_eq!(needs.routes, vec!["/bots".to_string()]);
+        assert_eq!(
+            needs.sources,
+            vec!["books".to_string()],
+            "the hidden tab's source is not started just by existing"
+        );
+        // The thin wrapper agrees with the walk it delegates to.
+        assert_eq!(visible_routes(&t), needs.routes);
+
+        if let Tile::Split { focused, .. } = &mut t {
+            *focused = 1;
+        }
+        let needs = visible_needs(&t);
+        assert!(needs.routes.is_empty());
+        assert_eq!(needs.sources, vec!["ledger".to_string()]);
     }
 
     #[test]

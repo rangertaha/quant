@@ -1156,6 +1156,212 @@ impl Widget for TableWidget {
     }
 }
 
+/// A grid backed by a **data source** rather than a server route.
+///
+/// The widget an operator gets by picking a source on the SOURCE tab: it names
+/// a source, the supervisor runs the driver, and this draws whatever comes
+/// back. It knows nothing about SQL, sockets or retries — only that a source
+/// with this name may have produced a table.
+///
+/// The state is drawn as a row, not merely used for a title tint. A grid that
+/// has gone quiet because its driver died at 3am and one whose query
+/// legitimately returns nothing are the same empty box otherwise, which is the
+/// failure the whole supervisor exists to prevent — it would be undone here by
+/// rendering only the rows.
+pub struct SourceWidget {
+    source: String,
+    grid: Grid,
+}
+
+impl SourceWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> SourceWidget {
+        SourceWidget {
+            source: config
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            grid: Grid::from_config(config),
+        }
+    }
+
+    pub(crate) fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        match snap.source(&self.source) {
+            Some(view) => (view.table.columns.clone(), view.table.rows.clone()),
+            // Not running yet, or no source configured. One column and a row
+            // saying which, rather than a blank box the operator has to guess at.
+            None => (
+                vec![gcol("status", "status", Align::Left)],
+                vec![GridRow {
+                    key: "status".into(),
+                    cells: vec![GridCell::text(if self.source.is_empty() {
+                        "no data source selected — open the config and pick one".to_string()
+                    } else {
+                        format!("{}: not running", self.source)
+                    })
+                    .toned(Tone::Muted)],
+                }],
+            ),
+        }
+    }
+}
+
+impl Widget for SourceWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta::grid()
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        if self.source.is_empty() {
+            Vec::new()
+        } else {
+            vec![DataKey::Source(self.source.clone())]
+        }
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let (c, r) = self.data(snap);
+        self.grid.render(&c, &r)
+    }
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        grid_key(&mut self.grid, key, &c, &r, "source")
+    }
+    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
+        let (c, r) = self.data(snap);
+        grid_poll(&mut self.grid, &c, &r, "source")
+    }
+    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
+        attach_grid(&mut self.grid, registry);
+    }
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
+    }
+    fn on_area(&mut self, w: u16, h: u16) {
+        self.grid.set_area(w, h);
+    }
+    /// The source's own state, so a dead driver is visible in the title rather
+    /// than only in a `sources` widget the operator may not have open.
+    fn mode(&self) -> Option<&str> {
+        self.grid.mode_chrome()
+    }
+}
+
+/// Every data-source service: what it is, what it is doing, and what broke.
+///
+/// This is the whole reason the console runs a supervisor rather than spawning
+/// tasks and hoping. A source that died at 3am and a source with nothing to say
+/// produce the same empty grid; the difference only exists if something shows
+/// it. Driven by `:sources start|stop|restart <name>`.
+///
+/// It reads the snapshot like any other widget rather than holding a reference
+/// to the supervisor — a widget that could reach the supervisor could also stop
+/// a service from inside `view`, which is a render pass.
+pub struct SourcesWidget {
+    grid: Grid,
+}
+
+impl SourcesWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> SourcesWidget {
+        SourcesWidget {
+            grid: Grid::from_config(config),
+        }
+    }
+
+    pub(crate) fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        let columns = vec![
+            gcol("source", "source", Align::Left),
+            gcol("state", "state", Align::Left),
+            gcol("rows", "rows", Align::Right),
+            gcol("seen", "seen", Align::Right),
+            gcol("quiet", "quiet", Align::Right),
+            gcol("detail", "detail", Align::Left),
+        ];
+        let rows = snap
+            .source_names()
+            .into_iter()
+            .filter_map(|name| {
+                let view = snap.source(&name)?;
+                // A failing source is toned by its state, so the eye lands on
+                // it without reading the column.
+                let tone = match view.state.as_str() {
+                    "failed" => Tone::Danger,
+                    "retrying" | "lagging" => Tone::Warn,
+                    "running" => Tone::Ok,
+                    _ => Tone::Muted,
+                };
+                Some(GridRow {
+                    key: name.clone(),
+                    cells: vec![
+                        GridCell::text(name),
+                        GridCell::text(view.state.clone()).toned(tone),
+                        GridCell::text(view.table.len().to_string()),
+                        GridCell::text(view.received.to_string()),
+                        // "never" is the tell for a source that connected and
+                        // has said nothing since — indistinguishable from a
+                        // healthy quiet one without it.
+                        GridCell::text(match view.quiet_for {
+                            Some(s) => format!("{s}s"),
+                            None => "never".into(),
+                        })
+                        .toned(if view.quiet_for.is_none() {
+                            Tone::Warn
+                        } else {
+                            Tone::Text
+                        }),
+                        GridCell::text(match (&view.error, view.dropped) {
+                            (Some(e), _) => e.clone(),
+                            (None, d) if d > 0 => format!("{d} batches dropped"),
+                            _ => String::new(),
+                        })
+                        .toned(Tone::Muted),
+                    ],
+                })
+            })
+            .collect();
+        (columns, rows)
+    }
+}
+
+impl Widget for SourcesWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta::grid()
+    }
+    fn data_needs(&self) -> Vec<DataKey> {
+        // It reports on whatever is already running; asking for a source here
+        // would start one just by looking at the list.
+        Vec::new()
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let (c, r) = self.data(snap);
+        self.grid.render(&c, &r)
+    }
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let (c, r) = self.data(snap);
+        grid_key(&mut self.grid, key, &c, &r, "sources")
+    }
+    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
+        let (c, r) = self.data(snap);
+        grid_poll(&mut self.grid, &c, &r, "sources")
+    }
+    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
+        attach_grid(&mut self.grid, registry);
+    }
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
+    }
+    fn on_area(&mut self, w: u16, h: u16) {
+        self.grid.set_area(w, h);
+    }
+    fn mode(&self) -> Option<&str> {
+        self.grid.mode_chrome()
+    }
+}
+
 #[cfg(test)]
 mod records_key_tests {
     use super::*;

@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::Value;
 
 use super::grid::{Column, Grid, GridRow};
+use super::table::Table;
 
 use super::trie::Chord;
 
@@ -134,17 +135,51 @@ impl WidgetMeta {
     }
 }
 
-/// A server data dependency, by route key. The runtime fetches/coalesces these.
+/// A data dependency this widget has this frame. The runtime resolves and
+/// coalesces these — the widget never fetches.
+///
+/// Two kinds because the console has two ingresses: a ROUTE is polled off
+/// `quant serve` by [`Fetcher`](crate::console::fetch::Fetcher), and a SOURCE is
+/// produced by a supervised driver that needs no server at all
+/// ([`source`](crate::console::source)). A widget declares which it wants and
+/// stays out of the difference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DataKey {
     Route(String),
+    Source(String),
 }
 
-/// Server data available to `view`, keyed by route. Filled by the fetch layer
-/// (a later stage); `view` only reads it.
+/// What a data source has produced, for `view` to read.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SourceView {
+    pub table: Table,
+    /// One word for the widget's title — `running`, `retrying`, `failed`. A
+    /// grid that has gone quiet because its driver died must not look the same
+    /// as one whose query legitimately returns nothing.
+    pub state: String,
+    /// The last error, if the source is in a state that carries one.
+    pub error: Option<String>,
+    /// Rows delivered since the service started. With `quiet_for` this is what
+    /// separates "running and legitimately empty" from "running and dead" —
+    /// the state word alone says `running` for both.
+    pub received: u64,
+    /// Seconds since the last row, or `None` if none ever arrived.
+    pub quiet_for: Option<u64>,
+    /// Batches dropped for a full sink.
+    pub dropped: u64,
+}
+
+/// Data available to `view`. Filled by the two ingress layers; `view` only
+/// reads it.
+///
+/// Routes and sources are kept in SEPARATE maps rather than sharing a key
+/// space. A source named `bots` and the route `/bots` are different things, and
+/// one namespace would let an operator's choice of source name silently shadow
+/// a server route.
 #[derive(Debug, Default, Clone)]
 pub struct Snapshot {
     data: HashMap<String, Value>,
+    sources: HashMap<String, SourceView>,
 }
 
 impl Snapshot {
@@ -153,6 +188,25 @@ impl Snapshot {
     }
     pub fn get(&self, route: &str) -> Option<&Value> {
         self.data.get(route)
+    }
+    /// Record what a source has produced.
+    pub fn set_source(&mut self, name: impl Into<String>, view: SourceView) {
+        self.sources.insert(name.into(), view);
+    }
+    /// What a source has produced, if it is running at all.
+    pub fn source(&self, name: &str) -> Option<&SourceView> {
+        self.sources.get(name)
+    }
+    /// Every source that has a view, in name order — for the status board.
+    pub fn source_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.sources.keys().cloned().collect();
+        names.sort();
+        names
+    }
+    /// Forget every source not in `keep` — a source the operator removed from
+    /// the config must not leave its last rows on screen forever, looking live.
+    pub fn retain_sources(&mut self, keep: &[String]) {
+        self.sources.retain(|k, _| keep.iter().any(|n| n == k));
     }
 }
 
@@ -591,6 +645,10 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         // A self-streaming demo table — needs no server, so the console can be
         // driven and designed with nothing running.
         "mock" => Some(Box::new(MockWidget::new(config))),
+        // A grid fed by a data source rather than a server route.
+        "source" => Some(Box::new(SourceWidget::new(config))),
+        // The supervisor's own status board.
+        "sources" => Some(Box::new(SourcesWidget::new(config))),
         "plugins" => Some(Box::new(PluginsWidget::new())),
         "empty" => Some(Box::new(EmptyWidget)),
         _ => None,
@@ -601,7 +659,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
 pub fn catalog() -> &'static [&'static str] {
     &[
         "account", "bots", "brokers", "flow", "runs", "alerts", "notices", "detail", "plugins",
-        "mock",
+        "source", "sources", "mock",
     ]
 }
 
@@ -847,17 +905,131 @@ mod tests {
         let w = build("bots", &cfg).expect("bots is a kind");
         assert_eq!(w.data_needs(), vec![DataKey::Route("/bots".into())]);
         assert!(build("nope", &cfg).is_none());
-        // Every catalog kind builds. All but the LOCAL-DATA widgets declare a
-        // server route: notices/detail read console state, and `mock` generates
-        // its own stream — needing no server is the whole point of it.
+        // Every catalog kind builds, in one of three categories.
         for kind in catalog() {
             let w = build(kind, &cfg).unwrap_or_else(|| panic!("catalog kind {kind} builds"));
-            if matches!(*kind, "notices" | "detail" | "mock") {
-                assert!(w.data_needs().is_empty(), "{kind} is local, no route");
-            } else {
-                assert!(!w.data_needs().is_empty(), "{kind} declares data");
+            match *kind {
+                // LOCAL: notices/detail read console state, `mock` generates its
+                // own stream, and `sources` reports on services already running
+                // — asking for a source there would start one just by looking
+                // at the list.
+                "notices" | "detail" | "mock" | "sources" => {
+                    assert!(w.data_needs().is_empty(), "{kind} is local, no route");
+                }
+                // CONFIGURED: a source-backed grid needs nothing until the
+                // operator names a source. Declaring one while unconfigured
+                // would start a service with an empty name.
+                "source" => {
+                    assert!(w.data_needs().is_empty(), "unconfigured, so nothing to run");
+                    let named = build(
+                        "source",
+                        &BTreeMap::from([("source".to_string(), json!("books"))]),
+                    )
+                    .expect("source builds");
+                    assert_eq!(
+                        named.data_needs(),
+                        vec![DataKey::Source("books".into())],
+                        "once named it asks for a SOURCE, not a route"
+                    );
+                }
+                // Everything else is a server route.
+                _ => assert!(!w.data_needs().is_empty(), "{kind} declares data"),
             }
         }
+    }
+
+    /// A source-backed grid says WHY it is empty. An unconfigured one and a
+    /// configured-but-not-running one are different problems with different
+    /// fixes, and a blank box is neither.
+    #[test]
+    fn a_source_grid_explains_an_empty_box_instead_of_showing_one() {
+        let snap = Snapshot::default();
+        let unconfigured = SourceWidget::new(&BTreeMap::new());
+        let (_, rows) = unconfigured.data(&snap);
+        assert!(
+            rows[0].cells[0].text.contains("no data source selected"),
+            "got {:?}",
+            rows[0].cells[0].text
+        );
+
+        let cfg = BTreeMap::from([("source".to_string(), json!("books"))]);
+        let named = SourceWidget::new(&cfg);
+        let (_, rows) = named.data(&snap);
+        assert!(
+            rows[0].cells[0].text.contains("books") && rows[0].cells[0].text.contains("not running"),
+            "got {:?}",
+            rows[0].cells[0].text
+        );
+
+        // Once the supervisor has produced something, the table is the table.
+        let mut snap = Snapshot::default();
+        snap.set_source(
+            "books",
+            SourceView {
+                table: Table::of(&["title"], vec![crate::console::table::row("a", &["Dune"])]),
+                state: "running".into(),
+                error: None,
+                received: 1,
+                quiet_for: Some(0),
+                dropped: 0,
+            },
+        );
+        let (cols, rows) = named.data(&snap);
+        assert_eq!(cols[0].title, "title");
+        assert_eq!(rows[0].cells[0].text, "Dune");
+    }
+
+    /// The status board's whole job: a source that connected and then went
+    /// silent must not read like a healthy one with nothing to say.
+    #[test]
+    fn the_status_board_separates_quiet_from_dead() {
+        let mut snap = Snapshot::default();
+        snap.set_source(
+            "live",
+            SourceView {
+                table: Table::empty(),
+                state: "running".into(),
+                error: None,
+                received: 12,
+                quiet_for: Some(3),
+                dropped: 0,
+            },
+        );
+        snap.set_source(
+            "dead",
+            SourceView {
+                table: Table::empty(),
+                state: "failed".into(),
+                error: Some("connection refused".into()),
+                received: 0,
+                quiet_for: None,
+                dropped: 0,
+            },
+        );
+        let w = SourcesWidget::new(&BTreeMap::new());
+        let (_, rows) = w.data(&snap);
+        // Sorted by name, so `dead` first.
+        assert_eq!(rows[0].key, "dead");
+        assert_eq!(rows[0].cells[1].text, "failed");
+        assert_eq!(rows[0].cells[1].tone, Tone::Danger);
+        assert_eq!(rows[0].cells[4].text, "never", "it has never delivered a row");
+        assert_eq!(rows[0].cells[5].text, "connection refused");
+        assert_eq!(rows[1].key, "live");
+        assert_eq!(rows[1].cells[3].text, "12", "seen 12 even though empty now");
+        assert_eq!(rows[1].cells[4].text, "3s");
+    }
+
+    /// A source dropped from the config must not leave its last rows on screen
+    /// looking live.
+    #[test]
+    fn forgetting_a_source_clears_what_it_left_behind() {
+        let mut snap = Snapshot::default();
+        snap.set_source("gone", SourceView::default());
+        snap.set_source("kept", SourceView::default());
+        snap.retain_sources(&["kept".to_string()]);
+        assert!(snap.source("gone").is_none());
+        assert!(snap.source("kept").is_some());
+        assert_eq!(snap.source_names(), vec!["kept".to_string()]);
     }
 
     #[test]

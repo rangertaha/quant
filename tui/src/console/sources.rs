@@ -57,9 +57,8 @@ pub struct Source {
     pub refresh: String,
 }
 
-// Exercised by this module's tests, but nothing in the app calls them yet: the
-// supervisor is wired to the render tick in a later commit (task #21 — it lands
-// on the Msg funnel rather than polling). REMOVE with that change.
+// See the note in `super::source`: no lib target, so test-only callers of
+// `is_runnable` read as dead.
 #[allow(dead_code)]
 impl Source {
     /// The runtime configuration this entry starts a service from.

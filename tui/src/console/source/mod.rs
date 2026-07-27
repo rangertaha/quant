@@ -35,13 +35,15 @@
 //! trait being small and the supervisor doing the hard part — an author writes
 //! `describe` and `run` and gets retries, backoff, cancellation, backpressure
 //! and a status row for free.
-
-// The data-source runtime is complete and tested, but the app does not read it yet —
-// the widget seam and the render-tick drain land in the next commit. Without
-// this the whole module reads as dead in a crate that has no lib target.
-// REMOVE when `tiling` consumes it; a stale allow here would hide a real
-// unused item later.
+// `quant-tui` builds as two BINARIES with no lib target, so `dead_code` cannot
+// see `#[cfg(test)]` usage: every item here that only tests call reads as dead.
+// The items below are this module's public surface — a driver author calls
+// `Config::new`, `kinds`, `Sink::dropped`; `:sources` and the status board grew
+// out of the rest. Giving the crate a lib target is the structural fix and
+// removes this (tracked as its own task); a blanket allow is the cost until then.
 #![allow(dead_code)]
+
+
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,7 +61,9 @@ pub mod sse;
 
 mod supervisor;
 
-#[allow(unused_imports)] // consumed by `tiling` in the next commit
+// `Service` is what `Supervisor::services()` yields, so a caller must be able
+// to name it even though nothing in the binaries writes the name.
+#[allow(unused_imports)]
 pub use supervisor::{Service, Supervisor};
 
 /// How many rows a service buffers before the sink is full and it starts

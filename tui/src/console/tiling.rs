@@ -659,6 +659,14 @@ pub struct App {
     /// the dropdown opens on a keystroke, and a file read there would be I/O in
     /// the draw path.
     sources: Vec<super::sources::Source>,
+    /// The running data-source services. The console's SECOND ingress: unlike
+    /// `fetcher`, which polls `quant serve`, these drivers read a database or a
+    /// stream directly, so a grid can show real data with no server at all.
+    ///
+    /// Owned by the app rather than the event loop because `sync` needs the
+    /// tree (to know which sources are visible) and the configured list in the
+    /// same place.
+    supervisor: super::source::Supervisor,
     /// Set when the operator asked to edit the source SQL in `$EDITOR`. Only
     /// the event loop owns the terminal, so it — not `handle_key` — does the
     /// suspend/spawn/restore.
@@ -803,6 +811,7 @@ impl App {
             pending: Pending::default(),
             theme: Theme::dark(),
             snapshot: Snapshot::default(),
+            supervisor: super::source::Supervisor::new(),
             status: ("Ctrl-w n add · : search · F1 help".into(), Severity::Info),
             help: false,
             dirty: true,
@@ -2167,6 +2176,7 @@ impl App {
             "close" => drop(self.tree.close_focused()),
             "tab" => self.cmd_tab(rest),
             "rename" => self.cmd_rename(rest, c),
+            "sources" => self.cmd_sources(rest),
             "new" => match rest.first() {
                 Some(t) => self.dispatch_request(super::widget::Request::New {
                     type_name: (*t).to_string(),
@@ -2241,6 +2251,61 @@ impl App {
     /// says otherwise. Both spellings of the pane (`widget`, `pane`) work — the
     /// tab strip calls them tabs and the border calls them widgets, and an
     /// operator should not have to know which word this command prefers.
+    /// `:sources` — report every service, or drive one.
+    ///
+    /// The verbs are explicit rather than a toggle: `stop` on something already
+    /// stopped should be a no-op an operator can type twice, not a restart.
+    fn cmd_sources(&mut self, rest: &[&str]) {
+        let (verb, name) = (rest.first().copied(), rest.get(1).copied());
+        let (msg, sev) = match (verb, name) {
+            (None, _) => {
+                let running = self.supervisor.services().count();
+                let bad = self
+                    .supervisor
+                    .services()
+                    .filter(|(_, s)| s.state().is_bad())
+                    .count();
+                let text = if running == 0 {
+                    "no data sources running — add a `source` widget and pick one".to_string()
+                } else if bad > 0 {
+                    format!("{running} sources, {bad} needing attention")
+                } else {
+                    format!("{running} sources, all healthy")
+                };
+                (text, if bad > 0 { Severity::Warn } else { Severity::Info })
+            }
+            (Some(v @ ("start" | "stop" | "restart")), Some(n)) => {
+                // `start` resolves from the CONFIGURED list, because a source
+                // that failed to build has no service to restart.
+                let ok = match v {
+                    "stop" => self.supervisor.stop(n),
+                    "restart" => self.supervisor.restart(n),
+                    _ => match self.sources.iter().find(|s| s.name == n) {
+                        Some(src) => {
+                            self.supervisor.start(src.config(None, None));
+                            true
+                        }
+                        None => false,
+                    },
+                };
+                if ok {
+                    (format!("{n}: {v}"), Severity::Ok)
+                } else {
+                    (format!("no data source named `{n}`"), Severity::Warn)
+                }
+            }
+            (Some(v @ ("start" | "stop" | "restart")), None) => {
+                (format!("{v} needs a source name"), Severity::Warn)
+            }
+            (Some(other), _) => (
+                format!("unknown: `{other}` (start|stop|restart)"),
+                Severity::Warn,
+            ),
+        };
+        self.status = (msg, sev);
+        self.dirty = true;
+    }
+
     fn cmd_rename(&mut self, rest: &[&str], c: &'static super::command::Command) {
         let (what, name) = match rest.first().copied() {
             Some("tab") | Some("widget") | Some("pane") => (rest[0], rest[1..].join(" ")),
@@ -3037,6 +3102,53 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Start what the visible widgets need, stop what they no longer do, and
+    /// fold whatever the running drivers have produced into the snapshot.
+    ///
+    /// Returns whether anything changed, so the caller can mark the frame
+    /// dirty — the same contract as [`Fetcher::drain`](super::fetch::Fetcher::drain).
+    /// Never awaits: this runs on the render tick.
+    ///
+    /// Lifecycle is a DIFF, not a pair of start/stop calls: the wanted set is
+    /// recomputed from the tree every tick, so a source stops when the last
+    /// widget reading it closes without any `stop` being written at a call site
+    /// that could be forgotten.
+    pub fn sync_sources(&mut self) -> bool {
+        let wanted: Vec<super::source::Config> = super::fetch::visible_needs(&self.tree)
+            .sources
+            .iter()
+            .filter_map(|name| {
+                let src = self.sources.iter().find(|s| &s.name == name)?;
+                Some(src.config(None, None))
+            })
+            .collect();
+        self.supervisor.sync(&wanted);
+
+        let changed = self.supervisor.drain();
+        let mut live: Vec<String> = Vec::new();
+        for (name, svc) in self.supervisor.services() {
+            live.push(name.to_string());
+            self.snapshot.set_source(
+                name,
+                super::widget::SourceView {
+                    table: super::table::Table::new(
+                        svc.columns().to_vec(),
+                        svc.rows().to_vec(),
+                    ),
+                    state: svc.state().label().to_string(),
+                    error: svc.state().error().map(str::to_string),
+                    received: svc.received(),
+                    quiet_for: svc.quiet_for().map(|d| d.as_secs()),
+                    dropped: svc.dropped(),
+                },
+            );
+        }
+        // A source that is gone must not leave its last rows on screen looking
+        // live.
+        self.snapshot.retain_sources(&live);
+        changed
     }
 
     /// The routes to fetch: the visible widgets' needs PLUS the always-on
@@ -3971,6 +4083,13 @@ fn event_loop(
         if last_refresh.elapsed() >= app.refresh_every() {
             fetcher.request(&app.data_needs());
             last_refresh = Instant::now();
+        }
+        // The other ingress: start/stop the visible widgets' sources and fold
+        // whatever they have produced. Unlike a fetch, a source arriving proves
+        // nothing about the SERVER's reachability, so it marks the frame dirty
+        // and stops there — it must not clear a "reconnecting…" banner.
+        if app.sync_sources() {
+            app.dirty = true;
         }
         // Fold any completed fetches — a success proves reachability and
         // re-renders.
