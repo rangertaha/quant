@@ -10,7 +10,7 @@ use rust_decimal::prelude::ToPrimitive;
 use crate::core::signal::{SignalDatum, SignalKind, SignalName, SignalSpec};
 use crate::core::{Bar, Error, Result};
 use crate::data::indicators::{Ema, Indicator, Sma};
-use crate::plugins::process::strategy::Strategy;
+use crate::engine::strategy::Strategy;
 
 /// Shared handle to a script's current signal values and its pending
 /// publications.
@@ -1545,7 +1545,7 @@ mod tests {
 mod regression {
     use super::tests::{bar, SMA_CROSS};
     use super::*;
-    use crate::plugins::process::strategy::Strategy;
+    use crate::engine::strategy::Strategy;
 
     /// Every indicator must receive every bar, even while others are still
     /// warming.

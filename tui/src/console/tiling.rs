@@ -7,11 +7,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use super::complete::{Completion, Sources};
 use super::data::Client;
 use super::fetch::{visible_routes, Fetcher};
 use super::persist;
@@ -20,7 +21,7 @@ use super::theme::{Severity, Theme};
 use super::tile::{Dir, SplitLayout, Tile, WidgetSpec};
 use super::trie::{Chord, Keymap, Pending, Resolve};
 use super::widget::{self, Snapshot};
-use quant::core::Result;
+use crate::client::Result;
 
 /// The layout file: `<config>/console/tree.json`.
 /// The layout file for a `profile`: `<config>/console/tree.json` for the default
@@ -29,7 +30,7 @@ use quant::core::Result;
 /// root — only the layout (and its single-instance lock) is per-profile, so
 /// several consoles can run at once, one per profile.
 fn layout_path(profile: Option<&str>) -> PathBuf {
-    let base = quant::paths::config_dir().join("console");
+    let base = crate::client::paths::config_dir().join("console");
     match profile {
         None => base.join("tree.json"),
         Some(name) => base
@@ -157,7 +158,8 @@ fn spec_from_pick(pick: &str) -> WidgetSpec {
 const POLL: Duration = Duration::from_millis(200);
 /// Two clicks on the same row within this window count as a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-/// How often visible widgets are re-fetched.
+/// How often visible widgets are re-fetched, when no widget asks for faster.
+/// See [`App::refresh_every`] — a widget's own interval can only speed this up.
 const REFRESH: Duration = Duration::from_secs(3);
 /// No successful fetch within this long → the truth is stale (server not
 /// responding). Safety truth going quiet must be visible.
@@ -607,7 +609,16 @@ pub struct App {
     /// Which tab the widget config modal shows. Kept on the App (not the grid)
     /// because it is pure presentation — switching tabs must never touch what
     /// would be saved.
+    /// The tab the FOCUSED editor is showing. Every other editor's is parked in
+    /// `editors`.
     config_tab: super::config_modal::Tab,
+    /// The parked state of every editor that is open but NOT focused, keyed by
+    /// leaf id. Dropped when a leaf stops editing, so it cannot outlive the
+    /// tree.
+    editors: std::collections::HashMap<u64, EditorState>,
+    /// Which leaf the App's own editor fields currently belong to. Compared
+    /// against the focused leaf to decide when to swap.
+    editor_focus: Option<u64>,
     /// Where the widget config editor is drawn. Inline by default — config
     /// belongs where the thing being configured is — and floated on demand
     /// (`E`) when the pane is too cramped to work in.
@@ -637,6 +648,43 @@ pub struct App {
     pub last_ok: Option<Instant>,
     /// The `:` command line buffer while open (leader typed, text after it).
     cmdline: Option<String>,
+    /// Offers for the token under the command-line cursor, recomputed on every
+    /// edit. `None` means nothing matches, and no popup is drawn.
+    completion: Option<Completion>,
+    /// The whole terminal, as of the last frame — what a click is tested
+    /// against when the config editor is floating rather than over its pane.
+    last_area: Rect,
+    /// The data sources this console can point a grid at, read once from
+    /// `console/sources.json` at startup. Held rather than re-read per frame:
+    /// the dropdown opens on a keystroke, and a file read there would be I/O in
+    /// the draw path.
+    sources: Vec<super::sources::Source>,
+    /// Set when the operator asked to edit the source SQL in `$EDITOR`. Only
+    /// the event loop owns the terminal, so it — not `handle_key` — does the
+    /// suspend/spawn/restore.
+    editor_request: bool,
+    /// The SOURCE tab's data-source dropdown. Lives here rather than in the
+    /// modal because the modal is redrawn from scratch every frame — state kept
+    /// there would shut the moment it opened.
+    config_picker: super::config_modal::Picker,
+    /// Whether the which-key drawer is held open. It also opens by itself
+    /// whenever a key sequence is mid-build, so this flag is only about the
+    /// spacebar having asked for it with no prefix typed yet.
+    drawer: bool,
+    /// A rename in progress. Edited IN PLACE — on the tab strip or the pane's
+    /// own border — so the operator types the new name where the old one is,
+    /// rather than reading it back off a prompt at the bottom of the screen.
+    rename: Option<super::render::Rename>,
+    /// First visible line of the config body — one offset for the editor that
+    /// has focus, reset whenever the tab changes, because a position in a SQL
+    /// query means nothing in a list of alerts.
+    config_scroll: usize,
+    /// Which DETAIL field the cursor is on.
+    detail_focus: super::config_modal::Field,
+    /// The DETAIL field being typed into, and the text so far. `None` means the
+    /// tab is being read rather than edited — the same normal/insert split the
+    /// grid itself uses, so a stray keystroke cannot rewrite a description.
+    detail_edit: Option<(super::config_modal::Field, String)>,
     /// Directory the scripted (`.rhai`) widget plugins load from.
     widgets_dir: PathBuf,
     /// The trust ledger gating which scripts may load.
@@ -651,6 +699,11 @@ pub struct App {
     /// Refreshed every frame — a stale hit map after a resize would send clicks
     /// to the wrong tab.
     config_tab_hits: Vec<super::config_modal::TabHit>,
+    /// Where the focused editor was last drawn — so the wheel over it scrolls
+    /// ITS body rather than the grid it is covering.
+    config_rect: Option<Rect>,
+    /// Where the modal's stacked SAVE/ESC buttons were last drawn.
+    config_btn_hits: Vec<super::config_modal::BtnHit>,
     /// Clickable leaf hitboxes (box + content area + id) from the last render.
     leaf_hits: Vec<super::render::LeafHit>,
     /// The previous content click `(leaf, dy, when)`, for double-click detection.
@@ -662,12 +715,85 @@ pub struct App {
     alert_seq: u64,
 }
 
+/// The which-key leader. Named rather than spelled out at the use site, so the
+/// key the drawer opens on is one thing to change.
+const SPACE: Chord = Chord {
+    code: crossterm::event::KeyCode::Char(' '),
+    ctrl: false,
+    alt: false,
+};
+
 /// Cap on the console's fired-alert log (bounds memory; newest are kept).
 const ALERT_LOG_CAP: usize = 200;
 
 /// Cap on queued script-write confirms — a runaway listener can't grow the
 /// queue without bound; beyond this, the newest is dropped (with a log).
 const CONFIRM_QUEUE_CAP: usize = 32;
+
+/// Everything the config editor remembers about ONE widget.
+///
+/// Per leaf, because several widgets can be in edit mode at once and all of them
+/// draw. These were single values on the App: two open editors always showed the
+/// same tab, and scrolling one then focusing another opened the second at the
+/// first's offset — state from a widget the operator had left.
+///
+/// The FOCUSED editor's copy lives in the App's own fields (it is the one taking
+/// keys, and threading a map lookup through every keystroke would be noise);
+/// everyone else's is parked here and swapped back on focus (`sync_editor_focus`).
+#[derive(Debug, Default, Clone)]
+struct EditorState {
+    tab: super::config_modal::Tab,
+    scroll: usize,
+    picker: super::config_modal::Picker,
+    detail_focus: super::config_modal::Field,
+    detail_edit: Option<(super::config_modal::Field, String)>,
+}
+
+/// Who owns the keyboard right now.
+///
+/// **This is the console's input-ownership rule, as a value.** It used to be an
+/// implication of where each `if` happened to sit in `handle_key`: a chain of
+/// twenty "does this want the key? then take it and return" blocks, correct only
+/// because of their order, with nothing anywhere saying what the order meant.
+///
+/// Two bugs came out of exactly that. `E` (detach the editor) sat above the
+/// rename buffer, so renaming a pane "Exchange" detached the editor and ate the
+/// letter. The config rail's mnemonics sat above the key-sequence trie, so
+/// `Ctrl-w h` meant "go to the HELP tab" instead of "focus the pane on the
+/// left". In both cases a thief ran first and returned, the real owner never saw
+/// the key, the compiler was happy, and every test passed.
+///
+/// Now ownership is decided ONCE, here, in precedence order — and every shortcut
+/// lives under [`Owner::None`], so it is structurally unable to fire while
+/// anything is typing. Adding a new owner means adding a variant and answering
+/// the match, rather than guessing a line number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// The key overlay: any key dismisses it.
+    Help,
+    /// A rename being typed, in place on the tab strip or a pane's border.
+    Rename,
+    /// The find palette.
+    Palette,
+    /// The `:` command line.
+    CommandLine,
+    /// An entity form.
+    Form,
+    /// The relations browser.
+    Relations,
+    /// The widget-kind picker.
+    Picker,
+    /// A yes/no confirm.
+    Confirm,
+    /// The config editor's dropdown, while it is dropped down.
+    Dropdown,
+    /// A DETAIL field being typed into.
+    DetailField,
+    /// The focused widget is capturing raw text (grid search / rule prompt).
+    WidgetRaw,
+    /// Nobody. Only here do shortcuts, leaders and bindings run.
+    None,
+}
 
 impl App {
     pub fn new(tree: Tile) -> App {
@@ -689,6 +815,8 @@ impl App {
             confirm: None,
             confirm_queue: std::collections::VecDeque::new(),
             config_tab: super::config_modal::Tab::default(),
+            editors: std::collections::HashMap::new(),
+            editor_focus: None,
             config_host: super::config_modal::Host::Inline,
             keys_since: None,
             find: None,
@@ -699,12 +827,26 @@ impl App {
             started: Instant::now(),
             last_ok: None,
             cmdline: None,
-            widgets_dir: quant::paths::config_dir().join("console").join("widgets"),
+            completion: None,
+            last_area: Rect::new(0, 0, 0, 0),
+            sources: super::sources::builtin(),
+            editor_request: false,
+            config_picker: super::config_modal::Picker::default(),
+            drawer: false,
+            rename: None,
+            config_scroll: 0,
+            detail_focus: super::config_modal::Field::default(),
+            detail_edit: None,
+            widgets_dir: crate::client::paths::config_dir()
+                .join("console")
+                .join("widgets"),
             trust: super::script::Trust::default(),
             scripts: super::script::Registry::empty(),
             layout_path: layout_path(None),
             tab_hits: Vec::new(),
             config_tab_hits: Vec::new(),
+            config_rect: None,
+            config_btn_hits: Vec::new(),
             leaf_hits: Vec::new(),
             last_click: None,
             alert_log: std::collections::VecDeque::new(),
@@ -1083,24 +1225,82 @@ impl App {
             .is_some_and(|w| super::grid::Grid::chrome_means_editing(w.mode()))
     }
 
+    /// Whether something owns the pointer, the way [`Owner`] says who owns the
+    /// keyboard.
+    ///
+    /// DERIVED from `input_owner`, not listed again. It used to be its own list
+    /// of `is_some()` checks, and the two drifted the moment a new buffer was
+    /// added: the rename and DETAIL fields owned every KEY but no clicks, so a
+    /// click moved focus out from under a half-typed description and the text
+    /// committed to whichever widget was clicked. One question, two devices.
+    ///
+    /// Three owners deliberately do not take the pointer:
+    /// - `Help` is a lightweight overlay, dismissed by any interaction.
+    /// - `Dropdown` and `WidgetRaw` draw INSIDE a pane whose chrome stays
+    ///   clickable — closing a menu by clicking elsewhere is what a menu is
+    ///   supposed to do.
     fn modal_open(&self) -> bool {
-        // `help` is intentionally excluded — it's a lightweight overlay
-        // dismissed by any interaction (see handle_mouse/handle_scroll), not an
-        // input-owning modal like the confirm/form/picker/relations/cmdline.
-        self.cmdline.is_some()
-            || self.form.is_some()
-            || self.relations.is_some()
-            || self.picker.is_some()
-            || self.confirm.is_some()
-            // The find palette owns KEYS (see `handle_key`), so it must own the
-            // mouse too. Without this a click passed through the drawer and
-            // drove the pane underneath — and a double-click could open a form
-            // BEHIND the palette, unreachable while the palette ate every key.
-            || self.find.is_some()
+        matches!(
+            self.input_owner(),
+            Owner::Rename
+                | Owner::Palette
+                | Owner::CommandLine
+                | Owner::Form
+                | Owner::Relations
+                | Owner::Picker
+                | Owner::Confirm
+                | Owner::DetailField
+        )
+    }
+
+    /// Decide who owns the keyboard. The ORDER of this function is the console's
+    /// input precedence, stated in one place instead of spread across twenty
+    /// early-returns.
+    fn input_owner(&self) -> Owner {
+        // A partial key sequence (`Ctrl-w …`) is not ownership — it is a leader
+        // mid-flight, and the trie must get its second key. So the two owners
+        // that would otherwise swallow it stand aside while one is pending.
+        let pending = self.pending.is_active();
+        if self.help {
+            Owner::Help
+        } else if self.rename.is_some() {
+            Owner::Rename
+        } else if self.find.is_some() {
+            Owner::Palette
+        } else if self.cmdline.is_some() {
+            Owner::CommandLine
+        } else if self.form.is_some() {
+            Owner::Form
+        } else if self.relations.is_some() {
+            Owner::Relations
+        } else if self.picker.is_some() {
+            Owner::Picker
+        } else if self.confirm.is_some() {
+            Owner::Confirm
+        } else if self.config_modal_open() && self.config_picker.open && !pending {
+            Owner::Dropdown
+        } else if self.detail_edit.is_some() {
+            Owner::DetailField
+        } else if self.focused_wants_raw() && !pending {
+            Owner::WidgetRaw
+        } else {
+            Owner::None
+        }
     }
 
     pub fn handle_key(&mut self, k: KeyEvent) {
         self.dirty = true;
+        // Focus may have moved since the last key (a click, a command). Pick up
+        // the focused editor's own state before anything reads it — and again
+        // after, because the key just handled may have been the thing that
+        // moved focus (`Ctrl-w l`), and the next reader must not see the state
+        // of the pane that was left.
+        self.sync_editor_focus();
+        self.handle_key_inner(k);
+        self.sync_editor_focus();
+    }
+
+    fn handle_key_inner(&mut self, k: KeyEvent) {
         // Ctrl-C quits, from ANY state — modal, text prompt, or normal.
         //
         // In raw mode the terminal does not deliver SIGINT: Ctrl-C arrives as
@@ -1116,16 +1316,75 @@ impl App {
             self.quit = true;
             return;
         }
+        // WHO OWNS THE KEYBOARD. Decided once, in `input_owner`, and dispatched
+        // here — so a shortcut cannot fire out of what somebody is typing. Every
+        // shortcut below this match is reachable only under `Owner::None`, which
+        // is what makes that a structural guarantee rather than a convention
+        // about the order of the code.
+        match self.input_owner() {
+            // The overlay is dismissed by any key, as it is by any click.
+            Owner::Help => {
+                self.help = false;
+                self.keys_since = None;
+                return;
+            }
+            Owner::Rename => {
+                self.rename_key(&k);
+                return;
+            }
+            Owner::Palette => {
+                self.find_key(k.code);
+                return;
+            }
+            Owner::CommandLine => {
+                self.cmdline_key(&k);
+                return;
+            }
+            Owner::Form => {
+                self.form_key(k.code);
+                return;
+            }
+            Owner::Relations => {
+                self.relations_key(k.code);
+                return;
+            }
+            Owner::Picker => {
+                self.picker_key(k.code);
+                return;
+            }
+            Owner::Confirm => {
+                self.confirm_key(k.code);
+                return;
+            }
+            // A menu owns every key while it is dropped down: one that fell
+            // through would act on a widget the operator cannot even see.
+            Owner::Dropdown => {
+                self.source_picker_key(k.code);
+                return;
+            }
+            Owner::DetailField => {
+                self.detail_key(&k);
+                return;
+            }
+            // The grid's own search / rule prompt: the app's `:`/`g`/digit
+            // leaders must not steal characters meant for its buffer.
+            Owner::WidgetRaw => {
+                let _ = self.route_to_widget(Chord::from_event(&k));
+                return;
+            }
+            // Nobody is typing. Everything below is a shortcut.
+            Owner::None => {}
+        }
         // `E` moves the widget config editor between its two hosts: over the
         // pane (where the thing being configured is) and floating (room to
         // work). Handled here rather than in the grid because the HOST is a
         // property of the layout, not of the widget — the widget only knows it
         // is being edited, not where the form is drawn.
-        // Not while the grid is capturing text: `chrome_means_editing` now
-        // reports true during a rule prompt (so the editor stays open), which
-        // brought this toggle live during typing — swallowing the `E` of
-        // "Exchange=NYSE" and silently committing a rule naming a column that
-        // does not exist.
+        //
+        // No text-capture guard is needed any more: this line is unreachable
+        // unless `Owner::None`. The one case ownership deliberately does not
+        // cover is a widget capturing text with a key sequence mid-flight, so
+        // that is still asked directly.
         if k.code == crossterm::event::KeyCode::Char('E')
             && self.config_modal_open()
             && !self.focused_wants_raw()
@@ -1136,53 +1395,138 @@ impl App {
             };
             return;
         }
-        if self.help {
-            self.help = false;
-            self.keys_since = None;
-            return;
-        }
-        // The palette owns every key while it is open: it is a text prompt, so
-        // a stray binding must not fire from what the operator is typing.
-        if self.find_key(k.code) {
-            return;
-        }
-        if self.cmdline.is_some() {
-            self.cmdline_key(k.code);
-            return;
-        }
-        if self.form.is_some() {
-            self.form_key(k.code);
-            return;
-        }
-        if self.relations.is_some() {
-            self.relations_key(k.code);
-            return;
-        }
-        if self.picker.is_some() {
-            self.picker_key(k.code);
-            return;
-        }
-        if self.confirm.is_some() {
-            self.confirm_key(k.code);
-            return;
-        }
+        // While a key SEQUENCE is mid-build the editor's own keys stand aside.
+        // `Ctrl-w h` is "focus the pane on the left", not "go to the HELP tab" —
+        // the rail's mnemonics were eating the second half of every window
+        // command whenever an editor happened to be open, so `Ctrl-w s`,
+        // `Ctrl-w h` and `Ctrl-w l` all silently changed tabs instead.
+        let editing_keys = self.config_modal_open() && !self.pending.is_active();
         // While the config modal is open (the focused widget is in edit mode),
-        // ←/→ switch its tabs. Taken before the widget sees the key so the two
-        // cannot fight over the arrows; every other key still reaches the grid,
-        // so the existing edit bindings keep working.
-        if self.config_modal_open()
-            && matches!(
-                k.code,
-                crossterm::event::KeyCode::Left | crossterm::event::KeyCode::Right
-            )
-        {
-            let dir = if k.code == crossterm::event::KeyCode::Right {
-                1
-            } else {
-                -1
+        // ALL FOUR arrows move the rail: ↑/↓ along it as it is drawn, ←/→ as a
+        // horizontal spelling of the same step. The rail is a vertical menu, so
+        // ↑/↓ is the motion the operator reaches for first; ←/→ predate it and
+        // stay because the tabs are also "a strip you cycle".
+        //
+        // The body keeps `j`/`k` — the grid's edit cursor runs down
+        // columns/filters/highlights/alerts and needs its own vertical motion.
+        // Arrows drive the chrome, hjkl drives the content.
+        //
+        // Not while the grid is capturing text: a rule prompt is mid-sentence,
+        // and moving the tab out from under it would strand what was typed.
+        if editing_keys && !self.focused_wants_raw() {
+            use crossterm::event::KeyCode;
+            let dir = match k.code {
+                KeyCode::Right | KeyCode::Down => Some(1),
+                KeyCode::Left | KeyCode::Up => Some(-1),
+                _ => None,
             };
-            self.config_tab = self.config_tab.cycle(dir);
+            if let Some(dir) = dir {
+                self.set_config_tab(self.config_tab().cycle(dir));
+                return;
+            }
+        }
+        // `^E` hands the source SQL to the operator's own editor. Flagged
+        // rather than done here: the terminal belongs to the event loop, and
+        // spawning a full-screen editor from under the draw path would leave
+        // the console and the editor fighting over the screen.
+        if editing_keys
+            && self.config_tab() == super::config_modal::Tab::Source
+            && k.code == crossterm::event::KeyCode::Char('e')
+            && k.modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL)
+        {
+            self.editor_request = true;
             return;
+        }
+        // The config body scrolls with the keys every pager uses. Claimed while
+        // the editor is open: the grid's own edit mode does not use them, and a
+        // scrollbar the operator can see but not move is decoration.
+        if editing_keys && !self.focused_wants_raw() {
+            use crossterm::event::KeyCode;
+            let page = 8;
+            let ctrl = k
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL);
+            let delta = match k.code {
+                KeyCode::PageDown => page,
+                KeyCode::PageUp => -page,
+                KeyCode::Char('d') if ctrl => page,
+                KeyCode::Char('u') if ctrl => -page,
+                _ => 0,
+            };
+            if delta != 0 {
+                self.scroll_config(delta);
+                return;
+            }
+        }
+        // The DETAIL tab's own fields, before the rail's mnemonics: a name being
+        // typed must be able to contain an `s` without jumping to SOURCE.
+        if self.detail_key(&k) {
+            return;
+        }
+        // On the SOURCE tab, `+`/`-` step the refresh interval — the keyboard
+        // half of the field beside the dropdown. A spinner rather than a text
+        // cursor: the field is three characters wide, and every value it can
+        // hold is one a poller can honour.
+        if editing_keys
+            && self.config_tab() == super::config_modal::Tab::Source
+            && !self.focused_wants_raw()
+        {
+            let step = match k.code {
+                crossterm::event::KeyCode::Char('+') | crossterm::event::KeyCode::Char('=') => 1,
+                crossterm::event::KeyCode::Char('-') => -1,
+                _ => 0,
+            };
+            if step != 0 {
+                self.step_refresh(step);
+                self.dirty = true;
+                return;
+            }
+        }
+        // On the SOURCE tab, Enter drops the list down.
+        //
+        // Enter only — NOT Space. Space toggles a column in the grid's own edit
+        // mode, and binding it here swallowed that: the column stayed visible
+        // and nothing said why. Gating on the SOURCE tab keeps this clear of the
+        // FILTERS/ALERTS tabs, where the grid's editor owns the keys.
+        if editing_keys
+            && self.config_tab() == super::config_modal::Tab::Source
+            && !self.focused_wants_raw()
+            && k.code == crossterm::event::KeyCode::Enter
+        {
+            let current = self.focused_source();
+            self.config_picker.options = self.source_options();
+            self.config_picker.what = super::config_modal::Pick::Source;
+            self.config_picker.open_on(&current);
+            self.dirty = true;
+            return;
+        }
+        // The rail's mnemonics: the highlighted letter jumps straight to its
+        // tab, in EITHER case — pressing the lit character is the whole point of
+        // lighting it.
+        //
+        // Lowercase yields to the tab it is ON. The grid's editor spends those
+        // same letters where they belong — `f` adds a filter on FILTERS, `a` an
+        // alert and `h` a highlight rule on ALERTS — so the tab showing keeps
+        // its own letters and every other letter navigates.
+        //
+        // The result is press-to-go-then-press-to-act: `a` from anywhere opens
+        // ALERTS, and `a` again adds one. Nothing became unreachable, which a
+        // plain "lowercase always navigates" would have done to highlight rules
+        // (`h` would have meant HELP everywhere, forever).
+        //
+        // Uppercase always navigates, and neither fires while the grid is
+        // capturing text — typing a rule's value must never move the tab out
+        // from under it.
+        if editing_keys && !self.focused_wants_raw() {
+            if let crossterm::event::KeyCode::Char(c) = k.code {
+                if let Some(tab) = super::config_modal::Tab::from_key(c) {
+                    if c.is_ascii_uppercase() || !self.tab_claims_key(c) {
+                        self.set_config_tab(tab);
+                        return;
+                    }
+                }
+            }
         }
         // In a non-normal mode, Esc returns to normal (i3/vim convention),
         // unless a key sequence is mid-build (then it cancels the sequence).
@@ -1194,13 +1538,6 @@ impl App {
             return;
         }
         let chord = Chord::from_event(&k);
-        // A focused widget capturing text (grid search / rule prompt) gets the
-        // raw key — the app's `:`/`g`/digit leaders must not steal characters
-        // meant for its buffer.
-        if !self.pending.is_active() && self.focused_wants_raw() {
-            self.route_to_widget(chord);
-            return;
-        }
         // The `:` command-line leader (fixed, i3/vim-style) when idle in a
         // normal mode and no key sequence is mid-build.
         if self.mode == "normal"
@@ -1213,26 +1550,80 @@ impl App {
                 })
         {
             self.cmdline = Some(String::new());
+            self.refresh_completion();
+            return;
+        }
+        // The drawer owns the keys while it is up — it is showing you what they
+        // do, so pressing one has to mean "go there", not "do whatever the
+        // focused widget makes of it".
+        if self.drawer {
+            self.drawer_key(chord);
             return;
         }
         match self.keymap.resolve(&self.mode, &mut self.pending, chord) {
             Resolve::Action { name, count } => self.do_action(&name, count),
             Resolve::Pending => {}
             // A key the tile layer didn't claim goes to the focused widget.
-            Resolve::None => self.route_to_widget(chord),
+            Resolve::None => {
+                let claimed = self.route_to_widget(chord);
+                // Space opens the drawer on the whole keymap — a leader that
+                // SHOWS you the map, which is the standard answer to a keyboard
+                // app having more bindings than anyone remembers.
+                //
+                // It is a FALLBACK, taken only once the focused widget has
+                // declined: a grid in edit mode uses Space to toggle a column,
+                // and a leader that outranked it would silently break that.
+                if !claimed && self.mode == "normal" && chord == SPACE {
+                    self.drawer = true;
+                    self.pending.reset();
+                }
+            }
         }
     }
 
-    /// Keys while the `:` command line is open: type to build, Enter runs it,
-    /// Esc cancels, Backspace on an empty line closes it (vim convention).
-    fn cmdline_key(&mut self, code: crossterm::event::KeyCode) {
-        use crossterm::event::KeyCode;
+    /// Keys while the `:` command line is open: type to build, Tab completes,
+    /// Enter runs it, Esc cancels, Backspace on an empty line closes it (vim
+    /// convention).
+    fn cmdline_key(&mut self, k: &KeyEvent) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let code = k.code;
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // Browse the offer list without disturbing the line. `↓`/`↑` are the
+        // obvious keys; `Ctrl-N`/`Ctrl-P` are the j/k of a text field — plain
+        // `j`/`k` cannot be used here because they are LETTERS the operator is
+        // typing (`:new team` needs its `k`… and every other character), and
+        // Ctrl-J is byte-identical to Enter in a terminal.
+        if matches!(code, KeyCode::Down | KeyCode::Up)
+            || (ctrl && matches!(code, KeyCode::Char('n') | KeyCode::Char('p')))
+        {
+            let down = matches!(code, KeyCode::Down | KeyCode::Char('n'));
+            if let Some(c) = &mut self.completion {
+                c.select(if down { 1 } else { -1 });
+            }
+            self.dirty = true;
+            return;
+        }
         let Some(buf) = &mut self.cmdline else { return };
         match code {
-            KeyCode::Esc => self.cmdline = None,
+            KeyCode::Esc => {
+                self.cmdline = None;
+                self.completion = None;
+            }
             KeyCode::Enter => {
                 let cmd = self.cmdline.take().unwrap_or_default();
+                self.completion = None;
                 self.run_command(cmd.trim());
+            }
+            // Tab takes the highlighted offer and puts it on the line;
+            // Shift-Tab (BackTab) walks the other way. Both cycle against what
+            // was TYPED, so the list does not collapse after the first press.
+            KeyCode::Tab | KeyCode::BackTab => {
+                let delta = if code == KeyCode::Tab { 1 } else { -1 };
+                let line = buf.clone();
+                if let Some(c) = &mut self.completion {
+                    let next = c.cycle(&line, delta);
+                    self.cmdline = Some(next);
+                }
             }
             KeyCode::Backspace => {
                 // Deleting past the leader (empty line) closes it (vim); a
@@ -1240,9 +1631,506 @@ impl App {
                 if buf.pop().is_none() {
                     self.cmdline = None;
                 }
+                self.refresh_completion();
             }
-            KeyCode::Char(c) => buf.push(c),
+            KeyCode::Char(c) => {
+                buf.push(c);
+                self.refresh_completion();
+            }
             _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// The tab the FOCUSED editor is showing.
+    fn config_tab(&self) -> super::config_modal::Tab {
+        self.config_tab
+    }
+
+    /// Park the focused editor's state and pick up the newly focused one's.
+    ///
+    /// Called wherever focus might have moved — from a key, a click, or a
+    /// command — rather than at each of those sites, so no path can forget. A
+    /// no-op when focus has not moved, which is nearly every call.
+    fn sync_editor_focus(&mut self) {
+        let now = self.tree.focused_leaf().map(Tile::id);
+        if now == self.editor_focus {
+            return;
+        }
+        if let Some(prev) = self.editor_focus {
+            self.editors.insert(
+                prev,
+                EditorState {
+                    tab: self.config_tab,
+                    scroll: self.config_scroll,
+                    picker: std::mem::take(&mut self.config_picker),
+                    detail_focus: self.detail_focus,
+                    detail_edit: self.detail_edit.take(),
+                },
+            );
+        }
+        let next = now
+            .and_then(|id| self.editors.remove(&id))
+            .unwrap_or_default();
+        self.config_tab = next.tab;
+        self.config_scroll = next.scroll;
+        self.config_picker = next.picker;
+        self.detail_focus = next.detail_focus;
+        self.detail_edit = next.detail_edit;
+        self.editor_focus = now;
+    }
+
+    /// Show a config tab, from a key or a click.
+    ///
+    /// The one place the tab changes, so the scroll offset is always reset with
+    /// it: line 40 of a SQL query means nothing in a four-line list of alerts,
+    /// and a body that opened already scrolled past its content reads as empty.
+    fn set_config_tab(&mut self, tab: super::config_modal::Tab) {
+        if self.config_tab != tab {
+            // A different tab: start it at the top. Line 40 of a SQL query means
+            // nothing in a four-line list of alerts.
+            self.config_scroll = 0;
+        }
+        self.config_tab = tab;
+        self.dirty = true;
+    }
+
+    /// Scroll the config body by `delta` lines, never above the top. The bottom
+    /// is clamped by the renderer, which is the only thing that knows how many
+    /// lines the content became once it was wrapped.
+    fn scroll_config(&mut self, delta: isize) {
+        self.config_scroll = self.config_scroll.saturating_add_signed(delta);
+        self.dirty = true;
+    }
+
+    /// Whether the tab currently showing spends this letter on its own editor,
+    /// and so must keep it rather than treating it as a jump.
+    fn tab_claims_key(&self, c: char) -> bool {
+        use super::config_modal::Tab;
+        match self.config_tab() {
+            // `d` deletes the rule under the cursor on both, so neither may let
+            // it mean DETAIL — the tab showing keeps its own letters.
+            Tab::Filters => c == 'f' || c == 'd',
+            Tab::Alerts => c == 'a' || c == 'h' || c == 'd',
+            Tab::Detail | Tab::Source | Tab::Help => false,
+        }
+    }
+
+    /// A click on one of the config header's controls.
+    ///
+    /// SAVE flushes the layout and closes. Closing means leaving the grid's edit
+    /// mode, because the modal is DERIVED from it — routing an `Esc` to the
+    /// widget is the only way to shut it. (Config edits already apply as they
+    /// are made, so this is a commit point, not a transaction boundary.)
+    fn press_config_button(&mut self, which: super::config_modal::Btn) {
+        match which {
+            super::config_modal::Btn::Interval => self.step_refresh(1),
+            super::config_modal::Btn::Save => {
+                self.save_layout_now();
+                self.config_picker.close();
+                let esc = Chord {
+                    code: crossterm::event::KeyCode::Esc,
+                    ctrl: false,
+                    alt: false,
+                };
+                let _ = self.route_to_widget(esc);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Keys on the DETAIL tab. Returns whether it took the key.
+    ///
+    /// Two states, like the grid it sits over: reading (`j`/`k` pick a field,
+    /// Enter starts typing) and typing (every key builds the text, Enter
+    /// commits, Esc puts it back). Without the split, moving the cursor and
+    /// writing a description would be the same keystrokes.
+    fn detail_key(&mut self, k: &KeyEvent) -> bool {
+        use super::config_modal::Field;
+        use crossterm::event::KeyCode;
+        if !self.config_modal_open()
+            || self.pending.is_active()
+            || self.config_tab() != super::config_modal::Tab::Detail
+        {
+            return false;
+        }
+        // Typing: the field owns every key, so a binding cannot fire out of a
+        // description.
+        if let Some((which, buf)) = &mut self.detail_edit {
+            match k.code {
+                KeyCode::Esc => self.detail_edit = None,
+                KeyCode::Enter => {
+                    let (which, buf) = self.detail_edit.take().expect("editing");
+                    self.commit_detail(which, buf.trim());
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c)
+                    if !k
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    buf.push(c)
+                }
+                _ => {
+                    let _ = which;
+                }
+            }
+            self.dirty = true;
+            return true;
+        }
+        // Reading.
+        match k.code {
+            KeyCode::Char('j') => self.detail_focus = self.detail_focus.step(1),
+            KeyCode::Char('k') => self.detail_focus = self.detail_focus.step(-1),
+            KeyCode::Enter => match self.detail_focus {
+                // MODE is a list, not a text field: Enter drops it down.
+                Field::Mode => {
+                    let current = self.focused_mode();
+                    self.config_picker.options = super::config_modal::MODES
+                        .iter()
+                        .map(|m| m.to_string())
+                        .collect();
+                    self.config_picker.what = super::config_modal::Pick::Mode;
+                    self.config_picker.open_on(&current);
+                }
+                Field::Name => {
+                    let seed = self.focused_display_name();
+                    self.detail_edit = Some((Field::Name, seed));
+                }
+                Field::Description => {
+                    let seed = self.focused_description();
+                    self.detail_edit = Some((Field::Description, seed));
+                }
+            },
+            _ => return false,
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Write a DETAIL field. The NAME goes onto the tile (the same value the
+    /// border shows and `:rename` writes); the DESCRIPTION goes into the
+    /// widget's config, where the rest of its settings live.
+    fn commit_detail(&mut self, which: super::config_modal::Field, value: &str) {
+        use super::config_modal::Field;
+        let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+            return;
+        };
+        match which {
+            Field::Name => self.commit_rename(super::render::RenameTarget::Pane(id), value),
+            Field::Mode => {
+                self.set_leaf_config(id, &serde_json::json!({ "mode": value }));
+                self.status = (format!("mode: {value}"), Severity::Ok);
+            }
+            Field::Description => {
+                self.set_leaf_config(id, &serde_json::json!({ "description": value }));
+                self.status = ("description saved".into(), Severity::Ok);
+            }
+        }
+    }
+
+    /// The focused pane's display name — what its border says.
+    fn focused_display_name(&self) -> String {
+        match self.tree.focused_leaf() {
+            Some(Tile::Leaf { name, widget, .. }) => {
+                super::render::leaf_label(name.as_deref(), widget)
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// The mode to show for the focused pane: what the operator set, or — when
+    /// they have set nothing — what the system is actually doing.
+    ///
+    /// Never a stored default. A widget that shipped claiming "TEST" while a
+    /// live broker was armed would be the most dangerous kind of wrong label,
+    /// so an unset field reports the truth instead of a guess.
+    fn focused_mode(&self) -> String {
+        let declared = match self.tree.focused_leaf() {
+            Some(Tile::Leaf { widget, .. }) => {
+                super::config_modal::mode_of(widget.config.get("mode").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+            }
+            _ => None,
+        };
+        declared.unwrap_or_else(|| Self::mode_name(self.system_mode()))
+    }
+
+    /// What the system reports, as one of [`config_modal::MODES`].
+    fn system_mode(&self) -> super::widget::DataMode {
+        super::widget::system_mode(&self.snapshot)
+    }
+
+    fn mode_name(m: super::widget::DataMode) -> String {
+        use super::widget::DataMode;
+        match m {
+            DataMode::Live => "LIVE",
+            DataMode::Paper => "PAPER",
+            DataMode::Testing => "TEST",
+            DataMode::Other => "TEST",
+        }
+        .to_string()
+    }
+
+    /// The focused pane's description, or empty.
+    fn focused_description(&self) -> String {
+        match self.tree.focused_leaf() {
+            Some(Tile::Leaf { widget, .. }) => widget
+                .config
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// Step the focused widget's refresh interval and persist it.
+    fn step_refresh(&mut self, delta: i32) {
+        let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+            return;
+        };
+        let current = self.focused_refresh();
+        let next = super::config_modal::step_interval(&current, delta);
+        self.set_leaf_config(id, &serde_json::json!({ "refresh": next }));
+        self.status = (format!("refresh: {next}"), Severity::Info);
+    }
+
+    /// The poll cadence: the FASTEST interval any visible widget asks for, and
+    /// never slower than [`REFRESH`].
+    ///
+    /// One cadence for the whole console, not a timer per widget. Fetches are
+    /// coalesced across widgets by route, so a per-widget timer would still have
+    /// to agree with every other widget sharing that route — the minimum is the
+    /// only answer that keeps every widget at least as fresh as it asked for.
+    /// A widget can therefore speed the poll up but never slow it below the
+    /// default, so one forgotten `1h` cannot stall the others.
+    pub fn refresh_every(&self) -> Duration {
+        fn walk(t: &Tile, out: &mut Vec<u64>) {
+            match t {
+                Tile::Leaf { widget, .. } => {
+                    if let Some(s) =
+                        super::config_modal::interval_secs(super::config_modal::interval_of(
+                            widget.config.get("refresh").and_then(|v| v.as_str()),
+                        ))
+                    {
+                        out.push(s.max(1));
+                    }
+                }
+                // Only what is SHOWING: a tab nobody is looking at should not set
+                // the rate for the tab they are.
+                Tile::Split {
+                    layout: SplitLayout::Tabbed | SplitLayout::Stacked,
+                    children,
+                    focused,
+                    ..
+                } => {
+                    if let Some(c) = children.get(*focused) {
+                        walk(c, out);
+                    }
+                }
+                Tile::Split { children, .. } => children.iter().for_each(|c| walk(c, out)),
+            }
+        }
+        let mut secs = Vec::new();
+        walk(&self.tree, &mut secs);
+        match secs.into_iter().min() {
+            Some(s) => Duration::from_secs(s).min(REFRESH),
+            None => REFRESH,
+        }
+    }
+
+    /// The focused widget's refresh interval, or the default.
+    fn focused_refresh(&self) -> String {
+        match self.tree.focused_leaf() {
+            Some(Tile::Leaf { widget, .. }) => super::config_modal::interval_of(
+                widget.config.get("refresh").and_then(|v| v.as_str()),
+            )
+            .to_string(),
+            _ => super::config_modal::INTERVAL_DEFAULT.to_string(),
+        }
+    }
+
+    /// Keys while a dropdown is open. `j`/`k` are safe here — unlike the command
+    /// line, a menu is not a text field, so the vim keys mean what they mean
+    /// everywhere else in the console.
+    ///
+    /// ONE handler for every list the editor drops down; where the chosen value
+    /// GOES is the list's own business, carried on the picker rather than
+    /// inferred from which tab happens to be showing.
+    fn source_picker_key(&mut self, code: crossterm::event::KeyCode) {
+        use super::config_modal::Pick;
+        use crossterm::event::KeyCode;
+        match code {
+            KeyCode::Esc => self.config_picker.close(),
+            KeyCode::Down | KeyCode::Char('j') => self.config_picker.step(1),
+            KeyCode::Up | KeyCode::Char('k') => self.config_picker.step(-1),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(name) = self.config_picker.chosen().map(str::to_string) {
+                    match self.config_picker.what {
+                        Pick::Source => self.set_focused_source(&name),
+                        Pick::Mode => self.commit_detail(super::config_modal::Field::Mode, &name),
+                    }
+                }
+                self.config_picker.close();
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// The source the focused widget currently reads.
+    fn focused_source(&self) -> String {
+        self.tree
+            .focused_leaf()
+            .and_then(|t| match t {
+                Tile::Leaf { widget, .. } => widget
+                    .config
+                    .get("source")
+                    .or_else(|| widget.config.get("type"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// What the dropdown offers: the configured data sources, plus whatever
+    /// this widget already names so a source set by hand never vanishes from its
+    /// own list.
+    ///
+    /// Configuration order is kept — an operator who put their busiest store
+    /// first meant it — and only the tail is sorted.
+    fn source_options(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.sources.iter().map(|s| s.name.clone()).collect();
+        let current = self.focused_source();
+        if !current.is_empty() && !out.contains(&current) {
+            out.push(current);
+        }
+        out.dedup();
+        out
+    }
+
+    /// Point the focused widget at a source, and persist it.
+    fn set_focused_source(&mut self, name: &str) {
+        let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+            return;
+        };
+        self.set_leaf_config(id, &serde_json::json!({ "source": name }));
+        self.status = (format!("source: {name}"), Severity::Ok);
+    }
+
+    /// The focused pane's widget kind — the status bar's right-hand label, the
+    /// same role a file type plays in an editor's.
+    fn focused_kind(&self) -> String {
+        match self.tree.focused_leaf() {
+            Some(Tile::Leaf { widget, .. }) => widget.kind.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Where you are: the active root tab.
+    fn focused_context(&self) -> String {
+        match &self.tree {
+            Tile::Split {
+                layout: SplitLayout::Tabbed | SplitLayout::Stacked,
+                children,
+                focused,
+                ..
+            } => children
+                .get(*focused)
+                .map(|c| super::render::tab_label(c, *focused))
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// Recompute the offers for the command line as it now reads.
+    ///
+    /// Done on every edit rather than only on Tab, so the popup is a running
+    /// commentary on what you are typing — which is what makes it teach the
+    /// command set rather than merely save keystrokes.
+    fn refresh_completion(&mut self) {
+        self.completion = match &self.cmdline {
+            Some(line) => Completion::compute(line, &self.completion_sources()),
+            None => None,
+        };
+    }
+
+    /// What the completer is allowed to offer, gathered from live state: the
+    /// entity types the server declares, the widgets that can be placed, and
+    /// this layout's root tabs.
+    fn completion_sources(&self) -> Sources {
+        let types = self
+            .snapshot
+            .get("/entity/types")
+            .and_then(|v| v.get("types"))
+            .and_then(|v| v.as_array())
+            .map(|ts| {
+                ts.iter()
+                    .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tabs = match &self.tree {
+            Tile::Split {
+                layout: SplitLayout::Tabbed | SplitLayout::Stacked,
+                children,
+                ..
+            } => children
+                .iter()
+                .enumerate()
+                .map(|(i, c)| super::render::tab_label(c, i))
+                .collect(),
+            _ => Vec::new(),
+        };
+        Sources {
+            focused_tab: self
+                .focused_root_tab()
+                .and_then(|i| match &self.tree {
+                    Tile::Split { children, .. } => {
+                        children.get(i).map(|c| super::render::tab_name(c, i))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            focused_pane: self.focused_display_name(),
+            types,
+            widgets: super::complete::widget_names(super::widget::catalog(), &self.scripts.names()),
+            tabs,
+        }
+    }
+
+    /// Keys while the which-key drawer is open. The drawer does not have its own
+    /// key handling so much as it SHOWS the pending key sequence: every key
+    /// still goes to the keymap, and the drawer follows it down.
+    fn drawer_key(&mut self, chord: Chord) {
+        use crossterm::event::KeyCode;
+        match chord.code {
+            KeyCode::Esc => {
+                self.drawer = false;
+                self.pending.reset();
+            }
+            // Up one level, the way `which-key` does it — so a wrong turn costs
+            // one key rather than starting over.
+            KeyCode::Backspace => {
+                if self.pending.chords.pop().is_none() {
+                    self.drawer = false;
+                }
+            }
+            _ => match self.keymap.resolve(&self.mode, &mut self.pending, chord) {
+                Resolve::Action { name, count } => {
+                    self.drawer = false;
+                    self.do_action(&name, count);
+                }
+                Resolve::Pending => {}
+                // A key with nothing under it closes the drawer rather than
+                // falling through to the focused widget: the operator was
+                // browsing bindings, not driving a grid.
+                Resolve::None => self.drawer = false,
+            },
         }
         self.dirty = true;
     }
@@ -1278,6 +2166,7 @@ impl App {
             }
             "close" => drop(self.tree.close_focused()),
             "tab" => self.cmd_tab(rest),
+            "rename" => self.cmd_rename(rest, c),
             "new" => match rest.first() {
                 Some(t) => self.dispatch_request(super::widget::Request::New {
                     type_name: (*t).to_string(),
@@ -1341,12 +2230,176 @@ impl App {
         self.status = (list, Severity::Info);
     }
 
+    /// `:rename [tab|widget] [name]` — rename the focused tab or pane.
+    ///
+    /// With a name, it renames and is done — the scriptable form, and what a
+    /// binding or a macro would use. WITHOUT one it starts an in-place edit on
+    /// the thing itself, seeded with its current name: the operator is looking
+    /// at what they are renaming, so that is where the typing goes.
+    ///
+    /// Defaults to the pane, because that is the thing under the cursor; `tab`
+    /// says otherwise. Both spellings of the pane (`widget`, `pane`) work — the
+    /// tab strip calls them tabs and the border calls them widgets, and an
+    /// operator should not have to know which word this command prefers.
+    fn cmd_rename(&mut self, rest: &[&str], c: &'static super::command::Command) {
+        let (what, name) = match rest.first().copied() {
+            Some("tab") | Some("widget") | Some("pane") => (rest[0], rest[1..].join(" ")),
+            _ => ("widget", rest.join(" ")),
+        };
+        let target = if what == "tab" {
+            let Some(i) = self.focused_root_tab() else {
+                self.status = ("no tab to rename".into(), Severity::Warn);
+                return;
+            };
+            super::render::RenameTarget::Tab(i)
+        } else {
+            let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+                self.status = ("nothing focused".into(), Severity::Warn);
+                return;
+            };
+            super::render::RenameTarget::Pane(id)
+        };
+        if name.trim().is_empty() {
+            // No name given: edit in place, starting from what it is called now.
+            self.rename = Some(super::render::Rename {
+                buf: self.current_name(target),
+                target,
+            });
+            self.status = (
+                format!("rename — Enter saves, Esc cancels ({})", c.usage()),
+                Severity::Info,
+            );
+        } else {
+            self.commit_rename(target, name.trim());
+        }
+        self.dirty = true;
+    }
+
+    /// Which root tab is showing, if the root is a tab strip at all.
+    fn focused_root_tab(&self) -> Option<usize> {
+        match &self.tree {
+            Tile::Split {
+                layout: SplitLayout::Tabbed | SplitLayout::Stacked,
+                focused,
+                ..
+            } => Some(*focused),
+            _ => None,
+        }
+    }
+
+    /// What `target` is called now — the label it is DRAWN with, so an in-place
+    /// edit starts from exactly the text it replaces.
+    fn current_name(&self, target: super::render::RenameTarget) -> String {
+        match target {
+            // The STORED name, not the shouted label: seeding from the strip
+            // retyped `monitor` as `MONITOR` and persisted it.
+            super::render::RenameTarget::Tab(i) => match &self.tree {
+                Tile::Split { children, .. } => children
+                    .get(i)
+                    .map(|c| super::render::tab_name(c, i))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            },
+            super::render::RenameTarget::Pane(id) => match Self::leaf_by_id(&self.tree, id) {
+                Some(Tile::Leaf { name, widget, .. }) => {
+                    super::render::leaf_label(name.as_deref(), widget)
+                }
+                _ => String::new(),
+            },
+        }
+    }
+
+    /// Write the new name onto the tree. An EMPTY name clears it, which puts the
+    /// node back on its derived label (the widget's kind, or `tab N`) rather
+    /// than leaving a blank thing nobody can name in `:tab`.
+    fn commit_rename(&mut self, target: super::render::RenameTarget, name: &str) {
+        fn set(t: &mut Tile, name: Option<String>) {
+            match t {
+                Tile::Leaf { name: slot, .. } | Tile::Split { name: slot, .. } => *slot = name,
+            }
+        }
+        fn walk(t: &mut Tile, id: u64, name: Option<String>) -> bool {
+            match t {
+                Tile::Leaf { id: lid, .. } if *lid == id => {
+                    set(t, name);
+                    true
+                }
+                Tile::Split { children, .. } => {
+                    children.iter_mut().any(|c| walk(c, id, name.clone()))
+                }
+                Tile::Leaf { .. } => false,
+            }
+        }
+        let name = name.trim();
+        let slot = (!name.is_empty()).then(|| name.to_string());
+        let done = match target {
+            super::render::RenameTarget::Tab(i) => match &mut self.tree {
+                Tile::Split { children, .. } => match children.get_mut(i) {
+                    Some(child) => {
+                        set(child, slot);
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
+            },
+            super::render::RenameTarget::Pane(id) => walk(&mut self.tree, id, slot),
+        };
+        self.status = if done {
+            self.dirty = true;
+            let now = self.current_name(target);
+            (format!("renamed: {now}"), Severity::Ok)
+        } else {
+            ("nothing to rename".into(), Severity::Warn)
+        };
+    }
+
+    /// Keys while a rename is in progress. Returns whether it took the key.
+    ///
+    /// Owns every key while it is open, the way the `:` line does: a rename is a
+    /// text prompt, and a binding firing from what is being typed would rename
+    /// the wrong thing — or split the window mid-word.
+    fn rename_key(&mut self, k: &KeyEvent) -> bool {
+        use crossterm::event::KeyCode;
+        let Some(r) = &mut self.rename else {
+            return false;
+        };
+        match k.code {
+            KeyCode::Esc => {
+                self.rename = None;
+                self.status = ("rename cancelled".into(), Severity::Info);
+            }
+            KeyCode::Enter => {
+                let r = self.rename.take().expect("rename is some");
+                self.commit_rename(r.target, &r.buf);
+            }
+            KeyCode::Backspace => {
+                r.buf.pop();
+            }
+            KeyCode::Char(c)
+                if !k
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+            {
+                r.buf.push(c);
+            }
+            _ => return true, // swallowed, but changes nothing
+        }
+        self.dirty = true;
+        true
+    }
+
     /// `:tab <n|name>` — focus a root tab by 1-based index or by leaf name.
     fn cmd_tab(&mut self, rest: &[&str]) {
-        let Some(arg) = rest.first().copied() else {
+        if rest.is_empty() {
             self.status = ("usage: tab <n|name>".into(), Severity::Warn);
             return;
-        };
+        }
+        // The WHOLE remainder is the name: `:rename` accepts a name with spaces,
+        // so `:tab` has to be able to address one. An index is still a single
+        // token, and parses as one.
+        let arg = rest.join(" ");
+        let arg = arg.as_str();
         let target = if let Tile::Split { children, .. } = &self.tree {
             if let Ok(n) = arg.parse::<usize>() {
                 (n >= 1 && n <= children.len()).then_some(n - 1)
@@ -1424,6 +2477,12 @@ impl App {
     /// A left-click at `(col, row)`: a root tab selects it; a click on a leaf
     /// focuses that pane and, inside its content, moves the widget's cursor.
     pub fn handle_mouse(&mut self, col: u16, row: u16) {
+        self.sync_editor_focus();
+        self.handle_mouse_inner(col, row);
+        self.sync_editor_focus();
+    }
+
+    fn handle_mouse_inner(&mut self, col: u16, row: u16) {
         // The help overlay is dismissed by any interaction (as with a key).
         if self.help {
             self.help = false;
@@ -1436,19 +2495,47 @@ impl App {
         // because the config modal is derived from the widget's edit mode and
         // is deliberately not one of the input-owning overlays.
         if self.config_modal_open() {
+            // The footer buttons first: they sit in the rail column, so a click
+            // there would otherwise be tested against the tab rows above them.
+            if let Some(&(.., which)) = self
+                .config_btn_hits
+                .iter()
+                .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
+            {
+                self.press_config_button(which);
+                return;
+            }
             if let Some(&(.., tab)) = self
                 .config_tab_hits
                 .iter()
                 .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
             {
-                if self.config_tab != tab {
-                    self.config_tab = tab;
+                if self.config_tab() != tab {
+                    self.set_config_tab(tab);
                     self.dirty = true;
                 }
             }
-            // Everything else under an open config modal is inert — a click
-            // must not drive the pane the operator is configuring.
-            return;
+            // A click INSIDE the editor that hit neither a tab nor a button is
+            // absorbed, so a stray click cannot drive the pane being configured
+            // through its own config. A click OUTSIDE it falls through to the
+            // layout below: the editor is anchored to one pane, and reaching
+            // another one should not require closing it first.
+            let inside = self
+                .leaf_hits
+                .iter()
+                .find(|h| Some(h.id) == self.tree.focused_leaf().map(Tile::id))
+                .map(|h| {
+                    let r =
+                        super::config_modal::host_rect(self.config_host, self.last_area, h.outer);
+                    col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+                })
+                .unwrap_or(false);
+            if inside {
+                return;
+            }
+            // Leaving the editor by clicking elsewhere shuts the dropdown with
+            // it — a menu floating over a pane nobody is editing is debris.
+            self.config_picker.close();
         }
         // A modal overlay owns all input — the tree behind it is inert (mirrors
         // `handle_key`'s modal guard), so a stray click can't drive it.
@@ -1543,6 +2630,16 @@ impl App {
             self.dirty = true;
             return;
         }
+        // Over an open editor, the wheel scrolls the EDITOR. It used to fall
+        // through to the widget underneath, so a body showing a scrollbar
+        // answered the wheel by scrolling the grid it was covering — the one
+        // control on screen the pointer was obviously aimed at did nothing.
+        if let Some(r) = self.config_rect {
+            if rect_contains(r, col, row) {
+                self.scroll_config(if up { -3 } else { 3 });
+                return;
+            }
+        }
         if let Some(hit) = self
             .leaf_hits
             .iter()
@@ -1570,17 +2667,23 @@ impl App {
     }
 
     /// Hand a key to the focused widget; queue any effect it requests.
-    fn route_to_widget(&mut self, chord: Chord) {
+    /// Returns whether the focused widget CLAIMED the key. The caller needs to
+    /// know: a key nothing wanted can still mean something to the app (Space
+    /// opens the which-key drawer), and a key the widget took must not also fire
+    /// that fallback.
+    fn route_to_widget(&mut self, chord: Chord) -> bool {
         self.sync_store();
         let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
-            return;
+            return false;
         };
         // Disjoint field borrows: the widget (store) and the data (snapshot).
         let outcome = self
             .store
             .get_mut(&id)
             .map(|w| w.on_key(chord, &self.snapshot));
+        let claimed = !matches!(outcome, None | Some(super::widget::KeyOutcome::Ignored));
         self.apply_widget_effects(id, outcome);
+        claimed
     }
 
     /// Apply a widget's requested effects: a `SetConfig` writes the leaf `id`'s
@@ -1600,6 +2703,15 @@ impl App {
     /// Merge `config`'s keys into the leaf's widget config and persist the tree.
     /// The live widget instance already reflects the change (it mutated itself);
     /// this writes it through so it survives a reload.
+    /// The leaf with this id, if it is still in the tree.
+    fn leaf_by_id(t: &Tile, id: u64) -> Option<&Tile> {
+        match t {
+            Tile::Leaf { id: lid, .. } if *lid == id => Some(t),
+            Tile::Split { children, .. } => children.iter().find_map(|c| Self::leaf_by_id(c, id)),
+            Tile::Leaf { .. } => None,
+        }
+    }
+
     fn set_leaf_config(&mut self, id: u64, config: &serde_json::Value) {
         fn walk(t: &mut Tile, id: u64, config: &serde_json::Value) -> bool {
             match t {
@@ -1906,15 +3018,24 @@ impl App {
             // An action naming nothing at all is reported rather than ignored,
             // or a typo in keybindings.json would be a key that silently does
             // nothing.
-            other => match super::command::resolve(other) {
-                Some(c) => self.run_action(c, &[]),
-                None => {
-                    self.status = (
-                        format!("binding '{other}' names no action or command"),
-                        Severity::Warn,
-                    )
+            // An action may carry ARGUMENTS, exactly as typed on the `:` line:
+            // `{"action": "rename tab"}` runs `:rename tab`. Without this a
+            // command taking a subcommand would need a second command per
+            // spelling purely so a key could name it.
+            other => {
+                let mut parts = other.split_whitespace();
+                let verb = parts.next().unwrap_or(other);
+                let rest: Vec<&str> = parts.collect();
+                match super::command::resolve(verb) {
+                    Some(c) => self.run_action(c, &rest),
+                    None => {
+                        self.status = (
+                            format!("binding '{other}' names no action or command"),
+                            Severity::Warn,
+                        )
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -1977,39 +3098,36 @@ impl App {
     }
 
     pub fn render(&mut self, f: &mut Frame) {
+        self.last_area = f.area();
         f.render_widget(
             ratatui::widgets::Block::default().style(self.theme.base()),
             f.area(),
         );
         let safety = self.safety();
-        let danger = !safety.kill_ok
-            || safety.live
-            || matches!(safety.reach, Reach::Unreachable | Reach::Stale);
-        // No permanent top chrome — the danger banner is the only forced safety
-        // signal, and it shows only when something is actually wrong.
-        let [banner, body, bar] = Layout::vertical([
-            Constraint::Length(u16::from(danger)),
+        // The safety condition, if any. It used to own a banner across the top
+        // of the screen; it now rides in the status bar, where it OUTRANKS the
+        // ordinary message rather than queueing behind it — so it is still
+        // un-dismissable and still always on screen, just no longer stealing a
+        // row from the widgets.
+        let alarm = if !safety.kill_ok {
+            Some("⚠ KILL SWITCH TRIPPED")
+        } else if safety.live {
+            Some("⚠ LIVE BROKER ARMED")
+        } else if safety.reach == Reach::Unreachable {
+            Some("⚠ SERVER UNREACHABLE")
+        } else if safety.reach == Reach::Stale {
+            Some("⚠ DATA STALE")
+        } else {
+            None
+        };
+        // Bottom chrome, from the outside in: the status bar is always there,
+        // the `:` line appears under it, and the drawer grows upward off it.
+        let [body, bar, cmd] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(1),
+            Constraint::Length(u16::from(self.cmdline.is_some())),
         ])
         .areas(f.area());
-
-        // --- danger banner: forced, un-dismissable while the condition holds ---
-        if danger {
-            let reason = if !safety.kill_ok {
-                "KILL SWITCH TRIPPED"
-            } else if safety.live {
-                "LIVE BROKER ARMED"
-            } else if safety.reach == Reach::Unreachable {
-                "SERVER UNREACHABLE"
-            } else {
-                "DATA STALE — server not responding"
-            };
-            f.render_widget(
-                Paragraph::new(format!(" ⚠ {reason} ")).style(self.theme.status(Severity::Error)),
-                banner,
-            );
-        }
 
         // Record the root tab strip's clickable hitboxes (mirrors render_tabbed:
         // ` label ` segments with a one-space gutter, at the top of `body`).
@@ -2034,43 +3152,66 @@ impl App {
             &self.snapshot,
             &mut self.store,
             &mut self.leaf_hits,
-        );
+        )
+        .renaming(self.rename.as_ref());
         render_tree(f, body, &self.tree, true, &mut cx);
 
-        // Bottom line, by priority: the `:` command line; a non-normal key mode
-        // (resize etc.); a building key sequence (which-key); an error/warning
-        // (incl. alert flashes). It stays BLANK for routine info ("saved") so the
-        // chrome is quiet unless something needs the operator's eye.
-        if let Some(cmd) = &self.cmdline {
-            f.render_widget(
-                Paragraph::new(Line::styled(format!(":{cmd}"), self.theme.focus())),
-                bar,
-            );
-        } else if self.mode != "normal" {
-            f.render_widget(
-                Paragraph::new(format!(" -- {} -- ", self.mode.to_uppercase()))
-                    .style(self.theme.status(Severity::Warn)),
-                bar,
-            );
-        } else if self.pending.is_active() {
-            let hints = self.keymap.which_key(&self.mode, &self.pending);
-            let text: String = hints
-                .iter()
-                .take(8)
-                .map(|(k, h)| format!("{k}:{h}"))
-                .collect::<Vec<_>>()
-                .join("  ");
-            f.render_widget(
-                Paragraph::new(Line::styled(format!(" … {text}"), self.theme.focus())),
-                bar,
-            );
-        } else {
-            let (msg, sev) = &self.status;
-            if matches!(sev, Severity::Warn | Severity::Error) {
-                f.render_widget(
-                    Paragraph::new(format!(" {msg}")).style(self.theme.status(*sev)),
-                    bar,
-                );
+        // --- the which-key drawer, growing upward off the status bar ---------
+        // It is up when the spacebar asked for it, and also whenever a key
+        // sequence is mid-build — a prefix you have started IS a question about
+        // what comes next, and the drawer is the answer.
+        if self.drawer || self.pending.is_active() {
+            let entries = self.keymap.which_key_entries(&self.mode, &self.pending);
+            let want = super::chrome::drawer_height(&entries, body.width);
+            let height = want.min(body.height);
+            if height > 0 {
+                let area = Rect::new(body.x, bar.y - height, body.width, height);
+                let prefix = self
+                    .pending
+                    .chords
+                    .iter()
+                    .map(Chord::display)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                super::chrome::render_drawer(f, area, &self.theme, &entries, &prefix);
+            }
+        }
+
+        // --- the status bar: always drawn ------------------------------------
+        // An alarm outranks whatever the console last said. A "saved" sitting
+        // where "LIVE BROKER ARMED" should be is the one failure mode this
+        // chrome exists to prevent.
+        let (msg, sev) = &self.status;
+        let (message, severity) = match alarm {
+            Some(a) => (a, Severity::Error),
+            None if matches!(sev, Severity::Warn | Severity::Error) => (msg.as_str(), *sev),
+            None => (msg.as_str(), *sev),
+        };
+        super::chrome::render_status(
+            f,
+            bar,
+            &self.theme,
+            &super::chrome::Status {
+                mode: &self.mode,
+                context: self.focused_context(),
+                message,
+                severity,
+                widget: self.focused_kind(),
+                clock: chrono::Local::now().format("%H:%M").to_string(),
+            },
+        );
+
+        // --- the `:` command line and its completion popup -------------------
+        if let Some(line) = &self.cmdline {
+            super::chrome::render_cmdline(f, cmd, &self.theme, line);
+            if let Some(c) = &self.completion {
+                // Anchored on the STATUS BAR, not on the `:` line below it: the
+                // popup grows upward from the top of the chrome, so it covers
+                // widgets — which are redrawn next frame — and never the mode,
+                // the alarm or the clock.
+                if let Some(area) = super::chrome::popup_area(bar, f.area(), c) {
+                    super::chrome::render_completion(f, area, &self.theme, c);
+                }
             }
         }
 
@@ -2083,58 +3224,147 @@ impl App {
         if let Some(rel) = &self.relations {
             self.render_relations(f, rel);
         }
-        // The widget config modal: shown exactly when the FOCUSED widget is in
-        // edit mode, so entering edit opens it and leaving closes it. Derived
-        // from the widget's own mode — there is no second flag that could
-        // disagree with the widget about whether it is being edited.
-        if let Some(leaf) = self.tree.focused_leaf() {
-            let id = leaf.id();
-            let title = match leaf {
-                Tile::Leaf { widget, .. } => widget
-                    .config
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(widget.kind.as_str())
-                    .to_string(),
+        // The widget config editors: one for EVERY widget in edit mode, not just
+        // the focused one. Editing is a property of each widget, so clicking
+        // another pane moves focus without closing the editor you left — the
+        // editors stay put and the keys follow the focus.
+        //
+        // Still derived from each widget's own mode: there is no second flag
+        // that could disagree with a widget about whether it is being edited.
+        self.sync_editor_focus();
+        self.config_tab_hits.clear();
+        self.config_btn_hits.clear();
+        self.config_rect = None;
+        // Forget the tab of anything that has stopped editing (or been closed),
+        // so a leaf id reused by a later pane cannot inherit it.
+        //
+        // Asked of the STORE, not of what was just drawn. `leaf_hits` holds only
+        // the VISIBLE leaves, so an editor on a background root tab counted as
+        // "stopped editing" and lost its tab — switch away and back and it had
+        // silently reset to SOURCE.
+        // Something to borrow for an editor with no parked picker.
+        let shut_picker = super::config_modal::Picker::default();
+        self.editors.retain(|id, _| {
+            self.store
+                .get(id)
+                .is_some_and(|w| super::grid::Grid::chrome_means_editing(w.mode()))
+        });
+        let focused_id = self.tree.focused_leaf().map(Tile::id);
+        // From the hit map the render walk just built, so every editor is drawn
+        // over the pane it belongs to.
+        let panes: Vec<(u64, Rect)> = self.leaf_hits.iter().map(|h| (h.id, h.outer)).collect();
+        for (id, pane) in panes {
+            let Some(w) = self.store.get(&id) else {
+                continue;
+            };
+            if !super::grid::Grid::chrome_means_editing(w.mode()) {
+                continue;
+            }
+            let Some(cfg) = w.config_json() else { continue };
+            // The LEAF's persisted config carries `type` and the source; the
+            // grid's live config carries the rules it owns. The editor needs
+            // BOTH — passing only the grid's half made the SOURCE tab
+            // permanently read "select data source" even when one was set.
+            let (title, mut merged) = match Self::leaf_by_id(&self.tree, id) {
+                Some(Tile::Leaf { widget, .. }) => (
+                    widget
+                        .config
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(widget.kind.as_str())
+                        .to_string(),
+                    serde_json::Value::Object(widget.config.clone().into_iter().collect()),
+                ),
+                _ => (String::new(), serde_json::json!({})),
+            };
+            if let (Some(m), Some(live)) = (merged.as_object_mut(), cfg.as_object()) {
+                for (k, v) in live {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            // Only the FOCUSED editor may float — one thing can be centred, and
+            // two overlapping floats would be a window manager on top of the one
+            // the tile tree already is.
+            let focused = Some(id) == focused_id;
+            let host = if focused {
+                self.config_host
+            } else {
+                super::config_modal::Host::Inline
+            };
+            // Centred on the BODY, never the whole frame. `f.area()` includes
+            // the status bar and the `:` line — and the danger banner that
+            // rides in the bar — so a float centred on it covered the one
+            // signal nothing is allowed to obscure on a short terminal.
+            let rect = super::config_modal::host_rect(host, body, pane);
+            // The DETAIL tab's name comes from the TILE, not the config — it is
+            // the same string the border draws. Only the FOCUSED editor is the
+            // one being typed into, so an unfocused one shows values, never a
+            // cursor.
+            let leaf_name = match Self::leaf_by_id(&self.tree, id) {
+                Some(Tile::Leaf { name, widget, .. }) => {
+                    super::render::leaf_label(name.as_deref(), widget)
+                }
                 _ => String::new(),
             };
-            if let Some(w) = self.store.get(&id) {
-                if super::grid::Grid::chrome_means_editing(w.mode()) {
-                    if let Some(cfg) = w.config_json() {
-                        // The LEAF's persisted config carries `type` and
-                        // `script`; the grid's live config carries the rules it
-                        // owns. The modal needs BOTH — passing only the grid's
-                        // half made the DATA and SCRIPTS tabs permanently read
-                        // "(this widget's own feed)" / "no script attached",
-                        // even when a source and a listener were configured.
-                        let mut merged = match leaf {
-                            Tile::Leaf { widget, .. } => serde_json::Value::Object(
-                                widget.config.clone().into_iter().collect(),
-                            ),
-                            _ => serde_json::json!({}),
-                        };
-                        if let (Some(m), Some(live)) = (merged.as_object_mut(), cfg.as_object()) {
-                            for (k, v) in live {
-                                m.insert(k.clone(), v.clone());
-                            }
-                        }
-                        let pane = self
-                            .leaf_hits
-                            .iter()
-                            .find(|h| h.id == id)
-                            .map(|h| h.outer)
-                            .unwrap_or(body);
-                        let rect = super::config_modal::host_rect(self.config_host, f.area(), pane);
-                        self.config_tab_hits = super::config_modal::render(
-                            f,
-                            &self.theme,
-                            self.config_tab,
-                            &title,
-                            &merged,
-                            rect,
-                        );
-                    }
-                }
+            // What the MODE field shows: the operator's choice, or the system's
+            // own mode when they have made none.
+            let declared = super::config_modal::mode_in(&merged).map(str::to_string);
+            let shown_mode = declared
+                .unwrap_or_else(|| Self::mode_name(super::widget::system_mode(&self.snapshot)));
+            let detail = super::config_modal::Detail {
+                name: &leaf_name,
+                mode: &shown_mode,
+                mode_open: focused
+                    && self.config_picker.open
+                    && self.config_picker.what == super::config_modal::Pick::Mode,
+                focus: self.detail_focus,
+                editing: match (focused, &self.detail_edit) {
+                    (true, Some((which, buf))) => Some((*which, buf.as_str())),
+                    _ => None,
+                },
+            };
+            let view = super::config_modal::View {
+                title: &title,
+                config: &merged,
+                picker: if focused {
+                    &self.config_picker
+                } else {
+                    self.editors
+                        .get(&id)
+                        .map(|e| &e.picker)
+                        .unwrap_or(&shut_picker)
+                },
+                detail: &detail,
+                // Only the FOCUSED editor scrolls: the offset follows the keys,
+                // and the keys follow the focus.
+                scroll: if focused {
+                    self.config_scroll
+                } else {
+                    self.editors.get(&id).map(|e| e.scroll).unwrap_or(0)
+                },
+                // Where THIS widget's edit cursor is — read from the widget
+                // itself, so the row the editor marks is the row `d` deletes.
+                selection: w.grid().and_then(|g| g.edit_selection()),
+            };
+            // Each editor draws the tab IT is on, not the focused one's.
+            // The FOCUSED editor's state is live on the App; everyone else's is
+            // parked, so each draws the tab IT is on.
+            let tab = if focused {
+                self.config_tab
+            } else {
+                self.editors.get(&id).map(|e| e.tab).unwrap_or_default()
+            };
+            let hits = super::config_modal::render(f, &self.theme, tab, &view, rect);
+            // Only the focused editor's hit maps are kept: it is the one taking
+            // keys, and a click on an unfocused editor should focus its pane
+            // rather than reach into a form that is not listening.
+            if focused {
+                self.config_tab_hits = hits.tabs;
+                self.config_btn_hits = hits.buttons;
+                self.config_rect = Some(rect);
+                // Take back the offset the renderer actually used, so a stored
+                // one cannot point past the end of a body that got shorter.
+                self.config_scroll = hits.body_top;
             }
         }
         if let Some(c) = &self.confirm {
@@ -2605,6 +3835,9 @@ impl App {
 /// layout on exit. Each profile has its own file + single-instance lock, so
 /// several consoles can run side by side.
 pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
+    // Before anything takes the screen: `ratatui::init()` panics without a tty,
+    // and it would do so after the lock and layout below were already claimed.
+    crate::term::require_terminal("the console")?;
     let client = Client::resolve(url);
     let path = layout_path(profile);
     // A named profile's directory may not exist yet — create it so the first
@@ -2630,15 +3863,22 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     };
     let mut app = App::new(tree);
     app.layout_path = path.clone();
-    // Console behaviour settings, alongside the keybindings overlay. Absent is
-    // not an error — the defaults stand, and nothing is ever scaffolded.
+    // Anything missing under `<config>/console/` is written with its defaults
+    // first, so the files the operator will want to edit exist and already work.
+    // Seeding never changes behaviour: what is written IS what would have been
+    // used (`config::every_seeded_file_parses_back_to_the_built_in_defaults`).
+    let seeded = super::config::ensure(&crate::client::paths::config_dir());
     {
-        let s = super::settings::load(&quant::paths::config_dir());
+        let s = super::settings::load(&crate::client::paths::config_dir());
         app.slide_ms = s.slide_ms;
         app.keys_height_pct = s.keys_height_pct;
+        // The palette and container border style are the operator's too.
+        app.theme = super::theme::load(&crate::client::paths::config_dir());
+        // The data sources a grid can read from — built-ins unless configured.
+        app.sources = super::sources::load(&crate::client::paths::config_dir());
     }
     // Overlay the operator's local keybindings (tiling.md §9a).
-    let kb_path = quant::paths::config_dir()
+    let kb_path = crate::client::paths::config_dir()
         .join("console")
         .join("keybindings.json");
     if let Ok(text) = std::fs::read_to_string(&kb_path) {
@@ -2648,6 +3888,20 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     app.trust = super::script::Trust::load();
     app.reload_scripts();
     app.read_only = loaded.read_only || !have_write;
+    if !seeded.is_empty() {
+        // Said once, on the status line: an operator who did not know these
+        // files existed has just had them created, and where they are is the
+        // useful half of that.
+        let dir = crate::client::paths::config_dir().join("console");
+        app.status = (
+            format!(
+                "wrote {} default config file(s) to {}",
+                seeded.len(),
+                dir.display()
+            ),
+            Severity::Info,
+        );
+    }
     if let Some(note) = loaded.note {
         app.status = (note, Severity::Warn);
     } else if !have_write {
@@ -2692,7 +3946,7 @@ fn event_loop(
     mut client: Client,
     url: Option<&str>,
 ) -> Result<()> {
-    let oops = crate::tui_plugin::oops;
+    let oops = super::oops;
     let mut last_refresh = Instant::now() - REFRESH; // fetch immediately
     let mut last_reconnect = Instant::now();
     let mut reconnecting = false; // showing the "reconnecting…" status
@@ -2714,7 +3968,7 @@ fn event_loop(
             }
         }
         // Schedule fetches for the visible widgets on the idle cadence.
-        if last_refresh.elapsed() >= REFRESH {
+        if last_refresh.elapsed() >= app.refresh_every() {
             fetcher.request(&app.data_needs());
             last_refresh = Instant::now();
         }
@@ -2788,6 +4042,10 @@ fn event_loop(
                 Event::Resize(..) => app.dirty = true,
                 _ => {}
             }
+        }
+        // `^E`: hand the screen to the operator's editor, then take it back.
+        if std::mem::take(&mut app.editor_request) {
+            edit_source_sql(app, terminal);
         }
         // Execute the effects widgets requested (the write path). A mutation
         // forces an immediate refetch so the change shows.
@@ -3043,6 +4301,81 @@ fn build_relations(app: &mut App, client: &Client, type_name: &str, id: &str) ->
     }
 }
 
+/// Open the focused widget's source SQL in `$EDITOR`, then take the result.
+///
+/// The console gives the terminal back before spawning and re-claims it after —
+/// the mechanism `git commit` and `k9s` use. Anything less than a real editor
+/// here would mean reimplementing one inside a pane.
+///
+/// Every failure is reported to the status line and leaves the config untouched:
+/// an editor that will not start, or one that exits non-zero (`:cq`), must not
+/// silently blank an operator's query.
+fn edit_source_sql(app: &mut App, terminal: &mut ratatui::DefaultTerminal) {
+    let Some(id) = app.tree.focused_leaf().map(Tile::id) else {
+        return;
+    };
+    let before = app
+        .tree
+        .focused_leaf()
+        .and_then(|t| match t {
+            Tile::Leaf { widget, .. } => widget.config.get("sql").cloned(),
+            _ => None,
+        })
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default();
+
+    // A `.sql` suffix is what makes the editor syntax-highlight it.
+    let path = std::env::temp_dir().join(format!("quantui-source-{id}.sql"));
+    if let Err(e) = std::fs::write(&path, &before) {
+        app.status = (
+            format!("cannot write {}: {e}", path.display()),
+            Severity::Error,
+        );
+        return;
+    }
+
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".to_string());
+    // The editor owns the terminal for the duration: leave the alternate
+    // screen and raw mode, or it draws into ours and neither is legible.
+    let _ = crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
+    ratatui::restore();
+
+    // `sh -c` so EDITOR may carry arguments ("code --wait", "nvim -c ...") —
+    // the same latitude every other tool gives it.
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\"",))
+        .arg("sh")
+        .arg(&path)
+        .status();
+
+    *terminal = ratatui::init();
+    let _ = crossterm::execute!(std::io::stdout(), event::EnableMouseCapture);
+    app.dirty = true;
+
+    match status {
+        Ok(st) if st.success() => match std::fs::read_to_string(&path) {
+            Ok(after) if after != before => {
+                app.set_leaf_config(id, &serde_json::json!({ "sql": after }));
+                app.status = ("source query saved".into(), Severity::Ok);
+            }
+            Ok(_) => app.status = ("source query unchanged".into(), Severity::Info),
+            Err(e) => app.status = (format!("cannot read it back: {e}"), Severity::Error),
+        },
+        // A non-zero exit is the editor's way of saying "discard this".
+        Ok(_) => {
+            app.status = (
+                "editor exited non-zero — nothing saved".into(),
+                Severity::Warn,
+            )
+        }
+        Err(e) => app.status = (format!("cannot run {editor}: {e}"), Severity::Error),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Run a future to completion on the current runtime without blocking it (the
 /// UI thread briefly parks; writes are infrequent).
 fn block_on<F: std::future::Future>(fut: F) -> F::Output {
@@ -3095,6 +4428,708 @@ mod tests {
         }
         out
     }
+
+    #[test]
+    fn a_narrow_pane_shows_the_columns_that_fit_rather_than_a_placeholder() {
+        let tree = Tile::split(
+            SplitLayout::Cols,
+            vec![
+                Tile::leaf("bots"),
+                Tile::leaf("bots"),
+                Tile::leaf("bots"),
+                Tile::leaf("bots"),
+            ],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/bots",
+            serde_json::json!({"bots":[{"name":"band1","instrument":"BTC-USD","state":"RUNNING","position":"0.02"}]}),
+        );
+        let f = frame(&mut app, 80, 24);
+        assert!(
+            !f.contains('\u{25a2}'),
+            "no pane gave up and drew a placeholder: {f}"
+        );
+        assert_eq!(
+            f.matches("band1").count(),
+            4,
+            "every pane shows its row: {f}"
+        );
+        // Only the columns that FIT are drawn — the rest are windowed away
+        // rather than overflowing into the neighbouring pane.
+        assert!(f.contains("NAME"), "the first column: {f}");
+        assert!(!f.contains("POSITION"), "the last column does not fit: {f}");
+    }
+
+    /// `:rename` with no name edits IN PLACE — the new text appears on the tab
+    /// strip / the pane's own border, where the old name was, rather than on a
+    /// prompt line at the bottom of the screen.
+    #[test]
+    fn rename_edits_the_name_where_it_is_drawn() {
+        let mut app = sample_app();
+        assert!(frame(&mut app, 80, 12).contains("MONITOR"), "named tab");
+
+        app.run_command("rename tab");
+        let editing = frame(&mut app, 80, 12);
+        // The STORED name is what is edited, not the shouted label: seeding from
+        // the strip retyped `monitor` as `MONITOR` and persisted the new case.
+        assert!(
+            editing.contains("monitor\u{2588}"),
+            "the tab strip is the edit box, cursor and all: {editing}"
+        );
+
+        for c in ["!", "!"] {
+            app.handle_key(key(KeyCode::Char(c.chars().next().unwrap()), false));
+        }
+        app.handle_key(key(KeyCode::Enter, false));
+        let done = frame(&mut app, 80, 12);
+        assert!(done.contains("MONITOR!!"), "the typing landed: {done}");
+        // Shown uppercase, STORED as typed — a rename must not change the case
+        // of a name it was not asked to change.
+        assert_eq!(
+            app.current_name(super::super::render::RenameTarget::Tab(0)),
+            "monitor!!"
+        );
+        assert!(
+            !done.contains('\u{2588}'),
+            "and the cursor went away: {done}"
+        );
+    }
+
+    /// Esc puts the old name back — an abandoned rename must not be a rename.
+    #[test]
+    fn escape_abandons_a_rename() {
+        let mut app = sample_app();
+        app.run_command("rename tab");
+        app.handle_key(key(KeyCode::Char('z'), false));
+        app.handle_key(key(KeyCode::Esc, false));
+        let f = frame(&mut app, 80, 12);
+        assert!(f.contains("MONITOR"), "unchanged: {f}");
+        assert!(!f.contains("MONITORZ"), "{f}");
+        assert!(app.rename.is_none());
+    }
+
+    /// A rename owns every key while it is open. Typing `v` into a name must not
+    /// also split the window, and `:` must not open the command line.
+    #[test]
+    fn a_rename_in_progress_swallows_bindings() {
+        let mut app = sample_app();
+        let panes = |a: &App| a.leaf_hits.len();
+        let _ = frame(&mut app, 80, 12);
+        let before = panes(&app);
+
+        app.run_command("rename widget");
+        for c in ['v', ':', 'q'] {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        assert!(app.cmdline.is_none(), "`:` was typed, not obeyed");
+        assert!(!app.quit, "`q` was typed, not obeyed");
+        app.handle_key(key(KeyCode::Enter, false));
+        let f = frame(&mut app, 80, 12);
+        assert_eq!(panes(&app), before, "no window was split: {f}");
+        assert!(f.contains("v:q"), "the name is what was typed: {f}");
+    }
+
+    /// The scriptable form: a name on the line renames outright, no prompt. That
+    /// is also what a key BINDING uses, since an action may carry arguments.
+    #[test]
+    fn rename_with_a_name_is_immediate_and_reversible() {
+        let mut app = sample_app();
+        app.run_command("rename tab Order Flow");
+        assert!(app.rename.is_none(), "nothing left open");
+        let f = frame(&mut app, 80, 12);
+        assert!(f.contains("ORDER FLOW"), "spaces and all: {f}");
+        // `:tab <name>` finds it under the new name.
+        app.run_command("tab Order Flow");
+        assert!(!app.status.0.starts_with("no tab"), "{}", app.status.0);
+
+        // An empty name clears it, putting the node back on its derived label
+        // rather than leaving a blank nobody can name.
+        app.run_command("rename widget");
+        for _ in 0..20 {
+            app.handle_key(key(KeyCode::Backspace, false));
+        }
+        app.handle_key(key(KeyCode::Enter, false));
+        let f = frame(&mut app, 80, 12);
+        assert!(f.contains("bots"), "back to the widget's own kind: {f}");
+    }
+
+    /// A binding's action may carry arguments, so ONE command serves both keys:
+    /// `ctrl-w ,` renames the pane and `g ,` the tab.
+    #[test]
+    fn a_binding_action_carries_its_arguments() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char(','), false));
+        assert!(
+            matches!(app.rename, Some(ref r) if matches!(r.target, super::super::render::RenameTarget::Pane(_))),
+            "ctrl-w , renames the PANE: {:?}",
+            app.rename
+        );
+        app.handle_key(key(KeyCode::Esc, false));
+
+        app.handle_key(key(KeyCode::Char('g'), false));
+        app.handle_key(key(KeyCode::Char(','), false));
+        assert!(
+            matches!(app.rename, Some(ref r) if matches!(r.target, super::super::render::RenameTarget::Tab(_))),
+            "g , renames the TAB: {:?}",
+            app.rename
+        );
+    }
+
+    /// DETAIL is the operator's own labelling: what this widget is CALLED and
+    /// what it is for. The name it writes is the one the pane's border shows —
+    /// the same value `:rename` sets, not a second name that could disagree.
+    #[test]
+    fn the_detail_tab_names_and_describes_the_widget() {
+        use super::super::config_modal::{Field, Tab};
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('D'), false));
+        assert_eq!(app.config_tab(), Tab::Detail, "D jumps to it");
+        let f = frame(&mut app, 70, 20);
+        assert!(
+            f.contains("NAME") && f.contains("DESCRIPTION"),
+            "both fields: {f}"
+        );
+        assert!(f.contains("monitor"), "seeded with the current name: {f}");
+
+        // Enter opens the field, typing builds it, Enter commits.
+        app.handle_key(key(KeyCode::Enter, false));
+        for _ in 0..8 {
+            app.handle_key(key(KeyCode::Backspace, false));
+        }
+        for c in "Order Book".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        app.handle_key(key(KeyCode::Enter, false));
+        let f = frame(&mut app, 70, 20);
+        assert!(f.contains("Order Book"), "the name took: {f}");
+
+        // `j` walks the fields: NAME → MODE → DESCRIPTION.
+        app.handle_key(key(KeyCode::Char('j'), false));
+        assert_eq!(app.detail_focus, Field::Mode);
+        app.handle_key(key(KeyCode::Char('j'), false));
+        assert_eq!(app.detail_focus, Field::Description);
+        app.handle_key(key(KeyCode::Enter, false));
+        for c in "depth we quote on".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        app.handle_key(key(KeyCode::Enter, false));
+        assert_eq!(app.focused_description(), "depth we quote on");
+        let f = frame(&mut app, 70, 20);
+        assert!(f.contains("depth we quote on"), "{f}");
+    }
+
+    /// A name being typed must not fire the rail's mnemonics: `s` belongs to the
+    /// word, not to SOURCE.
+    #[test]
+    fn typing_a_detail_field_does_not_jump_tabs() {
+        use super::super::config_modal::Tab;
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('D'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        for c in "sofa".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        assert_eq!(app.config_tab(), Tab::Detail, "still on DETAIL");
+        // Esc abandons the edit and leaves the old name alone.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(app.detail_edit.is_none());
+        assert_eq!(app.focused_display_name(), "monitor");
+    }
+
+    /// `d` deletes a rule on FILTERS/ALERTS — it must not become "go to DETAIL"
+    /// on the two tabs whose editor spends it.
+    #[test]
+    fn the_detail_mnemonic_yields_to_the_tab_that_uses_d() {
+        use super::super::config_modal::Tab;
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('F'), false));
+        app.handle_key(key(KeyCode::Char('d'), false));
+        assert_eq!(app.config_tab(), Tab::Filters, "FILTERS keeps its `d`");
+        // Uppercase always navigates, from anywhere.
+        app.handle_key(key(KeyCode::Char('D'), false));
+        assert_eq!(app.config_tab(), Tab::Detail);
+    }
+
+    /// SAVE writes the widget's config to the FILESYSTEM — the layout file is
+    /// where a widget's source, rules and description live, so pressing it has
+    /// to leave them on disk, not just in memory.
+    #[test]
+    fn save_writes_the_widget_config_to_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("layout.json");
+        let mut app = sample_app();
+        app.layout_path = path.clone();
+
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('D'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        for c in "what this pane is for".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(!path.exists(), "nothing written until SAVE");
+
+        let _ = frame(&mut app, 70, 20);
+        let (x0, _, y, _) = *app
+            .config_btn_hits
+            .iter()
+            .find(|(.., b)| *b == super::super::config_modal::Btn::Save)
+            .expect("a SAVE button");
+        app.handle_mouse(x0, y);
+
+        let on_disk = std::fs::read_to_string(&path).expect("SAVE wrote the layout");
+        assert!(
+            on_disk.contains("what this pane is for"),
+            "the widget's config is in the file: {on_disk}"
+        );
+    }
+
+    /// The scrollbar has to be movable: PageDown/PageUp and Ctrl-d/Ctrl-u scroll
+    /// the config body, and switching tabs starts the new one at the top.
+    #[test]
+    fn the_config_body_scrolls_and_resets_between_tabs() {
+        use super::super::config_modal::Tab;
+        let long: String = (0..80).map(|i| format!("SELECT {i};\n")).collect();
+        let mut spec = spec_from_pick("table:trader");
+        spec.config.insert("sql".into(), serde_json::json!(long));
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        let top = frame(&mut app, 90, 26);
+        assert!(top.contains("SELECT 0;"), "starts at the top: {top}");
+
+        app.handle_key(key(KeyCode::PageDown, false));
+        let down = frame(&mut app, 90, 26);
+        assert!(!down.contains("SELECT 0;"), "it moved: {down}");
+        assert!(app.config_scroll > 0);
+
+        app.handle_key(key(KeyCode::PageUp, false));
+        assert_eq!(app.config_scroll, 0, "and back up");
+
+        // Ctrl-d/Ctrl-u are the vim spelling of the same two keys.
+        app.handle_key(key(KeyCode::Char('d'), true));
+        assert!(app.config_scroll > 0, "Ctrl-d == PageDown");
+
+        // A tab change starts at the top: a line number in a query means
+        // nothing in a list of alerts.
+        app.handle_key(key(KeyCode::Char('A'), false));
+        assert_eq!(app.config_tab(), Tab::Alerts);
+        assert_eq!(app.config_scroll, 0, "the new body opens at its top");
+    }
+
+    /// A shortcut handled BEFORE the text owners must not fire out of what is
+    /// being typed. `E` detaches the editor — and it also detached it in the
+    /// middle of renaming a pane "Exchange", eating the letter and moving the
+    /// form out from under the operator.
+    #[test]
+    fn a_shortcut_never_fires_out_of_a_text_buffer() {
+        use super::super::config_modal::Host;
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode → editor open
+        assert_eq!(app.config_host, Host::Inline);
+
+        // Renaming: `E` is a letter.
+        app.run_command("rename widget");
+        app.handle_key(key(KeyCode::Char('E'), false));
+        assert_eq!(app.config_host, Host::Inline, "the editor did not detach");
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(
+            app.focused_display_name().ends_with('E'),
+            "the letter was typed into the name: {}",
+            app.focused_display_name()
+        );
+
+        // A DETAIL field: the same.
+        app.handle_key(key(KeyCode::Char('D'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        app.handle_key(key(KeyCode::Char('E'), false));
+        assert_eq!(app.config_host, Host::Inline, "still attached");
+        app.handle_key(key(KeyCode::Enter, false));
+        assert_eq!(app.focused_description(), "E");
+
+        // With nothing capturing, it still works.
+        app.handle_key(key(KeyCode::Char('E'), false));
+        assert_eq!(app.config_host, Host::Float);
+    }
+
+    /// Two editors open at once each show their OWN tab. One shared tab meant
+    /// the editor you were not looking at silently changed to whichever tab the
+    /// focused one was on.
+    #[test]
+    fn two_open_editors_keep_their_own_tabs() {
+        use super::super::config_modal::Tab;
+        let tree = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("bots"), Tile::leaf("brokers")],
+        );
+        let mut app = App::new(tree);
+        let _ = frame(&mut app, 120, 24);
+
+        // Put the first pane into edit mode on ALERTS.
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('A'), false));
+        assert_eq!(app.config_tab(), Tab::Alerts);
+
+        // Focus the second pane, edit it, and go to HELP.
+        app.run_action(super::super::command::resolve("tab").expect("cmd"), &["1"]);
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('l'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('H'), false));
+        assert_eq!(app.config_tab(), Tab::Help);
+        let f = frame(&mut app, 120, 24);
+
+        // Both editors are drawn, each on its own tab.
+        assert_eq!(
+            app.editors.len(),
+            1,
+            "one editor is parked; the focused one's state is live"
+        );
+        assert!(f.contains("ALERTS") && f.contains("HELP"), "{f}");
+
+        // Going back to the first pane finds it where it was left.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('h'), false));
+        assert_eq!(app.config_tab(), Tab::Alerts, "the tab was remembered");
+
+        // Leaving edit mode forgets it, so a later pane cannot inherit a tab.
+        app.handle_key(key(KeyCode::Esc, false));
+        let _ = frame(&mut app, 120, 24);
+        // The invariant, stated directly: nothing parked is a leaf that has
+        // stopped editing — a leaf id reused by a later pane must not inherit
+        // an editor's state.
+        for id in app.editors.keys() {
+            assert!(
+                app.store
+                    .get(id)
+                    .is_some_and(|w| super::super::grid::Grid::chrome_means_editing(w.mode())),
+                "parked {id} is still editing"
+            );
+        }
+        assert_eq!(app.editors.len(), 1, "the other pane is still editing");
+    }
+
+    /// The detached editor must never cover the status bar. The bar carries the
+    /// danger banner — a forced safety signal — and the float used to be centred
+    /// on the whole frame, so on a short terminal it sat right on top of it.
+    #[test]
+    fn a_floating_editor_never_covers_the_status_bar() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('E'), false)); // detach
+        for (w, h) in [(80, 24), (60, 14), (46, 12), (40, 10)] {
+            let f = frame(&mut app, w, h);
+            let last = f.lines().rfind(|l| !l.trim().is_empty());
+            let bar = last.unwrap_or("");
+            assert!(
+                bar.contains("bots") || bar.contains(':'),
+                "the status bar survives at {w}x{h}: {f}"
+            );
+            assert!(
+                !bar.contains("config"),
+                "the float did not land on it at {w}x{h}: {f}"
+            );
+        }
+    }
+
+    /// THE input-ownership rule, asserted directly rather than one bug at a
+    /// time: while anything owns the keyboard, NO shortcut fires.
+    ///
+    /// Both of the bugs this refactor was for — `E` detaching mid-rename and
+    /// `Ctrl-w h` jumping to the HELP tab — were this rule being broken by a
+    /// misplaced `if`. Every owner is exercised here, so a new shortcut added
+    /// above the match fails this test rather than shipping.
+    #[test]
+    fn no_shortcut_fires_while_anything_owns_the_keyboard() {
+        use super::super::config_modal::Host;
+
+        // Each case: put the console into a state, then press keys that are
+        // shortcuts in normal use, and prove none of them acted.
+        type Case = (&'static str, fn(&mut App));
+        let cases: Vec<Case> = vec![
+            ("rename", |app: &mut App| app.run_command("rename widget")),
+            ("detail field", |app: &mut App| {
+                app.handle_key(key(KeyCode::Char('D'), false));
+                app.handle_key(key(KeyCode::Enter, false));
+            }),
+            ("command line", |app: &mut App| {
+                app.handle_key(key(KeyCode::Char(':'), false))
+            }),
+            ("dropdown", |app: &mut App| {
+                app.handle_key(key(KeyCode::Char('S'), false));
+                app.handle_key(key(KeyCode::Enter, false));
+            }),
+        ];
+
+        for (what, enter_state) in cases {
+            let mut app = sample_app();
+            app.handle_key(key(KeyCode::Char('e'), false)); // editor open
+            let _ = frame(&mut app, 80, 20);
+            enter_state(&mut app);
+            assert_ne!(app.input_owner(), Owner::None, "{what} owns the keyboard");
+
+            let host = app.config_host;
+            let tab = app.config_tab();
+            let panes = app.leaf_hits.len();
+            // `E` detaches, `A`/`H` jump tabs, `v` splits — in normal use.
+            for c in ['E', 'A', 'H', 'v'] {
+                app.handle_key(key(KeyCode::Char(c), false));
+            }
+            assert_eq!(app.config_host, host, "{what}: E did not detach");
+            assert_eq!(app.config_tab(), tab, "{what}: no tab jump");
+            let _ = frame(&mut app, 80, 20);
+            assert_eq!(app.leaf_hits.len(), panes, "{what}: no split");
+            assert!(!app.quit, "{what}: nothing quit");
+        }
+
+        // And with nobody owning it, those same keys DO act — the guarantee is
+        // "not while typing", not "never".
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('e'), false));
+        assert_eq!(app.input_owner(), Owner::None);
+        app.handle_key(key(KeyCode::Char('E'), false));
+        assert_eq!(app.config_host, Host::Float, "the shortcut still works");
+    }
+
+    /// A half-typed DETAIL field belongs to the widget it was opened on. The
+    /// mouse used to be able to move focus out from under it — `modal_open`,
+    /// which gates clicks, listed the input owners SEPARATELY from `handle_key`
+    /// and had never heard of the rename or DETAIL buffers — so a description
+    /// typed on one pane committed to whichever pane was clicked.
+    #[test]
+    fn a_half_typed_field_cannot_be_committed_to_another_widget() {
+        let tree = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("bots"), Tile::leaf("brokers")],
+        );
+        let mut app = App::new(tree);
+        let _ = frame(&mut app, 120, 24);
+
+        // Open a description on the FIRST pane and start typing.
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('D'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        for c in "belongs to bots".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        let first = app.tree.focused_leaf().map(Tile::id);
+
+        // Click the other pane, then finish the sentence.
+        let other = app
+            .leaf_hits
+            .iter()
+            .find(|h| Some(h.id) != first)
+            .map(|h| (h.inner.x, h.inner.y))
+            .expect("a second pane");
+        app.handle_mouse(other.0, other.1);
+        app.handle_key(key(KeyCode::Enter, false));
+
+        assert_eq!(
+            app.tree.focused_leaf().map(Tile::id),
+            first,
+            "the click did not steal focus mid-edit"
+        );
+        assert_eq!(
+            app.focused_description(),
+            "belongs to bots",
+            "and the text landed on the widget it was typed on"
+        );
+    }
+
+    /// An editor on a background root tab keeps its tab. The bookkeeping used to
+    /// ask what was just DRAWN, and a pane on another root tab is not drawn — so
+    /// switching away and back silently reset its editor to SOURCE.
+    #[test]
+    fn an_editor_on_a_background_tab_is_not_forgotten() {
+        use super::super::config_modal::Tab;
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::leaf("bots").named("one"),
+                Tile::leaf("brokers").named("two"),
+            ],
+        );
+        let mut app = App::new(tree);
+        let _ = frame(&mut app, 100, 20);
+
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('A'), false));
+        assert_eq!(app.config_tab(), Tab::Alerts);
+
+        // Away to the other root tab, and back.
+        app.run_command("tab two");
+        let _ = frame(&mut app, 100, 20);
+        app.run_command("tab one");
+        let _ = frame(&mut app, 100, 20);
+        assert_eq!(app.config_tab(), Tab::Alerts, "the tab survived the trip");
+    }
+
+    /// The wheel over an open editor scrolls the EDITOR, not the grid it is
+    /// covering. A body drawing a scrollbar that answered the wheel by moving
+    /// something else was the one control on screen the pointer was aimed at.
+    #[test]
+    fn the_wheel_scrolls_the_editor_it_is_over() {
+        let long: String = (0..80).map(|i| format!("SELECT {i};\n")).collect();
+        let mut spec = spec_from_pick("table:trader");
+        spec.config.insert("sql".into(), serde_json::json!(long));
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        let _ = frame(&mut app, 90, 26);
+        let r = app.config_rect.expect("the editor was drawn");
+
+        app.handle_scroll(r.x + r.width / 2, r.y + r.height / 2, false);
+        assert!(app.config_scroll > 0, "the body moved");
+        let down = app.config_scroll;
+        app.handle_scroll(r.x + r.width / 2, r.y + r.height / 2, true);
+        assert!(app.config_scroll < down, "and back up");
+    }
+
+    /// The config body must SHOW where the edit cursor is. `j`/`k` moved it and
+    /// `d` deleted the row it was on, but the redesigned tabs drew nothing for
+    /// it — the operator was deleting a rule they could not see selected.
+    #[test]
+    fn the_config_body_shows_the_row_the_cursor_is_on() {
+        // A plain grid widget: `table`/`records` spend `d` on deleting a RECORD
+        // (an operator confirm), which is a different `d` from the editor's.
+        let mut spec = WidgetSpec::new("bots");
+        spec.config.insert(
+            "filters".into(),
+            serde_json::json!([
+                {"col": "state", "op": "eq", "value": "one"},
+                {"col": "state", "op": "eq", "value": "two"},
+                {"col": "state", "op": "eq", "value": "three"},
+            ]),
+        );
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/bots",
+            serde_json::json!({"bots":[{"name":"b","instrument":"X","state":"one","position":"0"}]}),
+        );
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
+        app.handle_key(key(KeyCode::Char('F'), false)); // FILTERS
+
+        // Walk down to the filters (the flat list runs columns first) and find
+        // the marker on screen.
+        let mut marked = None;
+        for _ in 0..12 {
+            let f = frame(&mut app, 90, 26);
+            if let Some(line) = f.lines().find(|l| l.contains('\u{25b8}')) {
+                marked = Some(line.to_string());
+                break;
+            }
+            app.handle_key(key(KeyCode::Char('j'), false));
+        }
+        let line = marked.expect("a marked row appears as the cursor reaches the filters");
+        assert!(
+            line.contains("one") || line.contains("two") || line.contains("three"),
+            "the marker is ON a filter row: {line}"
+        );
+
+        // And it marks the row `d` deletes — delete, and that value is gone.
+        let which = ["one", "two", "three"]
+            .into_iter()
+            .find(|v| line.contains(v))
+            .expect("a value");
+        app.handle_key(key(KeyCode::Char('d'), false));
+        let after = frame(&mut app, 90, 26);
+        assert!(
+            !after.contains(which),
+            "{which} was the marked row and is the one that went: {after}"
+        );
+    }
+
+    /// Every part of an editor follows ITS widget, not the focus. Scroll one
+    /// editor, focus another, and the second used to open at the first's
+    /// offset — showing state from a widget the operator had left.
+    #[test]
+    fn each_editor_keeps_its_own_scroll_and_fields() {
+        use super::super::config_modal::{Field, Tab};
+        let long: String = (0..80).map(|i| format!("SELECT {i};\n")).collect();
+        let mut a = WidgetSpec::new("bots");
+        a.config.insert("sql".into(), serde_json::json!(long));
+        let tree = Tile::split(
+            SplitLayout::Cols,
+            vec![
+                Tile::Leaf {
+                    id: Tile::leaf("a").id(),
+                    name: None,
+                    widget: a,
+                },
+                Tile::leaf("brokers"),
+            ],
+        );
+        let mut app = App::new(tree);
+        let _ = frame(&mut app, 120, 24);
+
+        // Editor A: SOURCE, scrolled down.
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('S'), false));
+        app.handle_key(key(KeyCode::PageDown, false));
+        let _ = frame(&mut app, 120, 24);
+        let scrolled = app.config_scroll;
+        assert!(scrolled > 0, "A is scrolled");
+
+        // Editor B: opened fresh, on DETAIL, cursor moved to MODE.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('l'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
+        assert_eq!(app.config_scroll, 0, "B opens at ITS top, not A's offset");
+        app.handle_key(key(KeyCode::Char('D'), false));
+        app.handle_key(key(KeyCode::Char('j'), false));
+        assert_eq!(app.detail_focus, Field::Mode);
+        let _ = frame(&mut app, 120, 24);
+
+        // Back to A: its tab, its scroll, untouched by anything B did.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('h'), false));
+        assert_eq!(app.config_tab(), Tab::Source, "A's tab");
+        assert_eq!(app.config_scroll, scrolled, "A's scroll");
+        assert_eq!(app.detail_focus, Field::default(), "A's own field cursor");
+
+        // And B still has its own when we go back.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('l'), false));
+        assert_eq!(app.config_tab(), Tab::Detail, "B's tab");
+        assert_eq!(app.detail_focus, Field::Mode, "B's field cursor");
+        assert_eq!(app.config_scroll, 0);
+    }
+
+
+
 
     #[test]
     fn renders_tab_and_widget_rows() {
@@ -3198,7 +5233,10 @@ mod tests {
         app.handle_key(key(KeyCode::Char('r'), false));
         assert_eq!(app.mode, "resize");
         let f = frame(&mut app, 100, 16);
-        assert!(f.contains("-- RESIZE --"), "mode indicator: {f}");
+        // The status bar's mode block carries this now — `R` for resize, the
+        // lualine/vim convention, in place of the old `-- RESIZE --` line.
+        let bar = f.lines().last().expect("a status bar");
+        assert!(bar.starts_with(" R "), "mode block: {bar:?}");
         // 'l' grows width in resize mode (not a normal-mode binding)
         let before = if let Tile::Split { weights, .. } = &app.tree {
             weights[0]
@@ -3381,19 +5419,19 @@ mod tests {
         let mut app = App::new(tree);
         app.handle_key(key(KeyCode::Char('e'), false)); // edit mode → modal opens
 
-        let data = frame(&mut app, 90, 26);
+        let source = frame(&mut app, 90, 26);
         assert!(
-            data.contains("trader"),
-            "DATA names the real source, not a placeholder: {data}"
+            source.contains("trader"),
+            "the modal names the real subject, not a placeholder: {source}"
         );
-        // →→→ to the SCRIPTS tab.
-        for _ in 0..3 {
-            app.handle_key(key(KeyCode::Right, false));
-        }
-        let scripts = frame(&mut app, 90, 26);
+        // The mnemonic jumps straight to a tab — no cycling past the others.
+        app.handle_key(key(KeyCode::Char('A'), false));
+        assert_eq!(app.config_tab(), super::super::config_modal::Tab::Alerts);
+        let alerts = frame(&mut app, 90, 26);
+        assert_eq!(app.config_tab(), super::super::config_modal::Tab::Alerts);
         assert!(
-            scripts.contains("viewshape"),
-            "SCRIPTS names the attached listener: {scripts}"
+            alerts.contains("add an alert"),
+            "the ALERTS tab is showing: {alerts}"
         );
     }
 
@@ -3439,10 +5477,81 @@ mod tests {
         let (x0, _, y, _) = *app
             .config_tab_hits
             .iter()
-            .find(|(.., t)| *t == super::super::config_modal::Tab::Scripts)
+            .find(|(.., t)| *t == super::super::config_modal::Tab::Help)
             .expect("a SCRIPTS tab");
         app.handle_mouse(x0, y);
-        assert_eq!(app.config_tab, super::super::config_modal::Tab::Scripts);
+        assert_eq!(app.config_tab(), super::super::config_modal::Tab::Help);
+    }
+
+    /// All four arrows walk the config rail — `↑`/`↓` along it as it is drawn,
+    /// `←`/`→` as the horizontal spelling of the same step. `j`/`k` stay with
+    /// the body's cursor, so the menu and the tab's contents never fight over
+    /// one motion.
+    #[test]
+    fn arrows_walk_the_config_rail_and_leave_jk_to_the_body() {
+        use super::super::config_modal::Tab;
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode → modal opens
+        assert_eq!(app.config_tab(), Tab::Source);
+
+        // Down walks the rail as it is drawn, all the way round.
+        for expect in Tab::ALL.iter().cycle().skip(2).take(Tab::ALL.len()) {
+            app.handle_key(key(KeyCode::Down, false));
+            assert_eq!(app.config_tab(), *expect, "↓ steps down the rail");
+        }
+        // Up walks back the same way, wrapping at the top.
+        app.handle_key(key(KeyCode::Up, false));
+        assert_eq!(app.config_tab(), Tab::Detail, "↑ wraps to the first tab");
+        app.handle_key(key(KeyCode::Up, false));
+        let last = Tab::ALL[Tab::ALL.len() - 1];
+        assert_eq!(app.config_tab(), last, "and on to the last");
+        // ←/→ are the same step, spelled horizontally.
+        app.handle_key(key(KeyCode::Right, false));
+        assert_eq!(app.config_tab(), Tab::Detail);
+        app.handle_key(key(KeyCode::Left, false));
+        assert_eq!(app.config_tab(), last);
+
+        // `j`/`k` belong to the body — they must NOT move the rail.
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Char('k'), false));
+        assert_eq!(
+            app.config_tab(),
+            last,
+            "hjkl drives the content, not the menu"
+        );
+    }
+
+    /// An open dropdown owns the arrows: `↑`/`↓` move its highlight. Binding the
+    /// rail to them without this ordering would change the tab UNDERNEATH the
+    /// open menu — the list would scroll the page instead of itself.
+    #[test]
+    fn the_open_source_list_keeps_the_arrows_for_itself() {
+        use super::super::config_modal::Tab;
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Enter, false)); // drop the list down
+        assert!(app.config_picker.open, "the list is showing");
+
+        let before = app.config_picker.sel;
+        app.handle_key(key(KeyCode::Down, false));
+        assert_eq!(app.config_tab(), Tab::Source, "the tab did not move");
+        assert_ne!(app.config_picker.sel, before, "the highlight moved instead");
     }
 
     #[test]
@@ -3458,11 +5567,13 @@ mod tests {
         };
         let f = frame(&mut app, 100, 30);
         let lines: Vec<String> = f.lines().map(str::to_string).collect();
-        // The LAST line is the status/input bar and must be untouched — the
-        // operator has to be able to see what they are typing.
+        // The LAST line is the status bar and must be untouched — the operator
+        // has to be able to see the mode, any alarm, and the clock. Checked by
+        // its shape (the mode block leads it) rather than by its words, which
+        // are whatever the console last had to say.
         assert!(
-            !lines.last().expect("a bar line").contains("help"),
-            "the overlay must not reach the input bar: {:?}",
+            lines.last().expect("a bar line").starts_with(" N "),
+            "the overlay must not reach the status bar: {:?}",
             lines.last()
         );
         // Capped: it starts far enough down that the app is never fully
@@ -3711,6 +5822,8 @@ mod tests {
         // `f` starts a filter prompt. The grid reports "filter?" rather than
         // "edit" so the title can say what is being typed — the editor used to
         // disappear here, leaving the operator typing a rule blind.
+        // `f` opens FILTERS; a second `f` on that tab starts the rule prompt.
+        app.handle_key(key(KeyCode::Char('f'), false));
         app.handle_key(key(KeyCode::Char('f'), false));
         let prompting = frame(&mut app, 90, 26);
         assert!(
@@ -3747,15 +5860,15 @@ mod tests {
             .find(|(.., t)| *t == super::super::config_modal::Tab::Alerts)
             .expect("an ALERTS tab");
         app.handle_mouse(x0, y);
-        assert_eq!(app.config_tab, super::super::config_modal::Tab::Alerts);
+        assert_eq!(app.config_tab(), super::super::config_modal::Tab::Alerts);
         let shown = frame(&mut app, 90, 26);
         assert!(shown.contains("ALERTS"), "{shown}");
 
         // A click elsewhere in the modal changes nothing — the tree behind it
         // stays inert, which is what the modal guard is for.
-        let before = app.config_tab;
+        let before = app.config_tab();
         app.handle_mouse(x0, y + 5);
-        assert_eq!(app.config_tab, before, "only the tab strip is clickable");
+        assert_eq!(app.config_tab(), before, "only the tab strip is clickable");
     }
 
     #[test]
@@ -3831,13 +5944,10 @@ mod tests {
         app.handle_key(key(KeyCode::Char('e'), false));
         let open = frame(&mut app, 90, 26);
         assert!(open.contains("config"), "opens with edit mode: {open}");
-        for t in ["DATA", "FILTERS", "ALERTS", "SCRIPTS"] {
-            assert!(open.contains(t), "tab {t} shown");
+        for t in ["SOURCE", "FILTERS", "ALERTS", "HELP"] {
+            assert!(open.contains(t), "rail entry {t} shown: {open}");
         }
-        assert!(
-            open.contains("save") && open.contains("cancel"),
-            "both exits"
-        );
+        assert!(open.contains("SAVE"), "the save button: {open}");
 
         // → switches tab (presentation only — it must not touch the config).
         app.handle_key(key(KeyCode::Right, false));
@@ -4325,7 +6435,38 @@ mod tests {
         let mut app = sample_app();
         app.handle_key(key(KeyCode::Char('w'), true));
         let f = frame(&mut app, 100, 16);
-        assert!(f.contains("…"), "which-key preview: {f}");
+        // A half-typed sequence opens the drawer on what can come next.
+        assert!(f.contains("C-w"), "the drawer names the prefix: {f}");
+        assert!(f.contains("focus ←"), "and lists what follows it: {f}");
+        assert!(f.contains("close"), "and how to get out: {f}");
+    }
+
+    /// Space opens the same drawer with nothing typed — the whole keymap.
+    #[test]
+    fn space_opens_the_drawer_on_the_root_keymap() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char(' '), false));
+        assert!(app.drawer);
+        let f = frame(&mut app, 100, 20);
+        assert!(f.contains("C-w"), "the window prefix is offered: {f}");
+        assert!(f.contains("keys"), "prefixes read as groups: {f}");
+
+        // Esc closes it, and the console is back to normal.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(!app.drawer);
+
+        // Backspace walks back UP a level rather than closing outright.
+        app.handle_key(key(KeyCode::Char(' '), false));
+        app.handle_key(key(KeyCode::Char('w'), true));
+        assert!(app.pending.is_active(), "descended into the window layer");
+        app.handle_key(key(KeyCode::Backspace, false));
+        assert!(!app.pending.is_active(), "back at the root");
+        assert!(app.drawer, "still open");
+
+        // A key with a binding under it fires and closes the drawer.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('v'), false));
+        assert!(!app.drawer, "acting on a binding closes the drawer");
     }
 
     #[test]
@@ -4588,6 +6729,9 @@ mod tests {
         );
         app.sync_store();
         app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
+                                                        // `a` opens ALERTS (where highlight rules live), then `h` on that tab
+                                                        // adds one — the tab showing keeps its own letters.
+        app.handle_key(key(KeyCode::Char('a'), false));
         app.handle_key(key(KeyCode::Char('h'), false)); // highlight prompt
         for c in "pnl < 0 danger row".chars() {
             let code = if c == ' ' {

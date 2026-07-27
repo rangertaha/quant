@@ -1,9 +1,10 @@
 //! Console **behaviour settings** — the operator's `console/settings.json`.
 //!
 //! Sits beside `console/keybindings.json` and follows the same rules: read if
-//! present, defaults if not, and never scaffolded. A missing or malformed file
-//! is not an error — a console that refused to start because a preferences file
-//! had a typo would be a worse console.
+//! present, defaults if not. A missing or malformed file is not an error — a
+//! console that refused to start because a preferences file had a typo would be
+//! a worse console. The file itself is written on first run by
+//! [`super::config`], from the same defaults this module falls back to.
 //!
 //! Kept deliberately small. Anything here is a *preference*, never a safety
 //! control: nothing in this file can widen what the console is allowed to do.
@@ -34,6 +35,17 @@ impl Default for Settings {
             keys_height_pct: 75,
         }
     }
+}
+
+/// The defaults, as a file — see [`super::config`], which writes it on first
+/// run. Held here rather than there so the template sits beside the struct it
+/// has to keep agreeing with.
+pub fn default_file() -> String {
+    let d = Settings::default();
+    format!(
+        "{{\n  \"slide_ms\": {},\n  \"keys_height_pct\": {}\n}}\n",
+        d.slide_ms, d.keys_height_pct
+    )
 }
 
 /// The settings file's path under a config directory.

@@ -64,10 +64,7 @@ impl BotsWidget {
 
 impl Widget for BotsWidget {
     fn meta(&self) -> WidgetMeta {
-        WidgetMeta {
-            min_w: 24,
-            min_h: 3,
-        }
+        WidgetMeta::grid()
     }
     fn data_needs(&self) -> Vec<DataKey> {
         vec![DataKey::Route("/bots".into())]
@@ -91,6 +88,9 @@ impl Widget for BotsWidget {
         attach_grid(&mut self.grid, registry);
     }
 
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
@@ -171,10 +171,7 @@ impl RunsWidget {
 
 impl Widget for RunsWidget {
     fn meta(&self) -> WidgetMeta {
-        WidgetMeta {
-            min_w: 24,
-            min_h: 3,
-        }
+        WidgetMeta::grid()
     }
     fn data_needs(&self) -> Vec<DataKey> {
         vec![DataKey::Route("/runs".into())]
@@ -195,6 +192,9 @@ impl Widget for RunsWidget {
         attach_grid(&mut self.grid, registry);
     }
 
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
@@ -342,10 +342,7 @@ impl BrokersWidget {
 
 impl Widget for BrokersWidget {
     fn meta(&self) -> WidgetMeta {
-        WidgetMeta {
-            min_w: 28,
-            min_h: 3,
-        }
+        WidgetMeta::grid()
     }
     fn data_needs(&self) -> Vec<DataKey> {
         one_route("/brokers")
@@ -369,6 +366,9 @@ impl Widget for BrokersWidget {
         attach_grid(&mut self.grid, registry);
     }
 
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
@@ -507,10 +507,7 @@ impl AlertsWidget {
 
 impl Widget for AlertsWidget {
     fn meta(&self) -> WidgetMeta {
-        WidgetMeta {
-            min_w: 24,
-            min_h: 2,
-        }
+        WidgetMeta::grid()
     }
     fn data_needs(&self) -> Vec<DataKey> {
         one_route("/alerts")
@@ -531,6 +528,9 @@ impl Widget for AlertsWidget {
         attach_grid(&mut self.grid, registry);
     }
 
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
@@ -609,10 +609,7 @@ impl NoticesWidget {
 
 impl Widget for NoticesWidget {
     fn meta(&self) -> WidgetMeta {
-        WidgetMeta {
-            min_w: 24,
-            min_h: 2,
-        }
+        WidgetMeta::grid()
     }
     fn data_needs(&self) -> Vec<DataKey> {
         // Local, app-maintained data — nothing to fetch from the server.
@@ -630,6 +627,9 @@ impl Widget for NoticesWidget {
         attach_grid(&mut self.grid, registry);
     }
 
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
@@ -766,10 +766,7 @@ impl RecordsWidget {
 
 impl Widget for RecordsWidget {
     fn meta(&self) -> WidgetMeta {
-        WidgetMeta {
-            min_w: 16,
-            min_h: 3,
-        }
+        WidgetMeta::grid()
     }
     fn data_needs(&self) -> Vec<DataKey> {
         vec![DataKey::Route(self.route())]
@@ -878,6 +875,9 @@ impl Widget for RecordsWidget {
         attach_grid(&mut self.grid, registry);
     }
 
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
@@ -1092,10 +1092,7 @@ impl TableWidget {
 
 impl Widget for TableWidget {
     fn meta(&self) -> WidgetMeta {
-        WidgetMeta {
-            min_w: 20,
-            min_h: 3,
-        }
+        WidgetMeta::grid()
     }
     fn data_needs(&self) -> Vec<DataKey> {
         vec![DataKey::Route(self.route())]
@@ -1118,6 +1115,9 @@ impl Widget for TableWidget {
         attach_grid(&mut self.grid, registry);
     }
 
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }

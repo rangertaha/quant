@@ -267,6 +267,9 @@ impl Widget for MockWidget {
         attach_grid(&mut self.grid, registry);
     }
 
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }

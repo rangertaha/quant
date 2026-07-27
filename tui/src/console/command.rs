@@ -71,6 +71,12 @@ pub const ALL: &[Command] = &[
         help: "focus a root tab",
     },
     Command {
+        name: "rename",
+        aliases: &[],
+        args: "[tab|widget] [name]",
+        help: "rename the focused tab or pane (Tab completes its current name)",
+    },
+    Command {
         name: "new",
         aliases: &[],
         args: "<type>",

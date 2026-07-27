@@ -13,7 +13,6 @@ pub mod engine;
 pub mod net;
 pub mod observability;
 pub mod paths;
-pub mod plugins;
 pub mod script;
 pub mod server;
 pub mod store;

@@ -240,7 +240,7 @@ impl SignalStore {
             .map_err(|e| Error::Other(e.into()))?;
         writer.write(&batch).map_err(|e| Error::Other(e.into()))?;
         writer.close().map_err(|e| Error::Other(e.into()))?;
-        crate::server::runs::write_atomic(path, &buf)
+        crate::paths::write_atomic(path, &buf)
     }
 }
 

@@ -25,7 +25,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear};
+use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 
 use super::theme::Theme;
@@ -53,11 +53,14 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
 /// with whatever it covers.
 pub fn modal_frame(f: &mut Frame, theme: &Theme, rect: Rect, title: &str) -> Rect {
     f.render_widget(Clear, rect);
+    // A modal always keeps all four edges — it floats over other content and
+    // needs a closed outline to read as separate — but its line WEIGHT follows
+    // the theme, so a console configured thin does not sprout a heavy dialog.
     let block = Block::default()
         .title(format!(" {title} "))
         .title_style(theme.focus())
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(theme.border_type)
         .border_style(theme.border(true));
     let inner = block.inner(rect);
     f.render_widget(block, rect);

@@ -1,0 +1,434 @@
+//! The console's semantic color tokens — components never name a raw color.
+//!
+//! The visual identity is the modern trading-terminal family the operator
+//! asked for: a deep navy ground (not stock terminal black), slightly lifted
+//! panels, one cool blue accent carrying ALL focus/selection, slate-muted
+//! secondary text, and the green/amber/red trio reserved for MEANING (ok /
+//! caution / destructive-or-error) — never decoration. That restraint is the
+//! difference between "designed" and "programmer art".
+//!
+//! Colors are truecolor RGB (every modern terminal emulator renders them);
+//! the palette DEFAULTS live here, and the operator's `console/theme.json`
+//! overrides any of them — see [`load`]. Components still never name a raw
+//! color: they ask the theme for a token, and the token is what is themable.
+
+use std::path::Path;
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::{BorderType, Borders};
+use serde::Deserialize;
+
+pub struct Theme {
+    /// The page ground — deep navy, painted under every frame.
+    pub bg: Color,
+    /// Panels sit slightly lifted off the ground.
+    pub panel: Color,
+    pub text: Color,
+    pub muted: Color,
+    /// The one accent: focus borders, selection, active tab, anything "live".
+    pub accent: Color,
+    pub ok: Color,
+    pub warn: Color,
+    pub danger: Color,
+    pub border: Color,
+    /// How a container's frame is drawn. A terminal has no sub-cell widths, so
+    /// "border width" is a choice of line WEIGHT — plain, thick, double — or of
+    /// no frame at all.
+    pub border_type: BorderType,
+    /// Which edges are drawn. Fewer edges is the only real way to thin a frame
+    /// — a terminal cell cannot hold half a line, so `Plain` is already the
+    /// lightest STROKE available and weight only comes off by removing lines.
+    /// `borders: "bottom"` in `theme.json` leaves one rule under each pane;
+    /// `"none"` removes the frame entirely and the focus tint falls to the
+    /// title.
+    pub borders: Borders,
+}
+
+impl Theme {
+    /// The default palette — the navy terminal.
+    pub fn dark() -> Self {
+        Theme {
+            bg: Color::Rgb(9, 14, 24),
+            panel: Color::Rgb(13, 21, 36),
+            text: Color::Rgb(214, 225, 240),
+            muted: Color::Rgb(106, 126, 158),
+            accent: Color::Rgb(86, 170, 255),
+            ok: Color::Rgb(64, 200, 132),
+            warn: Color::Rgb(240, 180, 70),
+            danger: Color::Rgb(235, 90, 90),
+            border: Color::Rgb(22, 33, 54),
+            border_type: BorderType::Plain,
+            borders: Borders::ALL,
+        }
+    }
+
+    /// The whole-frame ground style.
+    pub fn base(&self) -> Style {
+        Style::default().bg(self.bg).fg(self.text)
+    }
+
+    /// A panel's interior.
+    pub fn panel(&self) -> Style {
+        Style::default().bg(self.panel).fg(self.text)
+    }
+
+    pub fn title(&self) -> Style {
+        Style::default().fg(self.text).add_modifier(Modifier::BOLD)
+    }
+
+    pub fn muted(&self) -> Style {
+        Style::default().fg(self.muted)
+    }
+
+    /// Selection/focus: the accent, bold — the ONE way focus is shown.
+    pub fn focus(&self) -> Style {
+        Style::default()
+            .fg(self.accent)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn border(&self, focused: bool) -> Style {
+        Style::default().fg(if focused { self.accent } else { self.border })
+    }
+
+    /// The grid cursor row — a filled accent bar (reversed), the strongest
+    /// selection signal.
+    pub fn cursor(&self) -> Style {
+        Style::default()
+            .bg(self.accent)
+            .fg(self.bg)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// A visual-mode selected row — a lifted band, distinct from the cursor.
+    pub fn selected(&self) -> Style {
+        Style::default().bg(self.border).fg(self.text)
+    }
+
+    pub fn status(&self, severity: Severity) -> Style {
+        Style::default().bg(self.panel).fg(match severity {
+            Severity::Info => self.muted,
+            Severity::Ok => self.ok,
+            Severity::Warn => self.warn,
+            Severity::Error => self.danger,
+        })
+    }
+}
+
+// --- the operator's theme file ----------------------------------------------
+
+/// `console/theme.json`, every field optional.
+///
+/// Same contract as `settings.json`: read if present, defaults for anything
+/// absent, and a malformed file warns rather than refusing to start. Absent
+/// fields are not "unset" — they are the built-in value, so an operator can
+/// re-tint one token without restating the palette.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ThemeFile {
+    bg: Option<String>,
+    panel: Option<String>,
+    text: Option<String>,
+    muted: Option<String>,
+    accent: Option<String>,
+    ok: Option<String>,
+    warn: Option<String>,
+    danger: Option<String>,
+    border: Option<String>,
+    /// `plain` | `rounded` | `thick` | `double` | `none`. `none` removes the
+    /// frame, the same as `borders: "none"`.
+    border_type: Option<String>,
+    /// `all` | `none` | a comma-separated list of `top,bottom,left,right`.
+    /// Naming edges is how a frame is made thinner — a terminal cell cannot
+    /// hold half a line, so weight comes off by drawing fewer of them.
+    borders: Option<String>,
+}
+
+/// The defaults, as a file — see [`super::config`], which writes it on first
+/// run.
+///
+/// EMPTY on purpose. Every field here is optional and absent means "the built-in
+/// value", so a template that spelled the palette out would freeze today's
+/// colours into the operator's file: a later change to the built-in theme would
+/// then not reach anyone who had ever started the console. The keys are listed
+/// as a comment-free JSON object of one commented example instead — an operator
+/// sets what they want to change and nothing else.
+pub fn default_file() -> String {
+    // The one key worth pre-writing is the one people look for first, set to the
+    // value it already has, so the file demonstrates its own shape.
+    "{\n  \"border_type\": \"plain\"\n}\n".to_string()
+}
+
+/// The theme file's path under a config directory.
+pub fn path(config_dir: &Path) -> std::path::PathBuf {
+    config_dir.join("console").join("theme.json")
+}
+
+/// Load the theme, falling back to the built-in palette for anything not set.
+pub fn load(config_dir: &Path) -> Theme {
+    let p = path(config_dir);
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        return Theme::dark();
+    };
+    match serde_json::from_str::<ThemeFile>(&text) {
+        Ok(file) => file.apply(Theme::dark()),
+        Err(e) => {
+            eprintln!("⚠ {}: {e} — console theme defaults used", p.display());
+            Theme::dark()
+        }
+    }
+}
+
+impl ThemeFile {
+    /// Overlay this file onto `base`. A colour that will not parse is reported
+    /// and skipped: one typo should cost that one token, not the palette.
+    fn apply(self, mut base: Theme) -> Theme {
+        let set = |slot: &mut Color, spec: Option<String>, name: &str| {
+            if let Some(s) = spec {
+                match parse_color(&s) {
+                    Some(c) => *slot = c,
+                    None => eprintln!("⚠ theme.{name}: {s:?} is not a color — ignored"),
+                }
+            }
+        };
+        set(&mut base.bg, self.bg, "bg");
+        set(&mut base.panel, self.panel, "panel");
+        set(&mut base.text, self.text, "text");
+        set(&mut base.muted, self.muted, "muted");
+        set(&mut base.accent, self.accent, "accent");
+        set(&mut base.ok, self.ok, "ok");
+        set(&mut base.warn, self.warn, "warn");
+        set(&mut base.danger, self.danger, "danger");
+        set(&mut base.border, self.border, "border");
+
+        if let Some(t) = self.border_type {
+            match t.to_ascii_lowercase().as_str() {
+                "plain" | "single" => base.border_type = BorderType::Plain,
+                "rounded" => base.border_type = BorderType::Rounded,
+                "thick" | "bold" => base.border_type = BorderType::Thick,
+                "double" => base.border_type = BorderType::Double,
+                // A frame type of "none" means the same thing as no edges; both
+                // spellings are offered because both are the obvious guess.
+                "none" => base.borders = Borders::NONE,
+                other => eprintln!(
+                    "⚠ theme.border_type: {other:?} is not one of \
+                     plain/rounded/thick/double/none — ignored"
+                ),
+            }
+        }
+        if let Some(b) = self.borders {
+            match parse_borders(&b) {
+                Some(edges) => base.borders = edges,
+                None => eprintln!(
+                    "⚠ theme.borders: {b:?} is not all/none or a list of \
+                     top/bottom/left/right — ignored"
+                ),
+            }
+        }
+        base
+    }
+}
+
+/// Parse `all`, `none`, or a comma-separated list of edges.
+///
+/// Naming edges is the only way to make a frame genuinely THINNER: a terminal
+/// cell is indivisible, so `Plain` is already the lightest stroke that can be
+/// drawn. Weight comes off by drawing fewer lines — `"bottom"` alone gives each
+/// container a single rule under it, which is about as quiet as a frame gets
+/// while still separating panes.
+fn parse_borders(spec: &str) -> Option<Borders> {
+    let s = spec.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "all" => return Some(Borders::ALL),
+        "none" | "" => return Some(Borders::NONE),
+        _ => {}
+    }
+    let mut out = Borders::NONE;
+    for part in s.split(',') {
+        out |= match part.trim() {
+            "top" => Borders::TOP,
+            "bottom" => Borders::BOTTOM,
+            "left" => Borders::LEFT,
+            "right" => Borders::RIGHT,
+            _ => return None,
+        };
+    }
+    Some(out)
+}
+
+/// Parse `#rrggbb`, `rrggbb`, `r,g,b`, or one of the sixteen ANSI color names.
+///
+/// Hex first because that is what a palette is published in; the names are there
+/// so a theme can defer to the TERMINAL's own colors, which is the only way to
+/// follow a terminal-wide light/dark switch.
+fn parse_color(s: &str) -> Option<Color> {
+    let t = s.trim();
+    let hex = t.strip_prefix('#').unwrap_or(t);
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let n = u32::from_str_radix(hex, 16).ok()?;
+        return Some(Color::Rgb(
+            ((n >> 16) & 0xff) as u8,
+            ((n >> 8) & 0xff) as u8,
+            (n & 0xff) as u8,
+        ));
+    }
+    if t.contains(',') {
+        let parts: Vec<&str> = t.split(',').map(str::trim).collect();
+        if let [r, g, b] = parts.as_slice() {
+            return Some(Color::Rgb(
+                r.parse().ok()?,
+                g.parse().ok()?,
+                b.parse().ok()?,
+            ));
+        }
+        return None;
+    }
+    Some(match t.to_ascii_lowercase().as_str() {
+        "black" => Color::Black,
+        "red" => Color::Red,
+        "green" => Color::Green,
+        "yellow" => Color::Yellow,
+        "blue" => Color::Blue,
+        "magenta" => Color::Magenta,
+        "cyan" => Color::Cyan,
+        "gray" | "grey" => Color::Gray,
+        "darkgray" | "darkgrey" => Color::DarkGray,
+        "lightred" => Color::LightRed,
+        "lightgreen" => Color::LightGreen,
+        "lightyellow" => Color::LightYellow,
+        "lightblue" => Color::LightBlue,
+        "lightmagenta" => Color::LightMagenta,
+        "lightcyan" => Color::LightCyan,
+        "white" => Color::White,
+        // The terminal's own default — lets a theme opt OUT of setting a
+        // colour, which is how you inherit the emulator's background.
+        "default" | "reset" => Color::Reset,
+        _ => return None,
+    })
+}
+
+/// Status-line meaning — drives its color, nothing else does.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Severity {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, body: &str) {
+        let p = path(dir);
+        std::fs::create_dir_all(p.parent().expect("has a parent")).expect("mkdir");
+        std::fs::write(p, body).expect("write");
+    }
+
+    #[test]
+    fn an_absent_file_is_the_built_in_palette() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let t = load(dir.path());
+        assert_eq!(t.accent, Theme::dark().accent);
+        assert_eq!(t.borders, Borders::ALL);
+        assert_eq!(t.border_type, BorderType::Plain);
+    }
+
+    /// The point of the file: re-tint ONE token without restating the palette.
+    #[test]
+    fn a_partial_file_overrides_only_what_it_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), r##"{"accent": "#ff8800"}"##);
+        let t = load(dir.path());
+        assert_eq!(t.accent, Color::Rgb(0xff, 0x88, 0x00), "the named token");
+        assert_eq!(t.bg, Theme::dark().bg, "everything else is the default");
+        assert_eq!(t.danger, Theme::dark().danger);
+    }
+
+    #[test]
+    fn borders_are_configurable_in_weight_and_in_presence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (spec, want) in [
+            ("rounded", BorderType::Rounded),
+            ("thick", BorderType::Thick),
+            ("double", BorderType::Double),
+            ("plain", BorderType::Plain),
+        ] {
+            write(dir.path(), &format!(r#"{{"border_type": "{spec}"}}"#));
+            assert_eq!(load(dir.path()).border_type, want, "{spec}");
+            assert_eq!(load(dir.path()).borders, Borders::ALL, "{spec} keeps edges");
+        }
+        // Both spellings of "no frame at all" work, because both are the
+        // obvious thing to try.
+        write(dir.path(), r#"{"borders": "none"}"#);
+        assert_eq!(load(dir.path()).borders, Borders::NONE);
+        write(dir.path(), r#"{"border_type": "none"}"#);
+        assert_eq!(load(dir.path()).borders, Borders::NONE);
+    }
+
+    /// The only real way to thin a frame: draw fewer edges. A terminal cell is
+    /// indivisible, so `Plain` is already the lightest stroke available and
+    /// weight can only come off by removing lines.
+    #[test]
+    fn borders_can_be_narrowed_to_individual_edges() {
+        assert_eq!(parse_borders("all"), Some(Borders::ALL));
+        assert_eq!(parse_borders("none"), Some(Borders::NONE));
+        assert_eq!(parse_borders("bottom"), Some(Borders::BOTTOM));
+        assert_eq!(
+            parse_borders("top,bottom"),
+            Some(Borders::TOP | Borders::BOTTOM)
+        );
+        // Whitespace and case are the operator's business, not the parser's.
+        assert_eq!(
+            parse_borders(" LEFT , Right "),
+            Some(Borders::LEFT | Borders::RIGHT)
+        );
+        assert_eq!(parse_borders("sideways"), None);
+        assert_eq!(parse_borders("top,sideways"), None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), r#"{"borders": "bottom"}"#);
+        assert_eq!(load(dir.path()).borders, Borders::BOTTOM);
+    }
+
+    #[test]
+    fn colors_parse_as_hex_rgb_triples_or_ansi_names() {
+        assert_eq!(parse_color("#0d1524"), Some(Color::Rgb(13, 21, 36)));
+        assert_eq!(parse_color("0d1524"), Some(Color::Rgb(13, 21, 36)));
+        assert_eq!(parse_color(" 13, 21 ,36 "), Some(Color::Rgb(13, 21, 36)));
+        assert_eq!(parse_color("LightBlue"), Some(Color::LightBlue));
+        // `default` inherits the terminal's own colour.
+        assert_eq!(parse_color("default"), Some(Color::Reset));
+        for bad in [
+            "#12345",
+            "#gggggg",
+            "1,2",
+            "1,2,3,4",
+            "chartreuse",
+            "300,0,0",
+        ] {
+            assert_eq!(parse_color(bad), None, "{bad} is not a color");
+        }
+    }
+
+    /// A bad value costs that one token, and a bad FILE costs the theme — but
+    /// neither stops the console starting, which is the rule the whole config
+    /// layer follows.
+    #[test]
+    fn bad_input_degrades_to_defaults_rather_than_failing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), r##"{"accent": "chartreuse", "ok": "#00ff00"}"##);
+        let t = load(dir.path());
+        assert_eq!(t.accent, Theme::dark().accent, "the bad token fell back");
+        assert_eq!(t.ok, Color::Rgb(0, 0xff, 0), "the good one still applied");
+
+        write(dir.path(), "{ not json");
+        assert_eq!(load(dir.path()).accent, Theme::dark().accent);
+
+        // An unknown key is refused loudly (deny_unknown_fields) rather than
+        // silently ignored — a typo'd key would otherwise look like it worked.
+        write(dir.path(), r##"{"acent": "#ff0000"}"##);
+        assert_eq!(load(dir.path()).accent, Theme::dark().accent);
+    }
+}

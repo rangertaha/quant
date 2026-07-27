@@ -65,7 +65,7 @@ pub struct Trust {
 impl Trust {
     /// Where the ledger lives (`~/.config/quant/console/trusted.json`).
     pub fn path() -> PathBuf {
-        quant::paths::config_dir()
+        crate::client::paths::config_dir()
             .join("console")
             .join("trusted.json")
     }
@@ -90,7 +90,7 @@ impl Trust {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(text) = serde_json::to_string_pretty(&self.hashes) {
-            let _ = quant::paths::write_owner_only(&path, text.as_bytes());
+            let _ = crate::client::paths::write_owner_only(&path, text.as_bytes());
         }
     }
 

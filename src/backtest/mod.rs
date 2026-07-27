@@ -13,7 +13,7 @@ use crate::engine::risk::{Gate, GateLimits, ProvisionalState, Verdict};
 use crate::engine::{
     Broker, FillConfig, Portfolio, SimulatedBroker, Sizer, SizerConfig, TestClock,
 };
-use crate::plugins::process::strategy::Strategy;
+use crate::engine::strategy::Strategy;
 
 pub struct BacktestConfig {
     pub starting_cash: Decimal,
@@ -268,7 +268,7 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::core::{Price, Quantity, Symbol, Timeframe, Venue};
-    use crate::plugins::process::strategy::SmaCross;
+    use crate::engine::strategy::SmaCross;
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
 
@@ -359,7 +359,7 @@ mod tests {
         targets: Vec<f64>,
         i: usize,
     }
-    impl crate::plugins::process::strategy::Strategy for Scripted {
+    impl crate::engine::strategy::Strategy for Scripted {
         fn name(&self) -> &str {
             "scripted"
         }

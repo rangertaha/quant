@@ -7,7 +7,20 @@
 //! point [`tiling::run`]). Layout persists locally via `persist`; `data` is
 //! the shared authenticated HTTP client.
 
+use crate::client::Error;
+
+/// Wrap a terminal/IO failure as a console error.
+///
+/// Lived in the plugin console until that was removed; the console is the only
+/// caller now, so it lives here.
+pub(crate) fn oops(e: impl std::fmt::Display) -> Error {
+    Error::Other(anyhow::anyhow!("console: {e}"))
+}
+
+pub mod chrome;
 pub mod command;
+pub mod complete;
+pub mod config;
 pub mod config_modal;
 pub mod data;
 pub mod fetch;
@@ -16,6 +29,7 @@ pub mod persist;
 pub mod render;
 pub mod script;
 pub mod settings;
+pub mod sources;
 pub mod theme;
 pub mod tile;
 pub mod tiling;

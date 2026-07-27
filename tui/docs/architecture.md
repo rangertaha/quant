@@ -1,0 +1,207 @@
+# The console's architecture
+
+`quant-tui` is a **client**, not an engine. It reads and writes through the
+control plane of a running `quant serve` and cannot open the catalogue, the
+event store or the auth database — the crate that knows how to do those things
+is deliberately not a dependency. That single constraint is why the crate has
+219 dependencies instead of 594, and it is worth defending in review: a `use
+quant::…` in this crate is an architectural regression, not a convenience.
+
+Two binaries:
+
+| Binary | What it is |
+|---|---|
+| `quantui` | the operator console (`src/console/`) |
+| `quantui-mock` | a seeded fake server so the console is developable with no engine (`src/mock/`, see [development.md](development.md)) |
+
+---
+
+## 1. The shape
+
+```
+             ┌── keys ──┐                    ┌─ persist.rs ─→ layout.json
+             │          ▼                    │
+  crossterm ─┤      tiling.rs ──── tree ─────┤
+             │      (the App)                │
+             └── mouse ─┘   │                └─ render.rs ─→ ratatui frame
+                            │                        │
+                            ├─ fetch.rs ─→ HTTP ─→ quant serve
+                            │                        │
+                            └─ store: HashMap<leaf id, Box<dyn Widget>>
+```
+
+- **`tile.rs`** — the tree. Splits (`Rows`/`Cols`/`Tabbed`/`Stacked`) and leaves.
+  Pure data; every layout operation is a method on it.
+- **`tiling.rs`** — the App. Owns the tree, the widget store, all transient UI
+  state, and the event loop. It is large; §5 says what that costs.
+- **`render.rs`** — the draw walk. A pure function of the tree plus a `Ctx`.
+- **`widget/`** — the widget trait and the twelve built-ins. A widget declares
+  what data it needs, renders semantic rows, and answers keys; it never draws.
+- **`grid.rs`** — the table engine seven widgets share (cursor, filters,
+  highlights, alerts, column order, windowing).
+- **`config_modal.rs`** — the per-widget editor (DETAIL / SOURCE / FILTERS /
+  ALERTS / HELP).
+- **`chrome.rs`** — status bar, `:` line, completion popup, which-key drawer.
+
+## 2. The rules that hold it together
+
+**Widgets declare, the renderer draws.** A widget returns `Vec<Row>` of semantic
+cells with *tones* (`Focus`, `Danger`, `Muted`), never styles. One theme decides
+what a tone looks like. This is why a theme change needs no widget edits.
+
+**State is derived wherever it can be.** The config editor is shown exactly when
+a widget reports `edit` mode — there is no `modal_open` flag that could disagree
+with the widget about whether it is being edited. Same for the which-key drawer
+(open when a key sequence is pending) and the danger banner.
+
+**One definition per idea.** Where the same concept appeared twice it has been
+collapsed to one function, and the comment on it says what went wrong before:
+
+| One thing | Used by |
+|---|---|
+| `render::leaf_label` | the pane border, `:rename`, the DETAIL tab |
+| `render::danger` | the border tint and the declared-mode rule |
+| `config_modal::render_scrolled` | every tab body |
+| `config_modal::Picker` | the source dropdown and the mode dropdown |
+| `WidgetMeta::grid()` | all seven grid-backed widgets |
+| `command::ALL` | `:` dispatch, `:commands`, and key bindings |
+
+**Money-path signals only ever get louder.** A widget's DETAIL tab can declare
+`TRAIN`/`TEST`/`PAPER`/`LIVE`, and that declaration can *raise* the border's
+alarm but never lower it (`render::danger`). A config file must not be able to
+paint over what the broker state actually says.
+
+**Input ownership is a VALUE, not an ordering.** `App::input_owner()` decides
+who owns the keyboard — `Help`, `Rename`, `Palette`, `CommandLine`, `Form`,
+`Relations`, `Picker`, `Confirm`, `Dropdown`, `DetailField`, `WidgetRaw`, or
+`None` — and `handle_key` dispatches on it. **Every shortcut lives under
+`Owner::None`**, so it is structurally unable to fire while anything is typing.
+
+This used to be a chain of twenty `if … { return }` blocks whose correctness was
+the order they happened to sit in, with nothing anywhere stating what the order
+meant. Two bugs came out of exactly that: `E` (detach) sat above the rename
+buffer, so renaming a pane "Exchange" detached the editor and ate the letter;
+the rail's mnemonics sat above the key-sequence trie, so `Ctrl-w h` meant "go to
+HELP" instead of "focus left". In both, a thief ran first and returned, the real
+owner never saw the key, the compiler was happy and every test passed.
+
+Two things it does not cover, on purpose:
+
+- A **pending key sequence** is not ownership — it is a leader mid-flight, so
+  `Dropdown` and `WidgetRaw` stand aside while one is building and the trie gets
+  its second key.
+- Anything the editor binds also checks `editing_keys` for the same reason.
+
+`no_shortcut_fires_while_anything_owns_the_keyboard` asserts the rule itself
+across every owner, rather than one bug at a time.
+
+**The pointer asks the same question.** `modal_open()` — which gates clicks and
+the wheel — is *derived* from `input_owner()` rather than listing the owners
+again. It used to be its own list of `is_some()` checks, and the two drifted the
+moment a buffer was added: the rename and DETAIL fields owned every key but no
+clicks, so a click moved focus out from under a half-typed description and the
+text committed to whichever widget was clicked. One question, three devices.
+
+## 3. Configuration
+
+Four optional files under `<config>/console/`, `--config DIR` overriding where
+that is. All follow one contract — read if present, defaults if not, a malformed
+one warns rather than refusing to start — and all are **seeded on first run** by
+`config::ensure`.
+
+| File | Holds |
+|---|---|
+| `settings.json` | console behaviour (`slide_ms`, `keys_height_pct`) |
+| `theme.json` | colours, border type, which edges are drawn |
+| `sources.json` | the data sources a grid can be pointed at |
+| `keybindings.json` | an overlay on the built-in bindings |
+
+Seeding never changes behaviour: what is written is what would have been used,
+held by a test that loads each seeded file back and compares it to the built-in
+defaults. `theme.json` and `keybindings.json` are seeded *near-empty* on purpose
+— they are overlays, and a template that restated every default would freeze
+today's values into the operator's file forever.
+
+## 4. Persistence
+
+The layout file is the console's only durable state: the tree, each leaf's name,
+and each widget's config (source, SQL, filters, highlights, alerts, mode,
+refresh, description). Written atomically (temp file + rename) under a
+single-instance lock; a second console runs read-only rather than fighting over
+it. Grid edits reach the tile as they are made via `SetConfig`, so SAVE is a
+commit point, not a transaction boundary.
+
+## 5. Known architectural problems
+
+Written down because they are real, not because they are urgent.
+
+### 5a. `tiling.rs` is ~6,700 lines and holds every piece of UI state
+
+The App struct carries the tree, the store, and around thirty transient fields
+(`cmdline`, `find`, `form`, `picker`, `confirm`, `rename`, `detail_edit`,
+`config_scroll`, …).
+
+**Half fixed.** Which of them *answers a key* is now decided in one place
+(`input_owner`, §2), so the ordering of `handle_key` is no longer load-bearing
+and shortcuts cannot fire out of a text buffer. What remains is that two of those
+fields can still be `Some` at once — ownership is *derived* from the state rather
+than *being* the state. Folding them into the enum itself
+(`Focus::Renaming(Rename)`, `Focus::CommandLine(String)`, …) would make the
+illegal states unrepresentable rather than merely unreachable. That is a bigger
+job: ~30 fields move and the borrow checker objects to match arms holding
+`&mut self.focus` while calling `&mut self` methods.
+
+### 5b. ~~Editor state is global, but several editors can be open~~ — fixed
+
+All five parts — tab, scroll, dropdown, DETAIL cursor, DETAIL buffer — are now
+one `EditorState` per leaf. The FOCUSED editor's copy lives in the App's own
+fields (it is the one taking keys, and a map lookup on every keystroke would be
+noise); every other editor's is parked in `editors: HashMap<u64, EditorState>`
+and swapped on focus by `sync_editor_focus`.
+
+That swap is called at the start AND end of both `handle_key` and `handle_mouse`
+— the end matters because the key just handled may be *what moved focus*
+(`Ctrl-w l`), and the next reader must not see the state of the pane that was
+left. Parked entries are dropped when a leaf stops editing, so a leaf id reused
+by a later pane cannot inherit an editor.
+
+### 5c. The layout tree has one `name` per node, and a leaf can be a tab
+
+When a pane sits directly under the root tab strip, that leaf *is* the tab, so
+`tab_label` falls back to its name — renaming the widget renames the tab. It is
+consistent (there is one name because there is one node) but it makes
+`:rename tab` and `:rename widget` the same operation in that one shape.
+
+### 5d. The refresh interval is per-widget but the poll is global
+
+Each widget declares a refresh interval; fetches are coalesced across widgets by
+route, so the console polls at the *fastest* interval any visible widget asks
+for. A widget can speed the poll up but never slow it below the 3s default, so
+one forgotten `1h` cannot stall the others. A genuine per-widget cadence needs
+per-route timers in `fetch.rs`.
+
+### 5e. Hit maps are rebuilt every frame and read on the next event
+
+`leaf_hits`, `config_tab_hits`, `config_btn_hits` describe the frame just drawn.
+A click arriving after a resize but before a redraw is tested against stale
+rectangles. In practice the redraw wins the race; the correct fix is to
+invalidate the maps on resize.
+
+### 5f. ~~The float is centred on the whole frame~~ — fixed
+
+A detached editor now centres on the layout BODY, not `f.area()`, so it can no
+longer land on the status bar or the danger banner riding in it. Held by
+`a_floating_editor_never_covers_the_status_bar` down to a 40×10 terminal.
+
+## 6. Testing
+
+293 tests in the console crate, 32 in the mock. Three habits worth keeping:
+
+- **Layout arithmetic is unit-tested separately from drawing**, because a bad
+  `Rect` is a panic that leaves the terminal in raw mode.
+- **Rendering is asserted against a `TestBackend` string**, so a test says what
+  the operator would see rather than what a function returned.
+- **The mock's payloads are asserted against what the widgets parse.** The two
+  binaries cannot check each other at compile time, so
+  `payloads_carry_exactly_the_keys_the_widgets_read` does it instead — it has
+  already caught two real contract bugs.

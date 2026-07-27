@@ -6,8 +6,8 @@
 
 use serde_json::Value;
 
-use crate::tui_plugin::oops;
-use quant::core::Result;
+use super::oops;
+use crate::client::Result;
 
 /// Reject a URL path segment that could escape the endpoint it is spliced into.
 /// Entity `type`/`id` values reach `format!("/entity/…/{seg}")`; a `/`, `\`,
@@ -42,9 +42,9 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn resolve(url_flag: Option<&str>) -> Self {
-        let ep = quant::paths::resolve_client(url_flag);
+        let ep = crate::client::paths::resolve_client(url_flag);
         Client {
-            http: quant::net::http_client(quant::net::Profile::Control),
+            http: crate::client::net::http_client(crate::client::net::Profile::Control),
             base: ep.base,
             token: ep.token,
         }

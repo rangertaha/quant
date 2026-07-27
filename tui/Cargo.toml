@@ -1,0 +1,75 @@
+# The operator console, in its own crate on purpose.
+#
+# It is a TERMINAL CLIENT: it talks to `quant serve` over HTTP and nothing else.
+# Keeping it out of the `quant` crate is the same argument the kernel split
+# makes (see ../Cargo.toml) — a boundary that is only a directory is not a
+# boundary, and `crate::` will eventually reach through it. Here the compiler
+# enforces it: `quant` is not a dependency, so the console CANNOT open the
+# catalogue, the auth store, or the engine even by accident.
+#
+# The practical dividend is build time. The console needs none of DataFusion,
+# Arrow, Parquet or SurrealDB, so it does not compile them: `cargo check -p
+# quantui` is a fraction of the workspace.
+[package]
+name = "quant-tui"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+authors = ["Rangertaha"]
+repository = "https://github.com/Rangertaha/quant"
+description = "Terminal operator console for the quant trading system"
+
+[[bin]]
+name = "quantui"
+path = "src/main.rs"
+
+# The console's development server: fake data on the routes the console reads,
+# so `tui/` can be built and driven without `quant serve` — the runtime half of
+# the same independence Cargo.toml enforces at compile time. It shares the
+# crate's existing dependencies and adds none: the HTTP server it needs is a few
+# hundred lines on `std::net`, where a framework would put the server's tree back
+# into the lockfile. Development only; it serves invented data.
+[[bin]]
+name = "quantui-mock"
+path = "src/mock/main.rs"
+
+[dependencies]
+# --- errors ---
+anyhow = "1"
+thiserror = "2"
+
+# --- async runtime & HTTP: the console's only channel to the server ---
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+
+# --- serialization ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# --- terminal UI ---
+crossterm = "0.29.0"
+# Immediate-mode frames, constraint layout, and TestBackend for the
+# snapshot-style UI tests.
+ratatui = "0.30"
+
+# --- widget scripting: sandboxed, operation limits built in ---
+rhai = { version = "1", features = ["sync", "no_custom_syntax"] }
+
+# --- cli ---
+tracing = "0.1"
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+directories = "6"
+chrono = { version = "0.4", features = ["serde"] }
+# Session-token hashing and unique temp-file names for atomic config writes.
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+# Superuser (uid 0) detection for platform-aware path resolution — Unix only;
+# Windows has no uid concept and falls back to per-user paths.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
+tempfile = "3"

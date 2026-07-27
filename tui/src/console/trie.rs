@@ -159,6 +159,24 @@ struct BindingEntry {
     help: String,
 }
 
+/// The keybindings file's path under a config directory.
+pub fn path(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join("console").join("keybindings.json")
+}
+
+/// The defaults, as a file — see [`super::config`], which writes it on first
+/// run.
+///
+/// An EMPTY overlay. This file does not restate the built-in bindings: it is
+/// applied ON TOP of them, so a template listing them all would turn every
+/// default into a copy the operator now owns and then has to maintain by hand.
+/// An empty array binds nothing and changes nothing — the operator adds the
+/// entries they want, in the `{"mode","keys","action"}` shape `load_bindings`
+/// reads.
+pub fn default_file() -> String {
+    "[]\n".to_string()
+}
+
 /// Parse the local keybindings file (a JSON array of `{mode, keys, action}`).
 /// Invalid entries (bad keys, Esc-in-sequence) are skipped, not fatal; a
 /// malformed file yields no overrides.
@@ -184,6 +202,34 @@ impl Pending {
     }
     pub fn is_active(&self) -> bool {
         self.count.is_some() || !self.chords.is_empty()
+    }
+}
+
+/// One row of the which-key drawer: a key you can press next, what it does, and
+/// — when it is a prefix rather than an action — how many bindings live under
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhichKey {
+    /// The chord to press, as displayed (`C-w`, `g`, `F1`).
+    pub key: String,
+    /// The binding's own help. For a pure prefix this is the help of one of the
+    /// bindings under it, which is why the drawer shows `+N keys` instead.
+    pub label: String,
+    /// 0 for an action; otherwise the number of bindings reachable through it.
+    pub group: usize,
+}
+
+impl WhichKey {
+    /// What the drawer prints: an action's help, or `+N keys` for a prefix —
+    /// the which-key convention, where `+` reads as "there is more in here".
+    pub fn display(&self) -> String {
+        if self.group == 0 {
+            self.label.clone()
+        } else if self.group == 1 {
+            format!("+{}", self.label)
+        } else {
+            format!("+{} keys", self.group)
+        }
     }
 }
 
@@ -286,25 +332,42 @@ impl Keymap {
     }
 
     /// which-key: bindings in `mode` that extend the current `pending` prefix —
-    /// the next chord to press and what it does. Empty prefix lists first keys.
-    pub fn which_key(&self, mode: &str, pending: &Pending) -> Vec<(String, String)> {
+    /// the next chord to press, what it does, and whether it opens a SUBMENU
+    /// rather than firing. The drawer shows a submenu as `+3 keys`, which is the
+    /// difference between a list you can navigate and a list you can only read.
+    ///
+    /// An empty prefix lists the first key of every binding — what the spacebar
+    /// drawer opens onto.
+    pub fn which_key_entries(&self, mode: &str, pending: &Pending) -> Vec<WhichKey> {
         let pre = &pending.chords;
-        let mut out: Vec<(String, String)> = Vec::new();
+        let mut out: Vec<WhichKey> = Vec::new();
         for b in &self.bindings {
             if b.mode != mode || b.seq.len() <= pre.len() || b.seq[..pre.len()] != pre[..] {
                 continue;
             }
-            let next = b.seq[pre.len()].display();
-            let label = if b.seq.len() == pre.len() + 1 {
-                b.help.clone()
-            } else {
-                format!("{}…", b.help)
-            };
-            if !out.iter().any(|(k, _)| *k == next) {
-                out.push((next, label));
+            let key = b.seq[pre.len()].display();
+            // One more chord finishes this binding: a leaf. More than one: this
+            // key is a prefix, and every binding sharing it counts toward the
+            // group.
+            let leaf = b.seq.len() == pre.len() + 1;
+            match out.iter_mut().find(|e| e.key == key) {
+                Some(existing) => {
+                    if leaf {
+                        // A key that is both a leaf and a prefix keeps the
+                        // leaf's own help — that is what it fires on its own.
+                        existing.label = b.help.clone();
+                    } else {
+                        existing.group += 1;
+                    }
+                }
+                None => out.push(WhichKey {
+                    key,
+                    label: b.help.clone(),
+                    group: usize::from(!leaf),
+                }),
             }
         }
-        out.sort();
+        out.sort_by(|a, b| a.key.cmp(&b.key));
         out
     }
 
@@ -366,9 +429,15 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "ctrl-w -", "resize-shrink", "shrink"),
         b("normal", "ctrl-w b", "layout-tabbed", "tabbed"),
         b("normal", "ctrl-w B", "layout-stacked", "stacked"),
+        // Rename, in place. `,` on each leader, the way `tmux` spells
+        // rename-window: the leader says WHAT is being renamed, so the same
+        // finger movement means "name this pane" under the window leader and
+        // "name this tab" under the tab leader.
+        b("normal", "ctrl-w ,", "rename widget", "rename pane"),
         // tabs
         b("normal", "g t", "tab-next", "next tab"),
         b("normal", "g T", "tab-prev", "prev tab"),
+        b("normal", "g ,", "rename tab", "rename tab"),
         // help + quit
         b("normal", "ctrl-w ?", "help", "help"),
         b("normal", "f1", "help", "help"),
@@ -506,9 +575,37 @@ mod tests {
         let km = Keymap::default();
         let mut p = Pending::default();
         km.resolve("normal", &mut p, ev(KeyCode::Char('w'), true));
-        let wk = km.which_key("normal", &p);
-        assert!(wk.iter().any(|(k, _)| k == "h"), "{wk:?}");
-        assert!(wk.iter().any(|(k, _)| k == "q"), "{wk:?}");
+        let wk = km.which_key_entries("normal", &p);
+        assert!(wk.iter().any(|e| e.key == "h"), "{wk:?}");
+        assert!(wk.iter().any(|e| e.key == "q"), "{wk:?}");
+        // Under `C-w` everything is one more chord away, so nothing here is a
+        // group.
+        assert!(wk.iter().all(|e| e.group == 0), "{wk:?}");
+    }
+
+    /// What the drawer opens onto: every first key, with the prefixes marked as
+    /// groups and counted. `C-w` alone carries most of the window layer.
+    #[test]
+    fn the_root_listing_marks_prefixes_as_groups() {
+        let km = Keymap::default();
+        let root = km.which_key_entries("normal", &Pending::default());
+        let cw = root
+            .iter()
+            .find(|e| e.key == "C-w")
+            .expect("the window prefix is offered at the root");
+        assert!(cw.group > 5, "it counts what is under it: {cw:?}");
+        assert_eq!(cw.display(), format!("+{} keys", cw.group));
+
+        let f1 = root.iter().find(|e| e.key == "F1").expect("help is a leaf");
+        assert_eq!(f1.group, 0);
+        assert_eq!(f1.display(), "help", "a leaf shows its own help");
+
+        // Every root key appears once, however many bindings hang off it.
+        let mut keys: Vec<&str> = root.iter().map(|e| e.key.as_str()).collect();
+        let before = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), before, "no key listed twice: {root:?}");
     }
 
     /// The trie's soundness invariant: no default binding sequence is a strict

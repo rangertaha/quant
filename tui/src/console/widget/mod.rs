@@ -113,6 +113,27 @@ pub struct WidgetMeta {
     pub min_h: u16,
 }
 
+impl WidgetMeta {
+    /// The floor every GRID-backed widget shares.
+    ///
+    /// ONE definition rather than a number per widget. Each grid widget used to
+    /// declare its own (24, 28, 20, 16 …), which was a guess at how wide its
+    /// columns happened to be — and a pane narrower than the guess drew a `▢`
+    /// placeholder instead of the data, so four panes in an 80-column terminal
+    /// showed four empty boxes.
+    ///
+    /// The guess was never needed: [`Grid`](super::grid::Grid) windows its
+    /// columns to whatever width it is given and shows the ones that fit. So the
+    /// real floor is "can one column and a row be read at all", which is a
+    /// property of the grid rather than of what any widget puts in it.
+    pub fn grid() -> WidgetMeta {
+        WidgetMeta {
+            min_w: 10,
+            min_h: 2,
+        }
+    }
+}
+
 /// A server data dependency, by route key. The runtime fetches/coalesces these.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DataKey {
@@ -266,6 +287,12 @@ pub trait Widget {
     /// to a row) reaches the grid through the same door instead of growing the
     /// trait each time. A widget with no grid answers `None` and the command
     /// reports that politely.
+    /// The same door, read-only — for the renderer, which is handed widgets
+    /// immutably and must not need `&mut` just to ask where a cursor is.
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        None
+    }
+
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         None
     }
@@ -484,11 +511,18 @@ pub(crate) fn one_route(route: &'static str) -> Vec<DataKey> {
 }
 
 /// Map an alert severity (`low`/`mid`/`high`/`critical`) to a display tone.
+///
+/// Normalised through [`valid_severity`](super::grid::valid_severity) rather
+/// than matching the words again. The two lists had drifted: the parser accepts
+/// `medium` and `crit`, this did not — and severities reaching here come from
+/// the SERVER and from listener scripts, which never pass through the parser.
+/// A `crit` alert was drawn as ordinary text, which is the one thing a severity
+/// column exists to prevent.
 pub(crate) fn severity_tone(sev: &str) -> Tone {
-    match sev.to_ascii_lowercase().as_str() {
-        "low" => Tone::Muted,
-        "mid" => Tone::Warn,
-        "high" | "critical" => Tone::Danger,
+    match super::grid::valid_severity(sev) {
+        Some("low") => Tone::Muted,
+        Some("mid") => Tone::Warn,
+        Some("high") | Some("critical") => Tone::Danger,
         _ => Tone::Text,
     }
 }
@@ -849,5 +883,28 @@ mod tests {
         assert_eq!(flow[0].cells[1].text, "41");
         assert_eq!(flow[3].cells[1].text, "3");
         assert_eq!(flow[3].cells[1].tone, Tone::Danger);
+    }
+
+    /// A severity spelled the way the rest of the system accepts it must TONE
+    /// the way the rest of the system means it. The parser took `medium`/`crit`
+    /// and this did not — and these strings arrive from the server and from
+    /// listener scripts, neither of which goes through the parser, so a `crit`
+    /// alert was drawn as ordinary text.
+    #[test]
+    fn every_accepted_severity_spelling_tones_as_itself() {
+        for (spelling, want) in [
+            ("low", Tone::Muted),
+            ("mid", Tone::Warn),
+            ("medium", Tone::Warn),
+            ("high", Tone::Danger),
+            ("critical", Tone::Danger),
+            ("crit", Tone::Danger),
+            ("CRITICAL", Tone::Danger),
+        ] {
+            assert_eq!(severity_tone(spelling), want, "{spelling}");
+        }
+        // Anything the system would not accept as a severity stays plain.
+        assert_eq!(severity_tone("banana"), Tone::Text);
+        assert_eq!(severity_tone(""), Tone::Text);
     }
 }

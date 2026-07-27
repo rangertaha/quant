@@ -3,7 +3,7 @@
 # the compiler instead of by convention. Every leak found in review this session
 # was possible because the boundary was a directory.
 [workspace]
-members = ["tdag"]
+members = ["tdag", "tui"]
 
 [package]
 name = "quant"

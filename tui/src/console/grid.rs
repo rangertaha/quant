@@ -253,7 +253,11 @@ fn json_value_str(v: Option<&Value>) -> String {
 }
 
 /// Alert severities, escalating: `low` < `mid` < `high` < `critical`.
-fn valid_severity(s: &str) -> Option<&'static str> {
+///
+/// THE spelling rule, including the aliases. Anything that has to understand a
+/// severity — the rule parser here, the tone map in `widget` — normalises
+/// through this rather than listing the words again.
+pub(crate) fn valid_severity(s: &str) -> Option<&'static str> {
     match s.to_ascii_lowercase().as_str() {
         "low" => Some("low"),
         "mid" | "medium" => Some("mid"),
@@ -339,6 +343,23 @@ enum EditItem {
     Alert(usize),
 }
 
+/// Which list the edit cursor is in, and how far down it — the public,
+/// columns-free view of `edit_cursor`.
+///
+/// The editor draws the FILTERS and ALERTS lists but does not know the grid's
+/// column set, so it cannot re-derive the flat index `edit_cursor` walks. It
+/// asks for this instead. Without it the cursor moved (`j`/`k`) and `d` deleted
+/// the row it was on, with nothing on screen saying which row that was — you
+/// were deleting a rule you could not see selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditSection {
+    /// A column, toggled in the grid's own body rather than in the editor.
+    Column,
+    Filter,
+    Highlight,
+    Alert,
+}
+
 /// A queued `on_alert` payload: (severity, message, row-key, row-fields).
 type AlertNotify = (String, String, String, Vec<(String, String)>);
 
@@ -365,6 +386,14 @@ pub struct Grid {
     anchor: Option<usize>,
     /// Edit-mode cursor over the flat list of editable items.
     edit_cursor: usize,
+    /// How many columns `edit_items` last put at the front of its flat list.
+    /// Recorded where the grid IS handed the columns, so `edit_selection` can
+    /// answer without them.
+    last_ncols: usize,
+    /// First visible row. Kept rather than recomputed from the cursor, which is
+    /// what lets the cursor travel to the bottom of the pane before the rows
+    /// start moving. Held in step by `clamp`, which runs after every key.
+    top: usize,
     /// An active rule-entry prompt (edit mode): its kind + typed buffer.
     prompt: Option<(RuleKind, String)>,
     /// Alert `rule|row` keys currently matching — an alert fires once per
@@ -440,6 +469,8 @@ impl Grid {
             searching: false,
             anchor: None,
             edit_cursor: 0,
+            top: 0,
+            last_ncols: 0,
             prompt: None,
             fired: BTreeSet::new(),
             script_name,
@@ -555,18 +586,14 @@ impl Grid {
             return false;
         }
         // Rendered layout: [search line?] header, then data rows from `top`.
-        let hdr = if self.searching || !self.query.is_empty() {
-            2
-        } else {
-            1
-        };
+        let hdr = self.chrome_rows();
         let dy = dy as usize;
         if dy < hdr {
             return false;
         }
         let body_h = self.body_h();
         let cursor = self.cursor.min(vis.len() - 1);
-        let top = window_start(cursor, body_h, vis.len());
+        let top = window_start(self.top, cursor, body_h, vis.len());
         let target = (top + (dy - hdr)).min(vis.len() - 1);
         if target != self.cursor {
             self.cursor = target;
@@ -590,17 +617,30 @@ impl Grid {
         self.area_h = h;
     }
 
-    /// Lines available for data rows: the area minus the header, minus the live
-    /// search line when it is shown (so the window never paints past the tile
-    /// and clips the cursor row). At least one row always renders. Shared by
-    /// `render` and `click_row` so the on-screen mapping stays consistent.
+    /// Whether the live search line is drawn above the header.
+    ///
+    /// The condition was written out three times — here, in `body_h`, and in
+    /// `render` — each deriving its own answer to the same question. `render` is
+    /// the one that actually decides (it pushes the line), so a drift in either
+    /// of the others would have mapped clicks to the wrong row or let the window
+    /// paint past the bottom of the tile. One question now.
+    fn showing_search(&self) -> bool {
+        self.searching || !self.query.is_empty()
+    }
+
+    /// Rows of chrome above the data: the header, plus the search line when it
+    /// is shown.
+    fn chrome_rows(&self) -> usize {
+        1 + usize::from(self.showing_search())
+    }
+
+    /// Lines available for data rows: the area minus the chrome (so the window
+    /// never paints past the tile and clips the cursor row). At least one row
+    /// always renders.
     fn body_h(&self) -> usize {
-        let chrome = if self.searching || !self.query.is_empty() {
-            2 // header + search line
-        } else {
-            1 // header only
-        };
-        (self.area_h as usize).saturating_sub(chrome).max(1)
+        (self.area_h as usize)
+            .saturating_sub(self.chrome_rows())
+            .max(1)
     }
 
     /// All columns in effective display order: the configured order first (for
@@ -650,21 +690,29 @@ impl Grid {
 
     /// Rows passing the active filters (AND) and search, in display order.
     fn filtered<'a>(&self, columns: &[Column], rows: &'a [GridRow]) -> Vec<&'a GridRow> {
-        let q = self.query.to_lowercase();
+        // Resolve each filter to a column index ONCE, not once per row. This ran
+        // a linear scan of the columns for every filter of every row — the work
+        // was O(rows × filters × columns) on a path that runs on every frame AND
+        // every keystroke, all of it re-deriving the same handful of indices.
+        let cols: Vec<(Option<usize>, &Filter)> = self
+            .filters
+            .iter()
+            .map(|f| (columns.iter().position(|c| c.key == f.col), f))
+            .collect();
         rows.iter()
             .filter(|r| {
-                let passes_filters = self.filters.iter().all(|f| {
-                    match columns.iter().position(|c| c.key == f.col) {
-                        // Unknown column → skip that filter (don't blank the grid).
-                        None => true,
-                        Some(i) => r
-                            .cells
-                            .get(i)
-                            .is_some_and(|cell| f.op.test(&cell.text, &f.value)),
-                    }
+                let passes_filters = cols.iter().all(|(idx, f)| match idx {
+                    // Unknown column → skip that filter (don't blank the grid).
+                    None => true,
+                    Some(i) => r
+                        .cells
+                        .get(*i)
+                        .is_some_and(|cell| f.op.test(&cell.text, &f.value)),
                 });
-                let passes_search =
-                    q.is_empty() || r.cells.iter().any(|c| c.text.to_lowercase().contains(&q));
+                let passes_search = self.query.is_empty()
+                    || r.cells
+                        .iter()
+                        .any(|c| contains_ignore_case(&c.text, &self.query));
                 passes_filters && passes_search
             })
             .collect()
@@ -672,6 +720,12 @@ impl Grid {
 
     /// Handle a key in the current mode.
     pub fn handle_key(&mut self, chord: Chord, columns: &[Column], rows: &[GridRow]) -> GridEvent {
+        // Record the column count HERE — the one point every key passes through
+        // while holding the columns. It used to be taken in `clamp`, which the
+        // edit-mode branch returns before reaching, so it stayed 0: the editor
+        // marked the first FILTER while the cursor was still on a column, and
+        // `d` then deleted nothing while pointing at a row.
+        self.last_ncols = columns.len();
         // A listener sees every key event.
         self.fire_key(chord, columns, rows);
         let cursor_before = self.cursor;
@@ -824,7 +878,15 @@ impl Grid {
                 self.cursor = self.cursor.saturating_sub(1);
                 true
             }
+            // A page at a time. `Ctrl-d`/`Ctrl-u` are the vim spelling and
+            // `PageDown`/`PageUp` the one every other program uses — a table
+            // that only answered to the first would be unusable to anyone who
+            // has not learned vim, in a widget whose whole job is scrolling.
             KeyCode::Char('d') if chord.ctrl => {
+                self.cursor = (self.cursor + page).min(n.saturating_sub(1));
+                true
+            }
+            KeyCode::PageDown => {
                 self.cursor = (self.cursor + page).min(n.saturating_sub(1));
                 true
             }
@@ -832,11 +894,15 @@ impl Grid {
                 self.cursor = self.cursor.saturating_sub(page);
                 true
             }
-            KeyCode::Char('g') => {
+            KeyCode::PageUp => {
+                self.cursor = self.cursor.saturating_sub(page);
+                true
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
                 self.cursor = 0;
                 true
             }
-            KeyCode::Char('G') => {
+            KeyCode::Char('G') | KeyCode::End => {
                 self.cursor = n.saturating_sub(1);
                 true
             }
@@ -1138,6 +1204,33 @@ impl Grid {
         })
     }
 
+    /// Where the edit cursor is, as a list and an index — or `None` when the
+    /// grid is not in edit mode.
+    ///
+    /// Pure arithmetic over the same layout `edit_items` builds
+    /// (columns → filters → highlights → alerts), so the two cannot disagree
+    /// about which row is selected.
+    pub fn edit_selection(&self) -> Option<(EditSection, usize)> {
+        if self.mode != Mode::Edit {
+            return None;
+        }
+        let (nc, nf, nh) = (self.last_ncols, self.filters.len(), self.highlights.len());
+        let total = nc + nf + nh + self.alerts.len();
+        if total == 0 {
+            return None;
+        }
+        let i = self.edit_cursor.min(total - 1);
+        Some(if i < nc {
+            (EditSection::Column, i)
+        } else if i < nc + nf {
+            (EditSection::Filter, i - nc)
+        } else if i < nc + nf + nh {
+            (EditSection::Highlight, i - nc - nf)
+        } else {
+            (EditSection::Alert, i - nc - nf - nh)
+        })
+    }
+
     /// The flat, ordered list of edit-mode items (columns, then each rule kind).
     fn edit_items(&self, columns: &[Column]) -> Vec<EditItem> {
         let mut v: Vec<EditItem> = (0..columns.len()).map(EditItem::Col).collect();
@@ -1199,6 +1292,10 @@ impl Grid {
         self.cursor = self.cursor.min(n.saturating_sub(1));
         let vcols = self.visible_columns(columns).len();
         self.col = self.col.min(vcols.saturating_sub(1));
+        // Follow the cursor if it has just left the window — and no further, so
+        // a filter that shortened the list cannot leave the view past its end.
+        self.top = window_start(self.top, self.cursor, self.body_h(), n);
+        self.last_ncols = columns.len();
     }
 
     /// Render the grid to semantic rows: a header, then the visible row window,
@@ -1226,11 +1323,11 @@ impl Grid {
         // visible. `body_h` reserves the search line so the window doesn't
         // overflow the tile and clip the bottom (cursor) row.
         let body_h = self.body_h();
-        let top = window_start(cursor, body_h, vis.len());
+        let top = window_start(self.top, cursor, body_h, vis.len());
 
         let mut out = Vec::with_capacity(body_h + 2);
         // Header (or the live search prompt).
-        if self.searching || !self.query.is_empty() {
+        if self.showing_search() {
             out.push(row_of(vec![
                 Cell::text(format!("/{}", self.query)).toned(Tone::Focus)
             ]));
@@ -1368,13 +1465,49 @@ fn row_fields(columns: &[Column], row: &GridRow) -> Vec<(String, String)> {
         .collect()
 }
 
-fn window_start(cursor: usize, height: usize, len: usize) -> usize {
+/// Case-insensitive substring search, without allocating for the ASCII case.
+///
+/// The search used to lowercase every CELL of every row into a fresh `String`
+/// on each pass — one allocation per cell, per frame, per keystroke. Text in a
+/// trading console is overwhelmingly ASCII, so that case is done in place and
+/// anything else falls back to the allocating path it always used.
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// The first visible row: `top`, moved only as far as it must be for `cursor` to
+/// stay on screen.
+///
+/// The window used to be DERIVED from the cursor (`cursor - height/2`), which
+/// centred it — so the cursor sat in the middle of the pane and could never
+/// reach the rows below it; pressing `j` scrolled the table under a cursor that
+/// never moved. Every table the operator already uses works the other way: the
+/// cursor moves to the bottom row first, and only then does the view follow.
+///
+/// Pure, and applied to the stored `top` by both the renderer and the click
+/// map, so the two cannot disagree about which row is under the pointer.
+fn window_start(top: usize, cursor: usize, height: usize, len: usize) -> usize {
     if len <= height || height == 0 {
         return 0;
     }
-    // Keep the cursor within the window, biased so it isn't glued to an edge.
-    let half = height / 2;
-    cursor.saturating_sub(half).min(len - height)
+    let max_top = len - height;
+    let mut t = top.min(max_top);
+    if cursor < t {
+        t = cursor; // walked off the top
+    } else if cursor >= t + height {
+        t = cursor + 1 - height; // walked off the bottom
+    }
+    t.min(max_top)
 }
 
 fn parse_rule(v: &Value) -> Option<Rule> {
@@ -1432,6 +1565,166 @@ mod tests {
             ctrl: false,
             alt: false,
         }
+    }
+
+    /// Scrolling has to answer to more than vim. Each pair below moves the
+    /// cursor identically — the second spelling is the one someone who has never
+    /// opened vim reaches for first, in a widget whose whole job is scrolling.
+    /// The cursor must be able to reach the BOTTOM of the pane. The window used
+    /// to be derived from the cursor and centred it, so `j` scrolled the table
+    /// under a cursor pinned to the middle row — the rows below it were
+    /// unreachable.
+    /// Search stayed case-insensitive when it stopped allocating — including
+    /// for the non-ASCII text that still takes the old path.
+    #[test]
+    fn case_insensitive_search_matches_without_allocating_for_ascii() {
+        assert!(contains_ignore_case("RUNNING", "run"));
+        assert!(contains_ignore_case("running", "RUN"));
+        assert!(contains_ignore_case("BTC-USD", "c-u"));
+        assert!(!contains_ignore_case("RUNNING", "stopped"));
+        assert!(!contains_ignore_case("ab", "abc"), "needle longer than hay");
+        assert!(
+            contains_ignore_case("anything", ""),
+            "an empty query matches"
+        );
+        // Non-ASCII falls back to the allocating path and still folds case.
+        assert!(contains_ignore_case("ÉCART", "écart"));
+        assert!(!contains_ignore_case("ÉCART", "zzz"));
+    }
+
+    #[test]
+    fn the_cursor_walks_to_the_bottom_before_the_rows_move() {
+        let h = 10; // 1 header + 9 data rows
+        let body = 9;
+        let len = 40;
+        // Walking down: the view does not move until the cursor leaves it.
+        let mut top = 0;
+        for cursor in 0..body {
+            top = window_start(top, cursor, body, len);
+            assert_eq!(top, 0, "row {cursor} is on screen already");
+        }
+        // One past the bottom scrolls by exactly one row, not by half a page.
+        top = window_start(top, body, body, len);
+        assert_eq!(top, 1);
+
+        // Walking back up behaves the same way in reverse.
+        for cursor in (0..body).rev() {
+            top = window_start(top, cursor, body, len);
+        }
+        assert_eq!(top, 0, "back to the top, one row at a time");
+
+        // The end is the end: `G` shows the last screenful, never past it.
+        let top = window_start(0, len - 1, body, len);
+        assert_eq!(top, len - body);
+        // A list that fits never scrolls at all.
+        assert_eq!(window_start(5, 3, body, 4), 0);
+        let _ = h;
+    }
+
+    /// The stored window follows the cursor through the real key path, and a
+    /// list that fits never scrolls at all.
+    #[test]
+    fn the_window_follows_the_cursor_through_the_keys() {
+        let c = cols(&["n"]);
+        let r: Vec<GridRow> = (0..50)
+            .map(|i| GridRow {
+                key: i.to_string(),
+                cells: vec![GridCell::text(format!("row{i}"))],
+            })
+            .collect();
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 12); // 11 data rows
+        let down = Chord {
+            code: KeyCode::Char('j'),
+            ctrl: false,
+            alt: false,
+        };
+        for _ in 0..10 {
+            g.handle_key(down, &c, &r);
+        }
+        assert_eq!(g.top, 0, "ten rows down is still on the first screen");
+        g.handle_key(down, &c, &r);
+        assert_eq!(g.top, 1, "the eleventh scrolls by one");
+
+        // `G` shows the last screenful and no further.
+        g.handle_key(
+            Chord {
+                code: KeyCode::Char('G'),
+                ctrl: false,
+                alt: false,
+            },
+            &c,
+            &r,
+        );
+        assert_eq!(g.top, 50 - 11);
+        let shown = g.render(&c, &r);
+        assert!(
+            format!("{shown:?}").contains("row49"),
+            "the last row is visible"
+        );
+    }
+
+    #[test]
+    fn page_home_and_end_match_their_vim_spellings() {
+        let c = cols(&["n"]);
+        let owned: Vec<(String, Vec<String>)> = (0..100)
+            .map(|i| (i.to_string(), vec![i.to_string()]))
+            .collect();
+        let refs: Vec<(&str, Vec<&str>)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.iter().map(String::as_str).collect()))
+            .collect();
+        let r: Vec<GridRow> = refs
+            .iter()
+            .map(|(k, cells)| GridRow {
+                key: (*k).to_string(),
+                cells: cells.iter().map(|t| GridCell::text(*t)).collect(),
+            })
+            .collect();
+
+        let press = |code: KeyCode, ctrl: bool, first: Option<KeyCode>| {
+            let mut g = Grid::from_config(&BTreeMap::new());
+            g.set_area(40, 12);
+            if let Some(f) = first {
+                g.handle_key(
+                    Chord {
+                        code: f,
+                        ctrl: false,
+                        alt: false,
+                    },
+                    &c,
+                    &r,
+                );
+            }
+            g.handle_key(
+                Chord {
+                    code,
+                    ctrl,
+                    alt: false,
+                },
+                &c,
+                &r,
+            );
+            g.cursor
+        };
+
+        let down = press(KeyCode::Char('d'), true, None);
+        assert!(down > 0, "Ctrl-d moved a page: {down}");
+        assert_eq!(
+            press(KeyCode::PageDown, false, None),
+            down,
+            "PageDown == C-d"
+        );
+        assert_eq!(press(KeyCode::End, false, None), 99, "End == G");
+        assert_eq!(press(KeyCode::Char('G'), false, None), 99);
+
+        // And back, from the bottom.
+        let bottom = Some(KeyCode::Char('G'));
+        let up = press(KeyCode::Char('u'), true, bottom);
+        assert!(up < 99, "Ctrl-u moved back a page: {up}");
+        assert_eq!(press(KeyCode::PageUp, false, bottom), up, "PageUp == C-u");
+        assert_eq!(press(KeyCode::Home, false, bottom), 0, "Home == g");
+        assert_eq!(press(KeyCode::Char('g'), false, bottom), 0);
     }
 
     #[test]

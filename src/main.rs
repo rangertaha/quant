@@ -16,9 +16,6 @@ use quant::cli::{parse_bot_spec, parse_date};
 use quant::core::{Error, Result, Symbol, TimeRange, Timeframe, Venue};
 use quant::data::Catalog;
 
-mod console;
-mod tui;
-mod tui_plugin;
 
 /// The `quant` wordmark in ASCII (figlet, "slant"). Shown at the top of `--help`
 /// and printed when the control plane starts. Raw string so the backslashes and
@@ -159,55 +156,6 @@ enum Command {
     /// `/account`; the only actions are the reversible ones — pause and resume
     /// the selected bot. Flatten and kill are intentionally not bound to a
     /// keystroke here. Needs `QUANT_TOKEN` set to the server's bearer token.
-    /// Full-screen operator console: settings, types, objects, plugins —
-    /// every view generated from the entity/plugin schemas.
-    #[command(
-        visible_alias = "app",
-        after_help = "EXAMPLE:\n\
-        \x20 quant console\n\n\
-        KEYS: Ctrl-w n add widget \u{b7} Ctrl-w s/v split \u{b7} Ctrl-w h/j/k/l focus \u{b7} gt tab \u{b7} F1 help \u{b7} Ctrl-w q close \u{b7} Ctrl-w Q (or :q) quit"
-    )]
-    Console {
-        /// Server URL [default: session/QUANT_SERVER/localhost]
-        #[arg(long, value_name = "URL")]
-        url: Option<String>,
-        /// Layout profile — an independent, separately-saved workspace. Run
-        /// several consoles at once, one per profile. Keybindings, theme, and
-        /// widget scripts stay shared. [default: the unnamed default layout]
-        #[arg(long, short = 'p', value_name = "NAME")]
-        profile: Option<String>,
-    },
-    #[command(after_help = "EXAMPLE:\n\
-        \x20 QUANT_TOKEN=secret quant tui --url http://127.0.0.1:8088\n\n\
-        KEYS: ↑/↓ select · p pause · u resume · r refresh · q quit")]
-    Tui {
-        /// Server URL [default: local session, else http://127.0.0.1:8088].
-        #[arg(long, value_name = "URL")]
-        url: Option<String>,
-        /// Seconds between refreshes.
-        #[arg(long, default_value_t = 2.0, value_name = "SECS")]
-        interval: f64,
-    },
-
-    /// Manage plugins, configurations, and credentials.
-    Plugin {
-        #[command(subcommand)]
-        cmd: PluginCmd,
-    },
-
-    /// Log in to a running server and obtain a session token.
-    ///
-    /// Prompts for your secret (masked), exchanges it at `POST /login`, and prints
-    /// the session token to use as the bearer (`export QUANT_TOKEN=<token>`).
-    Login {
-        /// Your username.
-        #[arg(value_name = "USERNAME")]
-        username: String,
-        /// Server URL [default: local session, else http://127.0.0.1:8088].
-        #[arg(long, value_name = "URL")]
-        url: Option<String>,
-    },
-
     /// Run an MCP server — placeholder for future work.
     ///
     /// Will expose the control plane to AI agents/tools over MCP. Not implemented
@@ -274,38 +222,54 @@ enum Command {
     },
 }
 
-/// `quant plugin ...` subcommands.
-#[derive(Subcommand, Debug)]
-enum PluginCmd {
-    /// List every plugin, grouped by direction, with live status from a server.
-    ///
-    /// Reads the compiled-in registry (no server needed to list); STATUS/ITEMS
-    /// are filled in from a running `quant server` when one is reachable.
-    List {
-        /// Server URL [default: local session, else http://127.0.0.1:8088].
-        #[arg(long, value_name = "URL")]
-        url: Option<String>,
-    },
-    /// Show a plugin's schema, config, and instances.
-    ///
-    /// Talks to a running `quant server` for the config — needs `QUANT_TOKEN`.
-    Get {
-        /// The plugin name (see `quant plugin list`).
-        plugin: String,
-        /// Server URL [default: local session, else http://127.0.0.1:8088].
-        #[arg(long, value_name = "URL")]
-        url: Option<String>,
-    },
-    /// Open the two-pane admin console: a left tree of plugins, users, and
-    /// groups; the selected item's form on the right. An optional plugin name
-    /// pre-selects it. Talks to a running `quant server`.
-    Config {
-        /// A plugin name to pre-select (optional; the console lists everything).
-        plugin: Option<String>,
-        /// Server URL [default: local session, else http://127.0.0.1:8088].
-        #[arg(long, value_name = "URL")]
-        url: Option<String>,
-    },
+
+/// Read a line from the terminal without echoing it (a masked password prompt).
+///
+/// A local copy: the console that used to own this now lives in the `quant-tui`
+/// crate, which the engine deliberately does not depend on.
+fn read_secret(prompt: &str) -> Result<String> {
+    use std::io::{stdout, IsTerminal, Write};
+
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+
+    let oops = |e: std::io::Error| Error::Other(anyhow::anyhow!("terminal: {e}"));
+
+    print!("{prompt}");
+    std::io::stdout().flush().map_err(oops)?;
+    if !stdout().is_terminal() {
+        return Err(Error::Other(anyhow::anyhow!(
+            "reading a secret needs an interactive terminal"
+        )));
+    }
+    enable_raw_mode().map_err(oops)?;
+    let mut secret = String::new();
+    let result = loop {
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break Err(Error::Other(anyhow::anyhow!("cancelled")))
+                }
+                KeyCode::Char(c) => {
+                    secret.push(c);
+                    print!("*");
+                    let _ = std::io::stdout().flush();
+                }
+                KeyCode::Backspace if !secret.is_empty() => {
+                    secret.pop();
+                    print!("\u{8} \u{8}");
+                    let _ = std::io::stdout().flush();
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(e) => break Err(oops(e)),
+        }
+    };
+    disable_raw_mode().map_err(oops)?;
+    println!();
+    result.map(|()| secret)
 }
 
 /// `quant bot ...` subcommands. `validate` is real; the lifecycle/store ops are
@@ -642,7 +606,7 @@ async fn user_cmd(auth_dir: &std::path::Path, cmd: UserCmd) -> Result<()> {
     let store = open_auth_store(auth_dir).await?;
     match cmd {
         UserCmd::Create { username, groups } => {
-            let secret = tui_plugin::read_secret(&format!("Secret for {username}: "))?;
+            let secret = read_secret(&format!("Secret for {username}: "))?;
             let grefs: Vec<&str> = groups.iter().map(String::as_str).collect();
             store
                 .create_user(chrono::Utc::now(), &username, &secret, &grefs)
@@ -690,7 +654,7 @@ async fn user_cmd(auth_dir: &std::path::Path, cmd: UserCmd) -> Result<()> {
             Ok(())
         }
         UserCmd::Passwd { username } => {
-            let secret = tui_plugin::read_secret(&format!("New secret for {username}: "))?;
+            let secret = read_secret(&format!("New secret for {username}: "))?;
             store.set_token(&username, &secret).await?;
             println!("rotated secret for '{username}' — the old token no longer works");
             Ok(())
@@ -972,18 +936,6 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Tui { url, interval } => tui::run(url.as_deref(), interval).await,
-        Command::Console { url, profile } => {
-            console::tiling::run(url.as_deref(), profile.as_deref()).await
-        }
-        Command::Plugin { cmd } => match cmd {
-            PluginCmd::List { url } => tui_plugin::list(url.as_deref()).await,
-            PluginCmd::Get { plugin, url } => tui_plugin::show(&plugin, url.as_deref()).await,
-            PluginCmd::Config { plugin, url } => {
-                tui_plugin::run(plugin.as_deref(), url.as_deref()).await
-            }
-        },
-        Command::Login { username, url } => tui_plugin::login(&username, url.as_deref()).await,
         Command::Mcp => Err(Error::Other(anyhow::anyhow!(
             "MCP.NOT_IMPLEMENTED: the MCP server is a placeholder for future work \
              (exposing the control plane to AI agents/tools over MCP)."
@@ -1090,7 +1042,7 @@ async fn paper(
         Broker, FillConfig, Gate, GateLimits, PaperBroker, Portfolio, ProvisionalState, Sizer,
         SizerConfig, Verdict,
     };
-    use quant::plugins::process::strategy::Strategy;
+    use quant::engine::strategy::Strategy;
     use quant::server::runs::{
         DecisionPoint, EquityPoint, RunArtifact, RunFill, RunKind, RunStore,
     };
@@ -2214,7 +2166,7 @@ async fn backtest(
 ) -> Result<()> {
     use quant::backtest::{run as run_backtest, BacktestConfig};
     use quant::engine::{FillConfig, SizerConfig};
-    use quant::plugins::process::strategy::SmaCross;
+    use quant::engine::strategy::SmaCross;
 
     let symbol = Symbol::new(symbol)?;
     let tf: Timeframe = tf.parse()?;
@@ -2252,7 +2204,7 @@ async fn backtest(
     // Same runner either way — the strategy is the only thing that varies.
     let mut compiled;
     let mut scripted;
-    let (strategy, label): (&mut dyn quant::plugins::process::strategy::Strategy, String) =
+    let (strategy, label): (&mut dyn quant::engine::strategy::Strategy, String) =
         match bot {
             Some(path) => {
                 let source = std::fs::read_to_string(path)?;

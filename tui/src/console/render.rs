@@ -10,7 +10,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 
 use super::theme::{Severity, Theme};
@@ -20,6 +20,85 @@ use super::widget::{self, Align, Cell, DataMode, Row, Snapshot, Store, Tone};
 /// Below this the content can't render usefully — show a marker instead.
 const MIN_W: u16 = 8;
 const MIN_H: u16 = 3;
+
+/// What a rename in progress is renaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameTarget {
+    /// A root tab, by its index in the root split.
+    Tab(usize),
+    /// A pane, by leaf id.
+    Pane(u64),
+}
+
+/// A rename in progress: which node, and the text typed so far.
+///
+/// Passed into the render walk so the name is edited **where it is drawn** — on
+/// the tab strip, or on the pane's own border — rather than on a prompt line
+/// somewhere else. The operator is renaming a thing they are looking at, so the
+/// edit belongs on the thing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rename {
+    pub target: RenameTarget,
+    pub buf: String,
+}
+
+impl Rename {
+    /// The label to draw while editing: the buffer with a block cursor after it,
+    /// the same cursor the `:` line uses, so an edit reads as an edit wherever
+    /// it appears.
+    fn label(&self) -> String {
+        format!("{}█", self.buf)
+    }
+
+    /// The in-progress label for `target`, if that is what is being renamed.
+    fn label_for(this: Option<&Rename>, target: RenameTarget) -> Option<String> {
+        this.filter(|r| r.target == target).map(Rename::label)
+    }
+}
+
+/// The label a leaf draws on its border: an explicit name wins; otherwise the
+/// widget's subject — the entity type for `table`/`records`, else the kind.
+///
+/// One definition, because renaming has to match what the operator SEES. A
+/// second copy of this rule anywhere else would let a pane be listed under one
+/// name and drawn under another.
+pub(crate) fn leaf_label(name: Option<&str>, widget: &super::tile::WidgetSpec) -> String {
+    match name {
+        Some(n) => n.to_string(),
+        None => match widget.kind.as_str() {
+            "table" | "records" => widget
+                .config
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&widget.kind)
+                .to_string(),
+            other => other.to_string(),
+        },
+    }
+}
+
+/// The mode a widget's config declares, if it declares one.
+fn declared_mode(widget: &super::tile::WidgetSpec) -> Option<DataMode> {
+    match widget.config.get("mode").and_then(|v| v.as_str())? {
+        // TRAIN and TEST are both "no broker" as far as the frame is concerned;
+        // the DETAIL tab keeps them apart, the border does not need to.
+        "TRAIN" | "TEST" => Some(DataMode::Testing),
+        "PAPER" => Some(DataMode::Paper),
+        "LIVE" => Some(DataMode::Live),
+        _ => None,
+    }
+}
+
+/// How alarming a mode is. The ONE ordering, so "louder, never calmer" means the
+/// same thing everywhere it is asked.
+fn danger(m: DataMode) -> u8 {
+    match m {
+        DataMode::Other => 0,
+        DataMode::Testing => 1,
+        DataMode::Paper => 2,
+        DataMode::Live => 3,
+    }
+}
 
 /// A rendered leaf's click target: its outer box (focus) and inner content area
 /// (widget clicks), plus the leaf id. Collected each frame for mouse hit-tests.
@@ -37,6 +116,8 @@ pub(crate) struct Ctx<'a> {
     snap: &'a Snapshot,
     store: &'a mut Store,
     hits: &'a mut Vec<LeafHit>,
+    /// A rename in progress, drawn in place of the name it is replacing.
+    rename: Option<&'a Rename>,
 }
 
 impl<'a> Ctx<'a> {
@@ -51,7 +132,15 @@ impl<'a> Ctx<'a> {
             snap,
             store,
             hits,
+            rename: None,
         }
+    }
+
+    /// Draw a rename in progress on the node it names. A builder rather than a
+    /// fifth argument: every existing caller renames nothing.
+    pub(crate) fn renaming(mut self, r: Option<&'a Rename>) -> Ctx<'a> {
+        self.rename = r;
+        self
     }
 }
 
@@ -111,20 +200,8 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
             cx.store.insert(*id, w);
         }
     }
-    // The border label: an explicit leaf name wins; otherwise the widget's
-    // subject — the entity type for `table`/`records`, else the kind.
-    let label = match name {
-        Some(n) => n.clone(),
-        None => match widget.kind.as_str() {
-            "table" | "records" => widget
-                .config
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&widget.kind)
-                .to_string(),
-            other => other.to_string(),
-        },
-    };
+    let label = Rename::label_for(cx.rename, RenameTarget::Pane(*id))
+        .unwrap_or_else(|| leaf_label(name.as_deref(), widget));
     // The trading mode of the widget's data drives its border tint: LIVE reads
     // red (money at risk), TESTING amber, paper/other plain.
     let dmode = cx
@@ -132,6 +209,14 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         .get(id)
         .map(|w| w.data_mode(snap))
         .unwrap_or(DataMode::Other);
+    // A widget may DECLARE its mode on the config's DETAIL tab. It can only ever
+    // make the frame louder, never calmer: the border is the signal that real
+    // money is at risk, and a label typed into a config must not be able to
+    // paint over what the broker state actually says.
+    let dmode = match declared_mode(widget) {
+        Some(d) if danger(d) > danger(dmode) => d,
+        _ => dmode,
+    };
     let dtag = match dmode {
         DataMode::Live => " · LIVE",
         DataMode::Testing => " · TEST",
@@ -175,10 +260,14 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
             },
         ),
     };
+    // The frame's edges and its line weight are the operator's (theme.json).
+    // `Block::inner` accounts for `Borders::NONE`, so a borderless theme gives
+    // the widget the cells the frame would have taken rather than leaving a gap.
     let block = Block::default()
         .title(title)
         .title_style(title_style)
-        .borders(Borders::ALL)
+        .borders(theme.borders)
+        .border_type(theme.border_type)
         .border_style(border_style);
     let inner = block.inner(area);
     cx.hits.push(LeafHit {
@@ -323,12 +412,18 @@ fn render_tabbed(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
     let mut spans: Vec<Span> = Vec::new();
     for (i, child) in children.iter().enumerate() {
         let active = i == focused;
+        // A rename in progress replaces this tab's name, in place. The strip is
+        // where a tab's name lives, so it is where it is edited.
+        let editing = Rename::label_for(cx.rename, RenameTarget::Tab(i));
         spans.push(Span::styled(
-            format!(" {} ", tab_label(child, i)),
-            if active {
-                cx.theme.focus()
-            } else {
-                cx.theme.muted()
+            format!(
+                " {} ",
+                editing.clone().unwrap_or_else(|| tab_label(child, i))
+            ),
+            match (editing.is_some(), active) {
+                (true, _) => cx.theme.cursor(),
+                (false, true) => cx.theme.focus(),
+                (false, false) => cx.theme.muted(),
             },
         ));
         spans.push(Span::raw(" "));
@@ -351,16 +446,25 @@ fn render_splash(f: &mut Frame, area: Rect, theme: &Theme) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-pub(crate) fn tab_label(t: &Tile, idx: usize) -> String {
-    // Tab names render UPPERCASE (matching the grid's uppercase headers). The
-    // width measurement (tiling::render_leaf hit-testing) uses this same value,
-    // so the hitboxes stay aligned; `:tab <name>` still matches the raw name.
-    let base = match t {
+/// A tab's name as it is STORED and matched: the node's own name, or what it
+/// derives from.
+///
+/// Separate from [`tab_label`] because the strip shouts and the file does not.
+/// `:rename` seeds from this; seeding from the label instead retyped a tab
+/// called `monitor` as `MONITOR` and quietly persisted the new case.
+pub(crate) fn tab_name(t: &Tile, idx: usize) -> String {
+    match t {
         Tile::Split { name: Some(n), .. } | Tile::Leaf { name: Some(n), .. } => n.clone(),
         Tile::Leaf { widget, .. } => widget.kind.clone(),
         Tile::Split { .. } => format!("tab {}", idx + 1),
-    };
-    base.to_uppercase()
+    }
+}
+
+/// A tab's label as DRAWN: uppercase, matching the grid's uppercase headers.
+/// The width measurement (tiling::render_leaf hit-testing) uses this same value,
+/// so the hitboxes stay aligned; `:tab <name>` still matches the raw name.
+pub(crate) fn tab_label(t: &Tile, idx: usize) -> String {
+    tab_name(t, idx).to_uppercase()
 }
 
 #[cfg(test)]
@@ -451,5 +555,32 @@ mod tests {
     fn too_small_shows_marker() {
         let frame = draw(&Tile::leaf("bots"), 4, 2);
         assert!(frame.contains('▢'), "{frame}");
+    }
+
+    /// A widget's DECLARED mode may make the frame louder, never calmer. The
+    /// border is the signal that real money is at risk; a word typed into a
+    /// config must not be able to paint over what the broker state says.
+    #[test]
+    fn a_declared_mode_can_only_raise_the_alarm() {
+        // Louder: a widget marked LIVE over data the system calls testing.
+        assert!(danger(DataMode::Live) > danger(DataMode::Paper));
+        assert!(danger(DataMode::Paper) > danger(DataMode::Testing));
+        assert!(danger(DataMode::Testing) > danger(DataMode::Other));
+
+        let mut spec = crate::console::tile::WidgetSpec::new("bots");
+        for (word, want) in [
+            ("TRAIN", DataMode::Testing),
+            ("TEST", DataMode::Testing),
+            ("PAPER", DataMode::Paper),
+            ("LIVE", DataMode::Live),
+        ] {
+            spec.config
+                .insert("mode".into(), serde_json::Value::String(word.into()));
+            assert_eq!(declared_mode(&spec), Some(want), "{word}");
+        }
+        // A word that is not a mode declares nothing rather than guessing.
+        spec.config
+            .insert("mode".into(), serde_json::Value::String("SAFE".into()));
+        assert_eq!(declared_mode(&spec), None);
     }
 }

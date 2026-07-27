@@ -1,0 +1,1796 @@
+//! The **data-grid widget config** — the editor behind a grid's `edit` mode.
+//!
+//! Laid out per `docs/designs/data-grid-widget.png`: a mnemonic tab RAIL down
+//! the left, a data-source header across the top, the tab's body filling the
+//! rest, and a footer carrying the two ways out plus a status line.
+//!
+//! ```text
+//! ┌ bots · config ──────────────────────────────────────────┐
+//! │DETAIL   │ orders_by_desk                ▾  ⟳1s  SAVE  │
+//! │SOURCE   ├──────────────────────────────────────────────│
+//! │FILTERS  │ -- SAMPLE SQL SCRIPT                        ││
+//! │ALERTS   │ SELECT * FROM orders                        │█│
+//! │HELP     │                                             ││
+//! │         │                                             ││
+//! │         │                                             ││
+//! │         │ Enter pick source · ^E edit SQL in $EDITOR    │
+//! └─────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! The header carries all three, left to right: the data source, how often it
+//! is re-read, and SAVE — the order the operator works through them.
+//!
+//! The rail replaced a top tab strip because the labels carry MNEMONICS: `S`
+//! jumps to SOURCE the way `F` jumps to FILTERS, which a horizontal strip has
+//! nowhere to put. All four arrows also walk the rail — `↑`/`↓` along it as it
+//! is drawn, `←`/`→` as a horizontal spelling of the same step — so nothing has
+//! to be memorised. The arrows drive the rail and `j`/`k` drive the body, which
+//! is what keeps the menu and the tab's contents from fighting over one motion.
+//!
+//! **Open/close is derived, not stored.** The modal is shown exactly when the
+//! focused widget reports `edit` mode, so entering edit mode opens it and
+//! leaving closes it — there is no second piece of state that could disagree
+//! with the widget about whether it is being edited.
+//!
+//! | Tab | Shows |
+//! |---|---|
+//! | DETAIL | what this widget is called, and what it is for |
+//! | SOURCE | the named data source and the SQL that defines its rows |
+//! | FILTERS | the row query — `field op value`, one per line |
+//! | ALERTS | alert rules with severity, plus *Visual Actions* (highlights) |
+//! | HELP | the keys that work in here |
+
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+use serde_json::Value;
+
+use super::theme::Theme;
+use super::ui;
+
+/// Which tab of the config modal is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    /// What this widget is CALLED and what it is for — the operator's own
+    /// labelling, above the machinery.
+    Detail,
+    #[default]
+    Source,
+    Filters,
+    Alerts,
+    Help,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 5] = [
+        Tab::Detail,
+        Tab::Source,
+        Tab::Filters,
+        Tab::Alerts,
+        Tab::Help,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tab::Detail => "DETAIL",
+            Tab::Source => "SOURCE",
+            Tab::Filters => "FILTERS",
+            Tab::Alerts => "ALERTS",
+            Tab::Help => "HELP",
+        }
+    }
+
+    /// The rail's mnemonic — the key that jumps straight here.
+    pub fn key(self) -> char {
+        match self {
+            Tab::Detail => 'D',
+            Tab::Source => 'S',
+            Tab::Filters => 'F',
+            Tab::Alerts => 'A',
+            Tab::Help => 'H',
+        }
+    }
+
+    /// The tab a mnemonic selects, case-insensitively.
+    pub fn from_key(c: char) -> Option<Tab> {
+        Tab::ALL
+            .iter()
+            .copied()
+            .find(|t| t.key().eq_ignore_ascii_case(&c))
+    }
+
+    /// The mnemonic is the label's FIRST letter, so the rail can show the plain
+    /// word with that letter lit rather than spelling out a `S: ` prefix. Held
+    /// as an invariant by the test below, since a tab whose key were not its
+    /// initial would render a highlight that lies about which key to press.
+    pub fn splits_at_mnemonic(self) -> (&'static str, &'static str) {
+        self.as_str().split_at(1)
+    }
+
+    /// Cycle right (`dir = 1`) or left (`dir = -1`), wrapping — so the operator
+    /// can reach every tab without knowing how many there are.
+    pub fn cycle(self, dir: i32) -> Tab {
+        let i = Tab::ALL.iter().position(|t| *t == self).unwrap_or(0) as i32;
+        let n = Tab::ALL.len() as i32;
+        Tab::ALL[(i + dir).rem_euclid(n) as usize]
+    }
+}
+
+/// THE dropdown: shut, or open over a list of choices.
+///
+/// One component, used by every list the editor drops down — the data source on
+/// SOURCE and the mode on DETAIL. A second dropdown written for the second list
+/// is how the two end up scrolling differently.
+///
+/// Held by the app rather than here because it survives a redraw and a tab
+/// change — a dropdown that closed itself every frame would be unusable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Picker {
+    /// Whether the list is dropped down.
+    pub open: bool,
+    /// Highlighted row while open.
+    pub sel: usize,
+    /// First visible row, so a long list scrolls under the highlight.
+    pub top: usize,
+    /// What can be chosen. Gathered by the app from what the server declares.
+    pub options: Vec<String>,
+    /// Which setting these choices are for, so the app knows where to write the
+    /// one that is picked. The list alone cannot say: two settings can offer
+    /// the same words.
+    pub what: Pick,
+}
+
+/// What an open dropdown is choosing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pick {
+    #[default]
+    Source,
+    Mode,
+}
+
+/// The footer's height — the status line, one row. The buttons used to stack
+/// here; they now sit in the header beside the control they act on.
+const FOOTER_H: u16 = 1;
+
+/// Most rows the dropped list shows before it scrolls.
+pub const PICKER_ROWS: usize = 8;
+
+impl Picker {
+    /// Open onto the current value, so the list starts where the operator is
+    /// rather than at the top of an arbitrary list.
+    pub fn open_on(&mut self, current: &str) {
+        self.open = true;
+        self.sel = self.options.iter().position(|o| o == current).unwrap_or(0);
+        self.scroll_into_view();
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Move the highlight, wrapping.
+    pub fn step(&mut self, delta: isize) {
+        let n = self.options.len();
+        if n == 0 {
+            return;
+        }
+        self.sel = (self.sel as isize + delta).rem_euclid(n as isize) as usize;
+        self.scroll_into_view();
+    }
+
+    /// The highlighted option, if there is one.
+    pub fn chosen(&self) -> Option<&str> {
+        self.options.get(self.sel).map(String::as_str)
+    }
+
+    fn scroll_into_view(&mut self) {
+        if self.sel < self.top {
+            self.top = self.sel;
+        } else if self.sel >= self.top + PICKER_ROWS {
+            self.top = self.sel + 1 - PICKER_ROWS;
+        }
+    }
+
+    /// How many rows the open list occupies.
+    pub fn rows(&self) -> usize {
+        self.options.len().min(PICKER_ROWS)
+    }
+}
+
+/// The modes a widget can be marked as belonging to, safest first.
+///
+/// Ordered deliberately: the list reads from the mode that risks nothing to the
+/// one that risks capital, so stepping DOWN it is always the direction that
+/// needs more thought. The frame's own danger ordering lives in
+/// [`super::render`], next to the border it tints.
+pub const MODES: [&str; 4] = ["TRAIN", "TEST", "PAPER", "LIVE"];
+
+/// The configured mode, if the operator set one. `None` means "whatever the
+/// system is actually doing" — the caller supplies that, because only it can
+/// see the broker state.
+///
+/// Takes the raw value for the same reason [`interval_of`] does.
+pub fn mode_of(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|s| MODES.contains(s))
+}
+
+/// The `mode` value out of a config object.
+pub fn mode_in(config: &Value) -> Option<&str> {
+    mode_of(config.get("mode").and_then(Value::as_str))
+}
+
+/// How wide the rail's LABEL column is — the longest label, flush left against
+/// the modal's edge, plus one trailing space before the divider.
+pub fn rail_width() -> u16 {
+    Tab::ALL
+        .iter()
+        .map(|t| t.as_str().chars().count() as u16)
+        .max()
+        .unwrap_or(8)
+        + 1
+}
+
+/// The rail's total footprint: its labels plus the divider column.
+fn rail_span() -> u16 {
+    rail_width() + 1
+}
+
+/// Render the modal centred over `area`, from the widget's config JSON.
+///
+/// `config` is the same shape the widget persists (`hidden`, `columns`,
+/// `filters`, `highlights`, `alerts`, `script`, `type`), so the modal always
+/// shows what would actually be saved — it cannot drift from the widget's real
+/// state because it has no copy of its own.
+/// Where a tab label sits on screen: `(x0, x1, y, tab)`, absolute columns/rows,
+/// so a click can be matched against it.
+pub type TabHit = (u16, u16, u16, Tab);
+
+/// A header action, as a click target. Only SAVE is drawn: `Esc` closes the
+/// editor from any key layout and is spelled out on the HELP tab, so a button
+/// for it spent a row of the menu restating a key everyone already presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Btn {
+    Save,
+    /// The refresh-interval field. Clicking it steps to the next interval, the
+    /// same step `+` takes — a spinner, which is how a terminal spells a number
+    /// field that has no room for a text cursor.
+    Interval,
+}
+
+/// How often a source is re-read, when nothing says otherwise.
+pub const INTERVAL_DEFAULT: &str = "1s";
+
+/// The intervals the field steps through.
+///
+/// A ladder rather than free text: every value here is one a poller can actually
+/// honour, and a typed `0.001s` would be a way to ask the console to hammer the
+/// server. The rungs are the ones monitoring tools converged on.
+pub const INTERVALS: [&str; 9] = ["1s", "2s", "5s", "10s", "30s", "1m", "5m", "15m", "1h"];
+
+/// The configured interval, or [`INTERVAL_DEFAULT`]. An unrecognised value is
+/// shown as-is (it is the operator's file, not ours to overwrite) but steps back
+/// onto the ladder.
+///
+/// Takes the RAW value rather than the config, so a caller holding the widget's
+/// own `BTreeMap` can ask without building a `serde_json::Value` first — this
+/// runs on every poll tick, and cloning a config map to read one string is the
+/// kind of allocation that never shows up in a profile but is always there.
+pub fn interval_of(raw: Option<&str>) -> &str {
+    raw.filter(|s| !s.trim().is_empty())
+        .unwrap_or(INTERVAL_DEFAULT)
+}
+
+/// The `refresh` value out of a config object.
+pub fn interval_in(config: &Value) -> &str {
+    interval_of(config.get("refresh").and_then(Value::as_str))
+}
+
+/// The next interval up (`delta = 1`) or down, clamped at the ends — a spinner
+/// that wrapped from `1h` back to `1s` would turn one keypress too many into the
+/// fastest possible poll.
+pub fn step_interval(current: &str, delta: i32) -> &'static str {
+    let i = INTERVALS.iter().position(|s| *s == current).unwrap_or(0) as i32;
+    let last = INTERVALS.len() as i32 - 1;
+    INTERVALS[(i + delta).clamp(0, last) as usize]
+}
+
+/// An interval as a [`Duration`](std::time::Duration): `30s`, `5m`, `1h`.
+///
+/// Unparseable → `None`, so a caller decides what to do about it rather than
+/// silently getting a poll rate nobody asked for.
+pub fn interval_secs(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (digits, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = digits.parse().ok()?;
+    match unit {
+        "s" => Some(n),
+        "m" => Some(n * 60),
+        "h" => Some(n * 3600),
+        _ => None,
+    }
+}
+
+/// How wide the interval field draws: ` ⟳` + the value + a trailing space.
+fn interval_w(value: &str) -> u16 {
+    value.chars().count() as u16 + 3
+}
+
+/// Where a button sits: `(x0, x1, y, which)`.
+pub type BtnHit = (u16, u16, u16, Btn);
+
+/// Everything on this frame a click can land on. Returned together because both
+/// maps are properties of the frame just drawn — a copy kept anywhere else goes
+/// stale the moment the terminal is resized.
+#[derive(Debug, Default)]
+pub struct Hits {
+    pub tabs: Vec<TabHit>,
+    pub buttons: Vec<BtnHit>,
+    /// The body's scroll offset as DRAWN — clamped to the content. The caller
+    /// stores this back, so an offset into a list that has since shrunk snaps to
+    /// the end instead of showing an empty box.
+    pub body_top: usize,
+}
+
+/// The header's buttons, left to right along the right edge. ONE definition,
+/// used by the renderer and by the hit map, so the two cannot disagree about
+/// where SAVE is. Labels carry their own padding — the button's width IS its
+/// label, which is what keeps the strip's arithmetic to one `chars().count()`.
+pub const BUTTONS: [(&str, Btn); 1] = [(" SAVE ", Btn::Save)];
+
+/// How many columns the header's button strip needs.
+fn buttons_w() -> u16 {
+    BUTTONS
+        .iter()
+        .map(|(l, _)| l.chars().count() as u16)
+        .sum::<u16>()
+}
+
+/// Draw the modal and return the on-screen position of each tab, so clicks can
+/// be routed to them. Returned rather than stored because the position is a
+/// property of the frame just drawn — keeping a copy elsewhere would let it go
+/// stale the moment the terminal is resized.
+/// The size the floated form wants. `ui::centered` clamps it inside the
+/// terminal, so a small screen cannot push it off-screen.
+pub const FLOAT_W: u16 = 64;
+pub const FLOAT_H: u16 = 18;
+
+/// A pane smaller than this cannot host the editor legibly, so an inline edit
+/// floats instead — better to cover the layout than to draw a form nobody can
+/// read.
+pub const MIN_INLINE_W: u16 = 34;
+pub const MIN_INLINE_H: u16 = 10;
+
+/// Where the editor is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Host {
+    /// Over the widget's own pane — the default, so configuration sits where
+    /// the thing being configured is.
+    #[default]
+    Inline,
+    /// Floating and centred, for when the operator wants room.
+    Float,
+}
+
+/// The rect the editor should occupy: the pane itself, or a centred float when
+/// asked for — or when the pane is too small to host a legible form.
+pub fn host_rect(
+    host: Host,
+    screen: ratatui::layout::Rect,
+    pane: ratatui::layout::Rect,
+) -> ratatui::layout::Rect {
+    let too_small = pane.width < MIN_INLINE_W || pane.height < MIN_INLINE_H;
+    if host == Host::Float || too_small {
+        ui::centered(screen, FLOAT_W, FLOAT_H)
+    } else {
+        pane
+    }
+}
+
+/// What the editor is editing, this frame.
+///
+/// One parameter instead of four: the pieces arrive together (they all describe
+/// the same widget) and travel together, so a caller cannot pass the config of
+/// one widget beside the name of another.
+pub struct View<'a> {
+    /// What the widget is — its type, in the frame's title.
+    pub title: &'a str,
+    /// The config as the widget would persist it.
+    pub config: &'a Value,
+    /// The data-source dropdown's state.
+    pub picker: &'a Picker,
+    /// The DETAIL tab's fields.
+    pub detail: &'a Detail<'a>,
+    /// First visible line of the tab's body — the scroll offset.
+    pub scroll: usize,
+    /// Where the grid's edit cursor is, so the row `j`/`k` moved to and `d`
+    /// would delete is VISIBLY the selected one.
+    pub selection: Option<(super::grid::EditSection, usize)>,
+}
+
+/// Draw the editor into `rect` and return the on-screen position of each tab,
+/// so clicks can be routed to them. Returned rather than stored because the
+/// position is a property of the frame just drawn — a kept copy would go stale
+/// the moment the terminal is resized.
+///
+/// ONE editor, two hosts: the caller decides whether `rect` is the widget's own
+/// pane or a centred float, and everything below this line is identical either
+/// way — so the two placements cannot drift into two different forms.
+pub fn render(
+    f: &mut Frame,
+    theme: &Theme,
+    tab: Tab,
+    v: &View,
+    rect: ratatui::layout::Rect,
+) -> Hits {
+    let View {
+        title,
+        config,
+        picker,
+        detail,
+        ..
+    } = v;
+    let inner = ui::modal_frame(f, theme, rect, &format!("{title} · config"));
+    // Rail, header, body and footer each need a row or a column; below this
+    // there is nowhere to put them and a partial draw would be misleading.
+    // Header, rule, one body row, and the status line.
+    if inner.height < FOOTER_H + 3 || inner.width < rail_span() + 8 {
+        return Hits::default();
+    }
+
+    let rail_w = rail_width();
+    let footer_top = inner.y + inner.height - FOOTER_H;
+    let tabs = render_rail(f, theme, tab, inner, rail_w, footer_top);
+
+    // Everything right of the rail: a header row, the body, and the footer.
+    let right = Rect::new(
+        inner.x + rail_span(),
+        inner.y,
+        inner.width - rail_span(),
+        inner.height,
+    );
+    let header = Rect::new(right.x, right.y, right.width, 1);
+    // A rule under the header: the source control and the tab body are two
+    // different things, and without it the first line of a query reads as part
+    // of the dropdown.
+    let rule_y = right.y + 1;
+    // The buttons stack in the rail column, so the footer is two rows tall.
+    let footer_y = inner.y + inner.height - FOOTER_H;
+    let body = Rect::new(
+        right.x,
+        rule_y + 1,
+        right.width,
+        footer_y.saturating_sub(rule_y + 1),
+    );
+
+    let (field, buttons) = render_header(f, theme, tab, config, picker, header);
+    if rule_y < footer_y {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(right.width as usize),
+                theme.border(false),
+            ))),
+            Rect::new(right.x, rule_y, right.width, 1),
+        );
+        // Where the rule meets the rail's divider, so the two read as one frame
+        // rather than two lines that happen to touch.
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled("├", theme.border(false)))),
+            Rect::new(inner.x + rail_width(), rule_y, 1, 1),
+        );
+    }
+    // Every body scrolls the same way, and reports back the offset it actually
+    // used so the caller's stored one cannot outlive the content it pointed at.
+    let mut mode_row = None;
+    let body_top = match tab {
+        Tab::Detail => {
+            mode_row = render_detail(f, theme, config, detail, body, v.scroll);
+            v.scroll
+        }
+        Tab::Source => render_editor(f, theme, config, body, v.scroll),
+        Tab::Filters => render_lines(
+            f,
+            theme,
+            body,
+            mark_selected(
+                theme,
+                rule_lines(theme, config, "filters", filter_line),
+                super::grid::EditSection::Filter,
+                v.selection,
+            ),
+            v.scroll,
+        ),
+        Tab::Alerts => render_lines(
+            f,
+            theme,
+            body,
+            alert_lines(theme, config, v.selection),
+            v.scroll,
+        ),
+        Tab::Help => render_lines(f, theme, body, help_lines(theme), v.scroll),
+    };
+    render_footer(
+        f,
+        theme,
+        tab,
+        Rect::new(inner.x, footer_y, inner.width, FOOTER_H),
+        rail_w,
+    );
+    // The dropped list goes LAST so it lies over the tab body — a list drawn
+    // under the content it overlaps is just corruption. It anchors under
+    // whichever control opened it: the source header, or the MODE row.
+    if picker.open && tab == Tab::Detail {
+        if let Some(row) = mode_row {
+            render_picker_list(f, theme, picker, row, footer_y);
+        }
+    }
+    if picker.open && tab == Tab::Source {
+        // Full body width, not the field's: a narrower list leaves the rule and
+        // the query text showing beside it, which reads as corruption rather
+        // than as a menu floating over content.
+        let over = Rect::new(right.x, field.y, right.width, 1);
+        render_picker_list(f, theme, picker, over, footer_y);
+    }
+    Hits {
+        tabs,
+        buttons,
+        body_top,
+    }
+}
+
+/// The open dropdown: the choices, over the body, anchored under the field.
+fn render_picker_list(f: &mut Frame, theme: &Theme, picker: &Picker, field: Rect, footer_y: u16) {
+    let rows = picker
+        .rows()
+        .min(footer_y.saturating_sub(field.y + 1) as usize);
+    if rows == 0 || picker.options.is_empty() {
+        return;
+    }
+    let area = Rect::new(field.x, field.y + 1, field.width, rows as u16);
+    f.render_widget(ratatui::widgets::Clear, area);
+    let scroll = picker.options.len() > rows;
+    let text_w = area.width.saturating_sub(if scroll { 3 } else { 2 }) as usize;
+
+    for (row, idx) in (picker.top..picker.options.len()).take(rows).enumerate() {
+        let name = &picker.options[idx];
+        let on = idx == picker.sel;
+        let base = if on {
+            theme.cursor()
+        } else {
+            Style::default().bg(theme.panel).fg(theme.text)
+        };
+        let shown: String = name.chars().take(text_w).collect();
+        let pad = text_w.saturating_sub(shown.chars().count());
+        let mut spans = vec![
+            // A tick on the highlighted row: the list is a CHOICE, and the
+            // highlight alone reads as a cursor rather than a selection.
+            Span::styled(if on { " ▸" } else { "  " }, base),
+            Span::styled(shown, base),
+            Span::styled(" ".repeat(pad), base),
+        ];
+        if scroll {
+            let thumb = (row * picker.options.len()) / rows;
+            let here = thumb >= picker.top && thumb < picker.top + rows;
+            spans.push(Span::styled(
+                if here { "▐" } else { "│" },
+                base.fg(theme.accent),
+            ));
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(area.x, area.y + row as u16, area.width, 1),
+        );
+    }
+}
+
+/// The tab rail down the left edge. Each label is its own clickable row, which
+/// is what makes the rail worth having over a strip: the hit box is a whole row
+/// rather than a few characters.
+fn render_rail(
+    f: &mut Frame,
+    theme: &Theme,
+    tab: Tab,
+    inner: Rect,
+    rail_w: u16,
+    footer_top: u16,
+) -> Vec<TabHit> {
+    let mut hits = Vec::new();
+    for (i, t) in Tab::ALL.iter().enumerate() {
+        let y = inner.y + i as u16;
+        if y >= footer_top {
+            break; // never draw over the stacked buttons
+        }
+        let active = *t == tab;
+        // The label is the plain word with its FIRST LETTER lit — the key that
+        // jumps here. A `S: ` prefix said the same thing in three more columns
+        // and read like a list index rather than a shortcut.
+        let (key, rest) = t.splits_at_mnemonic();
+        let pad = (rail_w as usize).saturating_sub(t.as_str().chars().count());
+        let (key_style, rest_style) = if active {
+            (theme.cursor(), theme.cursor())
+        } else {
+            (theme.focus(), theme.muted())
+        };
+        // Flush against the modal's left edge — a leading pad column would push
+        // every label off the frame it belongs to.
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(key, key_style),
+                Span::styled(rest, rest_style),
+                Span::styled(
+                    " ".repeat(pad),
+                    if active {
+                        theme.cursor()
+                    } else {
+                        theme.muted()
+                    },
+                ),
+            ])),
+            Rect::new(inner.x, y, rail_w, 1),
+        );
+        hits.push((inner.x, inner.x + rail_w - 1, y, *t));
+    }
+    // The divider: the rail is a menu beside the content, and without a rule
+    // between them a long label and a body line read as one sentence.
+    let x = inner.x + rail_w;
+    // Full height, past the last label and down beside the status row, so the
+    // column reads as one from top to bottom instead of stopping short.
+    for y in inner.y..inner.y + inner.height {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled("│", theme.border(false)))),
+            Rect::new(x, y, 1, 1),
+        );
+    }
+    hits
+}
+
+/// The header: the source dropdown, the refresh interval, and SAVE — left to
+/// right, in the order the operator works through them.
+///
+/// SAVE sits here, on the row with the controls it commits, rather than in the
+/// rail's footer — per `docs/designs/data-grid-widget.png`; down in the rail it
+/// read as a fifth tab.
+///
+/// Returns the field the dropdown occupies (the open list anchors under it) and
+/// where the clickable things landed.
+fn render_header(
+    f: &mut Frame,
+    theme: &Theme,
+    tab: Tab,
+    config: &Value,
+    picker: &Picker,
+    area: Rect,
+) -> (Rect, Vec<BtnHit>) {
+    let name = config
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        // What the field says when nothing is chosen is an INSTRUCTION, not a
+        // description: an empty control should say what to do with it.
+        .unwrap_or("select data source");
+    let every = interval_in(config);
+
+    // The right-hand controls take their width; the field takes what is left. On
+    // a header too narrow to hold them, the FIELD wins — a header showing only
+    // buttons would hide the one thing this row exists to display, and each of
+    // them has a key that still works.
+    let right_w = interval_w(every) + buttons_w();
+    let strip = if area.width > right_w + 8 { right_w } else { 0 };
+    let field = Rect::new(area.x, area.y, area.width - strip, 1);
+    // The DROPDOWN belongs to the SOURCE tab — it is that tab's control, and
+    // `Enter` only opens it there. Drawn on every tab it was a dead field: a
+    // caret that did nothing, over the words "select data source" on a tab with
+    // no data source to select.
+    //
+    // The source NAME is still useful everywhere (which feed am I filtering?),
+    // so the other tabs keep it as a plain label. Unset means nothing is drawn
+    // rather than an instruction that cannot be followed from here.
+    if tab == Tab::Source {
+        // Open only when it is THIS control's list. One picker serves both the
+        // source and the mode, so asking it merely whether it is open made the
+        // caret flip up whenever the MODE list dropped down — a control claiming
+        // to be expanded while a different one was.
+        render_dropdown(
+            f,
+            theme,
+            field,
+            name,
+            picker.open && picker.what == Pick::Source,
+        );
+    } else if let Some(set) = config
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let shown: String = set
+            .chars()
+            .take(field.width.saturating_sub(2) as usize)
+            .collect();
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(format!(" {shown}"), theme.muted()))),
+            field,
+        );
+    }
+
+    let mut hits = Vec::new();
+    let mut x = area.x + field.width;
+    if strip > 0 {
+        // The interval, between the source and SAVE: how often the rows this
+        // source returns are re-read. A field rather than a label — clicking it
+        // steps it, the way `+`/`-` do.
+        let w = interval_w(every);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" ⟳", theme.muted().bg(theme.panel)),
+                Span::styled(
+                    format!("{every} "),
+                    theme.selected().add_modifier(Modifier::BOLD),
+                ),
+            ])),
+            Rect::new(x, area.y, w, 1),
+        );
+        hits.push((x, x + w - 1, area.y, Btn::Interval));
+        x += w;
+    }
+    for (label, which) in BUTTONS {
+        if strip == 0 {
+            break;
+        }
+        let w = label.chars().count() as u16;
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                label,
+                theme.focus().bg(theme.border).add_modifier(Modifier::BOLD),
+            ))),
+            Rect::new(x, area.y, w, 1),
+        );
+        hits.push((x, x + w - 1, area.y, which));
+        x += w;
+    }
+    (field, hits)
+}
+
+/// The data-source dropdown, closed.
+///
+/// A terminal row cannot hold a box, so a field has to read as a field by
+/// CONTRAST and by its affordance: a lifted background for the whole control, a
+/// `▾` pinned to the right edge, and the value not free-floating text. The
+/// `◂ value ▸` cycler this replaced offered no way to see what the other choices
+/// were, which is the one thing a source picker has to do.
+fn render_dropdown(f: &mut Frame, theme: &Theme, area: Rect, value: &str, open: bool) {
+    if area.width < 4 {
+        return;
+    }
+    // The caret points the way the list will go — the standard signal that a
+    // control is currently expanded.
+    let caret = if open { "▴ " } else { "▾ " };
+    let field = if open {
+        theme.cursor()
+    } else {
+        theme.selected()
+    };
+    let room = area.width as usize - 3; // a leading pad, then " ▾"
+    let shown: String = if value.chars().count() > room {
+        value
+            .chars()
+            .take(room.saturating_sub(1))
+            .chain(['…'])
+            .collect()
+    } else {
+        value.to_string()
+    };
+    let pad = room.saturating_sub(shown.chars().count());
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ", field),
+            Span::styled(shown, field.add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(pad), field),
+            Span::styled(caret, theme.focus().bg(theme.border)),
+        ])),
+        area,
+    );
+}
+
+/// A field on the DETAIL tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Field {
+    /// What the widget is CALLED — the pane's border label and the name
+    /// `:tab`/`:rename` know it by. Held on the tile, not in the widget's
+    /// config, which is why the editor is handed it separately.
+    #[default]
+    Name,
+    /// Which world this widget belongs to — TRAIN / TEST / PAPER / LIVE. A
+    /// dropdown, not free text: the four are the only answers, and a typo in a
+    /// field that names the money path is not something to leave possible.
+    Mode,
+    /// What the widget is FOR, in the operator's own words.
+    Description,
+}
+
+impl Field {
+    pub const ALL: [Field; 3] = [Field::Name, Field::Mode, Field::Description];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Name => "NAME",
+            Field::Mode => "MODE",
+            Field::Description => "DESCRIPTION",
+        }
+    }
+
+    /// Step the cursor between fields, clamped — a list of two that wrapped
+    /// would make `j` and `k` do the same thing.
+    pub fn step(self, delta: i32) -> Field {
+        let i = Field::ALL.iter().position(|f| *f == self).unwrap_or(0) as i32;
+        let last = Field::ALL.len() as i32 - 1;
+        Field::ALL[(i + delta).clamp(0, last) as usize]
+    }
+}
+
+/// What the DETAIL tab draws: the current name, which field the cursor is on,
+/// and the text being typed if one is open.
+///
+/// The name comes in from outside because it lives on the TILE — the same value
+/// the pane's border shows and `:rename` writes. Reading it out of the widget's
+/// config instead would create a second name that could disagree with the one on
+/// screen.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Detail<'a> {
+    pub name: &'a str,
+    /// The mode to SHOW: what the operator set, or — when they have set nothing
+    /// — what the system is actually doing. Supplied from outside because only
+    /// the app can see the broker state, and a field that read "TEST" over live
+    /// data would be the most dangerous kind of wrong.
+    pub mode: &'a str,
+    pub focus: Field,
+    /// The field being typed into, and the text so far.
+    pub editing: Option<(Field, &'a str)>,
+    /// Whether the MODE list is dropped down.
+    pub mode_open: bool,
+}
+
+/// DETAIL: what this widget is called, and what it is for.
+///
+/// Two fields, drawn as fields — a lifted background the width of the box —
+/// because a terminal cannot draw an input's outline without spending rows on
+/// it. The one under the cursor is toned, and the one being typed into carries
+/// the same block cursor the `:` line uses, so an edit reads as an edit
+/// wherever it appears.
+fn render_detail(
+    f: &mut Frame,
+    theme: &Theme,
+    config: &Value,
+    d: &Detail,
+    area: Rect,
+    top: usize,
+) -> Option<Rect> {
+    if area.height == 0 || area.width < 4 {
+        return None;
+    }
+    let described = config
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let value_of = |which: Field| -> String {
+        match d.editing {
+            Some((f, buf)) if f == which => format!("{buf}\u{2588}"),
+            _ => match which {
+                Field::Name => d.name.to_string(),
+                Field::Mode => d.mode.to_string(),
+                Field::Description => described.to_string(),
+            },
+        }
+    };
+    let style_of = |which: Field| {
+        if d.editing.map(|(f, _)| f) == Some(which) || d.focus == which {
+            theme.cursor()
+        } else {
+            theme.selected()
+        }
+    };
+
+    let w = area.width as usize;
+    let mut y = area.y;
+    let label = |f: &mut Frame, y: u16, which: Field| {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {}", which.label()),
+                theme.muted(),
+            ))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+    };
+
+    // NAME — one line, because a name is one line.
+    label(f, y, Field::Name);
+    y += 1;
+    if y < area.y + area.height {
+        let v = value_of(Field::Name);
+        let shown: String = v.chars().take(w.saturating_sub(2)).collect();
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {shown:<pad$}", pad = w.saturating_sub(1)),
+                style_of(Field::Name),
+            ))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+    }
+    y += 2;
+    if y >= area.y + area.height {
+        return None;
+    }
+
+    // MODE — a dropdown, drawn like the source control at the top: the value,
+    // and a caret saying it opens. LIVE is toned as danger wherever it appears;
+    // the mode that spends real money should never look like the others.
+    label(f, y, Field::Mode);
+    y += 1;
+    let mut mode_field = None;
+    if y < area.y + area.height {
+        let v = value_of(Field::Mode);
+        let base = style_of(Field::Mode);
+        let style = if v.starts_with("LIVE") {
+            base.fg(theme.danger).add_modifier(Modifier::BOLD)
+        } else {
+            base
+        };
+        let room = w.saturating_sub(3);
+        let shown: String = v.chars().take(room).collect();
+        let pad = room.saturating_sub(shown.chars().count());
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" ", style),
+                Span::styled(shown, style),
+                Span::styled(" ".repeat(pad), style),
+                Span::styled(
+                    if d.mode_open { "▴ " } else { "▾ " },
+                    theme.focus().bg(theme.border),
+                ),
+            ])),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        mode_field = Some(Rect::new(area.x, y, area.width, 1));
+    }
+    y += 2;
+    if y >= area.y + area.height {
+        return mode_field;
+    }
+
+    // DESCRIPTION — the rest of the box, wrapped. Prose, so it takes the room
+    // that is left rather than a fixed number of rows.
+    label(f, y, Field::Description);
+    y += 1;
+    let rows = (area.y + area.height).saturating_sub(y);
+    if rows == 0 {
+        return mode_field;
+    }
+    let text = value_of(Field::Description);
+    // Indented one column, like the name field above it, so the two read as one
+    // form rather than as a field and a paragraph that happen to be adjacent.
+    let body = Rect::new(area.x + 1, y, area.width.saturating_sub(1), rows);
+    // Wrapped HERE rather than by the paragraph, so a description longer than
+    // the box gets the same scrollbar every other body has — text that runs off
+    // the bottom with nothing to say so is the whole bug.
+    let style = style_of(Field::Description);
+    let wrapped: Vec<Line<'static>> = wrap(&text, body.width.saturating_sub(1) as usize)
+        .into_iter()
+        .map(|l| Line::from(Span::styled(l, style)))
+        .collect();
+    render_scrolled(f, theme, body, wrapped, top);
+    mode_field
+}
+
+/// The SOURCE body: the SQL that defines the grid's rows, with a scrollbar when
+/// there is more of it than fits.
+///
+/// The text is shown, not edited in place. Real editing goes to the operator's
+/// own `$EDITOR` (`^E`) — the mechanism `git commit` and `k9s` use, and the only
+/// honest way to offer "nvim, vim, vi" without embedding a terminal emulator
+/// inside a terminal emulator.
+fn render_editor(f: &mut Frame, theme: &Theme, config: &Value, area: Rect, top: usize) -> usize {
+    if area.height == 0 || area.width < 2 {
+        return 0;
+    }
+    let sql = config.get("sql").and_then(Value::as_str).unwrap_or("");
+    // No query, nothing drawn. The footer says how to write one; a placeholder
+    // in the editor area would be the one line of text that is not the query.
+    if sql.is_empty() {
+        return 0;
+    }
+    let lines: Vec<Line<'static>> = sql
+        .lines()
+        .map(|line| {
+            // A SQL comment is the file's own commentary; dimming it is the one
+            // bit of highlighting worth the complexity here.
+            let style = if line.trim_start().starts_with("--") {
+                theme.muted()
+            } else {
+                theme.panel()
+            };
+            Line::from(Span::styled(format!(" {line}"), style))
+        })
+        .collect();
+    render_scrolled(f, theme, area, lines, top)
+}
+
+/// A one-column scrollbar: a dim track with a bright thumb over the visible
+/// slice, sized in proportion to how much of the text is on screen.
+fn render_track(f: &mut Frame, theme: &Theme, area: Rect, total: usize, rows: usize, top: usize) {
+    let size = ((rows * rows) / total.max(1)).max(1);
+    let span = rows.saturating_sub(size);
+    let start = if total > rows {
+        (top * span) / (total - rows)
+    } else {
+        0
+    }
+    .min(span);
+    for row in 0..rows.min(area.height as usize) {
+        let on = row >= start && row < start + size;
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                if on { "█" } else { "│" },
+                if on { theme.focus() } else { theme.muted() },
+            ))),
+            Rect::new(area.x, area.y + row as u16, 1, 1),
+        );
+    }
+}
+
+/// Draw a tab body that is a list of lines, clipped to the room available.
+fn render_lines(
+    f: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    top: usize,
+) -> usize {
+    render_scrolled(f, theme, area, lines, top)
+}
+
+/// Draw `lines` into `area`, windowed at `top`, with a scrollbar down the right
+/// edge whenever there is more of them than fits.
+///
+/// ONE definition, used by every tab body. A box that clips without saying so
+/// reads as content that simply ends — which is exactly the bug this exists to
+/// prevent — and a scrollbar written per body is how two of them end up
+/// disagreeing about where the thumb goes.
+///
+/// Returns the top it actually used, clamped to the content: a caller's stored
+/// offset must not survive the list it pointed into getting shorter.
+fn render_scrolled(
+    f: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    top: usize,
+) -> usize {
+    if area.height == 0 || area.width == 0 {
+        return 0;
+    }
+    let rows = area.height as usize;
+    let total = lines.len();
+    let scrolls = total > rows;
+    let top = top.min(total.saturating_sub(rows));
+    // The track takes the last column, so the text gets one less. Reserved only
+    // when it is drawn — an unscrollable body should use its whole width.
+    let text_w = area.width.saturating_sub(u16::from(scrolls));
+    let shown: Vec<Line<'static>> = lines.into_iter().skip(top).take(rows).collect();
+    f.render_widget(
+        Paragraph::new(shown),
+        Rect::new(area.x, area.y, text_w, area.height),
+    );
+    if scrolls {
+        render_track(
+            f,
+            theme,
+            Rect::new(area.x + text_w, area.y, 1, area.height),
+            total,
+            rows,
+            top,
+        );
+    }
+    top
+}
+
+/// Break `text` into lines that fit `w` columns, on word boundaries, keeping any
+/// newlines the operator typed.
+///
+/// Wrapping is done HERE rather than by `Paragraph::wrap` because a scrollbar
+/// needs to know how many lines the text became — a widget that wraps
+/// internally can say how tall it is only after it has drawn.
+fn wrap(text: &str, w: usize) -> Vec<String> {
+    if w == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let need = if line.is_empty() {
+                word.chars().count()
+            } else {
+                line.chars().count() + 1 + word.chars().count()
+            };
+            if need > w && !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            // A word longer than the box is broken rather than left to overflow.
+            if word.chars().count() > w {
+                for c in word.chars() {
+                    if line.chars().count() == w {
+                        out.push(std::mem::take(&mut line));
+                    }
+                    line.push(c);
+                }
+            } else {
+                line.push_str(word);
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// The footer: one status line saying what this tab is for.
+///
+/// The buttons that used to stack in the rail column here moved up to the
+/// header, beside the control they commit — so this row is now what its name
+/// says and nothing else.
+fn render_footer(f: &mut Frame, theme: &Theme, tab: Tab, area: Rect, rail_w: u16) {
+    let status = match tab {
+        Tab::Detail => "j k pick a field · Enter edit · PgUp/PgDn scroll",
+        Tab::Source => "Enter pick source · +/- interval · ^E edit SQL · E detach",
+        Tab::Filters => "f add a filter · d delete · every filter must pass",
+        Tab::Alerts => "a add an alert · d delete · h highlight rule",
+        // Nothing: the rail already lights each tab's letter, and the body of
+        // this tab is the key list. Repeating it in the footer said the same
+        // thing a third time.
+        Tab::Help => "",
+    };
+    // The status sits right of the rail's divider, clear of it.
+    if !status.is_empty() && area.width > rail_w + 2 {
+        // Marked when cut: a status that stops mid-word reads as a rendering
+        // fault rather than as a hint that ran out of room.
+        let room = (area.width - rail_w - 2) as usize;
+        let shown: String = if status.chars().count() > room {
+            status
+                .chars()
+                .take(room.saturating_sub(1))
+                .chain(['…'])
+                .collect()
+        } else {
+            status.to_string()
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(format!(" {shown}"), theme.muted()))),
+            Rect::new(area.x + rail_w + 1, area.y, area.width - rail_w - 1, 1),
+        );
+    }
+}
+
+/// HELP: the keys that work in here. A tab rather than a legend crammed into the
+/// footer, because there are more of them than a footer can hold.
+fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
+    [
+        ("D S F A H", "jump straight to a tab"),
+        ("↑ ↓ ← →", "move along the rail"),
+        ("j k", "move the cursor in the body"),
+        ("Enter", "open the data-source list"),
+        ("+ -", "how often the source is re-read"),
+        ("PgUp PgDn", "scroll this box (also ^u / ^d)"),
+        ("^E", "open the source SQL in $EDITOR"),
+        ("E", "detach the editor into a float, and back"),
+        ("s", "save"),
+        ("Esc", "close without saving"),
+    ]
+    .iter()
+    .map(|(k, h)| {
+        Line::from(vec![
+            Span::styled(format!(" {k:<9}"), theme.focus()),
+            Span::styled((*h).to_string(), theme.muted()),
+        ])
+    })
+    .collect()
+}
+
+/// Mark the row the edit cursor is on, in a list of `section` rows.
+///
+/// ONE definition, used by every list the editor draws. `j`/`k` moved the
+/// cursor and `d` deleted whatever it was on, but nothing was drawn for it —
+/// the operator was deleting a rule they could not see selected.
+fn mark_selected(
+    theme: &Theme,
+    mut lines: Vec<Line<'static>>,
+    section: super::grid::EditSection,
+    selection: Option<(super::grid::EditSection, usize)>,
+) -> Vec<Line<'static>> {
+    if let Some((sel_section, i)) = selection {
+        if sel_section == section {
+            if let Some(line) = lines.get_mut(i) {
+                // A leading marker AND the cursor tone: the tone alone is easy
+                // to miss on a themed terminal, and the marker alone reads as
+                // decoration.
+                let mut spans = vec![Span::styled("▸", theme.cursor())];
+                spans.extend(
+                    line.spans
+                        .iter()
+                        .cloned()
+                        .map(|sp| Span::styled(sp.content, sp.style.patch(theme.cursor()))),
+                );
+                *line = Line::from(spans);
+            }
+        }
+    }
+    lines
+}
+
+/// FILTERS: the row query, one `field op value` per line.
+fn rule_lines(
+    theme: &Theme,
+    config: &Value,
+    key: &str,
+    fmt: fn(&Theme, &Value) -> Line<'static>,
+) -> Vec<Line<'static>> {
+    // Configured rules and nothing else. An empty box says "nothing here" more
+    // plainly than a line of prose saying so, and the footer already carries the
+    // key that adds one.
+    config
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|rs| rs.iter().map(|r| fmt(theme, r)).collect())
+        .unwrap_or_default()
+}
+
+/// One filter as the mock's rule row: `field │ op │ value   ×`.
+fn filter_line(theme: &Theme, r: &Value) -> Line<'static> {
+    ui::rule_row(
+        theme,
+        &[
+            r.get("col").and_then(Value::as_str).unwrap_or("?"),
+            r.get("op").and_then(Value::as_str).unwrap_or("?"),
+            r.get("value").and_then(Value::as_str).unwrap_or(""),
+        ],
+        &FILTER_COLS,
+        false,
+        true,
+    )
+}
+
+/// Column widths shared by the rule lists, so FILTERS and ALERTS line up.
+const FILTER_COLS: [u16; 3] = [14, 4, 16];
+const ALERT_COLS: [u16; 4] = [14, 4, 12, 6];
+
+/// ALERTS: the rules and their severity, then *Visual Actions* (the highlight
+/// rules) — the mock's two sections, which the grid already stores separately.
+fn alert_lines(
+    theme: &Theme,
+    config: &Value,
+    selection: Option<(super::grid::EditSection, usize)>,
+) -> Vec<Line<'static>> {
+    let rows = |key: &str, fallback: &str| -> Vec<Line<'static>> {
+        config
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|rs| {
+                rs.iter()
+                    .map(|r| {
+                        ui::rule_row(
+                            theme,
+                            &[
+                                r.get("col").and_then(Value::as_str).unwrap_or("?"),
+                                r.get("op").and_then(Value::as_str).unwrap_or("?"),
+                                r.get("value").and_then(Value::as_str).unwrap_or(""),
+                                r.get("severity")
+                                    .or_else(|| r.get("tone"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(fallback),
+                            ],
+                            &ALERT_COLS,
+                            false,
+                            true,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // Two lists on one tab, each marked against its OWN index — the heading and
+    // the blank line between them are chrome, so a flat offset into the drawn
+    // rows would put the marker on the wrong one.
+    let mut out = mark_selected(
+        theme,
+        rows("alerts", "low"),
+        super::grid::EditSection::Alert,
+        selection,
+    );
+    let highlights = mark_selected(
+        theme,
+        rows("highlights", "text"),
+        super::grid::EditSection::Highlight,
+        selection,
+    );
+    // The section heading earns its row only when there is a section under it.
+    if !highlights.is_empty() {
+        if !out.is_empty() {
+            out.push(Line::from(""));
+        }
+        out.push(Line::from(Span::styled("Visual Actions", theme.title())));
+        out.extend(highlights);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tabs_cycle_both_ways_and_wrap() {
+        // Written against Tab::ALL rather than named tabs: the rail's contents
+        // are expected to grow, and a test that spelled the order out would
+        // fail on that alone.
+        let all = Tab::ALL;
+        let last = all[all.len() - 1];
+        assert_eq!(all[0].cycle(1), all[1]);
+        assert_eq!(last.cycle(1), all[0], "wraps forward");
+        assert_eq!(all[0].cycle(-1), last, "wraps back");
+        // Every tab is reachable by cycling.
+        let mut seen = vec![all[0]];
+        let mut t = all[0];
+        for _ in 1..all.len() {
+            t = t.cycle(1);
+            seen.push(t);
+        }
+        assert_eq!(seen, all.to_vec());
+    }
+
+    /// The rail's whole point: a letter jumps straight to a tab, so reaching
+    /// ALERTS never means cycling past two others.
+    #[test]
+    fn every_tab_has_a_distinct_mnemonic_that_selects_it() {
+        let mut seen = Vec::new();
+        for t in Tab::ALL {
+            let k = t.key();
+            assert!(!seen.contains(&k), "{k} is bound to two tabs");
+            seen.push(k);
+            assert_eq!(Tab::from_key(k), Some(t));
+            // Case does not matter — the rail shows upper, fingers type lower.
+            assert_eq!(Tab::from_key(k.to_ascii_lowercase()), Some(t));
+            // The rail lights the label's FIRST letter, so that letter has to
+            // BE the mnemonic — otherwise the highlight points at a key that
+            // does nothing.
+            let (lit, rest) = t.splits_at_mnemonic();
+            assert_eq!(lit, k.to_string(), "{} lights the wrong letter", t.as_str());
+            assert_eq!(format!("{lit}{rest}"), t.as_str());
+        }
+        assert_eq!(Tab::from_key('z'), None);
+    }
+
+    fn draw(tab: Tab, config: &Value) -> String {
+        draw_sized(tab, config, 70, 22)
+    }
+
+    fn draw_open(config: &Value, picker: &Picker) -> String {
+        let backend = ratatui::backend::TestBackend::new(70, 22);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::dark();
+        term.draw(|f| {
+            let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
+            let v = View {
+                title: "position",
+                config,
+                picker,
+                detail: &Detail::default(),
+                scroll: 0,
+                selection: None,
+            };
+            render(f, &theme, Tab::Source, &v, r);
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut s = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    fn draw_sized(tab: Tab, config: &Value, w: u16, h: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::dark();
+        term.draw(|f| {
+            let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
+            let v = View {
+                title: "position",
+                config,
+                picker: &Picker::default(),
+                detail: &Detail::default(),
+                scroll: 0,
+                selection: None,
+            };
+            render(f, &theme, tab, &v, r);
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut s = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    /// Draw at a given scroll offset and hand back what the renderer reported.
+    fn draw_hits(tab: Tab, config: &Value, scroll: usize) -> Hits {
+        let backend = ratatui::backend::TestBackend::new(70, 22);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::dark();
+        let mut hits = Hits::default();
+        term.draw(|f| {
+            let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
+            let v = View {
+                title: "position",
+                config,
+                picker: &Picker::default(),
+                detail: &Detail::default(),
+                scroll,
+                selection: None,
+            };
+            hits = render(f, &theme, tab, &v, r);
+        })
+        .unwrap();
+        hits
+    }
+
+    fn sample() -> Value {
+        json!({
+            "type": "position",
+            "source": "orders_by_desk",
+            "sql": "-- rows for this grid\nSELECT desk, side, qty\nFROM orders\nWHERE status = 'open';",
+            "filters": [{"col":"side","op":"eq","value":"long"}],
+            "highlights": [{"col":"state","op":"eq","value":"STOP","tone":"danger","target":"row"}],
+            "alerts": [{"col":"state","op":"eq","value":"STOP","severity":"high","message":"halt"}],
+        })
+    }
+
+    /// The chrome from the design: the rail with every tab on it, the source
+    /// header with SAVE at its right edge, and the status line. Present on every
+    /// tab, so the operator can always tell where they are and how to get out.
+    #[test]
+    fn the_chrome_is_the_same_on_every_tab() {
+        for tab in Tab::ALL {
+            let f = draw(tab, &sample());
+            assert!(f.contains("position · config"), "titled: {f}");
+            for t in Tab::ALL {
+                assert!(f.contains(t.as_str()), "the rail shows {}: {f}", t.as_str());
+            }
+            assert!(f.contains('│'), "a divider separates rail from body: {f}");
+            assert!(f.contains("SAVE"), "save button: {f}");
+            // The source NAME is context everywhere — which feed is this? — but
+            // the DROPDOWN is the SOURCE tab's own control.
+            assert!(
+                f.contains("orders_by_desk"),
+                "{tab:?} names the source: {f}"
+            );
+            // Scoped to the HEADER row: DETAIL's own MODE field is a dropdown
+            // too, and a frame-wide search cannot tell the two apart.
+            let header = f
+                .lines()
+                .find(|l| l.contains("SAVE"))
+                .expect("the header row");
+            assert_eq!(
+                header.contains('▾'),
+                tab == Tab::Source,
+                "{tab:?}: the caret belongs to SOURCE alone — elsewhere it was a \
+                 dead field, a control that did nothing over the words \"select \
+                 data source\": {header}"
+            );
+        }
+        // With no source set, the other tabs draw nothing there rather than an
+        // instruction that cannot be followed from them.
+        let bare = draw(Tab::Filters, &json!({}));
+        assert!(!bare.contains("select data source"), "{bare}");
+    }
+
+    /// SAVE sits on the HEADER row, at the right edge of the dropdown it
+    /// commits — per `docs/designs/data-grid-widget.png`. It used to stack in the
+    /// rail's footer, where it read as a fifth tab.
+    #[test]
+    fn save_sits_on_the_header_row_right_of_the_dropdown() {
+        let f = draw(Tab::Source, &sample());
+        let header = f
+            .lines()
+            .find(|l| l.contains('▾'))
+            .expect("the header row carries the dropdown's caret");
+        assert!(header.contains("SAVE"), "SAVE is on that row: {f}");
+        assert!(
+            header.find("SAVE") > header.find('▾'),
+            "and right of the dropdown: {header}"
+        );
+        // The rail's rows are the tabs and nothing else.
+        for line in f.lines().filter(|l| l.contains("FILTERS")) {
+            assert!(!line.contains("SAVE"), "not in the rail: {line}");
+        }
+    }
+
+    /// A header too narrow to hold both keeps the FIELD: it is the one thing
+    /// this row exists to show, and SAVE has a key that still works. Dropping
+    /// the field instead would leave a header that says nothing.
+    #[test]
+    fn a_narrow_header_keeps_the_source_and_drops_the_button() {
+        let wide = draw_sized(Tab::Source, &sample(), 70, 22);
+        assert!(wide.contains("SAVE"));
+        let narrow = draw_sized(Tab::Source, &sample(), 22, 12);
+        assert!(!narrow.contains("SAVE"), "no room for it: {narrow}");
+        assert!(
+            narrow.contains('▾'),
+            "the source control survives: {narrow}"
+        );
+    }
+
+    /// The interval field sits BETWEEN the source and SAVE, per the design, and
+    /// starts at `1s` when nothing is configured.
+    #[test]
+    fn the_header_carries_a_refresh_interval_between_the_source_and_save() {
+        let f = draw(Tab::Source, &json!({"source": "orders_by_desk"}));
+        let header = f
+            .lines()
+            .find(|l| l.contains('\u{25be}'))
+            .expect("the header row");
+        let (src, every, save) = (
+            header.find("orders_by_desk"),
+            header.find("1s"),
+            header.find("SAVE"),
+        );
+        assert!(every.is_some(), "the default interval shows: {header}");
+        assert!(src < every && every < save, "in that order: {header}");
+
+        // A configured value wins over the default.
+        let f = draw(Tab::Source, &json!({"source": "x", "refresh": "30s"}));
+        assert!(f.contains("30s"), "{f}");
+        assert!(!f.contains(" 1s"), "not both: {f}");
+    }
+
+    /// The spinner clamps at both ends. Wrapping from the slowest back to the
+    /// fastest would turn one keypress too many into the hardest possible poll.
+    #[test]
+    fn the_interval_steps_along_its_ladder_and_clamps() {
+        assert_eq!(step_interval("1s", 1), "2s");
+        assert_eq!(step_interval("2s", -1), "1s");
+        assert_eq!(step_interval("1s", -1), "1s", "clamped at the fast end");
+        assert_eq!(step_interval("1h", 1), "1h", "clamped at the slow end");
+        // Something off the ladder steps back onto it rather than sticking.
+        assert_eq!(step_interval("banana", 1), "2s");
+        // Every rung parses — a value the field can show but nothing can honour
+        // would be a setting that silently does nothing.
+        for s in INTERVALS {
+            assert!(interval_secs(s).is_some(), "{s} parses");
+        }
+        assert_eq!(interval_secs("30s"), Some(30));
+        assert_eq!(interval_secs("5m"), Some(300));
+        assert_eq!(interval_secs("1h"), Some(3600));
+        assert_eq!(interval_secs("soon"), None);
+        assert_eq!(
+            interval_secs("10"),
+            None,
+            "a number with no unit is not one"
+        );
+    }
+
+    /// An empty source field says what to DO with it, not what it is.
+    #[test]
+    fn an_unset_source_reads_as_an_instruction() {
+        let f = draw(Tab::Source, &json!({}));
+        assert!(f.contains("select data source"), "{f}");
+    }
+
+    /// EVERY body that clips gets a scrollbar — not just the SQL editor. Content
+    /// that runs off the bottom with nothing to say so reads as content that
+    /// simply ended, which is how a filter list of forty looks like a list of
+    /// twelve.
+    #[test]
+    fn every_long_body_gets_a_scrollbar() {
+        let many: Vec<Value> = (0..60)
+            .map(|i| json!({"col": "state", "op": "eq", "value": format!("v{i}")}))
+            .collect();
+        let long: String = (0..60).map(|i| format!("SELECT {i};\n")).collect();
+        let prose = "word ".repeat(400);
+        let cfg = json!({
+            "source": "big",
+            "sql": long,
+            "filters": many,
+            "alerts": (0..60).map(|i| json!({
+                "col": "state", "op": "eq", "value": format!("v{i}"),
+                "severity": "high", "message": "halt"
+            })).collect::<Vec<_>>(),
+            "description": prose,
+        });
+        for tab in [Tab::Source, Tab::Filters, Tab::Alerts, Tab::Detail] {
+            let f = draw(tab, &cfg);
+            assert!(f.contains('\u{2588}'), "{tab:?} draws a thumb: {f}");
+        }
+        // And a body that fits does NOT get one — a scrollbar over four lines
+        // would be saying there is more when there is not.
+        let small = json!({"source": "s", "sql": "SELECT 1;", "description": "short"});
+        for tab in [Tab::Source, Tab::Detail] {
+            assert!(!draw(tab, &small).contains('\u{2588}'), "{tab:?}");
+        }
+    }
+
+    /// The offset is clamped to the content by the renderer and handed back, so
+    /// a caller that scrolled into a body which later shrank snaps to the end
+    /// rather than showing an empty box.
+    #[test]
+    fn the_scroll_offset_is_clamped_to_what_is_there() {
+        let cfg = json!({"source": "s", "sql": "SELECT 1;\nSELECT 2;"});
+        let hits = draw_hits(Tab::Source, &cfg, 9_000);
+        assert_eq!(hits.body_top, 0, "two lines cannot scroll at all");
+
+        let long: String = (0..60).map(|i| format!("SELECT {i};\n")).collect();
+        let hits = draw_hits(Tab::Source, &json!({"sql": long}), 9_000);
+        assert!(
+            hits.body_top > 0 && hits.body_top < 60,
+            "clamped to the end: {}",
+            hits.body_top
+        );
+    }
+
+    /// Wrapping is done here rather than by the paragraph, because the scrollbar
+    /// has to know how many lines the text became.
+    #[test]
+    fn wrapping_breaks_on_words_and_keeps_newlines() {
+        assert_eq!(wrap("one two three", 7), vec!["one two", "three"]);
+        assert_eq!(wrap("a\nb", 10), vec!["a", "b"], "typed newlines survive");
+        // A word wider than the box is broken rather than left to overflow.
+        assert_eq!(wrap("abcdefgh", 3), vec!["abc", "def", "gh"]);
+        assert!(wrap("anything", 0).is_empty(), "no room, no lines");
+        for line in wrap(&"word ".repeat(50), 12) {
+            assert!(line.chars().count() <= 12, "{line:?} fits");
+        }
+    }
+
+    #[test]
+    fn each_tab_renders_its_own_body() {
+        let cfg = sample();
+
+        let source = draw(Tab::Source, &cfg);
+        assert!(
+            source.contains("orders_by_desk"),
+            "the source name: {source}"
+        );
+        assert!(source.contains("SELECT"), "the SQL itself: {source}");
+        assert!(source.contains("FROM orders"), "{source}");
+
+        let filters = draw(Tab::Filters, &cfg);
+        assert!(
+            filters.contains("side") && filters.contains("long"),
+            "the query: {filters}"
+        );
+
+        let alerts = draw(Tab::Alerts, &cfg);
+        assert!(alerts.contains("high"), "alert severity: {alerts}");
+        assert!(alerts.contains("Visual Actions"), "the highlight section");
+        assert!(alerts.contains("danger"), "a highlight rule");
+
+        let help = draw(Tab::Help, &cfg);
+        assert!(help.contains("$EDITOR"), "how to edit the SQL: {help}");
+        assert!(help.contains("detach"), "{help}");
+    }
+
+    /// An unconfigured tab is EMPTY. Placeholder prose ("no filters", "no
+    /// alerts", "no query yet") was the only text in a box meant to hold the
+    /// operator's own, and it read as content rather than as its absence — the
+    /// footer already names the key that adds one.
+    #[test]
+    fn an_unconfigured_tab_draws_an_empty_box() {
+        let cfg = json!({});
+        for tab in [Tab::Source, Tab::Filters, Tab::Alerts] {
+            let f = draw(tab, &cfg);
+            for prose in ["no filters", "no alerts", "no query", "no highlight"] {
+                assert!(!f.contains(prose), "{tab:?} still says {prose:?}: {f}");
+            }
+            // The chrome stays — it is the box that is empty, not the modal.
+            assert!(f.contains("SAVE"), "{tab:?}: {f}");
+            assert!(f.contains(tab.as_str()), "{tab:?}: {f}");
+        }
+        // And the heading over the highlight section goes with its rows.
+        assert!(!draw(Tab::Alerts, &cfg).contains("Visual Actions"));
+    }
+
+    /// More SQL than fits gets a scrollbar rather than silently stopping — a
+    /// query that appears to end mid-statement is worse than no query at all.
+    #[test]
+    fn a_long_query_is_clipped_with_a_scrollbar() {
+        let long: String = (0..60).map(|i| format!("SELECT {i};\n")).collect();
+        let cfg = json!({"source": "big", "sql": long});
+        let f = draw(Tab::Source, &cfg);
+        assert!(f.contains('█'), "a scrollbar thumb is drawn: {f}");
+        // A query that fits does not get one.
+        let short = json!({"source": "small", "sql": "SELECT 1;"});
+        assert!(!draw(Tab::Source, &short).contains('█'));
+    }
+
+    /// The dropdown has to actually drop down: a closed field that cannot be
+    /// opened is a label with a caret on it.
+    #[test]
+    fn the_source_dropdown_opens_onto_its_choices() {
+        let cfg = sample();
+        let shut = draw(Tab::Source, &cfg);
+        assert!(shut.contains('▾'), "shut, caret points down: {shut}");
+        assert!(!shut.contains("venue"), "and lists nothing: {shut}");
+
+        let mut picker = Picker {
+            options: vec!["team".into(), "trader".into(), "venue".into()],
+            ..Picker::default()
+        };
+        picker.open_on("trader");
+        let open = draw_open(&cfg, &picker);
+        assert!(open.contains('▴'), "open, the caret flips: {open}");
+        for o in ["team", "trader", "venue"] {
+            assert!(open.contains(o), "offers {o}: {open}");
+        }
+        assert!(open.contains('▸'), "the choice is ticked: {open}");
+        // Opening lands on the CURRENT value, not on row zero.
+        assert_eq!(picker.sel, 1);
+        assert_eq!(picker.chosen(), Some("trader"));
+    }
+
+    #[test]
+    fn the_dropdown_steps_wraps_and_scrolls() {
+        let mut p = Picker {
+            options: (0..20).map(|i| format!("src{i:02}")).collect(),
+            ..Picker::default()
+        };
+        p.open_on("src00");
+        assert_eq!(p.sel, 0);
+        assert_eq!(p.rows(), PICKER_ROWS, "a long list is windowed");
+
+        p.step(-1);
+        assert_eq!(p.sel, 19, "up from the top wraps to the end");
+        assert!(p.top > 0, "and the window followed it: {}", p.top);
+        p.step(1);
+        assert_eq!(p.sel, 0);
+        assert_eq!(p.top, 0, "and came back");
+
+        // An unknown current value opens at the top rather than nowhere.
+        p.open_on("nonesuch");
+        assert_eq!(p.sel, 0);
+
+        // An empty list cannot be stepped into a panic.
+        let mut empty = Picker::default();
+        empty.step(1);
+        empty.step(-1);
+        assert_eq!(empty.chosen(), None);
+    }
+
+    /// It must not panic or overflow on a terminal too small for it — a panic
+    /// in the draw path leaves the terminal in raw mode.
+    #[test]
+    fn a_tiny_terminal_is_survivable() {
+        for (w, h) in [(12u16, 4u16), (20, 6), (rail_width() + 2, 10), (1, 1)] {
+            for tab in Tab::ALL {
+                let _ = draw_sized(tab, &sample(), w, h);
+            }
+        }
+        // Including with the list dropped down, where there may be no room
+        // below the field for it at all.
+        let mut picker = Picker {
+            options: (0..30).map(|i| format!("src{i}")).collect(),
+            ..Picker::default()
+        };
+        picker.open_on("src9");
+        let _ = draw_open(&sample(), &picker);
+    }
+}

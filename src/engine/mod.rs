@@ -10,6 +10,7 @@ pub mod portfolio;
 pub mod risk;
 pub mod routing;
 pub mod sizer;
+pub mod strategy;
 
 pub use allocator::Allocator;
 pub use broker::{

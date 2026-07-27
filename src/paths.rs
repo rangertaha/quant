@@ -301,9 +301,58 @@ pub fn write_owner_only(path: &Path, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Write `bytes` to `path` atomically: a uniquely-named temp file in the same
+/// directory, fsynced, then renamed over the target.
+///
+/// A direct `File::create` truncates the existing file in place, so a crash or
+/// ENOSPC mid-write leaves a truncated file *after* destroying the previously
+/// good one. With this, a reader always sees either the old complete file or the
+/// new one, never a torn write. The temp name is unique so two concurrent
+/// writers cannot scribble on each other's staging file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let file_name = path.file_name().and_then(|f| f.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    {
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| Error::Other(anyhow::anyhow!("create {tmp:?}: {e}")))?;
+        f.write_all(bytes)
+            .map_err(|e| Error::Other(anyhow::anyhow!("write {tmp:?}: {e}")))?;
+        f.sync_all()
+            .map_err(|e| Error::Other(anyhow::anyhow!("sync {tmp:?}: {e}")))?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| Error::Other(anyhow::anyhow!("rename {tmp:?} -> {path:?}: {e}")))?;
+    // Persist the rename itself: fsync the containing directory. Best-effort by
+    // design — some filesystems don't support it, and a failure here must never
+    // fail a write whose file data is already durable.
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_atomic_replaces_a_file_without_leaving_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("year.parquet");
+        write_atomic(&path, b"first").unwrap();
+        write_atomic(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        // The staging file is renamed, never left behind.
+        let strays: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "temp file left behind: {strays:?}");
+    }
 
     #[test]
     fn os_username_falls_back_to_a_default() {
