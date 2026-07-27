@@ -638,7 +638,14 @@ struct Tabbed<'a> {
 }
 
 /// Where each child's title sits in a `Tabbed`/`Stacked` split:
-/// `(x0, x1, y, index)`, absolute, so a click can be matched against it.
+/// `(x0, x1, y, child id)`, absolute, so a click can be matched against it.
+///
+/// The payload is the child's ID, not its index. Every other hit map in the
+/// console carries an id (`LeafHit`), and `RenameTarget::Tab` was an index until
+/// it drew a rename cursor on two strips at once — an index is unique to one
+/// container, and a hit map is consumed far from the container that built it.
+/// With an id the click can be resolved by finding the child, which also makes a
+/// NESTED tabbed strip clickable rather than only the root's.
 ///
 /// ONE definition, used by the renderer and by the app's click map. They were
 /// two separate calculations of the same geometry, which is how a strip comes
@@ -650,16 +657,17 @@ pub(crate) fn tab_hit_boxes(
     children: &[Tile],
     area: Rect,
     stacked: bool,
-) -> Vec<(u16, u16, u16, usize)> {
+) -> Vec<(u16, u16, u16, u64)> {
     let mut out = Vec::new();
     if stacked {
         // A full-width bar per child, top-down.
         for i in 0..stacked_rows(children.len(), area.height) {
+            let Some(child) = children.get(i) else { break };
             out.push((
                 area.x,
                 area.x + area.width.saturating_sub(1),
                 area.y + i as u16,
-                i,
+                child.id(),
             ));
         }
     } else {
@@ -668,7 +676,7 @@ pub(crate) fn tab_hit_boxes(
         let mut x = area.x;
         for (i, child) in children.iter().enumerate() {
             let w = super::text::cols(&tab_label(child, i)) as u16 + 2;
-            out.push((x, x + w.saturating_sub(1), area.y, i));
+            out.push((x, x + w.saturating_sub(1), area.y, child.id()));
             x += w + 1;
         }
     }

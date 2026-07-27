@@ -1036,7 +1036,7 @@ pub struct App {
     /// The layout file this console reads/writes (per profile).
     layout_path: PathBuf,
     /// Clickable root-tab hitboxes from the last render: `(x0, x1, y, index)`.
-    tab_hits: Vec<(u16, u16, u16, usize)>,
+    tab_hits: Vec<(u16, u16, u16, u64)>,
     /// Where the CONFIG MODAL's tabs were last drawn, so they can be clicked.
     /// Refreshed every frame — a stale hit map after a resize would send clicks
     /// to the wrong tab.
@@ -4413,15 +4413,24 @@ impl App {
             return;
         }
         // 1. The root tab strip.
-        if let Some(&(.., idx)) = self
+        if let Some(&(.., id)) = self
             .tab_hits
             .iter()
             .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
         {
-            if let Tile::Split { focused, .. } = &mut self.tree {
-                if *focused != idx {
-                    *focused = idx;
-                    self.dirty = true;
+            // By ID: find the child and focus its position. An index would be
+            // read against whichever container the app happens to look in, which
+            // is the state `RenameTarget::Tab` was in when it drew a rename
+            // cursor on two strips at once.
+            if let Tile::Split {
+                children, focused, ..
+            } = &mut self.tree
+            {
+                if let Some(i) = children.iter().position(|c| c.id() == id) {
+                    if *focused != i {
+                        *focused = i;
+                        self.dirty = true;
+                    }
                 }
             }
             return;
@@ -10422,7 +10431,15 @@ mod tests {
         let _ = frame(&mut app, 80, 12); // populate tab hitboxes
         app.open_picker(Place::Add);
         // Click the second tab — the modal must swallow it.
-        let (x0, _, y, _) = *app.tab_hits.iter().find(|&&(.., i)| i == 1).unwrap();
+        let second = match &app.tree {
+            Tile::Split { children, .. } => children[1].id(),
+            _ => panic!("a split"),
+        };
+        let (x0, _, y, _) = *app
+            .tab_hits
+            .iter()
+            .find(|&&(.., id)| id == second)
+            .expect("the second tab was drawn");
         app.handle_mouse(x0, y);
         assert!(
             matches!(&app.tree, Tile::Split { focused: 0, .. }),
@@ -10468,8 +10485,17 @@ mod tests {
         let mut app = App::new(tree);
         let _ = frame(&mut app, 80, 12); // render populates the tab hitboxes
         assert!(matches!(&app.tree, Tile::Split { focused: 0, .. }));
-        // Click inside the second tab's hitbox → it becomes focused.
-        let (x0, _, y, _) = *app.tab_hits.iter().find(|&&(.., i)| i == 1).unwrap();
+        // Click inside the second tab's hitbox → it becomes focused. Found by
+        // the child's ID, which is what the hit map carries.
+        let second = match &app.tree {
+            Tile::Split { children, .. } => children[1].id(),
+            _ => panic!("a split"),
+        };
+        let (x0, _, y, _) = *app
+            .tab_hits
+            .iter()
+            .find(|&&(.., id)| id == second)
+            .expect("the second tab was drawn");
         app.handle_mouse(x0, y);
         assert!(
             matches!(&app.tree, Tile::Split { focused: 1, .. }),
@@ -11458,6 +11484,58 @@ mod tests {
             app.tree.parent_container_id(None),
             Some(host),
             "and it landed in the container that was active, not the one it left"
+        );
+    }
+
+    /// Every hit map in the console carries an ID, never an index.
+    ///
+    /// The class test for Class C. `RenameTarget::Tab` was an index compared
+    /// against every tabbed split's local indices until it drew a rename cursor
+    /// on two strips at once; `tab_hits` was the last index left in the input
+    /// path. A hit map is consumed far from the container that built it, so an
+    /// index is only ever correct by coincidence — and the coincidence is what a
+    /// reviewer cannot see.
+    #[test]
+    fn a_tab_click_resolves_by_id_not_by_position() {
+        // Two workspaces; clicking the second must select the second.
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]).named("one"),
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("runs")]).named("two"),
+            ],
+        );
+        let mut app = App::new(tree);
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 90, 14);
+        let ids: Vec<u64> = match &app.tree {
+            Tile::Split { children, .. } => children.iter().map(Tile::id).collect(),
+            _ => panic!("a split"),
+        };
+        // The payload IS the child's id — not 0 and 1.
+        let payloads: Vec<u64> = app.tab_hits.iter().map(|&(.., id)| id).collect();
+        assert_eq!(payloads, ids, "the hit map carries ids: {payloads:?}");
+
+        // And the click lands on the child with that id even after the children
+        // are REORDERED, which is what an index cannot survive.
+        if let Tile::Split { children, .. } = &mut app.tree {
+            children.swap(0, 1);
+        }
+        let hit = *app
+            .tab_hits
+            .iter()
+            .find(|&&(.., id)| id == ids[1])
+            .expect("drawn");
+        app.handle_mouse(hit.0, hit.2);
+        let focused_id = match &app.tree {
+            Tile::Split {
+                children, focused, ..
+            } => children[*focused].id(),
+            _ => panic!("a split"),
+        };
+        assert_eq!(
+            focused_id, ids[1],
+            "the click followed the child, not the position it used to be at"
         );
     }
 
