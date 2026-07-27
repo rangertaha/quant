@@ -2,23 +2,27 @@
 //!
 //! Laid out per `docs/designs/data-grid-widget.png`: a mnemonic tab RAIL down
 //! the left, a data-source header across the top, the tab's body filling the
-//! rest, and a footer carrying the two ways out plus a status line.
+//! rest, and a footer carrying SAVE.
 //!
 //! ```text
 //! ┌ bots · config ──────────────────────────────────────────┐
-//! │DETAIL   │ orders_by_desk                ▾  ⟳1s  SAVE  │
+//! │DETAIL   │ orders_by_desk                        ▾  ⟳1s │
 //! │SOURCE   ├──────────────────────────────────────────────│
 //! │FILTERS  │ -- SAMPLE SQL SCRIPT                        ││
 //! │ALERTS   │ SELECT * FROM orders                        │█│
 //! │HELP     │                                             ││
 //! │         │                                             ││
 //! │         │                                             ││
-//! │         │ Enter pick source · ^E edit SQL in $EDITOR    │
+//! │         │                                        SAVE  │
 //! └─────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! The header carries all three, left to right: the data source, how often it
-//! is re-read, and SAVE — the order the operator works through them.
+//! The header carries the SOURCE tab's two controls, left to right: the data
+//! source and how often it is re-read. Both belong to that tab, and neither is
+//! drawn on the others — a live control for something the tab has nothing to
+//! say about is worse than no control.
+//!
+//! SAVE is at the right of the footer, the last thing on the way out.
 //!
 //! The rail replaced a top tab strip because the labels carry MNEMONICS: `S`
 //! jumps to SOURCE the way `F` jumps to FILTERS, which a horizontal strip has
@@ -247,7 +251,7 @@ fn rail_span() -> u16 {
 /// so a click can be matched against it.
 pub type TabHit = (u16, u16, u16, Tab);
 
-/// A header action, as a click target. Only SAVE is drawn: `Esc` closes the
+/// An action, as a click target. Only SAVE is drawn: `Esc` closes the
 /// editor from any key layout and is spelled out on the HELP tab, so a button
 /// for it spent a row of the menu restating a key everyone already presses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -513,14 +517,14 @@ pub fn render(
         ),
         Tab::Help => render_lines(f, theme, body, help_lines(theme), v.scroll),
     };
-    render_footer(
+    // SAVE lives on the footer now, so its click targets join the header's.
+    let mut buttons = buttons;
+    buttons.extend(render_footer(
         f,
         theme,
-        tab,
         Rect::new(inner.x, footer_y, inner.width, FOOTER_H),
-        rail_w,
         v.prompt.as_ref(),
-    );
+    ));
     // The dropped list goes LAST so it lies over the tab body — a list drawn
     // under the content it overlaps is just corruption. It anchors under
     // whichever control opened it: the source header, or the MODE row.
@@ -651,12 +655,7 @@ fn render_rail(
     hits
 }
 
-/// The header: the source dropdown, the refresh interval, and SAVE — left to
-/// right, in the order the operator works through them.
-///
-/// SAVE sits here, on the row with the controls it commits, rather than in the
-/// rail's footer — per `docs/designs/data-grid-widget.png`; down in the rail it
-/// read as a fifth tab.
+/// The header: the source dropdown and the refresh interval, on the SOURCE tab.
 ///
 /// Returns the field the dropdown occupies (the open list anchors under it) and
 /// where the clickable things landed.
@@ -681,8 +680,20 @@ fn render_header(
     // a header too narrow to hold them, the FIELD wins — a header showing only
     // buttons would hide the one thing this row exists to display, and each of
     // them has a key that still works.
-    let right_w = interval_w(every) + buttons_w();
-    let strip = if area.width > right_w + 8 { right_w } else { 0 };
+    // The interval belongs to the SOURCE tab for the same reason the dropdown
+    // does: it configures how often THAT source is re-read. On DETAIL or ALERTS
+    // it was a live control for something the tab has nothing to say about —
+    // `+`/`-` there stepped a value the operator could not see the effect of.
+    let right_w = if tab == Tab::Source {
+        interval_w(every)
+    } else {
+        0
+    };
+    let strip = if right_w > 0 && area.width > right_w + 8 {
+        right_w
+    } else {
+        0
+    };
     let field = Rect::new(area.x, area.y, area.width - strip, 1);
     // The DROPDOWN belongs to the SOURCE tab — it is that tab's control, and
     // `Enter` only opens it there. Drawn on every tab it was a dead field: a
@@ -720,11 +731,10 @@ fn render_header(
     }
 
     let mut hits = Vec::new();
-    let mut x = area.x + field.width;
+    let x = area.x + field.width;
     if strip > 0 {
-        // The interval, between the source and SAVE: how often the rows this
-        // source returns are re-read. A field rather than a label — clicking it
-        // steps it, the way `+`/`-` do.
+        // How often the rows this source returns are re-read. A field rather
+        // than a label — clicking it steps it, the way `+`/`-` do.
         let w = interval_w(every);
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -737,22 +747,6 @@ fn render_header(
             Rect::new(x, area.y, w, 1),
         );
         hits.push((x, x + w - 1, area.y, Btn::Interval));
-        x += w;
-    }
-    for (label, which) in BUTTONS {
-        if strip == 0 {
-            break;
-        }
-        let w = label.chars().count() as u16;
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                label,
-                theme.focus().bg(theme.border).add_modifier(Modifier::BOLD),
-            ))),
-            Rect::new(x, area.y, w, 1),
-        );
-        hits.push((x, x + w - 1, area.y, which));
-        x += w;
     }
     (field, hits)
 }
@@ -1137,19 +1131,13 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
     out
 }
 
-/// The footer: one status line saying what this tab is for.
-///
-/// The buttons that used to stack in the rail column here moved up to the
-/// header, beside the control they commit — so this row is now what its name
-/// says and nothing else.
+/// The footer: SAVE at the right, and a rule being typed when there is one.
 fn render_footer(
     f: &mut Frame,
     theme: &Theme,
-    tab: Tab,
     area: Rect,
-    rail_w: u16,
     prompt: Option<&super::grid::PromptView>,
-) {
+) -> Vec<BtnHit> {
     // A rule being typed OWNS the footer: the hint it replaces is about how to
     // start the thing that has already started, and the characters have to land
     // somewhere the operator can see them.
@@ -1174,37 +1162,35 @@ fn render_footer(
             )),
         };
         f.render_widget(Paragraph::new(line), area);
-        return;
+        // A rule being typed owns the whole row; SAVE would be a click target
+        // over text the operator is mid-edit in.
+        return Vec::new();
     }
-    let status = match tab {
-        Tab::Detail => "j k pick a field · Enter edit · PgUp/PgDn scroll",
-        Tab::Source => "Enter pick source · +/- interval · ^E edit SQL · E detach",
-        Tab::Filters => "f add a filter · d delete · every filter must pass",
-        Tab::Alerts => "a add an alert · d delete · h highlight rule",
-        // Nothing: the rail already lights each tab's letter, and the body of
-        // this tab is the key list. Repeating it in the footer said the same
-        // thing a third time.
-        Tab::Help => "",
-    };
-    // The status sits right of the rail's divider, clear of it.
-    if !status.is_empty() && area.width > rail_w + 2 {
-        // Marked when cut: a status that stops mid-word reads as a rendering
-        // fault rather than as a hint that ran out of room.
-        let room = (area.width - rail_w - 2) as usize;
-        let shown: String = if status.chars().count() > room {
-            status
-                .chars()
-                .take(room.saturating_sub(1))
-                .chain(['…'])
-                .collect()
-        } else {
-            status.to_string()
-        };
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(format!(" {shown}"), theme.muted()))),
-            Rect::new(area.x + rail_w + 1, area.y, area.width - rail_w - 1, 1),
-        );
+    // SAVE sits here, at the right of the footer, and the footer carries
+    // nothing else.
+    //
+    // The per-tab hint strings that used to fill this row are gone. They
+    // described keys — `f add a filter`, `Enter pick source` — one tab at a
+    // time, which meant the row said something different every time the rail
+    // moved and was wrong for whatever the operator was actually looking at.
+    // The keys are in HELP, which is a tab away and stays still.
+    let mut hits = Vec::new();
+    let w = buttons_w();
+    if area.width > w {
+        let x = area.x + area.width - w;
+        for (label, which) in BUTTONS {
+            let bw = label.chars().count() as u16;
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    label,
+                    theme.focus().bg(theme.border).add_modifier(Modifier::BOLD),
+                ))),
+                Rect::new(x, area.y, bw, 1),
+            );
+            hits.push((x, x + bw - 1, area.y, which));
+        }
     }
+    hits
 }
 
 /// HELP: the keys that work in here. A tab rather than a legend crammed into the
@@ -1523,11 +1509,13 @@ mod tests {
                 "{tab:?} names the source: {f}"
             );
             // Scoped to the HEADER row: DETAIL's own MODE field is a dropdown
-            // too, and a frame-wide search cannot tell the two apart.
+            // too, and a frame-wide search cannot tell the two apart. Anchored
+            // on the source NAME — SAVE moved to the footer and is no longer a
+            // landmark for this row.
             let header = f
                 .lines()
-                .find(|l| l.contains("SAVE"))
-                .expect("the header row");
+                .find(|l| l.contains("orders_by_desk"))
+                .expect("the header row names the source");
             assert_eq!(
                 header.contains('▾'),
                 tab == Tab::Source,
@@ -1542,20 +1530,30 @@ mod tests {
         assert!(!bare.contains("select data source"), "{bare}");
     }
 
-    /// SAVE sits on the HEADER row, at the right edge of the dropdown it
-    /// commits — per `docs/designs/data-grid-widget.png`. It used to stack in the
-    /// rail's footer, where it read as a fifth tab.
+    /// SAVE sits at the right of the FOOTER — the last thing on the way out —
+    /// and never on the header row or in the rail.
     #[test]
-    fn save_sits_on_the_header_row_right_of_the_dropdown() {
+    fn save_sits_at_the_right_of_the_footer() {
         let f = draw(Tab::Source, &sample());
-        let header = f
-            .lines()
-            .find(|l| l.contains('▾'))
+        let lines: Vec<&str> = f.lines().collect();
+        let save_row = lines
+            .iter()
+            .position(|l| l.contains("SAVE"))
+            .expect("SAVE is drawn");
+        let header_row = lines
+            .iter()
+            .position(|l| l.contains('▾'))
             .expect("the header row carries the dropdown's caret");
-        assert!(header.contains("SAVE"), "SAVE is on that row: {f}");
         assert!(
-            header.find("SAVE") > header.find('▾'),
-            "and right of the dropdown: {header}"
+            save_row > header_row,
+            "SAVE is BELOW the header, not on it: {f}"
+        );
+        // Right-aligned: nothing sits to its right but the frame.
+        let row = lines[save_row];
+        let after = &row[row.find("SAVE").expect("found") + 4..];
+        assert!(
+            after.trim_matches(|c: char| c == ' ' || c == '│' || c == '┃').is_empty(),
+            "SAVE is at the right edge: {row:?}"
         );
         // The rail's rows are the tabs and nothing else.
         for line in f.lines().filter(|l| l.contains("FILTERS")) {
@@ -1563,42 +1561,58 @@ mod tests {
         }
     }
 
-    /// A header too narrow to hold both keeps the FIELD: it is the one thing
-    /// this row exists to show, and SAVE has a key that still works. Dropping
-    /// the field instead would leave a header that says nothing.
+    /// Giving SAVE its own row is what makes it survive a narrow modal. It used
+    /// to share the header with the source field and was the first thing
+    /// dropped when they would not both fit; now the field gives up its
+    /// INTERVAL instead, and the button is still there to click.
     #[test]
-    fn a_narrow_header_keeps_the_source_and_drops_the_button() {
+    fn a_narrow_modal_keeps_both_save_and_the_source() {
         let wide = draw_sized(Tab::Source, &sample(), 70, 22);
-        assert!(wide.contains("SAVE"));
+        assert!(wide.contains("SAVE") && wide.contains("⟳"));
+
         let narrow = draw_sized(Tab::Source, &sample(), 22, 12);
-        assert!(!narrow.contains("SAVE"), "no room for it: {narrow}");
+        assert!(narrow.contains("SAVE"), "it has its own row: {narrow}");
+        assert!(narrow.contains('▾'), "the source control survives: {narrow}");
         assert!(
-            narrow.contains('▾'),
-            "the source control survives: {narrow}"
+            !narrow.contains("⟳"),
+            "the interval is what gives way, not the button: {narrow}"
         );
     }
 
-    /// The interval field sits BETWEEN the source and SAVE, per the design, and
+    /// The interval sits at the right of the header, after the source, and
     /// starts at `1s` when nothing is configured.
     #[test]
-    fn the_header_carries_a_refresh_interval_between_the_source_and_save() {
+    fn the_header_carries_a_refresh_interval_after_the_source() {
         let f = draw(Tab::Source, &json!({"source": "orders_by_desk"}));
         let header = f
             .lines()
             .find(|l| l.contains('\u{25be}'))
             .expect("the header row");
-        let (src, every, save) = (
-            header.find("orders_by_desk"),
-            header.find("1s"),
-            header.find("SAVE"),
-        );
+        let (src, every) = (header.find("orders_by_desk"), header.find("1s"));
         assert!(every.is_some(), "the default interval shows: {header}");
-        assert!(src < every && every < save, "in that order: {header}");
+        assert!(src < every, "in that order: {header}");
 
         // A configured value wins over the default.
         let f = draw(Tab::Source, &json!({"source": "x", "refresh": "30s"}));
         assert!(f.contains("30s"), "{f}");
         assert!(!f.contains(" 1s"), "not both: {f}");
+    }
+
+    /// The interval is the SOURCE tab's control, like the dropdown beside it.
+    /// Drawn on the others it was live chrome for something those tabs have
+    /// nothing to say about.
+    #[test]
+    fn the_interval_appears_only_on_the_source_tab() {
+        let cfg = json!({"source": "orders_by_desk", "refresh": "30s"});
+        assert!(draw(Tab::Source, &cfg).contains("30s"), "on SOURCE");
+        for tab in [Tab::Detail, Tab::Filters, Tab::Alerts, Tab::Help] {
+            let f = draw(tab, &cfg);
+            assert!(
+                !f.contains("⟳"),
+                "no interval control on {}: {f}",
+                tab.as_str()
+            );
+        }
     }
 
     /// The spinner clamps at both ends. Wrapping from the slowest back to the

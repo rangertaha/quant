@@ -221,13 +221,8 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         DataMode::Testing => "TEST",
         _ => "",
     };
-    // Title carries the data mode tag + the widget's interaction mode.
-    let mode = cx
-        .store
-        .get(id)
-        .and_then(|w| w.mode())
-        .map(str::to_uppercase);
-    // The pane's NAME is not drawn on the border. It is already on the tab
+
+    // Neither the pane's NAME nor its interaction mode is drawn on the border. It is already on the tab
     // strip and in the config editor, and repeating it here spent a line of
     // frame on something the operator picked and is looking straight at — while
     // pushing the parts that are NOT redundant (the data-mode tag, the
@@ -240,7 +235,12 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     // Built from parts and joined, rather than formatted with a separator baked
     // into each piece: with the name gone, a `" · LIVE"` written that way leaves
     // the border reading `┌ · LIVE`, a separator with nothing on its left.
-    let parts: Vec<&str> = [renaming.as_deref().unwrap_or(""), dtag, mode.as_deref().unwrap_or("")]
+    //
+    // The interaction mode is not here either. It changes on a keystroke, and a
+    // border that redraws its own title as you move is noise around the content
+    // you are actually reading; the status bar carries the mode, in one fixed
+    // place that does not move.
+    let parts: Vec<&str> = [renaming.as_deref().unwrap_or(""), dtag]
         .into_iter()
         .filter(|p| !p.is_empty())
         .collect();

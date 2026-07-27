@@ -5291,9 +5291,12 @@ mod tests {
         assert_eq!(app.config_tab(), super::super::config_modal::Tab::Alerts);
         let alerts = frame(&mut app, 90, 26);
         assert_eq!(app.config_tab(), super::super::config_modal::Tab::Alerts);
+        // Asserted on the STATE, not on footer prose: the per-tab hint strings
+        // are gone, and a test that reads chrome text breaks every time the
+        // wording changes without telling you anything about the tab.
         assert!(
-            alerts.contains("add an alert"),
-            "the ALERTS tab is showing: {alerts}"
+            alerts.contains("ALERTS"),
+            "the rail still lights the tab: {alerts}"
         );
     }
 
@@ -6573,7 +6576,10 @@ mod tests {
                     // `/` opens search inside the widget.
         app.handle_key(key(KeyCode::Char('/'), false));
         let out = frame(&mut app, 60, 12);
-        assert!(out.contains("SEARCH"), "search mode in title: {out}");
+        // The search prompt is in the BODY. The interaction mode is no longer
+        // on the border — it changed on a keystroke and redrew the title around
+        // the content the operator was reading.
+        assert!(out.contains('/'), "search prompt in the body: {out}");
     }
 
     #[test]
