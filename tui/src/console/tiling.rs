@@ -1867,7 +1867,7 @@ impl App {
         declared.unwrap_or_else(|| Self::mode_name(self.system_mode()))
     }
 
-    /// What the system reports, as one of [`config_modal::MODES`].
+    /// What the system reports, as one of [`MODES`](super::config_modal::MODES).
     fn system_mode(&self) -> super::widget::DataMode {
         super::widget::system_mode(&self.snapshot)
     }
@@ -2146,7 +2146,8 @@ impl App {
 
     /// Parse and run a `:` command. Unknown verbs report to the status line.
     ///
-    /// Aliases resolve through [`command::resolve`] BEFORE dispatch, so the
+    /// Aliases resolve through [`resolve`](super::command::resolve) BEFORE
+    /// dispatch, so the
     /// match below only ever sees canonical names and an alias is never a
     /// second thing to keep in step.
     fn run_command(&mut self, cmd: &str) {

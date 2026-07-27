@@ -225,7 +225,8 @@ fn offer(input: &str, src: &Sources) -> Vec<Candidate> {
 }
 
 /// What a command's arguments can be. Resolving the verb through
-/// [`command::resolve`] means an alias completes the same as its canonical name
+/// [`resolve`](super::command::resolve) means an alias completes the same as
+/// its canonical name
 /// — `:s ` offers what `:search ` offers.
 fn argument_pool(verb: &str, rest: &[&str], src: &Sources) -> Vec<(String, Kind)> {
     let name = super::command::resolve(verb)

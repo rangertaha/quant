@@ -7,7 +7,7 @@
 //!   [`Request`]s, no I/O, no drawing),
 //! - the semantic render types ([`Cell`]/[`Row`]/[`Tone`]/[`DataMode`]),
 //! - the grid-adapter helpers (`gcol`/`grid_key`/`grid_poll`/`attach_grid`/…)
-//!   that turn the reusable [`Grid`](super::grid::Grid) substrate into a widget,
+//!   that turn the reusable [`Grid`] substrate into a widget,
 //! - the [`build`]/[`catalog`] registry.
 //!
 //! The concrete built-in widgets live in [`builtins`]; scripted widgets
@@ -123,7 +123,7 @@ impl WidgetMeta {
     /// placeholder instead of the data, so four panes in an 80-column terminal
     /// showed four empty boxes.
     ///
-    /// The guess was never needed: [`Grid`](super::grid::Grid) windows its
+    /// The guess was never needed: [`Grid`] windows its
     /// columns to whatever width it is given and shows the ones that fit. So the
     /// real floor is "can one column and a row be read at all", which is a
     /// property of the grid rather than of what any widget puts in it.

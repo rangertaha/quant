@@ -2,7 +2,7 @@
 //!
 //! The most general source there is, and the one that makes the console useful
 //! without `quant serve` running: anything that answers a GET with JSON becomes
-//! a table. The shaping rule is [`shape`](super::shape)'s, shared with the
+//! a table. The shaping rule is [`Table::from_json`]'s, shared with the
 //! streaming drivers so the same payload draws the same columns whether it
 //! arrives by poll or by stream.
 //!

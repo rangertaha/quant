@@ -6,7 +6,7 @@
 //! picker, and the config modal each computed their own centred rectangle, and
 //! each invented its own way to show a selected item.
 //!
-//! The point is the same as [`crate::net`] and [`crate::plugins::sdk`]: a look
+//! The point is the same one the engine's own shared modules make: a look
 //! and a behaviour that every screen inherits rather than re-derives, so a fix
 //! or a theme change lands everywhere at once.
 //!

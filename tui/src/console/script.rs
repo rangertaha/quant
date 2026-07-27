@@ -2,7 +2,7 @@
 //!
 //! An operator drops a `.rhai` file in `~/.config/quant/console/widgets/`; once
 //! **trusted** (`:widgets trust <name>`) it becomes a placeable widget of kind
-//! `script:<name>`, on the SAME [`Widget`](super::widget::Widget) interface as
+//! `script:<name>`, on the SAME [`Widget`] interface as
 //! the built-ins. The script defines up to four functions:
 //!
 //! ```rhai

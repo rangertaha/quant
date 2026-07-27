@@ -841,7 +841,7 @@ impl Widget for EmptyWidget {
     }
 }
 
-/// A table over an entity type, built on the shared [`Grid`](Grid)
+/// A table over an entity type, built on the shared [`Grid`]
 /// substrate: modes, cursor, scroll, search, column control, and highlight
 /// rules (widget-interaction.md). It queries `/entity/of/<type>` and shows one
 /// row per record, columns from the records' props.

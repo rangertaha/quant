@@ -9,7 +9,8 @@
 //! than a dependency on that crate. Depending on `quant` would drag DataFusion,
 //! Arrow, Parquet and SurrealDB into a terminal UI's build for the sake of four
 //! leaf modules, and would let `crate::` reach the catalogue and the auth store
-//! from a screen-drawing routine. The cost is that [`plugins`] must stay in step
+//! from a screen-drawing routine. The cost is that the server's plugin API
+//! must stay in step
 //! with the server's schema; the wire format is the contract, and
 //! `PluginDescriptor` is versioned by the server that serves it.
 
