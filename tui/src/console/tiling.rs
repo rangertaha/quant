@@ -251,8 +251,48 @@ struct Find {
 /// The `Ctrl-w n` widget picker (modal): choose a kind to place.
 struct Picker {
     items: Vec<String>,
+    /// Index into the FILTERED list, not the full one — the selection follows
+    /// what is on screen, which is the only thing the operator can see.
     sel: usize,
     place: Place,
+    /// The search box. Every kind the console can place, plus two entries per
+    /// entity type, is a list that grows with the server — long before this the
+    /// picker was a wall of names you scrolled with `j`.
+    query: String,
+}
+
+impl Picker {
+    /// The kinds matching the query, best first.
+    ///
+    /// FUZZY, on the same [`score`](super::complete::score) the `:` line and the
+    /// finder use — one matcher in the console, so `tbtr` reaches `table:trader`
+    /// wherever it is typed.
+    ///
+    /// Returned with the matched positions, so the list can light the characters
+    /// the query hit. A subsequence match whose reason cannot be seen reads as a
+    /// random entry.
+    fn matches(&self) -> Vec<(&str, Vec<usize>)> {
+        let q = self.query.trim();
+        if q.is_empty() {
+            return self.items.iter().map(|i| (i.as_str(), Vec::new())).collect();
+        }
+        let mut scored: Vec<(i32, usize, &str, Vec<usize>)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(ord, item)| {
+                let (s, matched) = super::complete::score(q, item)?;
+                Some((s, ord, item.as_str(), matched))
+            })
+            .collect();
+        // Best first; ties in CATALOG order, so an equally-good pair does not
+        // swap places between keystrokes for a reason nobody can see.
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored
+            .into_iter()
+            .map(|(_, _, item, matched)| (item, matched))
+            .collect()
+    }
 }
 
 /// One editable field, its widget decided by the schema property type.
@@ -820,7 +860,14 @@ impl App {
             theme: Theme::dark(),
             snapshot: Snapshot::default(),
             supervisor: super::source::Supervisor::new(),
-            status: ("Ctrl-w n add · : search · F1 help".into(), Severity::Info),
+            // The opening hint names the two ways IN — find a pane, add a pane
+            // — before the ways to look things up. `Ctrl-R` leads because
+            // reaching a pane is the most-used motion in a tiling console, and
+            // a key with no hint is a key nobody finds.
+            status: (
+                "Ctrl-r find · Ctrl-w n add · : search · F1 help".into(),
+                Severity::Info,
+            ),
             help: false,
             dirty: true,
             quit: false,
@@ -1445,7 +1492,7 @@ impl App {
                 return;
             }
             Owner::Picker => {
-                self.picker_key(k.code);
+                self.picker_key(&k);
                 return;
             }
             // A menu owns every key while it is dropped down: one that fell
@@ -3057,26 +3104,47 @@ impl App {
             items,
             sel: 0,
             place,
+            query: String::new(),
         });
     }
 
-    /// Keys while the picker is open: j/k move, Enter places, Esc cancels.
-    fn picker_key(&mut self, code: crossterm::event::KeyCode) {
+    /// Keys while the picker is open: type to filter, ↑/↓ move, Enter places,
+    /// Esc cancels.
+    ///
+    /// Takes the whole EVENT, not just the code. The picker is a text prompt
+    /// now, and given the code alone every control chord arrives stripped of
+    /// its modifier — which is how `Ctrl-W` comes to type a `w` into a search
+    /// box instead of clearing a word from it.
+    ///
+    /// `j`/`k` no longer move the cursor: they are LETTERS the operator is
+    /// typing (`records:`… needs its `k`). The arrows move it, and `Ctrl-N`/
+    /// `Ctrl-P` do too — the same keys the `:` line and the finder use, because
+    /// this is the same shape of thing.
+    fn picker_key(&mut self, k: &KeyEvent) {
         use crossterm::event::KeyCode;
         let Some(picker) = &mut self.picker else {
             return;
         };
-        match code {
+        let chord = Chord::from_event(k);
+        let n = picker.matches().len();
+        let down = chord.code == KeyCode::Down || (chord.ctrl && chord.code == KeyCode::Char('n'));
+        let up = chord.code == KeyCode::Up || (chord.ctrl && chord.code == KeyCode::Char('p'));
+        if down {
+            picker.sel = if n == 0 { 0 } else { (picker.sel + 1) % n };
+            return;
+        }
+        if up {
+            picker.sel = if n == 0 { 0 } else { (picker.sel + n - 1) % n };
+            return;
+        }
+        match chord.code {
             KeyCode::Esc => self.picker = None,
-            KeyCode::Char('j') | KeyCode::Down => {
-                picker.sel = (picker.sel + 1).min(picker.items.len().saturating_sub(1));
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                picker.sel = picker.sel.saturating_sub(1);
-            }
             KeyCode::Enter => {
-                let Some(kind) = picker.items.get(picker.sel).cloned() else {
-                    self.picker = None;
+                let Some(kind) = picker.matches().get(picker.sel).map(|(k, _)| k.to_string())
+                else {
+                    // Nothing matched: say so rather than closing on a query
+                    // the operator is still editing.
+                    self.status = ("nothing matched".into(), Severity::Warn);
                     return;
                 };
                 let place = picker.place;
@@ -3088,7 +3156,16 @@ impl App {
                     Place::SplitCols => self.tree.wrap_split(SplitLayout::Cols, spec),
                 }
             }
-            _ => {}
+            // The shared line editor, so this search box answers `Ctrl-W` and
+            // `Ctrl-U` exactly as every other prompt in the console does.
+            _ => {
+                if super::ui::edit_end(&mut picker.query, chord) {
+                    // The selection indexes the FILTERED list, so it has to go
+                    // back to the top when the filter changes or it would point
+                    // at whatever now happens to sit at that position.
+                    picker.sel = 0;
+                }
+            }
         }
     }
 
@@ -3973,40 +4050,67 @@ impl App {
         f.render_widget(Paragraph::new(lines), inner);
     }
 
+    /// The add-widget picker: a search box over the kinds that can be placed.
+    ///
+    /// Drawn like the finder, because it IS the finder's shape — a query line,
+    /// then the ranked list under it. The catalogue grows with every widget
+    /// added and with two entries per entity type the server declares, so the
+    /// plain scrolling list it used to be was a wall of names to walk with `j`.
     fn render_picker(&self, f: &mut Frame, picker: &Picker) {
-        use ratatui::layout::Rect;
-        use ratatui::widgets::{Block, BorderType, Borders, Clear};
+        use ratatui::text::Span;
+        use ratatui::widgets::Clear;
         let area = f.area();
-        let w = 34u16.min(area.width.saturating_sub(4));
-        let h = (picker.items.len() as u16 + 2).min(area.height.saturating_sub(2));
-        let rect = Rect {
-            x: (area.width.saturating_sub(w)) / 2,
-            y: (area.height.saturating_sub(h)) / 2,
-            width: w,
-            height: h,
-        };
+        let matches = picker.matches();
+        let w = 44u16.min(area.width.saturating_sub(4));
+        // Query line + the matches + the frame, bounded by the screen.
+        let h = (matches.len() as u16 + 3)
+            .max(6)
+            .min(area.height.saturating_sub(2));
+        let rect = super::ui::centered(area, w, h);
         f.render_widget(Clear, rect);
-        let block = Block::default()
-            .title(" add widget ")
-            .title_style(self.theme.title())
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(self.theme.border(true))
-            .style(self.theme.panel());
-        let inner = block.inner(rect);
-        f.render_widget(block, rect);
-        let lines: Vec<Line> = picker
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, kind)| {
-                if i == picker.sel {
-                    Line::styled(format!("▸ {kind}"), self.theme.focus())
+        let inner = super::ui::modal_frame(
+            f,
+            &self.theme,
+            rect,
+            &format!("add widget · {} of {}", matches.len(), picker.items.len()),
+        );
+        if inner.height == 0 {
+            return;
+        }
+
+        let mut lines: Vec<Line> = vec![Line::from(vec![
+            Span::styled("/ ", self.theme.title()),
+            Span::raw(picker.query.clone()),
+            Span::styled("▏", self.theme.focus()),
+        ])];
+        // Window the list so the selection is always on screen — a selection
+        // scrolled out of view is indistinguishable from no selection at all.
+        let rows = inner.height.saturating_sub(1) as usize;
+        let top = picker.sel.saturating_sub(rows.saturating_sub(1));
+        for (i, (kind, matched)) in matches.iter().enumerate().skip(top).take(rows) {
+            let on = i == picker.sel;
+            let base = if on {
+                self.theme.focus()
+            } else {
+                self.theme.base()
+            };
+            let mut spans = vec![Span::styled(
+                if on { "▸ " } else { "  " },
+                self.theme.focus(),
+            )];
+            // The matched characters bright, the rest plain — the same way the
+            // finder and the completion popup show why a fuzzy hit is listed.
+            for (ci, ch) in kind.chars().enumerate() {
+                let style = if matched.contains(&ci) {
+                    base.fg(self.theme.accent)
+                        .add_modifier(ratatui::style::Modifier::BOLD)
                 } else {
-                    Line::raw(format!("  {kind}"))
-                }
-            })
-            .collect();
+                    base
+                };
+                spans.push(Span::styled(ch.to_string(), style));
+            }
+            lines.push(Line::from(spans));
+        }
         f.render_widget(Paragraph::new(lines), inner);
     }
 }
@@ -5640,12 +5744,17 @@ mod tests {
         assert!(app.picker.is_some());
         let f = frame(&mut app, 100, 16);
         assert!(f.contains("add widget"), "picker overlay: {f}");
-        // walk down to the "runs" catalog entry, then place it
+        // TYPE to find it. `j` no longer walks the list — it is a letter, and
+        // every kind worth naming has letters in it.
         let target = "runs";
-        let idx = widget::catalog().iter().position(|k| *k == target).unwrap();
-        for _ in 0..idx {
-            app.handle_key(key(KeyCode::Char('j'), false));
+        for c in target.chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
         }
+        assert_eq!(
+            app.picker.as_ref().map(|p| p.matches()[0].0),
+            Some(target),
+            "the typed kind is the top match"
+        );
         app.handle_key(key(KeyCode::Enter, false));
         assert!(app.picker.is_none(), "picker closed");
         // a 'runs' leaf was added beside the original 'bots'
@@ -6271,6 +6380,67 @@ mod tests {
         assert!(app.find.is_none());
         let after = app.tree.focused_leaf().map(Tile::id);
         assert_ne!(after, before, "focus moved to the newly placed widget");
+    }
+
+    /// The picker is a search BOX: typing filters it fuzzily, the arrows move
+    /// the selection, and the letters that were typed go into the query rather
+    /// than being read as motions.
+    #[test]
+    fn the_widget_picker_filters_fuzzily_as_you_type() {
+        let mut app = sample_app();
+        app.open_picker(Place::Add);
+        let all = app.picker.as_ref().expect("open").matches().len();
+        assert!(all > 5, "the whole catalogue to start: {all}");
+
+        // A SCATTERED query, not a prefix — the same matcher the `:` line and
+        // the finder use, so `nws` reaches `news` wherever it is typed.
+        for c in "nws".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        let p = app.picker.as_ref().expect("still open");
+        assert_eq!(p.query, "nws", "the letters went into the query");
+        assert_eq!(p.matches()[0].0, "news", "a subsequence found it");
+        assert!(p.matches().len() < all, "and the list narrowed");
+        // The matched positions come back with it, so the list can light them.
+        let (kind, matched) = &p.matches()[0];
+        let chars: Vec<char> = kind.chars().collect();
+        for (q, at) in "nws".chars().zip(matched) {
+            assert_eq!(chars[*at], q);
+        }
+
+        // `Ctrl-W` clears the word rather than typing a `w` into it.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        assert_eq!(app.picker.as_ref().expect("open").query, "");
+
+        // The ARROWS move the selection; `j` would be a letter. Checked on the
+        // unfiltered list, where there is somewhere to move to.
+        let before = app.picker.as_ref().expect("open").sel;
+        app.handle_key(key(KeyCode::Down, false));
+        let after = app.picker.as_ref().expect("open").sel;
+        assert_ne!(after, before, "the arrow moved it");
+        app.handle_key(key(KeyCode::Char('j'), false));
+        assert!(
+            app.picker.as_ref().expect("open").query.ends_with('j'),
+            "`j` is typed, not a motion"
+        );
+    }
+
+    /// Enter on a query that matches nothing says so and stays open — closing
+    /// on a query still being edited would throw the typing away.
+    #[test]
+    fn the_picker_refuses_to_place_nothing() {
+        let mut app = sample_app();
+        app.open_picker(Place::Add);
+        for c in "zzqqzz".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        assert!(app.picker.as_ref().expect("open").matches().is_empty());
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.picker.is_some(), "still open, with the query intact");
+        assert!(app.status.0.contains("nothing matched"), "{}", app.status.0);
+        // Esc still gets out.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(app.picker.is_none());
     }
 
     /// The bottom drawer is a SURFACE, not one feature\'s overlay: a widget —
