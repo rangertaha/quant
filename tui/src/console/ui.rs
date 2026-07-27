@@ -795,15 +795,13 @@ pub fn rule_row(
             spans.push(Span::styled(" │ ", theme.border(false)));
         }
         let w = widths.get(i).copied().unwrap_or(10) as usize;
-        // Truncate rather than wrap: a row that reflows breaks the columns.
-        let text: String = if cell.chars().count() > w {
-            cell.chars()
-                .take(w.saturating_sub(1))
-                .chain(['…'])
-                .collect()
-        } else {
-            format!("{cell:<w$}")
-        };
+        // Truncate rather than wrap: a row that reflows breaks the columns. In
+        // COLUMNS, via `text::pad` — measuring and padding in characters is the
+        // mistake `text` exists to prevent, and these cells hold whatever the
+        // operator typed. A three-ideograph filter value counted as 3 was given
+        // 3 columns and drew 6, shifting the `×` and every cell after it out of
+        // line with the ASCII rows above.
+        let text = super::text::pad(cell, w, false);
         let style = if focused && i == 0 {
             theme.focus().add_modifier(Modifier::BOLD)
         } else {
@@ -936,6 +934,43 @@ pub fn buttons(theme: &Theme, labels: &[&str], focused: usize) -> Line<'static> 
 
 #[cfg(test)]
 mod tests {
+
+    /// Every shared row builder measures in COLUMNS, so a wide-glyph cell
+    /// occupies the same space an ASCII one does.
+    ///
+    /// The class test for the mistake `text` exists to prevent. `render_rows`
+    /// was fixed for it once, `rule_row` and the which-key drawer made it
+    /// again, and `popup_area` made it a third time — each in good faith,
+    /// because nothing failed. A row builder that pads in `chars().count()`
+    /// now fails the build.
+    #[test]
+    fn every_shared_row_builder_measures_in_columns() {
+        let theme = Theme::dark();
+        let widths = [10u16, 8, 6];
+        // The same shape twice: ASCII, then wide glyphs of the same CHARACTER
+        // count. If a builder counts characters the two come out different
+        // widths; if it counts columns they are identical.
+        let ascii = rule_row(&theme, &["abc", "de", "f"], &widths, false, true);
+        let wide = rule_row(&theme, &["比特币", "买入", "卖"], &widths, false, true);
+        assert_eq!(
+            ascii.width(),
+            wide.width(),
+            "rule_row: {:?} vs {:?}",
+            ascii.to_string(),
+            wide.to_string()
+        );
+
+        // And an over-long cell is cut to its budget rather than overrunning it
+        // — 20 ideographs are 40 columns, and a 6-column slot must stay 6.
+        let long = rule_row(&theme, &["x", "y", &"比".repeat(20)], &widths, false, true);
+        assert_eq!(long.width(), ascii.width(), "an over-long cell is cut, not spilled");
+
+        // `result_spans` — the finder / completion / action-menu row — is held to
+        // the same rule.
+        let a = Line::from(result_spans(&theme, " 1 ", "abcde", &[], false, 20));
+        let w = Line::from(result_spans(&theme, " 1 ", "比特币买入", &[], false, 20));
+        assert_eq!(a.width(), w.width(), "result_spans");
+    }
     use super::*;
     use crossterm::event::KeyCode;
 

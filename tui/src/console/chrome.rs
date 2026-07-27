@@ -528,14 +528,16 @@ pub fn drawer_layout(entries: &[WhichKey], width: u16, max_rows: usize) -> Drawe
             col_w: 0,
         };
     }
-    let key_w = entries
-        .iter()
-        .map(|e| e.key.chars().count())
-        .max()
-        .unwrap_or(1);
+    // COLUMNS, not chars. `display()` is operator-supplied keymap help, so it
+    // can hold wide glyphs — counted as characters, three ideographs measured 3
+    // and drew 6, the row overran the drawer's width, `Paragraph` clipped the
+    // last hint mid-label, and `drawer_overflow` reported nothing hidden. A
+    // hint truncated to `h → ` is a key with no meaning, which is what the
+    // `fits` bound below exists to prevent.
+    let key_w = entries.iter().map(|e| super::text::cols(&e.key)).max().unwrap_or(1);
     let label_w = entries
         .iter()
-        .map(|e| e.display().chars().count())
+        .map(|e| super::text::cols(&e.display()))
         .max()
         .unwrap_or(1);
     // `key → label`
@@ -594,7 +596,7 @@ pub fn render_drawer(
     let l = drawer_layout(entries, area.width, max_rows);
     let key_w = entries
         .iter()
-        .map(|e| e.key.chars().count())
+        .map(|e| super::text::cols(&e.key))
         .max()
         .unwrap_or(1);
 
@@ -605,7 +607,7 @@ pub fn render_drawer(
             let Some(e) = entries.get(col * l.rows + row) else {
                 continue;
             };
-            let pad = key_w.saturating_sub(e.key.chars().count());
+            let pad = key_w.saturating_sub(super::text::cols(&e.key));
             spans.push(Span::styled(
                 format!("{}{}", " ".repeat(pad), e.key),
                 Style::default()
@@ -618,7 +620,7 @@ pub fn render_drawer(
                 Style::default().bg(theme.panel).fg(theme.muted),
             ));
             let label = e.display();
-            let shown = label.chars().count();
+            let shown = super::text::cols(&label);
             // A group reads as a folder, an action as itself — told apart by
             // colour, since both are just words.
             spans.push(Span::styled(
@@ -682,6 +684,46 @@ pub fn render_drawer(
 
 #[cfg(test)]
 mod tests {
+
+    /// The drawer's layout measures its hints in COLUMNS, so a wide-glyph label
+    /// gets the space it will actually occupy.
+    ///
+    /// Measured as characters, three ideographs counted 3 and drew 6: the row
+    /// overran the drawer's width, `Paragraph` clipped the last hint mid-label,
+    /// and `drawer_overflow` reported nothing hidden — a key with no meaning,
+    /// which the `fits` bound exists to prevent.
+    #[test]
+    fn the_drawer_measures_its_hints_in_columns() {
+        let hint = |key: &str, label: &str| WhichKey {
+            key: key.to_string(),
+            label: label.to_string(),
+            group: 0,
+        };
+        let ascii: Vec<WhichKey> = (0..3).map(|i| hint(&format!("{i}"), "abcde")).collect();
+        let wide: Vec<WhichKey> = (0..3).map(|i| hint(&format!("{i}"), "比特币买入")).collect();
+        let a = drawer_layout(&ascii, 40, 8);
+        let w = drawer_layout(&wide, 40, 8);
+        assert!(
+            w.col_w > a.col_w,
+            "five ideographs are ten columns, not five: {} vs {}",
+            w.col_w,
+            a.col_w
+        );
+        // And the wider cell means fewer fit, which the overflow count reports
+        // rather than the renderer clipping in silence.
+        assert!(
+            w.cols <= a.cols,
+            "wide hints do not claim to fit as many: {} vs {}",
+            w.cols,
+            a.cols
+        );
+        assert!(
+            (w.col_w + GUTTER) * w.cols <= 40 + GUTTER,
+            "and what it claims fits, fits: col_w {} x cols {}",
+            w.col_w,
+            w.cols
+        );
+    }
 
     /// A completion with these offers and nothing else set.
     fn offers(texts: &[&str]) -> Completion {
