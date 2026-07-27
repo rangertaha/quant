@@ -28,6 +28,19 @@ use crate::console::table::{rows_against, Table};
 /// it on a healthy connection.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long the TCP/TLS handshake may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to wait for RESPONSE HEADERS after the connection is up.
+///
+/// `IDLE_TIMEOUT` starts only once headers have arrived, so without this the
+/// request phase was unbounded: a proxy that completes the handshake and never
+/// answers (no healthy backend behind it) left the driver parked in `send()`
+/// forever. The service sat in `Starting` — spinner on the progress surface, no
+/// error, no retry — which is exactly the picture the http driver's own doc
+/// calls unacceptable.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Cap on one line's length, so a server that never sends a newline cannot make
 /// the console allocate without bound.
 const MAX_LINE: usize = 1 << 20;
@@ -40,6 +53,9 @@ const MAX_FRAME: usize = 8 << 20;
 
 pub struct SseSource {
     cfg: Config,
+    /// The header deadline, overridable so a test does not have to wait
+    /// [`HEADER_TIMEOUT`] to prove the deadline exists.
+    header_timeout: Duration,
     /// Carried across reconnects so a flapping stream does not reset its
     /// header — and so row identities keep advancing rather than restarting at
     /// `#0` and colliding with rows already on screen.
@@ -51,6 +67,7 @@ impl SseSource {
     pub fn new(cfg: &Config) -> SseSource {
         SseSource {
             cfg: cfg.clone(),
+            header_timeout: HEADER_TIMEOUT,
             columns: Vec::new(),
             seen: 0,
         }
@@ -74,16 +91,40 @@ impl DataSource for SseSource {
         let token = Config::resolve(&self.cfg.token)?;
 
         // No overall timeout: the response never completes by design. The idle
-        // deadline below is what bounds it — a `reqwest` timeout here would kill
-        // a healthy stream on the dot.
+        // deadline below is what bounds the BODY — a `reqwest` timeout here
+        // would kill a healthy stream on the dot.
+        //
+        // The handshake and the header phase are a different matter, and used to
+        // be bounded by nothing at all. Both are now, because neither can kill a
+        // stream that is working: by the time a stream is delivering, both have
+        // already happened.
         let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .map_err(SourceError::transient)?;
         let mut req = client.get(&url).header("Accept", "text/event-stream");
         if !token.is_empty() {
             req = req.bearer_auth(token);
         }
-        let resp = req.send().await.map_err(SourceError::transient)?;
+        // Deadlined AND cancellable. `req.send().await` was neither: a parked
+        // request never observed the cancel, so closing the pane dropped the
+        // `Service` while its driver stayed alive holding the socket — open and
+        // close the pane N times and the process held N stuck tasks.
+        let resp = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            r = tokio::time::timeout(self.header_timeout, req.send()) => match r {
+                Err(_) => {
+                    return Err(SourceError::transient(format!(
+                        "no response headers for {}s — the server accepted the \
+                         connection and never answered",
+                        self.header_timeout.as_secs_f32()
+                    )))
+                }
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => return Err(SourceError::transient(e)),
+            },
+        };
         if !resp.status().is_success() {
             return Err(SourceError::Transient(format!("HTTP {}", resp.status())));
         }
@@ -296,6 +337,83 @@ mod tests {
             out.extend(p.push(c.as_bytes()).expect("well-formed"));
         }
         out
+    }
+
+    /// A server that accepts the connection and never answers is BOUNDED, and
+    /// the wait is CANCELLABLE.
+    ///
+    /// Regression, two halves of the same line. `IDLE_TIMEOUT` starts only once
+    /// headers arrive, so the request phase was unbounded — a proxy with no
+    /// healthy backend left the driver parked in `send()` forever, the service
+    /// stuck in `Starting` with no error and no retry. And `send().await` was
+    /// not raced against `cancel`, so closing the pane dropped the `Service`
+    /// while the driver stayed alive holding the socket: open and close the pane
+    /// N times and the process held N stuck tasks.
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_bounded_and_cancellable() {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Arc;
+        use tokio::sync::{mpsc, watch};
+
+        // A listener that accepts and then says nothing, ever.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _accepting = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock); // hold it open; never write
+            }
+        });
+
+        let driver = |ms: u64| {
+            let mut cfg = Config::new("hung", "sse");
+            cfg.dsn = format!("http://{addr}/stream");
+            let mut d = SseSource::new(&cfg);
+            d.header_timeout = Duration::from_millis(ms);
+            d
+        };
+        let parts = || {
+            let (tx, _rx) = mpsc::channel(8);
+            Sink::new(tx, Arc::new(AtomicU64::new(0)))
+        };
+
+        // 1. The deadline fires, as a TRANSIENT error — so the supervisor
+        //    retries with backoff instead of leaving a spinner turning.
+        let (_keep, rx) = watch::channel(false);
+        // Under an outer timeout so a REGRESSION fails this test instead of
+        // hanging it. Without the deadline the driver parks forever, and a test
+        // that hangs blocks the suite rather than reporting the defect.
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver(80).run(parts(), Cancel::new(rx)),
+        )
+        .await
+        .expect("the driver bounded its own wait rather than parking")
+        .expect_err("the deadline fires");
+        assert!(
+            matches!(err, SourceError::Transient(_)),
+            "transient, so it is retried: {err:?}"
+        );
+        assert!(
+            format!("{err:?}").contains("never answered"),
+            "and it says what happened: {err:?}"
+        );
+
+        // 2. And a cancel while parked returns PROMPTLY and cleanly — the task
+        //    does not outlive the service that owned it.
+        let (stop, rx) = watch::channel(false);
+        let mut hung = driver(30_000);
+        let sink = parts();
+        let run = tokio::spawn(async move { hung.run(sink, Cancel::new(rx)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.send(true).expect("receiver alive");
+        let out = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("the driver observed the cancel rather than staying parked")
+            .expect("no panic");
+        assert!(out.is_ok(), "a cancellation is not a failure: {out:?}");
     }
 
     #[test]
