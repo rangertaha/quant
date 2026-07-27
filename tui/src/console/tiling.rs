@@ -2963,10 +2963,12 @@ impl App {
         Sources {
             focused_tab: self
                 .focused_root_tab()
-                .and_then(|i| match &self.tree {
-                    Tile::Split { children, .. } => {
-                        children.get(i).map(|c| super::render::tab_name(c, i))
-                    }
+                .and_then(|id| match &self.tree {
+                    Tile::Split { children, .. } => children
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.id() == id)
+                        .map(|(i, c)| super::render::tab_name(c, i)),
                     _ => None,
                 })
                 .unwrap_or_default(),
@@ -3935,11 +3937,11 @@ impl App {
             _ => ("widget", rest.join(" ")),
         };
         let target = if what == "tab" {
-            let Some(i) = self.focused_root_tab() else {
+            let Some(id) = self.focused_root_tab() else {
                 self.status = ("no tab to rename".into(), Severity::Warn);
                 return;
             };
-            super::render::RenameTarget::Tab(i)
+            super::render::RenameTarget::Tab(id)
         } else {
             let Some(id) = self.focused_pane().map(Tile::id) else {
                 self.status = ("nothing focused".into(), Severity::Warn);
@@ -3964,13 +3966,20 @@ impl App {
     }
 
     /// Which root tab is showing, if the root is a tab strip at all.
-    fn focused_root_tab(&self) -> Option<usize> {
+    /// The ID of the workspace the strip is showing — what `:rename tab` acts on.
+    ///
+    /// An id, not the index it used to be: an index is unique to one container
+    /// and the render walk compared it against every tabbed split's own local
+    /// indices, so a rename drew its cursor on a nested container's first tab
+    /// too.
+    fn focused_root_tab(&self) -> Option<u64> {
         match &self.tree {
             Tile::Split {
                 layout: SplitLayout::Tabbed | SplitLayout::Stacked,
+                children,
                 focused,
                 ..
-            } => Some(*focused),
+            } => children.get(*focused).map(Tile::id),
             _ => None,
         }
     }
@@ -3981,10 +3990,12 @@ impl App {
         match target {
             // The STORED name, not the shouted label: seeding from the strip
             // retyped `monitor` as `MONITOR` and persisted it.
-            super::render::RenameTarget::Tab(i) => match &self.tree {
+            super::render::RenameTarget::Tab(id) => match &self.tree {
                 Tile::Split { children, .. } => children
-                    .get(i)
-                    .map(|c| super::render::tab_name(c, i))
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.id() == id)
+                    .map(|(i, c)| super::render::tab_name(c, i))
                     .unwrap_or_default(),
                 _ => String::new(),
             },
@@ -4021,14 +4032,16 @@ impl App {
         let name = name.trim();
         let slot = (!name.is_empty()).then(|| name.to_string());
         let done = match target {
-            super::render::RenameTarget::Tab(i) => match &mut self.tree {
-                Tile::Split { children, .. } => match children.get_mut(i) {
-                    Some(child) => {
-                        set(child, slot);
-                        true
+            super::render::RenameTarget::Tab(id) => match &mut self.tree {
+                Tile::Split { children, .. } => {
+                    match children.iter_mut().find(|c| c.id() == id) {
+                        Some(child) => {
+                            set(child, slot);
+                            true
+                        }
+                        None => false,
                     }
-                    None => false,
-                },
+                }
                 _ => false,
             },
             super::render::RenameTarget::Pane(id) => walk(&mut self.tree, id, slot),
@@ -7217,8 +7230,12 @@ mod tests {
         assert!(done.contains("MONITOR!!"), "the typing landed: {done}");
         // Shown uppercase, STORED as typed — a rename must not change the case
         // of a name it was not asked to change.
+        let ws = match &app.tree {
+            Tile::Split { children, .. } => children[0].id(),
+            _ => panic!("a split"),
+        };
         assert_eq!(
-            app.current_name(super::super::render::RenameTarget::Tab(0)),
+            app.current_name(super::super::render::RenameTarget::Tab(ws)),
             "monitor!!"
         );
         assert!(
@@ -11110,6 +11127,40 @@ mod tests {
         );
         app.handle_key(alt(KeyCode::Char('A')));
         assert_eq!(app.selected, None, "and cleared: {}", app.status.0);
+    }
+
+    /// A rename shows its cursor in ONE strip, not in every tabbed container.
+    ///
+    /// Regression: `RenameTarget::Tab` was an index into the workspace strip, and
+    /// the render walk compared it against every tabbed split's own local child
+    /// index. Renaming workspace 1 therefore also drew the edit cursor on the
+    /// first tab of a nested tabbed container, so two titles appeared to be under
+    /// edit — and Enter renamed only the workspace, so the nested title reverted.
+    #[test]
+    fn a_rename_cursor_appears_in_one_strip_only() {
+        // ws[ Tabbed[ a, b ] ] — a nested tabbed container inside workspace 1.
+        let nested = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::leaf("bots").named("inner"),
+                Tile::leaf("runs").named("other"),
+            ],
+        );
+        let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![nested]));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+
+        app.run_command("rename tab");
+        let f = frame(&mut app, 100, 20);
+        // The block cursor is the edit marker. Exactly one, in the workspace
+        // strip — not one there and another on the nested container's first tab.
+        assert_eq!(
+            f.matches('\u{2588}').count(),
+            1,
+            "one edit cursor, not two: {f}"
+        );
+        // And the nested container's own title is untouched.
+        assert!(f.contains("INNER"), "the nested tab still reads normally: {f}");
     }
 
     /// An EXPIRED selection is not drawn.

@@ -25,8 +25,16 @@ const MIN_H: u16 = 3;
 /// What a rename in progress is renaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameTarget {
-    /// A root tab, by its index in the root split.
-    Tab(usize),
+    /// A tab, by the id of the CHILD it titles.
+    ///
+    /// By id, not by index. It was an index into the ROOT split — the workspace
+    /// strip — and every `Tabbed`/`Stacked` split at any depth matched it
+    /// against its own local child index. So renaming workspace 1 also drew the
+    /// edit cursor on the first tab of any nested tabbed container, two titles
+    /// appeared to be under edit at once, and Enter renamed only the root one so
+    /// the nested title silently reverted. An index is unique to one container;
+    /// an id is unique to the tree, which is what identifying a node requires.
+    Tab(u64),
     /// A pane, by leaf id.
     Pane(u64),
 }
@@ -690,7 +698,7 @@ fn render_stacked(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
         let active = i == focused;
         // A rename in progress replaces this title, in place — the same rule
         // the strip follows, because it is the same name.
-        let editing = Rename::label_for(cx.rename, RenameTarget::Tab(i));
+        let editing = Rename::label_for(cx.rename, RenameTarget::Tab(child.id()));
         let label = editing
             .clone()
             .unwrap_or_else(|| tab_label(child, i));
@@ -724,7 +732,7 @@ fn render_tabbed(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
         let active = i == focused;
         // A rename in progress replaces this tab's name, in place. The strip is
         // where a tab's name lives, so it is where it is edited.
-        let editing = Rename::label_for(cx.rename, RenameTarget::Tab(i));
+        let editing = Rename::label_for(cx.rename, RenameTarget::Tab(child.id()));
         spans.push(Span::styled(
             format!(
                 " {} ",
