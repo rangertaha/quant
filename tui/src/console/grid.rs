@@ -1596,23 +1596,28 @@ impl Grid {
                         align: vcols[ci].align,
                         tone: host_tone,
                     };
-                    // Precedence: cursor > the marked band > config highlight >
-                    // the host's own semantic tone.
+                    // Precedence: the marked axis > visual selection > config
+                    // highlight > the host's own semantic tone.
                     //
-                    // ONE band tone for both things a grid can mark as a set —
-                    // a visual row range and the current column — because they
-                    // are the same statement ("this is what is marked") and
-                    // cannot appear together: a visual range is a range of
-                    // rows, so it holds the mark on the row axis.
+                    // The marked COLUMN wears the same tone as the marked ROW.
+                    // They are the same statement — "this is where the cursor
+                    // is" — and only ever one of them is on screen, since the
+                    // axis you move is the axis that shows. Toned as the
+                    // visual-range band instead, the column read as a weaker
+                    // kind of selection than the row, which is a distinction
+                    // with nothing behind it.
                     //
                     // The column is banded DOWN the grid, not just lit in its
                     // header: `←`/`→` on a table whose columns all fit changed
                     // one header cell's brightness and nothing else, which
                     // reads as "columns cannot be selected".
-                    let in_band = is_selected || (col_marked && ci == cur_col);
-                    if is_cursor {
+                    if is_cursor || (col_marked && ci == cur_col) {
                         cell.tone = Tone::Focus;
-                    } else if in_band {
+                    } else if is_selected {
+                        // The visual RANGE stays its own, quieter band: it is a
+                        // set of rows the operator has gathered, not the one
+                        // row the cursor is on, and the two are on screen
+                        // together.
                         cell.tone = Tone::Selected;
                     } else if let Some(t) = self.highlight_for(vcols[ci], r, columns) {
                         cell.tone = t;
@@ -2578,14 +2583,18 @@ mod tests {
             .filter(|r| r.key == "r1" || r.key == "r2")
             .collect();
         assert_eq!(body.len(), 2, "both rows drawn");
+        // The column wears the SAME tone the row cursor does — it is the same
+        // statement, and only one of them is ever on screen.
         for r in &body {
-            assert_eq!(r.cells[1].tone, Tone::Selected, "the column band: {r:?}");
-            assert_ne!(r.cells[0].tone, Tone::Selected);
+            assert_eq!(r.cells[1].tone, Tone::Focus, "the column band: {r:?}");
+            assert_ne!(r.cells[0].tone, Tone::Focus, "and only that column");
         }
-        // And no row bar while the column is the marked axis.
+        // No full ROW is marked while the column is the marked axis — one mark
+        // at a time, down the grid instead of across it.
         assert!(
-            body.iter().all(|r| r.cells.iter().all(|x| x.tone != Tone::Focus)),
-            "one mark at a time: {body:?}"
+            body.iter()
+                .all(|r| !r.cells.iter().all(|x| x.tone == Tone::Focus)),
+            "no row bar while the column is marked: {body:?}"
         );
 
         g.handle_key(chord('h'), &c, &data);

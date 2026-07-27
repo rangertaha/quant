@@ -3683,41 +3683,33 @@ impl App {
         let text_w = inner.width.saturating_sub(9) as usize;
         for (i, hit) in matches.iter().enumerate().skip(top).take(rows) {
             let on = i == find.sel;
-            let base = if on {
-                self.theme.focus()
-            } else {
-                self.theme.base()
-            };
-            let mut spans = vec![Span::styled(
-                format!("{:<7} ", hit.item.kind_str()),
-                self.theme.title(),
-            )];
-            // The matched characters are drawn bright and the rest plain, so
-            // the operator can see WHY a fuzzy hit is in the list — without
-            // that a subsequence match reads as a random entry.
-            for (ci, ch) in hit.item.label().chars().enumerate() {
-                let style = if hit.matched.contains(&ci) {
-                    base.fg(self.theme.accent)
-                        .add_modifier(ratatui::style::Modifier::BOLD)
-                } else {
-                    base
-                };
-                spans.push(Span::styled(ch.to_string(), style));
-            }
-            // The description follows, muted, on the same row — it is context
-            // for the name, and a second row per result would halve how many
-            // results fit.
+            // The description rides on the same row as the name — it is context
+            // for it, and a second row per result would halve how many fit. It
+            // is part of the row's TEXT rather than a span appended after, so
+            // the selected row's bar runs behind all of it in one piece.
             let d = hit.item.description();
-            if !d.is_empty() {
+            let text = if d.is_empty() {
+                hit.item.label().to_string()
+            } else {
                 let room = text_w.saturating_sub(super::text::cols(hit.item.label()) + 3);
                 if room > 3 {
-                    spans.push(Span::styled(
-                        format!("   {}", super::text::truncate(d, room)),
-                        self.theme.muted(),
-                    ));
+                    format!(
+                        "{}   {}",
+                        hit.item.label(),
+                        super::text::truncate(d, room)
+                    )
+                } else {
+                    hit.item.label().to_string()
                 }
-            }
-            lines.push(Line::from(spans));
+            };
+            lines.push(Line::from(super::ui::result_spans(
+                &self.theme,
+                &format!("{:<7} ", hit.item.kind_str()),
+                &text,
+                &hit.matched,
+                on,
+                inner.width as usize,
+            )));
         }
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -4094,27 +4086,17 @@ impl App {
         let top = picker.sel.saturating_sub(rows.saturating_sub(1));
         for (i, (kind, matched)) in matches.iter().enumerate().skip(top).take(rows) {
             let on = i == picker.sel;
-            let base = if on {
-                self.theme.focus()
-            } else {
-                self.theme.base()
-            };
-            let mut spans = vec![Span::styled(
+            // The shared ranked-list row: a full-width bar when selected, the
+            // matched characters lit. One element behind this, the finder and
+            // the completion popup, so a highlighted row means one thing.
+            lines.push(Line::from(super::ui::result_spans(
+                &self.theme,
                 if on { "▸ " } else { "  " },
-                self.theme.focus(),
-            )];
-            // The matched characters bright, the rest plain — the same way the
-            // finder and the completion popup show why a fuzzy hit is listed.
-            for (ci, ch) in kind.chars().enumerate() {
-                let style = if matched.contains(&ci) {
-                    base.fg(self.theme.accent)
-                        .add_modifier(ratatui::style::Modifier::BOLD)
-                } else {
-                    base
-                };
-                spans.push(Span::styled(ch.to_string(), style));
-            }
-            lines.push(Line::from(spans));
+                kind,
+                matched,
+                on,
+                inner.width as usize,
+            )));
         }
         f.render_widget(Paragraph::new(lines), inner);
         // The keys, on the bottom row of the box.

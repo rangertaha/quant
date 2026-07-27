@@ -182,6 +182,69 @@ pub fn hints(theme: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
+/// One row of a **ranked, filtered list** — the shape three surfaces share: the
+/// `:` line's completion popup, the pane finder, and the add-widget picker.
+///
+/// Two things every one of them has to get right, and each got differently:
+///
+/// The SELECTED row is a bar. A row marked only by recolouring its text is not
+/// obviously selected — the eye reads a colour difference as emphasis, not as a
+/// cursor — so the row carries a background the full width of the box, padding
+/// included. That is what the grid's cursor row does, and a highlighted row
+/// should mean the same thing wherever it appears.
+///
+/// The MATCHED characters are lit, so the operator can see why a fuzzy hit is
+/// in the list; a subsequence match whose reason cannot be seen reads as a
+/// random entry. On the selected row they are underlined rather than
+/// recoloured, because the bar has already spent the foreground colour and a
+/// second tint on top of it is unreadable on a themed terminal.
+///
+/// With NO query nothing is matched, and then nothing is dimmed either: muting
+/// every character of every row would render an unfiltered list as uniformly
+/// grey. Highlighting means "these matched", which says nothing when there was
+/// nothing to match.
+///
+/// Returns spans rather than a `Line` so a caller can append its own — the
+/// completion popup puts a scrollbar column after them.
+pub fn result_spans(
+    theme: &Theme,
+    lead: &str,
+    text: &str,
+    matched: &[usize],
+    selected: bool,
+    width: usize,
+) -> Vec<Span<'static>> {
+    let base = if selected {
+        theme.cursor()
+    } else {
+        Style::default().bg(theme.panel).fg(theme.text)
+    };
+    let mut spans = vec![Span::styled(lead.to_string(), base)];
+    let room = width.saturating_sub(super::text::cols(lead));
+    let shown = super::text::truncate(text, room);
+    for (i, ch) in shown.chars().enumerate() {
+        let hit = matched.contains(&i);
+        let style = match (selected, hit, matched.is_empty()) {
+            // Selected and matched: underline, the one emphasis left once the
+            // bar has taken the foreground.
+            (true, true, _) => base.add_modifier(Modifier::UNDERLINED),
+            (true, false, _) => base,
+            // Unselected, with a query: hits bright, misses muted.
+            (false, true, _) => base.fg(theme.accent).add_modifier(Modifier::BOLD),
+            (false, false, false) => base.fg(theme.muted),
+            // Unselected, no query: plain. Nothing matched because nothing was
+            // asked, so nothing is dimmed.
+            (false, false, true) => base,
+        };
+        spans.push(Span::styled(ch.to_string(), style));
+    }
+    // Padded to the full width, so a selected row paints as ONE bar rather than
+    // a coloured word with a gap after it.
+    let used = super::text::cols(lead) + super::text::cols(&shown);
+    spans.push(Span::styled(" ".repeat(width.saturating_sub(used)), base));
+    spans
+}
+
 /// The byte offset where the last word of `s` begins — where `Ctrl-W` cuts to.
 ///
 /// Trailing whitespace goes with the word, so `Ctrl-W` after a space deletes the

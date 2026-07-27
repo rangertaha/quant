@@ -226,38 +226,31 @@ pub fn render_completion(f: &mut Frame, area: Rect, theme: &Theme, c: &Completio
     );
     let rows = area.height as usize;
     let scrollbar = c.items.len() > rows;
-    let text_w = area.width.saturating_sub(if scrollbar { 4 } else { 3 }) as usize;
 
     for (row, idx) in (c.top..c.items.len()).take(rows).enumerate() {
         let item = &c.items[idx];
         let selected = idx == c.sel;
-        let bg = if selected { theme.border } else { theme.panel };
-        let base = Style::default().bg(bg);
-        let mut spans = vec![
-            Span::styled(" ", base),
-            Span::styled(item.kind.glyph().to_string(), base.fg(theme.accent)),
-            Span::styled(" ", base),
-        ];
-        // Matched characters bright, the rest muted — and bold when selected so
-        // the row still reads as chosen on a terminal with a weak background.
-        for (i, ch) in item.text.chars().take(text_w).enumerate() {
-            let hit = item.matched.contains(&i);
-            let mut st = base.fg(if hit { theme.text } else { theme.muted });
-            if hit {
-                st = st.add_modifier(Modifier::BOLD);
-            }
-            spans.push(Span::styled(ch.to_string(), st));
-        }
-        let used: usize = 3 + item.text.chars().count().min(text_w);
-        let pad = (area.width as usize).saturating_sub(used + usize::from(scrollbar));
-        spans.push(Span::styled(" ".repeat(pad), base));
+        // The shared ranked-list row — one element behind this popup, the pane
+        // finder and the add-widget picker, so a selected row is the same bar
+        // in all three.
+        let mut spans = super::ui::result_spans(
+            theme,
+            &format!(" {} ", item.kind.glyph()),
+            &item.text,
+            &item.matched,
+            selected,
+            (area.width as usize).saturating_sub(usize::from(scrollbar)),
+        );
         if scrollbar {
             // A one-column track with the thumb over the visible slice.
             let thumb = thumb_rows(c.items.len(), rows, c.top);
             let on = thumb.contains(&row);
+            // The track keeps the panel ground, not the selected row's bar:
+            // it belongs to the popup, not to whichever row it happens to be
+            // beside.
             spans.push(Span::styled(
                 if on { "▐" } else { " " }.to_string(),
-                base.fg(theme.accent),
+                Style::default().bg(theme.panel).fg(theme.accent),
             ));
         }
         f.render_widget(
