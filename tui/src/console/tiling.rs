@@ -619,6 +619,13 @@ pub struct App {
     keys_height_pct: u16,
     /// Per-leaf widget instances (cursor state survives refresh).
     store: super::widget::Store,
+    /// The (kind, config) each live instance in `store` was built from — what
+    /// lets `sync_store` notice that the tree has since been configured
+    /// differently. Keyed and pruned in lockstep with `store`.
+    built: std::collections::HashMap<
+        u64,
+        (String, std::collections::BTreeMap<String, serde_json::Value>),
+    >,
     /// Effect requests a widget's `on_key` emitted, for the run loop to run.
     effects: Vec<super::widget::Request>,
     /// When the app started (staleness grace) and the last successful fetch.
@@ -796,6 +803,7 @@ impl App {
             slide_ms: super::ui::SLIDE_MS,
             keys_height_pct: 75,
             store: super::widget::Store::new(),
+            built: std::collections::HashMap::new(),
             effects: Vec::new(),
             started: Instant::now(),
             last_ok: None,
@@ -868,7 +876,20 @@ impl App {
         self.dirty = true;
     }
 
-    /// Build/drop widget instances so the store mirrors the tree's leaves.
+    /// Build/drop widget instances so the store mirrors the tree's leaves —
+    /// including their CONFIG, not just their existence.
+    ///
+    /// A widget is constructed from its config and caches what it read (the
+    /// source name, the entity type, the grid's rules). Building only into a
+    /// vacant slot therefore left the tree and the instance disagreeing after
+    /// every config change made from the app side: picking a new data source
+    /// wrote the name onto the leaf and the pane went on reading the old one.
+    ///
+    /// Drift rebuilds. That costs the instance's view state (cursor, search,
+    /// and a `mock` pane's generated rows), which is why a change the widget
+    /// made ITSELF is recorded by [`mark_configured`](Self::mark_configured)
+    /// rather than rebuilt — those arrive per keystroke, and the widget has
+    /// already applied them.
     fn sync_store(&mut self) {
         let mut live = std::collections::HashSet::new();
         let mut leaves = Vec::new();
@@ -890,13 +911,33 @@ impl App {
         walk(&self.tree, &mut leaves);
         for (id, kind, config) in leaves {
             live.insert(id);
-            if let std::collections::hash_map::Entry::Vacant(e) = self.store.entry(id) {
-                if let Some(w) = super::widget::build(&kind, &config) {
-                    e.insert(w);
-                }
+            if self.built.get(&id) == Some(&(kind.clone(), config.clone())) {
+                continue;
+            }
+            if let Some(w) = super::widget::build(&kind, &config) {
+                self.store.insert(id, w);
+                self.built.insert(id, (kind, config));
             }
         }
         self.store.retain(|id, _| live.contains(id));
+        self.built.retain(|id, _| live.contains(id));
+    }
+
+    /// Record the focused leaf's config as what its live instance already
+    /// reflects, so [`sync_store`](Self::sync_store) does not rebuild it.
+    ///
+    /// For changes the widget raised itself: hiding a column or committing an
+    /// alert rule writes the config back through the same door an operator's
+    /// edit uses, and rebuilding there would drop the grid out of edit mode on
+    /// the keystroke that made the edit.
+    fn mark_configured(&mut self, id: u64) {
+        if !self.store.contains_key(&id) {
+            return;
+        }
+        if let Some(Tile::Leaf { widget, .. }) = Self::leaf_by_id(&self.tree, id) {
+            self.built
+                .insert(id, (widget.kind.clone(), widget.config.clone()));
+        }
     }
 
     /// Mirror the focused widget's selected record into the snapshot as
@@ -2687,6 +2728,8 @@ impl App {
             for req in reqs {
                 if let super::widget::Request::SetConfig { config } = req {
                     self.set_leaf_config(id, &config);
+                    // The instance made this change and has already applied it.
+                    self.mark_configured(id);
                 } else {
                     self.dispatch_request(req);
                 }
@@ -6929,6 +6972,84 @@ mod tests {
         assert!(
             app.dirty,
             "config change marks the tree dirty for persistence"
+        );
+    }
+
+    /// Repointing a pane at another data source reaches the LIVE widget.
+    ///
+    /// Regression: `set_focused_source` wrote the name onto the tree, but
+    /// `sync_store` only built into a VACANT slot, so the instance kept reading
+    /// the source it was constructed with. The pane went on rendering
+    /// "<old>: not running" — with the config editor showing the NEW name —
+    /// until the console was restarted.
+    #[test]
+    fn changing_the_data_source_reaches_the_live_widget() {
+        let tree = Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("source")]);
+        let mut app = App::new(tree);
+        app.snapshot.set_source(
+            "prices",
+            super::widget::SourceView {
+                table: crate::console::table::Table::from_json(
+                    &serde_json::json!([{"px": "42.5"}]),
+                ),
+                state: "running".into(),
+                error: None,
+                received: 1,
+                quiet_for: Some(0),
+                dropped: 0,
+            },
+        );
+        app.sync_store();
+        assert!(
+            !frame(&mut app, 60, 12).contains("42.5"),
+            "no source picked yet"
+        );
+
+        app.set_focused_source("prices");
+        app.sync_store(); // what the run loop does before every draw
+        let out = frame(&mut app, 60, 12);
+        assert!(out.contains("42.5"), "live widget reads the new source:\n{out}");
+        assert!(
+            app.store
+                .values()
+                .any(|w| w.data_needs().contains(&super::widget::DataKey::Source("prices".into()))),
+            "and asks the supervisor for it"
+        );
+    }
+
+    /// A change the widget made ITSELF does not rebuild it.
+    ///
+    /// The rebuild-on-drift rule above must not fire for a `SetConfig` the
+    /// widget raised: it has already applied the change, and rebuilding would
+    /// throw away the state it is mid-edit in — here, edit mode itself, so
+    /// hiding one column would kick the operator out of the editor before they
+    /// could hide a second.
+    #[test]
+    fn a_widgets_own_config_change_keeps_the_instance() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.snapshot.insert(
+            "/entity/of/trader",
+            serde_json::json!({"entities":[
+                {"id":"entity:a1","props":{"name":"Ada","state":"RUN"}}
+            ]}),
+        );
+        app.sync_store();
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
+        app.handle_key(key(KeyCode::Char('j'), false));
+        app.handle_key(key(KeyCode::Char(' '), false)); // hide → SetConfig
+        app.sync_store();
+        assert_eq!(
+            app.focused_kind(),
+            "table · EDIT",
+            "still the same instance, still editing"
         );
     }
 
