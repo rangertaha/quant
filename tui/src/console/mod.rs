@@ -27,7 +27,6 @@ pub mod fetch;
 pub mod grid;
 pub mod persist;
 pub mod render;
-pub mod script;
 pub mod settings;
 pub mod source;
 pub mod sources;

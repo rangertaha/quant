@@ -6,12 +6,11 @@
 //!   over a [`Snapshot`], `on_key`/`on_click`/`on_scroll` returning effect
 //!   [`Request`]s, no I/O, no drawing),
 //! - the semantic render types ([`Cell`]/[`Row`]/[`Tone`]/[`DataMode`]),
-//! - the grid-adapter helpers (`gcol`/`grid_key`/`grid_poll`/`attach_grid`/…)
-//!   that turn the reusable [`Grid`] substrate into a widget,
+//! - the grid-adapter helpers (`gcol`/`grid_key`/`grid_poll`/…) that turn the
+//!   reusable [`Grid`] substrate into a widget,
 //! - the [`build`]/[`catalog`] registry.
 //!
-//! The concrete built-in widgets live in `builtins`; scripted widgets
-//! (`super::script`) implement the same trait. To add a widget: implement
+//! The concrete built-in widgets live in `builtins`. To add a widget: implement
 //! `Widget` in `builtins`, then register its kind in `build`/`catalog`.
 
 use std::collections::{BTreeMap, HashMap};
@@ -214,8 +213,6 @@ impl Snapshot {
 /// performs I/O itself).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
-    /// Slide up the key-bindings overlay. Read-only, so it needs no confirm.
-    ShowKeys,
     /// Open the create form for a new record of `type_name`.
     New { type_name: String },
     /// Open the edit form for an existing record.
@@ -264,15 +261,6 @@ pub enum Request {
         source: String,
         severity: String,
         message: String,
-    },
-    /// A trusted listener script requested an entity write (create if `id` is
-    /// None). The app opens an operator confirm before applying it; the server
-    /// validates it (RBAC + no reserved types). `source` names the script's data.
-    ScriptWrite {
-        source: String,
-        type_name: String,
-        id: Option<String>,
-        props: Value,
     },
 }
 
@@ -349,7 +337,7 @@ pub trait Widget {
     /// Called after each data refresh so a widget can raise effects on its own
     /// (e.g. a grid firing alert rules).
     ///
-    /// Default: evaluate the grid's alert rules and drain its listener actions.
+    /// Default: evaluate the grid's alert rules and drain its config notices.
     fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
         let Some((c, r)) = self.grid_data(snap) else {
             return Vec::new();
@@ -358,13 +346,6 @@ pub trait Widget {
         match self.grid_mut() {
             Some(g) => grid_poll(g, &c, &r, &source),
             None => Vec::new(),
-        }
-    }
-    /// Attach any trusted listener scripts the widget's config asks for, from
-    /// the console's script registry. Default: the grid's, if there is one.
-    fn attach_scripts(&mut self, registry: &super::script::Registry) {
-        if let Some(g) = self.grid_mut() {
-            attach_grid(g, registry);
         }
     }
 
@@ -389,7 +370,7 @@ pub trait Widget {
     ///
     /// With this, `grid()` and `grid_mut()`, the whole grid contract below is
     /// inherited: keys, polling, clicks, the wheel, the area, the mode chrome,
-    /// the config, raw-key capture and script attachment. Every one of those
+    /// the config and raw-key capture. Every one of those
     /// used to be copied into each widget, and a widget that forgot one lost
     /// that feature SILENTLY — the mouse dead over three panes, a search buffer
     /// eaten by the app's key leaders, a config editor that never drew.
@@ -528,87 +509,43 @@ pub(crate) fn grid_key(
     source: &str,
 ) -> KeyOutcome {
     use super::grid::GridEvent;
-    let ev = grid.handle_key(key, columns, rows);
-    // Any listener hook that a key event triggered surfaces immediately.
-    let mut reqs: Vec<Request> = pending_alerts(grid, source);
-    match ev {
-        GridEvent::Consumed => {}
-        GridEvent::Ignored if reqs.is_empty() => return KeyOutcome::Ignored,
-        GridEvent::Ignored => {}
-        GridEvent::Submit(keys) => reqs.push(Request::Submit {
+    match grid.handle_key(key, columns, rows) {
+        GridEvent::Consumed => KeyOutcome::Consumed,
+        GridEvent::Ignored => KeyOutcome::Ignored,
+        GridEvent::Submit(keys) => KeyOutcome::Effect(vec![Request::Submit {
             source: source.to_string(),
             keys,
-        }),
-        GridEvent::ConfigChanged(config) => reqs.push(Request::SetConfig { config }),
-    }
-    if reqs.is_empty() {
-        KeyOutcome::Consumed
-    } else {
-        KeyOutcome::Effect(reqs)
+        }]),
+        GridEvent::ConfigChanged(config) => {
+            KeyOutcome::Effect(vec![Request::SetConfig { config }])
+        }
     }
 }
 
-/// Evaluate a grid's alert rules (and drain any listener notifications) as
-/// `Alert` requests (shared by every grid-backed widget's `poll`).
+/// Evaluate a grid's alert rules (and drain its config notices) as `Alert`
+/// requests (shared by every grid-backed widget's `poll`).
 pub(crate) fn grid_poll(
     grid: &mut Grid,
     columns: &[Column],
     rows: &[GridRow],
     source: &str,
 ) -> Vec<Request> {
-    let mut reqs: Vec<Request> = grid
-        .poll_alerts(columns, rows)
+    let mut reqs: Vec<Request> = drain_notices(grid, source);
+    reqs.extend(
+        grid.poll_alerts(columns, rows)
+            .into_iter()
+            .map(|fa| alert_request(source, fa)),
+    );
+    reqs
+}
+
+/// Drain a grid's config notices as `Alert` requests — for a widget that raises
+/// them without running alert rules.
+pub(crate) fn drain_notices(grid: &mut Grid, source: &str) -> Vec<Request> {
+    grid.take_notices()
         .into_iter()
         .map(|fa| alert_request(source, fa))
-        .collect();
-    reqs.extend(pending_alerts(grid, source));
-    reqs
-}
-
-/// Drain a grid's listener-produced actions as requests: `notify` → an alert,
-/// `write` → a gated entity write the app confirms with the operator.
-pub(crate) fn pending_alerts(grid: &mut Grid, source: &str) -> Vec<Request> {
-    use super::script::Action;
-    let mut reqs: Vec<Request> = grid
-        .take_pending()
-        .into_iter()
-        .filter_map(|a| match a {
-            Action::Notify { severity, message } => Some(Request::Alert {
-                source: source.to_string(),
-                severity,
-                message,
-            }),
-            Action::Write {
-                type_name,
-                id,
-                props,
-            } => Some(Request::ScriptWrite {
-                source: source.to_string(),
-                type_name,
-                id,
-                props,
-            }),
-            Action::ShowKeys => Some(Request::ShowKeys),
-            // View-reshaping actions are applied inside the grid (push_actions)
-            // and never queued to pending; nothing to route here.
-            Action::SetFilters(_) | Action::HideColumns(_) | Action::ShowColumns(_) => None,
-        })
-        .collect();
-    // If a listener reshaped the grid's view (filters/columns), persist the new
-    // config to the layout — same path an operator edit takes.
-    if grid.take_config_dirty() {
-        reqs.push(Request::SetConfig {
-            config: grid.config_json(),
-        });
-    }
-    reqs
-}
-
-/// Attach (or clear) a grid's listener from the console script registry, per
-/// its config `script`. Shared by every grid-backed widget's `attach_scripts`.
-pub(crate) fn attach_grid(grid: &mut Grid, registry: &super::script::Registry) {
-    let name = grid.script_name().map(String::from);
-    grid.attach(name.and_then(|n| registry.listener(&n)));
+        .collect()
 }
 
 pub(crate) fn alert_request(source: &str, fa: super::grid::FiredAlert) -> Request {
@@ -663,7 +600,7 @@ pub(crate) fn one_route(route: &'static str) -> Vec<DataKey> {
 /// Normalised through [`valid_severity`](super::grid::valid_severity) rather
 /// than matching the words again. The two lists had drifted: the parser accepts
 /// `medium` and `crit`, this did not — and severities reaching here come from
-/// the SERVER and from listener scripts, which never pass through the parser.
+/// the SERVER, which never passes through the parser.
 /// A `crit` alert was drawn as ordinary text, which is the one thing a severity
 /// column exists to prevent.
 pub(crate) fn severity_tone(sev: &str) -> Tone {
@@ -722,8 +659,7 @@ pub(crate) fn prop_str(v: Option<&Value>) -> String {
 }
 
 /// Build a widget from its kind name + config. Returns `None` for an unknown
-/// kind (the caller renders a "unknown widget" cell). Scripted widgets resolve
-/// separately, through the script registry.
+/// kind (the caller renders a "unknown widget" cell).
 pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Widget>> {
     match kind {
         "account" => Some(Box::new(AccountWidget)),
@@ -815,34 +751,6 @@ mod tests {
             );
         }
         assert!(checked >= 9, "the grid widgets were actually exercised");
-    }
-
-    #[test]
-    fn pending_alerts_persists_a_listener_view_reshape() {
-        use crate::console::script::Action;
-        let mut g = Grid::from_config(&BTreeMap::new());
-        // A Notify still maps to an Alert; no reshape → no SetConfig.
-        g.push_actions(vec![Action::Notify {
-            severity: "low".into(),
-            message: "hi".into(),
-        }]);
-        let reqs = pending_alerts(&mut g, "table");
-        assert_eq!(reqs.len(), 1);
-        assert!(matches!(reqs[0], Request::Alert { .. }));
-        // A view reshape (hide a column) → a SetConfig whose config reflects it.
-        g.push_actions(vec![Action::HideColumns(vec!["pnl".into()])]);
-        let reqs = pending_alerts(&mut g, "table");
-        let cfg = reqs
-            .iter()
-            .find_map(|r| match r {
-                Request::SetConfig { config } => Some(config),
-                _ => None,
-            })
-            .expect("a SetConfig is emitted after a reshape");
-        let hidden = cfg.get("hidden").and_then(|v| v.as_array()).unwrap();
-        assert!(hidden.iter().any(|v| v.as_str() == Some("pnl")));
-        // Nothing pending or dirty now → no requests.
-        assert!(pending_alerts(&mut g, "table").is_empty());
     }
 
     #[test]
@@ -1212,9 +1120,8 @@ mod tests {
 
     /// A severity spelled the way the rest of the system accepts it must TONE
     /// the way the rest of the system means it. The parser took `medium`/`crit`
-    /// and this did not — and these strings arrive from the server and from
-    /// listener scripts, neither of which goes through the parser, so a `crit`
-    /// alert was drawn as ordinary text.
+    /// and this did not — and these strings arrive from the server, which does
+    /// not go through the parser, so a `crit` alert was drawn as ordinary text.
     #[test]
     fn every_accepted_severity_spelling_tones_as_itself() {
         for (spelling, want) in [

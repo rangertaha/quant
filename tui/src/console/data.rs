@@ -12,8 +12,7 @@ use crate::client::Result;
 /// Reject a URL path segment that could escape the endpoint it is spliced into.
 /// Entity `type`/`id` values reach `format!("/entity/…/{seg}")`; a `/`, `\`,
 /// `..`, or control char would let URL normalization redirect the request to
-/// another endpoint (a defence-in-depth backstop to the script-boundary check —
-/// the entity-API client must never leave `/entity/…`).
+/// another endpoint — the entity-API client must never leave `/entity/…`.
 fn safe_segment(seg: &str) -> Result<()> {
     // A `..` inside a segment (e.g. a SurrealDB range id `time:1..2`) is not a
     // dot-segment and stays on the entity API — only a whole-segment `.`/`..`

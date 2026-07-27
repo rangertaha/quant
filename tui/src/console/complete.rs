@@ -14,17 +14,15 @@
 //! Neither half touches the terminal. The popup that draws this lives in
 //! `ui.rs`; here it is a scored, sorted list of strings.
 
-use std::collections::BTreeSet;
-
 /// What a candidate IS, which is all the popup needs to pick its glyph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Command,
-    /// A sub-command word, e.g. the `trust` of `:widgets trust`.
+    /// A sub-command word, e.g. the `tab` of `:rename tab`.
     Verb,
     /// An entity type name.
     Type,
-    /// A widget kind or a scripted widget.
+    /// A widget kind.
     Widget,
     /// A root tab.
     Tab,
@@ -56,14 +54,12 @@ pub struct Candidate {
 }
 
 /// What the app knows that completion needs. Passed in rather than reached for,
-/// so this module stays pure and testable: the snapshot, the tile tree and the
-/// script registry are the app's business.
+/// so this module stays pure and testable: the snapshot and the tile tree are
+/// the app's business.
 #[derive(Debug, Default, Clone)]
 pub struct Sources {
     /// Entity type names, from `/entity/types`.
     pub types: Vec<String>,
-    /// Placeable widget kinds, from the widget catalog and the script registry.
-    pub widgets: Vec<String>,
     /// Root tab labels.
     pub tabs: Vec<String>,
     /// The focused tab's STORED name, and the focused pane's — what `:rename`
@@ -248,11 +244,6 @@ fn argument_pool(verb: &str, rest: &[&str], src: &Sources) -> Vec<(String, Kind)
         ("rename", ["widget"]) | ("rename", ["pane"]) => {
             vec![(src.focused_pane.clone(), Kind::Widget)]
         }
-        ("widgets", []) => ["list", "reload", "trust"]
-            .iter()
-            .map(|s| ((*s).to_string(), Kind::Verb))
-            .collect(),
-        ("widgets", ["trust"]) => list(&src.widgets, Kind::Widget),
         // `:search`/`:find` take free text, and everything else takes nothing.
         // Offering a wrong list is worse than offering none: Tab would overwrite
         // what was typed with something unrelated.
@@ -305,14 +296,6 @@ pub fn score(needle: &str, haystack: &str) -> Option<(i32, Vec<usize>)> {
     Some((score, matched))
 }
 
-/// The widget kinds offered by `:widgets trust` — the catalog plus whatever
-/// scripts are loaded, deduplicated and sorted.
-pub fn widget_names(catalog: &[&str], scripts: &[String]) -> Vec<String> {
-    let mut set: BTreeSet<String> = catalog.iter().map(|s| (*s).to_string()).collect();
-    set.extend(scripts.iter().cloned());
-    set.into_iter().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,7 +303,6 @@ mod tests {
     fn sources() -> Sources {
         Sources {
             types: vec!["trader".into(), "team".into(), "instrument".into()],
-            widgets: vec!["equity".into(), "escalate".into()],
             tabs: vec!["monitor".into(), "activity".into()],
             focused_tab: "monitor".into(),
             focused_pane: "bots".into(),
@@ -364,10 +346,8 @@ mod tests {
     fn the_first_word_completes_commands() {
         let all = texts("");
         assert!(all.contains(&"quit".to_string()));
-        assert!(all.contains(&"widgets".to_string()));
         assert_eq!(all.len(), super::super::command::ALL.len());
         // And it narrows as you type.
-        assert_eq!(texts("wid"), vec!["widgets".to_string()]);
         assert!(texts("zzz").is_empty());
     }
 
@@ -387,19 +367,6 @@ mod tests {
         assert_eq!(texts("new tr")[0], "trader");
         assert!(texts("new tr").contains(&"instrument".to_string()));
         assert_eq!(texts("tab mon"), vec!["monitor".to_string()]);
-        assert_eq!(
-            texts("widgets "),
-            vec![
-                "list".to_string(),
-                "reload".to_string(),
-                "trust".to_string()
-            ]
-        );
-        assert_eq!(
-            texts("widgets trust e").len(),
-            2,
-            "both scripts fuzzy-match"
-        );
         // Free-text commands offer nothing rather than something wrong.
         assert!(texts("search ").is_empty());
         assert!(texts("find any").is_empty());
@@ -426,7 +393,6 @@ mod tests {
         // type instead of re-offering `new`.
         assert_eq!(token_at_end("new "), (4, ""));
         assert_eq!(token_at_end("new tr"), (4, "tr"));
-        assert_eq!(token_at_end("widgets trust eq"), (14, "eq"));
     }
 
     /// Tab inserts the highlighted offer; Tab again moves to the next one and
@@ -482,9 +448,9 @@ mod tests {
     #[test]
     fn completing_the_first_word_replaces_only_that_word() {
         let src = sources();
-        let mut c = Completion::compute("wid", &src).expect("offers");
-        assert_eq!(c.cycle("wid", 1), "widgets");
+        let mut c = Completion::compute("ren", &src).expect("offers");
         assert_eq!(c.token_start, 0);
+        assert_eq!(c.cycle("ren", 1), "rename");
     }
 
     #[test]
@@ -538,11 +504,5 @@ mod tests {
         // Tab fills it in, and the rest of the line is the operator's to edit.
         let mut c = Completion::compute("rename tab ", &src).expect("offers");
         assert_eq!(c.cycle("rename tab ", 1), "rename tab monitor");
-    }
-
-    #[test]
-    fn widget_names_merge_the_catalog_and_the_scripts_without_duplicates() {
-        let names = widget_names(&["bots", "runs"], &["equity".into(), "bots".into()]);
-        assert_eq!(names, vec!["bots", "equity", "runs"], "sorted, deduped");
     }
 }

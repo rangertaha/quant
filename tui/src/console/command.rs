@@ -89,12 +89,6 @@ pub const ALL: &[Command] = &[
         help: "create a record of <type>",
     },
     Command {
-        name: "widgets",
-        aliases: &[],
-        args: "",
-        help: "list the available widgets",
-    },
-    Command {
         name: "search",
         aliases: &["s"],
         args: "[term]",

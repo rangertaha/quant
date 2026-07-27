@@ -38,8 +38,8 @@ struct Cli {
     config: Option<std::path::PathBuf>,
 
     /// Layout profile — an independent, separately-saved workspace. Run several
-    /// consoles at once, one per profile. Keybindings, theme, and widget scripts
-    /// stay shared. [default: the unnamed default layout]
+    /// consoles at once, one per profile. Keybindings and theme stay shared.
+    /// [default: the unnamed default layout]
     #[arg(long, short = 'p', value_name = "NAME")]
     profile: Option<String>,
 }

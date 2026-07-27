@@ -26,7 +26,7 @@ use crate::client::Result;
 /// The layout file: `<config>/console/tree.json`.
 /// The layout file for a `profile`: `<config>/console/tree.json` for the default
 /// (unnamed) profile, or `<config>/console/profiles/<name>/tree.json` for a
-/// named one. Keybindings, theme, and widget scripts stay shared at the console
+/// named one. Keybindings and theme stay shared at the console
 /// root — only the layout (and its single-instance lock) is per-profile, so
 /// several consoles can run at once, one per profile.
 fn layout_path(profile: Option<&str>) -> PathBuf {
@@ -107,24 +107,6 @@ fn ref_options(snap: &Snapshot, target: &str) -> Vec<(String, String)> {
         }
     }
     opts
-}
-
-/// A one-line summary of an entity props object for a confirm prompt.
-fn compact_props(props: &serde_json::Value) -> String {
-    match props.as_object() {
-        Some(o) if !o.is_empty() => o
-            .iter()
-            .map(|(k, v)| {
-                let val = match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                format!("{k}={val}")
-            })
-            .collect::<Vec<_>>()
-            .join("   "),
-        _ => "(no properties)".to_string(),
-    }
 }
 
 /// Does the rect contain the cell at `(col, row)`?
@@ -239,13 +221,6 @@ struct Picker {
     items: Vec<String>,
     sel: usize,
     place: Place,
-}
-
-/// A yes/no confirm modal — currently a script's gated entity write. `on_yes`
-/// is the request applied if the operator approves.
-struct Confirm {
-    message: String,
-    on_yes: super::widget::Request,
 }
 
 /// One editable field, its widget decided by the schema property type.
@@ -604,8 +579,6 @@ pub struct App {
     form: Option<Form>,
     /// The modal relations view, when open.
     relations: Option<RelationsView>,
-    /// A modal yes/no confirm (a script's gated write), when open.
-    confirm: Option<Confirm>,
     /// Which tab the widget config modal shows. Kept on the App (not the grid)
     /// because it is pure presentation — switching tabs must never touch what
     /// would be saved.
@@ -635,10 +608,6 @@ pub struct App {
     slide_ms: u128,
     /// How much of the space above the input bar the key overlay may occupy.
     keys_height_pct: u16,
-    /// Script writes raised while a confirm is already open — shown one at a
-    /// time (never overwriting the confirm the operator is deciding on, never
-    /// silently dropped) as each is resolved. Bounded to shed a runaway.
-    confirm_queue: std::collections::VecDeque<Confirm>,
     /// Per-leaf widget instances (cursor state survives refresh).
     store: super::widget::Store,
     /// Effect requests a widget's `on_key` emitted, for the run loop to run.
@@ -693,12 +662,6 @@ pub struct App {
     /// tab is being read rather than edited — the same normal/insert split the
     /// grid itself uses, so a stray keystroke cannot rewrite a description.
     detail_edit: Option<(super::config_modal::Field, String)>,
-    /// Directory the scripted (`.rhai`) widget plugins load from.
-    widgets_dir: PathBuf,
-    /// The trust ledger gating which scripts may load.
-    trust: super::script::Trust,
-    /// The loaded, trusted scripted widgets (kind `script:<name>`).
-    scripts: super::script::Registry,
     /// The layout file this console reads/writes (per profile).
     layout_path: PathBuf,
     /// Clickable root-tab hitboxes from the last render: `(x0, x1, y, index)`.
@@ -733,10 +696,6 @@ const SPACE: Chord = Chord {
 
 /// Cap on the console's fired-alert log (bounds memory; newest are kept).
 const ALERT_LOG_CAP: usize = 200;
-
-/// Cap on queued script-write confirms — a runaway listener can't grow the
-/// queue without bound; beyond this, the newest is dropped (with a log).
-const CONFIRM_QUEUE_CAP: usize = 32;
 
 /// Everything the config editor remembers about ONE widget.
 ///
@@ -791,8 +750,6 @@ enum Owner {
     Relations,
     /// The widget-kind picker.
     Picker,
-    /// A yes/no confirm.
-    Confirm,
     /// The config editor's dropdown, while it is dropped down.
     Dropdown,
     /// A DETAIL field being typed into.
@@ -821,8 +778,6 @@ impl App {
             picker: None,
             form: None,
             relations: None,
-            confirm: None,
-            confirm_queue: std::collections::VecDeque::new(),
             config_tab: super::config_modal::Tab::default(),
             editors: std::collections::HashMap::new(),
             editor_focus: None,
@@ -846,11 +801,6 @@ impl App {
             config_scroll: 0,
             detail_focus: super::config_modal::Field::default(),
             detail_edit: None,
-            widgets_dir: crate::client::paths::config_dir()
-                .join("console")
-                .join("widgets"),
-            trust: super::script::Trust::default(),
-            scripts: super::script::Registry::empty(),
             layout_path: layout_path(None),
             tab_hits: Vec::new(),
             config_tab_hits: Vec::new(),
@@ -882,30 +832,8 @@ impl App {
     }
 
     fn poll_widgets(&mut self) -> Vec<super::widget::Request> {
-        // Keep each widget's leaf id with its requests: `SetConfig` carries no
-        // id, and the store key is the only place it exists. Without this a
-        // poll-raised reshape (a listener's `on_alert`/`on_cursor` hiding a
-        // column) applied to the live grid but was dropped by `run_effect`, so
-        // it silently vanished on restart. Collected first so the snapshot
-        // borrow ends before the tree is written.
         let snap = &self.snapshot;
-        let raised: Vec<(u64, Vec<super::widget::Request>)> = self
-            .store
-            .iter_mut()
-            .map(|(id, w)| (*id, w.poll(snap)))
-            .collect();
-        let mut out = Vec::new();
-        for (id, reqs) in raised {
-            for req in reqs {
-                match req {
-                    super::widget::Request::SetConfig { config } => {
-                        self.set_leaf_config(id, &config)
-                    }
-                    other => out.push(other),
-                }
-            }
-        }
-        out
+        self.store.values_mut().flat_map(|w| w.poll(snap)).collect()
     }
 
     /// Record a fired alert: prepend to the log (bounded), mirror it into the
@@ -931,13 +859,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// Reload the scripted-widget registry from disk under the current trust
-    /// ledger (after a `:widgets trust`/`reload`).
-    fn reload_scripts(&mut self) {
-        self.scripts = super::script::Registry::load(&self.widgets_dir, &self.trust);
-        self.dirty = true;
-    }
-
     /// Build/drop widget instances so the store mirrors the tree's leaves.
     fn sync_store(&mut self) {
         let mut live = std::collections::HashSet::new();
@@ -958,27 +879,15 @@ impl App {
             }
         }
         walk(&self.tree, &mut leaves);
-        // Disjoint field borrows: the registry (read) and the store (mutated).
-        let scripts = &self.scripts;
         for (id, kind, config) in leaves {
             live.insert(id);
             if let std::collections::hash_map::Entry::Vacant(e) = self.store.entry(id) {
-                let built = match kind.strip_prefix("script:") {
-                    Some(name) => scripts.build(name),
-                    None => super::widget::build(&kind, &config),
-                };
-                if let Some(w) = built {
+                if let Some(w) = super::widget::build(&kind, &config) {
                     e.insert(w);
                 }
             }
         }
         self.store.retain(|id, _| live.contains(id));
-        // Attach listener scripts (config `script`) — cheap no-op for widgets
-        // without one; re-run each sync so `:widgets reload` takes effect.
-        let scripts = &self.scripts;
-        for w in self.store.values_mut() {
-            w.attach_scripts(scripts);
-        }
     }
 
     /// Mirror the focused widget's selected record into the snapshot as
@@ -1052,11 +961,11 @@ impl App {
     /// Whether any modal overlay owns input right now. While one is open the
     /// background tree is inert to keyboard AND mouse — otherwise a click could
     /// drive the tree behind a modal (e.g. open a second modal on top of the
-    /// safety-critical script-write confirm, stranding its y/n keys).
+    /// safety-critical form, stranding its keys).
     /// Whether the widget config modal is showing — i.e. the focused widget is
     /// in edit mode. Derived, never stored.
     /// Slide up the key-bindings overlay. The single entry point for BOTH
-    /// triggers — a key binding and a script request — so the two can never
+    /// triggers — a key binding and the `:help` command — so the two can never
     /// open it into different states.
     pub(crate) fn show_keys(&mut self) {
         self.help = true;
@@ -1108,11 +1017,6 @@ impl App {
             });
             out.push(FindItem::Widget {
                 kind: format!("records:{t}"),
-            });
-        }
-        for name in self.scripts.names() {
-            out.push(FindItem::Widget {
-                kind: format!("script:{name}"),
             });
         }
         out
@@ -1257,7 +1161,6 @@ impl App {
                 | Owner::Form
                 | Owner::Relations
                 | Owner::Picker
-                | Owner::Confirm
                 | Owner::DetailField
         )
     }
@@ -1284,8 +1187,6 @@ impl App {
             Owner::Relations
         } else if self.picker.is_some() {
             Owner::Picker
-        } else if self.confirm.is_some() {
-            Owner::Confirm
         } else if self.config_modal_open() && self.config_picker.open && !pending {
             Owner::Dropdown
         } else if self.detail_edit.is_some() {
@@ -1359,10 +1260,6 @@ impl App {
             }
             Owner::Picker => {
                 self.picker_key(k.code);
-                return;
-            }
-            Owner::Confirm => {
-                self.confirm_key(k.code);
                 return;
             }
             // A menu owns every key while it is dropped down: one that fell
@@ -2107,7 +2004,6 @@ impl App {
                 .unwrap_or_default(),
             focused_pane: self.focused_display_name(),
             types,
-            widgets: super::complete::widget_names(super::widget::catalog(), &self.scripts.names()),
             tabs,
         }
     }
@@ -2184,7 +2080,6 @@ impl App {
                 }),
                 None => self.status = (format!("usage: {}", c.usage()), Severity::Warn),
             },
-            "widgets" => self.cmd_widgets(rest),
             "search" => self.cmd_search(rest),
             "find" => self.open_find(&rest.join(" ")),
             "commands" => self.cmd_commands(),
@@ -2499,42 +2394,6 @@ impl App {
         }
     }
 
-    /// `:widgets trust <name>` / `:widgets reload` / `:widgets list` — manage
-    /// the scripted (`.rhai`) widget plugins.
-    fn cmd_widgets(&mut self, rest: &[&str]) {
-        match rest.first().copied() {
-            Some("trust") => {
-                let Some(name) = rest.get(1).copied() else {
-                    self.status = ("usage: widgets trust <name>".into(), Severity::Warn);
-                    return;
-                };
-                let file = self.widgets_dir.join(format!("{name}.rhai"));
-                match std::fs::read(&file) {
-                    Ok(bytes) => {
-                        self.trust.trust(name, &bytes);
-                        self.trust.save();
-                        self.reload_scripts();
-                        self.status = (format!("trusted widget {name}"), Severity::Ok);
-                    }
-                    Err(e) => self.status = (format!("no widget {name}: {e}"), Severity::Error),
-                }
-            }
-            Some("reload") => {
-                self.reload_scripts();
-                self.status = ("widgets reloaded".into(), Severity::Ok);
-            }
-            Some("list") | None => {
-                let loaded = self.scripts.names().join(", ");
-                let skipped = self.scripts.skipped().join("; ");
-                self.status = (
-                    format!("loaded: [{loaded}]  skipped: [{skipped}]"),
-                    Severity::Info,
-                );
-            }
-            Some(other) => self.status = (format!("widgets: unknown '{other}'"), Severity::Warn),
-        }
-    }
-
     /// Persist the layout now (`:w`), honoring read-only mode.
     fn save_layout_now(&mut self) {
         if self.read_only {
@@ -2844,65 +2703,7 @@ impl App {
                     Severity::Ok,
                 );
             }
-            // A script's write is never silent: confirm with the operator first.
-            Request::ScriptWrite {
-                source,
-                type_name,
-                id,
-                props,
-            } => {
-                let verb = if id.is_some() { "UPDATE" } else { "CREATE" };
-                let target = id.clone().map(|i| format!(" {i}")).unwrap_or_default();
-                let message = format!(
-                    "script '{source}' wants to {verb} {type_name}{target}\n{}\n\napply?  y / n",
-                    compact_props(&props)
-                );
-                let confirm = Confirm {
-                    message,
-                    on_yes: Request::Save {
-                        type_name,
-                        record_id: id,
-                        props,
-                    },
-                };
-                // Never overwrite a confirm the operator is mid-decision on, and
-                // never drop one silently: queue it (bounded) and show it when
-                // the current one is resolved.
-                if self.confirm.is_some() {
-                    if self.confirm_queue.len() < CONFIRM_QUEUE_CAP {
-                        self.confirm_queue.push_back(confirm);
-                    } else {
-                        self.push_alert("script", "mid", "write dropped (confirm queue full)");
-                    }
-                } else {
-                    self.confirm = Some(confirm);
-                }
-            }
             other => self.effects.push(other),
-        }
-    }
-
-    /// Keys while a confirm modal is open: `y`/Enter applies, `n`/Esc denies.
-    /// Either way the decision is logged (Notices + status).
-    fn confirm_key(&mut self, code: crossterm::event::KeyCode) {
-        use crossterm::event::KeyCode;
-        self.dirty = true;
-        match code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                if let Some(c) = self.confirm.take() {
-                    self.push_alert("script", "mid", "write approved");
-                    self.effects.push(c.on_yes);
-                }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.confirm = None;
-                self.push_alert("script", "low", "write denied");
-            }
-            _ => return, // an unrelated key doesn't resolve the confirm
-        }
-        // The confirm was resolved (y/n) — show the next queued write, if any.
-        if self.confirm.is_none() {
-            self.confirm = self.confirm_queue.pop_front();
         }
     }
 
@@ -3008,10 +2809,6 @@ impl App {
         for t in widget::entity_types(&self.snapshot) {
             items.push(format!("table:{t}"));
             items.push(format!("records:{t}"));
-        }
-        // Trusted scripted (`.rhai`) widget plugins, placeable like any built-in.
-        for name in self.scripts.names() {
-            items.push(format!("script:{name}"));
         }
         self.picker = Some(Picker {
             items,
@@ -3493,9 +3290,6 @@ impl App {
                 self.config_scroll = hits.body_top;
             }
         }
-        if let Some(c) = &self.confirm {
-            self.render_confirm(f, c);
-        }
         if self.find.is_some() {
             self.render_find(f, body);
         }
@@ -3564,37 +3358,6 @@ impl App {
             ]));
         }
         f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    /// The gated-write confirm modal — a bordered box with the message + y/n.
-    fn render_confirm(&self, f: &mut Frame, c: &Confirm) {
-        use ratatui::layout::Rect;
-        use ratatui::widgets::{Block, BorderType, Borders, Clear};
-        let area = f.area();
-        let w = 60u16.min(area.width.saturating_sub(4));
-        let lines: Vec<&str> = c.message.lines().collect();
-        let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
-        let rect = Rect {
-            x: (area.width.saturating_sub(w)) / 2,
-            y: (area.height.saturating_sub(h)) / 2,
-            width: w,
-            height: h,
-        };
-        f.render_widget(Clear, rect);
-        let block = Block::default()
-            .title(" confirm · script write ")
-            .title_style(self.theme.status(Severity::Warn))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Plain)
-            .border_style(self.theme.status(Severity::Warn))
-            .style(self.theme.panel());
-        let inner = block.inner(rect);
-        f.render_widget(block, rect);
-        let body: Vec<Line> = lines
-            .iter()
-            .map(|l| Line::styled((*l).to_string(), self.theme.title()))
-            .collect();
-        f.render_widget(Paragraph::new(body), inner);
     }
 
     /// The help overlay: the keybindings active in the current mode, plus the
@@ -4010,9 +3773,6 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     if let Ok(text) = std::fs::read_to_string(&kb_path) {
         app.keymap.overlay(super::trie::load_bindings(&text));
     }
-    // Load the trusted scripted (`.rhai`) widget plugins.
-    app.trust = super::script::Trust::load();
-    app.reload_scripts();
     app.read_only = loaded.read_only || !have_write;
     if !seeded.is_empty() {
         // Said once, on the status line: an operator who did not know these
@@ -4128,10 +3888,9 @@ fn event_loop(
                 }
                 reconnecting = false;
             }
-            // Fresh data: let widgets raise effects (grid alert rules, listener
-            // actions). Route each through `dispatch_request` so an alert
-            // becomes a log/notifier effect while a listener `write` opens the
-            // operator confirm — never a silent apply and never a silent drop.
+            // Fresh data: let widgets raise effects (grid alert rules). Route
+            // each through `dispatch_request` so an alert becomes a
+            // log/notifier effect — never a silent apply, never a silent drop.
             let raised = app.poll_widgets();
             for req in raised {
                 app.dispatch_request(req);
@@ -4216,11 +3975,7 @@ fn run_effect(
         Request::New { .. }
         | Request::Edit { .. }
         | Request::Submit { .. }
-        | Request::SetConfig { .. }
-        | Request::ScriptWrite { .. } => {}
-        // A script asking to show the bindings. Read-only, so it applies
-        // directly — there is nothing here for an operator to approve.
-        Request::ShowKeys => app.show_keys(),
+        | Request::SetConfig { .. } => {}
         // A fired alert routes to BOTH the console log (Notices widget) and the
         // server notifier.
         Request::Alert {
@@ -5446,35 +5201,6 @@ mod tests {
     }
 
     #[test]
-    fn script_write_is_confirmed_before_applying() {
-        let mut app = sample_app();
-        let req = || super::widget::Request::ScriptWrite {
-            source: "watch".into(),
-            type_name: "note".into(),
-            id: None,
-            props: serde_json::json!({"text": "hi"}),
-        };
-        // A script write opens a confirm, not an immediate write.
-        app.dispatch_request(req());
-        assert!(app.confirm.is_some(), "opens a confirm modal");
-        assert!(app.take_effects().is_empty(), "nothing applied yet");
-        // Deny → dropped, no write.
-        app.confirm_key(KeyCode::Char('n'));
-        assert!(app.confirm.is_none());
-        assert!(app.take_effects().is_empty(), "denied → no write");
-        // Approve → a Save effect (the server-validated create) is queued.
-        app.dispatch_request(req());
-        app.confirm_key(KeyCode::Char('y'));
-        assert!(app.confirm.is_none());
-        let effects = app.take_effects();
-        assert_eq!(effects.len(), 1);
-        assert!(matches!(
-            &effects[0],
-            super::widget::Request::Save { type_name, record_id: None, .. } if type_name == "note"
-        ));
-    }
-
-    #[test]
     fn double_click_opens_a_record() {
         // A records widget; a double-click on a row opens its edit form.
         let mut spec = WidgetSpec::new("records");
@@ -5536,17 +5262,14 @@ mod tests {
     /// Ctrl-C must quit from ANY state. In raw mode the terminal delivers no
     /// SIGINT — Ctrl-C is just a key event — so an app that does not handle it
     /// ignores the one keystroke every operator reaches for.
-    /// The DATA and SCRIPTS tabs must show the widget's REAL source and
-    /// listener. `Grid::config_json` emits only the rules it owns
-    /// (hidden/columns/filters/highlights/alerts) — `type` and `script` live on
-    /// the leaf — so passing only the grid's half left both tabs permanently
-    /// reading "no source" / "no script attached". (The original test missed it
-    /// by hand-building a config shape no widget produces.)
+    /// The DATA tab must show the widget's REAL source. `Grid::config_json`
+    /// emits only the rules it owns (hidden/columns/filters/highlights/alerts)
+    /// — `type` lives on the leaf — so passing only the grid's half left the
+    /// tab permanently reading "no source". (The original test missed it by
+    /// hand-building a config shape no widget produces.)
     #[test]
-    fn the_modal_shows_the_widgets_real_source_and_script() {
-        let mut spec = spec_from_pick("table:trader");
-        spec.config
-            .insert("script".into(), serde_json::json!("viewshape"));
+    fn the_modal_shows_the_widgets_real_source() {
+        let spec = spec_from_pick("table:trader");
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![Tile::Leaf {
@@ -6195,8 +5918,8 @@ mod tests {
     /// The notices widget must never evaluate alert rules: its rows ARE the
     /// alerts, so a rule firing appends a row with a fresh key, which the next
     /// poll reads as a new crossing — an unbounded loop with a blocking POST
-    /// behind each turn. It says so once instead, and keeps draining listener
-    /// actions.
+    /// behind each turn. It says so once instead, and keeps draining its own
+    /// config notices.
     #[test]
     fn the_notices_widget_cannot_feed_itself_alerts() {
         let mut spec = super::super::tile::WidgetSpec::new("notices");
@@ -6243,16 +5966,9 @@ mod tests {
         app.handle_key(key(KeyCode::Char('c'), true));
         assert!(app.quit, "quits from normal");
 
-        // With a modal open (the confirm owns input, but Ctrl-C still wins).
+        // With a modal open (the picker owns input, but Ctrl-C still wins).
         let mut app = sample_app();
-        app.confirm = Some(Confirm {
-            message: "apply?".into(),
-            on_yes: super::super::widget::Request::Save {
-                type_name: "t".into(),
-                record_id: None,
-                props: serde_json::Value::Null,
-            },
-        });
+        app.open_picker(Place::Add);
         app.handle_key(key(KeyCode::Char('c'), true));
         assert!(app.quit, "quits even with a modal open");
 
@@ -6270,9 +5986,9 @@ mod tests {
 
     #[test]
     fn a_modal_blocks_background_mouse_input() {
-        // While a modal owns input (here the safety-critical script-write
-        // confirm), a background click must be ignored — otherwise it could
-        // drive the tree or stack a second modal over the confirm.
+        // While a modal owns input (here the widget picker), a background click
+        // must be ignored — otherwise it could drive the tree or stack a second
+        // modal over the one the operator is answering.
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![
@@ -6282,14 +5998,7 @@ mod tests {
         );
         let mut app = App::new(tree);
         let _ = frame(&mut app, 80, 12); // populate tab hitboxes
-        app.confirm = Some(Confirm {
-            message: "apply? y / n".into(),
-            on_yes: super::super::widget::Request::Save {
-                type_name: "trader".into(),
-                record_id: None,
-                props: serde_json::Value::Null,
-            },
-        });
+        app.open_picker(Place::Add);
         // Click the second tab — the modal must swallow it.
         let (x0, _, y, _) = *app.tab_hits.iter().find(|&&(.., i)| i == 1).unwrap();
         app.handle_mouse(x0, y);
@@ -6297,42 +6006,8 @@ mod tests {
             matches!(&app.tree, Tile::Split { focused: 0, .. }),
             "background tab click ignored while a modal is open"
         );
-        assert!(app.confirm.is_some(), "the confirm still owns input");
+        assert!(app.picker.is_some(), "the picker still owns input");
         assert!(app.form.is_none(), "no second modal was opened underneath");
-    }
-
-    #[test]
-    fn queued_script_writes_are_shown_one_at_a_time_never_clobbered() {
-        // A script write raised while a confirm is open must NOT overwrite it
-        // (the operator could approve a write they never read) — it queues and
-        // surfaces when the current one is resolved.
-        let mut app = sample_app();
-        let mk = |t: &str| super::super::widget::Request::ScriptWrite {
-            source: "s".into(),
-            type_name: t.into(),
-            id: None,
-            props: serde_json::json!({}),
-        };
-        app.dispatch_request(mk("alpha"));
-        assert!(app.confirm.as_ref().unwrap().message.contains("alpha"));
-        assert!(app.confirm_queue.is_empty());
-        // Second write while the first confirm is open → queued, not shown.
-        app.dispatch_request(mk("beta"));
-        assert!(
-            app.confirm.as_ref().unwrap().message.contains("alpha"),
-            "the first confirm is untouched"
-        );
-        assert_eq!(app.confirm_queue.len(), 1);
-        // Approving the first surfaces the second (and queues its Save effect).
-        app.confirm_key(KeyCode::Char('y'));
-        assert!(
-            app.confirm.as_ref().unwrap().message.contains("beta"),
-            "the queued write is now shown"
-        );
-        assert!(app.confirm_queue.is_empty());
-        // Denying the second closes the modal entirely.
-        app.confirm_key(KeyCode::Char('n'));
-        assert!(app.confirm.is_none());
     }
 
     #[test]
@@ -7009,76 +6684,6 @@ mod tests {
     }
 
     #[test]
-    fn a_poll_raised_reshape_is_persisted_to_its_leaf() {
-        use std::io::Write as _;
-        // A listener reshaping the view from an ALERT (the poll path, not a
-        // key) must persist: SetConfig carries no leaf id, so poll_widgets has
-        // to route it back to the widget's own leaf. Previously it fell through
-        // to run_effect's no-op and the reshape vanished on restart.
-        let dir = std::env::temp_dir().join(format!("quant-poll-reshape-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let src = br#"fn on_alert(a) { #{ hide: "state" } }"#;
-        let mut f = std::fs::File::create(dir.join("hider.rhai")).unwrap();
-        f.write_all(src).unwrap();
-        let mut trust = super::super::script::Trust::default();
-        trust.trust("hider", src);
-
-        let mut spec = spec_from_pick("table:trader");
-        spec.config.insert(
-            "alerts".into(),
-            serde_json::json!([{"col":"state","op":"eq","value":"STOP","severity":"high","message":"halt"}]),
-        );
-        spec.config
-            .insert("script".into(), serde_json::json!("hider"));
-        let leaf_id = Tile::leaf("x").id();
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: leaf_id,
-                name: None,
-                widget: spec,
-            }],
-        );
-        let mut app = App::new(tree);
-        app.widgets_dir = dir.clone();
-        app.trust = trust;
-        app.reload_scripts();
-        app.snapshot.insert(
-            "/entity/of/trader",
-            serde_json::json!({"entities":[{"id":"entity:b1","props":{"state":"STOP"}}]}),
-        );
-        app.sync_store();
-
-        let reqs = app.poll_widgets();
-        // The alert still routes as an effect; the reshape is NOT in the list —
-        // it was applied to the leaf instead of being dropped.
-        assert!(
-            reqs.iter()
-                .all(|r| !matches!(r, super::widget::Request::SetConfig { .. })),
-            "SetConfig is consumed by poll_widgets, not leaked: {reqs:?}"
-        );
-        let hidden = find_leaf_config(&app.tree, leaf_id)
-            .and_then(|c| c.get("hidden").cloned())
-            .unwrap_or(serde_json::Value::Null);
-        assert_eq!(
-            hidden,
-            serde_json::json!(["state"]),
-            "the listener's hide was written through to the layout"
-        );
-    }
-
-    /// The saved config of the leaf with `id` (test helper).
-    fn find_leaf_config(t: &Tile, id: u64) -> Option<serde_json::Map<String, serde_json::Value>> {
-        match t {
-            Tile::Leaf {
-                id: lid, widget, ..
-            } if *lid == id => Some(widget.config.clone().into_iter().collect()),
-            Tile::Split { children, .. } => children.iter().find_map(|c| find_leaf_config(c, id)),
-            Tile::Leaf { .. } => None,
-        }
-    }
-
-    #[test]
     fn fired_alert_logs_to_console_and_notices_widget() {
         // A table with an alert rule fires, and push_alert mirrors it to the
         // Notices widget's synthetic route.
@@ -7130,68 +6735,6 @@ mod tests {
         assert!(rows
             .iter()
             .any(|r| r.cells.iter().any(|c| c.text.contains("halt"))));
-    }
-
-    #[test]
-    fn attached_listener_escalates_a_fired_alert() {
-        use std::io::Write as _;
-        // A trusted listener script escalates any fired alert to critical.
-        let dir = std::env::temp_dir().join(format!("quant-listener-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let src = br#"fn on_alert(a) { #{ notify: #{ severity: "critical", message: "escalate: " + a.message } } }"#;
-        std::fs::File::create(dir.join("watch.rhai"))
-            .unwrap()
-            .write_all(src)
-            .unwrap();
-        let mut trust = super::super::script::Trust::default();
-        trust.trust("watch", src);
-
-        // A table with an alert rule + the listener attached.
-        let mut spec = spec_from_pick("table:trader");
-        spec.config.insert(
-            "alerts".into(),
-            serde_json::json!([{"col":"state","op":"eq","value":"STOP","severity":"high","message":"halt"}]),
-        );
-        spec.config
-            .insert("script".into(), serde_json::json!("watch"));
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: Tile::leaf("x").id(),
-                name: None,
-                widget: spec,
-            }],
-        );
-        let mut app = App::new(tree);
-        app.widgets_dir = dir.clone();
-        app.trust = trust;
-        app.reload_scripts();
-        app.snapshot.insert(
-            "/entity/of/trader",
-            serde_json::json!({"entities":[{"id":"entity:b1","props":{"state":"STOP"}}]}),
-        );
-        app.sync_store(); // builds the widget AND attaches the listener
-
-        // Poll: the rule fires AND the listener escalates it → two alerts.
-        let reqs = app.poll_widgets();
-        for req in reqs {
-            if let super::widget::Request::Alert {
-                source,
-                severity,
-                message,
-            } = req
-            {
-                app.push_alert(&source, &severity, &message);
-            }
-        }
-        assert_eq!(app.alert_log.len(), 2, "rule alert + listener escalation");
-        assert!(
-            app.alert_log.iter().any(|a| a["severity"] == "critical"
-                && a["message"].as_str().unwrap_or("").contains("escalate")),
-            "listener escalation present: {:?}",
-            app.alert_log
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7254,52 +6797,5 @@ mod tests {
             items.iter().any(|k| k == "table:trader"),
             "picker: {items:?}"
         );
-    }
-
-    #[test]
-    fn scripted_widget_places_from_registry_and_renders() {
-        use std::io::Write as _;
-        // A trusted script on disk becomes a placeable `script:<name>` widget.
-        let dir = std::env::temp_dir().join(format!("quant-console-wtest-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let src = br#"
-            fn meta() { #{ min_w: 4, min_h: 1 } }
-            fn data_needs() { ["/account"] }
-            fn view(data) { [ #{ key: "eq", cells: ["EQ", data["/account"].equity] } ] }
-        "#;
-        let mut f = std::fs::File::create(dir.join("myeq.rhai")).unwrap();
-        f.write_all(src).unwrap();
-        let mut trust = super::super::script::Trust::default();
-        trust.trust("myeq", src);
-
-        let tree = Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("empty")]);
-        let mut app = App::new(tree);
-        app.widgets_dir = dir.clone();
-        app.trust = trust;
-        app.reload_scripts();
-        assert_eq!(app.scripts.names(), vec!["myeq".to_string()]);
-
-        // The picker offers it; placing builds the widget from the registry.
-        app.open_picker(Place::Add);
-        let items = &app.picker.as_ref().unwrap().items;
-        assert!(
-            items.iter().any(|k| k == "script:myeq"),
-            "picker: {items:?}"
-        );
-
-        app.tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: Tile::leaf("x").id(),
-                name: None,
-                widget: spec_from_pick("script:myeq"),
-            }],
-        );
-        app.snapshot
-            .insert("/account", serde_json::json!({"equity":"4200.00"}));
-        app.sync_store();
-        let out = frame(&mut app, 60, 10);
-        assert!(out.contains("4200.00"), "scripted widget rendered: {out}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

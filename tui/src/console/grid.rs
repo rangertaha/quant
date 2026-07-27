@@ -13,7 +13,6 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use super::script::{Action, Listener, RowView};
 use super::trie::Chord;
 use super::widget::{Align, Cell, Row, Tone};
 use crossterm::event::KeyCode;
@@ -67,7 +66,7 @@ impl GridCell {
 /// Read a number out of display text: `+2.10%`, `$1,200.00`, `-3` all parse.
 ///
 /// The safety net under [`GridCell::valued`], for cells whose host has not
-/// declared a value (a scripted widget, a JSON source). Strips the decorations
+/// declared a value (a JSON source). Strips the decorations
 /// a formatter adds — sign prefix aside, currency, thousands separators, a
 /// trailing percent or unit-free suffix is NOT stripped, because `12ms` and
 /// `12` are not the same quantity and guessing is how units silently disagree.
@@ -481,9 +480,6 @@ pub enum EditSection {
     Alert,
 }
 
-/// A queued `on_alert` payload: (severity, message, row-key, row-fields).
-type AlertNotify = (String, String, String, Vec<(String, String)>);
-
 /// An alert that just started matching — handed to the host to route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiredAlert {
@@ -534,15 +530,9 @@ pub struct Grid {
     /// Alert `rule|row` keys currently matching — an alert fires once per
     /// crossing (re-arms when the row stops matching).
     fired: BTreeSet<String>,
-    /// The name of a trusted listener script attached via config `script`, and
-    /// the compiled listener once the registry has attached it.
-    script_name: Option<String>,
-    listener: Option<Listener>,
-    /// Notifications a listener hook produced, awaiting drain by the host.
-    pending: Vec<Action>,
-    /// A listener reshaped this grid's view (filters/columns) — set so the host
-    /// persists the new config; cleared by [`Grid::take_config_dirty`].
-    config_dirty: bool,
+    /// Notices about this grid's own config (an unreadable rule, a widget that
+    /// cannot run its rules), awaiting drain by the host.
+    notices: Vec<FiredAlert>,
     area_w: u16,
     area_h: u16,
     /// Config (persisted in the widget's config): hidden columns, filters,
@@ -596,20 +586,16 @@ impl Grid {
         // One notice per unreadable rule, drained by the host like any other:
         // an inactive rule the operator believes is armed is exactly the state
         // an alert exists to prevent.
-        let pending: Vec<Action> = unparsed
+        let notices: Vec<FiredAlert> = unparsed
             .iter()
             .flat_map(|(key, bad)| {
-                bad.iter().map(move |v| Action::Notify {
+                bad.iter().map(move |v| FiredAlert {
                     severity: "mid".into(),
                     message: format!("unreadable {key} rule kept but INACTIVE: {v}"),
+                    row: String::new(),
                 })
             })
             .collect();
-        let script_name = config
-            .get("script")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
         Grid {
             mode: Mode::Normal,
             cursor: 0,
@@ -624,10 +610,7 @@ impl Grid {
             last_ncols: 0,
             prompt: None,
             fired: BTreeSet::new(),
-            script_name,
-            listener: None,
-            pending,
-            config_dirty: false,
+            notices,
             area_w: 0,
             area_h: 0,
             hidden,
@@ -947,20 +930,12 @@ impl Grid {
         // marked the first FILTER while the cursor was still on a column, and
         // `d` then deleted nothing while pointing at a row.
         self.last_ncols = columns.len();
-        // A listener sees every key event.
-        self.fire_key(chord, columns, rows);
         // The cursor is an identity that a refresh may have moved: put the
         // index back on that row before the key acts on it, and record the row
         // it lands on afterwards.
         self.resolve_cursor(columns, rows);
-        let sel_before = self.sel.clone();
         let ev = self.handle_key_inner(chord, columns, rows);
         self.remember_cursor(columns, rows);
-        // A listener sees cursor moves — by row, so a refresh that shuffles the
-        // list under a still cursor is not reported as a move.
-        if self.sel != sel_before {
-            self.fire_cursor(columns, rows);
-        }
         ev
     }
 
@@ -1102,7 +1077,6 @@ impl Grid {
             }
             (Mode::Visual, KeyCode::Enter) | (Mode::Visual, KeyCode::Char('y')) => {
                 let keys = self.selected_keys(columns, rows);
-                self.fire_submit(&keys, columns, rows);
                 self.mode = Mode::Normal;
                 self.anchor = None;
                 return GridEvent::Submit(keys);
@@ -1199,10 +1173,6 @@ impl Grid {
     pub fn poll_alerts(&mut self, columns: &[Column], rows: &[GridRow]) -> Vec<FiredAlert> {
         let mut current = BTreeSet::new();
         let mut newly = Vec::new();
-        // Payloads for the listener's `on_alert` hook — fired after the loop so
-        // it doesn't clash with the `&self.alerts` borrow.
-        let mut to_notify: Vec<AlertNotify> = Vec::new();
-        let has_listener = self.listener.is_some();
         for a in &self.alerts {
             let Some(i) = columns.iter().position(|c| c.key == a.col) else {
                 continue;
@@ -1228,14 +1198,6 @@ impl Grid {
                         } else {
                             a.message.clone()
                         };
-                        if has_listener {
-                            to_notify.push((
-                                a.severity.clone(),
-                                message.clone(),
-                                r.key.clone(),
-                                row_fields(columns, r),
-                            ));
-                        }
                         newly.push(FiredAlert {
                             severity: a.severity.clone(),
                             message,
@@ -1247,39 +1209,12 @@ impl Grid {
             }
         }
         self.fired = current;
-        for (sev, msg, rk, fields) in to_notify {
-            let acts = self
-                .listener
-                .as_ref()
-                .map(|l| {
-                    l.on_alert(
-                        &sev,
-                        &msg,
-                        RowView {
-                            key: &rk,
-                            fields: &fields,
-                        },
-                    )
-                })
-                .unwrap_or_default();
-            self.push_actions(acts);
-        }
         newly
     }
 
-    /// The listener script this grid wants (config `script`), if any.
-    pub fn script_name(&self) -> Option<&str> {
-        self.script_name.as_deref()
-    }
-
-    /// Attach (or clear) the compiled listener the registry built for this grid.
-    pub fn attach(&mut self, listener: Option<Listener>) {
-        self.listener = listener;
-    }
-
-    /// Drain the actions listener hooks have produced since the last call.
-    pub fn take_pending(&mut self) -> Vec<Action> {
-        std::mem::take(&mut self.pending)
+    /// Drain the config notices this grid has raised since the last call.
+    pub fn take_notices(&mut self) -> Vec<FiredAlert> {
+        std::mem::take(&mut self.notices)
     }
 
     /// How many alert rules this grid holds — for a host that does NOT evaluate
@@ -1288,160 +1223,18 @@ impl Grid {
         self.alerts.len()
     }
 
-    /// Queue a notice from the host, drained with the listener's own.
+    /// Queue a notice from the host, drained with the grid's own.
     pub(crate) fn notice(&mut self, severity: &str, message: String) {
-        self.pending.push(Action::Notify {
+        self.notices.push(FiredAlert {
             severity: severity.to_string(),
             message,
+            row: String::new(),
         });
     }
 
-    /// Whether a listener reshaped this grid's VIEW (filters/columns) since the
-    /// last check — the host then persists the new config. Clears the flag.
-    pub fn take_config_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.config_dirty)
-    }
-
-    /// Process listener actions: view-reshaping ones (`SetFilters`/`Hide`/`Show`
-    /// columns) apply to THIS grid immediately (display-only, no confirm) and
-    /// set the config-dirty flag; the rest (`Notify`/`Write`) queue for the host
-    /// to drain and route (a write still goes through the operator confirm).
-    pub(crate) fn push_actions(&mut self, actions: Vec<Action>) {
-        for a in actions {
-            match a {
-                Action::SetFilters(exprs) => {
-                    let new: Vec<Filter> =
-                        exprs.iter().filter_map(|s| parse_filter_expr(s)).collect();
-                    // "Unparseable" must never read as "clear everything": a
-                    // typo'd expression would otherwise wipe (and persist over)
-                    // the operator's saved filters. Clearing requires an
-                    // explicitly EMPTY list; a partial parse is refused whole,
-                    // and the operator is told why.
-                    if new.len() != exprs.len() {
-                        let bad: Vec<&str> = exprs
-                            .iter()
-                            .filter(|s| parse_filter_expr(s).is_none())
-                            .map(|s| s.as_str())
-                            .collect();
-                        self.pending.push(Action::Notify {
-                            severity: "mid".into(),
-                            message: format!("script filter ignored (unparseable): {bad:?}"),
-                        });
-                        continue;
-                    }
-                    // Only dirty on a real change, so a script re-asserting the
-                    // same filter every cursor move doesn't churn persistence.
-                    let changed = new.len() != self.filters.len()
-                        || new
-                            .iter()
-                            .zip(&self.filters)
-                            .any(|(a, b)| filter_json(a) != filter_json(b));
-                    if changed {
-                        self.filters = new;
-                        self.config_dirty = true;
-                    }
-                }
-                Action::HideColumns(cols) => {
-                    for c in cols {
-                        if self.hidden.insert(c) {
-                            self.config_dirty = true;
-                        }
-                    }
-                }
-                Action::ShowColumns(cols) => {
-                    for c in &cols {
-                        if self.hidden.remove(c) {
-                            self.config_dirty = true;
-                        }
-                    }
-                }
-                other => self.pending.push(other),
-            }
-        }
-    }
-
-    /// Fire `on_cursor` for the current cursor row, if a listener is attached.
-    fn fire_cursor(&mut self, columns: &[Column], rows: &[GridRow]) {
-        if self.listener.is_none() {
-            return;
-        }
-        let vis = self.filtered(columns, rows);
-        let Some(row) = vis.get(self.cursor_in(&vis)).copied() else {
-            return;
-        };
-        let fields = row_fields(columns, row);
-        let key = row.key.clone();
-        let acts = self
-            .listener
-            .as_ref()
-            .map(|l| {
-                l.on_cursor(RowView {
-                    key: &key,
-                    fields: &fields,
-                })
-            })
-            .unwrap_or_default();
-        self.push_actions(acts);
-    }
-
-    /// Fire `on_key` for a raw key, if a listener is attached.
-    fn fire_key(&mut self, chord: Chord, columns: &[Column], rows: &[GridRow]) {
-        if self.listener.is_none() {
-            return;
-        }
-        let vis = self.filtered(columns, rows);
-        let row = vis.get(self.cursor_in(&vis)).copied();
-        let fields = row.map(|r| row_fields(columns, r));
-        let key = row.map(|r| r.key.clone());
-        let disp = chord.display();
-        let acts = self
-            .listener
-            .as_ref()
-            .map(|l| {
-                let rv = match (&key, &fields) {
-                    (Some(k), Some(f)) => Some(RowView { key: k, fields: f }),
-                    _ => None,
-                };
-                l.on_key(&disp, rv)
-            })
-            .unwrap_or_default();
-        self.push_actions(acts);
-    }
-
-    /// Fire `on_submit` for the selected rows, if a listener is attached.
-    fn fire_submit(&mut self, keys: &[String], columns: &[Column], rows: &[GridRow]) {
-        if self.listener.is_none() {
-            return;
-        }
-        let owned: Vec<(String, Vec<(String, String)>)> = rows
-            .iter()
-            .filter(|r| keys.contains(&r.key))
-            .map(|r| (r.key.clone(), row_fields(columns, r)))
-            .collect();
-        let views: Vec<RowView> = owned
-            .iter()
-            .map(|(k, f)| RowView { key: k, fields: f })
-            .collect();
-        let acts = self
-            .listener
-            .as_ref()
-            .map(|l| l.on_submit(&views))
-            .unwrap_or_default();
-        self.push_actions(acts);
-    }
-
-    /// Emit a `ConfigChanged` event, firing the listener's `on_config` hook.
-    fn config_changed(&mut self) -> GridEvent {
-        let cfg = self.config_json();
-        if self.listener.is_some() {
-            let acts = self
-                .listener
-                .as_ref()
-                .map(|l| l.on_config(&cfg))
-                .unwrap_or_default();
-            self.push_actions(acts);
-        }
-        GridEvent::ConfigChanged(cfg)
+    /// Emit a `ConfigChanged` event carrying the grid's current config.
+    fn config_changed(&self) -> GridEvent {
+        GridEvent::ConfigChanged(self.config_json())
     }
 
     /// The grid's editable config as JSON, to merge into the widget's persisted
@@ -1741,23 +1534,6 @@ fn row_of(cells: Vec<Cell>) -> Row {
         key: "__chrome__".into(),
         cells,
     }
-}
-
-/// A row's `(column-key, cell-text)` pairs, for a listener [`RowView`].
-fn row_fields(columns: &[Column], row: &GridRow) -> Vec<(String, String)> {
-    columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            (
-                c.key.clone(),
-                row.cells
-                    .get(i)
-                    .map(|cell| cell.text.clone())
-                    .unwrap_or_default(),
-            )
-        })
-        .collect()
 }
 
 /// Case-insensitive substring search, without allocating for the ASCII case.
@@ -2133,102 +1909,6 @@ mod tests {
     }
 
     #[test]
-    fn listener_actions_reshape_columns_and_the_filter_query() {
-        use super::Action;
-        let mut g = Grid::from_config(&BTreeMap::new());
-        g.set_area(60, 12);
-        let c = cols(&["name", "state", "pnl"]);
-        let r = rows(&[("a", &["A", "RUN", "1"]), ("b", &["B", "STOP", "2"])]);
-
-        // Hide a column → gone from the visible set; config marked dirty.
-        g.push_actions(vec![Action::HideColumns(vec!["pnl".into()])]);
-        assert!(g.take_config_dirty(), "a hide marks config dirty");
-        let vis: Vec<String> = g
-            .visible_columns(&c)
-            .iter()
-            .map(|c| c.key.clone())
-            .collect();
-        assert!(!vis.contains(&"pnl".to_string()), "pnl hidden");
-        assert!(vis.contains(&"state".to_string()), "state still shown");
-        // Hiding the same column again is a no-op (not dirty).
-        g.push_actions(vec![Action::HideColumns(vec!["pnl".into()])]);
-        assert!(!g.take_config_dirty(), "re-hiding is not a change");
-
-        // Show it back → returns; dirty. Showing a non-hidden column is a no-op.
-        g.push_actions(vec![Action::ShowColumns(vec!["pnl".into()])]);
-        assert!(g.take_config_dirty());
-        assert!(
-            g.visible_columns(&c).iter().any(|c| c.key == "pnl"),
-            "pnl shown"
-        );
-        g.push_actions(vec![Action::ShowColumns(vec!["pnl".into()])]);
-        assert!(
-            !g.take_config_dirty(),
-            "showing a shown column is not a change"
-        );
-
-        // Set a filter (the query) → only matching rows survive; dirty.
-        g.push_actions(vec![Action::SetFilters(vec!["state eq STOP".into()])]);
-        assert!(g.take_config_dirty());
-        let f = g.filtered(&c, &r);
-        assert_eq!(f.len(), 1);
-        assert_eq!(f[0].key, "b");
-        // The identical filter again → not dirty (no persistence churn).
-        g.push_actions(vec![Action::SetFilters(vec!["state eq STOP".into()])]);
-        assert!(!g.take_config_dirty());
-        // Clearing filters → all rows return; dirty.
-        g.push_actions(vec![Action::SetFilters(vec![])]);
-        assert!(g.take_config_dirty());
-        assert_eq!(g.filtered(&c, &r).len(), 2);
-        // A malformed filter expr must NOT wipe the operator's existing
-        // filters. Set a real filter FIRST, then send a typo — the saved filter
-        // must survive. (An earlier version of this test ran against an
-        // already-empty filter list, so it passed whether the typo was ignored
-        // or wiped everything: it proved nothing.)
-        g.push_actions(vec![Action::SetFilters(vec!["state eq STOP".into()])]);
-        let _ = g.take_config_dirty();
-        let _ = g.take_pending();
-        assert_eq!(g.filtered(&c, &r).len(), 1, "the real filter applies");
-        g.push_actions(vec![Action::SetFilters(vec!["state=STOP".into()])]); // typo: no spaces
-        assert_eq!(
-            g.filtered(&c, &r).len(),
-            1,
-            "an unparseable filter is refused, NOT read as 'clear everything'"
-        );
-        assert!(!g.take_config_dirty(), "a refused filter persists nothing");
-        let notes = g.take_pending();
-        assert!(
-            matches!(&notes[0], Action::Notify { message, .. } if message.contains("unparseable")),
-            "the operator is told the filter was ignored: {notes:?}"
-        );
-        // A partially-bad list is refused whole — never half-applied.
-        g.push_actions(vec![Action::SetFilters(vec![
-            "state eq RUN".into(),
-            "junk".into(),
-        ])]);
-        assert_eq!(g.filtered(&c, &r).len(), 1, "still the original filter");
-        let _ = g.take_pending();
-        // An explicitly EMPTY list remains the way to clear.
-        g.push_actions(vec![Action::SetFilters(vec![])]);
-        assert_eq!(g.filtered(&c, &r).len(), 2, "an empty list clears");
-        assert!(g.take_config_dirty(), "clearing a real filter is a change");
-
-        // Notify/Write are NOT view actions — they queue to pending, not dirty.
-        g.push_actions(vec![Action::Notify {
-            severity: "low".into(),
-            message: "hi".into(),
-        }]);
-        assert!(!g.take_config_dirty());
-        assert_eq!(g.take_pending().len(), 1, "notify queued for the host");
-
-        // The reshaped view round-trips through config_json (persisted form).
-        g.push_actions(vec![Action::HideColumns(vec!["pnl".into()])]);
-        let cfg = g.config_json();
-        let hidden = cfg.get("hidden").and_then(|v| v.as_array()).unwrap();
-        assert!(hidden.iter().any(|v| v.as_str() == Some("pnl")));
-    }
-
-    #[test]
     fn modes_transition_directly_without_escaping_first() {
         let mut g = Grid::from_config(&BTreeMap::new());
         g.set_area(40, 10);
@@ -2550,7 +2230,7 @@ mod tests {
 
     /// A cell whose host never declared a value still orders numerically when
     /// its text plainly IS a number — the safety net under the declaration, for
-    /// scripted widgets and JSON sources. Text that is not a number keeps
+    /// JSON sources. Text that is not a number keeps
     /// lexicographic order, which is what `id gt r5` means.
     #[test]
     fn undeclared_numbers_parse_out_of_the_text_and_words_stay_lexicographic() {
@@ -2733,11 +2413,9 @@ mod tests {
         .collect();
         let mut g = Grid::from_config(&cfg);
         // The operator is told, once per unreadable rule.
-        let notices = g.take_pending();
+        let notices = g.take_notices();
         assert_eq!(notices.len(), 2, "one notice per bad rule: {notices:?}");
-        assert!(notices.iter().all(|a| matches!(
-            a, Action::Notify { message, .. } if message.contains("INACTIVE")
-        )));
+        assert!(notices.iter().all(|n| n.message.contains("INACTIVE")));
 
         // An unrelated edit (toggle a column) re-emits the config…
         g.set_area(40, 10);

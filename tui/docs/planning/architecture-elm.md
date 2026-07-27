@@ -9,8 +9,8 @@ toward incrementally — every step below leaves the crate green.
 The console is already half an Elm architecture and says so: `widget/mod.rs`
 opens with *"TEA at the leaf: pure `view` over a `Snapshot`, `on_key`/`on_click`
 returning effect `Request`s, no I/O, no drawing."* That instinct is why widgets
-are cheap to add, cheap to test, and why scripted ones work at all — a `.rhai`
-`view()` is a pure function, which is the only reason it is safe to run one.
+are cheap to add and cheap to test — a `view()` is a pure function of the
+snapshot, so a test hands it data and reads back rows.
 
 The App around them is the opposite: ~6,700 lines holding ~30 mutable fields,
 where input ownership was until recently implied by the ORDER of twenty `if`
@@ -213,15 +213,13 @@ means writing one type and registering it.
 
 | Point | Registers | Status |
 |---|---|---|
-| Widget | `Component` + kind | ✅ built-ins and scripts |
+| Widget | `Component` + kind | ✅ built-ins |
 | Data source | `Component` with `subscriptions` | planned |
 | Command | entry in `command::ALL` | planned |
-| Listener | `Component` observing a grid | ✅ scripted |
 | Theme / keys | data, not code | ✅ |
 
-One registry, keyed by kind, populated at build time for Rust plugins and at
-load time for scripted ones. Every entry is a `Component`; nothing else in the
-core knows the difference.
+One registry, keyed by kind, populated at build time. Every entry is a
+`Component`; nothing else in the core knows the difference.
 
 ## Middleware — extending the loop itself
 
@@ -346,12 +344,6 @@ Registering it is one line, and everything else follows: the command appears in
 config file is written on first run, and the middleware starts seeing messages.
 No `match` arm anywhere in the core grows.
 
-**The same trait covers Rust and scripted features.** A `.rhai` plugin is a
-`Feature` implementation whose `components()` returns script-backed ones and
-whose `middleware()` is empty — scripts observe, they do not wrap the loop.
-Which is the capability ceiling stated structurally rather than checked at a
-call site.
-
 **What a feature cannot do**, enforced by the types rather than by review: it
 receives `&Model` and never `&mut`, so it may not reach into state it does not
 own; it returns `Cmd`s, which the `Guard` layer still vets; and it cannot forge
@@ -365,7 +357,7 @@ does not get to *become* the console.
   middleware/  layers wrapping update: trace, guard, chords, metrics.
   runtime/     executes Cmd, runs subscriptions, owns the terminal and the clock.
   components/  widgets, editor, chrome — Components over core types.
-  plugins/     sources, scripted widgets — Components, registered.
+  plugins/     sources — Components, registered.
 ```
 
 `core` compiling without `tokio` is the enforceable version of "the update

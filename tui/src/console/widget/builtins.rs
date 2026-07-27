@@ -519,11 +519,11 @@ impl Widget for NoticesWidget {
     ///
     /// Its rows ARE the alerts: a rule firing here appends a notice, which is a
     /// new row with a new key, which the next poll sees as a fresh crossing —
-    /// an unbounded feedback loop with a POST behind each turn. Listener
-    /// actions still drain (a script attached here may notify); the rules do
-    /// not run, and a config that has some says so once, from `new`.
+    /// an unbounded feedback loop with a POST behind each turn. Its config
+    /// notices still drain; the rules do not run, and a config that has some
+    /// says so once, from `new`.
     fn poll(&mut self, _snap: &Snapshot) -> Vec<Request> {
-        pending_alerts(&mut self.grid, "notices")
+        drain_notices(&mut self.grid, "notices")
     }
 }
 

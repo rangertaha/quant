@@ -1,73 +1,36 @@
 # A plugin framework for the console
 
-The console already has a plugin system — for **widgets**. `script.rs` loads
-`.rhai` files from `~/.config/quant/console/widgets/`, gates them behind a trust
-ledger, and builds them into `Box<dyn Widget>` on the same trait as the
-built-ins. It works, it is sandboxed, and it has an operation limit.
+The console has no plugin system. Widgets are a fixed `build`/`catalog` table,
+data sources are a JSON list of kinds the console cannot extend, commands are a
+static table, and there is no way to package any of it as one installable thing.
 
-What it is not is a *framework*: widgets are the only thing an operator can add.
-Data sources are a JSON list the console cannot extend, commands are a static
-table, and there is no way to package any of it as one installable thing.
-
-This plan generalises what already works rather than replacing it.
+This plan adds the extension points a console operator actually needs — data
+sources first — as **Rust** plugins compiled in and registered by kind.
 
 ## The invariants any design must keep
 
 1. **Zero dependency on `quant`.** Not a `use`, not a Cargo entry. HTTP to
    `quant serve` is a wire contract, not a code dependency — that distinction is
    what lets the mock stand in for the whole engine.
-2. **No plugin reaches the money path.** Today's ceiling: a script may notify,
-   may request an entity write (operator confirm + server RBAC), and may reshape
-   its own view. It may not place an order, arm a broker, or mint a reserved
-   type. A new extension point inherits that ceiling or does not ship.
-3. **Trust is content-addressed.** A script runs only after `:widgets trust`,
-   keyed by hash, so editing a trusted file un-trusts it.
-4. **Failure is loud.** A plugin that cannot load says so on the status line and
+2. **No plugin reaches the money path.** The ceiling: a plugin may notify and
+   may reshape its own view. It may not place an order, arm a broker, or mint a
+   reserved type. A new extension point inherits that ceiling or does not ship.
+3. **Failure is loud.** A plugin that cannot load says so on the status line and
    is listed by `:plugins`. Silence is how a dead data source looks healthy.
-
-## The shape
-
-One manifest, one directory, many extension points:
-
-```
-~/.config/quant/console/plugins/<name>/
-  plugin.toml        # what this provides
-  widget.rhai        # optional — scripted capabilities only
-```
-
-```toml
-name = "orderbook"
-provides = ["widget", "listener"]
-```
-
-Data sources and commands are Rust, compiled in, and register themselves — they
-need no manifest. The manifest exists for what an operator DROPS IN, which is
-scripts.
-
-`plugin.toml` is the framework's whole surface: the console reads it to know
-what to register, without executing anything. Discovery is a directory walk;
-loading is per-capability and independently fallible — a broken command must not
-cost the operator its widget.
-
-The existing `widgets/*.rhai` layout keeps working: a bare `.rhai` file is a
-one-capability plugin with an implied manifest. Nothing an operator already has
-stops loading.
 
 ## Extension points
 
 | Point | Status | Hook |
 |---|---|---|
 | Widget | ✅ shipped | `meta` / `data_needs` / `view` / `on_key` |
-| Listener | ✅ shipped | `on_cursor` / `on_submit` / `on_alert` / `on_key` |
 | **Data source** | to build | Rust `DataSource` — `describe()` / `run(sink, cancel)`, supervised |
 | **Command** | to build | `commands()` → registers into `command::ALL` |
 
 ### Data sources — Rust plugins run as consumer services
 
-Data sources are **Rust**, not scripts: a type implementing `DataSource`,
-registered by kind at build time. Scripting is right for a widget (pure, called
-per frame, sandboxed); it is wrong for a consumer that holds a socket, retries,
-and runs for days.
+Data sources are a type implementing `DataSource`, registered by kind at build
+time. A consumer that holds a socket, retries, and runs for days belongs in
+Rust, supervised, not in something loaded per frame.
 
 Each configured source is a **service**: a long-running task the console starts,
 supervises, and can stop. That is a second ingress path — today the console has
@@ -174,10 +137,8 @@ code, and the console still cannot open the catalogue or the auth database.
 there gets all three at once, and a binding's action string already carries
 arguments, so a plugin command is bindable the day it exists.
 
-Open question to settle before building: may a scripted command do what a
-*listener* can (notify / write-with-confirm), or strictly less? Recommendation:
-the same ceiling, since the confirm already exists and a second ceiling is a
-second thing to get wrong.
+A plugin command inherits invariant 2's ceiling — the same one every other
+extension point has, since a second ceiling is a second thing to get wrong.
 
 ## Plugin configuration
 
@@ -225,11 +186,9 @@ plugin pointing at the same variable means one credential, configured once.
    malformed frames — the consumer tests are half-written).
 4. `sqlite` and `influxdb` (cheap deps), then `surrealdb` and `nats` behind
    features.
-5. `plugin.toml` discovery, wrapping today's `widgets/*.rhai` as the degenerate
-   case.
-6. Per-plugin config through `config::ensure`, with `$VAR` resolution.
-7. `commands()`, then `:plugins` — list, trust, reload, and *why a plugin did
-   not load*.
+5. Per-plugin config through `config::ensure`, with `$VAR` resolution.
+6. `commands()`, then `:plugins` — list, reload, and *why a plugin did not
+   load*.
 
 ## What this does not do
 
@@ -240,6 +199,3 @@ Rust ABI across releases is a job in itself. "Easy to write a plugin" is served
 by the trait being small and the supervisor doing the hard part: an author
 writes `describe` and `run`, and gets retries, backoff, cancellation,
 backpressure and a status row for free.
-
-Scripts keep the jobs they are good at — widgets and listeners, pure and
-per-frame. They are not asked to hold a socket for a week.

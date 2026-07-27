@@ -27,8 +27,7 @@ pub enum Severity {
     /// Something to look at, not to wake up for. A retryable venue blip, a
     /// submission rejected at validation, a stale signal.
     Warn,
-    /// A genuine failure that did not threaten capital. A script runtime error,
-    /// an internal fault.
+    /// A genuine failure that did not threaten capital. An internal fault.
     Error,
     /// Wakes a human. Capital or correctness is at risk: a daily-loss halt, a
     /// reconciliation mismatch, a snapshot that disagrees with replay.

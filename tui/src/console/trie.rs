@@ -6,8 +6,8 @@
 //! sequence completed, with any leading vim count), or [`Resolve::None`] (no
 //! binding — reset). `Ctrl-w` is just one branch; `dd`/`gt` are ordinary
 //! sequences; leading digits are counts. Bindings are data: defaults here,
-//! overlaid by the local keybinding file (precedence: user > defaults; the
-//! script layer arrives in stage 4). The insert/normal boundary is the app's
+//! overlaid by the local keybinding file (precedence: user > defaults). The
+//! insert/normal boundary is the app's
 //! call — in insert state it does not consult the trie at all.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

@@ -78,9 +78,6 @@ async-trait = "0.1"
 # would fail to resolve rather than merely costing a second copy.
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 
-# --- widget scripting: sandboxed, operation limits built in ---
-rhai = { version = "1", features = ["sync", "no_custom_syntax"] }
-
 # --- cli ---
 tracing = "0.1"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }

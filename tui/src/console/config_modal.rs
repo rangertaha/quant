@@ -240,7 +240,7 @@ fn rail_span() -> u16 {
 /// Render the modal centred over `area`, from the widget's config JSON.
 ///
 /// `config` is the same shape the widget persists (`hidden`, `columns`,
-/// `filters`, `highlights`, `alerts`, `script`, `type`), so the modal always
+/// `filters`, `highlights`, `alerts`, `type`), so the modal always
 /// shows what would actually be saved — it cannot drift from the widget's real
 /// state because it has no copy of its own.
 /// Where a tab label sits on screen: `(x0, x1, y, tab)`, absolute columns/rows,

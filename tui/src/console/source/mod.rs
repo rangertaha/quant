@@ -31,7 +31,7 @@
 //!
 //! Drivers live in the submodules and register in [`build`]. They are compiled
 //! in, on purpose: a `.so` in a config directory is arbitrary code with none of
-//! the ceiling the scripted plugins have. "Easy to write one" is served by the
+//! the ceiling a compiled-in driver has. "Easy to write one" is served by the
 //! trait being small and the supervisor doing the hard part — an author writes
 //! `describe` and `run` and gets retries, backoff, cancellation, backpressure
 //! and a status row for free.
