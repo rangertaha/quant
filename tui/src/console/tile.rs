@@ -474,17 +474,25 @@ impl Tile {
                 let n = children.len();
                 let floor = i32::from(MIN_PPT);
                 let cur = i32::from(weights[chosen]);
-                let ceil = i32::from(PPT) - floor * (n as i32 - 1);
-                let want = (cur + i32::from(delta)).clamp(floor, ceil);
-                let diff = want - cur;
                 let other = if chosen + 1 < n {
                     chosen + 1
                 } else {
                     chosen - 1
                 };
+                // The weight comes out of ONE neighbour, so the ceiling is what
+                // THAT neighbour can spare — not what every sibling could spare
+                // between them. Budgeting against all of them let the pair's
+                // sum exceed PPT; `.max(floor)` then broke the sum, and
+                // `renormalize` scaled the whole row down (with no floor of its
+                // own), so a keypress both under-delivered and pushed a third
+                // sibling below MIN_PPT — the invariant this function's own
+                // doc-comment promises.
+                let other_w = i32::from(weights[other]);
+                let headroom = (other_w - floor).max(0);
+                let want = (cur + i32::from(delta)).clamp(floor, cur + headroom);
+                let diff = want - cur;
                 weights[chosen] = want as u16;
-                weights[other] = (i32::from(weights[other]) - diff).max(floor) as u16;
-                *weights = renormalize(weights, n);
+                weights[other] = (other_w - diff) as u16;
                 return true;
             }
         }
@@ -636,18 +644,34 @@ fn normalize_children(parent: SplitLayout, children: Vec<Tile>) -> Vec<Tile> {
         // Merge only UNNAMED same-orientation splits (a named split is a tab —
         // keep it; Stack orientation nests legally — keep it).
         if let Tile::Split {
+            id,
             layout,
             name: None,
+            hide_unless_permission,
             children: grandkids,
-            ..
+            weights,
+            focused,
         } = child
         {
             if layout == parent && parent.orientation() != Orientation::Stack {
                 out.extend(grandkids);
                 continue;
             }
-            // put it back together (moved out of `child` by the match)
-            out.push(Tile::split(layout, grandkids));
+            // Put it back together from the pieces the match moved out —
+            // NOT with `Tile::split`, which builds a FRESH split: equal
+            // weights, focus 0, a new id and no permission hint. The child
+            // was already normalized (weights renormalized, focus clamped)
+            // and then thrown away, so every nested resize was lost on the
+            // next add/close/set-layout and again on every restart.
+            out.push(Tile::Split {
+                id,
+                layout,
+                name: None,
+                hide_unless_permission,
+                children: grandkids,
+                weights,
+                focused,
+            });
             continue;
         }
         out.push(child);
@@ -971,6 +995,50 @@ mod tests {
         assert!(!t.resize_focused(Dir::Down, 100));
     }
 
+    /// With three or more children the budget is what the ONE neighbour the
+    /// weight comes from can spare. Budgeting against every sibling let the
+    /// pair's sum exceed PPT; the clamp then broke the sum and `renormalize`
+    /// scaled the whole row down, so the keypress under-delivered AND pushed an
+    /// untouched sibling below MIN_PPT.
+    #[test]
+    fn resize_takes_only_what_the_neighbour_can_spare() {
+        let mut t = split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b"), Tile::leaf("c")],
+        );
+        // Squeeze the middle one down against its right neighbour first.
+        if let Tile::Split { focused, .. } = &mut t {
+            *focused = 1;
+        }
+        assert!(t.resize_focused(Dir::Right, -250));
+        // Now grow the FIRST one by more than its neighbour (b) can give.
+        if let Tile::Split { focused, .. } = &mut t {
+            *focused = 0;
+        }
+        assert!(t.resize_focused(Dir::Right, 300));
+        let Tile::Split { weights, .. } = &t else {
+            panic!("a split")
+        };
+        assert_eq!(
+            weights.iter().map(|&x| u32::from(x)).sum::<u32>(),
+            u32::from(PPT),
+            "the weights still sum to PPT: {weights:?}"
+        );
+        assert!(
+            weights.iter().all(|&w| w >= MIN_PPT),
+            "no sibling is squeezed below the floor: {weights:?}"
+        );
+        assert_eq!(
+            weights[2], 583,
+            "the untouched sibling is untouched: {weights:?}"
+        );
+        assert_eq!(
+            u32::from(weights[0]) + u32::from(weights[1]),
+            417,
+            "the pair traded only between themselves: {weights:?}"
+        );
+    }
+
     #[test]
     fn equalize_resets_weights() {
         let mut t = split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]);
@@ -1044,6 +1112,65 @@ mod tests {
         } else {
             s
         }
+    }
+
+    /// A nested split keeps its weights, its active child and its permission
+    /// hint through a normalize it does not merge.
+    ///
+    /// `normalize_children` used to reassemble the child with `Tile::split`,
+    /// which builds a FRESH split — equal weights, focus 0, no hint — throwing
+    /// away the one it had just normalized. So every nested resize was lost on
+    /// the next add/close/set-layout AND on every restart (load normalizes),
+    /// and the tab an unnamed nested Tabbed split was on reset to the first.
+    #[test]
+    fn normalize_keeps_a_nested_split_it_does_not_merge() {
+        let inner = Tile::split_full(
+            SplitLayout::Rows,
+            None,
+            Some("admin".into()),
+            vec![Tile::leaf("a"), Tile::leaf("b")],
+            vec![800, 200],
+            1,
+        );
+        let inner_leaf = match &inner {
+            Tile::Split { children, .. } => children[1].id(),
+            _ => unreachable!(),
+        };
+        // Cols over [leaf, Rows[..]] — different orientation, so no merge.
+        let mut root = Tile::split(SplitLayout::Cols, vec![Tile::leaf("x"), inner]);
+        root.focus_leaf(inner_leaf);
+        root.normalize();
+
+        let Tile::Split { children, .. } = &root else {
+            panic!("a split")
+        };
+        match &children[1] {
+            Tile::Split {
+                weights,
+                focused,
+                hide_unless_permission,
+                ..
+            } => {
+                assert_eq!(weights, &vec![800, 200], "the operator's resize survives");
+                assert_eq!(*focused, 1, "the active child survives");
+                assert_eq!(hide_unless_permission.as_deref(), Some("admin"));
+            }
+            other => panic!("the nested split survives as a split: {other:?}"),
+        }
+        // A same-orientation unnamed split still MERGES, as invariant 5 says.
+        let mut merged = Tile::split(
+            SplitLayout::Cols,
+            vec![
+                Tile::leaf("x"),
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]),
+            ],
+        );
+        merged.normalize();
+        let Tile::Split { children, .. } = &merged else {
+            panic!("a split")
+        };
+        assert_eq!(children.len(), 3, "flattened: {children:?}");
+        assert!(children.iter().all(Tile::is_leaf));
     }
 
     #[test]
