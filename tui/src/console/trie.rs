@@ -705,10 +705,16 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-K", "move-up", "move ↑"),
         b("normal", "alt-L", "move-right", "move →"),
         // structure
-        b("normal", "alt-s", "split-rows", "split rows"),
-        b("normal", "alt-v", "split-cols", "split cols"),
+        // LAYOUT, not placement. These set the container's orientation and add
+        // nothing — arranging what is already there and putting something new
+        // there are two acts, and one key doing both meant you could not have the
+        // first without the second. `split-rows`/`split-cols` (split AND place,
+        // via the picker) are still actions an operator can bind; they are simply
+        // not what these keys do.
+        b("normal", "alt-s", "layout-rows", "rows"),
+        b("normal", "alt-v", "layout-cols", "cols"),
         b("normal", "alt-q", "close", "close"),
-        b("normal", "alt-n", "add", "add widget"),
+        b("normal", "alt-d", "add", "add widget"),
         // A DATA GRID with no questions asked. `alt-n` opens the picker to
         // choose among kinds; this key already knows which kind it wants, and a
         // grid is the one an operator adds most. Modified, so it is a WINDOW
@@ -775,10 +781,17 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-&", "move 7", "move pane to workspace 7"),
         b("normal", "alt-*", "move 8", "move pane to workspace 8"),
         b("normal", "alt-(", "move 9", "move pane to workspace 9"),
-        // `$mod+d` is where i3 users reach for a launcher (dmenu/rofi), and
-        // finding a pane is the same gesture. `ctrl-r` stays as well: it is the
-        // reverse-search reflex and costs nothing to keep.
-        b("normal", "alt-d", "find", "find a pane"),
+        // `alt-d` used to be the pane FINDER — `$mod+d` is where an i3 user
+        // reaches for a launcher — and it is now `add widget`, which is the same
+        // gesture aimed at a different noun: both answer "give me a thing".
+        //
+        // The finder moves to `alt-D`, the same letter shifted, and keeps
+        // `ctrl-r` (the reverse-search reflex). It needs a WINDOW-layer key of
+        // its own, not just the fixed alias: with `mod_key = "ctrl"` the alias
+        // becomes `ctrl-r`, which `alt-r` (resize mode) also rewrites to and
+        // wins — so a finder whose only chord was the alias would have no key at
+        // all in that build. The conflict class test is what says so.
+        b("normal", "alt-D", "find", "find a pane"),
         // And vim's own tab motions, because the root tabs ARE tabs to anyone
         // coming from the other half of the hybrid.
         b("normal", "g t", "tab-next", "next tab"),

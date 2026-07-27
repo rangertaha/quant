@@ -5010,6 +5010,16 @@ impl App {
         }
     }
 
+    /// Run an action by name, as a keybinding would.
+    ///
+    /// For the actions that ship UNBOUND — `split-rows`/`split-cols` split and
+    /// place via the picker, which no default key does since `alt-s`/`alt-v`
+    /// became layout-only. They remain bindable, so they remain tested.
+    #[cfg(test)]
+    fn run_action_for_test(&mut self, name: &str) {
+        self.do_action(name, None);
+    }
+
     fn do_action(&mut self, name: &str, count: Option<u32>) {
         // `mode:<name>` switches the active key mode (i3/neovim modes).
         if let Some(m) = name.strip_prefix("mode:") {
@@ -5077,7 +5087,8 @@ impl App {
             "resize-grow" => drop(self.tree.resize_focused(Dir::Right, step)),
             "resize-shrink" => drop(self.tree.resize_focused(Dir::Right, -step)),
             // i3's `layout toggle split`: swap the container's orientation.
-            "layout-toggle-split" | "layout-tabbed" | "layout-stacked"
+            "layout-toggle-split" | "layout-tabbed" | "layout-stacked" | "layout-rows"
+            | "layout-cols"
                 if self.focused_layer().parent_is_fixed(self.selected) =>
             {
                 // Refused, and it SAYS so. A fixed container that silently
@@ -5104,6 +5115,19 @@ impl App {
             "layout-stacked" => {
                 let sel = self.selected;
                 let _ = self.focused_layer_mut().set_parent_layout(sel, SplitLayout::Stacked);
+            }
+            // Set the container's orientation OUTRIGHT, rather than toggling it
+            // (`layout-toggle-split`) or adding a pane while doing it
+            // (`split-rows`/`split-cols`, which open the picker). Arranging what
+            // is already there and putting something new there are two acts, and
+            // one key should not be both.
+            "layout-rows" => {
+                let sel = self.selected;
+                let _ = self.focused_layer_mut().set_parent_layout(sel, SplitLayout::Rows);
+            }
+            "layout-cols" => {
+                let sel = self.selected;
+                let _ = self.focused_layer_mut().set_parent_layout(sel, SplitLayout::Cols);
             }
             "tab-next" => self.cycle_root_tab(1),
             "tab-prev" => self.cycle_root_tab(-1),
@@ -8222,11 +8246,12 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_w_v_splits_via_picker_and_focus_moves() {
+    fn split_cols_places_via_the_picker_and_focus_moves() {
         let mut app = sample_app();
-        // One chord now — the window commands do not wait for a second key.
-        app.handle_key(alt(KeyCode::Char('v'))); // split cols -> picker
-        assert!(!app.pending.is_active(), "nothing left pending");
+        // `split-cols` splits AND places, via the picker. It is no longer bound
+        // by default — `alt-v` sets the layout and adds nothing — but it is still
+        // an action an operator can bind, so it is still tested.
+        app.run_action_for_test("split-cols");
         assert!(app.picker.is_some(), "split opens the picker");
         let first = widget::catalog()[0].to_string();
         app.handle_key(key(KeyCode::Enter, false)); // pick the first catalog item
@@ -8335,7 +8360,7 @@ mod tests {
     #[test]
     fn ctrl_w_n_opens_picker_and_places_chosen_widget() {
         let mut app = sample_app();
-        app.handle_key(alt(KeyCode::Char('n'))); // add → picker opens
+        app.handle_key(alt(KeyCode::Char('d'))); // add → picker opens
         assert!(app.picker.is_some());
         let f = frame(&mut app, 100, 16);
         assert!(f.contains("add widget"), "picker overlay: {f}");
@@ -9106,7 +9131,7 @@ mod tests {
     #[test]
     fn up_and_down_navigate_the_widget_picker() {
         let mut app = sample_app();
-        app.handle_key(alt(KeyCode::Char('n')));
+        app.handle_key(alt(KeyCode::Char('d')));
         assert!(app.picker.is_some(), "the picker is open");
 
         // Which kind carries the ▸ marker in the drawn frame.
@@ -11891,6 +11916,75 @@ mod tests {
         );
     }
 
+    /// `A-s`/`A-v` set the container's LAYOUT and add nothing; `A-d` adds.
+    ///
+    /// They used to split AND place through the picker, so you could not have the
+    /// first without the second — arranging what is already there and putting
+    /// something new there are two acts.
+    #[test]
+    fn alt_s_and_alt_v_set_the_layout_without_adding_a_widget() {
+        // Two panes, so the container has an orientation worth setting.
+        let inner = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+        );
+        let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![inner]));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 24);
+        let count = |a: &App| {
+            let mut v = Vec::new();
+            a.tree.leaf_ids(&mut v);
+            v.len()
+        };
+        let before = count(&app);
+        assert_eq!(app.tree.parent_layout(None), Some(SplitLayout::Cols));
+
+        // `A-s` → rows. No picker, no new pane.
+        app.handle_key(alt(KeyCode::Char('s')));
+        assert!(app.picker.is_none(), "no picker: this is not a placement");
+        assert_eq!(app.tree.parent_layout(None), Some(SplitLayout::Rows));
+        assert_eq!(count(&app), before, "and nothing was added");
+
+        // `A-v` → cols, and it SETS rather than toggling: pressing it twice
+        // leaves cols, where a toggle would have gone back to rows.
+        app.handle_key(alt(KeyCode::Char('v')));
+        assert_eq!(app.tree.parent_layout(None), Some(SplitLayout::Cols));
+        app.handle_key(alt(KeyCode::Char('v')));
+        assert_eq!(
+            app.tree.parent_layout(None),
+            Some(SplitLayout::Cols),
+            "set, not toggled"
+        );
+        assert_eq!(count(&app), before, "still nothing added");
+
+        // `A-d` is what adds — through the picker, which is what chooses a kind.
+        app.handle_key(alt(KeyCode::Char('d')));
+        assert!(app.picker.is_some(), "the picker opens");
+        app.handle_key(key(KeyCode::Enter, false));
+        assert_eq!(count(&app), before + 1, "a pane was added: {}", app.status.0);
+    }
+
+    /// A FIXED container refuses the new layout keys too, and says so.
+    #[test]
+    fn a_fixed_container_refuses_alt_s_and_alt_v() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(alt(KeyCode::Char('v')));
+        let pinned = app.tree.parent_layout(None);
+        app.run_command("fixed");
+        for c in ['s', 'v'] {
+            app.status = (String::new(), Severity::Info);
+            app.handle_key(alt(KeyCode::Char(c)));
+            assert_eq!(app.tree.parent_layout(None), pinned, "A-{c} refused");
+            assert!(
+                app.status.0.contains("fixed"),
+                "A-{c} says why rather than looking broken: {}",
+                app.status.0
+            );
+        }
+    }
+
     /// `Alt-Enter` adds a data grid, with no picker in the way.
     #[test]
     fn alt_enter_adds_a_data_grid() {
@@ -12090,8 +12184,9 @@ mod tests {
         app.handle_key(key(KeyCode::Esc, false));
         assert!(!app.focused_wants_raw(), "search closed");
 
-        // Give the float a container by splitting it, and then it DOES take one.
-        app.handle_key(alt(KeyCode::Char('s')));
+        // Give the float a container by ADDING a pane to it, and then it DOES
+        // take one. (`alt-s` sets the layout now and adds nothing.)
+        app.handle_key(alt(KeyCode::Char('d')));
         app.handle_key(key(KeyCode::Enter, false));
         let _ = frame(&mut app, 120, 30);
         assert_eq!(app.floats[0].tile.pane_count(), 2, "the float has two panes");
@@ -12199,8 +12294,8 @@ mod tests {
         app.tree.leaf_ids(&mut tiled_before);
         assert_eq!(app.floats[0].tile.pane_count(), 1, "one pane in the float");
 
-        // Split the float: pick the first catalog entry off the picker.
-        app.handle_key(alt(KeyCode::Char('s')));
+        // Add a pane to the float: pick the first catalog entry off the picker.
+        app.handle_key(alt(KeyCode::Char('d')));
         assert!(app.picker.is_some(), "the picker opened");
         app.handle_key(key(KeyCode::Enter, false));
 
