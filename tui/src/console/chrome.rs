@@ -741,6 +741,7 @@ mod tests {
             stem: String::new(),
             accepted: false,
             top: 0,
+            rows: None,
         }
     }
 

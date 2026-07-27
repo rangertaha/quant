@@ -87,6 +87,13 @@ pub struct Completion {
     pub accepted: bool,
     /// First visible row, so a long list scrolls under the selection.
     pub top: usize,
+    /// Rows the popup drew last time, reported back by the renderer.
+    ///
+    /// The window has to be computed against the height that will be DRAWN, and
+    /// only the renderer knows it — the box is bounded by the space above the
+    /// `:` line. `None` before the first draw, which is before the operator can
+    /// have pressed anything that scrolls.
+    pub rows: Option<usize>,
 }
 
 impl Completion {
@@ -105,6 +112,7 @@ impl Completion {
             stem: stem.to_string(),
             accepted: false,
             top: 0,
+            rows: None,
         })
     }
 
@@ -123,7 +131,7 @@ impl Completion {
             self.sel = (self.sel + step) % n;
         }
         self.accepted = true;
-        self.scroll_into_view(MAX_ROWS);
+        self.scroll_into_view(self.visible_rows());
         self.apply(input)
     }
 
@@ -149,19 +157,25 @@ impl Completion {
         }
         self.sel = (self.sel as isize + delta).rem_euclid(n as isize) as usize;
         self.accepted = false;
-        self.scroll_into_view(MAX_ROWS);
+        self.scroll_into_view(self.visible_rows());
     }
 
     /// Keep the selection inside the visible window.
+    ///
+    /// Through the console's one windowing function, and against the height the
+    /// popup ACTUALLY drew rather than `MAX_ROWS`. The popup is only as tall as
+    /// the space above the `:` line allows, so on a short terminal scrolling
+    /// against 10 put the selection below the box: `Up` at the end of a long
+    /// list appeared to do nothing, no row was highlighted, and `Tab` then
+    /// inserted an offer the operator never saw.
     pub fn scroll_into_view(&mut self, rows: usize) {
-        if rows == 0 {
-            return;
-        }
-        if self.sel < self.top {
-            self.top = self.sel;
-        } else if self.sel >= self.top + rows {
-            self.top = self.sel + 1 - rows;
-        }
+        self.top = super::ui::window_start(self.top, self.sel, rows, self.items.len());
+    }
+
+    /// How many rows the popup will draw — [`MAX_ROWS`] until it has been drawn
+    /// once, then whatever it actually got.
+    fn visible_rows(&self) -> usize {
+        self.rows.unwrap_or(MAX_ROWS)
     }
 }
 

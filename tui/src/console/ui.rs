@@ -317,6 +317,43 @@ pub fn rail_mnemonic(labels: &[&str], c: char) -> Option<usize> {
     })
 }
 
+/// The first visible index of a window that KEEPS `sel` in view: `top`, moved
+/// only as far as it must be.
+///
+/// The window used to be DERIVED from the cursor (`cursor - height/2`), which
+/// centred it — so the cursor sat in the middle of the pane and could never
+/// reach the rows below it; pressing `j` scrolled the table under a cursor that
+/// never moved. Every table the operator already uses works the other way: the
+/// cursor moves to the bottom row first, and only then does the view follow.
+///
+/// Pure, and applied to the stored `top` by both the renderer and the click map,
+/// so the two cannot disagree about which row is under the pointer.
+///
+/// One definition for every scrolling list in the console. There were three —
+/// the grid's (this one, which was correct), `Picker::scroll_into_view`, and
+/// `Completion::scroll_into_view` — and each computed the window against its own
+/// idea of how many rows would be drawn. Two of them were wrong about it: the
+/// completion popup scrolled against a hard-coded 10 while drawing as few as the
+/// space above the `:` line allowed, and the config editor's rule lists were
+/// windowed at the stored offset with no regard for the selection at all, so on
+/// a long list `d` deleted the rule the operator could not see selected.
+///
+/// A new scrolling surface routes through this, and passes the height it is
+/// ACTUALLY going to draw — the argument is the point of the function.
+pub fn window_start(top: usize, sel: usize, height: usize, len: usize) -> usize {
+    if len <= height || height == 0 {
+        return 0;
+    }
+    let max_top = len - height;
+    let mut t = top.min(max_top);
+    if sel < t {
+        t = sel; // walked off the top
+    } else if sel >= t + height {
+        t = sel + 1 - height; // walked off the bottom
+    }
+    t.min(max_top)
+}
+
 /// Eighth-width blocks, so a bar can end part way through a cell.
 ///
 /// A terminal bar quantised to whole cells cannot tell 3% from 3.9% in twenty

@@ -522,11 +522,12 @@ pub fn render(
     let mut mode_row = None;
     let body_top = match tab {
         Tab::Detail => {
-            mode_row = render_detail(f, theme, config, detail, body, v.scroll);
-            v.scroll
+            let (row, used) = render_detail(f, theme, config, detail, body, v.scroll);
+            mode_row = row;
+            used
         }
         Tab::Source => render_editor(f, theme, config, body, v.scroll),
-        Tab::Filters => render_lines(
+        Tab::Filters => render_selected_lines(
             f,
             theme,
             body,
@@ -537,15 +538,19 @@ pub fn render(
                 v.selection,
             ),
             v.scroll,
+            super::grid::EditSection::Filter,
+            v.selection,
         ),
-        Tab::Alerts => render_lines(
+        Tab::Alerts => render_selected_lines(
             f,
             theme,
             body,
             alert_lines(theme, config, v.selection),
             v.scroll,
+            super::grid::EditSection::Alert,
+            v.selection,
         ),
-        Tab::Actions => render_lines(
+        Tab::Actions => render_selected_lines(
             f,
             theme,
             body,
@@ -556,6 +561,8 @@ pub fn render(
                 v.selection,
             ),
             v.scroll,
+            super::grid::EditSection::Action,
+            v.selection,
         ),
         Tab::Help => render_lines(f, theme, body, help_lines(theme), v.scroll),
     };
@@ -880,9 +887,9 @@ fn render_detail(
     d: &Detail,
     area: Rect,
     top: usize,
-) -> Option<Rect> {
+) -> (Option<Rect>, usize) {
     if area.height == 0 || area.width < 4 {
-        return None;
+        return (None, 0);
     }
     let described = config
         .get("description")
@@ -934,7 +941,7 @@ fn render_detail(
     }
     y += 2;
     if y >= area.y + area.height {
-        return None;
+        return (None, 0);
     }
 
     // MODE — a dropdown, drawn like the source control at the top: the value,
@@ -970,7 +977,7 @@ fn render_detail(
     }
     y += 2;
     if y >= area.y + area.height {
-        return mode_field;
+        return (mode_field, 0);
     }
 
     // DESCRIPTION — the rest of the box, wrapped. Prose, so it takes the room
@@ -979,7 +986,7 @@ fn render_detail(
     y += 1;
     let rows = (area.y + area.height).saturating_sub(y);
     if rows == 0 {
-        return mode_field;
+        return (mode_field, 0);
     }
     let text = value_of(Field::Description);
     // Indented one column, like the name field above it, so the two read as one
@@ -993,8 +1000,12 @@ fn render_detail(
         .into_iter()
         .map(|l| Line::from(Span::styled(l, style)))
         .collect();
-    render_scrolled(f, theme, body, wrapped, top);
-    mode_field
+    // The clamped top goes BACK to the caller, like every other body's. The
+    // DETAIL arm used to report the raw stored offset, so paging past the end
+    // grew a number the renderer then clamped on every frame — one PageUp
+    // appeared to do nothing and the next jumped a whole page.
+    let used = render_scrolled(f, theme, body, wrapped, top, None);
+    (mode_field, used)
 }
 
 /// The SOURCE body: the SQL that defines the grid's rows, with a scrollbar when
@@ -1027,7 +1038,7 @@ fn render_editor(f: &mut Frame, theme: &Theme, config: &Value, area: Rect, top: 
             Line::from(Span::styled(format!(" {line}"), style))
         })
         .collect();
-    render_scrolled(f, theme, area, lines, top)
+    render_scrolled(f, theme, area, lines, top, None)
 }
 
 /// A one-column scrollbar: a dim track with a bright thumb over the visible
@@ -1061,7 +1072,24 @@ fn render_lines(
     lines: Vec<Line<'static>>,
     top: usize,
 ) -> usize {
-    render_scrolled(f, theme, area, lines, top)
+    render_scrolled(f, theme, area, lines, top, None)
+}
+
+/// A tab body whose list has a SELECTED row: windowed so that row is on screen.
+fn render_selected_lines(
+    f: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    top: usize,
+    section: super::grid::EditSection,
+    selection: Option<(super::grid::EditSection, usize)>,
+) -> usize {
+    // Only when the selection is in THIS list — the edit cursor is one index
+    // across four sections, and scrolling FILTERS to the alert cursor's row
+    // would be worse than not scrolling at all.
+    let sel = selection.and_then(|(s, i)| (s == section).then_some(i));
+    render_scrolled(f, theme, area, lines, top, sel)
 }
 
 /// Draw `lines` into `area`, windowed at `top`, with a scrollbar down the right
@@ -1080,6 +1108,7 @@ fn render_scrolled(
     area: Rect,
     lines: Vec<Line<'static>>,
     top: usize,
+    sel: Option<usize>,
 ) -> usize {
     if area.height == 0 || area.width == 0 {
         return 0;
@@ -1087,7 +1116,16 @@ fn render_scrolled(
     let rows = area.height as usize;
     let total = lines.len();
     let scrolls = total > rows;
-    let top = top.min(total.saturating_sub(rows));
+    // Windowed to KEEP THE SELECTION IN VIEW, against the height actually being
+    // drawn. Clamping the stored offset was all this used to do, so a rule list
+    // longer than the body showed rows 0..n while the edit cursor sat at row 16
+    // with no `▸` anywhere on screen — and `d` then deleted the rule the
+    // operator could not see selected, which is precisely what `mark_selected`
+    // exists to prevent.
+    let top = match sel {
+        Some(i) => super::ui::window_start(top, i, rows, total),
+        None => top.min(total.saturating_sub(rows)),
+    };
     // The track takes the last column, so the text gets one less. Reserved only
     // when it is drawn — an unscrollable body should use its whole width.
     let text_w = area.width.saturating_sub(u16::from(scrolls));
@@ -1418,6 +1456,54 @@ mod tests {
         assert_eq!(seen, all.to_vec());
     }
 
+    /// A long rule list SCROLLS TO ITS SELECTION, so the marked row is on
+    /// screen — and `d` therefore deletes a rule the operator can see selected.
+    ///
+    /// Regression: the body was windowed at the caller's stored offset with no
+    /// regard for the selection, and nothing ever moved that offset toward the
+    /// edit cursor. Twenty filters in a thirteen-row body showed rows 0..12 with
+    /// the cursor at 16 and no `▸` anywhere on screen — precisely what
+    /// `mark_selected` exists to prevent.
+    #[test]
+    fn a_long_rule_list_scrolls_to_the_marked_row() {
+        // Far more filters than the body can hold, so it MUST scroll.
+        let filters: Vec<Value> = (0..40)
+            .map(|i| json!({"col": format!("c{i:02}"), "op": "eq", "value": "x"}))
+            .collect();
+        let cfg = json!({ "filters": filters });
+
+        // The cursor near the END of the list, the stored offset still at 0.
+        let out = draw_selected(
+            Tab::Filters,
+            &cfg,
+            Some((super::super::grid::EditSection::Filter, 36)),
+        );
+        assert!(out.contains('▸'), "the marked row is on screen: {out}");
+        assert!(out.contains("c36"), "and it is the right row: {out}");
+
+        // The rows that cannot fit are the ones far from the cursor, not the
+        // cursor itself.
+        assert!(!out.contains("c00"), "the top scrolled away: {out}");
+    }
+
+    /// The window follows the selection only in the list the selection is IN.
+    /// The edit cursor is one index across four sections, and scrolling FILTERS
+    /// to the alert cursor's row would be worse than not scrolling at all.
+    #[test]
+    fn a_selection_in_another_section_does_not_scroll_this_one() {
+        let filters: Vec<Value> = (0..40)
+            .map(|i| json!({"col": format!("c{i:02}"), "op": "eq", "value": "x"}))
+            .collect();
+        let cfg = json!({ "filters": filters });
+        let out = draw_selected(
+            Tab::Filters,
+            &cfg,
+            Some((super::super::grid::EditSection::Alert, 36)),
+        );
+        assert!(out.contains("c00"), "still at the top: {out}");
+        assert!(!out.contains('▸'), "and nothing here is marked: {out}");
+    }
+
     /// The ACTIONS tab lists the grid's actions in the same row shape the
     /// other editable lists use, showing what the MENU will show.
     #[test]
@@ -1484,6 +1570,40 @@ mod tests {
             );
         }
         assert_eq!(Tab::from_key('z'), None);
+    }
+
+    fn draw_selected(
+        tab: Tab,
+        config: &Value,
+        selection: Option<(super::super::grid::EditSection, usize)>,
+    ) -> String {
+        let backend = ratatui::backend::TestBackend::new(70, 12);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::dark();
+        let detail = Detail::default();
+        let picker = Picker::default();
+        term.draw(|f| {
+            let v = View {
+                title: "bots",
+                config,
+                picker: &picker,
+                detail: &detail,
+                scroll: 0,
+                selection,
+                prompt: None,
+            };
+            render(f, &theme, tab, &v, f.area());
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
     }
 
     fn draw(tab: Tab, config: &Value) -> String {

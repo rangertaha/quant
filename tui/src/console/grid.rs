@@ -1013,7 +1013,7 @@ impl Grid {
             return false;
         }
         let cursor = self.cursor_in(&vis);
-        let top = window_start(self.top, cursor, body_h, vis.len());
+        let top = crate::console::ui::window_start(self.top, cursor, body_h, vis.len());
         let target = (top + offset).min(vis.len() - 1);
         // Clicking a row MARKS it, even when the cursor was already there: the
         // operator pointed at a row and the grid has to say it heard them —
@@ -1823,7 +1823,7 @@ impl Grid {
         self.col = self.col.min(vcols.saturating_sub(1));
         // Follow the cursor if it has just left the window — and no further, so
         // a filter that shortened the list cannot leave the view past its end.
-        self.top = window_start(self.top, self.cursor, self.body_h(), n);
+        self.top = crate::console::ui::window_start(self.top, self.cursor, self.body_h(), n);
         self.last_ncols = columns.len();
     }
 
@@ -1854,7 +1854,7 @@ impl Grid {
         // visible. `body_h` reserves the search line so the window doesn't
         // overflow the tile and clip the bottom (cursor) row.
         let body_h = self.body_h();
-        let top = window_start(self.top, cursor, body_h, vis.len());
+        let top = crate::console::ui::window_start(self.top, cursor, body_h, vis.len());
 
         let mut out = Vec::with_capacity(body_h + 2);
         // The CURRENT COLUMN is marked in the header.
@@ -2095,31 +2095,6 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
-/// The first visible row: `top`, moved only as far as it must be for `cursor` to
-/// stay on screen.
-///
-/// The window used to be DERIVED from the cursor (`cursor - height/2`), which
-/// centred it — so the cursor sat in the middle of the pane and could never
-/// reach the rows below it; pressing `j` scrolled the table under a cursor that
-/// never moved. Every table the operator already uses works the other way: the
-/// cursor moves to the bottom row first, and only then does the view follow.
-///
-/// Pure, and applied to the stored `top` by both the renderer and the click
-/// map, so the two cannot disagree about which row is under the pointer.
-fn window_start(top: usize, cursor: usize, height: usize, len: usize) -> usize {
-    if len <= height || height == 0 {
-        return 0;
-    }
-    let max_top = len - height;
-    let mut t = top.min(max_top);
-    if cursor < t {
-        t = cursor; // walked off the top
-    } else if cursor >= t + height {
-        t = cursor + 1 - height; // walked off the bottom
-    }
-    t.min(max_top)
-}
-
 fn parse_rule(v: &Value) -> Option<Rule> {
     let col = v.get("col")?.as_str()?.to_string();
     let op = Op::parse(v.get("op").and_then(Value::as_str).unwrap_or("eq"))?;
@@ -2210,24 +2185,24 @@ mod tests {
         // Walking down: the view does not move until the cursor leaves it.
         let mut top = 0;
         for cursor in 0..body {
-            top = window_start(top, cursor, body, len);
+            top = crate::console::ui::window_start(top, cursor, body, len);
             assert_eq!(top, 0, "row {cursor} is on screen already");
         }
         // One past the bottom scrolls by exactly one row, not by half a page.
-        top = window_start(top, body, body, len);
+        top = crate::console::ui::window_start(top, body, body, len);
         assert_eq!(top, 1);
 
         // Walking back up behaves the same way in reverse.
         for cursor in (0..body).rev() {
-            top = window_start(top, cursor, body, len);
+            top = crate::console::ui::window_start(top, cursor, body, len);
         }
         assert_eq!(top, 0, "back to the top, one row at a time");
 
         // The end is the end: `G` shows the last screenful, never past it.
-        let top = window_start(0, len - 1, body, len);
+        let top = crate::console::ui::window_start(0, len - 1, body, len);
         assert_eq!(top, len - body);
         // A list that fits never scrolls at all.
-        assert_eq!(window_start(5, 3, body, 4), 0);
+        assert_eq!(crate::console::ui::window_start(5, 3, body, 4), 0);
         let _ = h;
     }
 

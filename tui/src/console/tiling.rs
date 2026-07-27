@@ -5349,12 +5349,17 @@ impl App {
         // --- the `:` command line and its completion popup -------------------
         if let Some(line) = &self.cmdline {
             super::chrome::render_cmdline(f, cmd, &self.theme, line);
-            if let Some(c) = &self.completion {
+            if let Some(c) = &mut self.completion {
                 // Anchored on the STATUS BAR, not on the `:` line below it: the
                 // popup grows upward from the top of the chrome, so it covers
                 // widgets — which are redrawn next frame — and never the mode,
                 // the alarm or the clock.
                 if let Some(area) = super::chrome::popup_area(bar, f.area(), c) {
+                    // Report the height back, so the next `Up`/`Down` scrolls
+                    // against what was DRAWN rather than against `MAX_ROWS`. The
+                    // box is bounded by the space above the `:` line, and only
+                    // this call knows how much that was.
+                    c.rows = Some(area.height as usize);
                     super::chrome::render_completion(f, area, &self.theme, c);
                 }
             }
