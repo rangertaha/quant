@@ -2523,6 +2523,8 @@ impl App {
             // it mean DETAIL — the tab showing keeps its own letters.
             Tab::Filters => c == 'f' || c == 'd',
             Tab::Alerts => c == 'a' || c == 'h' || c == 'd',
+            // `d` deletes the action under the cursor here too.
+            Tab::Actions => c == 'c' || c == 'd',
             Tab::Detail | Tab::Source | Tab::Help => false,
         }
     }
@@ -5640,6 +5642,9 @@ impl App {
             f,
             &self.theme,
             &labels,
+            // The help rail's tabs all start with distinct letters, so their
+            // mnemonics are their initials.
+            &labels.iter().filter_map(|l| l.chars().next()).collect::<Vec<char>>(),
             self.help_tab,
             inner,
             inner.y + inner.height,

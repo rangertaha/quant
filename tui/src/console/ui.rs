@@ -208,6 +208,7 @@ pub fn rail(
     f: &mut Frame,
     theme: &Theme,
     labels: &[&str],
+    keys: &[char],
     active: usize,
     area: Rect,
     stop_at: u16,
@@ -220,13 +221,17 @@ pub fn rail(
             break; // never draw over whatever holds the bottom of the frame
         }
         let on = i == active;
-        let (key, rest) = label.split_at(
-            label
-                .char_indices()
-                .nth(1)
-                .map(|(b, _)| b)
-                .unwrap_or(label.len()),
-        );
+        // The lit character is the tab's MNEMONIC wherever it falls in the
+        // label, not the first letter. Two tabs can want the same initial —
+        // ALERTS and ACTIONS both do — and lighting the initial regardless
+        // would have the rail tell one of them to press a key that reaches the
+        // other.
+        let at = mnemonic_at(label, keys.get(i).copied());
+        let (head, tail) = label.split_at(at);
+        let (key, rest) = match tail.char_indices().nth(1) {
+            Some((b, _)) => (&tail[..b], &tail[b..]),
+            None => (tail, ""),
+        };
         let pad = (w as usize).saturating_sub(super::text::cols(label));
         let (key_style, rest_style) = if on {
             (theme.cursor(), theme.cursor())
@@ -236,6 +241,7 @@ pub fn rail(
         let fill = if on { theme.cursor() } else { theme.muted() };
         f.render_widget(
             Paragraph::new(Line::from(vec![
+                Span::styled(head.to_string(), rest_style),
                 Span::styled(key.to_string(), key_style),
                 Span::styled(rest.to_string(), rest_style),
                 Span::styled(" ".repeat(pad), fill),
@@ -274,8 +280,35 @@ pub fn rail_span(labels: &[&str]) -> u16 {
     rail_width(labels) + 1
 }
 
-/// The index a mnemonic selects, case-insensitively — the first letter of a
-/// label, which is the letter the rail lights.
+/// Where in `label` the mnemonic `key` sits — the byte index of its first
+/// case-insensitive occurrence, or 0 when it does not occur at all.
+///
+/// One definition, used by the rail that DRAWS the highlight and by
+/// [`rail_mnemonic`], which decides what a keypress selects. Two would be two
+/// answers to "which letter is the key", and the rail would underline a letter
+/// that did nothing.
+pub fn mnemonic_at(label: &str, key: Option<char>) -> usize {
+    let Some(k) = key else { return 0 };
+    label
+        .char_indices()
+        .find(|(_, c)| c.eq_ignore_ascii_case(&k))
+        .map(|(b, _)| b)
+        .unwrap_or(0)
+}
+
+/// The index a mnemonic selects, case-insensitively.
+///
+/// `keys` is the mnemonic per label. Falls back to each label's first letter
+/// when no keys are given, which is what every rail did before a tab needed a
+/// letter that was not its initial.
+pub fn rail_mnemonic_with(labels: &[&str], keys: &[char], c: char) -> Option<usize> {
+    if keys.is_empty() {
+        return rail_mnemonic(labels, c);
+    }
+    keys.iter().position(|k| k.eq_ignore_ascii_case(&c))
+}
+
+/// The index a label's FIRST letter selects, case-insensitively.
 pub fn rail_mnemonic(labels: &[&str], c: char) -> Option<usize> {
     labels.iter().position(|l| {
         l.chars()

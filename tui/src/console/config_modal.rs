@@ -64,17 +64,26 @@ pub enum Tab {
     Source,
     Filters,
     Alerts,
+    /// What `Enter` offers on this grid's rows — see [`super::action`].
+    Actions,
     Help,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Detail,
         Tab::Source,
         Tab::Filters,
         Tab::Alerts,
+        Tab::Actions,
         Tab::Help,
     ];
+
+    /// The mnemonic per tab, in `ALL` order — what the rail lights and what
+    /// `rail_mnemonic_with` matches a keypress against.
+    pub fn keys() -> Vec<char> {
+        Tab::ALL.iter().map(|t| t.key()).collect()
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -82,6 +91,7 @@ impl Tab {
             Tab::Source => "SOURCE",
             Tab::Filters => "FILTERS",
             Tab::Alerts => "ALERTS",
+            Tab::Actions => "ACTIONS",
             Tab::Help => "HELP",
         }
     }
@@ -93,6 +103,9 @@ impl Tab {
             Tab::Source => 'S',
             Tab::Filters => 'F',
             Tab::Alerts => 'A',
+            // Not `A` — ALERTS has it. The rail lights whichever letter this
+            // is, so `C` underlines the one in a`C`tions and reaches this tab.
+            Tab::Actions => 'C',
             Tab::Help => 'H',
         }
     }
@@ -105,12 +118,24 @@ impl Tab {
             .find(|t| t.key().eq_ignore_ascii_case(&c))
     }
 
-    /// The mnemonic is the label's FIRST letter, so the rail can show the plain
-    /// word with that letter lit rather than spelling out a `S: ` prefix. Held
-    /// as an invariant by the test below, since a tab whose key were not its
-    /// initial would render a highlight that lies about which key to press.
-    pub fn splits_at_mnemonic(self) -> (&'static str, &'static str) {
-        self.as_str().split_at(1)
+    /// The label around its mnemonic: what comes before, the lit letter, and
+    /// what comes after.
+    ///
+    /// Usually nothing comes before — `ACTIONS` is the exception that made this
+    /// three parts rather than `split_at(1)`. It cannot own `A`, ALERTS has it,
+    /// so the rail lights the `C` where it actually falls. A rail that lit the
+    /// initial regardless would point at a key that reaches a different tab.
+    pub fn splits_at_mnemonic(self) -> (&'static str, &'static str, &'static str) {
+        let label = self.as_str();
+        let at = super::ui::mnemonic_at(label, Some(self.key()));
+        let (before, from) = label.split_at(at);
+        let end = from
+            .char_indices()
+            .nth(1)
+            .map(|(b, _)| b)
+            .unwrap_or(from.len());
+        let (lit, after) = from.split_at(end);
+        (before, lit, after)
     }
 
     /// Cycle right (`dir = 1`) or left (`dir = -1`), wrapping — so the operator
@@ -520,6 +545,18 @@ pub fn render(
             alert_lines(theme, config, v.selection),
             v.scroll,
         ),
+        Tab::Actions => render_lines(
+            f,
+            theme,
+            body,
+            mark_selected(
+                theme,
+                rule_lines(theme, config, "actions", action_line),
+                super::grid::EditSection::Action,
+                v.selection,
+            ),
+            v.scroll,
+        ),
         Tab::Help => render_lines(f, theme, body, help_lines(theme), v.scroll),
     };
     // SAVE lives on the footer now, so its click targets join the header's.
@@ -636,7 +673,7 @@ fn render_rail(
     // on whichever was touched last.
     let labels: Vec<&str> = Tab::ALL.iter().map(|t| t.as_str()).collect();
     let active = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
-    super::ui::rail(f, theme, &labels, active, inner, footer_top)
+    super::ui::rail(f, theme, &labels, &Tab::keys(), active, inner, footer_top)
         .into_iter()
         .map(|(x0, x1, y, i)| (x0, x1, y, Tab::ALL[i]))
         .collect()
@@ -1268,9 +1305,32 @@ fn filter_line(theme: &Theme, r: &Value) -> Line<'static> {
     )
 }
 
+/// One action as a rule row: `id │ label │ event   ×`.
+///
+/// The same row component the filter and alert lists use, so the four editable
+/// lists in this modal line up and behave alike — a fourth hand-rolled row is
+/// how the columns come to disagree by a space.
+fn action_line(theme: &Theme, a: &Value) -> Line<'static> {
+    let id = a.get("id").and_then(Value::as_str).unwrap_or("?");
+    ui::rule_row(
+        theme,
+        &[
+            id,
+            // Both default to the id, and the list shows what the MENU will —
+            // an operator reading a blank column would have to know the rule.
+            a.get("label").and_then(Value::as_str).unwrap_or(id),
+            a.get("event").and_then(Value::as_str).unwrap_or(id),
+        ],
+        &ACTION_COLS,
+        false,
+        true,
+    )
+}
+
 /// Column widths shared by the rule lists, so FILTERS and ALERTS line up.
 const FILTER_COLS: [u16; 3] = [14, 4, 16];
 const ALERT_COLS: [u16; 4] = [14, 4, 12, 6];
+const ACTION_COLS: [u16; 3] = [14, 18, 18];
 
 /// ALERTS: the rules and their severity, then *Visual Actions* (the highlight
 /// rules) — the mock's two sections, which the grid already stores separately.
@@ -1358,6 +1418,44 @@ mod tests {
         assert_eq!(seen, all.to_vec());
     }
 
+    /// The ACTIONS tab lists the grid's actions in the same row shape the
+    /// other editable lists use, showing what the MENU will show.
+    #[test]
+    fn the_actions_tab_lists_what_the_menu_will_offer() {
+        let cfg = json!({
+            "actions": [
+                {"id": "open", "label": "Open in browser", "event": "row.open"},
+                {"id": "export"}
+            ]
+        });
+        let out = draw(Tab::Actions, &cfg);
+        assert!(out.contains("open"), "{out}");
+        assert!(out.contains("Open in browser"), "the label: {out}");
+        assert!(out.contains("row.open"), "and the event: {out}");
+        // The short form shows what it will DO, not blanks — both default to
+        // the id, and an operator reading an empty column would have to know
+        // that rule to make sense of the row.
+        let export = out
+            .lines()
+            .find(|l| l.contains("export"))
+            .expect("the short-form action is listed");
+        assert_eq!(
+            export.matches("export").count(),
+            3,
+            "id, label and event all read `export`: {export:?}"
+        );
+    }
+
+    /// `ACTIONS` cannot own `A` — `ALERTS` has it — so the rail lights the `C`
+    /// where it actually falls.
+    #[test]
+    fn the_actions_tab_lights_the_letter_that_reaches_it() {
+        let (before, lit, after) = Tab::Actions.splits_at_mnemonic();
+        assert_eq!((before, lit, after), ("A", "C", "TIONS"));
+        assert_eq!(Tab::from_key('c'), Some(Tab::Actions));
+        assert_eq!(Tab::from_key('a'), Some(Tab::Alerts), "A is still ALERTS");
+    }
+
     /// The rail's whole point: a letter jumps straight to a tab, so reaching
     /// ALERTS never means cycling past two others.
     #[test]
@@ -1373,9 +1471,17 @@ mod tests {
             // The rail lights the label's FIRST letter, so that letter has to
             // BE the mnemonic — otherwise the highlight points at a key that
             // does nothing.
-            let (lit, rest) = t.splits_at_mnemonic();
-            assert_eq!(lit, k.to_string(), "{} lights the wrong letter", t.as_str());
-            assert_eq!(format!("{lit}{rest}"), t.as_str());
+            let (before, lit, after) = t.splits_at_mnemonic();
+            assert!(
+                lit.eq_ignore_ascii_case(&k.to_string()),
+                "{} lights `{lit}`, which is not its key `{k}`",
+                t.as_str()
+            );
+            assert_eq!(
+                format!("{before}{lit}{after}"),
+                t.as_str(),
+                "and the three parts are still the label"
+            );
         }
         assert_eq!(Tab::from_key('z'), None);
     }

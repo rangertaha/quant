@@ -440,12 +440,27 @@ fn read_rules<T>(
     good
 }
 
+/// `id [event [label…]]` — the ACTIONS prompt.
+///
+/// Positional like the other rule grammars, and the tail is the label because
+/// a label is the only part that wants spaces in it. `id` alone is a whole
+/// action: both the event and the label default to it.
+fn parse_action_expr(s: &str) -> Option<super::action::Action> {
+    let mut it = s.split_whitespace();
+    let id = it.next()?.to_string();
+    let event = it.next().map(str::to_string);
+    let rest: Vec<&str> = it.collect();
+    let label = (!rest.is_empty()).then(|| rest.join(" "));
+    Some(super::action::Action { id, label, event })
+}
+
 /// A rule-entry prompt shown in edit mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuleKind {
     Filter,
     Highlight,
     Alert,
+    Action,
 }
 
 /// What marks a mode label as a rule PROMPT rather than a plain mode.
@@ -465,13 +480,19 @@ impl RuleKind {
     /// Every kind, so a test can hold the invariants over all of them — a list
     /// that is written down is one a new variant has to be added to.
     #[cfg(test)]
-    const ALL: [RuleKind; 3] = [RuleKind::Filter, RuleKind::Highlight, RuleKind::Alert];
+    const ALL: [RuleKind; 4] = [
+        RuleKind::Filter,
+        RuleKind::Highlight,
+        RuleKind::Alert,
+        RuleKind::Action,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             RuleKind::Filter => "filter?",
             RuleKind::Highlight => "highlight?",
             RuleKind::Alert => "alert?",
+            RuleKind::Action => "action?",
         }
     }
 
@@ -482,6 +503,9 @@ impl RuleKind {
             RuleKind::Filter => "col op value  (e.g. state = RUNNING)",
             RuleKind::Highlight => "col op value tone [row|cell]  (e.g. pnl lt 0 danger row)",
             RuleKind::Alert => "col op value severity [message]  (e.g. price gt 100 high breakout)",
+            // An action names no column, so it is the one rule kind with
+            // nothing to validate against the grid — see `commit_rule`.
+            RuleKind::Action => "id [event [label…]]  (e.g. open row.open Open in browser)",
         }
     }
 }
@@ -526,6 +550,7 @@ enum EditItem {
     Filter(usize),
     Highlight(usize),
     Alert(usize),
+    Action(usize),
 }
 
 /// Which list the edit cursor is in, and how far down it — the public,
@@ -543,6 +568,8 @@ pub enum EditSection {
     Filter,
     Highlight,
     Alert,
+    /// A row action — what `Enter` offers on the grid's selection.
+    Action,
 }
 
 /// The keys that act INSIDE a focused widget — the vi half of the hybrid.
@@ -1235,6 +1262,9 @@ impl Grid {
                 KeyCode::Char('f') => self.prompt = Some(Prompt::new(RuleKind::Filter)),
                 KeyCode::Char('h') => self.prompt = Some(Prompt::new(RuleKind::Highlight)),
                 KeyCode::Char('a') => self.prompt = Some(Prompt::new(RuleKind::Alert)),
+                // `c` for a`c`tion — `a` is the alert's, the same clash the
+                // ACTIONS tab's mnemonic has and resolved the same way.
+                KeyCode::Char('c') => self.prompt = Some(Prompt::new(RuleKind::Action)),
                 _ => {}
             }
             return GridEvent::Consumed;
@@ -1602,7 +1632,8 @@ impl Grid {
             return None;
         }
         let (nc, nf, nh) = (self.last_ncols, self.filters.len(), self.highlights.len());
-        let total = nc + nf + nh + self.alerts.len();
+        let na = self.alerts.len();
+        let total = nc + nf + nh + na + self.actions.len();
         if total == 0 {
             return None;
         }
@@ -1613,8 +1644,10 @@ impl Grid {
             (EditSection::Filter, i - nc)
         } else if i < nc + nf + nh {
             (EditSection::Highlight, i - nc - nf)
-        } else {
+        } else if i < nc + nf + nh + na {
             (EditSection::Alert, i - nc - nf - nh)
+        } else {
+            (EditSection::Action, i - nc - nf - nh - na)
         })
     }
 
@@ -1624,6 +1657,7 @@ impl Grid {
         v.extend((0..self.filters.len()).map(EditItem::Filter));
         v.extend((0..self.highlights.len()).map(EditItem::Highlight));
         v.extend((0..self.alerts.len()).map(EditItem::Alert));
+        v.extend((0..self.actions.len()).map(EditItem::Action));
         v
     }
 
@@ -1643,6 +1677,23 @@ impl Grid {
             format!("no column `{col}` — this grid has: {}", names.join(", "))
         };
         match kind {
+            // An action names no COLUMN, so there is nothing to check it
+            // against — the validation the other three share exists because a
+            // rule naming a missing column fails silently, and an action cannot
+            // make that mistake. What it can do is name nothing at all.
+            RuleKind::Action => match parse_action_expr(s) {
+                Some(a) => {
+                    // Same id twice would make the menu offer two entries the
+                    // operator cannot tell apart, and the merge with the
+                    // defaults ambiguous about which one it beat.
+                    if self.actions.iter().any(|x| x.id == a.id) {
+                        return Err(format!("this grid already has an action `{}`", a.id));
+                    }
+                    self.actions.push(a);
+                    Ok(())
+                }
+                None => Err(kind.grammar().to_string()),
+            },
             RuleKind::Filter => match parse_filter_expr(s) {
                 Some(f) if !known(&f.col) => Err(unknown(&f.col)),
                 Some(f) => {
@@ -1684,6 +1735,10 @@ impl Grid {
             }
             Some(EditItem::Alert(i)) if *i < self.alerts.len() => {
                 self.alerts.remove(*i);
+                true
+            }
+            Some(EditItem::Action(i)) if *i < self.actions.len() => {
+                self.actions.remove(*i);
                 true
             }
             _ => false,
@@ -3397,6 +3452,62 @@ mod tests {
     ///
     /// One truth in two places, held by a convention. Until a widget can simply
     /// SAY it is editing, this is what stops the convention being forgotten.
+    /// The ACTIONS prompt builds an action, defaults the parts it was not
+    /// given, and refuses a duplicate id.
+    #[test]
+    fn the_action_prompt_builds_and_refuses_a_duplicate() {
+        let c = cols(&["state"]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+
+        // `id` alone is a whole action.
+        assert!(g.commit_rule(RuleKind::Action, "export", &c).is_ok());
+        assert_eq!(g.actions().len(), 1);
+        assert_eq!(g.actions()[0].label(), "export");
+        assert_eq!(g.actions()[0].event(), "export");
+
+        // The tail is the LABEL, because a label is the part that wants spaces.
+        assert!(g
+            .commit_rule(RuleKind::Action, "open row.open Open in browser", &c)
+            .is_ok());
+        let a = &g.actions()[1];
+        assert_eq!((a.id.as_str(), a.event(), a.label()), ("open", "row.open", "Open in browser"));
+
+        // A second `open` would put two entries in the menu the operator
+        // cannot tell apart.
+        let err = g
+            .commit_rule(RuleKind::Action, "open something.else", &c)
+            .expect_err("refused");
+        assert!(err.contains("already has an action"), "{err}");
+        assert_eq!(g.actions().len(), 2, "and nothing was added");
+
+        // Nothing at all is not an action, and the refusal shows the grammar.
+        let err = g.commit_rule(RuleKind::Action, "   ", &c).expect_err("refused");
+        assert!(err.contains("id"), "the grammar, not just a rejection: {err}");
+    }
+
+    /// An action survives the round trip through the grid's config, and the
+    /// short form stays short.
+    #[test]
+    fn actions_round_trip_through_the_grid_config() {
+        let c = cols(&["state"]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.commit_rule(RuleKind::Action, "export", &c).expect("ok");
+        g.commit_rule(RuleKind::Action, "open row.open Open it", &c)
+            .expect("ok");
+
+        let cfg = g.config_json();
+        let arr = cfg.get("actions").and_then(Value::as_array).expect("actions");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0], serde_json::json!({"id": "export"}), "short stays short");
+
+        let back = Grid::from_config(&BTreeMap::from([(
+            "actions".to_string(),
+            cfg["actions"].clone(),
+        )]));
+        assert_eq!(back.actions().len(), 2, "read back");
+        assert_eq!(back.actions()[1].event(), "row.open");
+    }
+
     #[test]
     fn every_rule_prompt_keeps_the_config_editor_open() {
         for kind in RuleKind::ALL {
