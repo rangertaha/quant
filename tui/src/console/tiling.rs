@@ -856,6 +856,20 @@ pub struct App {
     /// same reason the leaf hitboxes are: it is a property of the frame just
     /// drawn, and a second calculation drifts the moment either changes.
     float_rects: Vec<Rect>,
+    /// Scroll offset per pane, for widgets with no [`Grid`] of their own.
+    ///
+    /// A grid windows its own rows and answers the wheel itself. Account, flow,
+    /// detail and plugins do not, so the wheel did nothing over them and a list
+    /// longer than the pane was silently cut. Held here because it is per-PANE
+    /// state the widget has nowhere to put.
+    pane_scroll: std::collections::BTreeMap<u64, usize>,
+    /// What the help page is filtered to, if anything.
+    ///
+    /// A keymap this size is a reference, and a reference you cannot search is
+    /// a reference you scroll past. Typing filters; the layer headings stay so
+    /// a hit still says WHICH layer it belongs to, which is most of what the
+    /// page is teaching.
+    help_query: String,
     /// How far the help page is scrolled. Reset when it opens, so it always
     /// starts at the top rather than wherever it was left last time.
     help_scroll: usize,
@@ -1076,6 +1090,8 @@ impl App {
             drag: None,
             key_echo: false,
             help_scroll: 0,
+            help_query: String::new(),
+            pane_scroll: std::collections::BTreeMap::new(),
             float_focus: None,
             startup_health: Vec::new(),
             health: std::collections::BTreeMap::new(),
@@ -1229,6 +1245,9 @@ impl App {
             }
         }
         self.store.retain(|id, _| live.contains(id));
+        // A closed pane must not leave an offset behind for a later pane to
+        // inherit through a reused id.
+        self.pane_scroll.retain(|id, _| live.contains(id));
         self.built.retain(|id, _| live.contains(id));
     }
 
@@ -1512,6 +1531,7 @@ impl App {
     pub(crate) fn show_keys(&mut self) {
         self.help = true;
         self.help_scroll = 0;
+        self.help_query.clear();
         self.keys_since = Some(Instant::now());
         self.dirty = true;
     }
@@ -1930,22 +1950,37 @@ impl App {
             Owner::Help => {
                 use crossterm::event::KeyCode as K;
                 let page = 10;
+                let chord = Chord::from_event(&k);
                 match k.code {
-                    K::Char('j') | K::Down => self.help_scroll += 1,
-                    K::Char('k') | K::Up => {
-                        self.help_scroll = self.help_scroll.saturating_sub(1)
-                    }
-                    K::PageDown | K::Char('d') => self.help_scroll += page,
-                    K::PageUp | K::Char('u') => {
-                        self.help_scroll = self.help_scroll.saturating_sub(page)
-                    }
-                    K::Char('g') | K::Home => self.help_scroll = 0,
-                    K::Char('G') | K::End => self.help_scroll = usize::MAX / 2,
-                    _ => {
+                    // Esc closes — and the key that OPENED it toggles, which is
+                    // what a toggle means. Nothing else does: the page has a
+                    // search box, so every other key is a search term, and a
+                    // reference that vanished on the keys used to read it could
+                    // not be read.
+                    K::Esc | K::F(1) => {
                         self.help = false;
                         self.keys_since = None;
                     }
+                    // The ARROWS scroll, always. Letters cannot: the page has a
+                    // search box, and `j` is a letter someone is trying to find.
+                    K::Down => self.help_scroll += 1,
+                    K::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                    K::PageDown => self.help_scroll += page,
+                    K::PageUp => self.help_scroll = self.help_scroll.saturating_sub(page),
+                    K::Home => self.help_scroll = 0,
+                    K::End => self.help_scroll = usize::MAX / 2,
+                    // Everything else is the search box — the shared line
+                    // editor, so `Ctrl-W` and `Ctrl-U` work here exactly as
+                    // they do in every other prompt in the console.
+                    _ => {
+                        if super::ui::edit_end(&mut self.help_query, chord) {
+                            // A changed filter shows a different list, so an
+                            // offset into the old one means nothing.
+                            self.help_scroll = 0;
+                        }
+                    }
                 }
+                self.dirty = true;
                 return;
             }
             Owner::Rename => {
@@ -3507,11 +3542,14 @@ impl App {
         if self.press_float_header(col, row) {
             return;
         }
-        // The help overlay is dismissed by any interaction (as with a key).
+        // A CLICK does not dismiss the help page. It closes when the operator
+        // says so — `Esc`, or the `F1` that opened it — and not because they
+        // reached for the mouse. A reference that vanished on a stray click
+        // while being read is a reference nobody trusts to stay put.
+        //
+        // It still swallows the click rather than letting it act on whatever is
+        // underneath, which the operator cannot see.
         if self.help {
-            self.help = false;
-            self.keys_since = None;
-            self.dirty = true;
             return;
         }
         // The widget config modal is floating: its tab strip is clickable, so a
@@ -3636,9 +3674,16 @@ impl App {
     /// A mouse wheel notch at `(col, row)`. Over the tab strip it cycles tabs;
     /// over a widget it scrolls that widget.
     pub fn handle_scroll(&mut self, col: u16, row: u16, up: bool) {
+        // Over the help page the wheel SCROLLS it. Dismissing on a scroll made
+        // the page unreadable by the most natural way to read it — and a
+        // reference closes when you say so, not when you touch it.
         if self.help {
-            self.help = false;
-            self.keys_since = None;
+            const STEP: usize = 3;
+            self.help_scroll = if up {
+                self.help_scroll.saturating_sub(STEP)
+            } else {
+                self.help_scroll.saturating_add(STEP)
+            };
             self.dirty = true;
             return;
         }
@@ -3678,7 +3723,45 @@ impl App {
                 .map(|w| w.on_scroll(up, &self.snapshot));
             if matches!(outcome, Some(super::widget::KeyOutcome::Consumed)) {
                 self.dirty = true;
+                return;
             }
+            // The widget did not take it — it has no grid to scroll. Scroll the
+            // PANE instead, so the wheel works over every widget rather than
+            // only the grid-backed ones. Without this the wheel was dead over
+            // account, flow, detail and plugins, and their content was cut to
+            // the pane height with no way to reach the rest.
+            self.scroll_pane(hit.id, up);
+        }
+    }
+
+    /// Move a pane's own scroll offset, clamped to what the widget has to show.
+    ///
+    /// Clamped HERE rather than only at render, so the stored offset cannot
+    /// wander past the end while the wheel keeps turning — a pane that then
+    /// needed twenty scrolls back before it moved would read as stuck.
+    fn scroll_pane(&mut self, id: u64, up: bool) {
+        const STEP: usize = 3;
+        let rows = self
+            .store
+            .get(&id)
+            .map(|w| w.view(&self.snapshot).len())
+            .unwrap_or(0);
+        let height = self
+            .leaf_hits
+            .iter()
+            .find(|h| h.id == id)
+            .map(|h| h.inner.height as usize)
+            .unwrap_or(0);
+        let max = rows.saturating_sub(height);
+        let cur = self.pane_scroll.get(&id).copied().unwrap_or(0);
+        let next = if up {
+            cur.saturating_sub(STEP)
+        } else {
+            (cur + STEP).min(max)
+        };
+        if next != cur {
+            self.pane_scroll.insert(id, next);
+            self.dirty = true;
         }
     }
 
@@ -4296,7 +4379,8 @@ impl App {
             &mut self.store,
             &mut self.leaf_hits,
         )
-        .renaming(self.rename.as_ref());
+        .renaming(self.rename.as_ref())
+        .scrolled(&self.pane_scroll);
         // The tiling layer first, then the floating one ON TOP of it. Drawing
         // order IS z-order, and `leaf_hits` is appended in the same order, so a
         // click resolved from the END finds the topmost float before the pane
@@ -4701,6 +4785,21 @@ impl App {
 
         // Flattened to lines once, so scrolling is a slice and the section
         // headers travel with their rows.
+        // Filtered, fuzzily, on the same matcher the `:` line and the finder
+        // use — `flt` should find `float ⇄ tile` here exactly as it finds a
+        // pane there. A section whose rows all filter out is dropped with them:
+        // an empty heading is a claim that the layer has no keys.
+        let q = self.help_query.trim();
+        if !q.is_empty() {
+            for (_, rows) in sections.iter_mut() {
+                rows.retain(|(k, help)| {
+                    super::complete::score(q, k).is_some()
+                        || super::complete::score(q, help).is_some()
+                });
+            }
+            sections.retain(|(_, rows)| !rows.is_empty());
+        }
+
         let mut lines: Vec<Line> = Vec::new();
         for (title, rows) in &sections {
             // Per SECTION, not across all of them. One shared width let the
@@ -4731,32 +4830,56 @@ impl App {
             }
         }
 
+        // A search line at the TOP, and the footer at the bottom. The search
+        // reads like every other prompt in the console — `/` then what was
+        // typed, with a block cursor — so it is recognisable as one.
+        let hits: usize = sections.iter().map(|(_, r)| r.len()).sum();
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("/ ", self.theme.title()),
+                Span::raw(self.help_query.clone()),
+                Span::styled("▏", self.theme.focus()),
+                Span::styled(
+                    if self.help_query.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("   {hits} match(es)")
+                    },
+                    self.theme.muted(),
+                ),
+            ])),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        let list = Rect::new(
+            inner.x,
+            inner.y + 1,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+
         // One row is kept for the footer, which says how to scroll and how to
         // leave — a page that scrolls without saying so is one nobody scrolls.
-        let body_h = inner.height.saturating_sub(1) as usize;
+        let body_h = list.height.saturating_sub(1) as usize;
         let total = lines.len();
         let top = self.help_scroll.min(total.saturating_sub(body_h));
         let shown: Vec<Line> = lines.into_iter().skip(top).take(body_h).collect();
         f.render_widget(
             Paragraph::new(shown),
-            Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+            Rect::new(list.x, list.y, list.width, body_h as u16),
         );
 
         let more = total.saturating_sub(top + body_h);
         let hint = if total > body_h {
-            format!(
-                "  j k / ↑ ↓ / PgUp PgDn scroll · {} below · any other key closes",
-                more
-            )
+            format!("  type to search · ↑↓ PgUp PgDn scroll · {more} below · Esc closes")
         } else {
-            "  any key closes".to_string()
+            "  type to search · Esc closes".to_string()
         };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(hint, self.theme.muted()))),
             Rect::new(
-                inner.x,
-                inner.y + inner.height.saturating_sub(1),
-                inner.width,
+                list.x,
+                list.y + list.height.saturating_sub(1),
+                list.width,
                 1,
             ),
         );
@@ -7385,10 +7508,10 @@ mod tests {
             "its bindings are listed: {open}"
         );
 
-        // Any interaction that is NOT a scroll dismisses it, and the clock is
-        // cleared with it — a stale open-time would make the next open skip its
-        // animation. (`j` scrolls the page now, so it is not the dismissal.)
-        app.handle_key(key(KeyCode::Char('x'), false));
+        // `Esc` dismisses it, and the clock is cleared with it — a stale
+        // open-time would make the next open skip its animation. Only Esc (and
+        // the F1 that opened it) closes: every other key is a search term.
+        app.handle_key(key(KeyCode::Esc, false));
         assert!(app.keys_since.is_none(), "the slide clock is reset");
         let after = frame(&mut app, 80, 24);
         assert!(!after.contains("help ·"), "{after}");
@@ -9472,7 +9595,10 @@ mod tests {
         let mut app = sample_app();
         app.handle_key(key(KeyCode::F(1), false));
         assert!(app.help);
-        app.handle_key(key(KeyCode::Char('x'), false)); // any key closes help
+        // Esc closes it — not any key: the page has a search box now.
+        app.handle_key(key(KeyCode::Char('x'), false));
+        assert!(app.help, "a letter searches");
+        app.handle_key(key(KeyCode::Esc, false));
         assert!(!app.help);
         // Ctrl-w q closes the focused pane (down to empty root, exempt).
         app.handle_key(alt(KeyCode::Char('q')));
@@ -9519,14 +9645,14 @@ mod tests {
 
         // The scroll keys scroll rather than dismissing: a page that closed on
         // the very keys used to read it could not be read at all.
-        app.handle_key(key(KeyCode::Char('j'), false));
-        assert!(app.help, "`j` scrolled rather than closing");
+        app.handle_key(key(KeyCode::Down, false));
+        assert!(app.help, "the arrow scrolled rather than closing");
         assert!(app.help_scroll > 0);
         let scrolled = frame(&mut app, 110, 40);
         assert_ne!(scrolled, f, "and the page moved");
 
-        // `G` reaches the end, where the LAST layer is — the `:` commands.
-        app.handle_key(key(KeyCode::Char('G'), false));
+        // `End` reaches the bottom, where the LAST layer is — the `:` commands.
+        app.handle_key(key(KeyCode::End, false));
         let bottom = frame(&mut app, 110, 40);
         assert!(bottom.contains("APPLICATION"), "the last section: {bottom}");
         assert!(bottom.contains(":quit"), "and its commands: {bottom}");
@@ -9534,7 +9660,7 @@ mod tests {
         // The WIDGET layer is on the page at all — it is not in the keymap, so
         // nothing else could enumerate it, and without it the page describes
         // how to move BETWEEN panes and nothing about how to use one.
-        app.handle_key(key(KeyCode::Char('g'), false));
+        app.handle_key(key(KeyCode::Home, false));
         let mut seen_widget = false;
         for _ in 0..8 {
             if frame(&mut app, 110, 40).contains("WIDGET") {
@@ -9545,9 +9671,87 @@ mod tests {
         }
         assert!(seen_widget, "the vi layer is documented too");
 
-        // Anything else closes it.
+        // It SEARCHES. A keymap this size is a reference, and a reference you
+        // cannot search is one you scroll past.
+        app.handle_key(key(KeyCode::Char('f'), false));
+        app.handle_key(key(KeyCode::Char('l'), false));
+        app.handle_key(key(KeyCode::Char('t'), false));
+        assert!(app.help, "typing searches rather than dismissing");
+        assert_eq!(app.help_query, "flt");
+        let found = frame(&mut app, 110, 40);
+        assert!(found.contains("float"), "fuzzy match: {found}");
+        assert!(found.contains("match(es)"), "and a count: {found}");
+        // The layer heading stays, because a hit still has to say which layer
+        // it belongs to — that is most of what the page teaches.
+        assert!(found.contains("WINDOWS"), "{found}");
+        // A query that matches NOTHING drops every section rather than leaving
+        // a page of empty headings — a heading with no rows claims the layer
+        // has no keys.
+        for c in "zzqq".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        let none = frame(&mut app, 110, 40);
+        assert!(none.contains("0 match"), "the count says so: {none}");
+        for section in ["WINDOWS", "WIDGET", "APPLICATION"] {
+            assert!(!none.contains(section), "{section} was dropped: {none}");
+        }
+        app.handle_key(key(KeyCode::Char('u'), true)); // clear the query
+
+        // `Ctrl-W` clears the word here as in every other prompt.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        assert_eq!(app.help_query, "");
+
+        // Esc is the way out — a letter would be a search term.
         app.handle_key(key(KeyCode::Char('x'), false));
-        assert!(!app.help, "an ordinary key dismisses");
+        assert!(app.help, "a letter types rather than dismissing");
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(!app.help, "esc closes");
+    }
+
+    /// The wheel works over EVERY widget, not only the grid-backed ones.
+    ///
+    /// Account, flow, detail and plugins have no grid, so the wheel did nothing
+    /// over them — and `render_rows` clipped their content to the pane height
+    /// with no scrollbar, so a long list read as a short one.
+    #[test]
+    fn the_wheel_scrolls_a_widget_that_has_no_grid() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // `plugins` has no grid of its own. Give it more rows than fit.
+        app.tree = Tile::split(SplitLayout::Cols, vec![Tile::leaf("plugins")]);
+        app.snapshot.insert(
+            "/plugins",
+            serde_json::json!({
+                "plugins": (0..60)
+                    .map(|i| serde_json::json!({"name": format!("plug{i:02}"), "enabled": true}))
+                    .collect::<Vec<_>>()
+            }),
+        );
+        let f = frame(&mut app, 60, 14);
+        let id = app.focused_pane().map(Tile::id).expect("a pane");
+        assert!(
+            app.store.get(&id).is_some_and(|w| w.grid().is_none()),
+            "this widget really has no grid"
+        );
+        assert!(f.contains("plug00"), "starts at the top: {f}");
+        // Clipped content SAYS it is clipped, rather than reading as a short
+        // list.
+        assert!(f.contains('█') || f.contains('│'), "a scrollbar: {f}");
+
+        // The wheel moves it.
+        let hit = app.leaf_hits.iter().find(|h| h.id == id).copied().expect("drawn");
+        app.handle_scroll(hit.inner.x + 1, hit.inner.y + 1, false);
+        let down = frame(&mut app, 60, 14);
+        assert_ne!(down, f, "the wheel scrolled it");
+        assert!(!down.contains("plug00"), "past the first row: {down}");
+
+        // And back, never past the top.
+        for _ in 0..20 {
+            app.handle_scroll(hit.inner.x + 1, hit.inner.y + 1, true);
+        }
+        let up = frame(&mut app, 60, 14);
+        assert!(up.contains("plug00"), "back at the top: {up}");
+        assert_eq!(app.pane_scroll.get(&id).copied().unwrap_or(0), 0);
     }
 
     #[test]

@@ -119,6 +119,14 @@ pub(crate) struct Ctx<'a> {
     hits: &'a mut Vec<LeafHit>,
     /// A rename in progress, drawn in place of the name it is replacing.
     rename: Option<&'a Rename>,
+    /// Scroll offset per leaf, for widgets that have no [`Grid`] to hold one.
+    ///
+    /// A grid windows its own rows. Everything else — account, flow, detail,
+    /// plugins — returned a flat `Vec<Row>` that the renderer TRUNCATED to the
+    /// pane height, so a long list was silently cut with no scrollbar and no way
+    /// to reach the rest. The wheel did nothing over those panes because there
+    /// was nothing for it to move.
+    scroll: Option<&'a std::collections::BTreeMap<u64, usize>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -134,7 +142,18 @@ impl<'a> Ctx<'a> {
             store,
             hits,
             rename: None,
+            scroll: None,
         }
+    }
+
+    /// Hand in the per-pane scroll offsets. A builder for the same reason
+    /// `renaming` is one: most callers have none.
+    pub(crate) fn scrolled(
+        mut self,
+        s: &'a std::collections::BTreeMap<u64, usize>,
+    ) -> Ctx<'a> {
+        self.scroll = Some(s);
+        self
     }
 
     /// Draw a rename in progress on the node it names. A builder rather than a
@@ -347,7 +366,12 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
             if inner.width < m.min_w || inner.height < m.min_h {
                 f.render_widget(Paragraph::new("▢").style(theme.muted()), inner);
             } else {
-                render_rows(f, inner, &w.view(snap), theme);
+                let top = cx
+                    .scroll
+                    .and_then(|m| m.get(id))
+                    .copied()
+                    .unwrap_or(0);
+                render_rows(f, inner, &w.view(snap), theme, top);
             }
         }
         None => f.render_widget(
@@ -387,11 +411,29 @@ fn bar_tone(cells: &[Cell]) -> Option<Tone> {
 /// Content-fit table of widget rows: columns exactly as wide as their widest
 /// cell, single-space gutters; only the visible rows are built (viewport
 /// windowing — the perf requirement).
-fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme) {
+/// Draw `rows` into `area`, windowed at `top`, with a scrollbar whenever there
+/// is more than fits.
+///
+/// The window and the bar are here rather than in each widget: this is the ONE
+/// row renderer, so every widget that has no grid of its own inherits scrolling
+/// by construction. Before this it clipped with `.take(area.height)` — a list of
+/// forty showed twelve and said nothing, which reads as a list of twelve.
+fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usize) {
     if rows.is_empty() {
         f.render_widget(Paragraph::new(Line::styled("no data", theme.muted())), area);
         return;
     }
+    let visible = area.height as usize;
+    let scrolls = rows.len() > visible;
+    // Clamped here, so an offset left over from a longer list snaps to the end
+    // rather than showing an empty pane.
+    let top = if scrolls {
+        top.min(rows.len() - visible)
+    } else {
+        0
+    };
+    let rows_all = rows;
+    let rows: &[Row] = &rows[top.min(rows.len())..];
     let ncols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
     let widths: Vec<usize> = (0..ncols)
         .map(|c| {
@@ -403,7 +445,11 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme) {
         })
         .collect();
     let mut lines = Vec::new();
-    for row in rows.iter().take(area.height as usize) {
+    // The track takes the last column when it is drawn, so the text gets one
+    // less — reserved only when there IS a track, or an unscrollable pane would
+    // give up a column for nothing.
+    let text_w = area.width.saturating_sub(u16::from(scrolls));
+    for row in rows.iter().take(visible) {
         // A uniformly-toned row (cursor/selected) paints as one continuous bar.
         let bar = bar_tone(&row.cells);
         let gutter = bar.map(|t| tone_style(theme, t)).unwrap_or_default();
@@ -424,14 +470,41 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme) {
         }
         // Extend the bar to the full width so it reads as one row.
         if let Some(t) = bar {
-            let pad = (area.width as usize).saturating_sub(used);
+            let pad = (text_w as usize).saturating_sub(used);
             if pad > 0 {
                 spans.push(Span::styled(" ".repeat(pad), tone_style(theme, t)));
             }
         }
         lines.push(Line::from(spans));
     }
-    f.render_widget(Paragraph::new(lines), area);
+    f.render_widget(
+        Paragraph::new(lines),
+        Rect::new(area.x, area.y, text_w, area.height),
+    );
+    if scrolls {
+        // A dim track with a bright thumb over the visible slice — the same
+        // picture the config editor's bodies use, so "there is more" looks the
+        // same everywhere.
+        let total = rows_all.len();
+        let size = ((visible * visible) / total.max(1)).max(1);
+        let span = visible.saturating_sub(size);
+        let start = if total > visible {
+            (top * span) / (total - visible)
+        } else {
+            0
+        }
+        .min(span);
+        for r in 0..visible.min(area.height as usize) {
+            let on = r >= start && r < start + size;
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    if on { "█" } else { "│" },
+                    if on { theme.focus() } else { theme.muted() },
+                ))),
+                Rect::new(area.x + text_w, area.y + r as u16, 1, 1),
+            );
+        }
+    }
 }
 
 /// A Rows/Cols split's render inputs.
@@ -660,7 +733,7 @@ mod tests {
         ];
         let theme = Theme::dark();
         let mut term = Terminal::new(TestBackend::new(20, 2)).unwrap();
-        term.draw(|f| render_rows(f, f.area(), &rows, &theme))
+        term.draw(|f| render_rows(f, f.area(), &rows, &theme, 0))
             .unwrap();
         let buf = term.backend().buffer().clone();
         let column_of = |y: u16, want: &str| {
