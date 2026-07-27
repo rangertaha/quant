@@ -9,23 +9,42 @@ use serde_json::Value;
 use super::oops;
 use crate::client::Result;
 
-/// Reject a URL path segment that could escape the endpoint it is spliced into.
-/// Entity `type`/`id` values reach `format!("/entity/…/{seg}")`; a `/`, `\`,
-/// `..`, or control char would let URL normalization redirect the request to
-/// another endpoint — the entity-API client must never leave `/entity/…`.
-fn safe_segment(seg: &str) -> Result<()> {
-    // A `..` inside a segment (e.g. a SurrealDB range id `time:1..2`) is not a
-    // dot-segment and stays on the entity API — only a whole-segment `.`/`..`
-    // or a path separator can escape it.
-    if seg.is_empty()
-        || seg == "."
-        || seg == ".."
-        || seg.contains(['/', '\\'])
-        || seg.chars().any(|c| c.is_control())
-    {
+/// Everything a path segment may carry LITERALLY: unreserved characters plus
+/// `:`, which is legal in a segment and is how SurrealDB ids are spelled
+/// (`entity:a1`). Anything else is percent-encoded.
+///
+/// An ALLOWLIST on purpose. The previous guard was a blocklist — `/`, `\`,
+/// `..`, control chars — and it missed `?` and `#`, which do not need to escape
+/// the path to do damage: they END it. `DELETE /entity/record/sym#PERP` is a
+/// request to delete `sym`, a different record, and the server answers 200. A
+/// blocklist is a list somebody has to remember to extend, and this is what it
+/// costs when they do not.
+const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b':');
+
+/// Make `seg` safe to splice into a URL path, or refuse it.
+///
+/// Encoding rather than checking: a value that cannot be carried is a value the
+/// caller must not be able to send by accident. Only the two things encoding
+/// cannot fix are still refused — an empty segment, which addresses the
+/// collection rather than a member, and a whole-segment `.`/`..`, which is a
+/// dot-segment resolved before any server sees it.
+///
+/// This assumes the server percent-DECODES its path parameters, which axum does
+/// for `Path` extractors. If one did not, an id with an exotic character would
+/// now 404 instead of quietly hitting a different record — the safer of the two
+/// failures, and the reason this is an encode and not a reject.
+fn path_segment(seg: &str) -> Result<String> {
+    // A `..` INSIDE a segment (a range id like `time:1..2`) is not a dot-segment
+    // and is carried; only a whole-segment one escapes.
+    if seg.is_empty() || seg == "." || seg == ".." {
         return Err(oops(format!("refusing unsafe entity reference: {seg:?}")));
     }
-    Ok(())
+    Ok(percent_encoding::utf8_percent_encode(seg, SEGMENT).to_string())
 }
 
 /// A minimal authenticated client, resolved the standard way (`--url` →
@@ -155,7 +174,7 @@ impl Client {
 
     /// Delete an entity record (the console's first write path).
     pub(crate) async fn delete_record(&self, id: &str) -> Result<()> {
-        safe_segment(id)?;
+        let id = path_segment(id)?;
         self.send(self.req(reqwest::Method::DELETE, &format!("/entity/record/{id}")))
             .await
             .map(|_| ())
@@ -163,7 +182,7 @@ impl Client {
 
     /// Create a record of `type_name` from a props object.
     pub(crate) async fn create_record(&self, type_name: &str, props: &Value) -> Result<Value> {
-        safe_segment(type_name)?;
+        let type_name = path_segment(type_name)?;
         self.send(
             self.req(reqwest::Method::POST, &format!("/entity/of/{type_name}"))
                 .json(props),
@@ -173,7 +192,7 @@ impl Client {
 
     /// Update a record's props.
     pub(crate) async fn update_record(&self, id: &str, props: &Value) -> Result<Value> {
-        safe_segment(id)?;
+        let id = path_segment(id)?;
         self.send(
             self.req(reqwest::Method::PUT, &format!("/entity/record/{id}"))
                 .json(props),
@@ -198,7 +217,7 @@ impl Client {
 
     /// Save a plugin's override config (enabled + config; secrets unchanged).
     pub(crate) async fn put_plugin_override(&self, name: &str, body: &Value) -> Result<Value> {
-        safe_segment(name)?;
+        let name = path_segment(name)?;
         self.send(
             self.req(reqwest::Method::PUT, &format!("/plugins/{name}/override"))
                 .json(body),
@@ -208,12 +227,10 @@ impl Client {
 
     /// The records related to `id` on `edge`.
     pub(crate) async fn related(&self, id: &str, edge: &str) -> Result<Value> {
-        // Both halves, for the reason `safe_segment` exists: an id or an edge
-        // carrying `..` normalises at parse time into a path outside the entity
-        // API entirely. The values come from the server's own schema today, so
-        // this is the guard holding rather than a live escape.
-        safe_segment(id)?;
-        safe_segment(edge)?;
+        // Both halves: an id or an edge carrying `?`, `#` or a separator would
+        // otherwise retarget the request.
+        let id = path_segment(id)?;
+        let edge = path_segment(edge)?;
         self.get(&format!("/entity/record/{id}/related/{edge}"))
             .await
     }
@@ -239,6 +256,56 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    /// A `?` or `#` in an id ENDS the path — so it must never be carried
+    /// literally into one.
+    ///
+    /// Regression, and the worst kind: `DELETE /entity/record/sym#PERP` is a
+    /// request to delete `sym`. The server answers 200, the console reports the
+    /// delete as done, the row the operator selected is untouched and a
+    /// different record is gone. The old guard blocked `/`, `\\`, `..` and
+    /// control characters — a blocklist, and these two do not need to escape
+    /// the path to do damage.
+    #[test]
+    fn a_segment_that_would_end_the_path_is_encoded_not_carried() {
+        // Every character that could end or redirect the path is gone from the
+        // output. `%` is not in this list because encoding INTRODUCES it — it is
+        // checked separately below.
+        for raw in ["sym#PERP", "trader?x=1", "a/b", "a\\b", "a b", "a&b"] {
+            let out = path_segment(raw).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+            for bad in ['?', '#', '/', '\\', ' ', '&'] {
+                assert!(
+                    !out.contains(bad),
+                    "{raw:?} kept {bad:?} literally: {out:?}"
+                );
+            }
+            assert!(out.contains('%'), "{raw:?} was encoded at all: {out:?}");
+        }
+        // A literal `%` is encoded too, so an id that already looks encoded is
+        // not double-decoded by the server into something else.
+        assert_eq!(path_segment("a%2Fb").as_deref().ok(), Some("a%252Fb"));
+    }
+
+    /// The ordinary case is untouched, so a SurrealDB id stays readable in a
+    /// URL and in a log.
+    #[test]
+    fn an_ordinary_id_is_carried_verbatim() {
+        for raw in ["entity:a1", "trader", "BTC-USD", "a.b_c~d", "time:1..2"] {
+            assert_eq!(
+                path_segment(raw).as_deref().ok(),
+                Some(raw),
+                "{raw:?} should need no encoding"
+            );
+        }
+    }
+
+    /// The two things encoding cannot fix are still refused.
+    #[test]
+    fn an_empty_or_dot_segment_is_refused() {
+        for raw in ["", ".", ".."] {
+            assert!(path_segment(raw).is_err(), "{raw:?} must be refused");
+        }
+    }
 
     /// A one-shot server that answers every request with the same raw response.
     fn serve(response: &'static str) -> String {

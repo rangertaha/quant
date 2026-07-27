@@ -89,6 +89,12 @@ directories = "6"
 chrono = { version = "0.4", features = ["serde"] }
 # Session-token hashing and unique temp-file names for atomic config writes.
 sha2 = "0.10"
+# Entity ids and type names are spliced into URL paths. Encoding them is the only
+# way to be sure a value cannot retarget the request — a blocklist of dangerous
+# characters is a list somebody has to remember to extend, and the one here
+# already missed `?` and `#`. Already in the tree via reqwest, so it costs no
+# new compilation.
+percent-encoding = "2"
 uuid = { version = "1", features = ["v4"] }
 
 # Superuser (uid 0) detection for platform-aware path resolution — Unix only;
