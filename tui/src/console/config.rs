@@ -203,6 +203,48 @@ mod tests {
         );
     }
 
+    /// The templates that are EMPTY ON PURPOSE contain no active setting.
+    ///
+    /// Three of the seeded files exist to be read and uncommented, not to take
+    /// effect: theme, commands and actions. Their own docs say so, and the reason
+    /// is that an active line PINS the value — a later change to the built-in
+    /// default would never reach an operator who had started the console once,
+    /// and they would have no way to know why.
+    ///
+    /// `theme.toml` shipped `border_type = "plain"` uncommented, which pinned it
+    /// exactly that way. The round-trip test above could not catch it: it compares
+    /// the seeded file against the built-in default, and they agreed — the pinning
+    /// only bites when the default LATER changes.
+    ///
+    /// `sources.toml` and `keybindings.toml` are deliberately not in this list:
+    /// the first ships the built-in sources as real entries, and the second is
+    /// asserted to bind nothing by the test above.
+    #[test]
+    fn the_empty_on_purpose_templates_have_no_active_setting() {
+        let templates: [(&str, String); 3] = [
+            ("theme", super::super::theme::default_file()),
+            ("commands", super::super::command::default_file()),
+            ("actions", super::super::action::default_file()),
+        ];
+        for (name, text) in templates {
+            for (n, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                // A bare section header carries no value, so it pins nothing.
+                if line.starts_with('[') && line.ends_with(']') {
+                    continue;
+                }
+                panic!(
+                    "{name}.toml line {}: `{line}` is active, which pins it — \
+                     comment it out",
+                    n + 1
+                );
+            }
+        }
+    }
+
     /// Every seeded file parses — an operator opening one should find a starting
     /// point, not a parse error to fix first.
     #[test]

@@ -52,8 +52,17 @@ impl Stat {
     }
 
     /// Mean cost per call, or zero when it has never been called.
+    ///
+    /// `try_from`, not `as`. `Duration::checked_div` takes a `u32` and `calls` is
+    /// a `u64`, so the cast truncated: at 2^32 calls it became 0 and the mean
+    /// read as zero, sorting the most-rendered widget LAST in `:perf`; just past
+    /// it, the mean came out hundreds of millions of times too large and sorted
+    /// first. Saturating is the honest answer — a count that large makes the
+    /// mean meaningless either way, and a wrong number that sorts confidently is
+    /// worse than a small one.
     pub fn mean(&self) -> Duration {
-        self.total.checked_div(self.calls.max(1) as u32).unwrap_or_default()
+        let calls = u32::try_from(self.calls.max(1)).unwrap_or(u32::MAX);
+        self.total.checked_div(calls).unwrap_or_default()
     }
 }
 

@@ -234,7 +234,7 @@ pub fn default_file() -> String {
 # override lives in the layout file, so it stays with the container it tints.
 
 # How a pane's frame is drawn: plain | rounded | thick | double | none.
-border_type = \"plain\"
+# border_type = \"plain\"
 
 # Which edges: \"all\", \"none\", or a list like \"top,bottom\". Naming fewer
 # edges is the only real way to thin a frame — a terminal cell cannot hold

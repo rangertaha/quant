@@ -26,7 +26,15 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// One offer on the Enter menu.
+///
+/// `deny_unknown_fields`, like every other config struct in this layer. Without
+/// it a misspelt key INSIDE an `[[action]]` block was accepted in silence:
+/// `evnet = "row.open"` loaded as a valid action whose event fell back to the
+/// id, so `Enter` emitted the wrong name, nothing was listening, and the
+/// operator had a menu entry that did nothing and no diagnostic. The file-level
+/// `deny_unknown_fields` does not reach into the elements of its `Vec<Action>`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Action {
     /// Stable name. Also how a widget REPLACES one of the defaults — same id,
     /// different label or event.
@@ -192,6 +200,32 @@ mod tests {
             .expect("an action");
         assert_eq!((b.label(), b.event()), ("Open", "row.open"));
         assert_eq!(b.to_value(), json!({"id": "o", "label": "Open", "event": "row.open"}));
+    }
+
+    /// A misspelt key inside an action is REPORTED, not swallowed.
+    #[test]
+    fn a_misspelt_key_in_an_action_is_not_silently_accepted() {
+        // Through the config file: the whole file is refused and said, which is
+        // this layer's contract for anything it cannot read.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = path(dir.path());
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &p,
+            "[[action]]\nid = \"open\"\nevnet = \"row.open\"\n",
+        )
+        .expect("write");
+        let (actions, problems) = load(dir.path());
+        assert!(actions.is_empty(), "not loaded as a valid action");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+
+        // And through a WIDGET's config: not an action, so the grid keeps the
+        // entry verbatim in its `unparsed` bucket and raises a notice, rather
+        // than emitting `open` where the operator wrote `row.open`.
+        assert!(
+            Action::parse(&json!({"id": "open", "evnet": "row.open"})).is_none(),
+            "a misspelt key is not an action"
+        );
     }
 
     #[test]
