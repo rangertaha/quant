@@ -40,6 +40,38 @@ fn layout_path(profile: Option<&str>) -> PathBuf {
     }
 }
 
+/// Put a config file's problems where the operator will actually find them.
+///
+/// The status line is ONE slot, overwritten several times between load and the
+/// first draw — the seeded-config message, the layout note, the read-only
+/// warning — so a problem written only there is invisible. The health board
+/// keeps it, and the status line gets the first one with a count, which is what
+/// tells "one typo" from "this file is wrong throughout".
+///
+/// One reporter, so every config loader's problems surface the same way rather
+/// than each choosing.
+fn report_config_problems(app: &mut App, who: &str, problems: Vec<String>) {
+    let Some(first) = problems.first() else {
+        return;
+    };
+    app.status = (
+        if problems.len() == 1 {
+            first.clone()
+        } else {
+            format!("{first} (+{} more)", problems.len() - 1)
+        },
+        Severity::Warn,
+    );
+    app.startup_health.push((
+        who.to_string(),
+        super::widget::Health::Degraded(if problems.len() == 1 {
+            first.clone()
+        } else {
+            format!("{} problems: {}", problems.len(), problems.join("; "))
+        }),
+    ));
+}
+
 /// The layout a fresh profile opens with — a sample workspace so a new console
 /// (or `--profile <new>`) has something to look at and test against instead of a
 /// blank screen. Three workspaces of built-in monitors.
@@ -6475,15 +6507,17 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // The data sources a grid can read from — built-ins unless configured.
         let (sources, source_problems) = super::sources::load_reporting(&dir);
         app.sources = sources;
-        for p in source_problems {
-            app.status = (p, Severity::Warn);
-        }
+        // On the HEALTH BOARD, not only in the status line. The status line is a
+        // single slot overwritten several times before the first draw — by the
+        // seeded-config message, by the layout note, by the read-only warning —
+        // so a problem written only there was invisible, which is the silence
+        // this diagnostic was added to end. And a COUNT, because two mistyped
+        // values reported only the last.
+        report_config_problems(&mut app, "config:sources", source_problems);
         // The row actions every grid offers.
         let (actions, action_problems) = super::action::load(&dir);
         app.default_actions = actions;
-        for p in action_problems {
-            app.status = (p, Severity::Warn);
-        }
+        report_config_problems(&mut app, "config:actions", action_problems);
         // And the operator's own words for what each command does.
         let (descriptions, problems) = super::command::load(&dir);
         app.descriptions = descriptions;
@@ -6516,18 +6550,26 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // alternate screen by the time anyone could read it. So the operator's
         // symptom is a setting that silently does nothing. Re-checked here, on
         // the health board, where it survives.
-        for (who, path) in [
-            ("config:settings", super::settings::path(&dir)),
-            ("config:theme", super::theme::path(&dir)),
-            ("config:sources", super::sources::path(&dir)),
+        for (who, stem) in [
+            ("config:settings", "settings"),
+            ("config:theme", "theme"),
+            ("config:sources", "sources"),
         ] {
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            // Through `config::read`, which knows from the EXTENSION which parser
+            // a file gets. This used to call `serde_json::from_str` on all three
+            // regardless — and all three are TOML, seeded by `config::ensure` —
+            // so on every run after the first they were reported `Down` with
+            // "not JSON: expected value at line 1 column 1" while loading
+            // perfectly. A health board that says a working file is broken is
+            // worse than one that says nothing: it trains the operator to ignore
+            // it.
+            let Some((_, text)) = super::config::read(&dir, stem) else {
                 continue; // absent is not broken: absent means defaults
             };
-            if let Err(e) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Err(e) = text.parse::<toml::Value>() {
                 app.startup_health.push((
                     who.into(),
-                    super::widget::Health::Down(format!("not JSON: {e} — defaults in use")),
+                    super::widget::Health::Down(format!("unreadable: {e} — defaults in use")),
                 ));
             }
         }
@@ -11809,6 +11851,43 @@ mod tests {
             serde_json::json!(raised),
             "the rows the operator was looking at when they pressed Enter"
         );
+    }
+
+    /// A config problem reaches the HEALTH BOARD, not just the status line.
+    ///
+    /// Regression in my own fix: `sources::load_reporting`'s problems were written
+    /// to `app.status`, which is one slot overwritten several times before the
+    /// first draw — the seeded-config message, the layout note, the read-only
+    /// warning. So the diagnostic added to end a silence was itself silent. And
+    /// two problems reported only the last.
+    #[test]
+    fn a_config_problem_survives_on_the_health_board() {
+        let mut app = sample_app();
+        report_config_problems(
+            &mut app,
+            "config:sources",
+            vec!["books: bad refresh".into(), "ticks: bad refresh".into()],
+        );
+        // The status line says the first AND that there are more.
+        assert!(app.status.0.contains("books"), "{}", app.status.0);
+        assert!(app.status.0.contains("+1 more"), "{}", app.status.0);
+
+        // Now let anything else overwrite the status, as startup does.
+        app.status = ("layout saved".into(), Severity::Ok);
+
+        // The board still has it, with BOTH problems.
+        app.heartbeat();
+        let board: Vec<(String, String)> = app
+            .health_board()
+            .into_iter()
+            .map(|(who, h, _)| (who, h.why().to_string()))
+            .collect();
+        let entry = board
+            .iter()
+            .find(|(who, _)| who == "config:sources")
+            .expect("on the board: {board:?}");
+        assert!(entry.1.contains("books"), "{entry:?}");
+        assert!(entry.1.contains("ticks"), "both, not just the last: {entry:?}");
     }
 
     /// EVERY "focused pane" question answers about the FLOAT when a float has

@@ -203,6 +203,38 @@ mod tests {
         );
     }
 
+    /// A TOML config file is checked with the TOML parser.
+    ///
+    /// Regression: the startup health re-check called `serde_json::from_str` on
+    /// `settings`, `theme` and `sources` — all three of which are TOML and are
+    /// seeded by `ensure` — so on every run after the first all three were
+    /// reported `Down` with "not JSON: expected value at line 1 column 1" while
+    /// loading perfectly. A board that calls a working file broken trains the
+    /// operator to ignore it.
+    #[test]
+    fn a_seeded_toml_file_is_readable_by_the_parser_its_name_implies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        ensure(dir.path());
+        for stem in ["settings", "theme", "sources", "keybindings", "commands", "actions"] {
+            let (path, text) = read(dir.path(), stem)
+                .unwrap_or_else(|| panic!("{stem} was seeded"));
+            assert!(
+                matches!(text, Text::Toml(_)),
+                "{stem} is TOML, so it must not be read as JSON: {path:?}"
+            );
+            assert!(
+                text.parse::<toml::Value>().is_ok(),
+                "{stem} parses with its own parser: {path:?}"
+            );
+            // And the mistake the re-check made: it does NOT parse as JSON, so
+            // anything checking it that way reports a working file as broken.
+            assert!(
+                serde_json::from_str::<serde_json::Value>(text.raw()).is_err(),
+                "{stem}: this is why the JSON check was always wrong"
+            );
+        }
+    }
+
     /// The templates that are EMPTY ON PURPOSE contain no active setting.
     ///
     /// Three of the seeded files exist to be read and uncommented, not to take
