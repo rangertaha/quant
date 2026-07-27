@@ -22,14 +22,6 @@
 //! [`Grid`](super::grid::Grid), which already has them and applies them
 //! uniformly to every producer. A `Table` that could filter itself would be a
 //! second place for a rule that already has a home.
-// `quant-tui` builds as two BINARIES with no lib target, so `dead_code` cannot
-// see `#[cfg(test)]` usage: every item here that only tests call reads as dead.
-// The items below are this module's public surface — a driver author calls
-// `Config::new`, `kinds`, `Sink::dropped`; `:sources` and the status board grew
-// out of the rest. Giving the crate a lib target is the structural fix and
-// removes this (tracked as its own task); a blanket allow is the cost until then.
-#![allow(dead_code)]
-
 use serde_json::Value;
 
 use super::grid::{Column, GridCell, GridRow};

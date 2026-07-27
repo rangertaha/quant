@@ -97,7 +97,7 @@ pub struct Fetcher {
 }
 
 impl Fetcher {
-    pub fn new(client: Client) -> Fetcher {
+    pub(crate) fn new(client: Client) -> Fetcher {
         let (tx, rx) = unbounded_channel();
         Fetcher {
             client,
@@ -112,7 +112,7 @@ impl Fetcher {
     /// generation (so any still-running OLD-client tasks are dropped on
     /// arrival) and clear the in-flight set so requests re-fire immediately
     /// with the new client/token.
-    pub fn set_client(&mut self, client: Client) {
+    pub(crate) fn set_client(&mut self, client: Client) {
         self.client = client;
         self.invalidate();
     }

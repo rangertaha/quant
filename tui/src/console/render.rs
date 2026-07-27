@@ -146,7 +146,7 @@ impl<'a> Ctx<'a> {
 
 /// Render `tile` into `area`. `on_focus` = this node is on the root→leaf focus
 /// path (so a leaf with `on_focus` is THE focused leaf).
-pub fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut Ctx) {
+pub(crate) fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut Ctx) {
     if area.width < MIN_W || area.height < MIN_H {
         f.render_widget(Paragraph::new("▢").style(cx.theme.muted()), area);
         return;

@@ -57,9 +57,6 @@ pub struct Source {
     pub refresh: String,
 }
 
-// See the note in `super::source`: no lib target, so test-only callers of
-// `is_runnable` read as dead.
-#[allow(dead_code)]
 impl Source {
     /// The runtime configuration this entry starts a service from.
     ///

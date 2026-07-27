@@ -35,15 +35,7 @@
 //! trait being small and the supervisor doing the hard part — an author writes
 //! `describe` and `run` and gets retries, backoff, cancellation, backpressure
 //! and a status row for free.
-// `quant-tui` builds as two BINARIES with no lib target, so `dead_code` cannot
-// see `#[cfg(test)]` usage: every item here that only tests call reads as dead.
-// The items below are this module's public surface — a driver author calls
-// `Config::new`, `kinds`, `Sink::dropped`; `:sources` and the status board grew
-// out of the rest. Giving the crate a lib target is the structural fix and
-// removes this (tracked as its own task); a blanket allow is the cost until then.
-#![allow(dead_code)]
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,9 +51,6 @@ pub mod sse;
 
 mod supervisor;
 
-// `Service` is what `Supervisor::services()` yields, so a caller must be able
-// to name it even though nothing in the binaries writes the name.
-#[allow(unused_imports)]
 pub use supervisor::{Service, Supervisor};
 
 /// How many rows a service buffers before the sink is full and it starts
@@ -438,15 +427,6 @@ pub fn kinds() -> &'static [&'static str] {
     ]
 }
 
-/// Split a `k=v,k=v` option string, as the DSN suffix drivers take their
-/// per-source settings from. Values may contain `=`; keys may not.
-pub(crate) fn options(s: &str) -> BTreeMap<&str, &str> {
-    s.split(',')
-        .filter_map(|part| part.split_once('='))
-        .map(|(k, v)| (k.trim(), v.trim()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,14 +533,6 @@ mod tests {
             assert!(build(&cfg).is_some(), "{kind} is offered but not built");
         }
         assert!(build(&Config::new("t", "nonesuch")).is_none());
-    }
-
-    #[test]
-    fn options_parse_pairs_and_ignore_noise() {
-        let o = options("timeout=5, key = a=b ,junk");
-        assert_eq!(o.get("timeout"), Some(&"5"));
-        assert_eq!(o.get("key"), Some(&"a=b"), "a value may contain =");
-        assert!(!o.contains_key("junk"), "a bare word is not a setting");
     }
 
     #[test]

@@ -20,6 +20,13 @@ authors = ["Rangertaha"]
 repository = "https://github.com/Rangertaha/quant"
 description = "Terminal operator console for the quant trading system"
 
+# A library as well as binaries, so `dead_code` can see test-only usage of a
+# module's public surface — without one, every such item reads as dead and the
+# only remedy is a blanket allow that a genuinely unused item can then hide in.
+[lib]
+name = "quant_tui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "quantui"
 path = "src/main.rs"

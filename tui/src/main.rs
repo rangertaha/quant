@@ -1,9 +1,7 @@
 //! `quantui` — the operator console.
 //!
-//! A client, not an engine. It reads and writes through the control plane of a
-//! running `quant serve`; nothing here can open the catalogue, the event store,
-//! or the auth database, because the crate that knows how to do those things is
-//! not a dependency (see Cargo.toml).
+//! The argument parsing and nothing else; everything the console does lives in
+//! the library (see `lib.rs`), so it can be tested without a binary target.
 //!
 //! One command, because there is one thing to run. The console is an i3-style
 //! tiling window manager over widgets: the operator builds the view they want
@@ -12,11 +10,9 @@
 //! plugin config form, both hand-drawn in raw crossterm — were removed rather
 //! than ported: their content is a widget in a pane now.
 
-mod client;
-mod console;
-mod term;
-
 use clap::Parser;
+
+use quant_tui::{client, console};
 
 #[derive(Parser, Debug)]
 #[command(
