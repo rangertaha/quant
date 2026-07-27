@@ -11,7 +11,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::Frame;
 
 use super::theme::{Severity, Theme};
@@ -198,7 +198,7 @@ pub(crate) fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool
     if cx.selected == Some(tile.id()) && matches!(tile, Tile::Split { .. }) {
         f.render_widget(
             Block::default()
-                .borders(Borders::ALL)
+                .borders(cx.theme.edges(true))
                 .border_type(BorderType::Double)
                 .border_style(cx.theme.focus()),
             area,
@@ -380,7 +380,7 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     let block = Block::default()
         .title(title)
         .title_style(title_style)
-        .borders(theme.borders)
+        .borders(theme.edges(on_focus))
         .border_type(theme.border_type)
         .border_style(border_style);
     // GEOMETRY FIRST, and the same either way. The border cells are reserved
@@ -388,7 +388,15 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     // area as focus moves — a frame that appeared and disappeared while also
     // resizing what it surrounds would reflow every grid on screen on every
     // `Ctrl-w` press, which is a worse distraction than the lattice.
-    let inner = block.inner(area);
+    //
+    // Measured against the FOCUSED edge set, which is the widest one: a partial
+    // `borders` draws fewer lines when the pane is quiet, and measuring what is
+    // drawn would have moved the content by a cell in each direction every time
+    // the focus arrived — the same reflow, reintroduced through the back door.
+    let inner = Block::default()
+        .borders(theme.edges(true))
+        .border_type(theme.border_type)
+        .inner(area);
     // Only the focused pane wears its frame: once the panes are placed, the
     // frame's remaining job is to say which one has the keyboard, and one
     // drawn frame says that better than a grid of them with one tinted
@@ -767,6 +775,7 @@ mod tests {
     use crate::console::tile::SplitLayout;
     use ratatui::backend::TestBackend;
     use ratatui::style::Color;
+    use ratatui::widgets::Borders;
     use ratatui::Terminal;
 
     fn draw(tile: &Tile, w: u16, h: u16) -> String {
@@ -985,6 +994,40 @@ mod tests {
         assert!(
             right.contains(&inner_tint) && !right.contains(&outer_tint),
             "and the inner one wins inside itself: {right:?}"
+        );
+    }
+
+    /// The FOCUSED pane's frame closes all the way round, even when the theme
+    /// asks for fewer edges — and the content area does not move when it does.
+    ///
+    /// `borders` is how an operator quietens the lattice, but the frame's
+    /// remaining job is to say which pane has the keyboard, and three quarters
+    /// of a rectangle says that far less clearly than a rectangle.
+    #[test]
+    fn a_partial_border_still_closes_around_the_focused_pane() {
+        let mut theme = Theme::dark();
+        theme.borders = Borders::TOP | Borders::RIGHT;
+        theme.border_focus_only = false;
+        let t = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+        );
+
+        let (frame, hits) = draw_hits(&t, &theme, 100, 12);
+        // The focused pane (child 0) has all four; the quiet one does not.
+        assert!(frame.contains('└'), "the focused frame is closed: {frame}");
+        assert_eq!(
+            frame.matches('└').count(),
+            1,
+            "and only the focused one is: {frame}"
+        );
+
+        // The content area is the same for both, so focus does not reflow it.
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            (hits[0].inner.width, hits[0].inner.height),
+            (hits[1].inner.width, hits[1].inner.height),
+            "focused and quiet panes get the same content area"
         );
     }
 

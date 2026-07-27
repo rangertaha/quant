@@ -118,6 +118,25 @@ impl Theme {
             .add_modifier(Modifier::BOLD)
     }
 
+    /// Which EDGES a frame draws. The focused one draws all four.
+    ///
+    /// `borders` is how an operator makes the lattice quiet — naming fewer
+    /// edges is the only real way to thin a frame, since a terminal cell cannot
+    /// hold half a line. But the frame's remaining job is to say which pane has
+    /// the keyboard, and three quarters of a rectangle says it far less clearly
+    /// than a rectangle. So a partial setting applies to the quiet panes and the
+    /// focused one is closed all the way round.
+    ///
+    /// One definition, used by the pane frame and by the selected container's,
+    /// so the two cannot disagree about what "focused" looks like.
+    pub fn edges(&self, focused: bool) -> Borders {
+        if focused && self.borders != Borders::NONE {
+            Borders::ALL
+        } else {
+            self.borders
+        }
+    }
+
     pub fn border(&self, focused: bool) -> Style {
         Style::default().fg(if focused { self.accent } else { self.border })
     }
