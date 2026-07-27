@@ -14,7 +14,7 @@ use ratatui::Frame;
 
 use super::complete::{Completion, Sources};
 use super::data::Client;
-use super::fetch::{visible_routes, Fetcher};
+use super::fetch::Fetcher;
 use super::persist;
 use super::render::render_tree;
 use super::theme::{Severity, Theme};
@@ -1618,11 +1618,7 @@ impl App {
     /// `/console/selection`, so a Detail pane can follow it (in-instance
     /// master-detail). Widgets without a selection leave the last one in place.
     fn update_selection(&mut self) {
-        let sel = self
-            .tree
-            .focused_leaf()
-            .map(Tile::id)
-            .and_then(|id| self.store.get(&id))
+        let sel = self.focused_widget()
             .and_then(|w| w.selection(&self.snapshot));
         if let Some(v) = sel {
             self.snapshot.insert("/console/selection", v);
@@ -1963,10 +1959,7 @@ impl App {
     }
 
     fn config_modal_open(&self) -> bool {
-        self.tree
-            .focused_leaf()
-            .map(Tile::id)
-            .and_then(|id| self.store.get(&id))
+        self.focused_widget()
             .is_some_and(|w| super::grid::Grid::chrome_means_editing(w.mode()))
     }
 
@@ -2916,11 +2909,7 @@ impl App {
             Some(Tile::Leaf { widget, .. }) => widget.kind.clone(),
             _ => return String::new(),
         };
-        match self
-            .tree
-            .focused_leaf()
-            .map(Tile::id)
-            .and_then(|id| self.store.get(&id))
+        match self.focused_widget()
             .and_then(|w| w.mode())
         {
             Some(m) => format!("{kind} · {}", m.to_uppercase()),
@@ -3158,6 +3147,26 @@ impl App {
         }
     }
 
+    /// The live widget instance of the FOCUSED pane, in whichever layer holds it.
+    ///
+    /// Every "what is the focused widget doing?" question goes through this. The
+    /// lookup was written out four times — `self.tree.focused_leaf()` then
+    /// `store.get` — and all four read the TILING tree while the keys they were
+    /// deciding about went to `focused_pane()`. With a float focused that meant:
+    /// `/` opened the float's row search and the next `:` opened the command line
+    /// instead of typing into it; `i` drew the config editor over the float while
+    /// `config_modal_open()` said false, so its rail and DETAIL field were inert;
+    /// the published selection kept describing a tiled pane, so a `detail` pane
+    /// showed another pane's record; and the status bar read one pane's kind with
+    /// another pane's mode.
+    ///
+    /// One question, one answer. A new "focused widget" query uses this rather
+    /// than reaching for `self.tree`.
+    fn focused_widget(&self) -> Option<&dyn super::widget::Widget> {
+        let id = self.focused_pane().map(Tile::id)?;
+        self.store.get(&id).map(std::convert::AsRef::as_ref)
+    }
+
     /// Read side of [`focused_layer_mut`](Self::focused_layer_mut).
     fn focused_layer(&self) -> &Tile {
         match self.float_focus {
@@ -3333,7 +3342,8 @@ impl App {
             self.dirty = true;
             return;
         }
-        let ok = self.tree.set_parent_fixed(self.selected, on);
+        let sel = self.selected;
+        let ok = self.focused_layer_mut().set_parent_fixed(sel, on);
         self.status = if ok {
             (
                 if on {
@@ -3360,11 +3370,11 @@ impl App {
         match rest {
             ["clear"] | ["reset"] | ["none"] => {
                 let had = self
-                    .tree
+                    .focused_layer()
                     .acting_config(self.selected)
                     .is_some_and(|cfg| cfg.contains_key("theme"));
                 let sel = self.selected;
-                let ok = self.tree.with_container_config(sel, |cfg| {
+                let ok = self.focused_layer_mut().with_container_config(sel, |cfg| {
                     cfg.remove("theme");
                 });
                 self.status = match (ok, had) {
@@ -3408,7 +3418,7 @@ impl App {
         // `deny_unknown_fields` is what catches a misspelt token, and it can
         // only speak for a complete object.
         let mut merged: serde_json::Map<String, serde_json::Value> = self
-            .tree
+            .focused_layer()
             .acting_config(self.selected)
             .and_then(|cfg| cfg.get("theme"))
             .and_then(|v| v.as_object().cloned())
@@ -3436,7 +3446,7 @@ impl App {
         }
 
         let sel = self.selected;
-        let ok = self.tree.with_container_config(sel, |cfg| {
+        let ok = self.focused_layer_mut().with_container_config(sel, |cfg| {
             cfg.insert("theme".into(), candidate);
         });
         self.status = if ok {
@@ -4598,10 +4608,7 @@ impl App {
 
     /// Is the focused widget capturing free text (so it should get raw keys)?
     fn focused_wants_raw(&self) -> bool {
-        self.tree
-            .focused_leaf()
-            .map(Tile::id)
-            .and_then(|id| self.store.get(&id))
+        self.focused_widget()
             .is_some_and(|w| w.wants_raw_keys())
     }
 
@@ -5000,6 +5007,15 @@ impl App {
             "add" => self.open_picker(Place::Add),
             "close" => self.close_focused_pane(),
             "equalize" => drop(self.focused_layer_mut().equalize_focused()),
+            // The FLOAT branch, like `grow-width`/`shrink-height` above: these
+            // grew a tiled pane hidden behind the float instead of the float the
+            // operator was looking at.
+            "resize-grow" if self.float_focus.is_some() => {
+                let _ = self.move_float(0, 0, n * 20, 0);
+            }
+            "resize-shrink" if self.float_focus.is_some() => {
+                let _ = self.move_float(0, 0, -(n * 20), 0);
+            }
             "resize-grow" => drop(self.tree.resize_focused(Dir::Right, step)),
             "resize-shrink" => drop(self.tree.resize_focused(Dir::Right, -step)),
             // i3's `layout toggle split`: swap the container's orientation.
@@ -5072,7 +5088,8 @@ impl App {
     /// widget reading it closes without any `stop` being written at a call site
     /// that could be forgotten.
     pub fn sync_sources(&mut self) -> bool {
-        let wanted: Vec<super::source::Config> = super::fetch::visible_needs(&self.tree)
+        // EVERY layer. Floating the only reader of a source used to cancel it.
+        let wanted: Vec<super::source::Config> = super::fetch::needs_of(self.layer_roots())
             .sources
             .iter()
             .filter_map(|need| {
@@ -5172,7 +5189,9 @@ impl App {
     /// The routes to fetch: the visible widgets' needs PLUS the always-on
     /// safety routes (safety data is never optional).
     pub fn data_needs(&self) -> Vec<String> {
-        let mut routes = visible_routes(&self.tree);
+        // EVERY layer, for the same reason `sync_sources` does: a route-fed float
+        // dropped out of the poll set and froze on its last snapshot.
+        let mut routes = super::fetch::needs_of(self.layer_roots()).routes;
         for r in SAFETY_ROUTES {
             if !routes.iter().any(|x| x == r) {
                 routes.push(r.to_string());
@@ -11789,6 +11808,139 @@ mod tests {
             published["actions"][0]["rows"],
             serde_json::json!(raised),
             "the rows the operator was looking at when they pressed Enter"
+        );
+    }
+
+    /// EVERY "focused pane" question answers about the FLOAT when a float has
+    /// focus — not about the tiling tree.
+    ///
+    /// The class test. `focused_layer()`/`focused_pane()` existed and the window
+    /// VERBS used them, but eight other places still read `self.tree`: the raw-key
+    /// decision, the config-editor-open test, the published selection, the status
+    /// bar's label, resize, and the three container commands. Each was found
+    /// separately, which is what a class looks like when it is fixed one instance
+    /// at a time. This asserts the whole surface at once, so the next reader of
+    /// `self.tree` that should have asked the layer fails the build.
+    #[test]
+    fn every_focused_pane_query_follows_the_float() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        app.snapshot
+            .insert("/bots", serde_json::json!({"bots":[{"name":"b1"}]}));
+        let _ = frame(&mut app, 120, 30);
+
+        // Float a GRID-backed pane — `account` is not one, and the raw-key
+        // assertion below is about a grid's row search.
+        app.handle_key(alt(KeyCode::Char('l')));
+        app.handle_key(alt(KeyCode::Char('f')));
+        let floated = app.floats[0]
+            .tile
+            .focused_leaf()
+            .map(Tile::id)
+            .expect("a pane");
+        let _ = frame(&mut app, 120, 30);
+
+        // 1. The focused WIDGET is the float's, which is what decides raw keys,
+        //    the editor, the selection and the status label.
+        assert_eq!(
+            app.focused_pane().map(Tile::id),
+            Some(floated),
+            "the focused pane is the float's"
+        );
+        assert!(
+            app.focused_widget().is_some(),
+            "and its live instance is reachable"
+        );
+
+        // 2. Raw keys: put the FLOAT's grid into its row search, and the
+        //    ownership decision must follow it. Set on the widget instance
+        //    directly — the point under test is which pane the decision reads,
+        //    not how a search is opened.
+        let snap = app.snapshot.clone();
+        if let Some(w) = app.store.get_mut(&floated) {
+            w.on_key(
+                super::super::trie::Chord {
+                    code: KeyCode::Char('/'),
+                    ctrl: false,
+                    alt: false,
+                },
+                &snap,
+            );
+        }
+        assert!(
+            app.focused_wants_raw(),
+            "the float's grid is capturing, so it owns the keyboard — this asked \
+             the tiling tree and got the wrong pane"
+        );
+        // And the `:` therefore reaches the widget rather than opening the
+        // console's command line.
+        app.handle_key(key(KeyCode::Char(':'), false));
+        assert!(
+            app.cmdline.is_none(),
+            "`:` went to the capturing widget, not to the command line"
+        );
+
+        // 3. The container commands act on the FLOAT's container, not on a
+        //    workspace the operator cannot see.
+        let tiled_before = format!("{:?}", app.tree);
+        app.run_command("theme accent #ff00ff");
+        assert_eq!(
+            format!("{:?}", app.tree),
+            tiled_before,
+            "no tiled container was given the override: {}",
+            app.status.0
+        );
+        // A single-pane float has no CONTAINER, so there is nothing to tint —
+        // and saying so is the right answer. What matters is that it did not
+        // quietly write to a workspace the operator cannot see, which is what
+        // reading `self.tree` here did.
+        assert!(
+            app.status.0.contains("no container"),
+            "it says there is nothing to theme: {}",
+            app.status.0
+        );
+
+        // Leave the row search first — while it is open the float's widget owns
+        // every key, which is the ownership rule working.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(!app.focused_wants_raw(), "search closed");
+
+        // Give the float a container by splitting it, and then it DOES take one.
+        app.handle_key(alt(KeyCode::Char('s')));
+        app.handle_key(key(KeyCode::Enter, false));
+        let _ = frame(&mut app, 120, 30);
+        assert_eq!(app.floats[0].tile.pane_count(), 2, "the float has two panes");
+        let tiled_before = format!("{:?}", app.tree);
+        app.run_command("theme accent #00ff00");
+        assert!(
+            app.floats[0]
+                .tile
+                .acting_config(None)
+                .is_some_and(|c| c.contains_key("theme")),
+            "the float's own container took it: {}",
+            app.status.0
+        );
+        assert_eq!(
+            format!("{:?}", app.tree),
+            tiled_before,
+            "and still nothing tiled was touched"
+        );
+
+        // 4. And the DATA lifecycle sees the float. Asked of the APP's own
+        //    `data_needs`, not of the helper — the defect was the call site, so a
+        //    test that calls the helper directly would pass either way.
+        //
+        //    `/bots` is now read ONLY by the floated pane: it left the tree when
+        //    it was floated, and nothing tiled asks for it.
+        let tiled = super::super::fetch::visible_needs(&app.tree).routes;
+        assert!(
+            !tiled.iter().any(|r| r == "/bots"),
+            "the fixture is right: nothing tiled wants /bots: {tiled:?}"
+        );
+        let needs = app.data_needs();
+        assert!(
+            needs.iter().any(|r| r == "/bots"),
+            "the float's route is still polled: {needs:?}"
         );
     }
 

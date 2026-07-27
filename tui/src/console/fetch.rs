@@ -43,9 +43,22 @@ pub struct SourceNeed {
 }
 
 pub fn visible_needs(tree: &Tile) -> Needs {
+    needs_of(std::iter::once(tree))
+}
+
+/// What EVERY layer's panes need — the tiling tree and each float.
+///
+/// A floated pane is still a pane. Asked of the tree alone, floating the only
+/// reader of a source made it vanish from the wanted set: the supervisor
+/// cancelled the service and its rows were dropped, so the float redrew empty —
+/// and a route-fed float froze on its last snapshot. `sync_store` walks every
+/// layer for exactly this reason and said so; the data lifecycle did not.
+pub fn needs_of<'a>(layers: impl Iterator<Item = &'a Tile>) -> Needs {
     let mut routes = BTreeSet::new();
     let mut sources = BTreeSet::new();
-    collect(tree, &mut routes, &mut sources);
+    for root in layers {
+        collect(root, &mut routes, &mut sources);
+    }
     Needs {
         routes: routes.into_iter().collect(),
         sources: sources.into_iter().collect(),
