@@ -59,21 +59,46 @@ impl Client {
 
     /// Send, mapping a non-2xx onto the body's `message` (the API's own words).
     async fn send(&self, r: reqwest::RequestBuilder) -> Result<Value> {
-        let resp = r
-            .send()
+        // Built rather than sent, so the failure message can name the route the
+        // operator is actually looking at.
+        let req = r.build().map_err(|e| oops(format!("bad request: {e}")))?;
+        let path = req.url().path().to_string();
+        let resp = self
+            .http
+            .execute(req)
             .await
             .map_err(|e| oops(format!("server unreachable: {e}")))?;
         let status = resp.status();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
-        if status.is_success() {
-            Ok(body)
-        } else {
-            let msg = body
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("request failed");
-            Err(oops(format!("{status}: {msg}")))
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| oops(format!("reading the response: {e}")))?;
+        if !status.is_success() {
+            let msg = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "request failed".to_string());
+            return Err(oops(format!("{status}: {msg}")));
         }
+        // A 204/empty body is a successful write with nothing to say.
+        if body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        // A success whose body is not JSON is a FAILURE, not an empty payload.
+        // `resp.json().unwrap_or(Value::Null)` applied to both branches, so a
+        // proxy, a captive portal or a stray web server answering 200 with HTML
+        // was reported as a successful fetch: the console printed "reconnected"
+        // and every widget rendered `Null` as an empty table — a positions
+        // board indistinguishable from "you hold nothing", and a kill-switch
+        // panel indistinguishable from "not engaged".
+        serde_json::from_str(&body).map_err(|e| {
+            let head: String = body.trim_start().chars().take(60).collect();
+            oops(format!("{path} did not answer with JSON ({e}): {head}"))
+        })
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
@@ -149,6 +174,7 @@ impl Client {
 
     /// Save a plugin's override config (enabled + config; secrets unchanged).
     pub(crate) async fn put_plugin_override(&self, name: &str, body: &Value) -> Result<Value> {
+        safe_segment(name)?;
         self.send(
             self.req(reqwest::Method::PUT, &format!("/plugins/{name}/override"))
                 .json(body),
@@ -158,6 +184,12 @@ impl Client {
 
     /// The records related to `id` on `edge`.
     pub(crate) async fn related(&self, id: &str, edge: &str) -> Result<Value> {
+        // Both halves, for the reason `safe_segment` exists: an id or an edge
+        // carrying `..` normalises at parse time into a path outside the entity
+        // API entirely. The values come from the server's own schema today, so
+        // this is the guard holding rather than a live escape.
+        safe_segment(id)?;
+        safe_segment(edge)?;
         self.get(&format!("/entity/record/{id}/related/{edge}"))
             .await
     }
@@ -175,5 +207,95 @@ impl Client {
         )
         .await
         .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    /// A one-shot server that answers every request with the same raw response.
+    fn serve(response: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut r = BufReader::new(sock.try_clone().expect("clone"));
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn client(base: String) -> Client {
+        Client {
+            http: crate::client::net::http_client(crate::client::net::Profile::Control),
+            base,
+            token: None,
+        }
+    }
+
+    /// A 200 that is not JSON is an ERROR, not an empty payload.
+    ///
+    /// Regression: the body was parsed with `unwrap_or(Value::Null)` on both
+    /// branches, so a proxy or a stray web server answering 200 with HTML was
+    /// folded into the snapshot as a successful fetch. The console announced
+    /// "reconnected" and drew every widget empty — a positions board that could
+    /// not be told from "you hold nothing".
+    #[tokio::test]
+    async fn a_success_that_is_not_json_is_an_error() {
+        let body = "<html><body>Captive portal: sign in</body></html>";
+        let resp: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        );
+        let c = client(serve(resp));
+        let err = c.fetch_route("/account").await.expect_err("refused");
+        let msg = err.to_string();
+        assert!(msg.contains("/account"), "names the route: {msg}");
+        assert!(msg.contains("did not answer with JSON"), "{msg}");
+    }
+
+    /// An empty 2xx body is still a success — a write with nothing to say.
+    #[tokio::test]
+    async fn an_empty_success_body_is_not_an_error() {
+        let c = client(serve("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"));
+        assert_eq!(
+            c.fetch_route("/whatever").await.expect("accepted"),
+            Value::Null
+        );
+    }
+
+    /// A non-2xx still reports the API's own words.
+    #[tokio::test]
+    async fn an_error_body_keeps_the_servers_message() {
+        let body = r#"{"message":"token expired"}"#;
+        let resp: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        );
+        let c = client(serve(resp));
+        let msg = c.fetch_route("/account").await.expect_err("refused").to_string();
+        assert!(msg.contains("401"), "{msg}");
+        assert!(msg.contains("token expired"), "{msg}");
     }
 }

@@ -109,7 +109,12 @@ fn collect(t: &Tile, routes: &mut BTreeSet<String>, sources: &mut BTreeSet<Sourc
 /// stale result from a pre-reconnect client can be recognized and dropped.
 struct Fetched {
     route: String,
-    data: Option<Value>,
+    /// The payload, or what went wrong. The error used to be dropped on the
+    /// floor with `.ok()`, which made an authentication failure INVISIBLE: with
+    /// no valid token every route 401s, `drain` reports nothing changed, and on
+    /// a cold start the "reconnecting…" banner never fires either (it needs a
+    /// previous success). The operator got empty widgets and silence.
+    data: Result<Value, String>,
     gen: u64,
 }
 
@@ -123,6 +128,11 @@ pub struct Fetcher {
     /// generation is ignored, so an old client's slow response can never
     /// overwrite fresh data nor corrupt the current in-flight bookkeeping.
     gen: u64,
+    /// The most recent fetch failure not yet reported, and the last one that
+    /// WAS — so a route failing every poll is said once rather than repainting
+    /// the status line three times a second.
+    error: Option<String>,
+    reported: Option<String>,
 }
 
 impl Fetcher {
@@ -134,6 +144,8 @@ impl Fetcher {
             rx,
             in_flight: HashSet::new(),
             gen: 0,
+            error: None,
+            reported: None,
         }
     }
 
@@ -166,7 +178,10 @@ impl Fetcher {
             let route = route.clone();
             let gen = self.gen;
             tokio::spawn(async move {
-                let data = client.fetch_route(&route).await.ok();
+                let data = client
+                    .fetch_route(&route)
+                    .await
+                    .map_err(|e| format!("{route}: {e}"));
                 let _ = tx.send(Fetched { route, data, gen });
             });
         }
@@ -184,12 +199,32 @@ impl Fetcher {
                 continue;
             }
             self.in_flight.remove(&f.route);
-            if let Some(data) = f.data {
-                snap.insert(f.route, data);
-                changed = true;
+            match f.data {
+                Ok(data) => {
+                    snap.insert(f.route, data);
+                    changed = true;
+                }
+                Err(e) => self.error = Some(e),
             }
         }
         changed
+    }
+
+    /// A fetch failure worth telling the operator about, if one has arrived
+    /// since the last DIFFERENT one. `None` while nothing is failing, or while
+    /// the same thing keeps failing — the caller shows this on the status line,
+    /// which must not be repainted three times a second by one dead route.
+    ///
+    /// A success does not clear it: the reachability banner already says when
+    /// the server came back, and an error that scrolled past unread is worse
+    /// than a stale one.
+    pub fn take_error(&mut self) -> Option<String> {
+        let e = self.error.take()?;
+        if self.reported.as_deref() == Some(e.as_str()) {
+            return None;
+        }
+        self.reported = Some(e.clone());
+        Some(e)
     }
 }
 
@@ -198,6 +233,51 @@ mod tests {
     use super::*;
     use crate::console::tile::SplitLayout;
     use serde_json::json;
+
+    /// A failed fetch is REPORTED, and the same failure is reported once.
+    ///
+    /// Regression: `client.fetch_route(..).await.ok()` threw the error away, so
+    /// with an expired token every route 401d and the console said nothing —
+    /// empty widgets, no banner (the reconnect one needs a previous success),
+    /// no status line.
+    #[test]
+    fn a_failed_fetch_is_reported_once_per_distinct_error() {
+        let mut f = Fetcher::new(Client::resolve(Some("http://127.0.0.1:1")));
+        let mut snap = Snapshot::default();
+        assert_eq!(f.take_error(), None, "nothing has failed yet");
+
+        f.tx.send(Fetched {
+            route: "/bots".into(),
+            data: Err("/bots: 401 Unauthorized: token expired".into()),
+            gen: f.gen,
+        })
+        .expect("queued");
+        assert!(!f.drain(&mut snap), "a failure changes no data");
+        assert_eq!(
+            f.take_error().as_deref(),
+            Some("/bots: 401 Unauthorized: token expired")
+        );
+
+        // The same thing failing again does not repaint the status line.
+        f.tx.send(Fetched {
+            route: "/bots".into(),
+            data: Err("/bots: 401 Unauthorized: token expired".into()),
+            gen: f.gen,
+        })
+        .expect("queued");
+        f.drain(&mut snap);
+        assert_eq!(f.take_error(), None, "same error, said once");
+
+        // A DIFFERENT one is news.
+        f.tx.send(Fetched {
+            route: "/runs".into(),
+            data: Err("/runs: server unreachable".into()),
+            gen: f.gen,
+        })
+        .expect("queued");
+        f.drain(&mut snap);
+        assert_eq!(f.take_error().as_deref(), Some("/runs: server unreachable"));
+    }
 
     #[test]
     fn visible_routes_skip_hidden_tabs() {
@@ -288,7 +368,7 @@ mod tests {
             .tx
             .send(Fetched {
                 route: "/bots".into(),
-                data: Some(json!({"bots": []})),
+                data: Ok(json!({"bots": []})),
                 gen: 0,
             })
             .unwrap();
@@ -296,13 +376,13 @@ mod tests {
         assert!(fetcher.drain(&mut snap), "a result changed the snapshot");
         assert!(snap.get("/bots").is_some());
         assert!(fetcher.in_flight.is_empty(), "in-flight cleared on drain");
-        // A failed fetch (data: None) clears in-flight but doesn't change data.
+        // A failed fetch clears in-flight but does not change the data.
         fetcher.in_flight.insert("/runs".to_string());
         fetcher
             .tx
             .send(Fetched {
                 route: "/runs".into(),
-                data: None,
+                data: Err("boom".into()),
                 gen: 0,
             })
             .unwrap();
@@ -335,7 +415,7 @@ mod tests {
             .tx
             .send(Fetched {
                 route: "/entity/of/trader".into(),
-                data: Some(json!({"entities": ["stale"]})),
+                data: Ok(json!({"entities": ["stale"]})),
                 gen: 0, // the pre-write GET
             })
             .unwrap();
@@ -358,7 +438,7 @@ mod tests {
             .tx
             .send(Fetched {
                 route: "/bots".into(),
-                data: Some(json!({"bots": ["stale"]})),
+                data: Ok(json!({"bots": ["stale"]})),
                 gen: 0, // spawned before the reconnect
             })
             .unwrap();

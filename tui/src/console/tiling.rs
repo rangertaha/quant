@@ -4071,6 +4071,16 @@ fn event_loop(
                 app.dispatch_request(req);
             }
         }
+        // A route that FAILED says so. Without this the console was silent
+        // about an authentication failure: every route 401s, `drain` reports
+        // nothing changed, and the reconnect banner below needs a previous
+        // success to fire — so a cold start with a stale token drew empty
+        // widgets and no explanation at all. Deduplicated inside the fetcher,
+        // so one dead route does not repaint the status line every poll.
+        if let Some(err) = fetcher.take_error() {
+            app.status = (err, Severity::Error);
+            app.dirty = true;
+        }
         // Reconnect: while unreachable, periodically re-resolve the client so a
         // restarted server (with a fresh session token) is picked up, then
         // re-fetch immediately with it.
