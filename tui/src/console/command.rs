@@ -129,6 +129,12 @@ pub const ALL: &[Command] = &[
         help: "unpin this container's layout",
     },
     Command {
+        name: "move",
+        aliases: &[],
+        args: "<1-9>",
+        help: "move this pane to workspace <n>",
+    },
+    Command {
         name: "theme",
         aliases: &[],
         args: "<key> <value> | clear",

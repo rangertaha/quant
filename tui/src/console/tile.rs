@@ -459,6 +459,47 @@ impl Tile {
         path
     }
 
+    /// The id of the focused node's CONTAINER — the "active container".
+    pub fn parent_container_id(&self) -> Option<u64> {
+        let path = self.focus_path();
+        let parent = if path.is_empty() {
+            self
+        } else {
+            self.at_path(&path[..path.len() - 1])?
+        };
+        match parent {
+            Tile::Split { id, .. } => Some(*id),
+            Tile::Leaf { .. } => None,
+        }
+    }
+
+    /// Put focus back inside the container with this id, on whatever pane it
+    /// holds. False when that container is gone.
+    pub fn focus_container(&mut self, id: u64) -> bool {
+        fn first_leaf(t: &Tile) -> Option<u64> {
+            match t {
+                Tile::Leaf { id, .. } => Some(*id),
+                Tile::Split { children, focused, .. } => children
+                    .get(*focused)
+                    .or_else(|| children.first())
+                    .and_then(first_leaf),
+            }
+        }
+        fn find(t: &Tile, want: u64) -> Option<&Tile> {
+            if t.id() == want {
+                return Some(t);
+            }
+            match t {
+                Tile::Split { children, .. } => children.iter().find_map(|c| find(c, want)),
+                Tile::Leaf { .. } => None,
+            }
+        }
+        let Some(leaf) = find(self, id).and_then(first_leaf) else {
+            return false;
+        };
+        self.focus_leaf(leaf)
+    }
+
     /// Does this subtree hold the pane `id`?
     ///
     /// Which LAYER a click landed in: the tiling tree and each float are
@@ -755,57 +796,6 @@ impl Tile {
             *focused = children.len() - 1;
         }
         self.normalize();
-    }
-
-    /// The id of the focused node's container and its index within it.
-    ///
-    /// What a float has to remember to be able to come BACK where it was.
-    /// Ids are stable for the life of the process; the index is a best effort,
-    /// clamped on return.
-    pub fn focus_slot(&self) -> Option<(u64, usize)> {
-        let path = self.focus_path();
-        let idx = *path.last()?;
-        let parent = if path.len() == 1 {
-            self
-        } else {
-            self.at_path(&path[..path.len() - 1])?
-        };
-        match parent {
-            Tile::Split { id, .. } => Some((*id, idx)),
-            Tile::Leaf { .. } => None,
-        }
-    }
-
-    /// Put `node` back into the container with `container` at `index`, focusing
-    /// it. Returns the node UNPLACED when that container is gone, so the caller
-    /// can fall back without having lost it.
-    pub fn insert_at(&mut self, container: u64, index: usize, node: Tile) -> Option<Tile> {
-        fn find(t: &mut Tile, want: u64) -> Option<&mut Tile> {
-            if t.id() == want {
-                return Some(t);
-            }
-            match t {
-                Tile::Split { children, .. } => children.iter_mut().find_map(|c| find(c, want)),
-                Tile::Leaf { .. } => None,
-            }
-        }
-        let id = node.id();
-        let Some(Tile::Split {
-            children,
-            weights,
-            focused,
-            ..
-        }) = find(self, container)
-        else {
-            return Some(node);
-        };
-        let at = index.min(children.len());
-        children.insert(at, node);
-        *weights = equal_weights(children.len());
-        *focused = at;
-        self.normalize();
-        self.focus_leaf(id);
-        None
     }
 
     /// Grow (`delta > 0`) or shrink the focused pane along `dir`, taking from a
@@ -1177,7 +1167,7 @@ fn as_workspace(t: Tile) -> Tile {
 }
 
 /// Equal ppt weights summing to `PPT`, remainder on the first children.
-fn equal_weights(n: usize) -> Vec<u16> {
+pub(crate) fn equal_weights(n: usize) -> Vec<u16> {
     if n == 0 {
         return Vec::new();
     }

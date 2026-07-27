@@ -250,17 +250,6 @@ pub(crate) const HELP_TABS: [&str; 4] = ["NAV", "TABS", "WIDGETS", "COMMANDS"];
 pub(crate) struct Float {
     pub tile: Tile,
     pub place: super::tile::FloatRect,
-    /// Where it came FROM: its container's id and its index in it.
-    ///
-    /// Without this, un-floating dropped the pane beside whatever happened to
-    /// hold focus afterwards — float the left column of a workspace and it came
-    /// back as a row along the bottom. A toggle that does not return you to
-    /// where you were is not a toggle.
-    ///
-    /// `None` for a float restored from disk: ids are minted fresh on load, so
-    /// a saved one would name a container that no longer exists. Those fall
-    /// back to landing beside the focused pane, which is where a NEW pane goes.
-    pub origin: Option<(u64, usize)>,
 }
 
 /// Prefix for a data source's progress reporter, so the console can tell its
@@ -2960,6 +2949,10 @@ impl App {
             },
             "search" => self.cmd_search(rest),
             "find" => self.open_find(&rest.join(" ")),
+            "move" => match rest.first().and_then(|a| a.parse::<usize>().ok()) {
+                Some(n) => self.move_to_workspace(n),
+                None => self.status = (format!("usage: {}", c.usage()), Severity::Warn),
+            },
             "theme" => self.cmd_container_theme(rest, c),
             "fixed" => self.set_container_fixed(true),
             "dynamic" => self.set_container_fixed(false),
@@ -3079,25 +3072,21 @@ impl App {
         match self.float_focus.take() {
             // Floating → tiled.
             Some(i) if i < self.floats.len() => {
-                let Float { tile, origin, .. } = self.floats.remove(i);
+                let Float { tile, .. } = self.floats.remove(i);
                 let id = tile.id();
-                // Back where it came from, if that container is still there.
-                let unplaced = match origin {
-                    Some((container, index)) => self.tree.insert_at(container, index, tile),
-                    None => Some(tile),
-                };
-                if let Some(tile) = unplaced {
-                    self.tree.insert_beside_focus(tile);
-                    self.tree.focus_leaf(id);
-                }
+                // Into the ACTIVE container — the one the tiling layer's focus
+                // is in, which is where a new pane would go. Not back to the
+                // slot it left: by the time an operator floats something,
+                // works in it and sends it back, the container it came from may
+                // be somewhere they are no longer looking, and a pane that
+                // reappeared there would have to be hunted for.
+                self.tree.insert_beside_focus(tile);
+                self.tree.focus_leaf(id);
                 self.status = ("tiled".into(), Severity::Info);
             }
             Some(_) => {}
             // Tiled → floating.
             None => {
-                // Read BEFORE the take — afterwards the focus has moved and the
-                // slot it came out of is not there to be asked about.
-                let origin = self.tree.focus_slot();
                 let Some(tile) = self.tree.take_focused() else {
                     // The root split IS the tiling layer; floating it would
                     // leave nothing to float over.
@@ -3111,11 +3100,7 @@ impl App {
                 place.x = place.x.saturating_add(step);
                 place.y = place.y.saturating_add(step);
                 place.clamp();
-                self.floats.push(Float {
-                    tile,
-                    place,
-                    origin,
-                });
+                self.floats.push(Float { tile, place });
                 self.float_focus = Some(self.floats.len() - 1);
                 self.status = ("floating".into(), Severity::Info);
             }
@@ -3419,6 +3404,84 @@ impl App {
             format!("workspace {n} does not exist — {} is next", have + 1),
             Severity::Warn,
         );
+    }
+
+    /// `:move <n>` — i3's `move container to workspace n`.
+    ///
+    /// The pane LEAVES and focus STAYS, which is what i3 does: moving something
+    /// out of the way should not take you with it. The status line says where
+    /// it went, since the operator cannot see it land.
+    fn move_to_workspace(&mut self, n: usize) {
+        if !(1..=MAX_WORKSPACES).contains(&n) {
+            self.status = (format!("workspaces are 1-{MAX_WORKSPACES}"), Severity::Warn);
+            return;
+        }
+        // Where we are NOW, by id — not by index. Taking the pane can empty the
+        // workspace it left, and an empty workspace is removed, so every index
+        // after it shifts.
+        let home = self.tree.parent_container_id();
+
+        // Out of whichever layer holds it, the same question `close` asks.
+        let node = match self.float_focus.filter(|&i| i < self.floats.len()) {
+            Some(i) => {
+                self.float_focus = None;
+                Some(self.floats.remove(i).tile)
+            }
+            None => self.tree.take_focused(),
+        };
+        let Some(node) = node else {
+            self.status = ("nothing to move".into(), Severity::Warn);
+            return;
+        };
+        let moved = node.id();
+
+        let have = match &self.tree {
+            Tile::Split { children, .. } => children.len(),
+            _ => 0,
+        };
+        if n > have {
+            // Only the NEXT one can be conjured, as with switching — jumping to
+            // 7 from 2 would otherwise make four empty workspaces nobody asked
+            // for. Created EMPTY here, unlike a switch: the pane about to land
+            // is what fills it, and the `empty` placeholder a switch adds would
+            // have to be closed by hand afterwards.
+            if n != have + 1 {
+                self.status = (
+                    format!("workspace {n} does not exist — {} is next", have + 1),
+                    Severity::Warn,
+                );
+                // Put it back rather than lose it.
+                self.tree.insert_beside_focus(node);
+                self.tree.focus_leaf(moved);
+                return;
+            }
+            if let Tile::Split {
+                children, weights, ..
+            } = &mut self.tree
+            {
+                children.push(Tile::split(SplitLayout::Cols, Vec::new()));
+                *weights = super::tile::equal_weights(children.len());
+            }
+        }
+
+        // Into workspace n's own active container: point the root at it, insert
+        // where a new pane would go, then put the focus back where it was.
+        if let Tile::Split { focused, .. } = &mut self.tree {
+            *focused = n - 1;
+        }
+        self.tree.insert_beside_focus(node);
+        self.tree.normalize();
+        match home.filter(|_| self.tree.focus_container(home.unwrap_or(0))) {
+            Some(_) => {}
+            None => {
+                // The workspace we were in is gone — it held only the pane that
+                // just left. Follow the pane rather than land somewhere
+                // arbitrary: there is nothing to stay on.
+                self.tree.focus_leaf(moved);
+            }
+        }
+        self.status = (format!("moved to workspace {n}"), Severity::Ok);
+        self.dirty = true;
     }
 
     /// Focus a pane of `kind`, adding one if there is none.
@@ -5846,9 +5909,6 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         .map(|f| Float {
             tile: f.tile,
             place: f.place,
-            // No origin across a restart: ids are minted fresh on load, so a
-            // saved one would name a container that no longer exists.
-            origin: None,
         })
         .collect();
     app.layout_path = path.clone();
@@ -10158,6 +10218,10 @@ mod tests {
         assert!(f.contains("focus ←"), "as leaves, with their help: {f}");
         // `g` is still a prefix, and prefixes read as groups.
         assert!(f.contains("keys"), "prefixes read as groups: {f}");
+        // The nine workspace keys read as ONE entry with a range, not nine
+        // rows that push everything else off the bottom.
+        assert!(f.contains("A-1…A-9"), "the family is folded: {f}");
+        assert!(!f.contains("workspace 5"), "not spelled out one per row: {f}");
 
         // Esc closes it, and the console is back to normal.
         app.handle_key(key(KeyCode::Esc, false));
@@ -10499,67 +10563,126 @@ mod tests {
         );
     }
 
-    /// `alt-f` floats the focused pane and `alt-f` again puts it BACK where it
-    /// was — not merely somewhere in the tree.
-    ///
-    /// Regression: un-floating inserted beside whatever held focus afterwards.
-    /// Float the left column of a workspace and it returned as a row along the
-    /// bottom, so the toggle rearranged the layout every time it was used.
+    /// `Alt+Shift+<n>` moves the focused pane to workspace n — i3's
+    /// `move container to workspace`. The pane leaves, the FOCUS stays.
     #[test]
-    fn floating_a_pane_and_back_returns_it_to_its_own_slot() {
+    fn alt_shift_number_moves_the_pane_to_that_workspace() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        let moved = app.tree.focused_leaf().map(Tile::id).expect("a pane");
+        let ws = |app: &App, i: usize| {
+            let Tile::Split { children, .. } = &app.tree else {
+                panic!("a split")
+            };
+            children[i].has_leaf(moved)
+        };
+        assert!(ws(&app, 0), "it starts in workspace 1");
+        // Alt+Shift+2 arrives as the SHIFTED GLYPH — the terminal writes
+        // `ESC @`, there is no `2` left to see.
+        app.handle_key(alt(KeyCode::Char('@')));
+        assert!(!ws(&app, 0), "gone from workspace 1: {}", app.status.0);
+        assert!(ws(&app, 1), "and in workspace 2");
+        assert!(
+            app.status.0.contains("workspace 2"),
+            "and it says where it went, since you cannot see it land: {}",
+            app.status.0
+        );
+        // Focus STAYED — moving something out of the way should not take you
+        // with it. (Which container holds the focus necessarily changed: the
+        // pane it was in is the one that left.)
+        assert!(
+            matches!(&app.tree, Tile::Split { focused: 0, .. }),
+            "still looking at workspace 1"
+        );
+        let Tile::Split { children, .. } = &app.tree else {
+            panic!("a split")
+        };
+        let still_here = app.tree.focused_leaf().map(Tile::id).expect("a pane");
+        assert!(
+            children[0].has_leaf(still_here),
+            "and the focused pane is one of workspace 1's"
+        );
+    }
+
+    /// Moving to the NEXT unused number makes that workspace; jumping past it
+    /// is refused and the pane is not lost.
+    #[test]
+    fn moving_to_a_workspace_creates_the_next_one_but_not_a_gap() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        let moved = app.tree.focused_leaf().map(Tile::id).expect("a pane");
+        let count = |app: &App| match &app.tree {
+            Tile::Split { children, .. } => children.len(),
+            _ => 0,
+        };
+        assert_eq!(count(&app), 3);
+
+        // 5 does not exist and 4 is next — refused, and the pane stays put.
+        app.handle_key(alt(KeyCode::Char('%')));
+        assert_eq!(count(&app), 3, "no gap conjured: {}", app.status.0);
+        assert!(app.status.0.contains("4 is next"), "{}", app.status.0);
+        assert_eq!(
+            app.tree.focused_leaf().map(Tile::id),
+            Some(moved),
+            "and the pane was put back, not dropped"
+        );
+
+        // 4 is next, so it is made.
+        app.handle_key(alt(KeyCode::Char('$')));
+        assert_eq!(count(&app), 4, "workspace 4 made: {}", app.status.0);
+        let Tile::Split { children, .. } = &app.tree else {
+            panic!("a split")
+        };
+        assert!(children[3].has_leaf(moved), "with the pane in it");
+    }
+
+    /// Un-floating puts the pane in the ACTIVE container — the one the tiling
+    /// layer's focus is in, which is where a new pane would go.
+    #[test]
+    fn un_floating_places_the_pane_in_the_active_container() {
         let mut app = App::new(default_layout());
         app.slide_ms = 0;
         app.snapshot
             .insert("/bots", serde_json::json!({"bots":[{"name":"b1"}]}));
         let _ = frame(&mut app, 100, 20);
 
-        let shape = |app: &App| format!("{:?}", app.tree);
-        let before = shape(&app);
-        let floated = app.tree.focused_leaf().map(Tile::id).expect("a pane");
-
         app.handle_key(alt(KeyCode::Char('f')));
-        assert_eq!(app.floats.len(), 1, "floating: {}", app.status.0);
-        assert_eq!(app.float_focus, Some(0), "and the float has focus");
-        assert!(
-            !shape(&app).contains(&format!("id: {floated}")),
-            "the pane left the tree"
-        );
+        let floated = app.floats[0]
+            .tile
+            .focused_leaf()
+            .map(Tile::id)
+            .expect("a pane");
+        let left_from = app.tree.parent_container_id();
 
+        // Back to the tiling layer, and over to another WORKSPACE — as far from
+        // where the float came from as the console goes.
+        app.handle_key(alt(KeyCode::Char('F')));
+        assert_eq!(app.float_focus, None, "the tree has focus");
+        app.handle_key(alt(KeyCode::Char('2')));
+        let host = app
+            .tree
+            .parent_container_id()
+            .expect("the active container");
+        assert_ne!(Some(host), left_from, "somewhere else, or this proves nothing");
+
+        // Reach the float again — `alt-f` from the tiling layer would float
+        // another pane — and send it back.
+        app.handle_key(alt(KeyCode::Char('F')));
+        assert_eq!(app.float_focus, Some(0));
         app.handle_key(alt(KeyCode::Char('f')));
         assert!(app.floats.is_empty(), "tiled: {}", app.status.0);
-        assert_eq!(app.float_focus, None);
-        assert_eq!(
-            shape(&app),
-            before,
-            "and the layout is exactly what it was, not merely holding the pane again"
-        );
         assert_eq!(
             app.tree.focused_leaf().map(Tile::id),
             Some(floated),
-            "with the returned pane focused"
+            "the returned pane is focused"
         );
-    }
-
-    /// A float whose container has since gone still lands somewhere — beside
-    /// the focused pane, where a new pane goes.
-    #[test]
-    fn a_float_with_no_home_left_falls_back_rather_than_vanishing() {
-        let mut app = App::new(default_layout());
-        app.slide_ms = 0;
-        let _ = frame(&mut app, 100, 20);
-        app.handle_key(alt(KeyCode::Char('f')));
-        assert_eq!(app.floats.len(), 1);
-
-        // Forget where it came from — the same state a float restored from disk
-        // is in, since ids are minted fresh on load.
-        app.floats[0].origin = None;
-        let id = app.floats[0].tile.id();
-        app.handle_key(alt(KeyCode::Char('f')));
-
-        assert!(app.floats.is_empty(), "{}", app.status.0);
-        let mut ids = Vec::new();
-        app.tree.leaf_ids(&mut ids);
-        assert!(ids.contains(&id), "the pane is back in the tree, somewhere");
+        assert_eq!(
+            app.tree.parent_container_id(),
+            Some(host),
+            "and it landed in the container that was active, not the one it left"
+        );
     }
 
     /// Window verbs act on the layer that has FOCUS.

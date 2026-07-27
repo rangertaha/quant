@@ -526,7 +526,7 @@ impl Keymap {
             }
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
-        out
+        fold_families(out)
     }
 
     /// Every binding active in `mode`, as `(keys, help)` pairs, for the help
@@ -723,6 +723,20 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-7", "workspace 7", "workspace 7"),
         b("normal", "alt-8", "workspace 8", "workspace 8"),
         b("normal", "alt-9", "workspace 9", "workspace 9"),
+        // i3's `$mod+Shift+<n>` — "move container to workspace n". Spelled by
+        // the SHIFTED GLYPH because that is what a terminal sends: with
+        // Alt+Shift+1 the emulator writes `ESC !`, so there is no `1` left to
+        // bind and no shift bit to test. US layout; an operator on another one
+        // rebinds these the way they rebind anything else.
+        b("normal", "alt-!", "move 1", "move pane to workspace 1"),
+        b("normal", "alt-@", "move 2", "move pane to workspace 2"),
+        b("normal", "alt-#", "move 3", "move pane to workspace 3"),
+        b("normal", "alt-$", "move 4", "move pane to workspace 4"),
+        b("normal", "alt-%", "move 5", "move pane to workspace 5"),
+        b("normal", "alt-^", "move 6", "move pane to workspace 6"),
+        b("normal", "alt-&", "move 7", "move pane to workspace 7"),
+        b("normal", "alt-*", "move 8", "move pane to workspace 8"),
+        b("normal", "alt-(", "move 9", "move pane to workspace 9"),
         // `$mod+d` is where i3 users reach for a launcher (dmenu/rofi), and
         // finding a pane is the same gesture. `ctrl-r` stays as well: it is the
         // reverse-search reflex and costs nothing to keep.
@@ -746,6 +760,55 @@ fn default_bindings() -> Vec<Binding> {
         b("resize", "enter", "mode:normal", "done"),
         b("resize", "f1", "help", "help"),
     ]
+}
+
+/// Collapse a numbered FAMILY into one entry: `A-1…9 → workspace`.
+///
+/// Nine "workspace N" rows plus nine "move pane to workspace N" rows are
+/// eighteen of the root drawer's ~37 entries — they pushed the rest off the
+/// bottom, and a drawer that is two thirds numbers teaches nothing the number
+/// did not already say. Folded, the family reads as one idea with a range.
+///
+/// A family is entries whose help ends in a number and is otherwise identical,
+/// in the order they were sorted. The fold keeps the first and last key so the
+/// range is real rather than implied.
+fn fold_families(entries: Vec<WhichKey>) -> Vec<WhichKey> {
+    fn stem(label: &str) -> Option<&str> {
+        let trimmed = label.trim_end_matches(|c: char| c.is_ascii_digit());
+        (trimmed.len() < label.len()).then(|| trimmed.trim_end())
+    }
+    let mut by_stem: Vec<(String, Vec<WhichKey>)> = Vec::new();
+    let mut out: Vec<WhichKey> = Vec::new();
+    for e in entries {
+        match stem(&e.label).filter(|_| e.group == 0) {
+            Some(st) => {
+                let st = st.to_string();
+                match by_stem.iter_mut().find(|(s, _)| *s == st) {
+                    Some((_, group)) => group.push(e),
+                    None => by_stem.push((st, vec![e])),
+                }
+            }
+            None => out.push(e),
+        }
+    }
+    for (st, mut group) in by_stem {
+        // Two is not a family — spelling it as a range would hide a key rather
+        // than summarise several.
+        if group.len() < 3 {
+            out.append(&mut group);
+            continue;
+        }
+        group.sort_by(|a, b| a.label.cmp(&b.label));
+        let first = group.first().expect("non-empty").key.clone();
+        let last = group.last().expect("non-empty").key.clone();
+        out.push(WhichKey {
+            key: format!("{first}…{last}"),
+            label: st,
+            group: 0,
+        });
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
 }
 
 #[cfg(test)]
