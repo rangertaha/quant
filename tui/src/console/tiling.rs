@@ -3386,21 +3386,25 @@ impl App {
         ])
         .areas(f.area());
 
-        // Record the root tab strip's clickable hitboxes (mirrors render_tabbed:
-        // ` label ` segments with a one-space gutter, at the top of `body`).
+        // Record the root tab strip's clickable hitboxes.
         self.tab_hits.clear();
         if let Tile::Split {
-            layout: SplitLayout::Tabbed | SplitLayout::Stacked,
+            layout: layout @ (SplitLayout::Tabbed | SplitLayout::Stacked),
             children,
             ..
         } = &self.tree
         {
-            let mut x = body.x;
-            for (i, child) in children.iter().enumerate() {
-                let w = super::render::tab_label(child, i).chars().count() as u16 + 2;
-                self.tab_hits.push((x, x + w.saturating_sub(1), body.y, i));
-                x += w + 1;
-            }
+            // The renderer's own geometry, not a second copy of it. Computed
+            // here independently, the click map measured labels in CHARACTERS
+            // while the strip drew them in COLUMNS — so a tab named in any wide
+            // script put every hit box after it out of step with the screen —
+            // and it had no idea a Stacked split draws its titles down the side
+            // rather than across the top, so those were unclickable entirely.
+            self.tab_hits = super::render::tab_hit_boxes(
+                children,
+                body,
+                *layout == SplitLayout::Stacked,
+            );
         }
 
         self.leaf_hits.clear();

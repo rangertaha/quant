@@ -1,8 +1,9 @@
 //! Rendering the Tile tree — a pure function of the tree (tiling.md §5).
 //!
 //! Walk the tree each frame: `Rows`/`Cols` divide the Rect by ppt weights;
-//! `Tabbed`/`Stacked` draw a one-line strip and give the body to the focused
-//! child; leaves draw a bordered box (accent border when focused). A Rect
+//! `Tabbed` draws a one-line strip of titles and `Stacked` one title per row,
+//! both giving the body to the focused child; leaves draw a bordered box
+//! (accent border when focused). A Rect
 //! below a widget's minimum shows a "too small" cell instead of corrupting
 //! content. Widget *content* is a later stage — a leaf renders its kind as a
 //! placeholder for now. No mutation, no I/O.
@@ -181,7 +182,16 @@ pub(crate) fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool
                         focused: *focused,
                         on_focus,
                     };
-                    render_tabbed(f, area, &t, cx);
+                    // The two are DIFFERENT layouts, drawn differently — one
+                    // row of titles side by side, or one title per row stacked
+                    // down. Sharing a renderer meant choosing Stacked changed
+                    // the tree, persisted, and looked identical to Tabbed, so
+                    // the layout appeared not to have changed at all.
+                    if *layout == SplitLayout::Stacked {
+                        render_stacked(f, area, &t, cx);
+                    } else {
+                        render_tabbed(f, area, &t, cx);
+                    }
                 }
             }
         }
@@ -453,6 +463,92 @@ struct Tabbed<'a> {
     children: &'a [Tile],
     focused: usize,
     on_focus: bool,
+}
+
+/// Where each child's title sits in a `Tabbed`/`Stacked` split:
+/// `(x0, x1, y, index)`, absolute, so a click can be matched against it.
+///
+/// ONE definition, used by the renderer and by the app's click map. They were
+/// two separate calculations of the same geometry, which is how a strip comes
+/// to look right and click one tab to the left — and the copy in the click map
+/// measured labels in CHARACTERS while the strip drew them in COLUMNS, so a
+/// tab named in any wide script (CJK, emoji) put every hit box after it out of
+/// step with what was on screen.
+pub(crate) fn tab_hit_boxes(
+    children: &[Tile],
+    area: Rect,
+    stacked: bool,
+) -> Vec<(u16, u16, u16, usize)> {
+    let mut out = Vec::new();
+    if stacked {
+        // A full-width bar per child, top-down.
+        for i in 0..stacked_rows(children.len(), area.height) {
+            out.push((
+                area.x,
+                area.x + area.width.saturating_sub(1),
+                area.y + i as u16,
+                i,
+            ));
+        }
+    } else {
+        // ` label ` then a one-column gap, left to right — exactly what
+        // `render_tabbed` pushes.
+        let mut x = area.x;
+        for (i, child) in children.iter().enumerate() {
+            let w = super::text::cols(&tab_label(child, i)) as u16 + 2;
+            out.push((x, x + w.saturating_sub(1), area.y, i));
+            x += w + 1;
+        }
+    }
+    out
+}
+
+/// How many title rows a stacked split draws: one per child, but never so many
+/// that the focused child has nowhere to be — a stack of titles with no body is
+/// a menu, not a layout.
+fn stacked_rows(children: usize, height: u16) -> usize {
+    children.min(height.saturating_sub(1) as usize)
+}
+
+/// STACKED: one title per row, the focused child's body underneath.
+///
+/// i3's stacking layout, and named after it. `Tabbed` puts the titles side by
+/// side on one row; `Stacked` puts each on its own row down the top of the
+/// pane, which is what makes it worth having — a stack shows every child's
+/// name at once where a strip has to truncate them.
+fn render_stacked(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
+    let (children, focused, on_focus) = (t.children, t.focused, t.on_focus);
+    let rows = stacked_rows(children.len(), area.height);
+    let [strip, body] =
+        Layout::vertical([Constraint::Length(rows as u16), Constraint::Fill(1)]).areas(area);
+
+    for (i, child) in children.iter().enumerate().take(rows) {
+        let active = i == focused;
+        // A rename in progress replaces this title, in place — the same rule
+        // the strip follows, because it is the same name.
+        let editing = Rename::label_for(cx.rename, RenameTarget::Tab(i));
+        let label = editing
+            .clone()
+            .unwrap_or_else(|| tab_label(child, i));
+        let style = match (editing.is_some(), active) {
+            (true, _) => cx.theme.cursor(),
+            (false, true) => cx.theme.focus(),
+            (false, false) => cx.theme.muted(),
+        };
+        // Padded the full width so each title reads as a BAR rather than as a
+        // floating word — that band is what distinguishes a stack on sight.
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                super::text::pad(&format!(" {label}"), strip.width as usize, false),
+                style,
+            ))),
+            Rect::new(strip.x, strip.y + i as u16, strip.width, 1),
+        );
+    }
+
+    if let Some(child) = children.get(focused) {
+        render_tree(f, body, child, on_focus, cx);
+    }
 }
 
 fn render_tabbed(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
@@ -818,6 +914,116 @@ mod tests {
         );
         let (frame, _) = draw_hits(&t, &Theme::dark(), 60, 10);
         assert!(frame.contains("LIVE"), "money at risk is named: {frame}");
+    }
+
+    /// Stacked and Tabbed are DIFFERENT layouts and must look it.
+    ///
+    /// They shared one renderer, so choosing Stacked changed the tree,
+    /// persisted, and drew exactly the same one-row strip — the operator
+    /// selected a layout and nothing happened, which reads as the command being
+    /// broken rather than the renderer being incomplete.
+    #[test]
+    fn stacked_stacks_its_titles_where_tabbed_puts_them_in_a_row() {
+        let names = ["monitor", "history", "risk"];
+        let t = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::leaf("bots").named(names[0]),
+                Tile::leaf("runs").named(names[1]),
+                Tile::leaf("alerts").named(names[2]),
+            ],
+        );
+        let mut stacked = t.clone();
+        if let Tile::Split { layout, .. } = &mut stacked {
+            *layout = SplitLayout::Stacked;
+        }
+
+        let tabbed_frame = draw(&t, 60, 10);
+        let stacked_frame = draw(&stacked, 60, 10);
+        assert_ne!(
+            tabbed_frame, stacked_frame,
+            "choosing Stacked has to change what is drawn"
+        );
+
+        // TABBED: every title on ONE row.
+        let row = tabbed_frame
+            .lines()
+            .find(|l| l.contains("MONITOR"))
+            .expect("a strip");
+        for n in names {
+            assert!(
+                row.contains(&n.to_uppercase()),
+                "tabbed puts {n} on the same row: {row:?}"
+            );
+        }
+
+        // STACKED: each title on its OWN row, in order, above the body.
+        let rows: Vec<usize> = names
+            .iter()
+            .map(|n| {
+                stacked_frame
+                    .lines()
+                    .position(|l| l.contains(&n.to_uppercase()))
+                    .unwrap_or_else(|| panic!("{n} is drawn: {stacked_frame}"))
+            })
+            .collect();
+        assert!(
+            rows.windows(2).all(|w| w[0] < w[1]),
+            "one per row, in order: {rows:?}"
+        );
+        assert!(
+            stacked_frame
+                .lines()
+                .skip(rows[2] + 1)
+                .any(|l| l.contains("INSTRUMENT")),
+            "the focused child's body is below the stack: {stacked_frame}"
+        );
+    }
+
+    /// A stacked split's titles are clickable where they are DRAWN — the click
+    /// map used to compute the strip's geometry itself, knew only about a
+    /// horizontal row, and measured labels in characters rather than columns.
+    #[test]
+    fn tab_hit_boxes_follow_the_layout_and_measure_in_columns() {
+        let kids = vec![
+            Tile::leaf("bots").named("monitor"),
+            Tile::leaf("runs").named("history"),
+        ];
+        let area = Rect::new(0, 0, 60, 10);
+
+        // Tabbed: side by side on one row, each box covering its own label.
+        let across = tab_hit_boxes(&kids, area, false);
+        assert_eq!(across.len(), 2);
+        assert!(across.iter().all(|(_, _, y, _)| *y == area.y));
+        assert!(across[0].1 < across[1].0, "no overlap: {across:?}");
+
+        // Stacked: a full-width bar per child, one row apart.
+        let down = tab_hit_boxes(&kids, area, true);
+        assert_eq!(down.len(), 2);
+        assert_eq!(down[0].2 + 1, down[1].2, "one row apart: {down:?}");
+        assert!(down.iter().all(|(x0, x1, _, _)| *x0 == area.x
+            && *x1 == area.x + area.width - 1));
+
+        // Measured in COLUMNS: a wide-script name is twice as many cells as it
+        // is characters, and a hit map counting characters puts every box after
+        // it out of step with what was drawn.
+        let wide = vec![
+            Tile::leaf("bots").named("监控盘"),
+            Tile::leaf("runs").named("risk"),
+        ];
+        let boxes = tab_hit_boxes(&wide, area, false);
+        let drawn = super::super::text::cols(&tab_label(&wide[0], 0)) as u16 + 2;
+        assert_eq!(
+            boxes[0].1 - boxes[0].0 + 1,
+            drawn,
+            "the box is as wide as the label DRAWS"
+        );
+        assert!(boxes[1].0 > boxes[0].1, "and the next starts after it");
+
+        // A stack never takes the whole pane: the focused child needs a body.
+        let many: Vec<Tile> = (0..9).map(|i| Tile::leaf("bots").named(format!("p{i}"))).collect();
+        let cramped = tab_hit_boxes(&many, Rect::new(0, 0, 60, 4), true);
+        assert_eq!(cramped.len(), 3, "titles never fill the pane: {cramped:?}");
     }
 
     #[test]
