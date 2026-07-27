@@ -103,6 +103,27 @@ pub enum Mode {
     Edit,
 }
 
+/// What the grid is currently marking — the axis the operator last moved along.
+///
+/// A grid has two cursors, a row and a column, and drawing both at once puts a
+/// cross on the screen and two answers to "what am I on". So the axis you MOVE
+/// is the axis that shows: `↑`/`↓` mark the row, `←`/`→` mark the column, and
+/// `Esc` marks neither.
+///
+/// [`Grid::selected_key`] answers `None` under [`Highlight::None`], which is
+/// what makes clearing it safe: a host's row actions (the records widget's
+/// `e`/`d`) act on the SELECTION, so no selection means no action, rather than
+/// an invisible cursor that `d` would still delete from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Highlight {
+    /// Nothing is marked — `Esc`.
+    None,
+    /// The cursor row, drawn as a full-width bar.
+    Row,
+    /// The cursor column, drawn down the grid.
+    Col,
+}
+
 /// The result of routing a key to the grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GridEvent {
@@ -508,6 +529,8 @@ pub struct Grid {
     sel: Option<String>,
     /// Cursor column, an index into the *visible* columns.
     col: usize,
+    /// Which of the two cursors is currently DRAWN — see [`Highlight`].
+    highlight: Highlight,
     /// Search query; empty when inactive. `searching` = currently typing it.
     query: String,
     searching: bool,
@@ -614,6 +637,10 @@ impl Grid {
             cursor: 0,
             sel: None,
             col: 0,
+            // A grid opens with its first row marked: the cursor has to be
+            // somewhere, and a table you can act on with no visible selection
+            // is the bug this whole axis exists to prevent.
+            highlight: Highlight::Row,
             query: String::new(),
             searching: false,
             anchor: None,
@@ -792,6 +819,11 @@ impl Grid {
         };
         if new != self.cursor {
             self.cursor = new;
+            // Moving the row cursor marks the row, whatever moved it — a wheel
+            // notch is the same motion as `j`, and one of them leaving the mark
+            // on the column would be a distinction the operator cannot see a
+            // reason for.
+            self.highlight = Highlight::Row;
             self.remember_cursor(columns, rows);
             true
         } else {
@@ -845,19 +877,28 @@ impl Grid {
         let cursor = self.cursor_in(&vis);
         let top = window_start(self.top, cursor, body_h, vis.len());
         let target = (top + offset).min(vis.len() - 1);
-        if target != cursor {
-            self.cursor = target;
-            drop(vis);
-            self.remember_cursor(columns, rows);
-            true
-        } else {
-            false
-        }
+        // Clicking a row MARKS it, even when the cursor was already there: the
+        // operator pointed at a row and the grid has to say it heard them —
+        // and a click after `Esc` must give back a selection to act on.
+        let moved = target != cursor;
+        self.cursor = target;
+        self.highlight = Highlight::Row;
+        drop(vis);
+        self.remember_cursor(columns, rows);
+        moved
     }
 
     /// The key of the row the cursor is on, given the current data — the stable
     /// selection identity a host can act on (e.g. the records widget's CRUD).
+    ///
+    /// `None` when the row is not MARKED. A host acts on the selection, and
+    /// "the selection" has to mean the thing the operator can see selected —
+    /// otherwise `Esc` would hide the bar and leave `d` still armed on the row
+    /// that used to be under it.
     pub fn selected_key(&self, columns: &[Column], rows: &[GridRow]) -> Option<String> {
+        if self.highlight != Highlight::Row {
+            return None;
+        }
         let visible = self.filtered(columns, rows);
         let i = self.cursor_in(&visible);
         visible.get(i).map(|r| r.key.clone())
@@ -1117,6 +1158,9 @@ impl Grid {
             (Mode::Normal, KeyCode::Char('v')) => {
                 self.mode = Mode::Visual;
                 self.anchor = Some(self.cursor);
+                // A visual range is a range of ROWS, so entering it marks the
+                // row whatever was marked before.
+                self.highlight = Highlight::Row;
                 return GridEvent::Consumed;
             }
             // `e`/`i` enter edit — from Normal OR directly from Visual (no need
@@ -1144,6 +1188,38 @@ impl Grid {
             }
             _ => {}
         }
+        // Esc marks nothing. The cursors keep their positions — this is about
+        // what is DRAWN — but `selected_key` reports no selection while it is
+        // clear, so a host's row actions have nothing to act on. Clearing the
+        // mark while leaving `d` armed on an invisible row is the failure this
+        // is written the other way round to avoid.
+        if chord.code == KeyCode::Esc && self.mode == Mode::Normal {
+            // Only when there IS something to clear, so an Esc into an already
+            // clear grid falls through to the tile layer (closing an overlay,
+            // say) rather than being silently eaten.
+            if self.highlight != Highlight::None {
+                self.highlight = Highlight::None;
+                return GridEvent::Consumed;
+            }
+            return GridEvent::Ignored;
+        }
+        // The axis you MOVE is the axis that shows. Set once, from the motion
+        // arms below, rather than per-key: a motion added later that forgot to
+        // say which axis it moved would leave the mark on the other one.
+        let axis = match chord.code {
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('h') | KeyCode::Left => {
+                Some(Highlight::Col)
+            }
+            KeyCode::Char('j' | 'k' | 'g' | 'G')
+            | KeyCode::Down
+            | KeyCode::Up
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageDown
+            | KeyCode::PageUp => Some(Highlight::Row),
+            KeyCode::Char('d' | 'u') if chord.ctrl => Some(Highlight::Row),
+            _ => None,
+        };
         let consumed = match chord.code {
             KeyCode::Char('j') | KeyCode::Down if !chord.ctrl => {
                 self.cursor = (self.cursor + 1).min(n.saturating_sub(1));
@@ -1197,6 +1273,15 @@ impl Grid {
             }
             _ => false,
         };
+        if consumed {
+            if let Some(a) = axis {
+                // In VISUAL mode the row range is the whole point, so a sideways
+                // step scrolls the columns without moving the mark off it.
+                if self.mode == Mode::Normal || a == Highlight::Row {
+                    self.highlight = a;
+                }
+            }
+        }
         self.clamp(columns, rows);
         if consumed {
             GridEvent::Consumed
@@ -1469,13 +1554,17 @@ impl Grid {
         // whose columns all fit changed nothing visible at all, which reads as
         // "columns cannot be selected".
         let cur_col = self.col.min(vcols.len().saturating_sub(1));
+        // Marked only when the COLUMN is the marked axis. Lit while the row was
+        // marked, the header pointed at a column the operator was not on and
+        // put a second answer to "what am I on" beside the row bar.
+        let col_marked = self.highlight == Highlight::Col;
         out.push(row_of(
             col_window
                 .clone()
                 // Headers render uppercase (the column key stays lower-case).
                 .map(|ci| {
                     let head = Cell::text(vcols[ci].title.to_uppercase());
-                    if ci == cur_col {
+                    if col_marked && ci == cur_col {
                         // Full-strength against muted neighbours. NOT `Focus`
                         // (that is the row cursor's bar — a header wearing it
                         // reads as a row, putting two cursors on screen) and
@@ -1491,8 +1580,9 @@ impl Grid {
         ));
 
         let selection = self.selection_range(&vis);
+        let row_marked = self.highlight == Highlight::Row;
         for (ri, r) in vis.iter().enumerate().skip(top).take(body_h) {
-            let is_cursor = ri == cursor;
+            let is_cursor = row_marked && ri == cursor;
             let is_selected = !is_cursor && selection.is_some_and(|(lo, hi)| ri >= lo && ri <= hi);
             let cells = col_window
                 .clone()
@@ -1506,11 +1596,18 @@ impl Grid {
                         align: vcols[ci].align,
                         tone: host_tone,
                     };
-                    // Precedence: cursor > visual selection > config highlight >
-                    // the host's own semantic tone.
+                    // Precedence: cursor > visual selection > the marked column
+                    // > config highlight > the host's own semantic tone.
+                    //
+                    // The marked column is drawn DOWN the grid, not just in its
+                    // header: `←`/`→` on a table whose columns all fit changed
+                    // one header cell's brightness and nothing else, which
+                    // reads as "columns cannot be selected".
                     if is_cursor {
                         cell.tone = Tone::Focus;
                     } else if is_selected {
+                        cell.tone = Tone::Selected;
+                    } else if col_marked && ci == cur_col {
                         cell.tone = Tone::Selected;
                     } else if let Some(t) = self.highlight_for(vcols[ci], r, columns) {
                         cell.tone = t;
@@ -2439,11 +2536,11 @@ mod tests {
     /// `h`/`l` moved a column cursor that nothing ever drew — it was read only
     /// to decide the horizontal scroll window, so on a table whose columns all
     /// fit, pressing `l` changed nothing visible and columns read as
-    /// unselectable.
+    /// unselectable. It is now marked in the header AND down the grid.
     #[test]
-    fn the_current_column_is_visible_in_the_header() {
+    fn the_current_column_is_marked_in_the_header_and_down_the_grid() {
         let c = cols(&["asset", "price", "qty"]);
-        let data = rows(&[("r1", &["BTC", "1", "2"])]);
+        let data = rows(&[("r1", &["BTC", "1", "2"]), ("r2", &["ETH", "3", "4"])]);
         let mut g = Grid::from_config(&BTreeMap::new());
         g.set_area(60, 10);
 
@@ -2453,24 +2550,107 @@ mod tests {
                 .find(|r| r.cells.iter().any(|x| x.text == "ASSET"))
                 .expect("a header row")
         };
-        // Column 0 to start: its header stands out from its muted neighbours.
+        // A fresh grid marks its ROW, so no column stands out — a lit header
+        // beside the row bar is a second answer to "what am I on".
         let h = head(&g);
-        assert_ne!(h.cells[0].tone, Tone::Muted, "the current column is marked");
-        assert_eq!(h.cells[1].tone, Tone::Muted);
+        assert!(
+            h.cells.iter().all(|x| x.tone == Tone::Muted),
+            "no column is marked while the row is: {h:?}"
+        );
 
-        // `l` moves it, and the marking moves with it.
+        // `l` marks the column, in the header and in every data row.
         g.handle_key(chord('l'), &c, &data);
         let h = head(&g);
-        assert_eq!(h.cells[0].tone, Tone::Muted, "no longer current");
+        assert_eq!(h.cells[0].tone, Tone::Muted, "not this one");
         assert_ne!(h.cells[1].tone, Tone::Muted, "PRICE is current now");
-
-        // Never `Focus` (the row cursor's bar) and never `Selected` (the
-        // visual-mode range) — two cursors on one screen is worse than none.
+        // The header marker is never `Focus` (the row cursor's bar) — that
+        // would draw a header as a row.
         assert_ne!(h.cells[1].tone, Tone::Focus);
-        assert_ne!(h.cells[1].tone, Tone::Selected);
+
+        let body: Vec<Row> = g
+            .render(&c, &data)
+            .into_iter()
+            .filter(|r| r.key == "r1" || r.key == "r2")
+            .collect();
+        assert_eq!(body.len(), 2, "both rows drawn");
+        for r in &body {
+            assert_eq!(r.cells[1].tone, Tone::Selected, "the column band: {r:?}");
+            assert_ne!(r.cells[0].tone, Tone::Selected);
+        }
+        // And no row bar while the column is the marked axis.
+        assert!(
+            body.iter().all(|r| r.cells.iter().all(|x| x.tone != Tone::Focus)),
+            "one mark at a time: {body:?}"
+        );
 
         g.handle_key(chord('h'), &c, &data);
         assert_ne!(head(&g).cells[0].tone, Tone::Muted, "`h` walks it back");
+
+        // `k`/`j` hand the mark back to the row.
+        g.handle_key(chord('j'), &c, &data);
+        let h = head(&g);
+        assert!(
+            h.cells.iter().all(|x| x.tone == Tone::Muted),
+            "the column mark went with the motion: {h:?}"
+        );
+        let marked = g
+            .render(&c, &data)
+            .into_iter()
+            .filter(|r| r.cells.iter().any(|x| x.tone == Tone::Focus))
+            .count();
+        assert_eq!(marked, 1, "exactly one row bar");
+    }
+
+    /// `Esc` clears the mark — and with it the selection a host can act on.
+    ///
+    /// The two go together on purpose. Clearing the bar while leaving the
+    /// cursor armed would leave `d` deleting a row the operator can no longer
+    /// see selected, which is the failure the mark exists to prevent.
+    #[test]
+    fn esc_clears_the_mark_and_the_selection_with_it() {
+        let c = cols(&["asset", "price"]);
+        let data = rows(&[("r1", &["BTC", "1"]), ("r2", &["ETH", "3"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(60, 10);
+
+        g.handle_key(chord('j'), &c, &data);
+        assert_eq!(g.selected_key(&c, &data).as_deref(), Some("r2"));
+
+        assert_eq!(
+            g.handle_key(chord_key(KeyCode::Esc), &c, &data),
+            GridEvent::Consumed,
+            "esc took the key"
+        );
+        assert_eq!(
+            g.selected_key(&c, &data),
+            None,
+            "nothing is selected, so a host's row action has nothing to act on"
+        );
+        let drawn = g.render(&c, &data);
+        assert!(
+            drawn
+                .iter()
+                .all(|r| r.cells.iter().all(|x| x.tone != Tone::Focus)),
+            "and no bar is drawn: {drawn:?}"
+        );
+
+        // A second Esc has nothing to clear, so it goes to the tile layer —
+        // otherwise a grid would swallow the key that closes an overlay.
+        assert_eq!(
+            g.handle_key(chord_key(KeyCode::Esc), &c, &data),
+            GridEvent::Ignored
+        );
+
+        // Any motion brings it back, and so does a click.
+        g.handle_key(chord('k'), &c, &data);
+        assert!(g.selected_key(&c, &data).is_some(), "a motion re-marks it");
+        g.handle_key(chord_key(KeyCode::Esc), &c, &data);
+        assert_eq!(g.selected_key(&c, &data), None);
+        g.click_row(1, &c, &data);
+        assert!(
+            g.selected_key(&c, &data).is_some(),
+            "clicking a row marks it, even the one already under the cursor"
+        );
     }
 
     /// Without `follow_stream`, row 0 holds its ROW like any other.
