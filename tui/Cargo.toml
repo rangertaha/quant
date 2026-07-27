@@ -60,6 +60,10 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 # --- serialization ---
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Config files are TOML: they are HAND-EDITED, and JSON cannot carry a comment.
+# Already a workspace dependency and already what the engine's own config uses,
+# so this is one format across the system rather than a new one to learn.
+toml = "1"
 
 # --- terminal UI ---
 crossterm = "0.29.0"

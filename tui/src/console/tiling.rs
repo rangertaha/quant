@@ -743,7 +743,7 @@ pub struct App {
     /// The find palette, when open: a live query over the tile tree and the
     /// widget catalog, shown in the same sliding drawer as the key overlay.
     find: Option<Find>,
-    /// How long a panel takes to slide in, from `console/settings.json`.
+    /// How long a panel takes to slide in, from `console/settings.toml`.
     /// Zero disables the animation — a setting, not a hard-coded taste.
     slide_ms: u128,
     /// How much of the space above the input bar the key overlay may occupy.
@@ -767,7 +767,7 @@ pub struct App {
     /// edit. `None` means nothing matches, and no popup is drawn.
     completion: Option<Completion>,
     /// The data sources this console can point a grid at, read once from
-    /// `console/sources.json` at startup. Held rather than re-read per frame:
+    /// `console/sources.toml` at startup. Held rather than re-read per frame:
     /// the dropdown opens on a keystroke, and a file read there would be I/O in
     /// the draw path.
     sources: Vec<super::sources::Source>,
@@ -4633,11 +4633,10 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         }
     }
     // Overlay the operator's local keybindings (tiling.md §9a).
-    let kb_path = crate::client::paths::config_dir()
-        .join("console")
-        .join("keybindings.json");
-    if let Ok(text) = std::fs::read_to_string(&kb_path) {
-        let (bindings, problems) = super::trie::load_bindings_reporting(&text);
+    if let Some((_, text)) = super::config::read(&crate::client::paths::config_dir(), "keybindings")
+    {
+        let is_toml = matches!(text, super::config::Text::Toml(_));
+        let (bindings, problems) = super::trie::load_bindings_from(text.raw(), is_toml);
         let n = bindings.len();
         app.keymap.overlay(bindings);
         // A keybinding the console could not read is one the operator will

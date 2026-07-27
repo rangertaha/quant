@@ -5,7 +5,7 @@
 //! problems: nothing could list them, an alias existed only as an extra match
 //! pattern, and a key binding could not reach one. The table fixes all three at
 //! once — it is the single source of truth for dispatch, for `:commands`, and
-//! for what a `keybindings.json` action may name.
+//! for what a `keybindings.toml` action may name.
 //!
 //! **Commands and bindings share one namespace.** A binding's action is looked
 //! up here when it is not a built-in tree verb, so

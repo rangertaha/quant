@@ -1,6 +1,6 @@
 //! The **data sources** a grid widget can read from.
 //!
-//! Loaded once at startup from `console/sources.json`, alongside the other
+//! Loaded once at startup from `console/sources.toml`, alongside the other
 //! console-local config. Two ship built in — a local SQLite file and an HTTP
 //! endpoint — so the source dropdown is useful on a console that has never been
 //! configured, and so the file is an override rather than a prerequisite.
@@ -14,7 +14,7 @@
 //! bridge. Keeping the two apart means a malformed config file is a parse
 //! problem rather than a half-started service.
 //!
-//! Same contract as `settings.json` and `theme.json`: read if present, defaults
+//! Same contract as `settings.toml` and `theme.toml`: read if present, defaults
 //! if not, and a malformed file warns rather than refusing to start. The file is
 //! written on first run by [`super::config`] — loading never writes, so asking
 //! what is configured cannot change what is configured.
@@ -147,7 +147,7 @@ pub fn builtin() -> Vec<Source> {
 
 /// The sources file's path under a config directory.
 pub fn path(config_dir: &Path) -> std::path::PathBuf {
-    config_dir.join("console").join("sources.json")
+    config_dir.join("console").join("sources.toml")
 }
 
 /// The default file, written on first run: the built-ins, spelled out.
@@ -158,17 +158,24 @@ pub fn path(config_dir: &Path) -> std::path::PathBuf {
 /// from documentation; a file that is already there and already correct turns
 /// the same task into editing two lines.
 pub fn default_file() -> String {
-    let mut s = String::from("{\n  \"sources\": [\n");
-    let all = builtin();
-    for (i, src) in all.iter().enumerate() {
-        let comma = if i + 1 < all.len() { "," } else { "" };
+    let mut s = String::from(
+        "# Data sources a grid widget can read from. Each is a NAME and how to reach it;
+# what it returns is the query written on the widget's SOURCE tab.
+#
+# kind:    sqlite | http | sse
+# dsn:     a file path for sqlite, a URL for http/sse
+# query:   the default query; a widget may override it
+# refresh: how often a polling driver re-runs — 1s 5s 30s 1m 5m 1h
+# token:   NAMES an environment variable (\"$QUANT_INFLUX_TOKEN\"). Never put a
+#          secret here: this file sits at whatever mode your umask gave it.
+",
+    );
+    for src in builtin() {
         s.push_str(&format!(
-            "    {{\"name\": \"{}\", \"kind\": \"{}\", \"dsn\": \"\", \
-             \"query\": \"\", \"refresh\": \"{}\"}}{comma}\n",
+            "\n[[sources]]\nname = \"{}\"\nkind = \"{}\"\ndsn = \"\"\nquery = \"\"\nrefresh = \"{}\"\n",
             src.name, src.kind, src.refresh
         ));
     }
-    s.push_str("  ]\n}\n");
     s
 }
 
@@ -179,11 +186,10 @@ pub fn default_file() -> String {
 /// they did not ask for would make the file a suggestion instead of a setting.
 /// An empty list is honoured the same way — it means "none".
 pub fn load(config_dir: &Path) -> Vec<Source> {
-    let p = path(config_dir);
-    let Ok(text) = std::fs::read_to_string(&p) else {
+    let Some((p, text)) = super::config::read(config_dir, "sources") else {
         return builtin();
     };
-    match serde_json::from_str::<SourcesFile>(&text) {
+    match text.parse::<SourcesFile>() {
         Ok(f) => f
             .sources
             .into_iter()
@@ -312,7 +318,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write(
             dir.path(),
-            r#"{"sources":[{"name":"influx","kind":"http","token":"$QUANT_INFLUX_TOKEN"}]}"#,
+            "[[sources]]\nname = \"influx\"\nkind = \"http\"\ntoken = \"$QUANT_INFLUX_TOKEN\"\n",
         );
         let got = load(dir.path());
         assert_eq!(got[0].token, "$QUANT_INFLUX_TOKEN");
@@ -351,7 +357,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write(
             dir.path(),
-            r#"{"sources":[{"name":"books","kind":"sqlite","dsn":"/var/lib/quant/books.db"}]}"#,
+            "[[sources]]\nname = \"books\"\nkind = \"sqlite\"\ndsn = \"/var/lib/quant/books.db\"\n",
         );
         let got = load(dir.path());
         assert_eq!(got.len(), 1, "no built-ins were added: {got:?}");
@@ -360,7 +366,7 @@ mod tests {
         assert!(got[0].is_runnable());
 
         // Including when it is empty — that means "none", not "defaults".
-        write(dir.path(), r#"{"sources":[]}"#);
+        write(dir.path(), "");
         assert!(load(dir.path()).is_empty());
     }
 
@@ -370,7 +376,7 @@ mod tests {
         // A source with no name could not be shown or selected.
         write(
             dir.path(),
-            r#"{"sources":[{"name":"  "},{"name":"ok","kind":"sqlite"}]}"#,
+            "[[sources]]\nname = \"  \"\n\n[[sources]]\nname = \"ok\"\nkind = \"sqlite\"\n",
         );
         let got = load(dir.path());
         assert_eq!(got.len(), 1);
@@ -378,7 +384,7 @@ mod tests {
         // `kind` and `dsn` are optional — a name alone is a usable entry.
         assert_eq!(got[0].dsn, "");
 
-        write(dir.path(), "{ not json");
+        write(dir.path(), "[[sources]]\nname = = broken");
         assert_eq!(load(dir.path()), builtin(), "a bad file is not fatal");
     }
 }

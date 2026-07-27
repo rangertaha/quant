@@ -148,7 +148,7 @@ pub fn parse_binding(
     })
 }
 
-/// One entry of the local `keybindings.json` (tiling.md §9a): the operator's
+/// One entry of the local `keybindings.toml` (tiling.md §9a): the operator's
 /// bindings, which win over the defaults.
 #[derive(serde::Deserialize)]
 struct BindingEntry {
@@ -161,7 +161,7 @@ struct BindingEntry {
 
 /// The keybindings file's path under a config directory.
 pub fn path(config_dir: &std::path::Path) -> std::path::PathBuf {
-    config_dir.join("console").join("keybindings.json")
+    config_dir.join("console").join("keybindings.toml")
 }
 
 /// The defaults, as a file — see [`super::config`], which writes it on first
@@ -174,7 +174,23 @@ pub fn path(config_dir: &std::path::Path) -> std::path::PathBuf {
 /// entries they want, in the `{"mode","keys","action"}` shape `load_bindings`
 /// reads.
 pub fn default_file() -> String {
-    "[]\n".to_string()
+    "# Your key bindings, applied ON TOP of the built-in ones — so this file starts
+# empty and stays as short as the changes you actually want. `:help` (or F1)
+# lists what is bound now.
+#
+# Each entry is a mode, a key SEQUENCE, and the action it fires:
+#
+#   [[bindings]]
+#   mode   = \"normal\"          # normal | resize
+#   keys   = \"ctrl-w x\"        # space-separated chords: ctrl-w, g, H, f5, +
+#   action = \"close\"           # a tree verb, or any `:` command with its args
+#   help   = \"close the pane\"  # shown in the which-key drawer
+#
+# `esc` cannot appear in a sequence — it is timing-ambiguous in a terminal.
+# An entry that will not parse is reported on the health board (`:events`),
+# never silently ignored.
+"
+    .to_string()
 }
 
 /// Parse the local keybindings file (a JSON array of `{mode, keys, action}`).
@@ -196,7 +212,33 @@ pub fn load_bindings(text: &str) -> Vec<Binding> {
 /// runs, so an `eprintln!` lands under the alternate buffer where nobody will
 /// ever see it. The problems go to the health board instead.
 pub fn load_bindings_reporting(text: &str) -> (Vec<Binding>, Vec<String>) {
-    let entries: Vec<BindingEntry> = match serde_json::from_str(text) {
+    load_entries(text, false)
+}
+
+/// The same for a file whose format is known — TOML for `keybindings.toml`, the
+/// bare JSON array for the `keybindings.toml` an existing install may have.
+pub fn load_bindings_from(text: &str, toml: bool) -> (Vec<Binding>, Vec<String>) {
+    load_entries(text, toml)
+}
+
+/// TOML wraps the list in a table (`[[bindings]]`) because TOML has no
+/// top-level array; the JSON form was a bare array. Both reach the same
+/// `BindingEntry` list, so everything below this line is shared.
+#[derive(serde::Deserialize)]
+struct BindingsFile {
+    #[serde(default)]
+    bindings: Vec<BindingEntry>,
+}
+
+fn load_entries(text: &str, toml_format: bool) -> (Vec<Binding>, Vec<String>) {
+    let parsed: Result<Vec<BindingEntry>, String> = if toml_format {
+        toml::from_str::<BindingsFile>(text)
+            .map(|f| f.bindings)
+            .map_err(|e| e.to_string())
+    } else {
+        serde_json::from_str(text).map_err(|e| e.to_string())
+    };
+    let entries: Vec<BindingEntry> = match parsed {
         Ok(e) => e,
         Err(e) => {
             // The whole file is unusable — say so once, rather than reporting

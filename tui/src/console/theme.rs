@@ -8,7 +8,7 @@
 //! difference between "designed" and "programmer art".
 //!
 //! Colors are truecolor RGB (every modern terminal emulator renders them);
-//! the palette DEFAULTS live here, and the operator's `console/theme.json`
+//! the palette DEFAULTS live here, and the operator's `console/theme.toml`
 //! overrides any of them — see [`load`]. Components still never name a raw
 //! color: they ask the theme for a token, and the token is what is themable.
 
@@ -38,7 +38,7 @@ pub struct Theme {
     /// Which edges are drawn. Fewer edges is the only real way to thin a frame
     /// — a terminal cell cannot hold half a line, so `Plain` is already the
     /// lightest STROKE available and weight only comes off by removing lines.
-    /// `borders: "bottom"` in `theme.json` leaves one rule under each pane;
+    /// `borders: "bottom"` in `theme.toml` leaves one rule under each pane;
     /// `"none"` removes the frame entirely and the focus tint falls to the
     /// title.
     pub borders: Borders,
@@ -142,9 +142,9 @@ impl Theme {
 
 // --- the operator's theme file ----------------------------------------------
 
-/// `console/theme.json`, every field optional.
+/// `console/theme.toml`, every field optional.
 ///
-/// Same contract as `settings.json`: read if present, defaults for anything
+/// Same contract as `settings.toml`: read if present, defaults for anything
 /// absent, and a malformed file warns rather than refusing to start. Absent
 /// fields are not "unset" — they are the built-in value, so an operator can
 /// re-tint one token without restating the palette.
@@ -185,23 +185,51 @@ struct ThemeFile {
 /// as a comment-free JSON object of one commented example instead — an operator
 /// sets what they want to change and nothing else.
 pub fn default_file() -> String {
-    // The one key worth pre-writing is the one people look for first, set to the
-    // value it already has, so the file demonstrates its own shape.
-    "{\n  \"border_type\": \"plain\"\n}\n".to_string()
+    // TOML, so the file can finally explain itself. This function used to carry
+    // a comment IN THE SOURCE apologising that JSON could not hold one — which
+    // was the argument for the migration, written down in the place it hurt.
+    //
+    // Still mostly EMPTY on purpose: every key is optional and absent means the
+    // built-in value, so a template that spelled the palette out would freeze
+    // today's colours into the operator's file and a later change to the
+    // built-in theme would never reach anyone who had started the console once.
+    // The keys are documented here and left commented out.
+    "# Console palette and frame. Every key is optional; anything absent uses the
+# built-in value, so uncomment only what you want to change.
+
+# How a pane's frame is drawn: plain | rounded | thick | double | none.
+border_type = \"plain\"
+
+# Which edges: \"all\", \"none\", or a list like \"top,bottom\". Naming fewer
+# edges is the only real way to thin a frame — a terminal cell cannot hold
+# half a line.
+# borders = \"all\"
+
+# Draw a pane's frame only when it is FOCUSED. false frames every pane.
+# border_focus_only = true
+
+# How much of the screen the which-key drawer may take, as a percentage.
+# drawer_pct = 25
+
+# Colours, as #rrggbb or a named terminal colour.
+# accent = \"#56aaff\"
+# bg     = \"#090e18\"
+# danger = \"#eb5a5a\"
+"
+    .to_string()
 }
 
 /// The theme file's path under a config directory.
 pub fn path(config_dir: &Path) -> std::path::PathBuf {
-    config_dir.join("console").join("theme.json")
+    config_dir.join("console").join("theme.toml")
 }
 
 /// Load the theme, falling back to the built-in palette for anything not set.
 pub fn load(config_dir: &Path) -> Theme {
-    let p = path(config_dir);
-    let Ok(text) = std::fs::read_to_string(&p) else {
+    let Some((p, text)) = super::config::read(config_dir, "theme") else {
         return Theme::dark();
     };
-    match serde_json::from_str::<ThemeFile>(&text) {
+    match text.parse::<ThemeFile>() {
         Ok(file) => file.apply(Theme::dark()),
         Err(e) => {
             eprintln!("⚠ {}: {e} — console theme defaults used", p.display());
@@ -385,7 +413,7 @@ mod tests {
     #[test]
     fn a_partial_file_overrides_only_what_it_names() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write(dir.path(), r##"{"accent": "#ff8800"}"##);
+        write(dir.path(), "accent = \"#ff8800\"\n");
         let t = load(dir.path());
         assert_eq!(t.accent, Color::Rgb(0xff, 0x88, 0x00), "the named token");
         assert_eq!(t.bg, Theme::dark().bg, "everything else is the default");
@@ -401,15 +429,15 @@ mod tests {
             ("double", BorderType::Double),
             ("plain", BorderType::Plain),
         ] {
-            write(dir.path(), &format!(r#"{{"border_type": "{spec}"}}"#));
+            write(dir.path(), &format!("border_type = \"{spec}\"\n"));
             assert_eq!(load(dir.path()).border_type, want, "{spec}");
             assert_eq!(load(dir.path()).borders, Borders::ALL, "{spec} keeps edges");
         }
         // Both spellings of "no frame at all" work, because both are the
         // obvious thing to try.
-        write(dir.path(), r#"{"borders": "none"}"#);
+        write(dir.path(), "borders = \"none\"\n");
         assert_eq!(load(dir.path()).borders, Borders::NONE);
-        write(dir.path(), r#"{"border_type": "none"}"#);
+        write(dir.path(), "border_type = \"none\"\n");
         assert_eq!(load(dir.path()).borders, Borders::NONE);
     }
 
@@ -419,12 +447,12 @@ mod tests {
     fn the_frame_is_focus_only_unless_the_file_says_otherwise() {
         assert!(Theme::dark().border_focus_only, "the default");
         let dir = tempfile::tempdir().expect("tempdir");
-        write(dir.path(), r#"{"border_focus_only": false}"#);
+        write(dir.path(), "border_focus_only = false\n");
         assert!(!load(dir.path()).border_focus_only);
-        write(dir.path(), r#"{"border_focus_only": true}"#);
+        write(dir.path(), "border_focus_only = true\n");
         assert!(load(dir.path()).border_focus_only);
         // Unset is the built-in value, not "off".
-        write(dir.path(), r##"{"accent": "#ff8800"}"##);
+        write(dir.path(), "accent = \"#ff8800\"\n");
         assert!(load(dir.path()).border_focus_only);
     }
 
@@ -449,7 +477,7 @@ mod tests {
         assert_eq!(parse_borders("top,sideways"), None);
 
         let dir = tempfile::tempdir().expect("tempdir");
-        write(dir.path(), r#"{"borders": "bottom"}"#);
+        write(dir.path(), "borders = \"bottom\"\n");
         assert_eq!(load(dir.path()).borders, Borders::BOTTOM);
     }
 
@@ -479,17 +507,20 @@ mod tests {
     #[test]
     fn bad_input_degrades_to_defaults_rather_than_failing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write(dir.path(), r##"{"accent": "chartreuse", "ok": "#00ff00"}"##);
+        write(
+            dir.path(),
+            "accent = \"chartreuse\"\nok = \"#00ff00\"\n",
+        );
         let t = load(dir.path());
         assert_eq!(t.accent, Theme::dark().accent, "the bad token fell back");
         assert_eq!(t.ok, Color::Rgb(0, 0xff, 0), "the good one still applied");
 
-        write(dir.path(), "{ not json");
+        write(dir.path(), "accent = = nonsense");
         assert_eq!(load(dir.path()).accent, Theme::dark().accent);
 
         // An unknown key is refused loudly (deny_unknown_fields) rather than
         // silently ignored — a typo'd key would otherwise look like it worked.
-        write(dir.path(), r##"{"acent": "#ff0000"}"##);
+        write(dir.path(), "acent = \"#ff0000\"\n");
         assert_eq!(load(dir.path()).accent, Theme::dark().accent);
     }
 }

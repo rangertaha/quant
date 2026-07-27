@@ -7,10 +7,10 @@
 //!
 //! | File | Holds | Written by |
 //! |---|---|---|
-//! | `settings.json` | console behaviour | [`super::settings`] |
-//! | `theme.json` | colours and the frame | [`super::theme`] |
-//! | `sources.json` | the data sources a grid can read | [`super::sources`] |
-//! | `keybindings.json` | key → action overlay | [`super::trie`] |
+//! | `settings.toml` | console behaviour | [`super::settings`] |
+//! | `theme.toml` | colours and the frame | [`super::theme`] |
+//! | `sources.toml` | the data sources a grid can read | [`super::sources`] |
+//! | `keybindings.toml` | key → action overlay | [`super::trie`] |
 //!
 //! **They are SEEDED on first run.** A console whose defaults live only in the
 //! binary offers nothing to open: the operator's first move is to invent a file
@@ -24,6 +24,63 @@
 //! is missing" is four places for the rule to drift.
 
 use std::path::{Path, PathBuf};
+
+/// Read a console config file, preferring TOML and accepting the JSON an
+/// existing install already has.
+///
+/// **The files are TOML** because they are HAND-EDITED and JSON cannot carry a
+/// comment. Nobody ever chose JSON — `serde_json` was already a dependency for
+/// the wire format, so config cost nothing — and the tell was that
+/// `theme::default_file` carried a comment IN THE SOURCE apologising that it
+/// could not put one in the file. Being able to explain a setting where the
+/// operator will actually read it is the point.
+///
+/// TOML rather than something else: already a dependency, already what the
+/// ENGINE's config uses, and already familiar from Cargo. Its weak spot is deep
+/// nesting and all four of these files are shallow, so it never bites.
+///
+/// No flag day. An operator with a working `settings.toml` keeps it working:
+/// `.toml` wins if present, `.json` is read if not, and nothing here ever
+/// rewrites either. Only `.toml` is ever SEEDED, so new installs get the format
+/// that can explain itself and old ones are left alone.
+pub fn read(config_dir: &Path, stem: &str) -> Option<(PathBuf, Text)> {
+    let dir = config_dir.join("console");
+    let toml = dir.join(format!("{stem}.toml"));
+    if let Ok(text) = std::fs::read_to_string(&toml) {
+        return Some((toml, Text::Toml(text)));
+    }
+    let json = dir.join(format!("{stem}.json"));
+    let text = std::fs::read_to_string(&json).ok()?;
+    Some((json, Text::Json(text)))
+}
+
+/// A config file's contents, tagged with how to parse it.
+///
+/// Tagged by the EXTENSION it was found under rather than sniffed from the
+/// content: a file named `.toml` that happens to parse as JSON is still a
+/// mistake worth reporting, and guessing would make the error message depend on
+/// the typo rather than on the name.
+pub enum Text {
+    Toml(String),
+    Json(String),
+}
+
+impl Text {
+    /// Deserialize into `T`, reporting which parser refused it.
+    pub fn parse<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
+        match self {
+            Text::Toml(t) => toml::from_str(t).map_err(|e| e.to_string()),
+            Text::Json(t) => serde_json::from_str(t).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// The raw text, for a caller that parses it itself.
+    pub fn raw(&self) -> &str {
+        match self {
+            Text::Toml(t) | Text::Json(t) => t,
+        }
+    }
+}
 
 /// One config file: where it goes, and the text to write when it is absent.
 pub struct File {
@@ -53,6 +110,16 @@ pub fn all(config_dir: &Path) -> Vec<File> {
     ]
 }
 
+/// Whether this file — or its JSON predecessor — is already there.
+///
+/// Seeding checks BOTH spellings. An operator upgrading with a working
+/// `settings.toml` must not find a `settings.toml` appear beside it and quietly
+/// take precedence: they would edit the file they know and watch nothing
+/// happen, which is the worst outcome available from a format migration.
+fn already_configured(path: &Path) -> bool {
+    path.exists() || path.with_extension("json").exists()
+}
+
 /// Write every config file that is missing. Returns the ones created.
 ///
 /// Best effort in every direction: a read-only or unreachable config directory
@@ -61,7 +128,7 @@ pub fn all(config_dir: &Path) -> Vec<File> {
 pub fn ensure(config_dir: &Path) -> Vec<PathBuf> {
     let mut made = Vec::new();
     for f in all(config_dir) {
-        if f.path.exists() {
+        if already_configured(&f.path) {
             continue;
         }
         let Some(dir) = f.path.parent() else { continue };
@@ -128,15 +195,61 @@ mod tests {
         );
     }
 
-    /// Every seeded file is valid JSON — an operator opening one should find a
-    /// starting point, not a parse error to fix first.
+    /// Every seeded file parses — an operator opening one should find a starting
+    /// point, not a parse error to fix first.
     #[test]
-    fn every_default_is_valid_json() {
+    fn every_default_is_valid_toml() {
         let dir = tempfile::tempdir().expect("tempdir");
         for f in all(dir.path()) {
-            serde_json::from_str::<serde_json::Value>(&f.default)
-                .unwrap_or_else(|e| panic!("{} is not JSON: {e}", f.path.display()));
+            assert_eq!(
+                f.path.extension().and_then(|e| e.to_str()),
+                Some("toml"),
+                "{} is seeded as TOML",
+                f.path.display()
+            );
+            toml::from_str::<toml::Value>(&f.default)
+                .unwrap_or_else(|e| panic!("{} is not TOML: {e}", f.path.display()));
         }
+    }
+
+    /// The point of the move: these files are HAND-EDITED, and the format was
+    /// chosen so they can explain themselves where the operator will read it.
+    /// A seeded file with no comment in it is a missed opportunity, not a
+    /// stylistic preference — `theme::default_file` used to carry a comment in
+    /// the SOURCE apologising that JSON could not hold one.
+    #[test]
+    fn every_seeded_file_explains_itself() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for f in all(dir.path()) {
+            assert!(
+                f.default.lines().any(|l| l.trim_start().starts_with('#')),
+                "{} carries no comment — the reason for TOML",
+                f.path.display()
+            );
+        }
+    }
+
+    /// An existing install is not broken by the move. `.toml` wins, `.json` is
+    /// still read, and seeding leaves an operator's `.json` alone rather than
+    /// dropping a `.toml` beside it that would silently take precedence — they
+    /// would edit the file they know and watch nothing happen.
+    #[test]
+    fn a_json_install_keeps_working_and_is_not_shadowed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let json = super::super::settings::path(dir.path()).with_extension("json");
+        std::fs::create_dir_all(json.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&json, r#"{ "slide_ms": 42 }"#).expect("write");
+
+        let made = ensure(dir.path());
+        assert!(
+            !made.iter().any(|p| p.file_stem() == json.file_stem()),
+            "no settings.toml was dropped beside the operator's settings.json"
+        );
+        assert_eq!(
+            super::super::settings::load(dir.path()).slide_ms,
+            42,
+            "and their file is still the one being read"
+        );
     }
 
     /// A config directory that cannot be written is not fatal.

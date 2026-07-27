@@ -1,6 +1,6 @@
-//! Console **behaviour settings** — the operator's `console/settings.json`.
+//! Console **behaviour settings** — the operator's `console/settings.toml`.
 //!
-//! Sits beside `console/keybindings.json` and follows the same rules: read if
+//! Sits beside `console/keybindings.toml` and follows the same rules: read if
 //! present, defaults if not. A missing or malformed file is not an error — a
 //! console that refused to start because a preferences file had a typo would be
 //! a worse console. The file itself is written on first run by
@@ -51,14 +51,28 @@ impl Default for Settings {
 /// has to keep agreeing with.
 pub fn default_file() -> String {
     let d = Settings::default();
-    // The deprecated key is NOT written into a fresh file — it is accepted for
-    // the files that already have it, not offered to new ones.
-    format!("{{\n  \"slide_ms\": {}\n}}\n", d.slide_ms)
+    // TOML, and the comments are the whole reason. A setting an operator cannot
+    // find the meaning of is a setting they will not touch — and the meaning
+    // belongs next to the value, not in documentation they would have to know
+    // exists.
+    //
+    // The deprecated key is NOT written into a fresh file: it is accepted for
+    // files that already have it, never offered to new ones.
+    format!(
+        "# Console behaviour. Every key is optional; anything absent uses the\n\
+         # built-in default, so an empty file is a valid file.\n\
+         \n\
+         # How long a sliding panel takes to open, in milliseconds.\n\
+         # 0 disables the animation — for a test, a screen reader, a slow\n\
+         # terminal, or simply not wanting motion.\n\
+         slide_ms = {}\n",
+        d.slide_ms
+    )
 }
 
 /// The settings file's path under a config directory.
 pub fn path(config_dir: &Path) -> std::path::PathBuf {
-    config_dir.join("console").join("settings.json")
+    config_dir.join("console").join("settings.toml")
 }
 
 /// Load the settings, falling back to defaults for anything not set.
@@ -67,13 +81,14 @@ pub fn path(config_dir: &Path) -> std::path::PathBuf {
 /// the console must still start. Silence would be worse — an operator whose
 /// settings are being ignored deserves to know why.
 pub fn load(config_dir: &Path) -> Settings {
-    let p = path(config_dir);
-    let Ok(text) = std::fs::read_to_string(&p) else {
+    // TOML if there is one, else the JSON an existing install already has —
+    // see [`super::config::read`].
+    let Some((p, text)) = super::config::read(config_dir, "settings") else {
         return Settings::default();
     };
-    match serde_json::from_str::<Settings>(&text) {
+    match text.parse::<Settings>() {
         Ok(s) => {
-            if text.contains("keys_height_pct") {
+            if text.raw().contains("keys_height_pct") {
                 eprintln!(
                     "⚠ {}: keys_height_pct no longer does anything — the find \
                      palette is a centred float now. The bottom drawer's share \
@@ -110,7 +125,7 @@ mod tests {
     #[test]
     fn a_setting_overrides_its_default_and_the_rest_stand() {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), r#"{ "slide_ms": 0 }"#);
+        write(dir.path(), "slide_ms = 0\n");
         let s = load(dir.path());
         assert_eq!(s.slide_ms, 0, "animation configured off");
         assert_eq!(
@@ -118,8 +133,24 @@ mod tests {
             Settings::default().keys_height_pct,
             "an unset field keeps its default"
         );
-        write(dir.path(), "{}");
+        write(dir.path(), "");
         assert_eq!(load(dir.path()), Settings::default(), "empty = defaults");
+    }
+
+    /// An existing install keeps working. The files moved to TOML because they
+    /// are hand-edited and JSON cannot carry a comment, but an operator with a
+    /// working `settings.toml` must not have it silently ignored.
+    #[test]
+    fn a_json_file_from_before_the_move_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = path(dir.path()).with_extension("json");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, r#"{ "slide_ms": 7 }"#).unwrap();
+        assert_eq!(load(dir.path()).slide_ms, 7, "the old file still counts");
+
+        // And TOML wins when both exist, so a migration is a rename away.
+        write(dir.path(), "slide_ms = 9\n");
+        assert_eq!(load(dir.path()).slide_ms, 9);
     }
 
     /// A typo must not stop the console starting — and must not pass silently
@@ -127,10 +158,10 @@ mod tests {
     #[test]
     fn a_malformed_file_falls_back_to_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "{ not json");
+        write(dir.path(), "slide_ms = = 3");
         assert_eq!(load(dir.path()), Settings::default());
         // An unknown key is a typo, not a feature — refused, defaults used.
-        write(dir.path(), r#"{ "slyde_ms": 10 }"#);
+        write(dir.path(), "slyde_ms = 10\n");
         assert_eq!(load(dir.path()), Settings::default());
     }
 }
