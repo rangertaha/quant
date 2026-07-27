@@ -675,7 +675,9 @@ pub(crate) fn tab_name(t: &Tile, idx: usize) -> String {
     match t {
         Tile::Split { name: Some(n), .. } | Tile::Leaf { name: Some(n), .. } => n.clone(),
         Tile::Leaf { widget, .. } => widget.kind.clone(),
-        Tile::Split { .. } => format!("tab {}", idx + 1),
+        // An unnamed workspace is just its number, which `tab_label` already
+        // puts in front — so it says nothing twice.
+        Tile::Split { .. } => String::new(),
     }
 }
 
@@ -683,7 +685,15 @@ pub(crate) fn tab_name(t: &Tile, idx: usize) -> String {
 /// The width measurement (tiling::render_leaf hit-testing) uses this same value,
 /// so the hitboxes stay aligned; `:tab <name>` still matches the raw name.
 pub(crate) fn tab_label(t: &Tile, idx: usize) -> String {
-    tab_name(t, idx).to_uppercase()
+    // The NUMBER leads, because the number is how a workspace is reached:
+    // `Alt+3` goes to workspace 3, and a strip that showed only names made the
+    // operator count along it to work out which digit to press. i3 numbers its
+    // workspaces on the bar for exactly this reason.
+    //
+    // One definition, and the click map measures with it — see
+    // `tab_hit_boxes` — so the number cannot widen the label without the hit
+    // box widening too.
+    format!("{} {}", idx + 1, tab_name(t, idx).to_uppercase())
 }
 
 #[cfg(test)]

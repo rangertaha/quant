@@ -714,15 +714,15 @@ fn default_bindings() -> Vec<Binding> {
         // COUNTS when bare, which is why these are modified — `resolve` only
         // treats a digit as a count when no modifier is held, so the two
         // meanings cannot collide.
-        b("normal", "alt-1", "tab 1", "workspace 1"),
-        b("normal", "alt-2", "tab 2", "workspace 2"),
-        b("normal", "alt-3", "tab 3", "workspace 3"),
-        b("normal", "alt-4", "tab 4", "workspace 4"),
-        b("normal", "alt-5", "tab 5", "workspace 5"),
-        b("normal", "alt-6", "tab 6", "workspace 6"),
-        b("normal", "alt-7", "tab 7", "workspace 7"),
-        b("normal", "alt-8", "tab 8", "workspace 8"),
-        b("normal", "alt-9", "tab 9", "workspace 9"),
+        b("normal", "alt-1", "workspace 1", "workspace 1"),
+        b("normal", "alt-2", "workspace 2", "workspace 2"),
+        b("normal", "alt-3", "workspace 3", "workspace 3"),
+        b("normal", "alt-4", "workspace 4", "workspace 4"),
+        b("normal", "alt-5", "workspace 5", "workspace 5"),
+        b("normal", "alt-6", "workspace 6", "workspace 6"),
+        b("normal", "alt-7", "workspace 7", "workspace 7"),
+        b("normal", "alt-8", "workspace 8", "workspace 8"),
+        b("normal", "alt-9", "workspace 9", "workspace 9"),
         // `$mod+d` is where i3 users reach for a launcher (dmenu/rofi), and
         // finding a pane is the same gesture. `ctrl-r` stays as well: it is the
         // reverse-search reflex and costs nothing to keep.
@@ -906,7 +906,7 @@ mod tests {
                 Chord { code: KeyCode::Char('3'), ctrl: false, alt: true }
             ),
             Resolve::Action {
-                name: "tab 3".into(),
+                name: "workspace 3".into(),
                 count: None
             }
         );

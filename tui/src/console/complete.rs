@@ -231,7 +231,7 @@ fn argument_pool(verb: &str, rest: &[&str], src: &Sources) -> Vec<(String, Kind)
     let list = |v: &[String], k: Kind| v.iter().map(|s| (s.clone(), k)).collect();
     match (name, rest) {
         ("new", []) => list(&src.types, Kind::Type),
-        ("tab", []) => list(&src.tabs, Kind::Tab),
+        ("workspace", []) => list(&src.tabs, Kind::Tab),
         // `:rename` offers what it can rename, then the CURRENT name — so the
         // command form costs a Tab press instead of retyping a name you can see
         // on screen. That is the whole objection to renaming by command, and it

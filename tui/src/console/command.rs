@@ -71,10 +71,14 @@ pub const ALL: &[Command] = &[
         help: "close the focused pane",
     },
     Command {
-        name: "tab",
-        aliases: &[],
-        args: "<n|name>",
-        help: "focus a root tab",
+        name: "workspace",
+        // `tab` is what this used to be called and what an operator with the
+        // old name in their fingers will type; `ws` is the short form. Both
+        // resolve here, so the console has ONE concept under three spellings
+        // rather than two concepts that drift.
+        aliases: &["tab", "ws"],
+        args: "<1-9|name>",
+        help: "go to a workspace, creating the next one if it is not there",
     },
     Command {
         name: "rename",

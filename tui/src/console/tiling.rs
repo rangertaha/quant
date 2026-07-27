@@ -233,6 +233,14 @@ const GRIP_W: u16 = 2;
 /// The labels' first letters are their mnemonics — `N`, `T`, `W`, `C` — which
 /// is why they are distinct words rather than the section headings they
 /// replaced.
+/// How many WORKSPACES there can be — the top-level containers, reached by
+/// number.
+///
+/// Nine, because they are addressed by a single digit and `Alt+1`..`Alt+9` is
+/// the whole namespace. i3 allows more and reaches the rest by command; here
+/// the number IS the address, so the ceiling is what one keystroke can name.
+pub(crate) const MAX_WORKSPACES: usize = 9;
+
 pub(crate) const HELP_TABS: [&str; 4] = ["NAV", "TABS", "WIDGETS", "COMMANDS"];
 
 /// One floating pane: the tile that left the tree, and where it sits.
@@ -2916,7 +2924,7 @@ impl App {
                 self.quit = true;
             }
             "close" => drop(self.tree.close_focused()),
-            "tab" => self.cmd_tab(rest),
+            "workspace" => self.cmd_tab(rest),
             "rename" => self.cmd_rename(rest, c),
             "sources" => self.cmd_sources(rest),
             "new" => match rest.first() {
@@ -3076,6 +3084,54 @@ impl App {
         f.place.clamp();
         self.dirty = true;
         true
+    }
+
+    /// Go to workspace `n` (1-based), creating it if it is not there yet.
+    ///
+    /// Created ON DEMAND, the way i3 does: switching to a workspace that does
+    /// not exist is how you make one. Refusing would mean adding a container
+    /// first and then finding it — two steps for the thing the number was
+    /// supposed to name.
+    ///
+    /// Only the NEXT one can be created, so the numbers stay dense. Jumping to
+    /// 7 from 2 would otherwise conjure four empty workspaces the operator did
+    /// not ask for and now has to close.
+    fn goto_workspace(&mut self, n: usize) {
+        let Tile::Split { children, .. } = &self.tree else {
+            self.status = ("no workspaces here".into(), Severity::Warn);
+            return;
+        };
+        let have = children.len();
+        if n <= have {
+            if let Tile::Split { focused, .. } = &mut self.tree {
+                *focused = n - 1;
+            }
+            self.status = (format!("workspace {n}"), Severity::Info);
+            return;
+        }
+        if n == have + 1 && n <= MAX_WORKSPACES {
+            // A fresh workspace holds one empty pane rather than nothing: an
+            // empty SPLIT draws the splash, which reads as "the console has no
+            // layout" rather than "this workspace is new".
+            if let Tile::Split {
+                children,
+                weights,
+                focused,
+                ..
+            } = &mut self.tree
+            {
+                children.push(Tile::split(SplitLayout::Cols, vec![Tile::leaf("empty")]));
+                *weights = vec![super::tile::PPT / children.len() as u16; children.len()];
+                *focused = children.len() - 1;
+            }
+            self.tree.normalize();
+            self.status = (format!("workspace {n} — new"), Severity::Ok);
+            return;
+        }
+        self.status = (
+            format!("workspace {n} does not exist — {} is next", have + 1),
+            Severity::Warn,
+        );
     }
 
     /// Focus a pane of `kind`, adding one if there is none.
@@ -3380,7 +3436,7 @@ impl App {
     /// `:tab <n|name>` — focus a root tab by 1-based index or by leaf name.
     fn cmd_tab(&mut self, rest: &[&str]) {
         if rest.is_empty() {
-            self.status = ("usage: tab <n|name>".into(), Severity::Warn);
+            self.status = ("usage: workspace <1-9|name>".into(), Severity::Warn);
             return;
         }
         // The WHOLE remainder is the name: `:rename` accepts a name with spaces,
@@ -3388,10 +3444,24 @@ impl App {
         // token, and parses as one.
         let arg = rest.join(" ");
         let arg = arg.as_str();
-        let target = if let Tile::Split { children, .. } = &self.tree {
-            if let Ok(n) = arg.parse::<usize>() {
-                (n >= 1 && n <= children.len()).then_some(n - 1)
+        // A workspace named by NUMBER that does not exist yet is CREATED, the
+        // way i3 creates one when you switch to it. A console that refused
+        // would make the operator add a container first and then find it, which
+        // is two steps for the thing the number was supposed to name.
+        if let Ok(n) = arg.parse::<usize>() {
+            if (1..=MAX_WORKSPACES).contains(&n) {
+                self.goto_workspace(n);
             } else {
+                self.status = (
+                    format!("workspaces are 1-{MAX_WORKSPACES}"),
+                    Severity::Warn,
+                );
+            }
+            self.dirty = true;
+            return;
+        }
+        let target = if let Tile::Split { children, .. } = &self.tree {
+            {
                 // Match a named leaf OR a named split — the default layout's
                 // tabs are named splits (monitor/activity), and the tab strip
                 // shows those names, so `:tab <name>` must resolve them too.
@@ -9926,6 +9996,123 @@ mod tests {
         let up = frame(&mut app, 60, 14);
         assert!(up.contains("plug00"), "back at the top: {up}");
         assert_eq!(app.pane_scroll.get(&id).copied().unwrap_or(0), 0);
+    }
+
+    /// The help page is a TABLE you can act from: a highlighted row, and Enter
+    /// puts its command on the `:` line — so a key you just found can be run
+    /// without memorising it first.
+    #[test]
+    fn enter_on_a_help_row_loads_its_command() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.handle_key(key(KeyCode::F(1), false));
+        app.handle_key(key(KeyCode::Char('C'), false)); // COMMANDS
+
+        let (_, rows) = app.help_rows();
+        let want = rows[1].command.clone().expect("a command");
+        app.handle_key(key(KeyCode::Down, false));
+        app.handle_key(key(KeyCode::Enter, false));
+
+        assert!(!app.help, "the page steps aside");
+        assert_eq!(
+            app.cmdline.as_deref(),
+            Some(&*format!("{want} ")),
+            "the command is ON the line, with a space for its arguments"
+        );
+        // It is NOT run. A help page that executed on Enter would be a very
+        // surprising help page — the operator sees what they are about to do.
+        assert!(!app.quit, "nothing was executed");
+
+        // A row that is a KEY rather than a command says so instead of
+        // pretending — the WIDGETS tab is grid keys, which `:` cannot run.
+        app.handle_key(key(KeyCode::Esc, false));
+        app.handle_key(key(KeyCode::F(1), false));
+        app.handle_key(key(KeyCode::Char('W'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.help, "the page stays put");
+        assert!(
+            app.status.0.contains("not a command"),
+            "it says why: {}",
+            app.status.0
+        );
+    }
+
+    /// The rail is the config editor's, not a second one — same element, same
+    /// mnemonics, same look.
+    #[test]
+    fn the_help_rail_names_every_layer_and_its_mnemonic() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.handle_key(key(KeyCode::F(1), false));
+        let f = frame(&mut app, 110, 30);
+        for tab in HELP_TABS {
+            assert!(f.contains(tab), "the rail lists {tab}: {f}");
+        }
+        // Every mnemonic is distinct, or one letter would select two tabs.
+        let mut seen = Vec::new();
+        for t in HELP_TABS {
+            let c = t.chars().next().expect("a label");
+            assert!(!seen.contains(&c), "{c} is the mnemonic for two tabs");
+            seen.push(c);
+            assert_eq!(
+                super::super::ui::rail_mnemonic(&HELP_TABS, c),
+                HELP_TABS.iter().position(|x| *x == t)
+            );
+        }
+        // `←`/`→` walk it, wrapping both ways.
+        assert_eq!(app.help_tab, 0);
+        app.handle_key(key(KeyCode::Left, false));
+        assert_eq!(app.help_tab, HELP_TABS.len() - 1, "wraps backwards");
+        app.handle_key(key(KeyCode::Right, false));
+        assert_eq!(app.help_tab, 0, "and forwards");
+    }
+
+    /// Workspaces are the top-level containers, reached by NUMBER — and the
+    /// number is on the strip, because a strip of names makes the operator
+    /// count along it to work out which digit to press.
+    #[test]
+    fn workspaces_are_numbered_and_reached_by_their_number() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let f = frame(&mut app, 100, 20);
+        assert!(f.contains("1 MONITOR"), "the number leads the label: {f}");
+
+        // `Alt+N` goes there. A workspace that does not exist yet is CREATED,
+        // the way i3 makes one when you switch to it.
+        app.handle_key(alt(KeyCode::Char('2')));
+        let two = frame(&mut app, 100, 20);
+        assert!(two.contains("2 "), "workspace 2 exists now: {two}");
+        assert!(app.status.0.contains("new"), "and says so: {}", app.status.0);
+
+        let count = |app: &App| match &app.tree {
+            Tile::Split { children, .. } => children.len(),
+            _ => 0,
+        };
+        let before = count(&app);
+        app.handle_key(alt(KeyCode::Char('1')));
+        assert_eq!(app.status.0, "workspace 1");
+        app.handle_key(alt(KeyCode::Char('2')));
+        assert_eq!(before, count(&app), "revisiting does not create another");
+
+        // Only the NEXT one can be created: jumping to 7 from 2 would conjure
+        // four empty workspaces nobody asked for and now has to close.
+        app.handle_key(alt(KeyCode::Char('7')));
+        assert!(
+            app.status.0.contains("does not exist"),
+            "it says what IS next: {}",
+            app.status.0
+        );
+        assert!(app.status.0.contains('3'), "{}", app.status.0);
+
+        // `:workspace` reaches the same code, under every spelling.
+        for cmd in ["workspace 1", "ws 1", "tab 1"] {
+            app.run_command(cmd);
+            assert_eq!(app.status.0, "workspace 1", "`:{cmd}`");
+        }
+        // Out of range is refused rather than clamped — a silent clamp would
+        // send `:ws 0` somewhere the operator did not ask for.
+        app.run_command("workspace 0");
+        assert!(app.status.0.contains("1-9"), "{}", app.status.0);
     }
 
     #[test]
