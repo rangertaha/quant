@@ -960,6 +960,127 @@ mod tests {
         assert_eq!(rows[1].cells[3].tone, Tone::Danger);
     }
 
+    /// `d` while the grid is capturing text NEVER reaches the record delete.
+    ///
+    /// This is the unconfirmed-server-delete path: the widget used to test its
+    /// CRUD keys before asking whether the grid owned the key, so `d d` typed
+    /// into a filter prompt deleted an entity from the server with no confirm
+    /// and no way to take it back. A data-loss path deserves a test that names
+    /// it, not a comment saying it was thought about.
+    #[test]
+    fn a_crud_key_typed_into_a_prompt_never_deletes() {
+        use crate::console::trie::Chord;
+        use crossterm::event::KeyCode;
+        let mut cfg = BTreeMap::new();
+        cfg.insert("type".into(), json!("trader"));
+        let mut w = RecordsWidget::new(&cfg);
+        w.on_area(40, 10);
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/entity/of/trader",
+            json!({"entities":[
+                {"id":"entity:a1","props":{"name":"Ada"}},
+                {"id":"entity:g1","props":{"name":"Grace"}}
+            ]}),
+        );
+        let ch = |c: char| Chord {
+            code: KeyCode::Char(c),
+            ctrl: false,
+            alt: false,
+        };
+
+        // Open the live search and type a word with every CRUD letter in it.
+        assert_eq!(w.on_key(ch('/'), &snap), KeyOutcome::Consumed);
+        assert!(
+            w.grid().is_some_and(|g| g.owns_keys()),
+            "the grid is capturing"
+        );
+        for c in "dined".chars() {
+            let out = w.on_key(ch(c), &snap);
+            assert!(
+                !matches!(&out, KeyOutcome::Effect(reqs)
+                    if reqs.iter().any(|r| matches!(r, Request::Delete { .. } | Request::New { .. } | Request::Edit { .. }))),
+                "{c:?} reached a CRUD action from inside a prompt: {out:?}"
+            );
+        }
+
+        // And the arming did not survive the prompt either: leaving it and
+        // pressing `d` once must still only ARM, never delete.
+        assert_eq!(
+            w.on_key(
+                Chord {
+                    code: KeyCode::Esc,
+                    ctrl: false,
+                    alt: false
+                },
+                &snap
+            ),
+            KeyOutcome::Consumed
+        );
+        assert_eq!(w.on_key(ch('d'), &snap), KeyOutcome::Consumed, "arms only");
+    }
+
+    /// A refresh between the two `d` presses must not delete a DIFFERENT
+    /// record than the one the operator saw armed.
+    ///
+    /// The cursor resolves by key but falls back to a CLAMPED INDEX when the
+    /// key is gone, so a row vanishing slides another one under the cursor.
+    /// Arming on the record's id rather than on a bare flag is what makes the
+    /// second `d` able to notice.
+    #[test]
+    fn a_refresh_between_the_two_d_presses_cannot_delete_the_wrong_record() {
+        use crate::console::trie::Chord;
+        use crossterm::event::KeyCode;
+        let mut cfg = BTreeMap::new();
+        cfg.insert("type".into(), json!("trader"));
+        let mut w = RecordsWidget::new(&cfg);
+        w.on_area(40, 10);
+        let ch = |c: char| Chord {
+            code: KeyCode::Char(c),
+            ctrl: false,
+            alt: false,
+        };
+
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/entity/of/trader",
+            json!({"entities":[
+                {"id":"entity:a1","props":{"name":"Ada"}},
+                {"id":"entity:g1","props":{"name":"Grace"}}
+            ]}),
+        );
+        // Arm on Grace.
+        assert_eq!(w.on_key(ch('j'), &snap), KeyOutcome::Consumed);
+        assert_eq!(w.on_key(ch('d'), &snap), KeyOutcome::Consumed);
+
+        // Grace is gone and Hopper has taken her place under the cursor.
+        let mut moved = Snapshot::default();
+        moved.insert(
+            "/entity/of/trader",
+            json!({"entities":[
+                {"id":"entity:a1","props":{"name":"Ada"}},
+                {"id":"entity:h1","props":{"name":"Hopper"}}
+            ]}),
+        );
+        let out = w.on_key(ch('d'), &moved);
+        assert_eq!(
+            out,
+            KeyOutcome::Consumed,
+            "the second d re-arms rather than deleting: {out:?}"
+        );
+
+        // And it re-armed on what is NOW selected, so a third press deletes the
+        // record the operator can actually see.
+        assert_eq!(
+            w.on_key(ch('d'), &moved),
+            KeyOutcome::Effect(vec![Request::Delete {
+                type_name: "trader".into(),
+                id: "entity:h1".into()
+            }]),
+            "the visible record, not the vanished one"
+        );
+    }
+
     #[test]
     fn records_widget_cursor_and_delete_arm() {
         use crate::console::trie::Chord;
