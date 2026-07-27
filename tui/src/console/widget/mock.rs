@@ -54,29 +54,6 @@ impl MockRow {
     }
 }
 
-/// A tiny deterministic PRNG (LCG), vendored for the same reason the signal
-/// generator vendors one: a fixed, documented recurrence is reproducible, where
-/// a dependency's stream can change between versions.
-struct Lcg(u64);
-
-impl Lcg {
-    fn new(seed: u64) -> Lcg {
-        Lcg(seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1))
-    }
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        self.0
-    }
-    /// A fraction in `[0, 1)` — taken from the HIGH bits, since an LCG's low
-    /// bits have short periods.
-    fn next_unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
 pub struct MockWidget {
     grid: Grid,
     rows: VecDeque<MockRow>,

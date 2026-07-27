@@ -22,6 +22,7 @@ use super::table::Table;
 
 use super::trie::Chord;
 
+mod bars;
 mod builtins;
 mod mock;
 pub(crate) use builtins::*;
@@ -491,6 +492,34 @@ pub(crate) fn sstr(v: &Value, k: &str) -> String {
 }
 
 /// A grid column shorthand.
+/// A tiny deterministic PRNG (LCG), vendored rather than depended on: a fixed,
+/// documented recurrence replays the same series forever, where a crate's
+/// stream can change between versions and take a test's expected numbers with
+/// it.
+///
+/// ONE copy, shared by every widget that generates its own data. The second
+/// generated-data widget is where a second copy would have appeared, and two
+/// LCGs seeded alike would drift apart the moment either was tuned.
+pub(crate) struct Lcg(u64);
+
+impl Lcg {
+    pub(crate) fn new(seed: u64) -> Lcg {
+        Lcg(seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1))
+    }
+    pub(crate) fn next_u64(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0
+    }
+    /// A fraction in `[0, 1)` — taken from the HIGH bits, since an LCG's low
+    /// bits have short periods.
+    pub(crate) fn next_unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
 pub(crate) fn gcol(key: &str, title: &str, align: Align) -> Column {
     Column {
         key: key.into(),
@@ -675,6 +704,8 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         // A self-streaming demo table — needs no server, so the console can be
         // driven and designed with nothing running.
         "mock" => Some(Box::new(MockWidget::new(config))),
+        // A crypto movers bar graph, on the same generated prices.
+        "bars" => Some(Box::new(bars::BarsWidget::new(config))),
         // A grid fed by a data source rather than a server route.
         "source" => Some(Box::new(SourceWidget::new(config))),
         // The supervisor's own status board.
@@ -689,7 +720,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
 pub fn catalog() -> &'static [&'static str] {
     &[
         "account", "bots", "brokers", "flow", "runs", "alerts", "notices", "detail", "plugins",
-        "source", "sources", "mock",
+        "source", "sources", "mock", "bars",
     ]
 }
 
@@ -966,11 +997,11 @@ mod tests {
         for kind in catalog() {
             let w = build(kind, &cfg).unwrap_or_else(|| panic!("catalog kind {kind} builds"));
             match *kind {
-                // LOCAL: notices/detail read console state, `mock` generates its
-                // own stream, and `sources` reports on services already running
-                // — asking for a source there would start one just by looking
-                // at the list.
-                "notices" | "detail" | "mock" | "sources" => {
+                // LOCAL: notices/detail read console state, `mock` and `bars`
+                // generate their own data, and `sources` reports on services
+                // already running — asking for a source there would start one
+                // just by looking at the list.
+                "notices" | "detail" | "mock" | "bars" | "sources" => {
                     assert!(w.data_needs().is_empty(), "{kind} is local, no route");
                 }
                 // CONFIGURED: a source-backed grid needs nothing until the
