@@ -2948,7 +2948,7 @@ impl App {
                 self.save_layout_now();
                 self.quit = true;
             }
-            "close" => drop(self.tree.close_focused()),
+            "close" => self.close_focused_pane(),
             "workspace" => self.cmd_tab(rest),
             "rename" => self.cmd_rename(rest, c),
             "sources" => self.cmd_sources(rest),
@@ -2999,6 +2999,56 @@ impl App {
             Some(f) => f.tile.focused_leaf(),
             None => self.tree.focused_leaf(),
         }
+    }
+
+    /// The root of the layer that has FOCUS — a float's subtree, or the tree.
+    ///
+    /// Every window verb goes through this. They addressed `self.tree`
+    /// directly, so with a float focused `alt-q` closed a tiled pane the
+    /// operator could not even see while the float they were looking at
+    /// survived, and resize/layout/focus keys silently rearranged the layer
+    /// behind the one in front of them. Only `move` had noticed, and it had
+    /// noticed four times — one guard per direction.
+    fn focused_layer_mut(&mut self) -> &mut Tile {
+        match self.float_focus {
+            Some(i) if i < self.floats.len() => &mut self.floats[i].tile,
+            _ => &mut self.tree,
+        }
+    }
+
+    /// Read side of [`focused_layer_mut`](Self::focused_layer_mut).
+    fn focused_layer(&self) -> &Tile {
+        match self.float_focus {
+            Some(i) if i < self.floats.len() => &self.floats[i].tile,
+            _ => &self.tree,
+        }
+    }
+
+    /// Close the focused pane, in whichever layer holds it.
+    ///
+    /// A float holding a single pane IS that pane, and `Tile::close_focused`
+    /// cannot remove a root — so closing the last pane of a float closes the
+    /// float. Anything else would leave an empty frame floating with no way to
+    /// get rid of it.
+    fn close_focused_pane(&mut self) {
+        let Some(i) = self.float_focus.filter(|&i| i < self.floats.len()) else {
+            let _ = self.tree.close_focused();
+            return;
+        };
+        // `close_focused` refuses at a root — and a float holding one pane IS
+        // a root leaf, which is the common case. So a refusal means "the float
+        // is the pane", not "nothing to close".
+        let closed_within = self.floats[i].tile.close_focused();
+        let emptied = self.floats[i].tile.focused_leaf().is_none();
+        if !closed_within || emptied {
+            self.floats.remove(i);
+            // Stay in the floating layer if there is any of it left — closing
+            // one of three floats should not throw the operator back down to
+            // the tiling layer.
+            self.float_focus = (!self.floats.is_empty()).then(|| self.floats.len() - 1);
+            self.status = ("float closed".into(), Severity::Info);
+        }
+        self.dirty = true;
     }
 
     /// The root of every layer: the tiling tree, then each float.
@@ -3984,9 +4034,15 @@ impl App {
             return;
         }
         // 2. A leaf: focus the pane; a content click also reaches the widget.
+        //
+        // From the END. `leaf_hits` is appended in draw order and draw order IS
+        // z-order, so the last hit containing the point is the topmost pane.
+        // Taken from the front, a click in a float's body focused the TILED pane
+        // behind it — the click went to a pane the operator could not see.
         let Some(hit) = self
             .leaf_hits
             .iter()
+            .rev()
             .copied()
             .find(|h| rect_contains(h.outer, col, row))
         else {
@@ -3995,7 +4051,15 @@ impl App {
         // Was this pane already focused? (focus_leaf returns true whenever it
         // *finds* the leaf, not only when focus changes — so compare explicitly.)
         let was_focused = self.focused_pane().map(Tile::id) == Some(hit.id);
-        if self.tree.focus_leaf(hit.id) {
+        // And focus it in ITS OWN layer. Only the tree was searched, so clicking
+        // a float left the keyboard on the tiling layer: the click moved the
+        // frame but the next keystroke went somewhere else.
+        let layer = self.floats.iter().position(|f| f.tile.has_leaf(hit.id));
+        if self.float_focus != layer {
+            self.float_focus = layer;
+            self.dirty = true;
+        }
+        if self.focused_layer_mut().focus_leaf(hit.id) {
             self.dirty = true;
         }
         if !was_focused {
@@ -4480,29 +4544,29 @@ impl App {
             "shrink-width" => drop(self.tree.resize_focused(Dir::Right, -step)),
             "grow-height" => drop(self.tree.resize_focused(Dir::Down, step)),
             "shrink-height" => drop(self.tree.resize_focused(Dir::Down, -step)),
-            "focus-left" => drop(self.tree.focus_dir(Dir::Left)),
-            "focus-right" => drop(self.tree.focus_dir(Dir::Right)),
-            "focus-up" => drop(self.tree.focus_dir(Dir::Up)),
-            "focus-down" => drop(self.tree.focus_dir(Dir::Down)),
+            "focus-left" => drop(self.focused_layer_mut().focus_dir(Dir::Left)),
+            "focus-right" => drop(self.focused_layer_mut().focus_dir(Dir::Right)),
+            "focus-up" => drop(self.focused_layer_mut().focus_dir(Dir::Up)),
+            "focus-down" => drop(self.focused_layer_mut().focus_dir(Dir::Down)),
             "move-left" if self.float_focus.is_some() => { let _ = self.move_float(-(n * 20), 0, 0, 0); }
             "move-right" if self.float_focus.is_some() => { let _ = self.move_float(n * 20, 0, 0, 0); }
             "move-up" if self.float_focus.is_some() => { let _ = self.move_float(0, -(n * 20), 0, 0); }
             "move-down" if self.float_focus.is_some() => { let _ = self.move_float(0, n * 20, 0, 0); }
-            "move-left" => drop(self.tree.move_focused(Dir::Left)),
-            "move-right" => drop(self.tree.move_focused(Dir::Right)),
-            "move-up" => drop(self.tree.move_focused(Dir::Up)),
-            "move-down" => drop(self.tree.move_focused(Dir::Down)),
+            "move-left" => drop(self.focused_layer_mut().move_focused(Dir::Left)),
+            "move-right" => drop(self.focused_layer_mut().move_focused(Dir::Right)),
+            "move-up" => drop(self.focused_layer_mut().move_focused(Dir::Up)),
+            "move-down" => drop(self.focused_layer_mut().move_focused(Dir::Down)),
             // split/add open the widget picker; the chosen kind is placed.
             "split-rows" => self.open_picker(Place::SplitRows),
             "split-cols" => self.open_picker(Place::SplitCols),
             "add" => self.open_picker(Place::Add),
-            "close" => drop(self.tree.close_focused()),
-            "equalize" => drop(self.tree.equalize_focused()),
+            "close" => self.close_focused_pane(),
+            "equalize" => drop(self.focused_layer_mut().equalize_focused()),
             "resize-grow" => drop(self.tree.resize_focused(Dir::Right, step)),
             "resize-shrink" => drop(self.tree.resize_focused(Dir::Right, -step)),
             // i3's `layout toggle split`: swap the container's orientation.
             "layout-toggle-split" | "layout-tabbed" | "layout-stacked"
-                if self.tree.parent_is_fixed() =>
+                if self.focused_layer().parent_is_fixed() =>
             {
                 // Refused, and it SAYS so. A fixed container that silently
                 // ignored the key would read as a broken key rather than as a
@@ -4512,12 +4576,12 @@ impl App {
                     Severity::Warn,
                 );
             }
-            "layout-toggle-split" => drop(self.tree.toggle_parent_split()),
+            "layout-toggle-split" => drop(self.focused_layer_mut().toggle_parent_split()),
             // i3's `floating toggle` and `focus mode_toggle`.
             "float-toggle" => self.toggle_floating(),
             "float-focus" => self.cycle_float_focus(),
-            "layout-tabbed" => drop(self.tree.set_parent_layout(SplitLayout::Tabbed)),
-            "layout-stacked" => drop(self.tree.set_parent_layout(SplitLayout::Stacked)),
+            "layout-tabbed" => drop(self.focused_layer_mut().set_parent_layout(SplitLayout::Tabbed)),
+            "layout-stacked" => drop(self.focused_layer_mut().set_parent_layout(SplitLayout::Stacked)),
             "tab-next" => self.cycle_root_tab(1),
             "tab-prev" => self.cycle_root_tab(-1),
             // Anything not a tree verb falls through to the COMMAND registry,
@@ -10496,6 +10560,102 @@ mod tests {
         let mut ids = Vec::new();
         app.tree.leaf_ids(&mut ids);
         assert!(ids.contains(&id), "the pane is back in the tree, somewhere");
+    }
+
+    /// Window verbs act on the layer that has FOCUS.
+    ///
+    /// Regression, and the bad kind: with a float focused, `alt-q` closed a
+    /// TILED pane — one the operator could not see, while the float they were
+    /// looking at survived. Every window verb addressed `self.tree` directly;
+    /// only `move` had noticed the floating layer, and it had noticed four
+    /// times, once per direction.
+    #[test]
+    fn closing_with_a_float_focused_closes_the_float() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        let mut before = Vec::new();
+        app.tree.leaf_ids(&mut before);
+
+        app.handle_key(alt(KeyCode::Char('f')));
+        assert_eq!(app.floats.len(), 1, "floated: {}", app.status.0);
+        let mut tiled = Vec::new();
+        app.tree.leaf_ids(&mut tiled);
+        assert_eq!(tiled.len(), before.len() - 1, "the pane left the tree");
+
+        app.handle_key(alt(KeyCode::Char('q')));
+        assert!(app.floats.is_empty(), "the float closed: {}", app.status.0);
+        assert_eq!(app.float_focus, None, "and focus fell back to the tiling layer");
+        let mut after = Vec::new();
+        app.tree.leaf_ids(&mut after);
+        assert_eq!(
+            after, tiled,
+            "and the tiling layer is untouched — no pane closed behind the float"
+        );
+    }
+
+    /// Closing one of several floats keeps the operator in the floating layer.
+    #[test]
+    fn closing_one_float_leaves_the_others() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char('F'))); // back to the tree
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(alt(KeyCode::Char('f'))); // float a second pane
+        assert_eq!(app.floats.len(), 2, "{}", app.status.0);
+
+        app.handle_key(alt(KeyCode::Char('q')));
+        assert_eq!(app.floats.len(), 1, "one closed: {}", app.status.0);
+        assert_eq!(
+            app.float_focus,
+            Some(0),
+            "and the survivor has focus, not the tiling layer"
+        );
+    }
+
+    /// A click in a float's BODY focuses the float, not the tiled pane behind
+    /// it.
+    ///
+    /// `leaf_hits` is appended in draw order and draw order is z-order, so the
+    /// topmost pane is the LAST hit containing the point. Read from the front,
+    /// a click on a float went to the pane underneath — and only the tree was
+    /// searched for the id, so the keyboard stayed on the tiling layer even
+    /// when the right pane was found.
+    #[test]
+    fn a_click_inside_a_float_lands_on_the_float() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+        app.handle_key(alt(KeyCode::Char('f')));
+        let floated = app.floats[0].tile.focused_leaf().map(Tile::id).expect("a pane");
+        app.handle_key(alt(KeyCode::Char('F'))); // hand focus back to the tree
+        assert_eq!(app.float_focus, None);
+        let _ = frame(&mut app, 120, 30);
+
+        // A point inside the float's body that a tiled pane also covers.
+        let hit = app
+            .leaf_hits
+            .iter()
+            .find(|h| h.id == floated)
+            .copied()
+            .expect("the float was drawn");
+        let (col, row) = (hit.inner.x + 1, hit.inner.y + 1);
+        assert!(
+            app.leaf_hits
+                .iter()
+                .any(|h| h.id != floated && rect_contains(h.outer, col, row)),
+            "a tiled pane is under this point, or the test proves nothing"
+        );
+
+        app.handle_mouse_inner(col, row);
+        assert_eq!(app.float_focus, Some(0), "the float took focus");
+        assert_eq!(
+            app.focused_pane().map(Tile::id),
+            Some(floated),
+            "and it is the focused pane"
+        );
     }
 
     /// The help page is a TABLE you can act from: a highlighted row, and Enter

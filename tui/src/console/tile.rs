@@ -459,6 +459,17 @@ impl Tile {
         path
     }
 
+    /// Does this subtree hold the pane `id`?
+    ///
+    /// Which LAYER a click landed in: the tiling tree and each float are
+    /// separate roots, and a hit-box only carries the pane's id.
+    pub fn has_leaf(&self, id: u64) -> bool {
+        match self {
+            Tile::Leaf { id: mine, .. } => *mine == id,
+            Tile::Split { children, .. } => children.iter().any(|c| c.has_leaf(id)),
+        }
+    }
+
     /// Every leaf id, in tree order (test/util).
     #[cfg(test)]
     pub(crate) fn leaf_ids(&self, out: &mut Vec<u64>) {
