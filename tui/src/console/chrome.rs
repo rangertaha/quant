@@ -333,15 +333,19 @@ pub fn popup_area(anchor: Rect, screen: Rect, c: &Completion) -> Option<Rect> {
     if rows == 0 {
         return None;
     }
-    let widest = c
-        .items
-        .iter()
-        .map(|i| i.text.chars().count())
-        .max()
-        .unwrap_or(0);
+    // DISPLAY COLUMNS, not chars: an offer containing a wide glyph occupies two
+    // cells each, and sizing the box by character count draws a popup narrower
+    // than the text it holds.
+    let widest = c.items.iter().map(|i| super::text::cols(&i.text)).max().unwrap_or(0);
     // glyph + space + text + a padding column each side, plus the scrollbar.
     let want = widest as u16 + 6;
-    let width = want.clamp(12, screen.width.max(12) / 2).min(screen.width);
+    // The floor must not exceed the cap. On a screen narrower than 24 columns
+    // half of it is under the 12-column minimum, and `Ord::clamp` PANICS when
+    // its bounds cross — inside the draw closure, which leaves the terminal in
+    // raw mode with the message invisible. The cap wins: a popup can be smaller
+    // than the preferred minimum, but it can never be wider than the screen.
+    let cap = (screen.width / 2).max(1);
+    let width = want.clamp(12.min(cap), cap);
     let y = anchor.y.checked_sub(rows)?;
     Some(Rect::new(anchor.x, y, width, rows))
 }
@@ -678,6 +682,65 @@ pub fn render_drawer(
 
 #[cfg(test)]
 mod tests {
+
+    /// A completion with these offers and nothing else set.
+    fn offers(texts: &[&str]) -> Completion {
+        Completion {
+            items: texts
+                .iter()
+                .map(|t| super::super::complete::Candidate {
+                    text: (*t).to_string(),
+                    kind: super::super::complete::Kind::Command,
+                    matched: Vec::new(),
+                })
+                .collect(),
+            sel: 0,
+            token_start: 0,
+            stem: String::new(),
+            accepted: false,
+            top: 0,
+        }
+    }
+
+    /// A narrow terminal must not take the console down.
+    ///
+    /// Regression: the width was `want.clamp(12, screen.width.max(12) / 2)`, and
+    /// below 24 columns that upper bound falls under the hard-coded 12 — so
+    /// `Ord::clamp` asserted, inside the draw closure, leaving the terminal in
+    /// raw mode with the panic message invisible. Every test used 80 or 40.
+    #[test]
+    fn a_narrow_screen_sizes_the_popup_instead_of_panicking() {
+        let c = offers(&["write"]);
+        for w in 1..=30u16 {
+            let screen = Rect::new(0, 0, w, 24);
+            let anchor = Rect::new(0, 19, w, 1);
+            let area = popup_area(anchor, screen, &c);
+            if let Some(r) = area {
+                assert!(
+                    r.width <= screen.width,
+                    "at {w} columns the popup was {} wide",
+                    r.width
+                );
+                assert!(r.width >= 1, "and not zero at {w}");
+                assert!(r.y + r.height <= anchor.y, "never over the input line");
+            }
+        }
+    }
+
+    /// A WIDE offer is measured in columns, so the box holds the text it drew.
+    #[test]
+    fn a_wide_offer_sizes_the_popup_in_columns() {
+        let screen = Rect::new(0, 0, 200, 24);
+        let anchor = Rect::new(0, 19, 200, 1);
+        let narrow = popup_area(anchor, screen, &offers(&["aaaaa"])).expect("a popup");
+        let cjk = popup_area(anchor, screen, &offers(&["买入比特币"])).expect("a popup");
+        assert!(
+            cjk.width > narrow.width,
+            "five wide glyphs are ten columns, not five: {} vs {}",
+            cjk.width,
+            narrow.width
+        );
+    }
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
