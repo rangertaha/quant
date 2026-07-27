@@ -228,11 +228,23 @@ impl Supervisor {
     }
 
     /// Stop one source, keeping its last rows on screen.
+    ///
+    /// The halt is recorded only when there was something to stop, so the
+    /// return value and the state agree.
+    ///
+    /// It used to be recorded FIRST, before the service was looked up — and
+    /// `sync` skips any name it finds halted. So `:sources stop <typo>`
+    /// answered "no data source named `typo`", telling the operator nothing had
+    /// happened, while permanently poisoning that name: configure a source
+    /// called `typo` later, point a widget at it, and `sync` would decline to
+    /// start it forever. The symptom is an empty grid with no error, which is
+    /// the failure this module works hardest to avoid, and the cause is a typo
+    /// — the most common way to reach anything.
     pub fn stop(&mut self, name: &str) -> bool {
-        self.halted.insert(name.to_string(), ());
         match self.services.get_mut(name) {
             Some(svc) => {
                 svc.stop();
+                self.halted.insert(name.to_string(), ());
                 true
             }
             None => false,
@@ -596,6 +608,40 @@ mod tests {
     /// `is_cancelled` saw `false` forever and went on holding its socket, with
     /// nowhere to send its rows: an operator editing a source's SQL twice left
     /// the first query running until the process exited.
+    /// Stopping a name that is not running must not poison it.
+    ///
+    /// The halt used to be recorded BEFORE the service was looked up, and
+    /// `sync` skips any halted name — so `:sources stop <typo>` reported "no
+    /// data source named ..." while permanently preventing a source of that
+    /// name from ever starting. Configure it later, point a widget at it, and
+    /// the grid stays empty with nothing to explain why.
+    #[tokio::test]
+    async fn stopping_a_source_that_is_not_running_does_not_poison_the_name() {
+        let mut sup = Supervisor::new();
+        assert!(!sup.stop("ghost"), "there was nothing to stop");
+
+        // A source of that name is configured later and something wants it.
+        // `sync` must start it — a kind this build cannot construct still
+        // creates a service that says so, which is how we can tell it was not
+        // skipped outright.
+        sup.sync(&[Config::new("ghost", "nonesuch")]);
+        assert!(
+            sup.get("ghost").is_some(),
+            "the name was still refused a service"
+        );
+
+        // And a REAL stop still halts, so `sync` does not undo an operator's
+        // deliberate stop on the next tick.
+        scripted(&mut sup, "feed", vec![Step::Send(Vec::new())]);
+        assert!(sup.stop("feed"), "there was something to stop");
+        sup.sync(&[Config::new("feed", "scripted")]);
+        assert!(
+            matches!(sup.get("feed").map(Service::state), Some(State::Stopped)),
+            "a deliberate stop survives the next sync: {:?}",
+            sup.get("feed").map(Service::state)
+        );
+    }
+
     #[tokio::test]
     async fn starting_over_a_live_name_stops_the_driver_it_replaces() {
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
