@@ -1032,8 +1032,18 @@ impl Widget for SourceWidget {
     fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
         Some(self.data(snap))
     }
+    /// The SOURCE it reads, not the widget kind: this names the alerts a pane
+    /// raises, and every source pane answering "source" made an alert from the
+    /// fills feed indistinguishable from one from the prices feed. Falls back
+    /// to the kind when no source is configured — a pane that reads nothing
+    /// cannot raise an alert anyway, but a blank attribution would be worse
+    /// than a vague one.
     fn grid_source(&self) -> String {
-        "source".into()
+        if self.source.is_empty() {
+            "source".into()
+        } else {
+            self.source.clone()
+        }
     }
 }
 
@@ -1291,5 +1301,44 @@ mod records_key_tests {
         assert!(matches!(w.on_key(chord('n'), &snap), KeyOutcome::Effect(_)));
         assert!(matches!(w.on_key(chord('e'), &snap), KeyOutcome::Effect(_)));
         let _ = Mode::Normal; // the import documents what "owns_keys" excludes
+    }
+
+    /// An alert from a source pane names the SOURCE, not the widget kind.
+    ///
+    /// Regression: every `source` widget answered "source", so an alert raised
+    /// by the fills feed and one raised by the prices feed were logged under
+    /// the same name — the alerts pane could not tell an operator which feed
+    /// crossed its threshold. `table`/`records` already answer their type.
+    #[test]
+    fn a_source_pane_attributes_its_alerts_to_the_source_it_reads() {
+        let config = BTreeMap::from([
+            ("source".to_string(), Value::from("prices")),
+            (
+                "alerts".to_string(),
+                serde_json::json!([
+                    {"col": "px", "op": "gt", "value": "10", "severity": "high", "message": "spike"}
+                ]),
+            ),
+        ]);
+        let mut w = SourceWidget::new(&config);
+        let mut snap = Snapshot::default();
+        snap.set_source(
+            "prices",
+            SourceView {
+                table: crate::console::table::Table::from_json(&serde_json::json!([{"px": "42"}])),
+                state: "running".into(),
+                error: None,
+                received: 1,
+                quiet_for: Some(0),
+                dropped: 0,
+            },
+        );
+        let reqs = w.poll(&snap);
+        match reqs.as_slice() {
+            [Request::Alert { source, .. }] => assert_eq!(source, "prices"),
+            other => panic!("expected one alert naming the source, got {other:?}"),
+        }
+        // With none configured it still says what kind of pane it is.
+        assert_eq!(SourceWidget::new(&BTreeMap::new()).grid_source(), "source");
     }
 }

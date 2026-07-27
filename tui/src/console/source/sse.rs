@@ -29,6 +29,12 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// the console allocate without bound.
 const MAX_LINE: usize = 1 << 20;
 
+/// Cap on one FRAME's accumulated `data:` payload, for the same reason one line
+/// is capped: a server that sends `data:` lines and never the blank line that
+/// ends the frame is otherwise unbounded. Eight times the line cap, because a
+/// legitimate pretty-printed payload arrives as many short lines.
+const MAX_FRAME: usize = 8 << 20;
+
 pub struct SseSource {
     cfg: Config,
     /// Carried across reconnects so a flapping stream does not reset its
@@ -205,6 +211,16 @@ impl Parser {
                 if let Some(frame) = self.line(&line) {
                     out.push(frame);
                 }
+                // The line bound above bounds ONE line. A frame is every
+                // `data:` line until a blank one, so a server that never sends
+                // the blank line grows this without limit — a million short
+                // `data:` lines is a well-formed prefix of nothing, and the
+                // console is holding all of it.
+                if self.data.len() > MAX_FRAME {
+                    return Err(SourceError::transient(
+                        "a frame exceeded 8 MiB with no blank line — this is not an SSE stream",
+                    ));
+                }
             } else {
                 if self.line.len() >= MAX_LINE {
                     return Err(SourceError::transient(
@@ -378,6 +394,24 @@ mod tests {
         let big = vec![b'x'; MAX_LINE + 1];
         let err = p.push(&big).expect_err("bounded");
         assert!(!err.to_string().is_empty());
+    }
+
+    /// A frame is bounded, not just a line.
+    ///
+    /// The line cap bounds ONE line, so a server sending short `data:` lines
+    /// and never the blank line that ends the frame grew the buffer without
+    /// limit — a well-formed prefix of nothing, held entirely in memory.
+    #[test]
+    fn a_frame_that_never_ends_is_bounded_too() {
+        let mut p = Parser::default();
+        let chunk = "data: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n".repeat(1024);
+        for _ in 0..1024 {
+            if let Err(e) = p.push(chunk.as_bytes()) {
+                assert!(e.to_string().contains("8 MiB"), "{e}");
+                return;
+            }
+        }
+        panic!("a frame grew past 8 MiB without complaint");
     }
 
     #[test]

@@ -636,9 +636,6 @@ pub struct App {
     /// Offers for the token under the command-line cursor, recomputed on every
     /// edit. `None` means nothing matches, and no popup is drawn.
     completion: Option<Completion>,
-    /// The whole terminal, as of the last frame — what a click is tested
-    /// against when the config editor is floating rather than over its pane.
-    last_area: Rect,
     /// The data sources this console can point a grid at, read once from
     /// `console/sources.json` at startup. Held rather than re-read per frame:
     /// the dropdown opens on a keystroke, and a file read there would be I/O in
@@ -809,7 +806,6 @@ impl App {
             last_ok: None,
             cmdline: None,
             completion: None,
-            last_area: Rect::new(0, 0, 0, 0),
             sources: super::sources::builtin(),
             editor_request: false,
             config_picker: super::config_modal::Picker::default(),
@@ -2555,16 +2551,16 @@ impl App {
             // through its own config. A click OUTSIDE it falls through to the
             // layout below: the editor is anchored to one pane, and reaching
             // another one should not require closing it first.
-            let inside = self
-                .leaf_hits
-                .iter()
-                .find(|h| Some(h.id) == self.tree.focused_leaf().map(Tile::id))
-                .map(|h| {
-                    let r =
-                        super::config_modal::host_rect(self.config_host, self.last_area, h.outer);
-                    col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
-                })
-                .unwrap_or(false);
+            //
+            // The rect the RENDERER used, kept from the frame — not a second
+            // computation. Recomputing it here passed `last_area` (the whole
+            // frame) where the renderer passes `body` (the frame minus the
+            // status bar and the `:` line), so a float centred by one was a row
+            // off from the float centred by the other: clicking the editor's
+            // top border fell through to the pane behind it, and for a float
+            // wider than its pane that moved the focus to a different widget
+            // than the one being configured.
+            let inside = self.config_rect.is_some_and(|r| rect_contains(r, col, row));
             if inside {
                 return;
             }
@@ -3119,7 +3115,6 @@ impl App {
     }
 
     pub fn render(&mut self, f: &mut Frame) {
-        self.last_area = f.area();
         f.render_widget(
             ratatui::widgets::Block::default().style(self.theme.base()),
             f.area(),
@@ -5011,6 +5006,38 @@ mod tests {
     /// The wheel over an open editor scrolls the EDITOR, not the grid it is
     /// covering. A body drawing a scrollbar that answered the wheel by moving
     /// something else was the one control on screen the pointer was aimed at.
+    /// A click on the floating editor is absorbed by the editor it LOOKS like
+    /// it hit.
+    ///
+    /// Regression: the click path recomputed the host rect against the whole
+    /// frame while the renderer centred it on the BODY (the frame minus the
+    /// status bar and the `:` line), so the two disagreed by a row. Clicking
+    /// the editor's top border fell through to whatever pane was behind it —
+    /// which, for a float that spans panes, silently moved the focus to a
+    /// different widget than the one being configured.
+    #[test]
+    fn a_click_on_the_floating_editor_does_not_reach_the_pane_behind_it() {
+        let tree = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+        );
+        let mut app = App::new(tree);
+        let focused = app.tree.focused_leaf().map(Tile::id);
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit
+        app.handle_key(key(KeyCode::Char('E'), false)); // float it
+        let _ = frame(&mut app, 100, 26);
+        let r = app.config_rect.expect("the editor was drawn");
+
+        // The float is wider than the left pane, so its top row lies over the
+        // RIGHT one: proof of where the click went.
+        app.handle_mouse(r.x + r.width - 2, r.y);
+        assert_eq!(
+            app.tree.focused_leaf().map(Tile::id),
+            focused,
+            "the click was absorbed by the editor, not passed to the pane under it"
+        );
+    }
+
     #[test]
     fn the_wheel_scrolls_the_editor_it_is_over() {
         let long: String = (0..80).map(|i| format!("SELECT {i};\n")).collect();

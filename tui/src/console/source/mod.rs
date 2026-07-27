@@ -332,8 +332,16 @@ impl Cancel {
     }
 
     /// Whether stop has been asked for. Cheap; call it in a loop condition.
+    ///
+    /// A CLOSED channel counts, exactly as it does in
+    /// [`cancelled`](Self::cancelled): the sender lives on the `Service`, so it
+    /// is gone precisely when the supervisor has dropped or replaced this
+    /// service. The two used to disagree — `cancelled()` returned, while
+    /// `is_cancelled()` answered `false` forever — so a driver that polls the
+    /// flag instead of awaiting it would run on after the supervisor had let
+    /// go of it, with nowhere to send its rows.
     pub fn is_cancelled(&self) -> bool {
-        *self.rx.borrow()
+        *self.rx.borrow() || self.rx.has_changed().is_err()
     }
 
     /// Resolves when stop is asked for. `select!` this against the driver's own
@@ -531,6 +539,22 @@ mod tests {
             "a stopped service is not a lagging one — that would show every \
              shutdown as data loss"
         );
+    }
+
+    /// A dropped sender is a stop, whichever way the driver asks.
+    ///
+    /// Regression: `cancelled()` returned on a closed channel and
+    /// `is_cancelled()` did not, so a driver polling the flag — the shape the
+    /// trait docs invite for a loop condition — ran on forever after the
+    /// supervisor dropped or replaced its service.
+    #[tokio::test]
+    async fn a_dropped_supervisor_reads_as_cancelled_both_ways() {
+        let (tx, rx) = watch::channel(false);
+        let mut cancel = Cancel::new(rx);
+        assert!(!cancel.is_cancelled(), "running while the sender lives");
+        drop(tx);
+        assert!(cancel.is_cancelled(), "the flag agrees with the future");
+        cancel.cancelled().await; // and does not hang
     }
 
     #[tokio::test]

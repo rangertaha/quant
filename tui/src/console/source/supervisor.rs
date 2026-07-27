@@ -179,6 +179,13 @@ impl Supervisor {
     pub fn start(&mut self, cfg: Config) {
         self.halted.remove(&cfg.name);
         let name = cfg.name.clone();
+        // Tell the one being replaced, the same way `sync` tells one it drops.
+        // Its `Service` — and with it the only cancel sender — is about to be
+        // overwritten, and a driver holding the socket must learn that from the
+        // flag it polls, not from a channel silently closing under it.
+        if let Some(old) = self.services.get(&name) {
+            let _ = old.cancel.send(true);
+        }
         let (tx, rx) = mpsc::channel(SINK_CAPACITY);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let dropped = Arc::new(AtomicU64::new(0));
@@ -510,17 +517,24 @@ mod tests {
         }
     }
 
-    /// Wire a scripted driver into a Service by hand — `Supervisor::start` goes
-    /// through `build`, which only knows the real kinds.
     fn scripted(sup: &mut Supervisor, name: &str, runs: Vec<Step>) {
+        install(
+            sup,
+            name,
+            Box::new(Scripted {
+                runs,
+                calls: Arc::new(AtomicU64::new(0)),
+            }),
+        );
+    }
+
+    /// Wire a test driver into a Service by hand — `Supervisor::start` goes
+    /// through `build`, which only knows the real kinds.
+    fn install(sup: &mut Supervisor, name: &str, driver: Box<dyn DataSource + Send>) {
         let cfg = Config::new(name, "scripted");
         let (tx, rx) = mpsc::channel(SINK_CAPACITY);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let dropped = Arc::new(AtomicU64::new(0));
-        let driver = Box::new(Scripted {
-            runs,
-            calls: Arc::new(AtomicU64::new(0)),
-        });
         let info = driver.describe();
         sup.services.insert(
             name.to_string(),
@@ -544,6 +558,78 @@ mod tests {
             Sink::new(tx, dropped),
             Cancel::new(cancel_rx),
         ));
+    }
+
+    /// A driver that only ever POLLS for cancellation — the shape the trait
+    /// docs invite for a loop condition — and records that it saw one.
+    struct Poller {
+        started: Arc<std::sync::atomic::AtomicBool>,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl DataSource for Poller {
+        fn describe(&self) -> SourceInfo {
+            SourceInfo {
+                name: "poller".into(),
+                columns: vec![col("a")],
+            }
+        }
+        async fn run(&mut self, _sink: Sink, cancel: Cancel) -> Result<(), SourceError> {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            loop {
+                if cancel.is_cancelled() {
+                    self.stopped
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    }
+
+    /// Starting over a live name stops the driver being replaced.
+    ///
+    /// Regression: `start` overwrote the `Service` — and with it the only
+    /// cancel sender — without ever signalling it. A driver polling
+    /// `is_cancelled` saw `false` forever and went on holding its socket, with
+    /// nowhere to send its rows: an operator editing a source's SQL twice left
+    /// the first query running until the process exited.
+    #[tokio::test]
+    async fn starting_over_a_live_name_stops_the_driver_it_replaces() {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut sup = Supervisor::new();
+        install(
+            &mut sup,
+            "s",
+            Box::new(Poller {
+                started: Arc::clone(&started),
+                stopped: Arc::clone(&stopped),
+            }),
+        );
+        // It has to be RUNNING first, or the service loop's own pre-run check
+        // would stop it and the test would pass without the driver ever having
+        // been told anything.
+        for _ in 0..200 {
+            if started.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst), "it ran");
+
+        // Replace it. `scripted` is not a kind `build` knows, so nothing new is
+        // spawned and the test is only about what happened to the old one.
+        sup.start(Config::new("s", "scripted"));
+        for _ in 0..200 {
+            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the replaced driver never saw its cancellation");
     }
 
     /// Drain until `pred` holds, or give up. Avoids sleeping a fixed amount and
