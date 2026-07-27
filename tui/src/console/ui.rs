@@ -25,7 +25,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use super::theme::Theme;
@@ -180,6 +180,100 @@ pub fn hints(theme: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
         spans.push(Span::styled(format!("{what}   "), theme.title()));
     }
     Line::from(spans)
+}
+
+/// A **mnemonic rail** — a vertical menu of labels with each first letter lit.
+///
+/// The config editor had this and the help page wanted the same thing, which is
+/// the moment it stops being one screen's chrome and becomes an element. Two
+/// implementations would drift: the same rail with a different divider, a
+/// different active tone, a hit box off by one on one of them.
+///
+/// The first letter IS the key that jumps there — that is why the label is drawn
+/// as the plain word with one letter lit rather than as `S: SOURCE`, which said
+/// the same thing in three more columns and read like a list index.
+///
+/// Returns where each label landed, as `(x0, x1, y, index)`, so clicks route to
+/// the same rows that were drawn — derived from the draw rather than computed
+/// again, which is how a strip comes to look right and click one row off.
+pub fn rail(
+    f: &mut Frame,
+    theme: &Theme,
+    labels: &[&str],
+    active: usize,
+    area: Rect,
+    stop_at: u16,
+) -> Vec<(u16, u16, u16, usize)> {
+    let w = rail_width(labels);
+    let mut hits = Vec::new();
+    for (i, label) in labels.iter().enumerate() {
+        let y = area.y + i as u16;
+        if y >= stop_at || y >= area.y + area.height {
+            break; // never draw over whatever holds the bottom of the frame
+        }
+        let on = i == active;
+        let (key, rest) = label.split_at(
+            label
+                .char_indices()
+                .nth(1)
+                .map(|(b, _)| b)
+                .unwrap_or(label.len()),
+        );
+        let pad = (w as usize).saturating_sub(super::text::cols(label));
+        let (key_style, rest_style) = if on {
+            (theme.cursor(), theme.cursor())
+        } else {
+            (theme.focus(), theme.muted())
+        };
+        let fill = if on { theme.cursor() } else { theme.muted() };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(key.to_string(), key_style),
+                Span::styled(rest.to_string(), rest_style),
+                Span::styled(" ".repeat(pad), fill),
+            ])),
+            Rect::new(area.x, y, w, 1),
+        );
+        hits.push((area.x, area.x + w.saturating_sub(1), y, i));
+    }
+    // The divider, full height: the rail is a menu BESIDE the content, and
+    // without a rule between them a long label and a body line read as one
+    // sentence. Full height rather than stopping at the last label, so the
+    // column reads as one from top to bottom.
+    let x = area.x + w;
+    for y in area.y..area.y + area.height {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled("│", theme.border(false)))),
+            Rect::new(x, y, 1, 1),
+        );
+    }
+    hits
+}
+
+/// How wide a rail's LABEL column is — the longest label plus a trailing space
+/// before the divider.
+pub fn rail_width(labels: &[&str]) -> u16 {
+    labels
+        .iter()
+        .map(|l| super::text::cols(l) as u16)
+        .max()
+        .unwrap_or(8)
+        + 1
+}
+
+/// The rail's total footprint: its labels plus the divider column.
+pub fn rail_span(labels: &[&str]) -> u16 {
+    rail_width(labels) + 1
+}
+
+/// The index a mnemonic selects, case-insensitively — the first letter of a
+/// label, which is the letter the rail lights.
+pub fn rail_mnemonic(labels: &[&str], c: char) -> Option<usize> {
+    labels.iter().position(|l| {
+        l.chars()
+            .next()
+            .is_some_and(|f| f.eq_ignore_ascii_case(&c))
+    })
 }
 
 /// Eighth-width blocks, so a bar can end part way through a cell.

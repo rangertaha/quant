@@ -223,6 +223,18 @@ pub(crate) enum DragKind {
 /// narrow float.
 const GRIP_W: u16 = 2;
 
+/// The help page's tabs — one per LAYER of the hybrid.
+///
+/// The same rail the widget config editor uses, for the same reason: a page of
+/// four sections stacked into one scroll is a page nobody reads to the bottom,
+/// and the layers are exactly the thing the help is trying to teach. A tab per
+/// layer says "there are four kinds of key here" before a single row is read.
+///
+/// The labels' first letters are their mnemonics — `N`, `T`, `W`, `C` — which
+/// is why they are distinct words rather than the section headings they
+/// replaced.
+pub(crate) const HELP_TABS: [&str; 4] = ["NAV", "TABS", "WIDGETS", "COMMANDS"];
+
 /// One floating pane: the tile that left the tree, and where it sits.
 pub(crate) struct Float {
     pub tile: Tile,
@@ -863,6 +875,14 @@ pub struct App {
     /// longer than the pane was silently cut. Held here because it is per-PANE
     /// state the widget has nowhere to put.
     pane_scroll: std::collections::BTreeMap<u64, usize>,
+    /// Which help tab is showing — an index into [`HELP_TABS`].
+    help_tab: usize,
+    /// The highlighted row within that tab, so the page reads as a table and
+    /// `Enter` has something to act on.
+    help_row: usize,
+    /// How many rows the help body last drew, so moving the cursor can keep it
+    /// on screen without recomputing the layout.
+    help_view_rows: usize,
     /// What the help page is filtered to, if anything.
     ///
     /// A keymap this size is a reference, and a reference you cannot search is
@@ -1091,6 +1111,9 @@ impl App {
             key_echo: false,
             help_scroll: 0,
             help_query: String::new(),
+            help_tab: 0,
+            help_row: 0,
+            help_view_rows: 10,
             pane_scroll: std::collections::BTreeMap::new(),
             float_focus: None,
             startup_health: Vec::new(),
@@ -1532,6 +1555,8 @@ impl App {
         self.help = true;
         self.help_scroll = 0;
         self.help_query.clear();
+        self.help_tab = 0;
+        self.help_row = 0;
         self.keys_since = Some(Instant::now());
         self.dirty = true;
     }
@@ -1961,22 +1986,55 @@ impl App {
                         self.help = false;
                         self.keys_since = None;
                     }
-                    // The ARROWS scroll, always. Letters cannot: the page has a
-                    // search box, and `j` is a letter someone is trying to find.
-                    K::Down => self.help_scroll += 1,
-                    K::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
-                    K::PageDown => self.help_scroll += page,
-                    K::PageUp => self.help_scroll = self.help_scroll.saturating_sub(page),
-                    K::Home => self.help_scroll = 0,
-                    K::End => self.help_scroll = usize::MAX / 2,
+                    // The ARROWS walk the RAIL, exactly as they do in the
+                    // widget config editor — `↑`/`↓` along it as it is drawn,
+                    // `←`/`→` as a horizontal spelling of the same step. One
+                    // rail, one set of motions, wherever it appears.
+                    // `←`/`→` walk the RAIL — horizontal motion, across tabs.
+                    // `↑`/`↓` move the ROW — vertical motion, down the list.
+                    // The config editor gives all four to its rail because its
+                    // body has `j`/`k`; here the body has a cursor and the
+                    // search box owns every letter, so the arrows split.
+                    K::Right => {
+                        self.help_tab = (self.help_tab + 1) % HELP_TABS.len();
+                        self.help_row = 0;
+                        self.help_scroll = 0;
+                    }
+                    K::Left => {
+                        self.help_tab =
+                            (self.help_tab + HELP_TABS.len() - 1) % HELP_TABS.len();
+                        self.help_row = 0;
+                        self.help_scroll = 0;
+                    }
+                    K::Down => self.help_move_row(1),
+                    K::Up => self.help_move_row(-1),
+                    K::PageDown => self.help_move_row(page as isize),
+                    K::PageUp => self.help_move_row(-(page as isize)),
+                    K::Home => self.help_move_row(isize::MIN / 2),
+                    K::End => self.help_move_row(isize::MAX / 2),
+                    // Run what is highlighted — see `help_take_command`.
+                    K::Enter => self.help_take_command(),
+                    // An UPPERCASE mnemonic jumps straight to a tab. Lowercase
+                    // cannot: the search box claims every ordinary letter, and
+                    // the rail is one keystroke away by arrow anyway. Same rule
+                    // the config editor follows.
+                    K::Char(c)
+                        if c.is_ascii_uppercase()
+                            && super::ui::rail_mnemonic(&HELP_TABS, c).is_some() =>
+                    {
+                        self.help_tab = super::ui::rail_mnemonic(&HELP_TABS, c)
+                            .expect("just matched");
+                        self.help_scroll = 0;
+                    }
                     // Everything else is the search box — the shared line
                     // editor, so `Ctrl-W` and `Ctrl-U` work here exactly as
                     // they do in every other prompt in the console.
                     _ => {
                         if super::ui::edit_end(&mut self.help_query, chord) {
-                            // A changed filter shows a different list, so an
-                            // offset into the old one means nothing.
+                            // A changed filter shows a different list, so a
+                            // cursor into the old one means nothing.
                             self.help_scroll = 0;
+                            self.help_row = 0;
                         }
                     }
                 }
@@ -4740,7 +4798,117 @@ impl App {
 
     /// The help overlay: the keybindings active in the current mode, plus the
     /// fixed `:` command line. Any key dismisses it.
-    fn render_help(&self, f: &mut Frame, area: ratatui::layout::Rect) {
+    /// The active help tab's title and rows, filtered by the search box.
+    ///
+    /// One place, because the RENDERER and the Enter key must agree about which
+    /// row is which — a second derivation is how "Enter runs the highlighted
+    /// row" comes to run the row above it once a filter is on.
+    fn help_rows(&self) -> (&'static str, Vec<super::trie::HelpRow>) {
+        use super::trie::HelpRow;
+        let keymap_sections = self.keymap.help_sections(&self.mode);
+        let by_layer = |modified: bool| -> Vec<HelpRow> {
+            keymap_sections
+                .iter()
+                .filter(|(title, _)| title.starts_with("WINDOWS") == modified)
+                .flat_map(|(_, rows)| rows.iter().cloned())
+                .collect()
+        };
+        let (title, mut rows) = match self.help_tab {
+            0 => ("NAV · i3 — navigate and arrange panes", by_layer(true)),
+            1 => ("TABS · vi — motions between root tabs", by_layer(false)),
+            2 => (
+                "WIDGETS · vi — act inside the focused pane",
+                super::grid::help_keys()
+                    .iter()
+                    .map(|(k, v)| HelpRow {
+                        keys: (*k).to_string(),
+                        help: (*v).to_string(),
+                        // A grid key is not a command — there is nothing for
+                        // the `:` line to run, and offering one would be a
+                        // promise the page cannot keep.
+                        command: None,
+                    })
+                    .collect(),
+            ),
+            _ => (
+                "COMMANDS · the `:` line",
+                super::command::listing()
+                    .into_iter()
+                    .map(|(usage, help)| HelpRow {
+                        keys: format!(":{usage}"),
+                        help: help.to_string(),
+                        // The usage carries its argument placeholders, so what
+                        // lands on the `:` line is the VERB and the operator
+                        // types the rest — putting `<n|name>` on the line would
+                        // be handing them something to delete first.
+                        command: usage.split_whitespace().next().map(str::to_string),
+                    })
+                    .collect(),
+            ),
+        };
+        let q = self.help_query.trim();
+        if !q.is_empty() {
+            rows.retain(|r| {
+                super::complete::score(q, &r.keys).is_some()
+                    || super::complete::score(q, &r.help).is_some()
+            });
+        }
+        (title, rows)
+    }
+
+    /// Move the highlighted row, clamped, keeping it on screen.
+    ///
+    /// The scroll follows the CURSOR rather than being steered separately: a
+    /// selection scrolled out of view is indistinguishable from no selection,
+    /// and two offsets to keep in step is one more than necessary.
+    fn help_move_row(&mut self, delta: isize) {
+        let (_, rows) = self.help_rows();
+        if rows.is_empty() {
+            self.help_row = 0;
+            self.help_scroll = 0;
+            return;
+        }
+        let last = rows.len() as isize - 1;
+        self.help_row = (self.help_row as isize + delta).clamp(0, last) as usize;
+        // The page shows a title line before the rows, so the cursor's line is
+        // one below its index.
+        let line = self.help_row + 1;
+        let view = self.help_view_rows.max(1);
+        if line < self.help_scroll {
+            self.help_scroll = line;
+        } else if line >= self.help_scroll + view {
+            self.help_scroll = line + 1 - view;
+        }
+        self.dirty = true;
+    }
+
+    /// Put the highlighted row's command on the `:` line.
+    ///
+    /// The page becomes usable rather than merely readable: run the thing you
+    /// just found, without first memorising its key. It OPENS the line rather
+    /// than running it, so the operator sees what they are about to do and can
+    /// add arguments — a help page that executed on Enter would be a very
+    /// surprising help page.
+    fn help_take_command(&mut self) {
+        let (_, rows) = self.help_rows();
+        let Some(row) = rows.get(self.help_row) else {
+            return;
+        };
+        let Some(cmd) = row.command.clone() else {
+            self.status = (
+                format!("{} is a key, not a command", row.keys),
+                Severity::Info,
+            );
+            return;
+        };
+        self.help = false;
+        self.keys_since = None;
+        self.cmdline = Some(format!("{cmd} "));
+        self.refresh_completion();
+        self.dirty = true;
+    }
+
+    fn render_help(&mut self, f: &mut Frame, area: ratatui::layout::Rect) {
         use ratatui::text::Span;
         // THREE QUARTERS of the body, both axes. Help is something you stop and
         // read: sized to its contents it was a different shape every time,
@@ -4761,79 +4929,81 @@ impl App {
             return;
         }
 
-        // The keymap, grouped BY LAYER, then the widget's own keys, then the
-        // application line. That order is the console's own rule — modified
-        // means window, bare means content, `:` means application — so the page
-        // teaches the rule rather than listing thirty rows alphabetically and
-        // leaving the operator to infer it.
-        let mut sections: Vec<(&'static str, Vec<(String, String)>)> =
-            self.keymap.help_sections(&self.mode);
-        sections.push((
-            "WIDGET · vi — act inside the focused pane",
-            super::grid::help_keys()
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect(),
-        ));
-        sections.push((
-            "APPLICATION · the `:` line",
-            super::command::listing()
-                .into_iter()
-                .map(|(usage, help)| (format!(":{usage}"), help.to_string()))
-                .collect(),
-        ));
+        // ONE TAB PER LAYER. The layers are what the page is teaching — modified
+        // means window, bare means content, `:` means application — and four
+        // sections stacked into one scroll is a page nobody reads to the bottom.
+        // A rail says "there are four kinds of key here" before a row is read.
+        let (title, rows) = self.help_rows();
 
         // Flattened to lines once, so scrolling is a slice and the section
         // headers travel with their rows.
-        // Filtered, fuzzily, on the same matcher the `:` line and the finder
-        // use — `flt` should find `float ⇄ tile` here exactly as it finds a
-        // pane there. A section whose rows all filter out is dropped with them:
-        // an empty heading is a claim that the layer has no keys.
-        let q = self.help_query.trim();
-        if !q.is_empty() {
-            for (_, rows) in sections.iter_mut() {
-                rows.retain(|(k, help)| {
-                    super::complete::score(q, k).is_some()
-                        || super::complete::score(q, help).is_some()
-                });
-            }
-            sections.retain(|(_, rows)| !rows.is_empty());
-        }
-
-        let mut lines: Vec<Line> = Vec::new();
-        for (title, rows) in &sections {
-            // Per SECTION, not across all of them. One shared width let the
-            // `:` line's longest usage — `rename [tab|widget] [name]` — set the
-            // gap for every window chord too, so `A-h` sat forty columns from
-            // its own description and the page read as two unrelated columns.
-            let key_w = rows
-                .iter()
-                .map(|(k, _)| super::text::cols(k))
-                .max()
-                .unwrap_or(6)
-                .max(6);
-            if !lines.is_empty() {
-                lines.push(Line::from(""));
-            }
+        let q = self.help_query.trim().to_string();
+        let key_w = rows
+            .iter()
+            .map(|r| super::text::cols(&r.keys))
+            .max()
+            .unwrap_or(6)
+            .max(6);
+        let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+            title.to_string(),
+            self.theme.focus().add_modifier(ratatui::style::Modifier::BOLD),
+        ))];
+        if rows.is_empty() {
             lines.push(Line::from(Span::styled(
-                (*title).to_string(),
-                self.theme.focus().add_modifier(ratatui::style::Modifier::BOLD),
+                if q.is_empty() {
+                    "  nothing bound here".to_string()
+                } else {
+                    format!("  nothing matches {q:?} in this tab")
+                },
+                self.theme.muted(),
             )));
-            for (k, help) in rows {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" {}  ", super::text::pad(k, key_w, false)),
-                        self.theme.title(),
-                    ),
-                    Span::styled(help.clone(), self.theme.muted()),
-                ]));
-            }
+        }
+        // Rows read as a TABLE, with the highlighted one carrying the same bar
+        // every other ranked list in the console uses — one element, so a
+        // selected row means the same thing on the help page as in the finder
+        // and the picker.
+        let width = inner.width.saturating_sub(1) as usize;
+        for (i, r) in rows.iter().enumerate() {
+            let on = i == self.help_row.min(rows.len().saturating_sub(1));
+            let text = format!(
+                "{}  {}",
+                super::text::pad(&r.keys, key_w, false),
+                r.help
+            );
+            lines.push(Line::from(super::ui::result_spans(
+                &self.theme,
+                if on { "▸" } else { " " },
+                &text,
+                &[],
+                on,
+                width,
+            )));
         }
 
-        // A search line at the TOP, and the footer at the bottom. The search
-        // reads like every other prompt in the console — `/` then what was
-        // typed, with a block cursor — so it is recognisable as one.
-        let hits: usize = sections.iter().map(|(_, r)| r.len()).sum();
+        // The RAIL down the left, then a search line at the top of what is left
+        // and the footer at its bottom — the widget config editor's shape,
+        // because it is the same kind of page.
+        let labels: Vec<&str> = HELP_TABS.to_vec();
+        let span = super::ui::rail_span(&labels);
+        if inner.width <= span + 10 {
+            return; // no room for a rail and a body both
+        }
+        super::ui::rail(
+            f,
+            &self.theme,
+            &labels,
+            self.help_tab,
+            inner,
+            inner.y + inner.height,
+        );
+        let inner = Rect::new(
+            inner.x + span,
+            inner.y,
+            inner.width - span,
+            inner.height,
+        );
+
+        let hits: usize = rows.len();
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("/ ", self.theme.title()),
@@ -4868,11 +5038,14 @@ impl App {
             Rect::new(list.x, list.y, list.width, body_h as u16),
         );
 
+        // Remembered for `help_move_row`, which keeps the cursor on screen and
+        // must not recompute this layout to do it.
+        self.help_view_rows = body_h;
         let more = total.saturating_sub(top + body_h);
         let hint = if total > body_h {
-            format!("  type to search · ↑↓ PgUp PgDn scroll · {more} below · Esc closes")
+            format!("  ↑↓ tabs · type to search · PgUp/PgDn {more} below · Esc")
         } else {
-            "  type to search · Esc closes".to_string()
+            "  ↑↓ tabs · type to search · Esc closes".to_string()
         };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(hint, self.theme.muted()))),
@@ -7496,7 +7669,7 @@ mod tests {
         // The page is grouped by layer and scrolls, so what is visible is the
         // FIRST section — not everything. `command line` lives with the other
         // `:` commands at the end, and reaching it is the scroll test's job.
-        assert!(open.contains("WINDOWS"), "the first layer is shown: {open}");
+        assert!(open.contains("NAV"), "the first tab is shown: {open}");
         let first = app
             .keymap
             .help_sections(&app.mode)
@@ -7504,7 +7677,7 @@ mod tests {
             .next()
             .expect("a section");
         assert!(
-            first.1.iter().take(3).any(|(k, _)| open.contains(k)),
+            first.1.iter().take(3).any(|r| open.contains(&r.keys)),
             "its bindings are listed: {open}"
         );
 
@@ -9619,7 +9792,7 @@ mod tests {
 
         // GROUPED BY LAYER, because that is the rule that makes the keymap
         // predictable — a flat alphabetical list hides it entirely.
-        assert!(f.contains("WINDOWS"), "the i3 layer is named: {f}");
+        assert!(f.contains("NAV"), "the i3 layer is named on the rail: {f}");
         assert!(f.contains("workspace 1"), "and its keys are listed: {f}");
 
         // THREE QUARTERS of the body, both axes — the same page every time,
@@ -9640,39 +9813,39 @@ mod tests {
         // It SCROLLS, and says so, rather than silently stopping at the bottom
         // — which reads as "these are the keys", so the operator concludes
         // theirs does not exist.
-        assert!(f.contains("scroll"), "the page says it scrolls: {f}");
-        assert!(f.contains("below"), "and how much is left: {f}");
+        assert!(f.contains("tabs"), "the footer names the rail: {f}");
+        assert!(f.contains("search"), "and the search box: {f}");
 
         // The scroll keys scroll rather than dismissing: a page that closed on
         // the very keys used to read it could not be read at all.
+        // `↓` moves the ROW cursor; the page reads as a table.
         app.handle_key(key(KeyCode::Down, false));
-        assert!(app.help, "the arrow scrolled rather than closing");
-        assert!(app.help_scroll > 0);
-        let scrolled = frame(&mut app, 110, 40);
-        assert_ne!(scrolled, f, "and the page moved");
+        assert!(app.help, "the arrow moved the cursor rather than closing");
+        assert_eq!(app.help_row, 1);
+        let moved = frame(&mut app, 110, 40);
+        assert_ne!(moved, f, "and the highlight moved with it");
+        assert!(moved.contains('▸'), "the row is marked: {moved}");
 
-        // `End` reaches the bottom, where the LAST layer is — the `:` commands.
-        app.handle_key(key(KeyCode::End, false));
-        let bottom = frame(&mut app, 110, 40);
-        assert!(bottom.contains("APPLICATION"), "the last section: {bottom}");
-        assert!(bottom.contains(":quit"), "and its commands: {bottom}");
+        // The COMMANDS tab is one mnemonic away.
+        app.handle_key(key(KeyCode::Char('C'), false));
+        let cmds = frame(&mut app, 110, 40);
+        assert!(cmds.contains("COMMANDS"), "the commands tab: {cmds}");
+        assert!(cmds.contains(":quit"), "and its commands: {cmds}");
 
         // The WIDGET layer is on the page at all — it is not in the keymap, so
         // nothing else could enumerate it, and without it the page describes
         // how to move BETWEEN panes and nothing about how to use one.
-        app.handle_key(key(KeyCode::Home, false));
-        let mut seen_widget = false;
-        for _ in 0..8 {
-            if frame(&mut app, 110, 40).contains("WIDGET") {
-                seen_widget = true;
-                break;
-            }
-            app.handle_key(key(KeyCode::PageDown, false));
-        }
-        assert!(seen_widget, "the vi layer is documented too");
+        app.handle_key(key(KeyCode::Char('W'), false)); // the WIDGETS mnemonic
+        let widgets = frame(&mut app, 110, 40);
+        assert!(
+            widgets.contains("visual mode"),
+            "the vi layer is documented too — it is not in the keymap, so \
+             nothing else could enumerate it: {widgets}"
+        );
 
-        // It SEARCHES. A keymap this size is a reference, and a reference you
-        // cannot search is one you scroll past.
+        // It SEARCHES — within the active tab, so a hit never moves the page
+        // out from under the operator. Back to NAV first, where `float` lives.
+        app.handle_key(key(KeyCode::Char('N'), false));
         app.handle_key(key(KeyCode::Char('f'), false));
         app.handle_key(key(KeyCode::Char('l'), false));
         app.handle_key(key(KeyCode::Char('t'), false));
@@ -9681,9 +9854,9 @@ mod tests {
         let found = frame(&mut app, 110, 40);
         assert!(found.contains("float"), "fuzzy match: {found}");
         assert!(found.contains("match(es)"), "and a count: {found}");
-        // The layer heading stays, because a hit still has to say which layer
-        // it belongs to — that is most of what the page teaches.
-        assert!(found.contains("WINDOWS"), "{found}");
+        // The rail stays, so a hit still says which layer it belongs to — that
+        // is most of what the page teaches.
+        assert!(found.contains("NAV"), "{found}");
         // A query that matches NOTHING drops every section rather than leaving
         // a page of empty headings — a heading with no rows claims the layer
         // has no keys.
@@ -9692,9 +9865,10 @@ mod tests {
         }
         let none = frame(&mut app, 110, 40);
         assert!(none.contains("0 match"), "the count says so: {none}");
-        for section in ["WINDOWS", "WIDGET", "APPLICATION"] {
-            assert!(!none.contains(section), "{section} was dropped: {none}");
-        }
+        assert!(
+            none.contains("nothing matches"),
+            "the tab says so rather than showing a bare heading: {none}"
+        );
         app.handle_key(key(KeyCode::Char('u'), true)); // clear the query
 
         // `Ctrl-W` clears the word here as in every other prompt.

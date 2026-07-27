@@ -139,6 +139,18 @@ fn code_name(code: KeyCode) -> String {
     }
 }
 
+/// One row of the help page: what to press, what it does, and — when there is
+/// one — the command that does the same thing.
+///
+/// The command is what makes the page usable rather than merely readable: a row
+/// can be run from the `:` line without first memorising its key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelpRow {
+    pub keys: String,
+    pub help: String,
+    pub command: Option<String>,
+}
+
 /// One binding: a mode, a key sequence, the action name it fires, and help.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -530,7 +542,7 @@ impl Keymap {
     /// modified first chord is a window command, a bare one is content. So a
     /// binding added later lands in the right section by construction, and a
     /// binding that lands in a surprising one is telling you it broke the rule.
-    pub fn help_sections(&self, mode: &str) -> Vec<(&'static str, Vec<(String, String)>)> {
+    pub fn help_sections(&self, mode: &str) -> Vec<(&'static str, Vec<HelpRow>)> {
         let mut windows = Vec::new();
         let mut content = Vec::new();
         for b in self.bindings.iter().filter(|b| b.mode == mode) {
@@ -545,15 +557,24 @@ impl Keymap {
             } else {
                 b.help.clone()
             };
+            let row = HelpRow {
+                keys,
+                help: label,
+                // Every binding names an ACTION, and an action is a command or
+                // a tree verb — so a help row can hand it to the `:` line and
+                // the operator can run it without learning the key first.
+                command: Some(b.action.clone()),
+            };
             let modified = b.seq.first().is_some_and(|c| c.ctrl || c.alt);
             if modified {
-                windows.push((keys, label));
+                windows.push(row);
             } else {
-                content.push((keys, label));
+                content.push(row);
             }
         }
-        windows.sort();
-        content.sort();
+        let by_key = |a: &HelpRow, b: &HelpRow| a.keys.cmp(&b.keys);
+        windows.sort_by(by_key);
+        content.sort_by(by_key);
         let mut out = Vec::new();
         if !windows.is_empty() {
             out.push(("WINDOWS · i3 — navigate and arrange panes", windows));

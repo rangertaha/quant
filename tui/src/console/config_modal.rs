@@ -228,12 +228,8 @@ pub fn mode_in(config: &Value) -> Option<&str> {
 /// How wide the rail's LABEL column is — the longest label, flush left against
 /// the modal's edge, plus one trailing space before the divider.
 pub fn rail_width() -> u16 {
-    Tab::ALL
-        .iter()
-        .map(|t| super::text::cols(t.as_str()) as u16)
-        .max()
-        .unwrap_or(8)
-        + 1
+    let labels: Vec<&str> = Tab::ALL.iter().map(|t| t.as_str()).collect();
+    super::ui::rail_width(&labels)
 }
 
 /// The rail's total footprint: its labels plus the divider column.
@@ -631,57 +627,19 @@ fn render_rail(
     theme: &Theme,
     tab: Tab,
     inner: Rect,
-    rail_w: u16,
+    _rail_w: u16,
     footer_top: u16,
 ) -> Vec<TabHit> {
-    let mut hits = Vec::new();
-    for (i, t) in Tab::ALL.iter().enumerate() {
-        let y = inner.y + i as u16;
-        if y >= footer_top {
-            break; // never draw over the stacked buttons
-        }
-        let active = *t == tab;
-        // The label is the plain word with its FIRST LETTER lit — the key that
-        // jumps here. A `S: ` prefix said the same thing in three more columns
-        // and read like a list index rather than a shortcut.
-        let (key, rest) = t.splits_at_mnemonic();
-        let pad = (rail_w as usize).saturating_sub(t.as_str().chars().count());
-        let (key_style, rest_style) = if active {
-            (theme.cursor(), theme.cursor())
-        } else {
-            (theme.focus(), theme.muted())
-        };
-        // Flush against the modal's left edge — a leading pad column would push
-        // every label off the frame it belongs to.
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(key, key_style),
-                Span::styled(rest, rest_style),
-                Span::styled(
-                    " ".repeat(pad),
-                    if active {
-                        theme.cursor()
-                    } else {
-                        theme.muted()
-                    },
-                ),
-            ])),
-            Rect::new(inner.x, y, rail_w, 1),
-        );
-        hits.push((inner.x, inner.x + rail_w - 1, y, *t));
-    }
-    // The divider: the rail is a menu beside the content, and without a rule
-    // between them a long label and a body line read as one sentence.
-    let x = inner.x + rail_w;
-    // Full height, past the last label and down beside the status row, so the
-    // column reads as one from top to bottom instead of stopping short.
-    for y in inner.y..inner.y + inner.height {
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled("│", theme.border(false)))),
-            Rect::new(x, y, 1, 1),
-        );
-    }
-    hits
+    // The shared element — see [`ui::rail`]. The help page wanted the same rail,
+    // which is the moment it stops being this screen's chrome: two of them would
+    // drift into the same rail with a different divider and a hit box off by one
+    // on whichever was touched last.
+    let labels: Vec<&str> = Tab::ALL.iter().map(|t| t.as_str()).collect();
+    let active = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
+    super::ui::rail(f, theme, &labels, active, inner, footer_top)
+        .into_iter()
+        .map(|(x0, x1, y, i)| (x0, x1, y, Tab::ALL[i]))
+        .collect()
 }
 
 /// The header: the source dropdown and the refresh interval, on the SOURCE tab.
