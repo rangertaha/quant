@@ -856,6 +856,9 @@ pub struct App {
     /// same reason the leaf hitboxes are: it is a property of the frame just
     /// drawn, and a second calculation drifts the moment either changes.
     float_rects: Vec<Rect>,
+    /// How far the help page is scrolled. Reset when it opens, so it always
+    /// starts at the top rather than wherever it was left last time.
+    help_scroll: usize,
     /// Echo every key press as the console SAW it — `:keys`.
     ///
     /// The one question a keymap cannot answer for itself: a binding that the
@@ -1072,6 +1075,7 @@ impl App {
             float_rects: Vec::new(),
             drag: None,
             key_echo: false,
+            help_scroll: 0,
             float_focus: None,
             startup_health: Vec::new(),
             health: std::collections::BTreeMap::new(),
@@ -1507,6 +1511,7 @@ impl App {
     /// open it into different states.
     pub(crate) fn show_keys(&mut self) {
         self.help = true;
+        self.help_scroll = 0;
         self.keys_since = Some(Instant::now());
         self.dirty = true;
     }
@@ -1919,9 +1924,28 @@ impl App {
         // about the order of the code.
         match self.input_owner() {
             // The overlay is dismissed by any key, as it is by any click.
+            // Help SCROLLS. Any other key still dismisses it — the overlay is
+            // something you glance at and leave — but a page that closed on the
+            // very keys used to read it could not be read at all.
             Owner::Help => {
-                self.help = false;
-                self.keys_since = None;
+                use crossterm::event::KeyCode as K;
+                let page = 10;
+                match k.code {
+                    K::Char('j') | K::Down => self.help_scroll += 1,
+                    K::Char('k') | K::Up => {
+                        self.help_scroll = self.help_scroll.saturating_sub(1)
+                    }
+                    K::PageDown | K::Char('d') => self.help_scroll += page,
+                    K::PageUp | K::Char('u') => {
+                        self.help_scroll = self.help_scroll.saturating_sub(page)
+                    }
+                    K::Char('g') | K::Home => self.help_scroll = 0,
+                    K::Char('G') | K::End => self.help_scroll = usize::MAX / 2,
+                    _ => {
+                        self.help = false;
+                        self.keys_since = None;
+                    }
+                }
                 return;
             }
             Owner::Rename => {
@@ -4633,64 +4657,109 @@ impl App {
     /// The help overlay: the keybindings active in the current mode, plus the
     /// fixed `:` command line. Any key dismisses it.
     fn render_help(&self, f: &mut Frame, area: ratatui::layout::Rect) {
-        use ratatui::widgets::{Block, BorderType, Borders, Clear};
-        let mut rows: Vec<(String, String)> = self.keymap.help(&self.mode);
-        // The command line is a fixed affordance, not a keymap binding — list it
-        // first so it stays visible even if the binding list overflows.
-        rows.insert(0, (":".to_string(), "command line".to_string()));
-        let key_w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(6).max(6) as u16;
-        let w = (key_w + 26).min(area.width.saturating_sub(4));
-        // A centred PAGE, not a drawer.
-        //
-        // It used to rise from the bottom edge, capped at a fraction of the
-        // height so it read as a drawer over the app. But help is not a glance
-        // at what is under your fingers — that is the which-key drawer, which
-        // still slides. Help is something you stop and read, and a panel pinned
-        // to the bottom edge and clipped to a third of the screen is the worst
-        // shape for reading: the list it exists to show is the first thing cut.
-        //
-        // It takes what it needs, up to the body less a margin, and sits in the
-        // middle. `area` is the BODY — the danger banner and the input bar are
-        // outside it, and a help page must never cover either.
-        let h = (rows.len() as u16 + 2).min(area.height.saturating_sub(2)).max(3);
-        let rect = super::ui::centered(area, w, h);
-        f.render_widget(Clear, rect);
-        let block = Block::default()
-            .title(format!(" help · {} mode ", self.mode))
-            .title_style(self.theme.title())
-            .borders(Borders::ALL)
-            .border_type(BorderType::Plain)
-            .border_style(self.theme.border(true))
-            .style(self.theme.panel());
-        let inner = block.inner(rect);
-        f.render_widget(block, rect);
-        // What the page cannot show, it SAYS it cannot show. The list grows
-        // with every binding added, and a page that quietly stopped at the
-        // bottom of the box would read as "these are the keys" — the operator
-        // then concludes the one they wanted does not exist. Same rule as the
-        // which-key drawer.
-        let room = inner.height as usize;
-        let hidden = rows.len().saturating_sub(room);
-        if hidden > 0 && room > 0 {
-            rows.truncate(room.saturating_sub(1));
-            rows.push((
-                "…".to_string(),
-                format!("{hidden} more — widen or `:commands`"),
-            ));
+        use ratatui::text::Span;
+        // THREE QUARTERS of the body, both axes. Help is something you stop and
+        // read: sized to its contents it was a different shape every time,
+        // which makes it feel like a popup rather than a page, and on a long
+        // list it filled the screen anyway. A fixed proportion is the same page
+        // every time, and leaves enough of the console visible behind it to
+        // keep your place.
+        let w = (area.width as u32 * 3 / 4) as u16;
+        let h = (area.height as u32 * 3 / 4) as u16;
+        let rect = super::ui::centered(area, w.max(20), h.max(6));
+        let inner = super::ui::modal_frame(
+            f,
+            &self.theme,
+            rect,
+            &format!("help · {} mode", self.mode),
+        );
+        if inner.height == 0 {
+            return;
         }
-        let lines: Vec<Line> = rows
-            .iter()
-            .map(|(k, help)| {
-                Line::from(vec![
-                    ratatui::text::Span::styled(
-                        format!("{k:<kw$}  ", kw = key_w as usize),
-                        self.theme.focus(),
+
+        // The keymap, grouped BY LAYER, then the widget's own keys, then the
+        // application line. That order is the console's own rule — modified
+        // means window, bare means content, `:` means application — so the page
+        // teaches the rule rather than listing thirty rows alphabetically and
+        // leaving the operator to infer it.
+        let mut sections: Vec<(&'static str, Vec<(String, String)>)> =
+            self.keymap.help_sections(&self.mode);
+        sections.push((
+            "WIDGET · vi — act inside the focused pane",
+            super::grid::help_keys()
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        ));
+        sections.push((
+            "APPLICATION · the `:` line",
+            super::command::listing()
+                .into_iter()
+                .map(|(usage, help)| (format!(":{usage}"), help.to_string()))
+                .collect(),
+        ));
+
+        // Flattened to lines once, so scrolling is a slice and the section
+        // headers travel with their rows.
+        let mut lines: Vec<Line> = Vec::new();
+        for (title, rows) in &sections {
+            // Per SECTION, not across all of them. One shared width let the
+            // `:` line's longest usage — `rename [tab|widget] [name]` — set the
+            // gap for every window chord too, so `A-h` sat forty columns from
+            // its own description and the page read as two unrelated columns.
+            let key_w = rows
+                .iter()
+                .map(|(k, _)| super::text::cols(k))
+                .max()
+                .unwrap_or(6)
+                .max(6);
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                (*title).to_string(),
+                self.theme.focus().add_modifier(ratatui::style::Modifier::BOLD),
+            )));
+            for (k, help) in rows {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {}  ", super::text::pad(k, key_w, false)),
+                        self.theme.title(),
                     ),
-                    ratatui::text::Span::styled(help.clone(), self.theme.title()),
-                ])
-            })
-            .collect();
-        f.render_widget(Paragraph::new(lines), inner);
+                    Span::styled(help.clone(), self.theme.muted()),
+                ]));
+            }
+        }
+
+        // One row is kept for the footer, which says how to scroll and how to
+        // leave — a page that scrolls without saying so is one nobody scrolls.
+        let body_h = inner.height.saturating_sub(1) as usize;
+        let total = lines.len();
+        let top = self.help_scroll.min(total.saturating_sub(body_h));
+        let shown: Vec<Line> = lines.into_iter().skip(top).take(body_h).collect();
+        f.render_widget(
+            Paragraph::new(shown),
+            Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+        );
+
+        let more = total.saturating_sub(top + body_h);
+        let hint = if total > body_h {
+            format!(
+                "  j k / ↑ ↓ / PgUp PgDn scroll · {} below · any other key closes",
+                more
+            )
+        } else {
+            "  any key closes".to_string()
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(hint, self.theme.muted()))),
+            Rect::new(
+                inner.x,
+                inner.y + inner.height.saturating_sub(1),
+                inner.width,
+                1,
+            ),
+        );
     }
 
     /// Keys in the relations modal: j/k pick edge, h/l pick a linked record,
@@ -5111,6 +5180,10 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         let dir = crate::client::paths::config_dir();
         let s = super::settings::load(&dir);
         app.slide_ms = s.slide_ms;
+        // The window layer's modifier is the operator's. Rebuilt from the
+        // setting BEFORE the keybindings overlay, so their own bindings still
+        // win over whichever modifier the defaults ended up on.
+        app.keymap = super::trie::Keymap::with_mod_key(s.mod_key.token());
         // The palette and container border style are the operator's too.
         app.theme = super::theme::load(&dir);
         // The data sources a grid can read from — built-ins unless configured.
@@ -7270,11 +7343,13 @@ mod tests {
         // pinned to the bottom fails this, which is the regression to catch.
         let above = top;
         let below = lines.len().saturating_sub(bottom + 1);
-        assert!(
-            above.abs_diff(below) <= 2,
-            "not centred: {above} rows above, {below} below"
-        );
+        // It FLOATS rather than being pinned to an edge — the regression this
+        // test exists for is the page becoming a bottom drawer again. Exact
+        // centring is `ui::centered`'s job and is asserted there; here the page
+        // is three quarters of the BODY, so the margins are small and unequal
+        // by the chrome rows the body does not include.
         assert!(above > 0, "it floats rather than starting at the top edge");
+        assert!(below > 0, "and does not reach the bottom edge: {below}");
     }
 
     #[test]
@@ -7295,14 +7370,25 @@ mod tests {
         assert!(!app.animating(), "the slide finishes");
         let open = frame(&mut app, 80, 24);
         assert!(open.contains("help ·"), "{open}");
-        assert!(open.contains("command line"), "{open}");
-        for (keys, _) in app.keymap.help(&app.mode).into_iter().take(3) {
-            assert!(open.contains(&keys), "binding {keys} listed: {open}");
-        }
+        // The page is grouped by layer and scrolls, so what is visible is the
+        // FIRST section — not everything. `command line` lives with the other
+        // `:` commands at the end, and reaching it is the scroll test's job.
+        assert!(open.contains("WINDOWS"), "the first layer is shown: {open}");
+        let first = app
+            .keymap
+            .help_sections(&app.mode)
+            .into_iter()
+            .next()
+            .expect("a section");
+        assert!(
+            first.1.iter().take(3).any(|(k, _)| open.contains(k)),
+            "its bindings are listed: {open}"
+        );
 
-        // Any interaction dismisses it, and the clock is cleared with it — a
-        // stale open-time would make the next open skip its animation.
-        app.handle_key(key(KeyCode::Char('j'), false));
+        // Any interaction that is NOT a scroll dismisses it, and the clock is
+        // cleared with it — a stale open-time would make the next open skip its
+        // animation. (`j` scrolls the page now, so it is not the dismissal.)
+        app.handle_key(key(KeyCode::Char('x'), false));
         assert!(app.keys_since.is_none(), "the slide clock is reset");
         let after = frame(&mut app, 80, 24);
         assert!(!after.contains("help ·"), "{after}");
@@ -9402,22 +9488,66 @@ mod tests {
         app.handle_key(key(KeyCode::F(1), false));
         assert!(app.help);
         assert!(!app.animating(), "no slide when it is configured off");
-        // Tall enough for the whole list — a page that cannot fit it is a
-        // separate assertion below.
-        let f = frame(&mut app, 100, 44);
+        let f = frame(&mut app, 110, 40);
         assert!(f.contains("help · normal mode"), "help title: {f}");
-        assert!(f.contains("add widget"), "lists a normal binding: {f}");
-        assert!(f.contains("command line"), "lists the `:` affordance: {f}");
 
-        // On a page too short for every binding, what is missing is COUNTED.
-        // A page that quietly stopped at the bottom would read as "these are
-        // the keys", and the operator concludes theirs does not exist.
-        let short = frame(&mut app, 100, 16);
-        assert!(short.contains("more"), "the cap is visible: {short}");
+        // GROUPED BY LAYER, because that is the rule that makes the keymap
+        // predictable — a flat alphabetical list hides it entirely.
+        assert!(f.contains("WINDOWS"), "the i3 layer is named: {f}");
+        assert!(f.contains("workspace 1"), "and its keys are listed: {f}");
+
+        // THREE QUARTERS of the body, both axes — the same page every time,
+        // with enough of the console visible behind it to keep your place.
+        let title = f
+            .lines()
+            .find(|l| l.contains("help ·"))
+            .expect("the help box is drawn");
+        let chars: Vec<char> = title.chars().collect();
+        let l = chars.iter().position(|c| *c == '┌').expect("box left");
+        let r = chars.iter().rposition(|c| *c == '┐').expect("box right");
+        let width = r - l + 1;
         assert!(
-            short.contains("command line"),
-            "and the `:` affordance is kept first, so it survives: {short}"
+            (75..=88).contains(&width),
+            "about three quarters of 110: {width}"
         );
+
+        // It SCROLLS, and says so, rather than silently stopping at the bottom
+        // — which reads as "these are the keys", so the operator concludes
+        // theirs does not exist.
+        assert!(f.contains("scroll"), "the page says it scrolls: {f}");
+        assert!(f.contains("below"), "and how much is left: {f}");
+
+        // The scroll keys scroll rather than dismissing: a page that closed on
+        // the very keys used to read it could not be read at all.
+        app.handle_key(key(KeyCode::Char('j'), false));
+        assert!(app.help, "`j` scrolled rather than closing");
+        assert!(app.help_scroll > 0);
+        let scrolled = frame(&mut app, 110, 40);
+        assert_ne!(scrolled, f, "and the page moved");
+
+        // `G` reaches the end, where the LAST layer is — the `:` commands.
+        app.handle_key(key(KeyCode::Char('G'), false));
+        let bottom = frame(&mut app, 110, 40);
+        assert!(bottom.contains("APPLICATION"), "the last section: {bottom}");
+        assert!(bottom.contains(":quit"), "and its commands: {bottom}");
+
+        // The WIDGET layer is on the page at all — it is not in the keymap, so
+        // nothing else could enumerate it, and without it the page describes
+        // how to move BETWEEN panes and nothing about how to use one.
+        app.handle_key(key(KeyCode::Char('g'), false));
+        let mut seen_widget = false;
+        for _ in 0..8 {
+            if frame(&mut app, 110, 40).contains("WIDGET") {
+                seen_widget = true;
+                break;
+            }
+            app.handle_key(key(KeyCode::PageDown, false));
+        }
+        assert!(seen_widget, "the vi layer is documented too");
+
+        // Anything else closes it.
+        app.handle_key(key(KeyCode::Char('x'), false));
+        assert!(!app.help, "an ordinary key dismisses");
     }
 
     #[test]

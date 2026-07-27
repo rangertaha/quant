@@ -361,6 +361,15 @@ pub struct Keymap {
     bindings: Vec<Binding>,
 }
 
+impl Keymap {
+    /// The keymap with the window layer on `modifier`.
+    pub fn with_mod_key(modifier: &str) -> Keymap {
+        Keymap {
+            bindings: default_bindings_with(modifier),
+        }
+    }
+}
+
 impl Default for Keymap {
     fn default() -> Self {
         Keymap {
@@ -510,6 +519,51 @@ impl Keymap {
 
     /// Every binding active in `mode`, as `(keys, help)` pairs, for the help
     /// overlay. Sorted by key sequence so the list is stable frame to frame.
+    /// The bindings for `mode`, grouped by the LAYER they belong to.
+    ///
+    /// The console is a hybrid — i3 for the tiling system, vi for everything
+    /// inside it — and a flat alphabetical list hides that completely. Grouped,
+    /// the help page teaches the rule that makes the whole keymap predictable
+    /// rather than asking the operator to memorise thirty rows.
+    ///
+    /// The grouping is DERIVED from the rule, not maintained beside it: a
+    /// modified first chord is a window command, a bare one is content. So a
+    /// binding added later lands in the right section by construction, and a
+    /// binding that lands in a surprising one is telling you it broke the rule.
+    pub fn help_sections(&self, mode: &str) -> Vec<(&'static str, Vec<(String, String)>)> {
+        let mut windows = Vec::new();
+        let mut content = Vec::new();
+        for b in self.bindings.iter().filter(|b| b.mode == mode) {
+            let keys = b
+                .seq
+                .iter()
+                .map(Chord::display)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let label = if b.help.is_empty() {
+                b.action.clone()
+            } else {
+                b.help.clone()
+            };
+            let modified = b.seq.first().is_some_and(|c| c.ctrl || c.alt);
+            if modified {
+                windows.push((keys, label));
+            } else {
+                content.push((keys, label));
+            }
+        }
+        windows.sort();
+        content.sort();
+        let mut out = Vec::new();
+        if !windows.is_empty() {
+            out.push(("WINDOWS · i3 — navigate and arrange panes", windows));
+        }
+        if !content.is_empty() {
+            out.push(("TABS · vi — motions between root tabs", content));
+        }
+        out
+    }
+
     pub fn help(&self, mode: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self
             .bindings
@@ -546,6 +600,32 @@ fn b(mode: &str, keys: &str, action: &str, help: &str) -> Binding {
 }
 
 /// The built-in defaults. `normal` = the tile/window layer + global keys.
+/// The defaults with the window layer on `modifier` — `"alt"` or `"ctrl"`.
+///
+/// The mod key is a SETTING, so the bindings are generated with it rather than
+/// written with one baked in. Spelled by substitution on the token, which is why
+/// every window binding below uses the `mod-` placeholder: two lists, one per
+/// modifier, would be two lists to keep in step, and the one nobody is using
+/// would rot.
+pub fn default_bindings_with(modifier: &str) -> Vec<Binding> {
+    default_bindings()
+        .into_iter()
+        .map(|mut b| {
+            // Only the window layer carries the mod key. A CONTENT binding
+            // (`g t`) is bare by the hybrid's rule and must stay bare.
+            if modifier != "alt" {
+                for c in &mut b.seq {
+                    if c.alt {
+                        c.alt = false;
+                        c.ctrl = true;
+                    }
+                }
+            }
+            b
+        })
+        .collect()
+}
+
 fn default_bindings() -> Vec<Binding> {
     vec![
         // THE MOD KEY IS ALT.
@@ -714,6 +794,51 @@ mod tests {
             }
         );
         assert!(!p.is_active(), "reset after firing");
+    }
+
+    /// The window layer follows the configured mod key, and the CONTENT layer
+    /// does not move with it — bare stays bare, which is the hybrid's rule.
+    #[test]
+    fn the_mod_key_moves_the_window_layer_and_leaves_content_alone() {
+        let alt = Keymap::with_mod_key("alt");
+        let ctrl = Keymap::with_mod_key("ctrl");
+
+        let focus = |km: &Keymap| {
+            km.all()
+                .iter()
+                .find(|b| b.action == "focus-left")
+                .map(|b| *b.seq.first().expect("a chord"))
+                .expect("focus-left is bound")
+        };
+        assert!(focus(&alt).alt && !focus(&alt).ctrl, "{:?}", focus(&alt));
+        assert!(focus(&ctrl).ctrl && !focus(&ctrl).alt, "{:?}", focus(&ctrl));
+        assert_eq!(focus(&alt).code, focus(&ctrl).code, "the LETTER is the same");
+
+        // `g t` is vi's, and stays bare under either mod key: a content binding
+        // that acquired a modifier would have moved layers.
+        for km in [&alt, &ctrl] {
+            let g = km
+                .all()
+                .iter()
+                .find(|b| b.action == "tab-next")
+                .map(|b| *b.seq.first().expect("a chord"))
+                .expect("bound");
+            assert!(!g.alt && !g.ctrl, "content stays bare: {g:?}");
+        }
+
+        // Under `ctrl`, the window layer really does answer the chord.
+        let mut p = Pending::default();
+        assert_eq!(
+            ctrl.resolve(
+                "normal",
+                &mut p,
+                Chord { code: KeyCode::Char('h'), ctrl: true, alt: false }
+            ),
+            Resolve::Action {
+                name: "focus-left".into(),
+                count: None
+            }
+        );
     }
 
     /// The hybrid's rule, asserted: modified means WINDOW, bare means CONTENT.

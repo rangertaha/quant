@@ -545,6 +545,27 @@ pub enum EditSection {
     Alert,
 }
 
+/// The keys that act INSIDE a focused widget — the vi half of the hybrid.
+///
+/// Listed here because they are handled here: these are not keymap bindings, so
+/// nothing else in the console can enumerate them. The help page used to show
+/// only the keymap, which meant it described how to move BETWEEN panes and said
+/// nothing whatever about how to use one — the half an operator needs first.
+pub fn help_keys() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("j k / ↑ ↓", "move the cursor"),
+        ("h l / ← →", "move the column cursor"),
+        ("^d ^u", "half a page"),
+        ("g G", "first row / last row"),
+        ("/", "search the rows"),
+        ("v", "visual mode — select rows"),
+        ("y", "yank the selection"),
+        ("Enter", "submit the selection"),
+        ("i", "configure this widget"),
+        ("Esc", "clear the mark"),
+    ]
+}
+
 /// Most alerts one poll may raise.
 ///
 /// This is a bound on WORK, not on taste. Each fired alert becomes a

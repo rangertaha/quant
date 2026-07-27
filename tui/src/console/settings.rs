@@ -17,6 +17,26 @@ use serde::Deserialize;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// The MOD KEY the window layer is bound to — `alt` or `ctrl`.
+    ///
+    /// First in the file because it is the setting most likely to need changing
+    /// and the one that changes the most: every window command carries it, so a
+    /// terminal that eats `Alt` chords makes the whole tiling layer unreachable
+    /// until this is switched. An operator who has just discovered that should
+    /// find it on the first line, not hunt for it.
+    ///
+    /// `alt` by default — i3's own `Mod1`, and a TUI otherwise barely uses it.
+    /// `ctrl` is the escape hatch for a terminal that will not deliver Alt, with
+    /// a real cost: the console's text editing owns `ctrl-w`, `ctrl-u`,
+    /// `ctrl-n` and `ctrl-p` inside every prompt, and those keep their editing
+    /// meaning while typing whatever the mod key is. So `ctrl-w` closes a pane
+    /// in normal mode and still deletes a word on the `:` line.
+    ///
+    /// Only these two: `Super`/Mod4 never reaches a terminal application — the
+    /// window manager takes it first, which is exactly why i3 can use it and
+    /// this cannot. Offering it would be offering a setting that silently does
+    /// nothing.
+    pub mod_key: ModKey,
     /// How long a sliding panel takes to open, in milliseconds. `0` disables
     /// the animation — for a test, a screen reader, a slow terminal, or simply
     /// an operator who does not want motion.
@@ -37,9 +57,29 @@ pub struct Settings {
     pub keys_height_pct: u16,
 }
 
+/// Which modifier the window layer uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ModKey {
+    #[default]
+    Alt,
+    Ctrl,
+}
+
+impl ModKey {
+    /// The token `keybindings` spells it with — `alt-h`, `ctrl-h`.
+    pub fn token(self) -> &'static str {
+        match self {
+            ModKey::Alt => "alt",
+            ModKey::Ctrl => "ctrl",
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            mod_key: ModKey::Alt,
             slide_ms: super::ui::SLIDE_MS,
             keys_height_pct: 75,
         }
@@ -59,13 +99,32 @@ pub fn default_file() -> String {
     // The deprecated key is NOT written into a fresh file: it is accepted for
     // files that already have it, never offered to new ones.
     format!(
-        "# Console behaviour. Every key is optional; anything absent uses the\n\
-         # built-in default, so an empty file is a valid file.\n\
-         \n\
-         # How long a sliding panel takes to open, in milliseconds.\n\
-         # 0 disables the animation — for a test, a screen reader, a slow\n\
-         # terminal, or simply not wanting motion.\n\
-         slide_ms = {}\n",
+        "\
+# Console behaviour. Every key is optional; anything absent uses the built-in
+# default, so an empty file is a valid file.
+
+# THE MOD KEY — which modifier the window layer uses: \"alt\" or \"ctrl\".
+#
+# First, because it is the one most likely to need changing. Every window
+# command carries it (mod+h focus left, mod+v split, mod+f float), so a terminal
+# that swallows Alt chords leaves the whole tiling layer unreachable until this
+# is switched. Use `:keys` to see how a chord actually arrived.
+#
+# \"alt\" is i3's own Mod1 and a TUI barely uses it otherwise. \"ctrl\" is the
+# escape hatch, and it costs something: ctrl-w / ctrl-u / ctrl-n / ctrl-p keep
+# their text-editing meaning inside every prompt, so ctrl-w closes a pane in
+# normal mode and still deletes a word on the `:` line.
+#
+# Super/Mod4 is not offered: the window manager takes it before a terminal
+# application ever sees it, which is why i3 can use it and this cannot.
+mod_key = \"{}\"
+
+# How long a sliding panel takes to open, in milliseconds.
+# 0 disables the animation — for a test, a screen reader, a slow terminal, or
+# simply not wanting motion.
+slide_ms = {}
+",
+        d.mod_key.token(),
         d.slide_ms
     )
 }
@@ -135,6 +194,40 @@ mod tests {
         );
         write(dir.path(), "");
         assert_eq!(load(dir.path()), Settings::default(), "empty = defaults");
+    }
+
+    /// The mod key is configurable, and it is the FIRST thing in the file —
+    /// the setting most likely to need changing, by an operator who has just
+    /// discovered their terminal eats Alt chords and has no tiling layer.
+    #[test]
+    fn the_mod_key_is_configurable_and_leads_the_file() {
+        assert_eq!(Settings::default().mod_key, ModKey::Alt, "i3's own Mod1");
+
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "mod_key = \"ctrl\"\n");
+        assert_eq!(load(dir.path()).mod_key, ModKey::Ctrl);
+        write(dir.path(), "mod_key = \"alt\"\n");
+        assert_eq!(load(dir.path()).mod_key, ModKey::Alt);
+
+        // An unknown modifier is refused rather than silently defaulted, so a
+        // typo does not look like it worked. Super/Mod4 is deliberately not an
+        // option: the window manager takes it before a terminal application
+        // sees it, so offering it would be offering a setting that does nothing.
+        write(dir.path(), "mod_key = \"super\"\n");
+        assert_eq!(load(dir.path()), Settings::default(), "refused, defaults");
+
+        // FIRST in the seeded file, ahead of every other key.
+        let seeded = default_file();
+        let keys: Vec<&str> = seeded
+            .lines()
+            .filter(|l| l.contains('=') && !l.trim_start().starts_with('#'))
+            .collect();
+        assert!(
+            keys.first().is_some_and(|l| l.starts_with("mod_key")),
+            "mod_key leads the file: {keys:?}"
+        );
+        // And it explains itself, which is why the file is TOML at all.
+        assert!(seeded.contains("# THE MOD KEY"), "{seeded}");
     }
 
     /// An existing install keeps working. The files moved to TOML because they
