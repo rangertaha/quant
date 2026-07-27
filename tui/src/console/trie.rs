@@ -692,6 +692,10 @@ fn default_bindings() -> Vec<Binding> {
         // between the layers. Same idea under the window leader.
         b("normal", "alt-f", "float-toggle", "float ⇄ tile"),
         b("normal", "alt-F", "float-focus", "focus float"),
+        // i3's `$mod+a` — focus the PARENT container, so the next command acts
+        // on the column rather than the pane in it. `alt-A` steps back down.
+        b("normal", "alt-a", "focus-parent", "select parent container"),
+        b("normal", "alt-A", "focus-child", "select child container"),
         b("normal", "alt-b", "layout-tabbed", "tabbed"),
         b("normal", "alt-B", "layout-stacked", "stacked"),
         // Rename, in place. `,` on each leader, the way `tmux` spells

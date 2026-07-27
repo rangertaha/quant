@@ -333,6 +333,59 @@ impl Tile {
         }
     }
 
+    /// The path of the container a command acts on.
+    ///
+    /// `selected` is the operator's `focus parent` selection, by id. It wins
+    /// when it is still an ANCESTOR of the focused pane — which is how the
+    /// selection expires without anything having to remember to clear it: move
+    /// focus to another pane and the id is no longer on the path, so the answer
+    /// falls back to the pane's own parent. i3 drops the selection the same way.
+    ///
+    /// One resolver, six verbs. Pin, unpin, theme, layout, toggle-split and
+    /// "which container is this" each computed the parent themselves, so
+    /// teaching one of them about a selection would have taught five of them
+    /// nothing and left the console disagreeing with itself about what "this
+    /// container" meant.
+    pub fn container_path(&self, selected: Option<u64>) -> Vec<usize> {
+        let path = self.focus_path();
+        if let Some(want) = selected {
+            let mut node = self;
+            for depth in 0..path.len() {
+                if node.id() == want {
+                    return path[..depth].to_vec();
+                }
+                match node {
+                    Tile::Split { children, .. } => match children.get(path[depth]) {
+                        Some(next) => node = next,
+                        None => break,
+                    },
+                    Tile::Leaf { .. } => break,
+                }
+            }
+        }
+        path[..path.len().saturating_sub(1)].to_vec()
+    }
+
+    /// The container `container_path` names, for reading.
+    pub fn container_at(&self, selected: Option<u64>) -> Option<&Tile> {
+        let path = self.container_path(selected);
+        if path.is_empty() {
+            Some(self)
+        } else {
+            self.at_path(&path)
+        }
+    }
+
+    /// The container `container_path` names, for writing.
+    fn container_at_mut(&mut self, selected: Option<u64>) -> &mut Tile {
+        let path = self.container_path(selected);
+        if path.is_empty() {
+            &mut *self
+        } else {
+            self.at_path_mut(&path)
+        }
+    }
+
     /// This container's own config overrides, if it is a container.
     pub fn container_config(&self) -> Option<&BTreeMap<String, Value>> {
         match self {
@@ -341,19 +394,13 @@ impl Tile {
         }
     }
 
-    /// Edit the focused node's CONTAINER config — its parent split's.
-    ///
-    /// Beside `set_parent_layout` and `set_parent_fixed` for the reason all
-    /// three are here: the arithmetic that finds a node's parent belongs in one
-    /// place. Returns false when there is no container to edit.
-    pub fn with_parent_config(&mut self, f: impl FnOnce(&mut BTreeMap<String, Value>)) -> bool {
-        let path = self.focus_path();
-        let target = if path.is_empty() {
-            &mut *self
-        } else {
-            self.at_path_mut(&path[..path.len() - 1])
-        };
-        match target {
+    /// Edit the acting container's config.
+    pub fn with_container_config(
+        &mut self,
+        selected: Option<u64>,
+        f: impl FnOnce(&mut BTreeMap<String, Value>),
+    ) -> bool {
+        match self.container_at_mut(selected) {
             Tile::Split { config, .. } => {
                 f(config);
                 true
@@ -362,15 +409,9 @@ impl Tile {
         }
     }
 
-    /// The focused node's container config, for reading.
-    pub fn parent_config(&self) -> Option<&BTreeMap<String, Value>> {
-        let path = self.focus_path();
-        let target = if path.is_empty() {
-            self
-        } else {
-            self.at_path(&path[..path.len() - 1])?
-        };
-        target.container_config()
+    /// The acting container's config, for reading.
+    pub fn acting_config(&self, selected: Option<u64>) -> Option<&BTreeMap<String, Value>> {
+        self.container_at(selected)?.container_config()
     }
 
     /// Set THIS container's layout, ignoring the fixed flag. The refusal lives
@@ -459,20 +500,6 @@ impl Tile {
         path
     }
 
-    /// The id of the focused node's CONTAINER — the "active container".
-    pub fn parent_container_id(&self) -> Option<u64> {
-        let path = self.focus_path();
-        let parent = if path.is_empty() {
-            self
-        } else {
-            self.at_path(&path[..path.len() - 1])?
-        };
-        match parent {
-            Tile::Split { id, .. } => Some(*id),
-            Tile::Leaf { .. } => None,
-        }
-    }
-
     /// Put focus back inside the container with this id, on whatever pane it
     /// holds. False when that container is gone.
     pub fn focus_container(&mut self, id: u64) -> bool {
@@ -498,6 +525,14 @@ impl Tile {
             return false;
         };
         self.focus_leaf(leaf)
+    }
+
+    /// How many panes this subtree holds.
+    pub fn pane_count(&self) -> usize {
+        match self {
+            Tile::Leaf { .. } => 1,
+            Tile::Split { children, .. } => children.iter().map(Tile::pane_count).sum(),
+        }
     }
 
     /// Does this subtree hold the pane `id`?
@@ -526,7 +561,7 @@ impl Tile {
 
     /// The node at `path`, read-only — the mirror of [`at_path_mut`], which
     /// stops short at a leaf the same way rather than indexing past it.
-    fn at_path(&self, path: &[usize]) -> Option<&Tile> {
+    pub(crate) fn at_path(&self, path: &[usize]) -> Option<&Tile> {
         let mut node = self;
         for &i in path {
             node = match node {
@@ -860,17 +895,18 @@ impl Tile {
         false
     }
 
-    /// The layout of the focused node's parent — the container a layout command
-    /// acts on.
-    pub fn parent_layout(&self) -> Option<SplitLayout> {
-        let path = self.focus_path();
-        let target = if path.is_empty() {
-            self
-        } else {
-            self.at_path(&path[..path.len() - 1])?
-        };
-        match target {
+    /// The layout of the container a layout command acts on.
+    pub fn parent_layout(&self, selected: Option<u64>) -> Option<SplitLayout> {
+        match self.container_at(selected)? {
             Tile::Split { layout, .. } => Some(*layout),
+            Tile::Leaf { .. } => None,
+        }
+    }
+
+    /// The id of the container a command acts on.
+    pub fn parent_container_id(&self, selected: Option<u64>) -> Option<u64> {
+        match self.container_at(selected)? {
+            Tile::Split { id, .. } => Some(*id),
             Tile::Leaf { .. } => None,
         }
     }
@@ -881,25 +917,13 @@ impl Tile {
     /// the path arithmetic that finds a node's parent belongs in one place, and
     /// a second copy is how the two come to disagree about which container is
     /// "this" one.
-    pub fn set_parent_fixed(&mut self, on: bool) -> bool {
-        let path = self.focus_path();
-        let target = if path.is_empty() {
-            &mut *self
-        } else {
-            self.at_path_mut(&path[..path.len() - 1])
-        };
-        target.set_fixed(on)
+    pub fn set_parent_fixed(&mut self, selected: Option<u64>, on: bool) -> bool {
+        self.container_at_mut(selected).set_fixed(on)
     }
 
-    /// Whether the focused node's parent refuses layout changes.
-    pub fn parent_is_fixed(&self) -> bool {
-        let path = self.focus_path();
-        let target = if path.is_empty() {
-            Some(self)
-        } else {
-            self.at_path(&path[..path.len() - 1])
-        };
-        target.is_some_and(Tile::is_fixed)
+    /// Whether the acting container refuses layout changes.
+    pub fn parent_is_fixed(&self, selected: Option<u64>) -> bool {
+        self.container_at(selected).is_some_and(Tile::is_fixed)
     }
 
     /// Toggle the focused node's parent between the two SPLIT orientations —
@@ -909,29 +933,24 @@ impl Tile {
     /// Cols, which is i3's behaviour and the useful one: the command's job is to
     /// get you into a split, and a key that silently did nothing on a tabbed
     /// container would read as broken. `Ctrl-w b` gets you back.
-    pub fn toggle_parent_split(&mut self) -> bool {
-        if self.parent_is_fixed() {
+    pub fn toggle_parent_split(&mut self, selected: Option<u64>) -> bool {
+        if self.parent_is_fixed(selected) {
             return false;
         }
-        match self.parent_layout() {
-            Some(SplitLayout::Rows) => self.set_parent_layout(SplitLayout::Cols),
-            Some(SplitLayout::Cols) => self.set_parent_layout(SplitLayout::Rows),
+        match self.parent_layout(selected) {
+            Some(SplitLayout::Rows) => self.set_parent_layout(selected, SplitLayout::Cols),
+            Some(SplitLayout::Cols) => self.set_parent_layout(selected, SplitLayout::Rows),
             Some(SplitLayout::Tabbed | SplitLayout::Stacked) => {
-                self.set_parent_layout(SplitLayout::Cols)
+                self.set_parent_layout(selected, SplitLayout::Cols)
             }
             None => false,
         }
     }
 
     /// Change the focused pane's parent split layout (Rows↔Cols↔Tabbed↔Stacked).
-    pub fn set_parent_layout(&mut self, layout: SplitLayout) -> bool {
-        let path = self.focus_path();
+    pub fn set_parent_layout(&mut self, selected: Option<u64>, layout: SplitLayout) -> bool {
         let changed = {
-            let target = if path.is_empty() {
-                &mut *self
-            } else {
-                self.at_path_mut(&path[..path.len() - 1])
-            };
+            let target = self.container_at_mut(selected);
             // A FIXED container refuses. The workspace strip is the case that
             // matters: it is always tabs, and a stray layout key turning it
             // into a column split would rearrange the whole console rather
@@ -1671,12 +1690,12 @@ mod tests {
             vec![Tile::leaf("a"), Tile::leaf("b")],
         ));
         t.normalize();
-        assert_eq!(t.parent_layout(), Some(SplitLayout::Cols));
+        assert_eq!(t.parent_layout(None), Some(SplitLayout::Cols));
 
-        assert!(t.toggle_parent_split());
-        assert_eq!(t.parent_layout(), Some(SplitLayout::Rows), "cols → rows");
-        assert!(t.toggle_parent_split());
-        assert_eq!(t.parent_layout(), Some(SplitLayout::Cols), "and back");
+        assert!(t.toggle_parent_split(None));
+        assert_eq!(t.parent_layout(None), Some(SplitLayout::Rows), "cols → rows");
+        assert!(t.toggle_parent_split(None));
+        assert_eq!(t.parent_layout(None), Some(SplitLayout::Cols), "and back");
 
         // Not a dead key on a tabbed or stacked container: the point of the
         // command is to get INTO a split, and one that silently did nothing
@@ -1684,8 +1703,8 @@ mod tests {
         for from in [SplitLayout::Tabbed, SplitLayout::Stacked] {
             let mut t = rooted(split(from, vec![Tile::leaf("a"), Tile::leaf("b")]));
             t.normalize();
-            assert!(t.toggle_parent_split(), "{from:?} toggles");
-            assert_eq!(t.parent_layout(), Some(SplitLayout::Cols), "from {from:?}");
+            assert!(t.toggle_parent_split(None), "{from:?} toggles");
+            assert_eq!(t.parent_layout(None), Some(SplitLayout::Cols), "from {from:?}");
         }
 
         // The children are untouched — this changes how they are ARRANGED, not
@@ -1695,7 +1714,7 @@ mod tests {
             vec![Tile::leaf("a"), Tile::leaf("b"), Tile::leaf("c")],
         ));
         t.normalize();
-        t.toggle_parent_split();
+        t.toggle_parent_split(None);
         if let Tile::Split { children, .. } = workspace_of(&t) {
             assert_eq!(children.len(), 3);
         } else {
@@ -1706,7 +1725,7 @@ mod tests {
     #[test]
     fn set_parent_layout_changes_orientation() {
         let mut t = split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]);
-        assert!(t.set_parent_layout(SplitLayout::Rows));
+        assert!(t.set_parent_layout(None, SplitLayout::Rows));
         assert!(matches!(
             t,
             Tile::Split {

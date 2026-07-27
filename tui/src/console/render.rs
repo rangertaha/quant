@@ -11,7 +11,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 
 use super::theme::{Severity, Theme};
@@ -122,6 +122,11 @@ pub(crate) struct Ctx<'a> {
     hits: &'a mut Vec<LeafHit>,
     /// A rename in progress, drawn in place of the name it is replacing.
     rename: Option<&'a Rename>,
+    /// The container selected with `focus parent`, drawn around its whole area.
+    ///
+    /// A selection that changes what the next key does and shows nothing is a
+    /// mode you cannot see.
+    selected: Option<u64>,
     /// Scroll offset per leaf, for widgets that have no [`Grid`] to hold one.
     ///
     /// A grid windows its own rows. Everything else — account, flow, detail,
@@ -146,7 +151,14 @@ impl<'a> Ctx<'a> {
             hits,
             rename: None,
             scroll: None,
+            selected: None,
         }
+    }
+
+    /// Mark the container an operator selected with `focus parent`.
+    pub(crate) fn selecting(mut self, id: Option<u64>) -> Ctx<'a> {
+        self.selected = id;
+        self
     }
 
     /// Hand in the per-pane scroll offsets. A builder for the same reason
@@ -180,6 +192,18 @@ pub(crate) fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool
     let inherited = cx.theme;
     cx.theme = subtree_theme(inherited, tile);
     render_tree_inner(f, area, tile, on_focus, cx);
+    // The selection frame goes on LAST, over the subtree it encloses: a
+    // container has no chrome of its own to hang it on, and drawing it first
+    // would have the children paint over it.
+    if cx.selected == Some(tile.id()) && matches!(tile, Tile::Split { .. }) {
+        f.render_widget(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Double)
+                .border_style(cx.theme.focus()),
+            area,
+        );
+    }
     cx.theme = inherited;
 }
 

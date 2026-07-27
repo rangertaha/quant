@@ -879,6 +879,14 @@ pub struct App {
     /// same reason the leaf hitboxes are: it is a property of the frame just
     /// drawn, and a second calculation drifts the moment either changes.
     float_rects: Vec<Rect>,
+    /// The container an operator SELECTED with `focus parent`, by id.
+    ///
+    /// By id, not by a level count, because the selection has to expire when
+    /// the focus leaves it — and an id that is no longer an ancestor of the
+    /// focused pane simply stops matching. A level would have had to be reset
+    /// by every path that moves focus: the direction keys, a click, a workspace
+    /// switch, a close, a float toggle. One of them would have been missed.
+    selected: Option<u64>,
     /// Scroll offset per pane, for widgets with no [`Grid`] of their own.
     ///
     /// A grid windows its own rows and answers the wheel itself. Account, flow,
@@ -1129,6 +1137,7 @@ impl App {
             floats: Vec::new(),
             last_body: None,
             float_rects: Vec::new(),
+            selected: None,
             drag: None,
             key_echo: false,
             help_scroll: 0,
@@ -3184,7 +3193,7 @@ impl App {
             self.dirty = true;
             return;
         }
-        let ok = self.tree.set_parent_fixed(on);
+        let ok = self.tree.set_parent_fixed(self.selected, on);
         self.status = if ok {
             (
                 if on {
@@ -3212,9 +3221,10 @@ impl App {
             ["clear"] | ["reset"] | ["none"] => {
                 let had = self
                     .tree
-                    .parent_config()
+                    .acting_config(self.selected)
                     .is_some_and(|cfg| cfg.contains_key("theme"));
-                let ok = self.tree.with_parent_config(|cfg| {
+                let sel = self.selected;
+                let ok = self.tree.with_container_config(sel, |cfg| {
                     cfg.remove("theme");
                 });
                 self.status = match (ok, had) {
@@ -3259,7 +3269,7 @@ impl App {
         // only speak for a complete object.
         let mut merged: serde_json::Map<String, serde_json::Value> = self
             .tree
-            .parent_config()
+            .acting_config(self.selected)
             .and_then(|cfg| cfg.get("theme"))
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
@@ -3285,7 +3295,8 @@ impl App {
             return;
         }
 
-        let ok = self.tree.with_parent_config(|cfg| {
+        let sel = self.selected;
+        let ok = self.tree.with_container_config(sel, |cfg| {
             cfg.insert("theme".into(), candidate);
         });
         self.status = if ok {
@@ -3406,6 +3417,76 @@ impl App {
         );
     }
 
+    /// `focus parent` — select the container ABOVE the current selection.
+    ///
+    /// i3's `$mod+a`. The selection is what `:fixed`, `:theme` and the layout
+    /// keys act on, so this is how an operator says "I mean this column, not
+    /// this pane". It stops at the WORKSPACE: above that is the workspace strip,
+    /// which is pinned and is not the operator's to rearrange.
+    fn focus_parent(&mut self) {
+        let layer = self.focused_layer();
+        let path = layer.focus_path();
+        let here = layer.container_path(self.selected);
+        // The strip is `[]` in the tiling layer and a workspace is `[i]`, so a
+        // container path of one element is as far up as this goes. A float is
+        // its own root and has no strip, so it goes to `[]`.
+        let floor = usize::from(self.float_focus.is_none());
+        if here.len() <= floor || path.is_empty() {
+            self.status = ("already the outermost container".into(), Severity::Info);
+            return;
+        }
+        let up = &here[..here.len() - 1];
+        let Some(node) = (if up.is_empty() {
+            Some(self.focused_layer())
+        } else {
+            self.focused_layer().at_path(up)
+        }) else {
+            return;
+        };
+        self.selected = Some(node.id());
+        self.announce_selection();
+    }
+
+    /// `focus child` — step the selection back down toward the focused pane.
+    fn focus_child(&mut self) {
+        let Some(_) = self.selected else {
+            self.status = ("no container selected".into(), Severity::Info);
+            return;
+        };
+        let layer = self.focused_layer();
+        let path = layer.focus_path();
+        let here = layer.container_path(self.selected);
+        // One step down the focus path. Reaching the pane's own parent is the
+        // bottom: below that is the pane, which is not a container.
+        if here.len() + 1 >= path.len() {
+            self.selected = None;
+            self.status = ("selection cleared — commands act on this pane".into(), Severity::Info);
+            self.dirty = true;
+            return;
+        }
+        let down = &path[..here.len() + 1];
+        let Some(node) = self.focused_layer().at_path(down) else {
+            return;
+        };
+        self.selected = Some(node.id());
+        self.announce_selection();
+    }
+
+    /// Say what the selection now covers — a border alone does not say how many
+    /// panes are inside it when they are off screen.
+    fn announce_selection(&mut self) {
+        let layer = self.focused_layer();
+        let (kind, panes) = match layer.container_at(self.selected) {
+            Some(t @ Tile::Split { layout, .. }) => (layout.as_str(), t.pane_count()),
+            _ => ("container", 0),
+        };
+        self.status = (
+            format!("selected: {kind} container, {panes} pane(s)"),
+            Severity::Info,
+        );
+        self.dirty = true;
+    }
+
     /// `:move <n>` — i3's `move container to workspace n`.
     ///
     /// The pane LEAVES and focus STAYS, which is what i3 does: moving something
@@ -3419,7 +3500,7 @@ impl App {
         // Where we are NOW, by id — not by index. Taking the pane can empty the
         // workspace it left, and an empty workspace is removed, so every index
         // after it shifts.
-        let home = self.tree.parent_container_id();
+        let home = self.tree.parent_container_id(self.selected);
 
         // Out of whichever layer holds it, the same question `close` asks.
         let node = match self.float_focus.filter(|&i| i < self.floats.len()) {
@@ -4629,7 +4710,7 @@ impl App {
             "resize-shrink" => drop(self.tree.resize_focused(Dir::Right, -step)),
             // i3's `layout toggle split`: swap the container's orientation.
             "layout-toggle-split" | "layout-tabbed" | "layout-stacked"
-                if self.focused_layer().parent_is_fixed() =>
+                if self.focused_layer().parent_is_fixed(self.selected) =>
             {
                 // Refused, and it SAYS so. A fixed container that silently
                 // ignored the key would read as a broken key rather than as a
@@ -4639,12 +4720,23 @@ impl App {
                     Severity::Warn,
                 );
             }
-            "layout-toggle-split" => drop(self.focused_layer_mut().toggle_parent_split()),
+            "layout-toggle-split" => {
+                let sel = self.selected;
+                let _ = self.focused_layer_mut().toggle_parent_split(sel);
+            }
             // i3's `floating toggle` and `focus mode_toggle`.
+            "focus-parent" => self.focus_parent(),
+            "focus-child" => self.focus_child(),
             "float-toggle" => self.toggle_floating(),
             "float-focus" => self.cycle_float_focus(),
-            "layout-tabbed" => drop(self.focused_layer_mut().set_parent_layout(SplitLayout::Tabbed)),
-            "layout-stacked" => drop(self.focused_layer_mut().set_parent_layout(SplitLayout::Stacked)),
+            "layout-tabbed" => {
+                let sel = self.selected;
+                let _ = self.focused_layer_mut().set_parent_layout(sel, SplitLayout::Tabbed);
+            }
+            "layout-stacked" => {
+                let sel = self.selected;
+                let _ = self.focused_layer_mut().set_parent_layout(sel, SplitLayout::Stacked);
+            }
             "tab-next" => self.cycle_root_tab(1),
             "tab-prev" => self.cycle_root_tab(-1),
             // Anything not a tree verb falls through to the COMMAND registry,
@@ -4876,6 +4968,13 @@ impl App {
         }
 
         self.leaf_hits.clear();
+        // Read before the borrow: `container_path` walks the tree, and `Ctx`
+        // takes it mutably.
+        let selected = self
+            .tree
+            .container_at(self.selected)
+            .filter(|_| self.selected.is_some())
+            .map(Tile::id);
         let mut cx = super::render::Ctx::new(
             self.theme,
             &self.snapshot,
@@ -4883,7 +4982,8 @@ impl App {
             &mut self.leaf_hits,
         )
         .renaming(self.rename.as_ref())
-        .scrolled(&self.pane_scroll);
+        .scrolled(&self.pane_scroll)
+        .selecting(selected);
         // The tiling layer first, then the floating one ON TOP of it. Drawing
         // order IS z-order, and `leaf_hits` is appended in the same order, so a
         // click resolved from the END finds the topmost float before the pane
@@ -9064,11 +9164,11 @@ mod tests {
         // A real split to act on.
         app.handle_key(alt(KeyCode::Char('v'))); // split cols
         app.handle_key(key(KeyCode::Enter, false)); // take the picker's choice
-        let before = app.tree.parent_layout();
+        let before = app.tree.parent_layout(None);
         assert!(before.is_some(), "there is a parent split now");
 
         app.handle_key(alt(KeyCode::Char('e')));
-        let after = app.tree.parent_layout();
+        let after = app.tree.parent_layout(None);
         assert_ne!(after, before, "ctrl-w e swapped the orientation");
         assert!(
             matches!(after, Some(SplitLayout::Rows) | Some(SplitLayout::Cols)),
@@ -9077,7 +9177,7 @@ mod tests {
 
         // And back.
         app.handle_key(alt(KeyCode::Char('e')));
-        assert_eq!(app.tree.parent_layout(), before);
+        assert_eq!(app.tree.parent_layout(None), before);
     }
 
     /// `:events` opens the health board, and shows it filled rather than empty.
@@ -10423,10 +10523,10 @@ mod tests {
         };
         assert_eq!(strip_layout, SplitLayout::Tabbed);
 
-        let before = app.tree.parent_layout();
+        let before = app.tree.parent_layout(None);
         app.handle_key(alt(KeyCode::Char('e')));
         assert_ne!(
-            app.tree.parent_layout(),
+            app.tree.parent_layout(None),
             before,
             "the workspace toggled: {}",
             app.status.0
@@ -10438,10 +10538,10 @@ mod tests {
 
         // `:fixed` pins the workspace; `:dynamic` releases it.
         app.run_command("fixed");
-        assert!(app.tree.parent_is_fixed(), "{}", app.status.0);
-        let pinned = app.tree.parent_layout();
+        assert!(app.tree.parent_is_fixed(None), "{}", app.status.0);
+        let pinned = app.tree.parent_layout(None);
         app.handle_key(alt(KeyCode::Char('e')));
-        assert_eq!(app.tree.parent_layout(), pinned, "refused while pinned");
+        assert_eq!(app.tree.parent_layout(None), pinned, "refused while pinned");
         assert!(
             app.status.0.contains("fixed"),
             "and says why rather than looking like a broken key: {}",
@@ -10449,7 +10549,7 @@ mod tests {
         );
         app.run_command("dynamic");
         app.handle_key(alt(KeyCode::Char('e')));
-        assert_ne!(app.tree.parent_layout(), pinned, "and allowed again");
+        assert_ne!(app.tree.parent_layout(None), pinned, "and allowed again");
     }
 
     /// A workspace's title is its NUMBER — that is how it is reached.
@@ -10489,7 +10589,7 @@ mod tests {
         app.run_command("theme accent #ff00ff");
         let over = app
             .tree
-            .parent_config()
+            .acting_config(None)
             .and_then(|c| c.get("theme"))
             .cloned()
             .expect("an override on the container");
@@ -10500,7 +10600,7 @@ mod tests {
         app.run_command("theme drawer_pct 40");
         let over = app
             .tree
-            .parent_config()
+            .acting_config(None)
             .and_then(|c| c.get("theme"))
             .cloned()
             .expect("still there");
@@ -10516,7 +10616,7 @@ mod tests {
         );
         let over = app
             .tree
-            .parent_config()
+            .acting_config(None)
             .and_then(|c| c.get("theme"))
             .cloned()
             .expect("untouched");
@@ -10530,7 +10630,7 @@ mod tests {
             app.status.0
         );
         assert_eq!(
-            app.tree.parent_config().and_then(|c| c.get("theme")).unwrap()["accent"],
+            app.tree.acting_config(None).and_then(|c| c.get("theme")).unwrap()["accent"],
             "#ff00ff",
             "and the good value survived"
         );
@@ -10538,7 +10638,7 @@ mod tests {
         app.run_command("theme clear");
         assert!(
             app.tree
-                .parent_config()
+                .acting_config(None)
                 .is_none_or(|c| !c.contains_key("theme")),
             "cleared: {}",
             app.status.0
@@ -10559,6 +10659,113 @@ mod tests {
         assert!(
             app.status.0.contains("always fixed"),
             "and says so: {}",
+            app.status.0
+        );
+    }
+
+    /// `focus parent` selects the container ABOVE, and the container commands
+    /// follow the selection — that is the whole point of it.
+    ///
+    /// Without it `:fixed`, `:theme` and the layout keys could only ever reach
+    /// the focused pane's immediate parent, so a column holding two stacked
+    /// panes was unreachable short of editing `tree.json`.
+    #[test]
+    fn focus_parent_retargets_the_container_commands() {
+        // ws[ Cols[ a, Rows[ b, c ] ] ] — focus lands on `b`, whose parent is
+        // the Rows; the Cols above it is what `focus parent` reaches.
+        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("bots"), Tile::leaf("runs")]);
+        let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("account"), inner]);
+        let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![outer]));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(alt(KeyCode::Char('l'))); // into the Rows
+
+        let rows = app.tree.parent_container_id(None).expect("a container");
+        assert_eq!(
+            app.tree.parent_layout(None),
+            Some(SplitLayout::Rows),
+            "the pane's own parent"
+        );
+
+        app.handle_key(alt(KeyCode::Char('a')));
+        let cols = app.tree.parent_container_id(app.selected).expect("a container");
+        assert_ne!(cols, rows, "the selection moved up");
+        assert_eq!(
+            app.tree.parent_layout(app.selected),
+            Some(SplitLayout::Cols),
+            "and it is the Cols above: {}",
+            app.status.0
+        );
+
+        // A container command now acts on THAT one.
+        app.run_command("theme accent #ff00ff");
+        assert!(
+            app.tree
+                .acting_config(app.selected)
+                .is_some_and(|c| c.contains_key("theme")),
+            "the selected container took the override: {}",
+            app.status.0
+        );
+        assert!(
+            app.tree.acting_config(None).is_none_or(|c| !c.contains_key("theme")),
+            "and the pane's own parent did not"
+        );
+
+        // `focus child` steps back down, then clears.
+        app.handle_key(alt(KeyCode::Char('A')));
+        assert_eq!(
+            app.tree.parent_container_id(app.selected),
+            Some(rows),
+            "back down to the pane's parent: {}",
+            app.status.0
+        );
+        app.handle_key(alt(KeyCode::Char('A')));
+        assert_eq!(app.selected, None, "and cleared: {}", app.status.0);
+    }
+
+    /// The selection EXPIRES when focus leaves it — no reset call to forget.
+    #[test]
+    fn moving_focus_out_of_a_selection_drops_it() {
+        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("bots"), Tile::leaf("runs")]);
+        let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("account"), inner]);
+        let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![outer]));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(alt(KeyCode::Char('l'))); // into the Rows
+        app.handle_key(alt(KeyCode::Char('a'))); // select the Cols
+        app.handle_key(alt(KeyCode::Char('A'))); // down to the Rows
+        let rows = app.tree.parent_container_id(app.selected).expect("a container");
+
+        // Leave the Rows entirely. The id is no longer on the focus path, so
+        // the answer falls back to the pane's own parent — the selection is
+        // gone without anything having cleared it.
+        app.handle_key(alt(KeyCode::Char('h')));
+        assert_ne!(
+            app.tree.parent_container_id(app.selected),
+            Some(rows),
+            "the stale selection does not follow"
+        );
+        assert_eq!(
+            app.tree.parent_container_id(app.selected),
+            app.tree.parent_container_id(None),
+            "it resolves to the focused pane's own parent"
+        );
+    }
+
+    /// It stops at the WORKSPACE: above that is the pinned strip.
+    #[test]
+    fn focus_parent_stops_at_the_workspace() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        for _ in 0..5 {
+            app.handle_key(alt(KeyCode::Char('a')));
+        }
+        let sel = app.tree.container_at(app.selected).expect("a container");
+        assert_ne!(sel.id(), app.tree.id(), "never the workspace strip itself");
+        assert!(
+            app.status.0.contains("outermost"),
+            "and it says it has gone as far as it goes: {}",
             app.status.0
         );
     }
@@ -10654,7 +10861,7 @@ mod tests {
             .focused_leaf()
             .map(Tile::id)
             .expect("a pane");
-        let left_from = app.tree.parent_container_id();
+        let left_from = app.tree.parent_container_id(None);
 
         // Back to the tiling layer, and over to another WORKSPACE — as far from
         // where the float came from as the console goes.
@@ -10663,7 +10870,7 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('2')));
         let host = app
             .tree
-            .parent_container_id()
+            .parent_container_id(None)
             .expect("the active container");
         assert_ne!(Some(host), left_from, "somewhere else, or this proves nothing");
 
@@ -10679,7 +10886,7 @@ mod tests {
             "the returned pane is focused"
         );
         assert_eq!(
-            app.tree.parent_container_id(),
+            app.tree.parent_container_id(None),
             Some(host),
             "and it landed in the container that was active, not the one it left"
         );
