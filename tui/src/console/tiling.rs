@@ -256,6 +256,8 @@ pub(crate) const HELP_TABS: [&str; 4] = ["NAV", "TABS", "WIDGETS", "COMMANDS"];
 pub(crate) struct ActionMenu {
     pub actions: Vec<super::action::Action>,
     pub sel: usize,
+    /// First visible row — see [`Find::top`].
+    pub top: usize,
     /// Which widget raised it, carried into the event so a listener can tell
     /// two panes apart.
     pub source: String,
@@ -390,6 +392,17 @@ struct Find {
     /// Index into the FILTERED list, not the full one — the selection follows
     /// what is on screen, which is the only thing the operator can see.
     sel: usize,
+    /// First visible row, so the window can be MOVED rather than derived.
+    ///
+    /// Every scrolling list in the console windows through
+    /// [`ui::window_start`](super::ui::window_start), which moves `top` only as
+    /// far as it must. These three floats derived it instead —
+    /// `top = sel - (rows - 1)` — which pins the selection to the LAST drawn
+    /// row whenever the list overflows, so the entries AFTER it are never on
+    /// screen and every step back up re-anchors the window. Deriving needs no
+    /// state, which is exactly why the wrong rule kept being rewritten: the
+    /// action menu's copy was written by copying this one.
+    top: usize,
 }
 
 /// The `Ctrl-w n` widget picker (modal): choose a kind to place.
@@ -403,6 +416,8 @@ struct Picker {
     /// entity type, is a list that grows with the server — long before this the
     /// picker was a wall of names you scrolled with `j`.
     query: String,
+    /// First visible row — see [`Find::top`].
+    top: usize,
 }
 
 impl Picker {
@@ -1843,6 +1858,7 @@ impl App {
         self.find = Some(Find {
             query: query.to_string(),
             sel: 0,
+            top: 0,
         });
         self.help = false;
         self.keys_since = Some(Instant::now());
@@ -4724,6 +4740,7 @@ impl App {
                 self.action_menu = Some(ActionMenu {
                     actions,
                     sel: 0,
+                    top: 0,
                     source,
                     keys,
                     column,
@@ -4846,6 +4863,7 @@ impl App {
         self.picker = Some(Picker {
             items,
             sel: 0,
+            top: 0,
             place,
             query: String::new(),
         });
@@ -5389,8 +5407,8 @@ impl App {
             }
         }
 
-        if let Some(picker) = &self.picker {
-            self.render_picker(f, picker);
+        if self.picker.is_some() {
+            self.render_picker(f);
         }
         if let Some(form) = &self.form {
             self.render_form(f, form);
@@ -5582,7 +5600,7 @@ impl App {
     /// selected row here is the same bar it is everywhere else. A fourth
     /// list-with-a-highlight written by hand is how the console ends up with
     /// four different ideas of what "selected" looks like.
-    fn render_action_menu(&self, f: &mut Frame, area: ratatui::layout::Rect) {
+    fn render_action_menu(&mut self, f: &mut Frame, area: ratatui::layout::Rect) {
         use ratatui::text::Line;
         use ratatui::widgets::{Clear, Paragraph};
         let Some(menu) = &self.action_menu else { return };
@@ -5612,7 +5630,14 @@ impl App {
         }
 
         let rows = inner.height as usize;
-        let top = menu.sel.saturating_sub(rows.saturating_sub(1));
+        let top = super::ui::window_start(menu.top, menu.sel, rows, menu.actions.len());
+        // Remembered, so the next move can shift the window rather than derive
+        // it — the difference between seeing the entries after the selection and
+        // never seeing them.
+        if let Some(m) = self.action_menu.as_mut() {
+            m.top = top;
+        }
+        let menu = self.action_menu.as_ref().expect("still open");
         let mut lines: Vec<Line> = Vec::new();
         for (i, a) in menu.actions.iter().enumerate().skip(top).take(rows) {
             // The number is the shortcut, so the row states the key that picks
@@ -5647,7 +5672,7 @@ impl App {
     /// which is where every fuzzy finder in every editor puts it. Sharing the
     /// drawer also capped the list at a quarter of the screen, so a layout of
     /// twenty panes showed four of them.
-    fn render_find(&self, f: &mut Frame, area: ratatui::layout::Rect) {
+    fn render_find(&mut self, f: &mut Frame, area: ratatui::layout::Rect) {
         use ratatui::text::{Line, Span};
         use ratatui::widgets::{Clear, Paragraph};
         let Some(find) = &self.find else { return };
@@ -5682,7 +5707,11 @@ impl App {
         // Window the list so the selection is always on screen — a selection
         // scrolled out of view is indistinguishable from no selection at all.
         let rows = inner.height.saturating_sub(1) as usize;
-        let top = find.sel.saturating_sub(rows.saturating_sub(1));
+        let top = super::ui::window_start(find.top, find.sel, rows, matches.len());
+        if let Some(fi) = self.find.as_mut() {
+            fi.top = top;
+        }
+        let find = self.find.as_ref().expect("still open");
         let text_w = inner.width.saturating_sub(9) as usize;
         for (i, hit) in matches.iter().enumerate().skip(top).take(rows) {
             let on = i == find.sel;
@@ -6267,7 +6296,10 @@ impl App {
     /// then the ranked list under it. The catalogue grows with every widget
     /// added and with two entries per entity type the server declares, so the
     /// plain scrolling list it used to be was a wall of names to walk with `j`.
-    fn render_picker(&self, f: &mut Frame, picker: &Picker) {
+    fn render_picker(&mut self, f: &mut Frame) {
+        let Some(picker) = self.picker.as_ref() else {
+            return;
+        };
         use ratatui::text::Span;
         use ratatui::widgets::Clear;
         let area = f.area();
@@ -6302,7 +6334,7 @@ impl App {
         // The query line and the hint row are chrome, so neither is a row the
         // list may use.
         let rows = inner.height.saturating_sub(2) as usize;
-        let top = picker.sel.saturating_sub(rows.saturating_sub(1));
+        let top = super::ui::window_start(picker.top, picker.sel, rows, matches.len());
         for (i, (kind, matched)) in matches.iter().enumerate().skip(top).take(rows) {
             let on = i == picker.sel;
             // The shared ranked-list row: a full-width bar when selected, the
@@ -6342,6 +6374,12 @@ impl App {
                 )),
                 Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
             );
+        }
+        // The window this frame used, remembered — so the next move SHIFTS it
+        // rather than deriving it. Written at the end because `matches` borrows
+        // the picker's own items.
+        if let Some(p) = self.picker.as_mut() {
+            p.top = top;
         }
     }
 }
@@ -11420,6 +11458,53 @@ mod tests {
             app.tree.parent_container_id(None),
             Some(host),
             "and it landed in the container that was active, not the one it left"
+        );
+    }
+
+    /// A floating list shows the entries AFTER its selection, not just before.
+    ///
+    /// The class test for the three floats. They derived the window as
+    /// `top = sel - (rows - 1)`, which pins the selection to the LAST drawn row
+    /// whenever the list overflows — so nothing after it was ever on screen and
+    /// every step back up re-anchored the view. `ui::window_start` moves `top`
+    /// only as far as it must, which is what every other list in the console
+    /// does; the action menu's copy of the wrong rule was written by copying the
+    /// finder's.
+    #[test]
+    fn a_floating_list_shows_what_follows_its_selection() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // A menu with far more actions than a short box can hold.
+        app.default_actions = (0..30)
+            .map(|i| {
+                super::super::action::Action::parse(&serde_json::json!({
+                    "id": format!("act{i:02}")
+                }))
+                .expect("an action")
+            })
+            .collect();
+        let _ = frame(&mut app, 100, 24);
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.action_menu.is_some(), "{}", app.status.0);
+
+        // Walk to the end, then back up several. The entries AFTER the
+        // selection must be on screen — the whole point of moving the window
+        // rather than deriving it.
+        for _ in 0..29 {
+            app.handle_key(key(KeyCode::Char('j'), false));
+        }
+        let _ = frame(&mut app, 100, 24);
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Char('k'), false));
+        }
+        let f = frame(&mut app, 100, 24);
+        let sel = app.action_menu.as_ref().expect("open").sel;
+        assert_eq!(sel, 24, "walked to 29 then back to 24");
+        assert!(f.contains("act24"), "the selection is drawn: {f}");
+        assert!(
+            f.contains("act25"),
+            "and so is what FOLLOWS it — a window pinned to the last row would \
+             show only act20..act24: {f}"
         );
     }
 
