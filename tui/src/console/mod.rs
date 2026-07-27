@@ -32,6 +32,7 @@ pub mod settings;
 pub mod source;
 pub mod sources;
 pub mod table;
+pub mod text;
 pub mod theme;
 pub mod tile;
 pub mod tiling;

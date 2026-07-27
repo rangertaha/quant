@@ -1685,11 +1685,14 @@ impl Grid {
             .iter()
             .map(|c| {
                 let src = self.source_index(columns, c);
-                let header = c.title.chars().count();
+                // COLUMNS, not characters: a CJK cell draws twice as wide as it
+                // measures by `chars()`, so the budget `window_cols` spends
+                // here has to be the budget the renderer actually fills.
+                let header = super::text::cols(&c.title);
                 let data = vis
                     .iter()
                     .filter_map(|r| src.and_then(|s| r.cells.get(s)))
-                    .map(|cell| cell.text.chars().count())
+                    .map(|cell| super::text::cols(&cell.text))
                     .max()
                     .unwrap_or(0);
                 header.max(data)

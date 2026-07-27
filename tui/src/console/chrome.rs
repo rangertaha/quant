@@ -152,16 +152,13 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
 
 /// Cut to `max` display columns, marking the cut with `…` so a truncated
 /// message never reads as a complete one.
+///
+/// Measured in COLUMNS by [`text::truncate`](super::text::truncate). It counted
+/// characters, so a wide (CJK/emoji) message cut to `max` still drew up to
+/// twice that and pushed the clock off the status bar — the regression this
+/// function exists to prevent.
 fn truncate(s: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    super::text::truncate(s, max)
 }
 
 // --- the `:` command line ---------------------------------------------------
@@ -517,6 +514,33 @@ mod tests {
         let bar = &lines[0];
         assert!(bar.trim_end().ends_with("14:03"), "clock survives: {bar:?}");
         assert!(bar.contains("server unreachable"), "{bar:?}");
+        assert!(bar.contains('…'), "the cut is marked: {bar:?}");
+    }
+
+    /// The same guarantee for a WIDE message. Truncation counted characters, so
+    /// a CJK error cut to `max` still drew up to twice that and pushed the
+    /// clock off the bar — the failure the test above exists to catch, reached
+    /// by a message the test above could not express.
+    #[test]
+    fn a_wide_character_error_does_not_push_the_clock_off_either() {
+        let long = "服务器无法访问".repeat(12);
+        let lines = draw(60, 1, |f, area, theme| {
+            render_status(
+                f,
+                area,
+                theme,
+                &Status {
+                    mode: "normal",
+                    context: "monitor".into(),
+                    message: &long,
+                    severity: Severity::Error,
+                    widget: "bots".into(),
+                    clock: "14:03".into(),
+                },
+            );
+        });
+        let bar = &lines[0];
+        assert!(bar.trim_end().ends_with("14:03"), "clock survives: {bar:?}");
         assert!(bar.contains('…'), "the cut is marked: {bar:?}");
     }
 

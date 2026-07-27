@@ -336,7 +336,7 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme) {
         .map(|c| {
             rows.iter()
                 .filter_map(|r| r.cells.get(c))
-                .map(|cell| cell.text.chars().count())
+                .map(|cell| super::text::cols(&cell.text))
                 .max()
                 .unwrap_or(0)
         })
@@ -354,12 +354,11 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme) {
                 used += 1;
             }
             let w = widths[c];
-            let text = if cell.align == Align::Right {
-                format!("{:>w$}", cell.text)
-            } else {
-                format!("{:<w$}", cell.text)
-            };
-            used += text.chars().count();
+            // Padded by COLUMNS. `{:>w$}` pads by characters, so a wide cell
+            // was given its own width back and then drew past it — every
+            // column to the right of a CJK one shifted.
+            let text = super::text::pad(&cell.text, w, cell.align == Align::Right);
+            used += super::text::cols(&text);
             spans.push(Span::styled(text, tone_style(theme, cell.tone)));
         }
         // Extend the bar to the full width so it reads as one row.
@@ -492,6 +491,41 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    /// A wide cell occupies the columns it draws, so the cell beside it lands
+    /// where the header says it does.
+    ///
+    /// Widths were counted in CHARACTERS and padded with `{:>w$}`, which counts
+    /// the same way — so the error did not cancel: `比特币` was measured as 3,
+    /// given 3 columns, and drew 6, pushing everything to its right along.
+    #[test]
+    fn a_wide_cell_does_not_shift_the_column_beside_it() {
+        let rows = vec![
+            Row {
+                key: "a".into(),
+                cells: vec![Cell::text("比特币"), Cell::text("X")],
+            },
+            Row {
+                key: "b".into(),
+                cells: vec![Cell::text("abc"), Cell::text("Y")],
+            },
+        ];
+        let theme = Theme::dark();
+        let mut term = Terminal::new(TestBackend::new(20, 2)).unwrap();
+        term.draw(|f| render_rows(f, f.area(), &rows, &theme))
+            .unwrap();
+        let buf = term.backend().buffer().clone();
+        let column_of = |y: u16, want: &str| {
+            (0..buf.area.width)
+                .find(|&x| buf[(x, y)].symbol() == want)
+                .unwrap_or_else(|| panic!("{want} is on the frame"))
+        };
+        assert_eq!(
+            column_of(0, "X"),
+            column_of(1, "Y"),
+            "the second column starts at the same place in both rows"
+        );
     }
 
     #[test]
