@@ -560,6 +560,19 @@ pub(crate) fn snum(v: &Value, k: &str) -> String {
         .unwrap_or_else(|| "—".to_string())
 }
 
+/// A cell for a NUMERIC field: the same text [`snum`] renders, plus the value
+/// behind it, so a grid rule compares the number rather than its formatting.
+///
+/// Every widget showing a figure from a payload should build its cell here —
+/// one place that knows a number is both a rendering and a quantity.
+pub(crate) fn gnum(v: &Value, k: &str) -> super::grid::GridCell {
+    let cell = super::grid::GridCell::text(snum(v, k));
+    match v.get(k).and_then(Value::as_f64) {
+        Some(x) => cell.valued(x),
+        None => cell,
+    }
+}
+
 pub(crate) fn one_route(route: &'static str) -> Vec<DataKey> {
     vec![DataKey::Route(route.to_string())]
 }

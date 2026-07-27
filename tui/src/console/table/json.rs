@@ -163,8 +163,14 @@ fn row(record: &Value, columns: &[Column], index: usize) -> GridRow {
                 }
             };
             // Alignment is a property of the COLUMN, not the cell — the grid
-            // reads it from the header, so a cell only carries its text.
-            GridCell::text(text)
+            // reads it from the header, so a cell carries only its text and,
+            // for a JSON number, the value behind it (so `price gt 100` on a
+            // source is a numeric question, not a lexicographic one).
+            let cell = GridCell::text(text);
+            match record.get(&c.key).and_then(Value::as_f64) {
+                Some(x) => cell.valued(x),
+                None => cell,
+            }
         })
         .collect();
     GridRow {

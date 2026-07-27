@@ -28,10 +28,19 @@ pub struct Column {
 
 /// One cell of a grid row: display text plus the host's semantic tone (e.g.
 /// `RUNNING` → ok). The grid overlays cursor/selection/highlight tones on top.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A cell may also carry the NUMBER it renders. Rules (`filters`, `highlights`,
+/// `alerts`) compare against that number when it is there, because comparing
+/// the RENDERING is wrong in a way that looks right: `total_return: 0.021`
+/// renders as `+2.10%`, which does not parse as a float, so `return lt 0` fell
+/// through to bytewise ordering — where `'+'` sorts below `'0'` — and matched
+/// every profitable run. Formatting is presentation; comparison is data.
+#[derive(Debug, Clone, PartialEq)]
 pub struct GridCell {
     pub text: String,
     pub tone: Tone,
+    /// The value this cell renders, when it renders one. `None` for text.
+    pub num: Option<f64>,
 }
 
 impl GridCell {
@@ -39,17 +48,46 @@ impl GridCell {
         GridCell {
             text: s.into(),
             tone: Tone::Text,
+            num: None,
         }
     }
     pub fn toned(mut self, tone: Tone) -> GridCell {
         self.tone = tone;
         self
     }
+    /// Declare the number behind the text, in the units the text shows: a cell
+    /// reading `+2.10%` carries `2.10`, so an operator writing `return lt 0`
+    /// gets the comparison they can see.
+    pub fn valued(mut self, v: f64) -> GridCell {
+        self.num = Some(v);
+        self
+    }
+}
+
+/// Read a number out of display text: `+2.10%`, `$1,200.00`, `-3` all parse.
+///
+/// The safety net under [`GridCell::valued`], for cells whose host has not
+/// declared a value (a scripted widget, a JSON source). Strips the decorations
+/// a formatter adds — sign prefix aside, currency, thousands separators, a
+/// trailing percent or unit-free suffix is NOT stripped, because `12ms` and
+/// `12` are not the same quantity and guessing is how units silently disagree.
+fn numeric(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let t = t.strip_prefix('+').unwrap_or(t);
+    let t = t.strip_suffix('%').unwrap_or(t);
+    let t = t.replace(['$', ','], "");
+    t.parse::<f64>().ok()
 }
 
 /// One data row: a stable identity and one cell per column (parallel to the
 /// host's column order).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `PartialEq` but not `Eq`: a cell carries the float it renders, and float
+/// equality is partial. Nothing keys a set or a map on a row.
+#[derive(Debug, Clone, PartialEq)]
 pub struct GridRow {
     /// Stable identity of the row (used for visual-mode selection/submit).
     pub key: String,
@@ -122,16 +160,22 @@ impl Op {
         }
     }
 
-    /// Evaluate `cell <op> value`. Numeric when both parse as numbers, else
-    /// string semantics.
-    fn test(self, cell: &str, value: &str) -> bool {
-        let (c, v) = (cell.trim(), value.trim());
+    /// Evaluate `cell <op> value`.
+    ///
+    /// `eq`/`ne`/`contains` are text questions and stay on the text — an
+    /// operator filtering `state = RUNNING` means the word. `gt`/`lt` are
+    /// ordering questions and take the cell's VALUE where there is one (see
+    /// [`GridCell`]), then the number its text parses as, and only then fall
+    /// back to lexicographic order — which is meaningful for `id gt r5` and
+    /// meaningless for a formatted number, hence the two attempts before it.
+    fn test(self, cell: &GridCell, value: &str) -> bool {
+        let (c, v) = (cell.text.trim(), value.trim());
         match self {
             Op::Eq => c == v,
             Op::Ne => c != v,
             Op::Contains => c.to_lowercase().contains(&v.to_lowercase()),
-            Op::Gt | Op::Lt => match (c.parse::<f64>(), v.parse::<f64>()) {
-                (Ok(a), Ok(b)) => {
+            Op::Gt | Op::Lt => match (cell.num.or_else(|| numeric(c)), numeric(v)) {
+                (Some(a), Some(b)) => {
                     if self == Op::Gt {
                         a > b
                     } else {
@@ -704,10 +748,7 @@ impl Grid {
                 let passes_filters = cols.iter().all(|(idx, f)| match idx {
                     // Unknown column → skip that filter (don't blank the grid).
                     None => true,
-                    Some(i) => r
-                        .cells
-                        .get(*i)
-                        .is_some_and(|cell| f.op.test(&cell.text, &f.value)),
+                    Some(i) => r.cells.get(*i).is_some_and(|cell| f.op.test(cell, &f.value)),
                 });
                 let passes_search = self.query.is_empty()
                     || r.cells
@@ -966,7 +1007,7 @@ impl Grid {
             };
             for r in rows {
                 let Some(cell) = r.cells.get(i) else { continue };
-                if a.op.test(&cell.text, &a.value) {
+                if a.op.test(cell, &a.value) {
                     // Include severity+message so two distinct rules sharing a
                     // col/op/value on the same row each fire (else the second is
                     // permanently suppressed by the first's crossing).
@@ -1387,11 +1428,11 @@ impl Grid {
             let Some(target_idx) = columns.iter().position(|c| c.key == rule.col) else {
                 continue;
             };
-            let val = row
-                .cells
-                .get(target_idx)
-                .map(|c| c.text.as_str())
-                .unwrap_or("");
+            // A row shorter than the column list is compared as an EMPTY cell
+            // rather than skipped, so a rule like `note ne x` still tones the
+            // rows that are missing the cell entirely.
+            let blank = GridCell::text("");
+            let val = row.cells.get(target_idx).unwrap_or(&blank);
             if rule.op.test(val, &rule.value) && (rule.whole_row || rule.col == col.key) {
                 return Some(rule.tone);
             }
@@ -2102,6 +2143,80 @@ mod tests {
         let out = g.render(&c, &r);
         assert_eq!(out[0].cells.len(), 1, "state column hidden: {:?}", out[0]);
         assert_eq!(out[0].cells[0].text, "NAME");
+    }
+
+    /// A rule orders by the VALUE a cell renders, not by its rendering.
+    ///
+    /// The shipped bug: the runs widget renders `total_return: 0.021` as
+    /// `+2.10%`, which does not parse as a float, so `gt`/`lt` fell through to
+    /// bytewise ordering — `'+'` (0x2B) sorts below `'0'` (0x30) — and
+    /// `return lt 0` matched EVERY profitable run. As a filter that blanked the
+    /// grid; as a highlight it painted the whole book red; as an alert it paged
+    /// high severity once per row.
+    #[test]
+    fn rules_compare_the_value_a_cell_renders_not_its_formatting() {
+        let c = cols(&["id", "return"]);
+        // Exactly what RunsWidget builds: formatted text carrying its value.
+        let r = vec![
+            GridRow {
+                key: "win".into(),
+                cells: vec![
+                    GridCell::text("win"),
+                    GridCell::text("+2.10%").valued(2.10),
+                ],
+            },
+            GridRow {
+                key: "loss".into(),
+                cells: vec![
+                    GridCell::text("loss"),
+                    GridCell::text("-3.00%").valued(-3.00),
+                ],
+            },
+        ];
+
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        g.handle_key(chord('e'), &c, &r);
+        g.handle_key(chord('f'), &c, &r);
+        typ(&mut g, "return lt 0", &c, &r);
+        g.handle_key(chord_key(KeyCode::Enter), &c, &r);
+        g.handle_key(chord_key(KeyCode::Enter), &c, &r); // leave edit mode
+
+        let out = g.render(&c, &r);
+        assert_eq!(out.len(), 2, "header + only the losing run: {out:?}");
+        assert!(out[1].cells.iter().any(|cell| cell.text == "loss"));
+
+        // And the other direction, on the alert path — the one that pages.
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        g.handle_key(chord('e'), &c, &r);
+        g.handle_key(chord('a'), &c, &r);
+        typ(&mut g, "return lt 0 high drawdown", &c, &r);
+        g.handle_key(chord_key(KeyCode::Enter), &c, &r);
+        let fired = g.poll_alerts(&c, &r);
+        assert_eq!(fired.len(), 1, "only the loss crosses: {fired:?}");
+        assert_eq!(fired[0].row, "loss");
+    }
+
+    /// A cell whose host never declared a value still orders numerically when
+    /// its text plainly IS a number — the safety net under the declaration, for
+    /// scripted widgets and JSON sources. Text that is not a number keeps
+    /// lexicographic order, which is what `id gt r5` means.
+    #[test]
+    fn undeclared_numbers_parse_out_of_the_text_and_words_stay_lexicographic() {
+        let money = GridCell::text("$1,200.00");
+        assert!(Op::Gt.test(&money, "1000"));
+        assert!(!Op::Lt.test(&money, "1000"));
+        let pct = GridCell::text("+2.10%");
+        assert!(Op::Gt.test(&pct, "0"));
+        assert!(!Op::Lt.test(&pct, "0"));
+        // Not a number on either side: bytewise, as before.
+        let word = GridCell::text("running");
+        assert!(Op::Gt.test(&word, "aborted"));
+        assert!(Op::Lt.test(&word, "stopped"));
+        // A declared value wins over anything the text says.
+        let odd = GridCell::text("two hundred").valued(200.0);
+        assert!(Op::Gt.test(&odd, "100"));
     }
 
     // Type a string into an open prompt (each char via handle_key).

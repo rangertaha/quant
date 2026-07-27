@@ -179,15 +179,15 @@ impl MockWidget {
                     cells: vec![
                         GridCell::text(r.asset),
                         trend,
-                        GridCell::text(money(r.close)).toned(if up {
+                        GridCell::text(money(r.close)).valued(r.close).toned(if up {
                             Tone::Ok
                         } else {
                             Tone::Danger
                         }),
-                        GridCell::text(money(r.low)),
-                        GridCell::text(money(r.high)),
-                        GridCell::text(money(r.open)),
-                        GridCell::text(money(r.close)),
+                        GridCell::text(money(r.low)).valued(r.low),
+                        GridCell::text(money(r.high)).valued(r.high),
+                        GridCell::text(money(r.open)).valued(r.open),
+                        GridCell::text(money(r.close)).valued(r.close),
                     ],
                 }
             })

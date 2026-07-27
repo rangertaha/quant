@@ -158,7 +158,9 @@ impl RunsWidget {
                                 GridCell::text(sstr(r, "id")),
                                 GridCell::text(sstr(r, "kind")),
                                 GridCell::text(sstr(r, "symbol")),
-                                GridCell::text(format!("{:+.2}%", ret * 100.0)).toned(tone),
+                                GridCell::text(format!("{:+.2}%", ret * 100.0))
+                                    .valued(ret * 100.0)
+                                    .toned(tone),
                             ],
                         }
                     })
@@ -495,7 +497,7 @@ impl AlertsWidget {
                         cells: vec![
                             GridCell::text(sstr(a, "symbol")),
                             GridCell::text(sstr(a, "op")),
-                            GridCell::text(snum(a, "price")),
+                            gnum(a, "price"),
                         ],
                     })
                     .collect()
@@ -1296,8 +1298,8 @@ impl SourcesWidget {
                     cells: vec![
                         GridCell::text(name),
                         GridCell::text(view.state.clone()).toned(tone),
-                        GridCell::text(view.table.len().to_string()),
-                        GridCell::text(view.received.to_string()),
+                        GridCell::text(view.table.len().to_string()).valued(view.table.len() as f64),
+                        GridCell::text(view.received.to_string()).valued(view.received as f64),
                         // "never" is the tell for a source that connected and
                         // has said nothing since — indistinguishable from a
                         // healthy quiet one without it.

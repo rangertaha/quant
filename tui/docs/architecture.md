@@ -49,6 +49,15 @@ Two binaries:
 cells with *tones* (`Focus`, `Danger`, `Muted`), never styles. One theme decides
 what a tone looks like. This is why a theme change needs no widget edits.
 
+**Rules compare values, not renderings.** A `GridCell` carries the number it
+displays, and `filters`/`highlights`/`alerts` order by that number. Comparing
+the formatted text is wrong in a way that looks right: a return rendered
+`+2.10%` does not parse as a float, so `return lt 0` fell through to bytewise
+ordering — where `+` sorts below `0` — and matched every profitable run.
+Formatting is presentation; comparison is data. A cell whose host declared no
+value falls back to parsing its text (`$1,200.00`, `+2.10%`), and only genuine
+words are ordered lexicographically.
+
 **State is derived wherever it can be.** The config editor is shown exactly when
 a widget reports `edit` mode — there is no `modal_open` flag that could disagree
 with the widget about whether it is being edited. Same for the which-key drawer
