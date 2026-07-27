@@ -20,7 +20,18 @@
 //! `directories` exposes no runtime dir — so the server rotates it on startup and
 //! removes it on shutdown rather than relying on the OS to clear it. The `0600`
 //! mode is applied on Unix only; on other platforms the file's per-user profile
-//! directory ACL provides the isolation.
+//! directory ACL provides the isolation. With no home directory at all — a
+//! container started with an unmapped uid — there is no per-user directory to
+//! use and the session falls back to the temp dir, which everyone can write.
+//!
+//! ## What the session file is trusted for
+//! It names the host a client's bearer token is sent to, and nobody typed it.
+//! Two guards keep that from becoming a way to redirect a credential: a session
+//! is only read when the file is **ours and not writable by anyone else**
+//! ([`Session::read`]), and the URL it names is only honoured when it is on
+//! **this machine** — the auto-discovery it exists for. A session that fails
+//! either is ignored whole, token included, and the client falls back to
+//! [`DEFAULT_CLIENT_URL`].
 
 use std::path::{Path, PathBuf};
 
@@ -174,6 +185,24 @@ fn resolve_client_with(
     // published session, then the default. Track whether the base came FROM the
     // session: the session's token is scoped to the session's own server and must
     // never ride to a flag/env-chosen (possibly remote) URL.
+    // A DISCOVERED session may only point at this machine. The session file is
+    // the one input here nobody typed: it names the host that a `QUANT_TOKEN`
+    // exported in the operator's shell — the break-glass credential — is then
+    // sent to. Anything that can write that file could otherwise redirect it to
+    // a host of its choosing, which is a token exfiltration with no operator
+    // action beyond starting the console. Same-host discovery is the whole
+    // point of the file (see the module docs), so a non-loopback URL is not a
+    // configuration to honour; it is one to ignore.
+    let session = session.filter(|s| {
+        let ok = is_loopback_url(&s.url);
+        if !ok {
+            eprintln!(
+                "quant: ignoring the published session — it points at {} rather than this machine",
+                s.url
+            );
+        }
+        ok
+    });
     let explicit = url_flag
         .map(str::to_string)
         .filter(|s| !s.is_empty())
@@ -197,6 +226,27 @@ fn resolve_client_with(
         base: base.trim_end_matches('/').to_string(),
         token,
     }
+}
+
+/// Whether `url` names THIS machine — the only endpoint an auto-discovered
+/// session is allowed to name.
+///
+/// Host-only, deliberately: the port is not a trust boundary here (any local
+/// process can bind one), and requiring loopback is what keeps a published
+/// session from becoming a way to point a client's credential somewhere else.
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    // `host_str` keeps the brackets on an IPv6 literal.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// What `serve` needs to publish a session once it knows its bound address: the
@@ -234,9 +284,32 @@ impl Session {
         Ok(())
     }
 
-    /// Read a session from `path`, or `None` if it is absent or unreadable — a
-    /// missing session simply means "no local server published one".
+    /// Read a session from `path`, or `None` if it is absent, unreadable, or not
+    /// ours — a missing session simply means "no local server published one".
+    ///
+    /// "Ours" is checked on Unix: the file must be owned by this user and not
+    /// writable by group or world. [`write`](Self::write) creates it `0600`, so
+    /// anything looser was not written by a server running as this user — and
+    /// this file decides where a client sends its bearer token. It can land in
+    /// a shared directory: [`session_path`] falls back to the temp dir when
+    /// there is no home directory to put it in (a container started with an
+    /// unmapped uid), and `/tmp` is writable by everyone.
     pub fn read(path: &Path) -> Option<Session> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::metadata(path).ok()?;
+            // SAFETY: getuid is always safe — it reads a process attribute and
+            // cannot fail.
+            let me = unsafe { libc::geteuid() };
+            if meta.uid() != me || meta.mode() & 0o022 != 0 {
+                eprintln!(
+                    "quant: ignoring {path:?} — a session file this console did not \
+                     write, or one others can write to"
+                );
+                return None;
+            }
+        }
         let body = std::fs::read(path).ok()?;
         serde_json::from_slice(&body).ok()
     }
@@ -368,8 +441,10 @@ mod tests {
 
     #[test]
     fn client_resolution_follows_precedence() {
+        // Loopback: a session naming any other host is refused outright (see
+        // `a_session_pointing_off_this_machine_is_refused` below).
         let sess = Some(Session {
-            url: "http://sess:9".into(),
+            url: "http://127.0.0.1:9".into(),
             token: "sesstok".into(),
         });
 
@@ -401,7 +476,7 @@ mod tests {
         // No flag, no env: the published session is used for BOTH url and token
         // (we are talking to the server that published it).
         let e = resolve_client_with(None, None, None, sess.clone());
-        assert_eq!(e.base, "http://sess:9");
+        assert_eq!(e.base, "http://127.0.0.1:9");
         assert_eq!(e.token.as_deref(), Some("sesstok"));
 
         // A session with an empty URL falls through to the default, and its token
@@ -421,7 +496,80 @@ mod tests {
 
         // An empty flag is treated as unset (a common shell mistake).
         let e = resolve_client_with(Some(""), None, None, sess);
-        assert_eq!(e.base, "http://sess:9");
+        assert_eq!(e.base, "http://127.0.0.1:9");
+    }
+
+    /// A published session may only name THIS machine.
+    ///
+    /// The session file is the one input nobody typed, and it decides where a
+    /// `QUANT_TOKEN` exported in the operator's shell gets sent. Anything able
+    /// to write that file — and it can land in the temp dir, which is everyone
+    /// — could otherwise redirect the break-glass credential to a host of its
+    /// choosing, with no operator action beyond starting the console.
+    #[test]
+    fn a_session_pointing_off_this_machine_is_refused() {
+        let planted = Some(Session {
+            url: "http://attacker.example".into(),
+            token: "planted".into(),
+        });
+        let e = resolve_client_with(None, None, Some("real-token".into()), planted.clone());
+        assert_eq!(e.base, DEFAULT_CLIENT_URL, "the URL is not honoured");
+        assert_eq!(
+            e.token.as_deref(),
+            Some("real-token"),
+            "and QUANT_TOKEN goes to the default LOCAL endpoint, not the planted one"
+        );
+        // Its own token is refused with it.
+        let e = resolve_client_with(None, None, None, planted);
+        assert_eq!(e.token, None);
+
+        // The forms that ARE this machine.
+        for url in [
+            "http://127.0.0.1:8088",
+            "http://localhost:8088",
+            "http://[::1]:8088",
+            "http://127.9.9.9:1",
+        ] {
+            assert!(is_loopback_url(url), "{url} is this machine");
+        }
+        for url in [
+            "http://attacker.example",
+            "http://10.0.0.1:8088",
+            "http://127.0.0.1.evil.test",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_loopback_url(url), "{url} is NOT this machine");
+        }
+    }
+
+    /// A session file others can write to is not read at all.
+    ///
+    /// `session_path` can land in the temp dir when there is no home directory
+    /// (a container started with an unmapped uid), and everyone can write
+    /// there. Refusing a group/world-writable file means a planted one never
+    /// even reaches the URL check.
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_session_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("quant-session-perm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("session.json");
+        Session {
+            url: "http://127.0.0.1:8088".into(),
+            token: "tok".into(),
+        }
+        .write(&path)
+        .expect("write");
+        assert!(Session::read(&path).is_some(), "ours, 0600, is read");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        assert!(
+            Session::read(&path).is_none(),
+            "a session anyone can rewrite is not a session"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
