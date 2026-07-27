@@ -1,0 +1,4 @@
+# Only the websocket streamer needs a third-party package; every other script
+# is stdlib, so the common path (sqlite / http / sse / influxdb) needs no
+# install at all.
+websockets>=12.0
