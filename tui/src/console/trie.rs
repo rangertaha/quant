@@ -181,11 +181,46 @@ pub fn default_file() -> String {
 /// Invalid entries (bad keys, Esc-in-sequence) are skipped, not fatal; a
 /// malformed file yields no overrides.
 pub fn load_bindings(text: &str) -> Vec<Binding> {
-    let entries: Vec<BindingEntry> = serde_json::from_str(text).unwrap_or_default();
-    entries
-        .into_iter()
-        .filter_map(|e| parse_binding(&e.mode, &e.keys, &e.action, &e.help).ok())
-        .collect()
+    load_bindings_reporting(text).0
+}
+
+/// The same, plus what it could not read.
+///
+/// The silent version discarded a malformed FILE in total silence and every
+/// unreadable ENTRY with it — a trailing comma, a `ctl-w` typo, a capitalised
+/// mode — and the console started with every override quietly gone and nothing
+/// anywhere saying so. The operator's only symptom is that their keys do
+/// nothing, which reads as the binding never having worked.
+///
+/// Reported rather than logged: the console owns the screen by the time this
+/// runs, so an `eprintln!` lands under the alternate buffer where nobody will
+/// ever see it. The problems go to the health board instead.
+pub fn load_bindings_reporting(text: &str) -> (Vec<Binding>, Vec<String>) {
+    let entries: Vec<BindingEntry> = match serde_json::from_str(text) {
+        Ok(e) => e,
+        Err(e) => {
+            // The whole file is unusable — say so once, rather than reporting
+            // nothing and behaving as though it were empty.
+            return (Vec::new(), vec![format!("unreadable: {e}")]);
+        }
+    };
+    let mut out = Vec::new();
+    let mut problems = Vec::new();
+    for e in entries {
+        match parse_binding(&e.mode, &e.keys, &e.action, &e.help) {
+            Ok(b) => out.push(b),
+            Err(why) => problems.push(format!(
+                "{:?} {:?}: {}",
+                e.mode,
+                e.keys,
+                match why {
+                    BindError::BadKeys => "not a key sequence",
+                    BindError::EscInSequence => "esc cannot appear in a sequence",
+                }
+            )),
+        }
+    }
+    (out, problems)
 }
 
 /// In-progress key sequence (the app holds one; the trie reads/updates it).
@@ -622,6 +657,45 @@ mod tests {
     /// prefix of another in the same mode (else the shorter could never fire /
     /// vim's timeoutlen ambiguity). This is what lets exact matches fire
     /// immediately without a timer.
+    /// A keybinding the console could not read is one the operator will press
+    /// and watch do nothing. It used to be discarded in total silence — no
+    /// status line, and an `eprintln!` would have landed under the alternate
+    /// screen anyway — so the only symptom was a binding that seemed never to
+    /// have worked.
+    #[test]
+    fn unreadable_bindings_are_reported_rather_than_dropped_in_silence() {
+        // A file that is not JSON at all: nothing loads, and it says why once
+        // rather than behaving as though the file were empty.
+        let (b, problems) = load_bindings_reporting("{ not json");
+        assert!(b.is_empty());
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("unreadable"), "{problems:?}");
+
+        // A good file with bad ENTRIES: the good ones load, and each bad one is
+        // named with its keys, so the operator can find the line.
+        let (b, problems) = load_bindings_reporting(
+            r#"[{"mode":"normal","keys":"ctrl-w x","action":"close"},
+                {"mode":"normal","keys":"ctl-w q","action":"quit"},
+                {"mode":"normal","keys":"esc","action":"quit"}]"#,
+        );
+        assert_eq!(b.len(), 1, "the readable one still binds");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems.iter().any(|p| p.contains("ctl-w q") && p.contains("not a key sequence")),
+            "the typo is named with its reason: {problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("esc cannot appear")),
+            "{problems:?}"
+        );
+
+        // A clean file reports nothing — health noise is as bad as silence.
+        let (b, problems) =
+            load_bindings_reporting(r#"[{"mode":"normal","keys":"g h","action":"help"}]"#);
+        assert_eq!(b.len(), 1);
+        assert!(problems.is_empty());
+    }
+
     #[test]
     fn load_bindings_parses_valid_and_skips_bad() {
         let json = r#"[

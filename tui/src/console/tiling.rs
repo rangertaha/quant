@@ -787,6 +787,13 @@ pub struct App {
     /// modal because the modal is redrawn from scratch every frame — state kept
     /// there would shut the moment it opened.
     config_picker: super::config_modal::Picker,
+    /// Health facts learned once, at startup, that no later observation can
+    /// re-derive — chiefly whether the operator's config files could be read.
+    ///
+    /// Re-offered by every heartbeat rather than pushed once, so a permanent
+    /// condition does not go "stale" fifteen seconds after the console starts
+    /// and start reading as though the component had stopped answering.
+    startup_health: Vec<(String, super::widget::Health)>,
     /// The last health each component reported, and when.
     ///
     /// The timestamp is the point of a PERIODIC report: a component that stops
@@ -972,6 +979,7 @@ impl App {
             sources: super::sources::builtin(),
             editor_request: false,
             config_picker: super::config_modal::Picker::default(),
+            startup_health: Vec::new(),
             health: std::collections::BTreeMap::new(),
             last_heartbeat: Instant::now(),
             progress: std::collections::BTreeMap::new(),
@@ -1154,6 +1162,26 @@ impl App {
                 .unwrap_or_else(|| format!("widget:{id}"));
             reports.push((format!("widget:{name}"), w.health(&self.snapshot)));
         }
+
+        // Facts established at startup — config files that would not parse, and
+        // the like. A component type with no running part to observe still has
+        // a health, and it is usually the one nobody finds out about.
+        reports.extend(self.startup_health.iter().cloned());
+
+        // The LAYOUT: a second console on the same profile runs read-only, so
+        // every `:w` it does silently changes nothing. Announced once at
+        // startup before this, which is exactly when an operator is least
+        // likely to be reading the status line.
+        reports.push((
+            "layout".into(),
+            if self.read_only {
+                super::widget::Health::Degraded(
+                    "read-only — another console holds this profile".into(),
+                )
+            } else {
+                super::widget::Health::Ok
+            },
+        ));
 
         // The server connection.
         let conn = match self.last_ok {
@@ -4576,19 +4604,60 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     // used (`config::every_seeded_file_parses_back_to_the_built_in_defaults`).
     let seeded = super::config::ensure(&crate::client::paths::config_dir());
     {
-        let s = super::settings::load(&crate::client::paths::config_dir());
+        let dir = crate::client::paths::config_dir();
+        let s = super::settings::load(&dir);
         app.slide_ms = s.slide_ms;
         // The palette and container border style are the operator's too.
-        app.theme = super::theme::load(&crate::client::paths::config_dir());
+        app.theme = super::theme::load(&dir);
         // The data sources a grid can read from — built-ins unless configured.
-        app.sources = super::sources::load(&crate::client::paths::config_dir());
+        app.sources = super::sources::load(&dir);
+        // Each of these falls back to defaults on a malformed file and says so
+        // with `eprintln!` — which the console has already covered with the
+        // alternate screen by the time anyone could read it. So the operator's
+        // symptom is a setting that silently does nothing. Re-checked here, on
+        // the health board, where it survives.
+        for (who, path) in [
+            ("config:settings", super::settings::path(&dir)),
+            ("config:theme", super::theme::path(&dir)),
+            ("config:sources", super::sources::path(&dir)),
+        ] {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue; // absent is not broken: absent means defaults
+            };
+            if let Err(e) = serde_json::from_str::<serde_json::Value>(&text) {
+                app.startup_health.push((
+                    who.into(),
+                    super::widget::Health::Down(format!("not JSON: {e} — defaults in use")),
+                ));
+            }
+        }
     }
     // Overlay the operator's local keybindings (tiling.md §9a).
     let kb_path = crate::client::paths::config_dir()
         .join("console")
         .join("keybindings.json");
     if let Ok(text) = std::fs::read_to_string(&kb_path) {
-        app.keymap.overlay(super::trie::load_bindings(&text));
+        let (bindings, problems) = super::trie::load_bindings_reporting(&text);
+        let n = bindings.len();
+        app.keymap.overlay(bindings);
+        // A keybinding the console could not read is one the operator will
+        // press and watch do nothing. It used to be discarded in silence — no
+        // status line, no stderr the alternate screen would have shown anyway.
+        app.startup_health.push((
+            "config:keybindings".into(),
+            if problems.is_empty() {
+                super::widget::Health::Ok
+            } else if n == 0 {
+                super::widget::Health::Down(problems.join("; "))
+            } else {
+                super::widget::Health::Degraded(format!(
+                    "{} of {} unreadable: {}",
+                    problems.len(),
+                    problems.len() + n,
+                    problems.join("; ")
+                ))
+            },
+        ));
     }
     app.read_only = loaded.read_only || !have_write;
     if !seeded.is_empty() {
@@ -7410,6 +7479,62 @@ mod tests {
         // The alias reaches the same place.
         app.run_command("health");
         assert_eq!(panes(&app), 1);
+    }
+
+    /// Health covers every component TYPE, not just the widgets.
+    ///
+    /// A widget that fails is visible — its pane is on screen. The components
+    /// that fail invisibly are the ones with nothing drawn: a data source that
+    /// never started, a config file that would not parse, a layout that cannot
+    /// save. Those are exactly the ones a health board is for.
+    #[test]
+    fn the_board_covers_every_component_type_not_only_widgets() {
+        use super::super::widget::Health;
+        let mut app = sample_app();
+        app.read_only = true;
+        app.startup_health.push((
+            "config:keybindings".into(),
+            Health::Degraded("1 of 3 unreadable: \"ctl-w q\": not a key sequence".into()),
+        ));
+        app.sync_store(); // the widget instances the run loop builds before drawing
+        app.heartbeat();
+
+        let board = app.health_board();
+        let named = |p: &str| board.iter().any(|(w, _, _)| w.starts_with(p));
+        assert!(named("widget:"), "widgets: {board:?}");
+        assert!(named("server"), "the connection: {board:?}");
+        assert!(named("config:"), "config files: {board:?}");
+        assert!(named("layout"), "the layout: {board:?}");
+
+        // A read-only layout is DEGRADED, not ok: every `:w` a second console
+        // does silently changes nothing, and it is announced once at startup —
+        // exactly when nobody is reading the status line.
+        let (_, layout, _) = board.iter().find(|(w, _, _)| w == "layout").expect("listed");
+        assert!(
+            matches!(layout, Health::Degraded(w) if w.contains("read-only")),
+            "{layout:?}"
+        );
+
+        // A startup fact is re-offered by every heartbeat, so a permanent
+        // condition never goes "stale" and starts reading as a component that
+        // stopped answering.
+        let before = app
+            .health
+            .get("config:keybindings")
+            .map(|(_, at)| *at)
+            .expect("recorded");
+        app.heartbeat();
+        let after = app
+            .health
+            .get("config:keybindings")
+            .map(|(_, at)| *at)
+            .expect("still recorded");
+        assert!(after >= before, "re-stamped rather than left to go stale");
+        assert!(
+            !app.health_board()
+                .iter()
+                .any(|(w, _, stale)| w == "config:keybindings" && *stale)
+        );
     }
 
     /// A component that stops reporting goes STALE — silence is the failure
