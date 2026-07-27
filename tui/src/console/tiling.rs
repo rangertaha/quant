@@ -896,6 +896,9 @@ pub struct App {
     /// same reason the leaf hitboxes are: it is a property of the frame just
     /// drawn, and a second calculation drifts the moment either changes.
     float_rects: Vec<Rect>,
+    /// The edit selection as of the last drawn frame, so the config body can
+    /// tell "the cursor moved" from "the operator scrolled".
+    config_sel_seen: Option<(super::grid::EditSection, usize)>,
     /// The operator's command descriptions, from `console/commands.toml`.
     ///
     /// Overlaid on the built-in help rather than replacing the table: names,
@@ -1171,6 +1174,7 @@ impl App {
             floats: Vec::new(),
             last_body: None,
             float_rects: Vec::new(),
+            config_sel_seen: None,
             descriptions: super::command::Descriptions::builtin(),
             perf: super::perf::Perf::new(),
             action_menu: None,
@@ -2545,6 +2549,13 @@ impl App {
             // A different tab: start it at the top. Line 40 of a SQL query means
             // nothing in a four-line list of alerts.
             self.config_scroll = 0;
+            // And SHUT any open dropdown. It belongs to a control on the tab
+            // being left, and it owns the keyboard while it is open
+            // (`Owner::Dropdown`) — so leaving it open froze the modal: nothing
+            // drew it, every key was swallowed, and `Enter` committed a change
+            // to a setting the operator could no longer see. Gating the DRAW on
+            // what it is choosing fixed the wrong half of that on its own.
+            self.config_picker.close();
         }
         self.config_tab = tab;
         self.dirty = true;
@@ -5486,6 +5497,12 @@ impl App {
                     _ => None,
                 },
             };
+            // Follow the selection only when it MOVED. The renderer reports the
+            // window it used back as the new offset, so following on every frame
+            // overwrote the operator's PageUp before the next draw and left the
+            // scroll keys inert.
+            let selection = w.grid().and_then(|g| g.edit_selection());
+            let follow = focused && selection.is_some() && selection != self.config_sel_seen;
             let view = super::config_modal::View {
                 title: &title,
                 config: &merged,
@@ -5507,7 +5524,8 @@ impl App {
                 },
                 // Where THIS widget's edit cursor is — read from the widget
                 // itself, so the row the editor marks is the row `d` deletes.
-                selection: w.grid().and_then(|g| g.edit_selection()),
+                selection,
+                follow_selection: follow,
                 // Only the FOCUSED editor is being typed into; an unfocused
                 // one showing a live prompt line would be claiming keys it is
                 // not receiving.
@@ -5536,6 +5554,10 @@ impl App {
                 // Take back the offset the renderer actually used, so a stored
                 // one cannot point past the end of a body that got shorter.
                 self.config_scroll = hits.body_top;
+                // And remember the selection this frame was drawn for, so the
+                // next one can tell "the cursor moved" from "the operator
+                // scrolled".
+                self.config_sel_seen = selection;
             }
         }
         if self.find.is_some() {
@@ -11399,6 +11421,51 @@ mod tests {
             Some(host),
             "and it landed in the container that was active, not the one it left"
         );
+    }
+
+    /// The scroll keys WORK on a rule list whose selection is elsewhere.
+    ///
+    /// Regression in the previous fix: the body followed the selection on every
+    /// frame and the renderer reported that window back as the new offset, so
+    /// PageUp was overwritten before the next draw — "a scrollbar the operator
+    /// can see but not move", which `scroll_config`'s own doc calls
+    /// unacceptable. It follows only when the selection MOVES now.
+    #[test]
+    fn scrolling_a_rule_list_is_not_undone_by_the_selection() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let id = app.tree.focused_leaf().map(Tile::id).expect("a pane");
+        let filters: Vec<serde_json::Value> = (0..40)
+            .map(|i| serde_json::json!({"col": "name", "op": "eq", "value": format!("v{i:02}")}))
+            .collect();
+        app.set_leaf_config(id, &serde_json::json!({ "filters": filters }));
+        let _ = frame(&mut app, 100, 24);
+
+        // Open the editor on FILTERS and move the edit cursor well down.
+        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('F'), false));
+        for _ in 0..30 {
+            app.handle_key(key(KeyCode::Char('j'), false));
+        }
+        let _ = frame(&mut app, 100, 24);
+        let followed = app.config_scroll;
+        assert!(followed > 0, "the window followed the cursor down: {followed}");
+
+        // Now SCROLL. The offset the operator asked for must survive the frame.
+        app.scroll_config(-8);
+        let asked = app.config_scroll;
+        assert_ne!(asked, followed, "the scroll moved the offset");
+        let _ = frame(&mut app, 100, 24);
+        assert_eq!(
+            app.config_scroll, asked,
+            "and the frame did not overwrite it with the selection's window"
+        );
+
+        // Moving the cursor again DOES bring it back into view — the safety
+        // property is kept for the keystroke that matters.
+        app.handle_key(key(KeyCode::Char('j'), false));
+        let _ = frame(&mut app, 100, 24);
+        assert_ne!(app.config_scroll, asked, "the cursor moving re-follows it");
     }
 
     /// `:perf` opens a pane showing the console's own frame timings, and the

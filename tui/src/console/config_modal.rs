@@ -441,6 +441,16 @@ pub struct View<'a> {
     /// Where the grid's edit cursor is, so the row `j`/`k` moved to and `d`
     /// would delete is VISIBLY the selected one.
     pub selection: Option<(super::grid::EditSection, usize)>,
+    /// Whether the body should SCROLL to the selection this frame.
+    ///
+    /// True when the selection has just moved, false when it has not. Following
+    /// it on every frame made the scroll keys inert: `window_start` recomputed
+    /// the selection's window, the renderer reported it back as the new offset,
+    /// and PageUp/PageDown/the wheel were overwritten before the next draw —
+    /// a scrollbar the operator can see and cannot move. Following only when the
+    /// selection moves keeps the marked row visible where it matters (the
+    /// keystroke that moved it) and leaves the offset alone the rest of the time.
+    pub follow_selection: bool,
     /// The rule being typed, if one is — it takes over the footer, because a
     /// rule typed with no line to type it on is a rule typed blind.
     pub prompt: Option<super::grid::PromptView<'a>>,
@@ -527,7 +537,7 @@ pub fn render(
             used
         }
         Tab::Source => render_editor(f, theme, config, body, v.scroll),
-        Tab::Filters => render_selected_lines(
+        Tab::Filters => render_scrolled(
             f,
             theme,
             body,
@@ -538,19 +548,20 @@ pub fn render(
                 v.selection,
             ),
             v.scroll,
-            super::grid::EditSection::Filter,
-            v.selection,
+            marked_line(v.selection, super::grid::EditSection::Filter).filter(|_| v.follow_selection),
         ),
-        Tab::Alerts => render_selected_lines(
-            f,
-            theme,
-            body,
-            alert_lines(theme, config, v.selection),
-            v.scroll,
-            super::grid::EditSection::Alert,
-            v.selection,
-        ),
-        Tab::Actions => render_selected_lines(
+        Tab::Alerts => {
+            let (lines, marked) = alert_lines(theme, config, v.selection);
+            render_scrolled(
+                f,
+                theme,
+                body,
+                lines,
+                v.scroll,
+                marked.filter(|_| v.follow_selection),
+            )
+        }
+        Tab::Actions => render_scrolled(
             f,
             theme,
             body,
@@ -561,8 +572,7 @@ pub fn render(
                 v.selection,
             ),
             v.scroll,
-            super::grid::EditSection::Action,
-            v.selection,
+            marked_line(v.selection, super::grid::EditSection::Action).filter(|_| v.follow_selection),
         ),
         Tab::Help => render_lines(f, theme, body, help_lines(theme), v.scroll),
     };
@@ -1082,21 +1092,17 @@ fn render_lines(
     render_scrolled(f, theme, area, lines, top, None)
 }
 
-/// A tab body whose list has a SELECTED row: windowed so that row is on screen.
-fn render_selected_lines(
-    f: &mut Frame,
-    theme: &Theme,
-    area: Rect,
-    lines: Vec<Line<'static>>,
-    top: usize,
-    section: super::grid::EditSection,
+/// The DRAWN line index of the marked row, for a body that draws one section.
+///
+/// Only when the selection is in THIS list — the edit cursor is one index across
+/// four sections, and scrolling FILTERS to the alert cursor's row would be worse
+/// than not scrolling at all. A body drawing two sections cannot use this and
+/// reports its own index; see `alert_lines`.
+fn marked_line(
     selection: Option<(super::grid::EditSection, usize)>,
-) -> usize {
-    // Only when the selection is in THIS list — the edit cursor is one index
-    // across four sections, and scrolling FILTERS to the alert cursor's row
-    // would be worse than not scrolling at all.
-    let sel = selection.and_then(|(s, i)| (s == section).then_some(i));
-    render_scrolled(f, theme, area, lines, top, sel)
+    section: super::grid::EditSection,
+) -> Option<usize> {
+    selection.and_then(|(s, i)| (s == section).then_some(i))
 }
 
 /// Draw `lines` into `area`, windowed at `top`, with a scrollbar down the right
@@ -1379,11 +1385,19 @@ const ACTION_COLS: [u16; 3] = [14, 18, 18];
 
 /// ALERTS: the rules and their severity, then *Visual Actions* (the highlight
 /// rules) — the mock's two sections, which the grid already stores separately.
+/// Returns the lines AND the drawn index of the marked row, if any.
+///
+/// This tab draws TWO sections with a heading and a blank between them, so a
+/// section index is not a line index — and the window has to be given a line
+/// index or it cannot scroll to the marker. Reported from here because this is
+/// the only place that knows the offset: windowing on `EditSection::Alert`
+/// alone left a HIGHLIGHT selection off screen, which is the same
+/// delete-what-you-cannot-see it was supposed to fix.
 fn alert_lines(
     theme: &Theme,
     config: &Value,
     selection: Option<(super::grid::EditSection, usize)>,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Option<usize>) {
     let rows = |key: &str, fallback: &str| -> Vec<Line<'static>> {
         config
             .get(key)
@@ -1427,15 +1441,30 @@ fn alert_lines(
         super::grid::EditSection::Highlight,
         selection,
     );
+    // An ALERT selection is already a line index — the alerts are the first
+    // thing drawn.
+    let mut marked = selection.and_then(|(s, i)| {
+        (s == super::grid::EditSection::Alert && i < out.len()).then_some(i)
+    });
     // The section heading earns its row only when there is a section under it.
     if !highlights.is_empty() {
+        let mut offset = out.len();
         if !out.is_empty() {
             out.push(Line::from(""));
+            offset += 1;
         }
         out.push(Line::from(Span::styled("Visual Actions", theme.title())));
+        offset += 1;
+        let n = highlights.len();
         out.extend(highlights);
+        // A HIGHLIGHT selection sits past the alerts and the chrome.
+        if let Some((super::grid::EditSection::Highlight, i)) = selection {
+            if i < n {
+                marked = Some(offset + i);
+            }
+        }
     }
-    out
+    (out, marked)
 }
 
 #[cfg(test)]
@@ -1521,6 +1550,41 @@ mod tests {
         // The rows that cannot fit are the ones far from the cursor, not the
         // cursor itself.
         assert!(!out.contains("c00"), "the top scrolled away: {out}");
+    }
+
+    /// A HIGHLIGHT selection on the ALERTS tab is scrolled to as well.
+    ///
+    /// Regression in the previous fix: that tab draws two sections, and the
+    /// window was computed for `EditSection::Alert` only — so a highlight
+    /// selection past the alerts and the heading stayed off screen, which is the
+    /// same delete-what-you-cannot-see the fix was for. A section index is not a
+    /// line index on this tab, so `alert_lines` now reports where it marked.
+    #[test]
+    fn the_alerts_tab_scrolls_to_a_highlight_selection_too() {
+        let alerts: Vec<Value> = (0..14)
+            .map(|i| json!({"col": format!("a{i:02}"), "op": "gt", "value": "1", "severity": "low"}))
+            .collect();
+        let highlights: Vec<Value> = (0..3)
+            .map(|i| json!({"col": format!("h{i:02}"), "op": "lt", "value": "0", "tone": "danger"}))
+            .collect();
+        let cfg = json!({ "alerts": alerts, "highlights": highlights });
+
+        let out = draw_selected(
+            Tab::Alerts,
+            &cfg,
+            Some((super::super::grid::EditSection::Highlight, 0)),
+        );
+        assert!(out.contains('▸'), "the marked highlight is on screen: {out}");
+        assert!(out.contains("h00"), "and it is the right row: {out}");
+
+        // An ALERT selection still works — the offset must not have broken it.
+        let out = draw_selected(
+            Tab::Alerts,
+            &cfg,
+            Some((super::super::grid::EditSection::Alert, 13)),
+        );
+        assert!(out.contains('▸'), "{out}");
+        assert!(out.contains("a13"), "{out}");
     }
 
     /// The window follows the selection only in the list the selection is IN.
@@ -1622,6 +1686,7 @@ mod tests {
                 detail: &detail,
                 scroll: 0,
                 selection: None,
+                follow_selection: false,
                 prompt: None,
             };
             render(f, &theme, tab, &v, f.area());
@@ -1656,6 +1721,9 @@ mod tests {
                 detail: &detail,
                 scroll: 0,
                 selection,
+                // The tests that pass a selection are asserting the window
+                // FOLLOWS it, which is the state right after the cursor moved.
+                follow_selection: true,
                 prompt: None,
             };
             render(f, &theme, tab, &v, f.area());
@@ -1689,6 +1757,7 @@ mod tests {
                 detail: &Detail::default(),
                 scroll: 0,
                 selection: None,
+                follow_selection: false,
                 prompt: None,
             };
             render(f, &theme, Tab::Source, &v, r);
@@ -1718,6 +1787,7 @@ mod tests {
                 detail: &Detail::default(),
                 scroll: 0,
                 selection: None,
+                follow_selection: false,
                 prompt: None,
             };
             render(f, &theme, tab, &v, r);
@@ -1749,6 +1819,7 @@ mod tests {
                 detail: &Detail::default(),
                 scroll,
                 selection: None,
+                follow_selection: false,
                 prompt: None,
             };
             hits = render(f, &theme, tab, &v, r);
@@ -2150,6 +2221,7 @@ mod tests {
                 detail: &Detail::default(),
                 scroll: 0,
                 selection: None,
+                follow_selection: false,
                 prompt: None,
             };
             // The whole (small) screen, as an INLINE editor gets its pane.
