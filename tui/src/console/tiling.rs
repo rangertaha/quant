@@ -6325,6 +6325,53 @@ mod tests {
         }
     }
 
+    /// Every command in the registry has a dispatch arm behind it.
+    ///
+    /// `run_action` matches on the command NAME, and its fallback reports
+    /// "registered but not implemented" — but only to an operator who happens
+    /// to type it. Nothing checked at build time, so a command added to the
+    /// table and not to the match shipped as an entry that appears in
+    /// `:commands`, completes on the `:` line, and does nothing when run.
+    ///
+    /// The same class as a widget forgetting a trait method: correctness by
+    /// remembering, which is the kind this codebase converts into a test.
+    #[test]
+    fn every_registered_command_is_actually_implemented() {
+        for c in super::super::command::ALL {
+            let mut app = sample_app();
+            // `write`/`wq` would otherwise save to the REAL layout path, which
+            // `App::new` points at the operator's own config directory.
+            app.read_only = true;
+            app.run_command(c.name);
+            assert!(
+                !app.status.0.contains("not implemented"),
+                "`{}` is in the registry with no dispatch arm: {}",
+                c.name,
+                app.status.0
+            );
+            assert!(
+                !app.status.0.contains("unknown command"),
+                "`{}` does not resolve: {}",
+                c.name,
+                app.status.0
+            );
+            // And by every alias, which is the spelling an operator's muscle
+            // memory reaches for.
+            for a in c.aliases {
+                let mut app = sample_app();
+                app.read_only = true;
+                app.run_command(a);
+                assert!(
+                    !app.status.0.contains("not implemented")
+                        && !app.status.0.contains("unknown command"),
+                    "alias `{a}` of `{}`: {}",
+                    c.name,
+                    app.status.0
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_find_palette_searches_panes_and_widgets_and_navigates() {
         let mut app = sample_app();
