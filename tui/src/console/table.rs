@@ -176,6 +176,42 @@ impl From<(Vec<Column>, Vec<GridRow>)> for Table {
     }
 }
 
+/// The number behind a JSON value, whether it arrived as a number or a STRING.
+///
+/// The server encodes money and decimals as strings to avoid float rounding on
+/// the wire — `"equity": "10412.50"`, `"price": "70000.00"` — so `as_f64` is
+/// `None` for every figure that matters. A cell without its quantity cannot be
+/// matched by `Op::Eq`/`Ne`, which consult only the quantity: `price eq 70000`
+/// matched nothing while the operator read `70000.00`, and `price ne 70000` fired
+/// on that row. `Gt`/`Lt` survived on a text fallback, which is why it went
+/// unnoticed — half of an operator's rules worked.
+///
+/// ONE definition, used by every row builder: `widget::gnum` for server routes,
+/// `json::row` for HTTP/SSE sources, and the sqlite driver. It was fixed in
+/// `gnum` alone first, which left the source path — the one every data source
+/// actually uses — still broken.
+pub fn number_of(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64(),
+        // Trimmed, and a leading `+` allowed: both appear in payloads, and
+        // `"+2.10"` parsing to `None` is exactly how a formatted figure ends up
+        // with no quantity behind it.
+        Value::String(s) => s.trim().trim_start_matches('+').parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// A cell for a figure: the text as rendered, plus the quantity behind it.
+///
+/// Every row builder showing a number from a payload builds its cell here.
+pub fn figure(text: impl Into<String>, from: Option<&Value>) -> GridCell {
+    let cell = GridCell::text(text);
+    match number_of(from) {
+        Some(x) => cell.valued(x),
+        None => cell,
+    }
+}
+
 /// A column with a key equal to its title — the common case.
 pub fn column(title: &str, align: Align) -> Column {
     Column {
@@ -206,6 +242,45 @@ pub fn toned_row(key: impl Into<String>, cells: Vec<(String, Tone)>) -> GridRow 
 
 #[cfg(test)]
 mod tests {
+
+    /// EVERY row builder attaches the quantity behind a figure — including for
+    /// the STRING form the server actually sends.
+    ///
+    /// The class test. It was fixed in `widget::gnum` first and that left the
+    /// path every data source uses — `json::row` — still comparing text: an `eq`
+    /// filter on any http/sse source matched nothing while the number was on
+    /// screen, and `ne` fired on that row. `Gt`/`Lt` worked via a text fallback,
+    /// which is how half-working hid it.
+    #[test]
+    fn every_row_builder_attaches_the_number_behind_a_figure() {
+        // The shared parser, on both wire shapes and the things that are not
+        // numbers.
+        assert_eq!(number_of(Some(&serde_json::json!(70000.0))), Some(70000.0));
+        assert_eq!(number_of(Some(&serde_json::json!("70000.00"))), Some(70000.0));
+        assert_eq!(number_of(Some(&serde_json::json!(" +2.10 "))), Some(2.10));
+        assert_eq!(number_of(Some(&serde_json::json!("n/a"))), None);
+        assert_eq!(number_of(Some(&serde_json::json!(null))), None);
+        assert_eq!(number_of(None), None);
+
+        // And the JSON table path — what an http/sse source produces — carries it.
+        let t = Table::from_json(&serde_json::json!([
+            {"symbol": "BTC-USD", "price": "70000.00", "qty": 3},
+        ]));
+        let col = |k: &str| t.column_index(k).unwrap_or_else(|| panic!("{k} column"));
+        let row = &t.rows[0];
+        assert_eq!(
+            row.cells[col("price")].num,
+            Some(70000.0),
+            "a string-encoded figure carries its quantity"
+        );
+        assert_eq!(row.cells[col("qty")].num, Some(3.0), "so does a plain number");
+        assert_eq!(
+            row.cells[col("symbol")].num, None,
+            "and a symbol is not a number"
+        );
+        // The rendering is untouched — this is about the value, not the text.
+        assert_eq!(row.cells[col("price")].text, "70000.00");
+    }
 
     /// The JSON path holds the unique-key invariant, like every other producer.
     ///

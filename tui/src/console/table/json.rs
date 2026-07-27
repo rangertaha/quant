@@ -31,7 +31,7 @@
 use serde_json::{Map, Value};
 
 use super::Table;
-use crate::console::grid::{Column, GridCell, GridRow};
+use crate::console::grid::{Column, GridRow};
 use crate::console::widget::Align;
 
 /// The keys tried, in order, as a row's stable identity. A grid needs one so
@@ -198,11 +198,11 @@ fn row(record: &Value, columns: &[Column], index: usize) -> GridRow {
             // reads it from the header, so a cell carries only its text and,
             // for a JSON number, the value behind it (so `price gt 100` on a
             // source is a numeric question, not a lexicographic one).
-            let cell = GridCell::text(text);
-            match record.get(&c.key).and_then(Value::as_f64) {
-                Some(x) => cell.valued(x),
-                None => cell,
-            }
+            // Through the shared builder: a figure the server sent as a STRING
+            // (its wire format for money and decimals) carried no quantity here,
+            // so an `eq` rule on any http/sse source matched nothing while the
+            // number was on screen.
+            super::figure(text, record.get(&c.key))
         })
         .collect();
     GridRow {

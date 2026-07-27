@@ -801,27 +801,9 @@ pub(crate) fn snum(v: &Value, k: &str) -> String {
 /// the failure the whole typed-value axis exists to prevent, reappearing because
 /// the wire format is a string.
 pub(crate) fn gnum(v: &Value, k: &str) -> super::grid::GridCell {
-    let cell = super::grid::GridCell::text(snum(v, k));
-    match number_of(v.get(k)) {
-        Some(x) => cell.valued(x),
-        None => cell,
-    }
+    super::table::figure(snum(v, k), v.get(k))
 }
 
-/// A JSON value as a quantity, whether it arrived as a number or as a string.
-///
-/// One definition, so a caller cannot be right about the rendering and wrong
-/// about the value.
-pub(crate) fn number_of(v: Option<&Value>) -> Option<f64> {
-    match v? {
-        Value::Number(n) => n.as_f64(),
-        // Trimmed, and a leading `+` allowed: both appear in payloads, and
-        // `"+2.10"` parsing to `None` is exactly how a formatted figure ends up
-        // with no quantity behind it.
-        Value::String(s) => s.trim().trim_start_matches('+').parse::<f64>().ok(),
-        _ => None,
-    }
-}
 
 pub(crate) fn one_route(route: &'static str) -> Vec<DataKey> {
     vec![DataKey::Route(route.to_string())]

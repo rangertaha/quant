@@ -132,7 +132,17 @@ fn query(path: &str, sql: &str) -> Result<Table, SourceError> {
             ) {
                 *is_num = false;
             }
-            cells.push(GridCell::text(text(raw)));
+            // A NUMBER carries its quantity. The driver already knows which
+            // values are numeric — it is tracking exactly that two lines up —
+            // and then threw it away, so no SQL column could be matched by an
+            // `eq` rule at all: `price eq 70000` on a sqlite source compared
+            // `"70000.0"` to `"70000"` as text and found nothing.
+            let cell = GridCell::text(text(raw));
+            cells.push(match raw {
+                ValueRef::Integer(n) => cell.valued(n as f64),
+                ValueRef::Real(x) => cell.valued(x),
+                _ => cell,
+            });
         }
         // The first column is the row's identity if it looks like one; failing
         // that, the position — which at least holds under a stable ORDER BY.
