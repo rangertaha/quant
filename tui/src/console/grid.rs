@@ -1282,6 +1282,20 @@ impl Grid {
         std::mem::take(&mut self.pending)
     }
 
+    /// How many alert rules this grid holds — for a host that does NOT evaluate
+    /// them and has to say so.
+    pub(crate) fn alert_count(&self) -> usize {
+        self.alerts.len()
+    }
+
+    /// Queue a notice from the host, drained with the listener's own.
+    pub(crate) fn notice(&mut self, severity: &str, message: String) {
+        self.pending.push(Action::Notify {
+            severity: severity.to_string(),
+            message,
+        });
+    }
+
     /// Whether a listener reshaped this grid's VIEW (filters/columns) since the
     /// last check — the host then persists the new config. Clears the flag.
     pub fn take_config_dirty(&mut self) -> bool {

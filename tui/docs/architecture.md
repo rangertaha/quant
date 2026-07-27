@@ -91,6 +91,18 @@ collapsed to one function, and the comment on it says what went wrong before:
 | `config_modal::Picker` | the source dropdown and the mode dropdown |
 | `WidgetMeta::grid()` | all seven grid-backed widgets |
 | `command::ALL` | `:` dispatch, `:commands`, and key bindings |
+| `Widget`'s grid defaults | every grid-backed widget's keys/mouse/config/mode |
+
+**A grid widget inherits the grid contract; it does not copy it.** A widget says
+what it is (`grid()`, `grid_mut()`, `grid_data()`, `grid_source()`) and the trait
+defaults supply keys, polling, clicks, the wheel, the area, the mode chrome, the
+config and raw-key capture. These were copied per widget, and each omission
+broke that feature silently for that widget alone: the mouse was dead over
+`mock`/`source`/`sources`, their search buffers were eaten by the app's key
+leaders, and `source`/`sources` reported `edit` mode with no config to draw — so
+the widget that tells the operator to "open the config and pick one" could not be
+configured at all. `notices` is the one deliberate opt-out (its rows are the
+alerts, so evaluating rules there is a feedback loop), and it says so.
 
 **Money-path signals only ever get louder.** A widget's DETAIL tab can declare
 `TRAIN`/`TEST`/`PAPER`/`LIVE`, and that declaration can *raise* the border's

@@ -4089,6 +4089,15 @@ fn event_loop(
             if last_tick.elapsed() >= every {
                 app.tick_widgets();
                 last_tick = Instant::now();
+                // A widget that produced its own rows has new rows to evaluate,
+                // and no fetch will arrive to trigger that. Polling only after
+                // `fetcher.drain` meant the alert rules on a self-updating
+                // widget — the one kind that runs with NO server — could never
+                // fire in production, while a test calling `poll_widgets`
+                // directly said they did.
+                for req in app.poll_widgets() {
+                    app.dispatch_request(req);
+                }
             }
         }
         // Schedule fetches for the visible widgets on the idle cadence.
@@ -6179,6 +6188,50 @@ mod tests {
                 .any(|r| matches!(r, super::widget::Request::Alert { .. })),
             "the rule fired from the tick path: {raised:?}"
         );
+    }
+
+    /// The notices widget must never evaluate alert rules: its rows ARE the
+    /// alerts, so a rule firing appends a row with a fresh key, which the next
+    /// poll reads as a new crossing — an unbounded loop with a blocking POST
+    /// behind each turn. It says so once instead, and keeps draining listener
+    /// actions.
+    #[test]
+    fn the_notices_widget_cannot_feed_itself_alerts() {
+        let mut spec = super::super::tile::WidgetSpec::new("notices");
+        spec.config.insert(
+            "alerts".into(),
+            serde_json::json!([
+                {"col":"severity","op":"contains","value":"","severity":"high","message":"echo"}
+            ]),
+        );
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec,
+            }],
+        );
+        let mut app = App::new(tree);
+        app.sync_store();
+        // It says the rules will not run — once.
+        let first = app.poll_widgets();
+        assert_eq!(first.len(), 1, "one notice, no rule firing: {first:?}");
+        match &first[0] {
+            super::widget::Request::Alert { message, .. } => {
+                assert!(message.contains("does not run alert rules"), "{message}")
+            }
+            other => panic!("expected the explanation, got {other:?}"),
+        }
+        // Now seed the log with a notice and poll repeatedly: nothing echoes.
+        app.push_alert("test", "high", "a real alert");
+        for round in 0..3 {
+            let raised = app.poll_widgets();
+            assert!(
+                raised.is_empty(),
+                "round {round} raised {raised:?} — the log is feeding itself"
+            );
+        }
     }
 
     #[test]

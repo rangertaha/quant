@@ -76,51 +76,17 @@ impl Widget for BotsWidget {
         let (c, r) = self.data(snap);
         self.grid.render(&c, &r)
     }
-    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        grid_key(&mut self.grid, key, &c, &r, "bots")
-    }
-    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
-        let (c, r) = self.data(snap);
-        grid_poll(&mut self.grid, &c, &r, "bots")
-    }
-    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
-        attach_grid(&mut self.grid, registry);
-    }
-
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
         Some(&self.grid)
     }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
-    fn on_area(&mut self, w: u16, h: u16) {
-        self.grid.set_area(w, h);
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
     }
-    fn mode(&self) -> Option<&str> {
-        self.grid.mode_chrome()
-    }
-    fn config_json(&self) -> Option<Value> {
-        Some(self.grid.config_json())
-    }
-    fn wants_raw_keys(&self) -> bool {
-        self.grid.is_capturing()
-    }
-    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.click_row(dy, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
-    }
-    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.scroll(up, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
+    fn grid_source(&self) -> String {
+        "bots".into()
     }
 }
 
@@ -182,17 +148,6 @@ impl Widget for RunsWidget {
         let (c, r) = self.data(snap);
         self.grid.render(&c, &r)
     }
-    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        grid_key(&mut self.grid, key, &c, &r, "runs")
-    }
-    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
-        let (c, r) = self.data(snap);
-        grid_poll(&mut self.grid, &c, &r, "runs")
-    }
-    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
-        attach_grid(&mut self.grid, registry);
-    }
 
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
         Some(&self.grid)
@@ -200,33 +155,11 @@ impl Widget for RunsWidget {
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
-    fn on_area(&mut self, w: u16, h: u16) {
-        self.grid.set_area(w, h);
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
     }
-    fn mode(&self) -> Option<&str> {
-        self.grid.mode_chrome()
-    }
-    fn config_json(&self) -> Option<Value> {
-        Some(self.grid.config_json())
-    }
-    fn wants_raw_keys(&self) -> bool {
-        self.grid.is_capturing()
-    }
-    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.click_row(dy, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
-    }
-    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.scroll(up, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
+    fn grid_source(&self) -> String {
+        "runs".into()
     }
 }
 
@@ -356,17 +289,6 @@ impl Widget for BrokersWidget {
         let (c, r) = self.data(snap);
         self.grid.render(&c, &r)
     }
-    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        grid_key(&mut self.grid, key, &c, &r, "brokers")
-    }
-    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
-        let (c, r) = self.data(snap);
-        grid_poll(&mut self.grid, &c, &r, "brokers")
-    }
-    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
-        attach_grid(&mut self.grid, registry);
-    }
 
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
         Some(&self.grid)
@@ -374,33 +296,11 @@ impl Widget for BrokersWidget {
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
-    fn on_area(&mut self, w: u16, h: u16) {
-        self.grid.set_area(w, h);
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
     }
-    fn mode(&self) -> Option<&str> {
-        self.grid.mode_chrome()
-    }
-    fn config_json(&self) -> Option<Value> {
-        Some(self.grid.config_json())
-    }
-    fn wants_raw_keys(&self) -> bool {
-        self.grid.is_capturing()
-    }
-    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.click_row(dy, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
-    }
-    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.scroll(up, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
+    fn grid_source(&self) -> String {
+        "brokers".into()
     }
 }
 
@@ -518,17 +418,6 @@ impl Widget for AlertsWidget {
         let (c, r) = self.data(snap);
         self.grid.render(&c, &r)
     }
-    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        grid_key(&mut self.grid, key, &c, &r, "alerts")
-    }
-    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
-        let (c, r) = self.data(snap);
-        grid_poll(&mut self.grid, &c, &r, "alerts")
-    }
-    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
-        attach_grid(&mut self.grid, registry);
-    }
 
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
         Some(&self.grid)
@@ -536,33 +425,11 @@ impl Widget for AlertsWidget {
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
-    fn on_area(&mut self, w: u16, h: u16) {
-        self.grid.set_area(w, h);
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
     }
-    fn mode(&self) -> Option<&str> {
-        self.grid.mode_chrome()
-    }
-    fn config_json(&self) -> Option<Value> {
-        Some(self.grid.config_json())
-    }
-    fn wants_raw_keys(&self) -> bool {
-        self.grid.is_capturing()
-    }
-    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.click_row(dy, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
-    }
-    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.scroll(up, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
+    fn grid_source(&self) -> String {
+        "alerts".into()
     }
 }
 
@@ -575,9 +442,16 @@ pub struct NoticesWidget {
 
 impl NoticesWidget {
     pub fn new(config: &BTreeMap<String, Value>) -> NoticesWidget {
-        NoticesWidget {
-            grid: Grid::from_config(config),
+        let mut grid = Grid::from_config(config);
+        // Alert rules here cannot run (see `poll`), so an operator who wrote
+        // some is told once rather than left with rules that look armed.
+        if grid.alert_count() > 0 {
+            grid.notice(
+                "mid",
+                "notices does not run alert rules — its own rows ARE the alerts".into(),
+            );
         }
+        NoticesWidget { grid }
     }
     pub(crate) fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
         let columns = vec![
@@ -621,13 +495,6 @@ impl Widget for NoticesWidget {
         let (c, r) = self.data(snap);
         self.grid.render(&c, &r)
     }
-    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        grid_key(&mut self.grid, key, &c, &r, "notices")
-    }
-    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
-        attach_grid(&mut self.grid, registry);
-    }
 
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
         Some(&self.grid)
@@ -635,33 +502,21 @@ impl Widget for NoticesWidget {
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
-    fn on_area(&mut self, w: u16, h: u16) {
-        self.grid.set_area(w, h);
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
     }
-    fn mode(&self) -> Option<&str> {
-        self.grid.mode_chrome()
+    fn grid_source(&self) -> String {
+        "notices".into()
     }
-    fn config_json(&self) -> Option<Value> {
-        Some(self.grid.config_json())
-    }
-    fn wants_raw_keys(&self) -> bool {
-        self.grid.is_capturing()
-    }
-    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.click_row(dy, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
-    }
-    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.scroll(up, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
+    /// The ONE grid that must not evaluate alert rules.
+    ///
+    /// Its rows ARE the alerts: a rule firing here appends a notice, which is a
+    /// new row with a new key, which the next poll sees as a fresh crossing —
+    /// an unbounded feedback loop with a POST behind each turn. Listener
+    /// actions still drain (a script attached here may notify); the rules do
+    /// not run, and a config that has some says so once, from `new`.
+    fn poll(&mut self, _snap: &Snapshot) -> Vec<Request> {
+        pending_alerts(&mut self.grid, "notices")
     }
 }
 
@@ -840,48 +695,17 @@ impl Widget for RecordsWidget {
             _ => grid_key(&mut self.grid, key, &columns, &rows, &self.type_name),
         }
     }
-    fn on_area(&mut self, w: u16, h: u16) {
-        self.grid.set_area(w, h);
-    }
-    fn mode(&self) -> Option<&str> {
-        self.grid.mode_chrome()
-    }
-    fn config_json(&self) -> Option<Value> {
-        Some(self.grid.config_json())
-    }
-    fn wants_raw_keys(&self) -> bool {
-        self.grid.is_capturing()
-    }
-    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.click_row(dy, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
-    }
-    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.scroll(up, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
-    }
-    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
-        let (c, r) = self.data(snap);
-        let source = self.type_name.clone();
-        grid_poll(&mut self.grid, &c, &r, &source)
-    }
-    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
-        attach_grid(&mut self.grid, registry);
-    }
-
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
         Some(&self.grid)
     }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
+    }
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
+    }
+    fn grid_source(&self) -> String {
+        self.type_name.clone()
     }
     fn selection(&self, snap: &Snapshot) -> Option<Value> {
         let (c, r) = self.data(snap);
@@ -1108,53 +932,22 @@ impl Widget for TableWidget {
         let source = self.type_name.clone();
         grid_key(&mut self.grid, key, &columns, &rows, &source)
     }
-    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
-        let (c, r) = self.data(snap);
-        let source = self.type_name.clone();
-        grid_poll(&mut self.grid, &c, &r, &source)
-    }
-    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
-        attach_grid(&mut self.grid, registry);
-    }
-
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
         Some(&self.grid)
     }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
+    }
+    fn grid_source(&self) -> String {
+        self.type_name.clone()
+    }
     fn selection(&self, snap: &Snapshot) -> Option<Value> {
         let (c, r) = self.data(snap);
         let key = self.grid.selected_key(&c, &r)?;
         entity_selection(snap, &self.route(), &self.type_name, &key)
-    }
-    fn on_area(&mut self, w: u16, h: u16) {
-        self.grid.set_area(w, h);
-    }
-    fn mode(&self) -> Option<&str> {
-        self.grid.mode_chrome()
-    }
-    fn config_json(&self) -> Option<Value> {
-        Some(self.grid.config_json())
-    }
-    fn wants_raw_keys(&self) -> bool {
-        self.grid.is_capturing()
-    }
-    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.click_row(dy, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
-    }
-    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        if self.grid.scroll(up, &c, &r) {
-            KeyOutcome::Consumed
-        } else {
-            KeyOutcome::Ignored
-        }
     }
 }
 
@@ -1223,30 +1016,17 @@ impl Widget for SourceWidget {
         let (c, r) = self.data(snap);
         self.grid.render(&c, &r)
     }
-    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        grid_key(&mut self.grid, key, &c, &r, "source")
-    }
-    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
-        let (c, r) = self.data(snap);
-        grid_poll(&mut self.grid, &c, &r, "source")
-    }
-    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
-        attach_grid(&mut self.grid, registry);
-    }
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
         Some(&self.grid)
     }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
-    fn on_area(&mut self, w: u16, h: u16) {
-        self.grid.set_area(w, h);
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
     }
-    /// The source's own state, so a dead driver is visible in the title rather
-    /// than only in a `sources` widget the operator may not have open.
-    fn mode(&self) -> Option<&str> {
-        self.grid.mode_chrome()
+    fn grid_source(&self) -> String {
+        "source".into()
     }
 }
 
@@ -1340,28 +1120,17 @@ impl Widget for SourcesWidget {
         let (c, r) = self.data(snap);
         self.grid.render(&c, &r)
     }
-    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        let (c, r) = self.data(snap);
-        grid_key(&mut self.grid, key, &c, &r, "sources")
-    }
-    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
-        let (c, r) = self.data(snap);
-        grid_poll(&mut self.grid, &c, &r, "sources")
-    }
-    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
-        attach_grid(&mut self.grid, registry);
-    }
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
         Some(&self.grid)
     }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
     }
-    fn on_area(&mut self, w: u16, h: u16) {
-        self.grid.set_area(w, h);
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
     }
-    fn mode(&self) -> Option<&str> {
-        self.grid.mode_chrome()
+    fn grid_source(&self) -> String {
+        "sources".into()
     }
 }
 

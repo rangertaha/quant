@@ -21,7 +21,6 @@ use std::collections::{BTreeMap, VecDeque};
 use serde_json::Value;
 
 use crate::console::grid::{Column, Grid, GridCell, GridRow};
-use crate::console::trie::Chord;
 
 use super::*;
 
@@ -227,23 +226,6 @@ impl Widget for MockWidget {
         self.grid.render(&columns, &rows)
     }
 
-    fn on_key(&mut self, key: Chord, _snap: &Snapshot) -> KeyOutcome {
-        let (columns, rows) = self.data();
-        grid_key(&mut self.grid, key, &columns, &rows, "mock")
-    }
-
-    fn on_area(&mut self, w: u16, h: u16) {
-        self.grid.set_area(w, h);
-    }
-
-    fn mode(&self) -> Option<&str> {
-        self.grid.mode_chrome()
-    }
-
-    fn config_json(&self) -> Option<Value> {
-        Some(self.grid.config_json())
-    }
-
     /// It streams: a new row every [`TICK`].
     fn tick_interval(&self) -> Option<std::time::Duration> {
         Some(TICK)
@@ -258,20 +240,18 @@ impl Widget for MockWidget {
         DataMode::Testing
     }
 
-    fn poll(&mut self, _snap: &Snapshot) -> Vec<Request> {
-        let (c, r) = self.data();
-        grid_poll(&mut self.grid, &c, &r, "mock")
-    }
-
-    fn attach_scripts(&mut self, registry: &crate::console::script::Registry) {
-        attach_grid(&mut self.grid, registry);
-    }
-
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
         Some(&self.grid)
     }
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         Some(&mut self.grid)
+    }
+    /// Its rows come from nowhere but itself — the snapshot is not consulted.
+    fn grid_data(&self, _snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data())
+    }
+    fn grid_source(&self) -> String {
+        "mock".into()
     }
 }
 

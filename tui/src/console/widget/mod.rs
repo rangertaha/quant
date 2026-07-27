@@ -297,16 +297,32 @@ pub trait Widget {
     /// Build rows from the snapshot (+ own state). Pure; never fetches.
     fn view(&self, snap: &Snapshot) -> Vec<Row>;
     /// Route a key to the widget; default: ignore (the tile layer handles it).
-    fn on_key(&mut self, _key: Chord, _snap: &Snapshot) -> KeyOutcome {
-        KeyOutcome::Ignored
+    /// A key while this widget is focused. Default: the grid's own handling —
+    /// a widget with CRUD keys of its own overrides and calls the grid after
+    /// asking [`Grid::owns_keys`](super::grid::Grid::owns_keys).
+    fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
+        let Some((c, r)) = self.grid_data(snap) else {
+            return KeyOutcome::Ignored;
+        };
+        let source = self.grid_source();
+        match self.grid_mut() {
+            Some(g) => grid_key(g, key, &c, &r, &source),
+            None => KeyOutcome::Ignored,
+        }
     }
     /// The renderer's content area this frame (rows × cols), called before
-    /// `view` so a scrolling widget can window to the real size. Default: no-op.
-    fn on_area(&mut self, _w: u16, _h: u16) {}
+    /// `view` so a scrolling widget can window to the real size.
+    ///
+    /// Default: hand it to the grid, if there is one.
+    fn on_area(&mut self, w: u16, h: u16) {
+        if let Some(g) = self.grid_mut() {
+            g.set_area(w, h);
+        }
+    }
     /// The widget's current interaction mode, shown in its title
-    /// (`normal`/`visual`/`edit`). Default: no mode chrome.
+    /// (`normal`/`visual`/`edit`). Default: the grid's, if there is one.
     fn mode(&self) -> Option<&str> {
-        None
+        self.grid().and_then(|g| g.mode_chrome())
     }
     /// How often this widget changes ON ITS OWN, if it does.
     ///
@@ -322,17 +338,35 @@ pub trait Widget {
     /// This widget's editable configuration, if it has one. The config modal
     /// renders THIS rather than a copy of its own, so what it shows is always
     /// what would be saved.
+    ///
+    /// Default: the grid's own config. A grid widget that answered `None` here
+    /// while reporting `edit` from `mode()` put the app into "editor open" with
+    /// nothing to draw — the operator got a title that said EDIT, keys that
+    /// went to an invisible form, and no way to configure the widget at all.
     fn config_json(&self) -> Option<serde_json::Value> {
-        None
+        self.grid().map(|g| g.config_json())
     }
     /// Called after each data refresh so a widget can raise effects on its own
-    /// (e.g. a grid firing alert rules). Default: no effects.
-    fn poll(&mut self, _snap: &Snapshot) -> Vec<Request> {
-        Vec::new()
+    /// (e.g. a grid firing alert rules).
+    ///
+    /// Default: evaluate the grid's alert rules and drain its listener actions.
+    fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
+        let Some((c, r)) = self.grid_data(snap) else {
+            return Vec::new();
+        };
+        let source = self.grid_source();
+        match self.grid_mut() {
+            Some(g) => grid_poll(g, &c, &r, &source),
+            None => Vec::new(),
+        }
     }
     /// Attach any trusted listener scripts the widget's config asks for, from
-    /// the console's script registry. Default: no scripts. Called by the app.
-    fn attach_scripts(&mut self, _registry: &super::script::Registry) {}
+    /// the console's script registry. Default: the grid's, if there is one.
+    fn attach_scripts(&mut self, registry: &super::script::Registry) {
+        if let Some(g) = self.grid_mut() {
+            attach_grid(g, registry);
+        }
+    }
 
     /// This widget's [`Grid`], if it is grid-backed.
     ///
@@ -350,11 +384,27 @@ pub trait Widget {
     fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
         None
     }
+    /// This frame's columns and rows for the grid — the ONE thing a grid-backed
+    /// widget computes for itself.
+    ///
+    /// With this, `grid()` and `grid_mut()`, the whole grid contract below is
+    /// inherited: keys, polling, clicks, the wheel, the area, the mode chrome,
+    /// the config, raw-key capture and script attachment. Every one of those
+    /// used to be copied into each widget, and a widget that forgot one lost
+    /// that feature SILENTLY — the mouse dead over three panes, a search buffer
+    /// eaten by the app's key leaders, a config editor that never drew.
+    fn grid_data(&self, _snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        None
+    }
+    /// What this widget's alerts are attributed to (its name in a notice).
+    fn grid_source(&self) -> String {
+        String::new()
+    }
     /// Is the widget capturing free text this frame (e.g. a grid search or rule
     /// prompt)? When true the app feeds it raw keys, bypassing its own key
-    /// leaders. Default: false.
+    /// leaders. Default: whether the grid is capturing.
     fn wants_raw_keys(&self) -> bool {
-        false
+        self.grid().is_some_and(|g| g.is_capturing())
     }
     /// The trading mode of the data this widget shows — drives its border tint.
     /// Default: `Other` (not money-path). Money-path monitors override this.
@@ -362,14 +412,38 @@ pub trait Widget {
         DataMode::Other
     }
     /// A left-click inside the widget's content, at content-relative `(dx, dy)`.
-    /// Default: ignore. Grids move their cursor to the clicked row.
-    fn on_click(&mut self, _dx: u16, _dy: u16, _snap: &Snapshot) -> KeyOutcome {
-        KeyOutcome::Ignored
+    /// Default: a grid moves its cursor to the clicked row.
+    fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
+        let Some((c, r)) = self.grid_data(snap) else {
+            return KeyOutcome::Ignored;
+        };
+        match self.grid_mut() {
+            Some(g) => {
+                if g.click_row(dy, &c, &r) {
+                    KeyOutcome::Consumed
+                } else {
+                    KeyOutcome::Ignored
+                }
+            }
+            None => KeyOutcome::Ignored,
+        }
     }
     /// A mouse wheel notch over the widget (`up` = towards the top). Default:
-    /// ignore. Grids scroll their cursor.
-    fn on_scroll(&mut self, _up: bool, _snap: &Snapshot) -> KeyOutcome {
-        KeyOutcome::Ignored
+    /// a grid scrolls its cursor.
+    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
+        let Some((c, r)) = self.grid_data(snap) else {
+            return KeyOutcome::Ignored;
+        };
+        match self.grid_mut() {
+            Some(g) => {
+                if g.scroll(up, &c, &r) {
+                    KeyOutcome::Consumed
+                } else {
+                    KeyOutcome::Ignored
+                }
+            }
+            None => KeyOutcome::Ignored,
+        }
     }
     /// The record this widget currently has selected, as `{type, id, props}`,
     /// for a Detail pane to follow. Default: none. Records/table widgets report
@@ -680,6 +754,61 @@ pub fn catalog() -> &'static [&'static str] {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Every kind that is grid-backed answers the WHOLE grid contract.
+    ///
+    /// This is the class test. Each capability below used to be copied into
+    /// each widget, so forgetting one broke that feature silently for that
+    /// widget alone: the mouse was dead over `mock`/`source`/`sources`, their
+    /// search buffers were eaten by the app's key leaders, and `source` and
+    /// `sources` reported `edit` mode with no config for the editor to draw —
+    /// which armed the modal over a form that never appeared, leaving the
+    /// widget the operator was told to configure unconfigurable. The contract
+    /// is now inherited from `grid()`/`grid_data()`, and this asserts that no
+    /// kind opts out of a piece of it by accident.
+    #[test]
+    fn every_grid_backed_widget_inherits_the_whole_grid_contract() {
+        let cfg: BTreeMap<String, Value> = [("type".to_string(), json!("trader"))]
+            .into_iter()
+            .collect();
+        let mut checked = 0;
+        for kind in catalog().iter().chain(["records", "table"].iter()) {
+            let mut w = build(kind, &cfg).unwrap_or_else(|| panic!("{kind} builds"));
+            let snap = Snapshot::default();
+            if w.grid().is_none() {
+                continue; // account/flow/detail/plugins are not grids by design
+            }
+            checked += 1;
+            assert!(
+                w.grid_data(&snap).is_some(),
+                "{kind}: a grid widget must say what its columns and rows are"
+            );
+            assert!(
+                w.config_json().is_some(),
+                "{kind}: a grid widget the editor can open must have a config to show"
+            );
+            // `mode()` and `config_json()` must agree: the app derives
+            // "editor open" from the first and draws from the second.
+            w.on_area(40, 10);
+            assert!(!w.wants_raw_keys(), "{kind}: not capturing to begin with");
+            let slash = crate::console::trie::Chord {
+                code: crossterm::event::KeyCode::Char('/'),
+                ctrl: false,
+                alt: false,
+            };
+            w.on_key(slash, &snap);
+            assert!(
+                w.wants_raw_keys(),
+                "{kind}: a grid capturing a search must claim raw keys, or the \
+                 app's `:`/`g`/digit leaders eat the buffer"
+            );
+            assert!(
+                w.mode().is_some(),
+                "{kind}: the search mode shows in the title"
+            );
+        }
+        assert!(checked >= 9, "the grid widgets were actually exercised");
+    }
 
     #[test]
     fn pending_alerts_persists_a_listener_view_reshape() {
