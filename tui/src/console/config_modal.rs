@@ -569,7 +569,27 @@ fn render_picker_list(f: &mut Frame, theme: &Theme, picker: &Picker, field: Rect
     let scroll = picker.options.len() > rows;
     let text_w = area.width.saturating_sub(if scroll { 3 } else { 2 }) as usize;
 
-    for (row, idx) in (picker.top..picker.options.len()).take(rows).enumerate() {
+    // The window is derived from the SELECTION and the rows actually on offer,
+    // not taken from the stored `top`.
+    //
+    // `Picker::scroll_into_view` scrolls against `PICKER_ROWS`, which is the
+    // most the list may ever take — but this call may have been given fewer,
+    // and is: the editor hosts INLINE over the widget's own pane by default,
+    // where the gap between the source field and the footer is a few rows. With
+    // eight assumed and three drawn, stepping the highlight past the third
+    // option moved something off the bottom of the box: the operator pressed
+    // `↓` and nothing changed, then `Enter` chose a source they had never seen
+    // highlighted.
+    //
+    // Derived rather than corrected-in-place because only the renderer knows
+    // how much room it was given, and a value written back would be a second
+    // copy to keep in step.
+    let top = picker
+        .top
+        .min(picker.sel)
+        .max((picker.sel + 1).saturating_sub(rows));
+
+    for (row, idx) in (top..picker.options.len()).take(rows).enumerate() {
         let name = &picker.options[idx];
         let on = idx == picker.sel;
         let base = if on {
@@ -590,7 +610,7 @@ fn render_picker_list(f: &mut Frame, theme: &Theme, picker: &Picker, field: Rect
         ];
         if scroll {
             let thumb = (row * picker.options.len()) / rows;
-            let here = thumb >= picker.top && thumb < picker.top + rows;
+            let here = thumb >= top && thumb < top + rows;
             spans.push(Span::styled(
                 if here { "▐" } else { "│" },
                 base.fg(theme.accent),
@@ -1864,6 +1884,74 @@ mod tests {
         empty.step(1);
         empty.step(-1);
         assert_eq!(empty.chosen(), None);
+    }
+
+    /// Draw the dropdown open, at a chosen terminal size, so a test can give it
+    /// less room than the list wants.
+    fn draw_open_sized(config: &Value, picker: &Picker, w: u16, h: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::dark();
+        term.draw(|f| {
+            let v = View {
+                title: "position",
+                config,
+                picker,
+                detail: &Detail::default(),
+                scroll: 0,
+                selection: None,
+                prompt: None,
+            };
+            // The whole (small) screen, as an INLINE editor gets its pane.
+            render(f, &theme, Tab::Source, &v, f.area());
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut s = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    /// The highlighted option is always drawn, however little room the list got.
+    ///
+    /// `scroll_into_view` scrolls against `PICKER_ROWS` — the most the list may
+    /// ever take — but the renderer draws only what fits between the field and
+    /// the footer, and the editor hosts INLINE over the widget's own pane by
+    /// default, where that is a few rows. With eight assumed and three drawn,
+    /// stepping past the third option moved the highlight off the bottom of the
+    /// box: `↓` appeared to do nothing, and `Enter` then chose a source the
+    /// operator had never seen highlighted.
+    #[test]
+    fn the_highlighted_option_is_visible_however_little_room_the_list_gets() {
+        let cfg = sample();
+        let mut picker = Picker {
+            options: (0..30).map(|i| format!("src{i:02}")).collect(),
+            ..Picker::default()
+        };
+        // Walk the highlight well past what a short box can show.
+        picker.open_on("src00");
+        for _ in 0..20 {
+            picker.step(1);
+        }
+        assert_eq!(picker.chosen(), Some("src20"));
+
+        // Roomy: the selection shows, as it always did.
+        assert!(draw_open_sized(&cfg, &picker, 70, 24).contains("src20"));
+
+        // Cramped — an inline editor in a short pane. The list gets a few rows
+        // and the selection must still be one of them.
+        for h in [11u16, 12, 14, 16] {
+            let f = draw_open_sized(&cfg, &picker, 60, h);
+            assert!(
+                f.contains("src20"),
+                "at {h} rows the highlight was drawn off the box:\n{f}"
+            );
+        }
     }
 
     /// It must not panic or overflow on a terminal too small for it — a panic
