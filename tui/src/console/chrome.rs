@@ -339,7 +339,14 @@ pub fn drawer_height(entries: &[WhichKey], width: u16, max_rows: usize) -> u16 {
 
 /// Draw the drawer: the keys you can press next, in columns, over a lifted
 /// panel, with the two ways out spelled along the bottom.
-pub fn render_drawer(f: &mut Frame, area: Rect, theme: &Theme, entries: &[WhichKey], prefix: &str) {
+pub fn render_drawer(
+    f: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    entries: &[WhichKey],
+    prefix: &str,
+    max_rows: usize,
+) {
     if area.height == 0 || entries.is_empty() {
         return;
     }
@@ -348,7 +355,7 @@ pub fn render_drawer(f: &mut Frame, area: Rect, theme: &Theme, entries: &[WhichK
         Paragraph::new("").style(Style::default().bg(theme.panel)),
         area,
     );
-    let l = drawer_layout(entries, area.width, theme.drawer_rows);
+    let l = drawer_layout(entries, area.width, max_rows);
     let key_w = entries
         .iter()
         .map(|e| e.key.chars().count())
@@ -688,7 +695,7 @@ mod tests {
         ];
         let h = drawer_height(&entries, 80, 12);
         let lines = draw(80, h, |f, area, theme| {
-            render_drawer(f, area, theme, &entries, "");
+            render_drawer(f, area, theme, &entries, "", 12);
         });
         let all = lines.join("\n");
         assert!(all.contains("q → quit"), "{all}");
@@ -705,7 +712,7 @@ mod tests {
         let entries = keys(3);
         let h = drawer_height(&entries, 60, 12);
         let lines = draw(60, h, |f, area, theme| {
-            render_drawer(f, area, theme, &entries, "C-w");
+            render_drawer(f, area, theme, &entries, "C-w", 12);
         });
         assert!(lines.join("\n").contains("C-w"), "{lines:?}");
     }

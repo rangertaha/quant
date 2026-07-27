@@ -42,15 +42,17 @@ pub struct Theme {
     /// `"none"` removes the frame entirely and the focus tint falls to the
     /// title.
     pub borders: Borders,
-    /// Most rows of keys the which-key drawer grows to before it stops.
+    /// How much of the screen the which-key drawer may take, as a percentage.
     ///
-    /// A cap rather than a size: the drawer is only ever as tall as it needs to
-    /// be, and this is where it refuses to get taller. Configurable because the
-    /// right value is a property of the TERMINAL, not of the keymap — twelve
-    /// rows is generous on a laptop pane and stingy on a tall monitor, and the
-    /// layout widens into more columns to compensate, which is not always what
-    /// an operator wants.
-    pub drawer_rows: usize,
+    /// A PROPORTION rather than a row count. The right size is a property of
+    /// the terminal, and a fixed number of rows means one value is generous on
+    /// a laptop and stingy on a tall monitor — the same setting behaving
+    /// differently on every machine the operator uses. A quarter of the screen
+    /// is a quarter everywhere.
+    ///
+    /// Still a cap: the drawer is only ever as tall as its keys need, and this
+    /// is where it refuses to grow further, widening into more columns instead.
+    pub drawer_pct: u16,
 }
 
 impl Theme {
@@ -68,7 +70,7 @@ impl Theme {
             border: Color::Rgb(22, 33, 54),
             border_type: BorderType::Plain,
             borders: Borders::ALL,
-            drawer_rows: 12,
+            drawer_pct: 25,
         }
     }
 
@@ -152,8 +154,9 @@ struct ThemeFile {
     /// Naming edges is how a frame is made thinner — a terminal cell cannot
     /// hold half a line, so weight comes off by drawing fewer of them.
     borders: Option<String>,
-    /// Most rows of keys the which-key drawer grows to. Default 12.
-    drawer_rows: Option<usize>,
+    /// How much of the screen the which-key drawer may take, as a percentage.
+    /// Default 25.
+    drawer_pct: Option<u16>,
 }
 
 /// The defaults, as a file — see [`super::config`], which writes it on first
@@ -237,13 +240,16 @@ impl ThemeFile {
                 ),
             }
         }
-        if let Some(n) = self.drawer_rows {
-            // Zero would make the drawer un-openable with no clue why, and the
-            // render path already treats "no rows" as "draw nothing".
-            if n == 0 {
-                eprintln!("⚠ theme.drawer_rows: 0 would hide the drawer entirely — ignored");
+        if let Some(n) = self.drawer_pct {
+            // Zero would make the drawer un-openable with no clue why; past 100
+            // is not a proportion of anything.
+            if n == 0 || n > 100 {
+                eprintln!(
+                    "⚠ theme.drawer_pct: {n} is not a usable percentage of the \
+                     screen (1-100) — ignored"
+                );
             } else {
-                base.drawer_rows = n;
+                base.drawer_pct = n;
             }
         }
         base

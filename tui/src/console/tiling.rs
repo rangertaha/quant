@@ -3076,8 +3076,11 @@ impl App {
         // what comes next, and the drawer is the answer.
         if self.drawer || self.pending.is_active() {
             let entries = self.keymap.which_key_entries(&self.mode, &self.pending);
-            let want =
-                super::chrome::drawer_height(&entries, body.width, self.theme.drawer_rows);
+            // The cap is a share of the SCREEN, resolved here because this is
+            // the only place that knows how tall the screen is. `chrome` still
+            // decides the shape; it is told the ceiling rather than guessing.
+            let cap = (body.height as u32 * self.theme.drawer_pct as u32 / 100).max(1) as usize;
+            let want = super::chrome::drawer_height(&entries, body.width, cap);
             let height = want.min(body.height);
             if height > 0 {
                 let area = Rect::new(body.x, bar.y - height, body.width, height);
@@ -3088,7 +3091,7 @@ impl App {
                     .map(Chord::display)
                     .collect::<Vec<_>>()
                     .join(" ");
-                super::chrome::render_drawer(f, area, &self.theme, &entries, &prefix);
+                super::chrome::render_drawer(f, area, &self.theme, &entries, &prefix, cap);
             }
         }
 
@@ -3370,19 +3373,20 @@ impl App {
         rows.insert(0, (":".to_string(), "command line".to_string()));
         let key_w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(6).max(6) as u16;
         let w = (key_w + 26).min(area.width.saturating_sub(4));
-        // At most a fraction of the space above the bar, so the app it is
-        // drawn over is never entirely hidden.
-        let cap = (area.height as u32 * self.keys_height_pct as u32 / 100) as u16;
-        let h = (rows.len() as u16 + 2).min(cap.max(3)).min(area.height);
-        // Slides up from the bottom edge: the panel rises out of the frame
-        // rather than appearing whole in the middle, so it reads as a drawer
-        // over the app instead of a modal interrupting it.
-        let elapsed = self
-            .keys_since
-            .map(|t| t.elapsed().as_millis())
-            .unwrap_or(self.slide_ms);
-        let revealed = super::ui::slide_reveal(h, elapsed, self.slide_ms);
-        let rect = super::ui::slide_up_rect(area, w, h, revealed);
+        // A centred PAGE, not a drawer.
+        //
+        // It used to rise from the bottom edge, capped at a fraction of the
+        // height so it read as a drawer over the app. But help is not a glance
+        // at what is under your fingers — that is the which-key drawer, which
+        // still slides. Help is something you stop and read, and a panel pinned
+        // to the bottom edge and clipped to a third of the screen is the worst
+        // shape for reading: the list it exists to show is the first thing cut.
+        //
+        // It takes what it needs, up to the body less a margin, and sits in the
+        // middle. `area` is the BODY — the danger banner and the input bar are
+        // outside it, and a help page must never cover either.
+        let h = (rows.len() as u16 + 2).min(area.height.saturating_sub(2)).max(3);
+        let rect = super::ui::centered(area, w, h);
         f.render_widget(Clear, rect);
         let block = Block::default()
             .title(format!(" help · {} mode ", self.mode))
@@ -5419,42 +5423,46 @@ mod tests {
         assert_ne!(app.config_picker.sel, before, "the highlight moved instead");
     }
 
+    /// Help is a centred PAGE, not a drawer. It is something you stop and read,
+    /// so it takes the middle of the body rather than rising from the bottom
+    /// edge clipped to a fraction of the height — which cut off the very list
+    /// it exists to show.
     #[test]
-    fn the_key_overlay_never_covers_the_input_bar_and_is_capped() {
+    fn the_help_page_is_centred_and_never_covers_the_bars() {
         let mut app = sample_app();
         app.slide_ms = 0; // about geometry, not motion
         app.show_keys();
 
-        let top_of = |f: &str| -> usize {
-            f.lines()
-                .position(|l| l.contains("help ·"))
-                .expect("the overlay is drawn")
-        };
         let f = frame(&mut app, 100, 30);
         let lines: Vec<String> = f.lines().map(str::to_string).collect();
+        let top = lines
+            .iter()
+            .position(|l| l.contains("help ·"))
+            .expect("the overlay is drawn");
+        let bottom = lines
+            .iter()
+            .rposition(|l| l.contains('│') || l.contains('└'))
+            .expect("the overlay has a bottom");
+
         // The LAST line is the status bar and must be untouched — the operator
         // has to be able to see the mode, any alarm, and the clock. Checked by
         // its shape (the mode block leads it) rather than by its words, which
         // are whatever the console last had to say.
         assert!(
             lines.last().expect("a bar line").starts_with(" N "),
-            "the overlay must not reach the status bar: {:?}",
+            "the page must not reach the status bar: {:?}",
             lines.last()
         );
-        // Capped: it starts far enough down that the app is never fully
-        // hidden. 30 rows, 75% => it may not begin above row ~7.
-        let big = top_of(&f);
-        assert!(
-            big >= 30 - (30 * app.keys_height_pct as usize / 100) - 1,
-            "began at row {big}, above the {}% cap",
-            app.keys_height_pct
-        );
 
-        // The cap is a setting, not a hard-coded taste: a smaller one starts
-        // the overlay lower down.
-        app.keys_height_pct = 25;
-        let small = top_of(&frame(&mut app, 100, 30));
-        assert!(small > big, "a lower cap starts lower ({small} vs {big})");
+        // Centred: the gap above it is within a row of the gap below. A drawer
+        // pinned to the bottom fails this, which is the regression to catch.
+        let above = top;
+        let below = lines.len().saturating_sub(bottom + 1);
+        assert!(
+            above.abs_diff(below) <= 2,
+            "not centred: {above} rows above, {below} below"
+        );
+        assert!(above > 0, "it floats rather than starting at the top edge");
     }
 
     #[test]
