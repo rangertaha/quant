@@ -184,6 +184,12 @@ fn source_progress(name: &str, state: &super::source::State) -> Option<String> {
     }
 }
 
+/// One floating pane: the tile that left the tree, and where it sits.
+pub(crate) struct Float {
+    pub tile: Tile,
+    pub place: super::tile::FloatRect,
+}
+
 /// Prefix for a data source's progress reporter, so the console can tell its
 /// own reporters from a plugin's and retire a service's when the service goes.
 /// One definition: the announce and the retirement deriving the key separately
@@ -787,6 +793,21 @@ pub struct App {
     /// modal because the modal is redrawn from scratch every frame — state kept
     /// there would shut the moment it opened.
     config_picker: super::config_modal::Picker,
+    /// The FLOATING layer: panes that have left the tiling tree.
+    ///
+    /// A separate layer rather than a `Tile` variant, which is how i3 models it
+    /// too. A float is not laid out by a parent — that is the entire point — so
+    /// putting it in the tree would mean every layout function carrying a case
+    /// for a node it must not lay out, and one of them forgetting.
+    ///
+    /// Order is Z-ORDER, last on top. Focusing a float raises it, so the one you
+    /// are working in is the one you can see.
+    floats: Vec<Float>,
+    /// Which float has the keyboard, if the floating layer does at all.
+    ///
+    /// `None` means the tiling layer is focused. This is i3's split between the
+    /// two layers: focus is in one or the other, never ambiguously both.
+    float_focus: Option<usize>,
     /// Health facts learned once, at startup, that no later observation can
     /// re-derive — chiefly whether the operator's config files could be read.
     ///
@@ -979,6 +1000,8 @@ impl App {
             sources: super::sources::builtin(),
             editor_request: false,
             config_picker: super::config_modal::Picker::default(),
+            floats: Vec::new(),
+            float_focus: None,
             startup_health: Vec::new(),
             health: std::collections::BTreeMap::new(),
             last_heartbeat: Instant::now(),
@@ -999,8 +1022,21 @@ impl App {
             // the console is really running.
             #[cfg(not(test))]
             layout_path: layout_path(None),
+            // A path PER APP, not one shared by the suite. Tests run in
+            // parallel and several of them save; a single scratch file meant
+            // one test's `:write` clobbering another's between its write and
+            // its read — a flake that only appears under load, which is the
+            // worst kind to chase.
             #[cfg(test)]
-            layout_path: std::env::temp_dir().join("quantui-test-scratch-layout.json"),
+            layout_path: {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static N: AtomicU64 = AtomicU64::new(0);
+                std::env::temp_dir().join(format!(
+                    "quantui-test-{}-{}.json",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                ))
+            },
             tab_hits: Vec::new(),
             config_tab_hits: Vec::new(),
             config_rect: None,
@@ -1090,7 +1126,12 @@ impl App {
                 Tile::Split { children, .. } => children.iter().for_each(|c| walk(c, out)),
             }
         }
-        walk(&self.tree, &mut leaves);
+        // BOTH layers. A floated pane whose leaf never reached this walk would
+        // have its widget instance dropped on the next frame and render nothing
+        // — the pane would appear to empty itself the moment it was floated.
+        for root in self.layer_roots() {
+            walk(root, &mut leaves);
+        }
         for (id, kind, config) in leaves {
             live.insert(id);
             if self.built.get(&id) == Some(&(kind.clone(), config.clone())) {
@@ -1127,9 +1168,15 @@ impl App {
         if !self.store.contains_key(&id) {
             return;
         }
-        if let Some(Tile::Leaf { widget, .. }) = Self::leaf_by_id(&self.tree, id) {
-            self.built
-                .insert(id, (widget.kind.clone(), widget.config.clone()));
+        let snapshot = self
+            .layer_roots()
+            .find_map(|r| Self::leaf_by_id(r, id))
+            .and_then(|t| match t {
+                Tile::Leaf { widget, .. } => Some((widget.kind.clone(), widget.config.clone())),
+                _ => None,
+            });
+        if let Some(pair) = snapshot {
+            self.built.insert(id, pair);
         }
     }
 
@@ -1152,7 +1199,7 @@ impl App {
         // Widgets — every one, whether or not it has anything to say.
         let mut reports: Vec<(String, super::widget::Health)> = Vec::new();
         for (id, w) in &self.store {
-            let name = Self::leaf_by_id(&self.tree, *id)
+            let name = self.layer_roots().find_map(|r| Self::leaf_by_id(r, *id))
                 .and_then(|t| match t {
                     Tile::Leaf { name, widget, .. } => {
                         Some(super::render::leaf_label(name.as_deref(), widget))
@@ -2124,7 +2171,7 @@ impl App {
     /// command — rather than at each of those sites, so no path can forget. A
     /// no-op when focus has not moved, which is nearly every call.
     fn sync_editor_focus(&mut self) {
-        let now = self.tree.focused_leaf().map(Tile::id);
+        let now = self.focused_pane().map(Tile::id);
         if now == self.editor_focus {
             return;
         }
@@ -2277,7 +2324,7 @@ impl App {
     /// widget's config, where the rest of its settings live.
     fn commit_detail(&mut self, which: super::config_modal::Field, value: &str) {
         use super::config_modal::Field;
-        let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+        let Some(id) = self.focused_pane().map(Tile::id) else {
             return;
         };
         match which {
@@ -2295,7 +2342,7 @@ impl App {
 
     /// The focused pane's display name — what its border says.
     fn focused_display_name(&self) -> String {
-        match self.tree.focused_leaf() {
+        match self.focused_pane() {
             Some(Tile::Leaf { name, widget, .. }) => {
                 super::render::leaf_label(name.as_deref(), widget)
             }
@@ -2310,7 +2357,7 @@ impl App {
     /// live broker was armed would be the most dangerous kind of wrong label,
     /// so an unset field reports the truth instead of a guess.
     fn focused_mode(&self) -> String {
-        let declared = match self.tree.focused_leaf() {
+        let declared = match self.focused_pane() {
             Some(Tile::Leaf { widget, .. }) => {
                 super::config_modal::mode_of(widget.config.get("mode").and_then(|v| v.as_str()))
                     .map(str::to_string)
@@ -2338,7 +2385,7 @@ impl App {
 
     /// The focused pane's description, or empty.
     fn focused_description(&self) -> String {
-        match self.tree.focused_leaf() {
+        match self.focused_pane() {
             Some(Tile::Leaf { widget, .. }) => widget
                 .config
                 .get("description")
@@ -2351,7 +2398,7 @@ impl App {
 
     /// Step the focused widget's refresh interval and persist it.
     fn step_refresh(&mut self, delta: i32) {
-        let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+        let Some(id) = self.focused_pane().map(Tile::id) else {
             return;
         };
         let current = self.focused_refresh();
@@ -2406,7 +2453,7 @@ impl App {
 
     /// The focused widget's refresh interval, or the default.
     fn focused_refresh(&self) -> String {
-        match self.tree.focused_leaf() {
+        match self.focused_pane() {
             Some(Tile::Leaf { widget, .. }) => super::config_modal::interval_of(
                 widget.config.get("refresh").and_then(|v| v.as_str()),
             )
@@ -2477,7 +2524,7 @@ impl App {
 
     /// Point the focused widget at a source, and persist it.
     fn set_focused_source(&mut self, name: &str) {
-        let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+        let Some(id) = self.focused_pane().map(Tile::id) else {
             return;
         };
         self.set_leaf_config(id, &serde_json::json!({ "source": name }));
@@ -2499,7 +2546,7 @@ impl App {
     /// redrew its own title on every keystroke, and only the FOCUSED widget can
     /// be in a mode anyway.
     fn focused_kind(&self) -> String {
-        let kind = match self.tree.focused_leaf() {
+        let kind = match self.focused_pane() {
             Some(Tile::Leaf { widget, .. }) => widget.kind.clone(),
             _ => return String::new(),
         };
@@ -2686,6 +2733,131 @@ impl App {
         }
     }
 
+    /// The focused pane, whichever LAYER has it.
+    ///
+    /// ONE accessor, because there are fourteen places that ask and a floating
+    /// layer that only some of them knew about would be a console where the
+    /// config editor edits one pane while the keyboard types into another.
+    fn focused_pane(&self) -> Option<&Tile> {
+        match self.focused_float() {
+            Some(f) => f.tile.focused_leaf(),
+            None => self.tree.focused_leaf(),
+        }
+    }
+
+    /// The root of every layer: the tiling tree, then each float.
+    ///
+    /// Anything that walks "all the panes" — building widget instances, writing
+    /// a config, finding a pane by id — walks THIS, not `self.tree`. A floated
+    /// pane is still a pane: one that fell out of `sync_store` would have its
+    /// widget instance dropped and render nothing, and one that fell out of
+    /// `set_leaf_config` would accept an edit that silently did not apply.
+    fn layer_roots(&self) -> impl Iterator<Item = &Tile> {
+        std::iter::once(&self.tree).chain(self.floats.iter().map(|f| &f.tile))
+    }
+
+    fn layer_roots_mut(&mut self) -> impl Iterator<Item = &mut Tile> {
+        std::iter::once(&mut self.tree).chain(self.floats.iter_mut().map(|f| &mut f.tile))
+    }
+
+    /// Move the focused pane between the tiling layer and the floating one —
+    /// i3's `floating toggle`.
+    ///
+    /// Floating takes the pane OUT of the tree, so the panes that remain
+    /// re-split to fill the space; returning it puts it back beside whatever is
+    /// focused. The leaf keeps its identity across both, so the widget instance
+    /// — its cursor, its mode, its search — survives the move. A pane that
+    /// forgot where you were every time you floated it would not be worth
+    /// floating.
+    fn toggle_floating(&mut self) {
+        match self.float_focus.take() {
+            // Floating → tiled.
+            Some(i) if i < self.floats.len() => {
+                let f = self.floats.remove(i);
+                let id = f.tile.id();
+                self.tree.insert_beside_focus(f.tile);
+                self.tree.focus_leaf(id);
+                self.status = ("tiled".into(), Severity::Info);
+            }
+            Some(_) => {}
+            // Tiled → floating.
+            None => {
+                let Some(tile) = self.tree.take_focused() else {
+                    // The root split IS the tiling layer; floating it would
+                    // leave nothing to float over.
+                    self.status = ("nothing to float".into(), Severity::Warn);
+                    return;
+                };
+                let mut place = super::tile::FloatRect::default();
+                // Offset each new float so they do not land exactly on top of
+                // one another — two floats in the same place look like one.
+                let step = (self.floats.len() as u16 % 5) * 40;
+                place.x = place.x.saturating_add(step);
+                place.y = place.y.saturating_add(step);
+                place.clamp();
+                self.floats.push(Float { tile, place });
+                self.float_focus = Some(self.floats.len() - 1);
+                self.status = ("floating".into(), Severity::Info);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The focused float, if the floating layer has focus.
+    fn focused_float(&self) -> Option<&Float> {
+        self.float_focus.and_then(|i| self.floats.get(i))
+    }
+
+    /// Cycle focus between the floating layer and the tiling one — i3's
+    /// `focus mode_toggle`.
+    ///
+    /// With several floats it walks them first, then returns to the tree, so one
+    /// key reaches everything rather than needing a second for "which float".
+    fn cycle_float_focus(&mut self) {
+        if self.floats.is_empty() {
+            self.status = ("no floating panes".into(), Severity::Info);
+            return;
+        }
+        self.float_focus = match self.float_focus {
+            None => Some(0),
+            Some(i) if i + 1 < self.floats.len() => Some(i + 1),
+            Some(_) => None, // back to the tiling layer
+        };
+        // Focusing a float RAISES it: the one being worked in is the one that
+        // should be on top, or the operator is typing into something they
+        // cannot see.
+        if let Some(i) = self.float_focus {
+            let f = self.floats.remove(i);
+            self.floats.push(f);
+            self.float_focus = Some(self.floats.len() - 1);
+        }
+        self.dirty = true;
+    }
+
+    /// Nudge or resize the focused float, in ppt.
+    ///
+    /// Floats are not laid out by a parent, so the tree's resize verbs have
+    /// nothing to act on — a float needs its own. Same keys, in the same resize
+    /// mode; the layer decides which meaning applies.
+    fn move_float(&mut self, dx: i16, dy: i16, dw: i16, dh: i16) -> bool {
+        let Some(i) = self.float_focus else {
+            return false;
+        };
+        let Some(f) = self.floats.get_mut(i) else {
+            return false;
+        };
+        let step = |v: u16, d: i16| -> u16 {
+            (v as i32 + d as i32).clamp(0, super::tile::PPT as i32) as u16
+        };
+        f.place.x = step(f.place.x, dx);
+        f.place.y = step(f.place.y, dy);
+        f.place.w = step(f.place.w, dw);
+        f.place.h = step(f.place.h, dh);
+        f.place.clamp();
+        self.dirty = true;
+        true
+    }
+
     /// Focus a pane of `kind`, adding one if there is none.
     ///
     /// Focus-or-create rather than always-create: a command run twice should
@@ -2733,7 +2905,7 @@ impl App {
     /// on the widget trait rather than a per-widget command.
     fn cmd_search(&mut self, rest: &[&str]) {
         let term = rest.join(" ");
-        let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+        let Some(id) = self.focused_pane().map(Tile::id) else {
             self.status = ("nothing focused".into(), Severity::Warn);
             return;
         };
@@ -2853,7 +3025,7 @@ impl App {
             };
             super::render::RenameTarget::Tab(i)
         } else {
-            let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+            let Some(id) = self.focused_pane().map(Tile::id) else {
                 self.status = ("nothing focused".into(), Severity::Warn);
                 return;
             };
@@ -2900,7 +3072,7 @@ impl App {
                     .unwrap_or_default(),
                 _ => String::new(),
             },
-            super::render::RenameTarget::Pane(id) => match Self::leaf_by_id(&self.tree, id) {
+            super::render::RenameTarget::Pane(id) => match self.layer_roots().find_map(|r| Self::leaf_by_id(r, id)) {
                 Some(Tile::Leaf { name, widget, .. }) => {
                     super::render::leaf_label(name.as_deref(), widget)
                 }
@@ -3039,7 +3211,18 @@ impl App {
             self.status = ("layout is read-only".into(), Severity::Warn);
             return;
         }
-        match persist::save(&self.layout_path, &self.tree) {
+        // The floating layer goes with the tree. A float that vanished on
+        // restart would make the whole feature untrustworthy — an operator
+        // arranges a workspace once and expects to find it.
+        let floats: Vec<persist::SavedFloat> = self
+            .floats
+            .iter()
+            .map(|f| persist::SavedFloat {
+                tile: f.tile.clone(),
+                place: f.place,
+            })
+            .collect();
+        match persist::save_with_floats(&self.layout_path, &self.tree, &floats) {
             Ok(()) => self.status = ("layout saved".into(), Severity::Ok),
             Err(e) => self.status = (e.to_string(), Severity::Error),
         }
@@ -3142,7 +3325,7 @@ impl App {
         };
         // Was this pane already focused? (focus_leaf returns true whenever it
         // *finds* the leaf, not only when focus changes — so compare explicitly.)
-        let was_focused = self.tree.focused_leaf().map(Tile::id) == Some(hit.id);
+        let was_focused = self.focused_pane().map(Tile::id) == Some(hit.id);
         if self.tree.focus_leaf(hit.id) {
             self.dirty = true;
         }
@@ -3218,6 +3401,7 @@ impl App {
         if let Some(hit) = self
             .leaf_hits
             .iter()
+            .rev()
             .copied()
             .find(|h| rect_contains(h.inner, col, row))
         {
@@ -3248,7 +3432,7 @@ impl App {
     /// that fallback.
     fn route_to_widget(&mut self, chord: Chord) -> bool {
         self.sync_store();
-        let Some(id) = self.tree.focused_leaf().map(Tile::id) else {
+        let Some(id) = self.focused_pane().map(Tile::id) else {
             return false;
         };
         // Disjoint field borrows: the widget (store) and the data (snapshot).
@@ -3306,7 +3490,9 @@ impl App {
                 Tile::Leaf { .. } => false,
             }
         }
-        if walk(&mut self.tree, id, config) {
+        // Both layers: a floated pane still accepts config, and an edit that
+        // silently did not apply is the worst kind of no-op.
+        if self.layer_roots_mut().any(|r| walk(r, id, config)) {
             self.dirty = true;
         }
     }
@@ -3565,6 +3751,17 @@ impl App {
         let n = i16::try_from(count.unwrap_or(1)).unwrap_or(1).max(1);
         let step = 50_i16.saturating_mul(n);
         match name {
+            // A float is not laid out by a parent, so the tree's resize verbs
+            // have nothing to act on. Same keys, same mode; the LAYER with
+            // focus decides what they mean.
+            "grow-width" if self.float_focus.is_some() => { let _ = self.move_float(0, 0, n * 20, 0); }
+            "shrink-width" if self.float_focus.is_some() => {
+                let _ = self.move_float(0, 0, -(n * 20), 0);
+            }
+            "grow-height" if self.float_focus.is_some() => { let _ = self.move_float(0, 0, 0, n * 20); }
+            "shrink-height" if self.float_focus.is_some() => {
+                let _ = self.move_float(0, 0, 0, -(n * 20));
+            }
             "grow-width" => drop(self.tree.resize_focused(Dir::Right, step)),
             "shrink-width" => drop(self.tree.resize_focused(Dir::Right, -step)),
             "grow-height" => drop(self.tree.resize_focused(Dir::Down, step)),
@@ -3573,6 +3770,10 @@ impl App {
             "focus-right" => drop(self.tree.focus_dir(Dir::Right)),
             "focus-up" => drop(self.tree.focus_dir(Dir::Up)),
             "focus-down" => drop(self.tree.focus_dir(Dir::Down)),
+            "move-left" if self.float_focus.is_some() => { let _ = self.move_float(-(n * 20), 0, 0, 0); }
+            "move-right" if self.float_focus.is_some() => { let _ = self.move_float(n * 20, 0, 0, 0); }
+            "move-up" if self.float_focus.is_some() => { let _ = self.move_float(0, -(n * 20), 0, 0); }
+            "move-down" if self.float_focus.is_some() => { let _ = self.move_float(0, n * 20, 0, 0); }
             "move-left" => drop(self.tree.move_focused(Dir::Left)),
             "move-right" => drop(self.tree.move_focused(Dir::Right)),
             "move-up" => drop(self.tree.move_focused(Dir::Up)),
@@ -3587,6 +3788,9 @@ impl App {
             "resize-shrink" => drop(self.tree.resize_focused(Dir::Right, -step)),
             // i3's `layout toggle split`: swap the container's orientation.
             "layout-toggle-split" => drop(self.tree.toggle_parent_split()),
+            // i3's `floating toggle` and `focus mode_toggle`.
+            "float-toggle" => self.toggle_floating(),
+            "float-focus" => self.cycle_float_focus(),
             "layout-tabbed" => drop(self.tree.set_parent_layout(SplitLayout::Tabbed)),
             "layout-stacked" => drop(self.tree.set_parent_layout(SplitLayout::Stacked)),
             "tab-next" => self.cycle_root_tab(1),
@@ -3827,7 +4031,18 @@ impl App {
             &mut self.leaf_hits,
         )
         .renaming(self.rename.as_ref());
-        render_tree(f, body, &self.tree, true, &mut cx);
+        // The tiling layer first, then the floating one ON TOP of it. Drawing
+        // order IS z-order, and `leaf_hits` is appended in the same order, so a
+        // click resolved from the END finds the topmost float before the pane
+        // it covers.
+        render_tree(f, body, &self.tree, self.float_focus.is_none(), &mut cx);
+        for (i, fl) in self.floats.iter().enumerate() {
+            let rect = fl.place.to_rect(body);
+            // Cleared first: a float that blended with the pane underneath
+            // would read as corruption rather than as a window over it.
+            f.render_widget(ratatui::widgets::Clear, rect);
+            render_tree(f, rect, &fl.tile, self.float_focus == Some(i), &mut cx);
+        }
 
         // --- the which-key drawer, growing upward off the status bar ---------
         // It is up when the spacebar asked for it, and also whenever a key
@@ -3936,7 +4151,7 @@ impl App {
                 .get(id)
                 .is_some_and(|w| super::grid::Grid::chrome_means_editing(w.mode()))
         });
-        let focused_id = self.tree.focused_leaf().map(Tile::id);
+        let focused_id = self.focused_pane().map(Tile::id);
         // From the hit map the render walk just built, so every editor is drawn
         // over the pane it belongs to.
         let panes: Vec<(u64, Rect)> = self.leaf_hits.iter().map(|h| (h.id, h.outer)).collect();
@@ -3952,7 +4167,7 @@ impl App {
             // grid's live config carries the rules it owns. The editor needs
             // BOTH — passing only the grid's half made the SOURCE tab
             // permanently read "select data source" even when one was set.
-            let (title, mut merged) = match Self::leaf_by_id(&self.tree, id) {
+            let (title, mut merged) = match self.layer_roots().find_map(|r| Self::leaf_by_id(r, id)) {
                 Some(Tile::Leaf { widget, .. }) => (
                     widget
                         .config
@@ -3987,7 +4202,7 @@ impl App {
             // the same string the border draws. Only the FOCUSED editor is the
             // one being typed into, so an unfocused one shows values, never a
             // cursor.
-            let leaf_name = match Self::leaf_by_id(&self.tree, id) {
+            let leaf_name = match self.layer_roots().find_map(|r| Self::leaf_by_id(r, id)) {
                 Some(Tile::Leaf { name, widget, .. }) => {
                     super::render::leaf_label(name.as_deref(), widget)
                 }
@@ -4599,6 +4814,17 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         loaded.tree
     };
     let mut app = App::new(tree);
+    // The floating layer comes back with it. Restored AFTER the tree so a
+    // recovered/sample workspace does not inherit floats that belonged to the
+    // file it replaced.
+    app.floats = loaded
+        .floats
+        .into_iter()
+        .map(|f| Float {
+            tile: f.tile,
+            place: f.place,
+        })
+        .collect();
     app.layout_path = path.clone();
     // Anything missing under `<config>/console/` is written with its defaults
     // first, so the files the operator will want to edit exist and already work.
@@ -4704,7 +4930,15 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
 
     // Persist the layout on exit unless read-only; release the lock if held.
     if !app.read_only {
-        let _ = persist::save(&path, &app.tree);
+        let floats: Vec<persist::SavedFloat> = app
+            .floats
+            .iter()
+            .map(|f| persist::SavedFloat {
+                tile: f.tile.clone(),
+                place: f.place,
+            })
+            .collect();
+        let _ = persist::save_with_floats(&path, &app.tree, &floats);
     }
     if have_write {
         persist::release(&lock);
@@ -7443,6 +7677,100 @@ mod tests {
         assert!(!app.animating(), "and stops asking for repaints");
     }
 
+    /// `Ctrl-w f` moves a pane between the tiling layer and the floating one,
+    /// and the pane keeps its identity — and so its widget instance — across
+    /// the move. One that forgot where you were every time you floated it would
+    /// not be worth floating.
+    #[test]
+    fn a_pane_floats_and_tiles_again_keeping_its_identity() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // Two panes, so taking one out leaves a tiling layer behind.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('v'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        let _ = frame(&mut app, 110, 24);
+        let id = app.focused_pane().map(Tile::id).expect("a pane");
+
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('f'), false));
+        assert_eq!(app.floats.len(), 1, "it left the tree");
+        assert_eq!(app.float_focus, Some(0), "and took the keyboard with it");
+        assert_eq!(
+            app.focused_pane().map(Tile::id),
+            Some(id),
+            "the SAME pane is focused, in the other layer"
+        );
+        // Its widget instance survives, so its cursor and mode do.
+        let _ = frame(&mut app, 110, 24);
+        assert!(app.store.contains_key(&id), "the instance was not dropped");
+
+        // Back again.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('f'), false));
+        assert!(app.floats.is_empty(), "returned to the tree");
+        assert_eq!(app.float_focus, None);
+        assert_eq!(app.focused_pane().map(Tile::id), Some(id));
+        let _ = frame(&mut app, 110, 24);
+        assert!(app.store.contains_key(&id));
+    }
+
+    /// A float is drawn OVER the tiling layer, and a click on it reaches the
+    /// float rather than the pane it covers.
+    #[test]
+    fn a_float_is_drawn_on_top_and_clicks_land_on_it() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('v'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        let _ = frame(&mut app, 110, 24);
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('f'), false));
+        let floated = app.focused_pane().map(Tile::id).expect("floating");
+        let _ = frame(&mut app, 110, 24);
+
+        // Click the middle of the float's own hitbox.
+        let hit = app
+            .leaf_hits
+            .iter()
+            .rev()
+            .find(|h| h.id == floated)
+            .copied()
+            .expect("the float was drawn");
+        app.handle_mouse(hit.inner.x + 1, hit.inner.y + 1);
+        assert_eq!(
+            app.focused_pane().map(Tile::id),
+            Some(floated),
+            "the click reached the float, not the pane behind it"
+        );
+    }
+
+    /// The floating layer is saved with the layout and comes back.
+    #[test]
+    fn floats_survive_a_save_and_reload() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('v'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        let _ = frame(&mut app, 110, 24);
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('f'), false));
+        // Move it somewhere distinctive, so "restored" means the PLACE too.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('H'), false)); // move ←
+        let place = app.floats[0].place;
+
+        assert_eq!(app.floats.len(), 1, "there is a float to save");
+        app.run_command("write");
+        assert_eq!(app.status.0, "layout saved", "it saved: {}", app.status.0);
+        let back = persist::load(&app.layout_path);
+        assert_eq!(back.floats.len(), 1, "the float was written");
+        assert_eq!(back.floats[0].place, place, "and where it sat");
+        let _ = std::fs::remove_file(&app.layout_path);
+    }
+
     /// `Ctrl-w e` reaches the toggle, end to end through the keymap.
     #[test]
     fn ctrl_w_e_toggles_the_split_orientation() {
@@ -8574,7 +8902,9 @@ mod tests {
     fn which_key_preview_appears_while_pending() {
         let mut app = sample_app();
         app.handle_key(key(KeyCode::Char('w'), true));
-        let f = frame(&mut app, 100, 16);
+        // Roomy enough for the whole `ctrl-w` family — a cramped drawer is a
+        // separate question, asserted in `chrome`.
+        let f = frame(&mut app, 140, 24);
         // A half-typed sequence opens the drawer on what can come next.
         assert!(f.contains("C-w"), "the drawer names the prefix: {f}");
         assert!(f.contains("focus ←"), "and lists what follows it: {f}");

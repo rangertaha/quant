@@ -415,6 +415,7 @@ fn thumb_rows(total: usize, rows: usize, top: usize) -> std::ops::Range<usize> {
 /// Columns are laid out to fill the width, then entries are dealt down each
 /// column in turn — reading order for a keymap is alphabetical DOWN a column,
 /// the way `which-key` does it.
+#[derive(Debug)]
 pub struct DrawerLayout {
     pub cols: usize,
     pub rows: usize,
@@ -536,11 +537,27 @@ pub fn drawer_layout(entries: &[WhichKey], width: u16, max_rows: usize) -> Drawe
     // `key → label`
     let col_w = key_w + 3 + label_w;
     let usable = width.saturating_sub(2) as usize;
-    let cols = ((usable + GUTTER) / (col_w + GUTTER)).clamp(1, n);
-    let rows = n.div_ceil(cols).min(max_rows.max(1));
-    // With a row cap in force, widen back out so nothing is dropped.
-    let cols = n.div_ceil(rows).max(cols).min(n);
+    // How many columns actually FIT. This is a hard bound: past it, labels are
+    // truncated by the renderer, and a hint truncated to `h → ` is a key with
+    // no meaning — worse than not listing it, because it looks answered.
+    let fits = ((usable + GUTTER) / (col_w + GUTTER)).clamp(1, n);
+    let rows = n.div_ceil(fits).min(max_rows.max(1));
+    // Widening past `fits` to avoid dropping an entry was the old rule, and it
+    // traded a missing hint for a whole drawer of unreadable ones. It now stays
+    // within the width and the CALLER is told how many did not fit, so the cap
+    // is visible rather than silent — see `drawer_overflow`.
+    let cols = n.div_ceil(rows).min(fits).max(1);
     DrawerLayout { cols, rows, col_w }
+}
+
+/// How many entries the drawer cannot show at this size.
+///
+/// Never a silent cap. A drawer that quietly listed two thirds of the keys
+/// reads as "these are the keys", and the operator concludes the one they
+/// wanted does not exist.
+pub fn drawer_overflow(entries: &[WhichKey], width: u16, max_rows: usize) -> usize {
+    let l = drawer_layout(entries, width, max_rows);
+    entries.len().saturating_sub(l.cols * l.rows)
 }
 
 /// Total height the drawer needs: its rows, a blank line, and the footer.
@@ -627,6 +644,16 @@ pub fn render_drawer(
         .add_modifier(Modifier::BOLD);
     let dim = Style::default().bg(theme.panel).fg(theme.muted);
     let mut footer = vec![Span::styled(" ", Style::default().bg(theme.panel))];
+    // Anything that did not fit is COUNTED here. A drawer that quietly listed
+    // two thirds of the keys reads as "these are the keys", and the operator
+    // concludes the one they wanted does not exist.
+    let hidden = entries.len().saturating_sub(l.cols * l.rows);
+    if hidden > 0 {
+        footer.push(Span::styled(
+            format!(" +{hidden} more "),
+            Style::default().bg(theme.panel).fg(theme.warn),
+        ));
+    }
     if !prefix.is_empty() {
         footer.push(Span::styled(
             format!(" {prefix} "),
@@ -1010,10 +1037,23 @@ mod tests {
             drawer_height(&entries, 40, 12) > drawer_height(&entries, 40, 6),
             "a higher cap has to yield a taller drawer"
         );
-        // Nothing is ever dropped: the layout widens to fit whatever the cap
-        // will not hold.
-        assert!(short.cols * short.rows >= entries.len());
-        assert!(tall.cols * tall.rows >= entries.len());
+        // The layout stays WITHIN the width it was given. Widening past it to
+        // fit every entry was the old rule, and it traded one missing hint for
+        // a drawer full of unreadable ones — every label truncated to `k12 → `,
+        // a key with no meaning, which looks answered.
+        let fits = |l: &DrawerLayout| l.cols * (l.col_w + GUTTER) <= 40 + GUTTER;
+        assert!(fits(&short), "{short:?} overflows 40 columns");
+        assert!(fits(&tall), "{tall:?} overflows 40 columns");
+        // Whatever did not fit is COUNTED, never silently absent: a drawer
+        // listing two thirds of the keys reads as "these are the keys".
+        assert_eq!(
+            drawer_overflow(&entries, 40, 6),
+            entries.len() - short.cols * short.rows
+        );
+        assert!(
+            drawer_overflow(&entries, 40, 12) < drawer_overflow(&entries, 40, 6),
+            "a taller drawer hides fewer"
+        );
     }
 
     /// A cap of zero would make the drawer un-openable with no clue why. The

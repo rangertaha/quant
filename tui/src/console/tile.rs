@@ -17,6 +17,63 @@ fn fresh_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Where a floating pane sits, in PPT of the body — never in cells.
+///
+/// Proportional for the same reason split weights are: a terminal is resized
+/// constantly, and a float pinned at cell 40 would sit off-screen the moment the
+/// window narrowed, or drift into a corner as it widened. In ppt it keeps the
+/// place the operator put it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FloatRect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+impl Default for FloatRect {
+    /// A middle-ish box, big enough to be worth floating.
+    fn default() -> FloatRect {
+        FloatRect {
+            x: 150,
+            y: 150,
+            w: 600,
+            h: 550,
+        }
+    }
+}
+
+impl FloatRect {
+    /// Keep it on screen and worth drawing.
+    ///
+    /// Clamped rather than rejected: a float dragged towards an edge should
+    /// stop at it, not refuse to move. A float smaller than `MIN_FLOAT_PPT` is
+    /// a box nobody can read, and one whose origin has been pushed past the far
+    /// edge is a pane the operator can no longer reach to move back.
+    pub fn clamp(&mut self) {
+        self.w = self.w.clamp(MIN_FLOAT_PPT, PPT);
+        self.h = self.h.clamp(MIN_FLOAT_PPT, PPT);
+        self.x = self.x.min(PPT.saturating_sub(self.w));
+        self.y = self.y.min(PPT.saturating_sub(self.h));
+    }
+
+    /// The cells this occupies inside `body`.
+    pub fn to_rect(self, body: ratatui::layout::Rect) -> ratatui::layout::Rect {
+        let cell = |v: u16, span: u16| ((v as u32 * span as u32) / PPT as u32) as u16;
+        let w = cell(self.w, body.width).max(1).min(body.width);
+        let h = cell(self.h, body.height).max(1).min(body.height);
+        ratatui::layout::Rect {
+            x: body.x + cell(self.x, body.width).min(body.width - w),
+            y: body.y + cell(self.y, body.height).min(body.height - h),
+            width: w,
+            height: h,
+        }
+    }
+}
+
+/// Smallest a float may shrink to, in ppt of each axis.
+pub const MIN_FLOAT_PPT: u16 = 150;
+
 /// Total ppt weight a split's children sum to (i3 percents ×10).
 pub const PPT: u16 = 1000;
 /// Smallest ppt a pane may shrink to under `resize` before clamping.
@@ -485,6 +542,70 @@ impl Tile {
         }
         self.normalize();
         true
+    }
+
+    /// Take the focused node OUT of the tree and hand it back.
+    ///
+    /// The extraction half of floating: a pane leaves the tiling layer and the
+    /// caller owns it. Same bookkeeping as [`close_focused`](Self::close_focused)
+    /// — weights re-equalised, focus moved to a surviving sibling — except the
+    /// node is returned rather than dropped, so the widget it names keeps its
+    /// identity and its instance survives the move.
+    ///
+    /// `None` at the root: the root split is the tiling layer itself, and
+    /// floating it would leave nothing to float over.
+    pub fn take_focused(&mut self) -> Option<Tile> {
+        let path = self.focus_path();
+        if path.is_empty() {
+            return None;
+        }
+        let idx = *path.last().expect("non-empty path");
+        let parent = self.at_path_mut(&path[..path.len() - 1]);
+        let taken = if let Tile::Split {
+            children,
+            weights,
+            focused,
+            ..
+        } = parent
+        {
+            if idx >= children.len() {
+                return None;
+            }
+            let taken = children.remove(idx);
+            *weights = equal_weights(children.len());
+            *focused = idx.min(children.len().saturating_sub(1));
+            taken
+        } else {
+            return None;
+        };
+        self.normalize();
+        Some(taken)
+    }
+
+    /// Put a node back into the tiling layer, beside the focused pane.
+    ///
+    /// The return half. It lands where a new widget would — the operator's
+    /// attention is already there, and a pane that reappeared somewhere else in
+    /// the layout would have to be hunted for.
+    pub fn insert_beside_focus(&mut self, node: Tile) {
+        let path = self.focus_path();
+        let target = if path.is_empty() {
+            &mut *self
+        } else {
+            self.at_path_mut(&path[..path.len() - 1])
+        };
+        if let Tile::Split {
+            children,
+            weights,
+            focused,
+            ..
+        } = target
+        {
+            children.push(node);
+            *weights = equal_weights(children.len());
+            *focused = children.len() - 1;
+        }
+        self.normalize();
     }
 
     /// Grow (`delta > 0`) or shrink the focused pane along `dir`, taking from a

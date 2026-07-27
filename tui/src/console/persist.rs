@@ -23,8 +23,31 @@ pub const VERSION: u32 = 1;
 struct TreeFile {
     version: u32,
     tree: NodeDto,
+    /// The FLOATING layer, saved beside the tiling tree rather than inside it.
+    ///
+    /// Outside `tree` because that is what a float is — a pane that left the
+    /// tiling layer. Nesting it would mean every reader of the tree meeting a
+    /// node it must not lay out. Absent in a file written before floats
+    /// existed, and an empty list is not written, so a layout with no floats is
+    /// byte-identical to what it always was.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    floating: Vec<FloatDto>,
     #[serde(flatten, default)]
     extra: Map<String, Value>,
+}
+
+/// One floating pane: where it sits, and the node itself.
+#[derive(Serialize, Deserialize, Default)]
+struct FloatDto {
+    #[serde(default)]
+    x: u16,
+    #[serde(default)]
+    y: u16,
+    #[serde(default)]
+    w: u16,
+    #[serde(default)]
+    h: u16,
+    node: NodeDto,
 }
 
 /// One node, tagged by which of `split`/`widget` is present. Unknown fields
@@ -123,9 +146,24 @@ fn from_dto(d: NodeDto) -> Option<Tile> {
 
 /// Serialize a tree to the on-disk JSON string.
 pub fn to_json(root: &Tile) -> String {
+    to_json_with_floats(root, &[])
+}
+
+/// The layout file, tiling tree plus floating layer.
+pub fn to_json_with_floats(root: &Tile, floats: &[SavedFloat]) -> String {
     let file = TreeFile {
         version: VERSION,
         tree: to_dto(root),
+        floating: floats
+            .iter()
+            .map(|f| FloatDto {
+                x: f.place.x,
+                y: f.place.y,
+                w: f.place.w,
+                h: f.place.h,
+                node: to_dto(&f.tile),
+            })
+            .collect(),
         extra: Map::new(),
     };
     serde_json::to_string_pretty(&file).expect("tree serializes")
@@ -144,16 +182,43 @@ pub enum LoadError {
 /// normalized — the caller normalizes (a hand-edited file may violate
 /// invariants).
 pub fn from_json(s: &str) -> Result<Tile, LoadError> {
+    from_json_with_floats(s).map(|(t, _)| t)
+}
+
+/// The tiling tree and the floating layer.
+pub fn from_json_with_floats(s: &str) -> Result<(Tile, Vec<SavedFloat>), LoadError> {
     let file: TreeFile = serde_json::from_str(s).map_err(|_| LoadError::Parse)?;
     if file.version > VERSION {
         return Err(LoadError::TooNew(file.version));
     }
-    from_dto(file.tree).ok_or(LoadError::Parse)
+    let tree = from_dto(file.tree).ok_or(LoadError::Parse)?;
+    // A float that will not parse FAILS THE FILE, exactly as a tree child does.
+    // Dropping it silently would lose a pane the operator arranged, and losing
+    // it quietly is worse than refusing to start.
+    let mut floats = Vec::new();
+    for d in file.floating {
+        let mut place = super::tile::FloatRect {
+            x: d.x,
+            y: d.y,
+            w: d.w,
+            h: d.h,
+        };
+        // A hand-edited or older file may hold a rect that is off-screen or too
+        // small to see; clamped rather than refused, since the pane is fine and
+        // only its geometry is not.
+        place.clamp();
+        let tile = from_dto(d.node).ok_or(LoadError::Parse)?;
+        floats.push(SavedFloat { tile, place });
+    }
+    Ok((tree, floats))
 }
 
 /// The outcome of loading the layout file.
 pub struct Loaded {
     pub tree: Tile,
+    /// The floating layer, restored. Empty for a file written before floats
+    /// existed — which is every file from before this, and must stay valid.
+    pub floats: Vec<SavedFloat>,
     /// True when the file is newer than this build — layout edits must not
     /// persist (they would strip the newer file).
     pub read_only: bool,
@@ -175,17 +240,22 @@ pub fn load(path: &Path) -> Loaded {
         Err(_) => {
             return Loaded {
                 tree: blank(),
+                floats: Vec::new(),
                 read_only: false,
                 note: None,
                 recovered: false,
             }
         }
     };
-    match from_json(&text) {
-        Ok(mut tree) => {
+    match from_json_with_floats(&text) {
+        Ok((mut tree, mut floats)) => {
             tree.normalize();
+            for f in &mut floats {
+                f.tile.normalize();
+            }
             Loaded {
                 tree,
+                floats,
                 read_only: false,
                 note: None,
                 recovered: false,
@@ -193,6 +263,7 @@ pub fn load(path: &Path) -> Loaded {
         }
         Err(LoadError::TooNew(v)) => Loaded {
             tree: blank(),
+            floats: Vec::new(),
             read_only: true,
             note: Some(format!(
                 "layout file is version {v} (this build knows {VERSION}) — \
@@ -204,6 +275,7 @@ pub fn load(path: &Path) -> Loaded {
             let bad = set_aside(path);
             Loaded {
                 tree: blank(),
+                floats: Vec::new(),
                 // Only writable once the original is safely out of the way. If
                 // it could NOT be set aside (999 prior `.bad-N` files, a rename
                 // that failed), booting writable meant the next save overwrote
@@ -221,13 +293,28 @@ pub fn load(path: &Path) -> Loaded {
 
 /// Atomically write the tree to `path` (unique temp per process + rename, so
 /// two consoles cannot tear each other's writes — review 3.1).
+/// A float as persisted: the tile and where it sits.
+pub struct SavedFloat {
+    pub tile: Tile,
+    pub place: super::tile::FloatRect,
+}
+
 pub fn save(path: &Path, root: &Tile) -> std::io::Result<()> {
+    save_with_floats(path, root, &[])
+}
+
+/// Save the tiling tree AND the floating layer.
+///
+/// A float that vanished on restart would make the whole feature untrustworthy:
+/// an operator arranges a workspace once and expects to find it. `save` remains
+/// for callers with no floats, and writes exactly what it always did.
+pub fn save_with_floats(path: &Path, root: &Tile, floats: &[SavedFloat]) -> std::io::Result<()> {
     // The crate's own atomic writer rather than a second one here: it fsyncs
     // the temp before the rename and the directory after it, so a crash cannot
     // leave a zero-length `tree.json` where a layout used to be, and it cleans
     // up its temp instead of leaving `tree.tmp.<pid>` in the config directory
     // when the rename fails.
-    crate::client::paths::write_atomic(path, to_json(root).as_bytes())
+    crate::client::paths::write_atomic(path, to_json_with_floats(root, floats).as_bytes())
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
@@ -519,5 +606,80 @@ mod tests {
         assert!(loaded.read_only);
         // file is untouched
         assert!(std::fs::read_to_string(&path).unwrap().contains("999"));
+    }
+
+    /// A float must survive a restart. One that vanished would make the whole
+    /// layer untrustworthy — an operator arranges a workspace once and expects
+    /// to find it.
+    #[test]
+    fn floating_panes_round_trip_through_the_layout_file() {
+        let tree = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]);
+        let floats = vec![SavedFloat {
+            tile: Tile::leaf("runs").named("watch"),
+            place: super::super::tile::FloatRect {
+                x: 200,
+                y: 100,
+                w: 500,
+                h: 400,
+            },
+        }];
+        let json = to_json_with_floats(&tree, &floats);
+        let (back, got) = from_json_with_floats(&json).expect("parses");
+
+        assert_eq!(got.len(), 1, "the float came back");
+        assert_eq!(got[0].place.x, 200);
+        assert_eq!(got[0].place.w, 500);
+        match &got[0].tile {
+            Tile::Leaf { name, widget, .. } => {
+                assert_eq!(name.as_deref(), Some("watch"), "its name survived");
+                assert_eq!(widget.kind, "runs");
+            }
+            _ => panic!("a leaf"),
+        }
+        // And the tiling tree is untouched by having a layer beside it.
+        assert!(matches!(back, Tile::Split { .. }));
+    }
+
+    /// A layout written before floats existed still loads, and one with no
+    /// floats is byte-identical to what it always was — the file format did not
+    /// change for anyone who is not using the feature.
+    #[test]
+    fn a_layout_without_floats_is_unchanged() {
+        let tree = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]);
+        assert_eq!(to_json(&tree), to_json_with_floats(&tree, &[]));
+        assert!(
+            !to_json(&tree).contains("floating"),
+            "no empty key is written"
+        );
+        // An older file — no `floating` key at all — parses to no floats.
+        let (_, floats) = from_json_with_floats(&to_json(&tree)).expect("parses");
+        assert!(floats.is_empty());
+    }
+
+    /// A float's geometry is clamped on the way in. A hand-edited or older file
+    /// may hold a rect that is off-screen or too small to see; the PANE is
+    /// fine, so it is repaired rather than refused.
+    #[test]
+    fn a_float_with_impossible_geometry_is_repaired_not_refused() {
+        let tree = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]);
+        let json = to_json_with_floats(
+            &tree,
+            &[SavedFloat {
+                tile: Tile::leaf("runs"),
+                place: super::super::tile::FloatRect {
+                    x: 990,
+                    y: 990,
+                    w: 5,
+                    h: 5,
+                },
+            }],
+        );
+        let (_, floats) = from_json_with_floats(&json).expect("parses");
+        assert_eq!(floats.len(), 1, "kept");
+        let p = floats[0].place;
+        assert!(p.w >= super::super::tile::MIN_FLOAT_PPT, "big enough to see");
+        assert!(p.h >= super::super::tile::MIN_FLOAT_PPT);
+        assert!(p.x + p.w <= super::super::tile::PPT, "and on screen");
+        assert!(p.y + p.h <= super::super::tile::PPT);
     }
 }

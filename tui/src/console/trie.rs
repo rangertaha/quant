@@ -507,6 +507,10 @@ fn default_bindings() -> Vec<Binding> {
         // i3 binds `$mod+e` to `layout toggle split`, so the same letter under
         // the window leader means the same thing here.
         b("normal", "ctrl-w e", "layout-toggle-split", "split ⇄"),
+        // i3: `$mod+Shift+space` floats a window, `$mod+space` moves focus
+        // between the layers. Same idea under the window leader.
+        b("normal", "ctrl-w f", "float-toggle", "float ⇄ tile"),
+        b("normal", "ctrl-w F", "float-focus", "focus float"),
         b("normal", "ctrl-w b", "layout-tabbed", "tabbed"),
         b("normal", "ctrl-w B", "layout-stacked", "stacked"),
         // Rename, in place. `,` on each leader, the way `tmux` spells
