@@ -93,7 +93,7 @@ impl MockWidget {
 
     /// Generate one row, continuing that asset's walk.
     fn push_row(&mut self) {
-        let asset = ASSETS[(self.rng.next_u64() % ASSETS.len() as u64) as usize];
+        let asset = ASSETS[self.rng.below(ASSETS.len())];
         let base = *self.last.entry(asset).or_insert_with(|| {
             // A plausible opening level per asset, so the columns are not all
             // the same magnitude.

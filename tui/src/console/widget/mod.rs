@@ -25,6 +25,7 @@ use super::trie::Chord;
 mod bars;
 mod builtins;
 mod mock;
+mod news;
 pub(crate) use builtins::*;
 pub(crate) use mock::MockWidget;
 
@@ -518,6 +519,25 @@ impl Lcg {
     pub(crate) fn next_unit(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
+
+    /// A number in `0..n` — the way to pick out of a list.
+    ///
+    /// `next_u64() % n` is the obvious spelling and it is WRONG here: bit `k`
+    /// of a power-of-two-modulus LCG has period `2^(k+1)`, so the low bits are
+    /// barely random at all. `% 8` reads bits 0-2 and cycles with period 8 —
+    /// measured on this exact recurrence, `[0, 7, 2, 1, 4, 3, 6, 5]` repeating
+    /// forever. A generated news feed picking its asset that way round-robins
+    /// its eight instruments in lockstep, which is not what a wire looks like
+    /// and not what a filter written against one would meet.
+    ///
+    /// This is the multiply-shift reduction, which reads the HIGH bits and is
+    /// what the range-reduction fast path in every modern generator does.
+    pub(crate) fn below(&mut self, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        ((self.next_u64() as u128 * n as u128) >> 64) as usize
+    }
 }
 
 pub(crate) fn gcol(key: &str, title: &str, align: Align) -> Column {
@@ -706,6 +726,8 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         "mock" => Some(Box::new(MockWidget::new(config))),
         // A crypto movers bar graph, on the same generated prices.
         "bars" => Some(Box::new(bars::BarsWidget::new(config))),
+        // A generated news wire: headline, sentiment, asset, source.
+        "news" => Some(Box::new(news::NewsWidget::new(config))),
         // A grid fed by a data source rather than a server route.
         "source" => Some(Box::new(SourceWidget::new(config))),
         // The supervisor's own status board.
@@ -720,7 +742,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
 pub fn catalog() -> &'static [&'static str] {
     &[
         "account", "bots", "brokers", "flow", "runs", "alerts", "notices", "detail", "plugins",
-        "source", "sources", "mock", "bars",
+        "source", "sources", "mock", "bars", "news",
     ]
 }
 
@@ -1001,7 +1023,7 @@ mod tests {
                 // generate their own data, and `sources` reports on services
                 // already running — asking for a source there would start one
                 // just by looking at the list.
-                "notices" | "detail" | "mock" | "bars" | "sources" => {
+                "notices" | "detail" | "mock" | "bars" | "news" | "sources" => {
                     assert!(w.data_needs().is_empty(), "{kind} is local, no route");
                 }
                 // CONFIGURED: a source-backed grid needs nothing until the
