@@ -729,7 +729,23 @@ impl Grid {
     /// the next refresh will resolve against.
     fn remember_cursor(&mut self, columns: &[Column], rows: &[GridRow]) {
         let vis = self.filtered(columns, rows);
-        self.sel = vis.get(self.cursor).map(|r| r.key.clone());
+        // At the TOP of the list the cursor tracks the POSITION, not the row.
+        //
+        // Holding the row by identity is right everywhere else — the record an
+        // operator selected must not slide out from under them. But a streaming
+        // source prepends: every new row pushes the remembered one down, so a
+        // cursor parked at the live edge drifts into history a row per tick.
+        // Walk it back to the top and the drift starts again; keep pressing `j`
+        // and you end up at the oldest row, where the viewport pins and the
+        // table looks like it stopped streaming. It has not — the operator has
+        // been carried away from where the data arrives.
+        //
+        // So row 0 means "follow the newest", the way a log viewer does.
+        self.sel = if self.cursor == 0 {
+            None
+        } else {
+            vis.get(self.cursor).map(|r| r.key.clone())
+        };
         // The anchor is remembered on the same terms, and forgotten with the
         // selection it belongs to — a stale key would resurrect a range the
         // operator has already cancelled.
@@ -1406,11 +1422,32 @@ impl Grid {
                 Cell::text(format!("/{}", self.query)).toned(Tone::Focus)
             ]));
         }
+        // The CURRENT COLUMN is marked in the header.
+        //
+        // `h`/`l` have always moved a column cursor, but it was only ever read
+        // to decide the horizontal scroll window — nothing drew it. So the keys
+        // worked and the operator had no way to tell: pressing `l` on a table
+        // whose columns all fit changed nothing visible at all, which reads as
+        // "columns cannot be selected".
+        let cur_col = self.col.min(vcols.len().saturating_sub(1));
         out.push(row_of(
             col_window
                 .clone()
                 // Headers render uppercase (the column key stays lower-case).
-                .map(|ci| Cell::text(vcols[ci].title.to_uppercase()).toned(Tone::Muted))
+                .map(|ci| {
+                    let head = Cell::text(vcols[ci].title.to_uppercase());
+                    if ci == cur_col {
+                        // Full-strength against muted neighbours. NOT `Focus`
+                        // (that is the row cursor's bar — a header wearing it
+                        // reads as a row, putting two cursors on screen) and
+                        // NOT `Selected` (that is the visual-mode range). The
+                        // column cursor is a third thing and needs a third
+                        // signal, not a borrowed one.
+                        head
+                    } else {
+                        head.toned(Tone::Muted)
+                    }
+                })
                 .collect(),
         ));
 
@@ -2099,6 +2136,80 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["bot-a", "bot-b"]
         );
+    }
+
+    /// At the TOP the cursor follows the STREAM, not a row.
+    ///
+    /// The bug this fixes: touch the cursor at all — `j` then `k` back to the
+    /// top — and it latched onto that row by identity. A prepending source then
+    /// pushed it down one place per tick, so the operator drifted into history
+    /// without pressing anything. Keep pressing `j` and you reach the oldest
+    /// row, where the viewport pins and the table looks like it stopped
+    /// streaming; it had not, the operator had just been carried away from
+    /// where rows arrive.
+    #[test]
+    fn the_cursor_at_the_top_follows_the_stream() {
+        let c = cols(&["asset"]);
+        let before = rows(&[("r2", &["b"]), ("r1", &["a"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(20, 10);
+        // Down and back up: the cursor has been TOUCHED, which is what used to
+        // latch it.
+        g.handle_key(chord('j'), &c, &before);
+        g.handle_key(chord('k'), &c, &before);
+        assert_eq!(g.selected_key(&c, &before).as_deref(), Some("r2"));
+
+        let after = rows(&[("r4", &["d"]), ("r3", &["c"]), ("r2", &["b"]), ("r1", &["a"])]);
+        assert_eq!(
+            g.selected_key(&c, &after).as_deref(),
+            Some("r4"),
+            "the top of the list IS the live edge — it must not drift to r2"
+        );
+        // And the bar is drawn on the newest row, so the pane visibly streams.
+        let out = g.render(&c, &after);
+        let bar: Vec<&str> = out
+            .iter()
+            .filter(|r| r.cells.iter().any(|c| c.tone == Tone::Focus))
+            .flat_map(|r| r.cells.iter().map(|c| c.text.as_str()))
+            .collect();
+        assert!(bar.contains(&"d"), "the cursor bar is on the newest row: {bar:?}");
+    }
+
+    /// `h`/`l` moved a column cursor that nothing ever drew — it was read only
+    /// to decide the horizontal scroll window, so on a table whose columns all
+    /// fit, pressing `l` changed nothing visible and columns read as
+    /// unselectable.
+    #[test]
+    fn the_current_column_is_visible_in_the_header() {
+        let c = cols(&["asset", "price", "qty"]);
+        let data = rows(&[("r1", &["BTC", "1", "2"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(60, 10);
+
+        let head = |g: &Grid| {
+            g.render(&c, &data)
+                .into_iter()
+                .find(|r| r.cells.iter().any(|x| x.text == "ASSET"))
+                .expect("a header row")
+        };
+        // Column 0 to start: its header stands out from its muted neighbours.
+        let h = head(&g);
+        assert_ne!(h.cells[0].tone, Tone::Muted, "the current column is marked");
+        assert_eq!(h.cells[1].tone, Tone::Muted);
+
+        // `l` moves it, and the marking moves with it.
+        g.handle_key(chord('l'), &c, &data);
+        let h = head(&g);
+        assert_eq!(h.cells[0].tone, Tone::Muted, "no longer current");
+        assert_ne!(h.cells[1].tone, Tone::Muted, "PRICE is current now");
+
+        // Never `Focus` (the row cursor's bar) and never `Selected` (the
+        // visual-mode range) — two cursors on one screen is worse than none.
+        assert_ne!(h.cells[1].tone, Tone::Focus);
+        assert_ne!(h.cells[1].tone, Tone::Selected);
+
+        g.handle_key(chord('h'), &c, &data);
+        assert_ne!(head(&g).cells[0].tone, Tone::Muted, "`h` walks it back");
     }
 
     /// The cursor is a ROW, not a position. A streaming source prepends, so a
