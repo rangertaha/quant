@@ -517,7 +517,14 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usiz
         0
     };
     let rows_all = rows;
+    // ONE slice, measured and drawn. The widths used to be taken over every row
+    // from `top` to the END of the list while only `visible` of them were drawn,
+    // so a wide value thirty rows below the fold padded the first column of every
+    // row on screen and pushed the later columns off the pane — and scrolling
+    // changed which rows were in the measurement, so the table jumped sideways as
+    // the wheel moved. A column's width is a property of what is on screen.
     let rows: &[Row] = &rows[top.min(rows.len())..];
+    let rows: &[Row] = &rows[..visible.min(rows.len())];
     let ncols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
     let widths: Vec<usize> = (0..ncols)
         .map(|c| {
@@ -533,7 +540,7 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usiz
     // less — reserved only when there IS a track, or an unscrollable pane would
     // give up a column for nothing.
     let text_w = area.width.saturating_sub(u16::from(scrolls));
-    for row in rows.iter().take(visible) {
+    for row in rows.iter() {
         // A uniformly-toned row (cursor/selected) paints as one continuous bar.
         let bar = bar_tone(&row.cells);
         let gutter = bar.map(|t| tone_style(theme, t)).unwrap_or_default();
@@ -1012,6 +1019,61 @@ mod tests {
         assert!(
             right.contains(&inner_tint) && !right.contains(&outer_tint),
             "and the inner one wins inside itself: {right:?}"
+        );
+    }
+
+    /// A row BELOW THE FOLD does not size the columns on screen.
+    ///
+    /// Regression: the widths were measured over every row from `top` to the end
+    /// of the list while only `visible` were drawn. A wide value far down the
+    /// list padded the first column of every visible row and pushed the later
+    /// columns off the pane — and scrolling changed the measurement, so the
+    /// table jumped sideways as the wheel moved.
+    #[test]
+    fn an_offscreen_row_does_not_widen_the_columns_on_screen() {
+        let theme = Theme::dark();
+        // Two columns. Every visible row is narrow; row 30 is very wide.
+        let mut rows: Vec<Row> = (0..40)
+            .map(|i| Row {
+                key: i.to_string(),
+                cells: vec![Cell::text("ab"), Cell::text("SECOND")],
+            })
+            .collect();
+        rows[30].cells[0] = Cell::text("W".repeat(60));
+
+        let draw = |top: usize| {
+            let mut term = Terminal::new(TestBackend::new(40, 6)).unwrap();
+            term.draw(|f| render_rows(f, f.area(), &rows, &theme, top))
+                .unwrap();
+            let buf = term.backend().buffer().clone();
+            let mut out = String::new();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        // At the top, the wide row is off screen — the second column is drawn.
+        let head = draw(0);
+        assert!(
+            head.contains("SECOND"),
+            "an off-screen row must not push the second column off: {head}"
+        );
+
+        // And the layout is STABLE across a scroll that does not reach it: the
+        // first column stays the same width, so the table does not jump.
+        let column_of = |s: &str| {
+            s.lines()
+                .find(|l| l.contains("SECOND"))
+                .and_then(|l| l.find("SECOND"))
+        };
+        assert_eq!(
+            column_of(&head),
+            column_of(&draw(1)),
+            "the second column did not move"
         );
     }
 
