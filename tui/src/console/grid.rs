@@ -795,7 +795,7 @@ impl Grid {
 
     /// Move the cursor to the data row under a content-relative click `dy`.
     /// Returns whether the cursor moved. No-op in edit mode (whose rows are the
-    /// config editor, not data) or on the header/search line.
+    /// config editor, not data) or on the header.
     pub fn click_row(&mut self, dy: u16, columns: &[Column], rows: &[GridRow]) -> bool {
         if self.mode == Mode::Edit {
             return false;
@@ -804,8 +804,9 @@ impl Grid {
         if vis.is_empty() {
             return false;
         }
-        // Rendered layout: [search line?] header, then data rows from `top`.
-        let hdr = self.chrome_rows();
+        // Rendered layout: header, data rows from `top`, then the search line
+        // at the bottom.
+        let hdr = self.header_rows();
         let dy = dy as usize;
         if dy < hdr {
             return false;
@@ -837,7 +838,7 @@ impl Grid {
         self.area_h = h;
     }
 
-    /// Whether the live search line is drawn above the header.
+    /// Whether the live search line is drawn at all.
     ///
     /// The condition was written out three times — here, in `body_h`, and in
     /// `render` — each deriving its own answer to the same question. `render` is
@@ -848,10 +849,22 @@ impl Grid {
         self.searching || !self.query.is_empty()
     }
 
-    /// Rows of chrome above the data: the header, plus the search line when it
+    /// Rows of chrome the pane spends: the header, plus the search line when it
     /// is shown.
     fn chrome_rows(&self) -> usize {
-        1 + usize::from(self.showing_search())
+        self.header_rows() + usize::from(self.showing_search())
+    }
+
+    /// Rows drawn ABOVE the data — just the header.
+    ///
+    /// Split from [`chrome_rows`](Self::chrome_rows), which counts every row
+    /// chrome consumes, because the search line moved to the BOTTOM. One number
+    /// used to answer both questions; with the line below the data, "how many
+    /// rows does chrome cost" and "how far down do the data rows start" stopped
+    /// being the same number, and a click would have landed one row off while
+    /// a search was open.
+    fn header_rows(&self) -> usize {
+        1
     }
 
     /// Lines available for data rows: the area minus the chrome (so the window
@@ -1416,12 +1429,6 @@ impl Grid {
         let top = window_start(self.top, cursor, body_h, vis.len());
 
         let mut out = Vec::with_capacity(body_h + 2);
-        // Header (or the live search prompt).
-        if self.showing_search() {
-            out.push(row_of(vec![
-                Cell::text(format!("/{}", self.query)).toned(Tone::Focus)
-            ]));
-        }
         // The CURRENT COLUMN is marked in the header.
         //
         // `h`/`l` have always moved a column cursor, but it was only ever read
@@ -1488,6 +1495,26 @@ impl Grid {
                 key: r.key.clone(),
                 cells,
             });
+        }
+
+        // The live search line, at the BOTTOM and spelled like the app's `:`
+        // command bar — `/query` with a block cursor after it.
+        //
+        // It used to sit above the header, which put a prompt the operator is
+        // TYPING INTO at the opposite end of the pane from every other prompt
+        // in the console. The `:` line, a rename, a rule being entered: all of
+        // them are on the bottom edge. A search that appeared at the top read
+        // as a title.
+        //
+        // Padded down to the last line rather than drawn straight after the
+        // data, so a half-empty table does not leave it floating in the middle
+        // of the pane.
+        if self.showing_search() {
+            while out.len() < body_h + self.header_rows() {
+                out.push(row_of(vec![Cell::text("")]));
+            }
+            out.push(row_of(vec![Cell::text(format!("/{}█", self.query))
+                .toned(Tone::Focus)]));
         }
         out
     }
@@ -2136,6 +2163,72 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["bot-a", "bot-b"]
         );
+    }
+
+    /// The search line is the LAST row and reads like the app's `:` bar.
+    ///
+    /// It used to sit above the header — a prompt the operator types into, at
+    /// the opposite end of the pane from every other prompt in the console.
+    #[test]
+    fn the_search_line_sits_at_the_bottom_and_looks_like_the_command_bar() {
+        let c = cols(&["asset"]);
+        let data = rows(&[("r1", &["BTC"]), ("r2", &["ETH"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 8);
+        g.handle_key(chord('/'), &c, &data);
+        for ch in "et".chars() {
+            g.handle_key(chord(ch), &c, &data);
+        }
+
+        let out = g.render(&c, &data);
+        let last = out.last().expect("rows were rendered");
+        assert_eq!(
+            last.cells[0].text, "/et█",
+            "the query with a block cursor, the way the `:` line draws it"
+        );
+        assert_eq!(last.cells[0].tone, Tone::Focus);
+        // And nowhere else — least of all above the header.
+        assert_eq!(
+            out.iter().filter(|r| r.cells[0].text.starts_with('/')).count(),
+            1
+        );
+        assert!(
+            out[0].cells[0].text.contains("ASSET"),
+            "the header is the first row again: {:?}",
+            out[0].cells[0].text
+        );
+    }
+
+    /// A click while searching must still land on the row under the pointer.
+    ///
+    /// `chrome_rows` counted the search line and was used BOTH to size the body
+    /// and to say how far down the data starts. With the line moved to the
+    /// bottom those stopped being the same number, and reusing one for both
+    /// would put every click one row off for as long as a search was open.
+    #[test]
+    fn a_click_lands_on_the_right_row_while_searching() {
+        let c = cols(&["asset"]);
+        let data = rows(&[("r1", &["AAA"]), ("r2", &["AAB"]), ("r3", &["AAC"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+
+        // Not searching: dy=1 is the first data row.
+        g.click_row(1, &c, &data);
+        assert_eq!(g.selected_key(&c, &data).as_deref(), Some("r1"));
+        g.click_row(3, &c, &data);
+        assert_eq!(g.selected_key(&c, &data).as_deref(), Some("r3"));
+
+        // Searching (all three still match): the same dy means the same row.
+        g.handle_key(chord('/'), &c, &data);
+        g.handle_key(chord('a'), &c, &data);
+        g.click_row(1, &c, &data);
+        assert_eq!(
+            g.selected_key(&c, &data).as_deref(),
+            Some("r1"),
+            "the search line is below the data and must not shift it down"
+        );
+        g.click_row(3, &c, &data);
+        assert_eq!(g.selected_key(&c, &data).as_deref(), Some("r3"));
     }
 
     /// At the TOP the cursor follows the STREAM, not a row.
