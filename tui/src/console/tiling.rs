@@ -246,6 +246,23 @@ pub(crate) const MAX_WORKSPACES: usize = 9;
 
 pub(crate) const HELP_TABS: [&str; 4] = ["NAV", "TABS", "WIDGETS", "COMMANDS"];
 
+/// The `Enter` menu: which actions, over what, and where the highlight is.
+///
+/// Holds the SELECTION it was raised on rather than re-reading it when an
+/// action is chosen. The rows under the cursor can change between raising the
+/// menu and picking from it — a refresh lands, a stream prepends — and an
+/// action that fired on whatever happened to be selected a moment later is the
+/// same class of bug as a `dd` that deletes the wrong record.
+pub(crate) struct ActionMenu {
+    pub actions: Vec<super::action::Action>,
+    pub sel: usize,
+    /// Which widget raised it, carried into the event so a listener can tell
+    /// two panes apart.
+    pub source: String,
+    pub keys: Vec<String>,
+    pub column: Option<String>,
+}
+
 /// One floating pane: the tile that left the tree, and where it sits.
 pub(crate) struct Float {
     pub tile: Tile,
@@ -887,6 +904,10 @@ pub struct App {
     descriptions: super::command::Descriptions,
     /// Frame and widget timings. Always collecting — see [`super::perf`].
     perf: super::perf::Perf,
+    /// The open action menu, if `Enter` raised one.
+    action_menu: Option<ActionMenu>,
+    /// Every action event this session has emitted, newest last, bounded.
+    action_log: Vec<serde_json::Value>,
     /// Row actions offered on every grid, from `console/actions.toml`. A pane's
     /// own are merged over these at menu time — see [`super::action`].
     default_actions: Vec<super::action::Action>,
@@ -1082,6 +1103,8 @@ enum Owner {
     Relations,
     /// The widget-kind picker.
     Picker,
+    /// The `Enter` action menu, over a grid's selection.
+    ActionMenu,
     /// The config editor's dropdown, while it is dropped down.
     Dropdown,
     /// A DETAIL field being typed into.
@@ -1150,6 +1173,8 @@ impl App {
             float_rects: Vec::new(),
             descriptions: super::command::Descriptions::builtin(),
             perf: super::perf::Perf::new(),
+            action_menu: None,
+            action_log: Vec::new(),
             default_actions: Vec::new(),
             selected: None,
             drag: None,
@@ -1313,6 +1338,18 @@ impl App {
             }
         }
         self.store.retain(|id, _| live.contains(id));
+        // The file's default row actions, into every grid, every frame. Pushed
+        // rather than read once at build time so editing `actions.toml` reaches
+        // panes that are already open — and kept OUT of each widget's own
+        // config, which is why the grid holds them in a separate field that
+        // `config_json` never writes.
+        if !self.default_actions.is_empty() {
+            for w in self.store.values_mut() {
+                if let Some(g) = w.grid_mut() {
+                    g.set_default_actions(&self.default_actions);
+                }
+            }
+        }
         // A closed pane must not leave an offset behind for a later pane to
         // inherit through a reused id.
         self.pane_scroll.retain(|id, _| live.contains(id));
@@ -1936,6 +1973,7 @@ impl App {
                 | Owner::Form
                 | Owner::Relations
                 | Owner::Picker
+                | Owner::ActionMenu
                 | Owner::DetailField
         )
     }
@@ -1962,6 +2000,8 @@ impl App {
             Owner::Relations
         } else if self.picker.is_some() {
             Owner::Picker
+        } else if self.action_menu.is_some() {
+            Owner::ActionMenu
         } else if self.config_modal_open() && self.config_picker.open && !pending {
             Owner::Dropdown
         } else if self.detail_edit.is_some() {
@@ -2147,6 +2187,10 @@ impl App {
             }
             Owner::Picker => {
                 self.picker_key(&k);
+                return;
+            }
+            Owner::ActionMenu => {
+                self.action_menu_key(&k);
                 return;
             }
             // A menu owns every key while it is dropped down: one that fell
@@ -3554,6 +3598,89 @@ impl App {
         self.dirty = true;
     }
 
+    /// Keys while the action menu is up: move the highlight, choose, dismiss.
+    fn action_menu_key(&mut self, k: &KeyEvent) {
+        let Some(menu) = self.action_menu.as_mut() else {
+            return;
+        };
+        let n = menu.actions.len();
+        match k.code {
+            crossterm::event::KeyCode::Esc => self.action_menu = None,
+            crossterm::event::KeyCode::Char('j') | crossterm::event::KeyCode::Down => {
+                menu.sel = if n == 0 { 0 } else { (menu.sel + 1) % n };
+            }
+            crossterm::event::KeyCode::Char('k') | crossterm::event::KeyCode::Up => {
+                menu.sel = if n == 0 { 0 } else { (menu.sel + n - 1) % n };
+            }
+            crossterm::event::KeyCode::Enter => self.choose_action(),
+            // A digit picks straight off the list, the way the drawer's
+            // numbered rows do — a short menu should not need three keys.
+            crossterm::event::KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                let i = c.to_digit(10).expect("ascii digit") as usize - 1;
+                if i < n {
+                    menu.sel = i;
+                    self.choose_action();
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Emit the highlighted action's event and close the menu.
+    ///
+    /// The console does not interpret the event. It says what happened, to
+    /// what, and leaves it on the board for whatever is listening — which today
+    /// may be nothing, and that is a legitimate outcome the status line states
+    /// plainly rather than pretending something occurred.
+    fn choose_action(&mut self) {
+        let Some(menu) = self.action_menu.take() else {
+            return;
+        };
+        let Some(action) = menu.actions.get(menu.sel) else {
+            return;
+        };
+        let what = match (&menu.column, menu.keys.len()) {
+            (Some(col), _) => format!("column `{col}`"),
+            (None, 1) => "1 row".to_string(),
+            (None, n) => format!("{n} rows"),
+        };
+        let event = serde_json::json!({
+            "event": action.event(),
+            "action": action.id,
+            "source": menu.source,
+            "rows": menu.keys,
+            "column": menu.column,
+            "at": chrono::Local::now().format("%H:%M:%S").to_string(),
+        });
+        self.publish_action_event(event);
+        self.status = (
+            format!("{} → {} on {what}", action.label(), action.event()),
+            Severity::Ok,
+        );
+        self.dirty = true;
+    }
+
+    /// Append to the console's action-event log and republish it.
+    ///
+    /// The log is the SEAM. Nothing in the console consumes these events; they
+    /// are published to the snapshot under `/console/actions` so a widget — or
+    /// a plugin, when plugins exist — reads them the way every widget reads its
+    /// data. Bounded, because an operator hammering `Enter` must not grow a
+    /// list nobody is draining.
+    fn publish_action_event(&mut self, event: serde_json::Value) {
+        const KEEP: usize = 200;
+        self.action_log.push(event);
+        let over = self.action_log.len().saturating_sub(KEEP);
+        if over > 0 {
+            self.action_log.drain(..over);
+        }
+        // Newest first: a log read at a glance is read from the top.
+        let rows: Vec<serde_json::Value> = self.action_log.iter().rev().cloned().collect();
+        self.snapshot
+            .insert("/console/actions", serde_json::json!({ "actions": rows }));
+    }
+
     /// `:move <n>` — i3's `move container to workspace n`.
     ///
     /// The pane LEAVES and focus STAYS, which is what i3 does: moving something
@@ -4549,6 +4676,21 @@ impl App {
             }
             // Visual-mode submit: no destination action is defined yet, so
             // surface the selection. (The custom-function wiring comes later.)
+            Request::Act {
+                source,
+                actions,
+                keys,
+                column,
+            } => {
+                self.action_menu = Some(ActionMenu {
+                    actions,
+                    sel: 0,
+                    source,
+                    keys,
+                    column,
+                });
+                self.dirty = true;
+            }
             Request::Submit { source, keys } => {
                 self.status = (
                     format!("submitted {} record(s) from {source}", keys.len()),
@@ -5358,6 +5500,9 @@ impl App {
         if self.find.is_some() {
             self.render_find(f, body);
         }
+        if self.action_menu.is_some() {
+            self.render_action_menu(f, body);
+        }
         if self.help {
             // `body`, not the whole frame: the overlay rises from the TOP of
             // the input bar and must never cover it (the operator has to see
@@ -5365,6 +5510,69 @@ impl App {
             // safety signal that nothing may obscure).
             self.render_help(f, body);
         }
+    }
+
+    /// The `Enter` action menu: a small float over the grid it was raised on.
+    ///
+    /// Built from the same pieces the finder and the completion popup use —
+    /// `modal_frame` for the box and `result_spans` for the rows — so a
+    /// selected row here is the same bar it is everywhere else. A fourth
+    /// list-with-a-highlight written by hand is how the console ends up with
+    /// four different ideas of what "selected" looks like.
+    fn render_action_menu(&self, f: &mut Frame, area: ratatui::layout::Rect) {
+        use ratatui::text::Line;
+        use ratatui::widgets::{Clear, Paragraph};
+        let Some(menu) = &self.action_menu else { return };
+
+        let what = match (&menu.column, menu.keys.len()) {
+            (Some(col), _) => format!("column {col}"),
+            (None, 1) => "1 row".to_string(),
+            (None, n) => format!("{n} rows"),
+        };
+        // Wide enough for a label and its event, bounded so it reads as a menu
+        // over the pane rather than a screen that replaced it.
+        let widest = menu
+            .actions
+            .iter()
+            .map(|a| super::text::cols(a.label()) + super::text::cols(a.event()) + 6)
+            .max()
+            .unwrap_or(20) as u16;
+        let w = widest.max(28).min(area.width.saturating_sub(4));
+        let h = (menu.actions.len() as u16 + 2)
+            .max(3)
+            .min(area.height.saturating_sub(2).max(3));
+        let rect = super::ui::centered(area, w, h);
+        f.render_widget(Clear, rect);
+        let inner = super::ui::modal_frame(f, &self.theme, rect, &format!("act on {what}"));
+        if inner.height == 0 {
+            return;
+        }
+
+        let rows = inner.height as usize;
+        let top = menu.sel.saturating_sub(rows.saturating_sub(1));
+        let mut lines: Vec<Line> = Vec::new();
+        for (i, a) in menu.actions.iter().enumerate().skip(top).take(rows) {
+            // The number is the shortcut, so the row states the key that picks
+            // it rather than leaving the operator to count.
+            let lead = if i < 9 {
+                format!(" {} ", i + 1)
+            } else {
+                "   ".to_string()
+            };
+            // Label and event on one row: the event is what actually gets
+            // emitted, and a menu that hid it would be asking the operator to
+            // trust a label.
+            let text = format!("{}   {}", a.label(), a.event());
+            lines.push(Line::from(super::ui::result_spans(
+                &self.theme,
+                &lead,
+                &text,
+                &[],
+                i == menu.sel,
+                inner.width as usize,
+            )));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     /// The find palette: a **centred float**, over the layout it searches.
@@ -6538,6 +6746,7 @@ fn run_effect(
         Request::New { .. }
         | Request::Edit { .. }
         | Request::Submit { .. }
+        | Request::Act { .. }
         | Request::SetConfig { .. }
         // Claiming the drawer and reporting progress are draw-time changes,
         // not I/O.
@@ -11094,6 +11303,111 @@ mod tests {
         let before = panes(&app);
         app.run_command("perf");
         assert_eq!(panes(&app), before, "focus-or-create, not always-create");
+    }
+
+    /// `Enter` on a grid row opens the action MENU, and choosing one emits its
+    /// event with the rows it was chosen on.
+    #[test]
+    fn enter_opens_the_action_menu_and_choosing_emits_the_event() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // One default from the file, one this pane declared — merged, the
+        // pane's leading.
+        app.default_actions = vec![
+            super::super::action::Action::parse(&serde_json::json!({"id":"copy","label":"Copy"}))
+                .expect("a"),
+        ];
+        let _ = frame(&mut app, 110, 20);
+        let id = app.tree.focused_leaf().map(Tile::id).expect("a pane");
+        app.set_leaf_config(
+            id,
+            &serde_json::json!({"actions":[{"id":"open","label":"Open","event":"row.open"}]}),
+        );
+        let _ = frame(&mut app, 110, 20);
+
+        app.handle_key(key(KeyCode::Enter, false));
+        let menu = app.action_menu.as_ref().expect("the menu opened");
+        assert_eq!(
+            menu.actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec!["open", "copy"],
+            "the pane's own leads, then the default it did not name"
+        );
+        assert_eq!(menu.keys.len(), 1, "over the focused row");
+
+        // It is DRAWN, with the event beside the label — a menu that hid the
+        // event would be asking the operator to trust a label.
+        let f = frame(&mut app, 110, 20);
+        assert!(f.contains("act on 1 row"), "{f}");
+        assert!(f.contains("Open") && f.contains("row.open"), "{f}");
+        assert!(f.contains("Copy"), "{f}");
+
+        // The menu owns the keyboard: `j` moves its highlight rather than the
+        // grid's cursor underneath it.
+        app.handle_key(key(KeyCode::Char('j'), false));
+        assert_eq!(app.action_menu.as_ref().expect("open").sel, 1);
+
+        // Choosing emits the event onto the console's action log.
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.action_menu.is_none(), "the menu closed");
+        let published = app
+            .snapshot
+            .get("/console/actions")
+            .and_then(|v| v.get("actions"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .expect("published");
+        assert_eq!(published.len(), 1, "{published:?}");
+        assert_eq!(published[0]["event"], "copy");
+        assert_eq!(published[0]["action"], "copy");
+        assert_eq!(published[0]["rows"].as_array().map(Vec::len), Some(1));
+        assert!(
+            app.status.0.contains("copy") && app.status.0.contains("1 row"),
+            "and it says what it did: {}",
+            app.status.0
+        );
+    }
+
+    /// With NO actions configured, `Enter` keeps whatever it already meant —
+    /// the feature does not take a key over by default.
+    #[test]
+    fn enter_is_unchanged_when_no_actions_are_configured() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        assert!(app.default_actions.is_empty());
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.action_menu.is_none(), "no menu: {}", app.status.0);
+    }
+
+    /// The menu acts on the selection it was RAISED on, not on whatever is
+    /// under the cursor by the time an action is chosen.
+    #[test]
+    fn the_menu_holds_the_rows_it_was_raised_on() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.default_actions = vec![super::super::action::Action::parse(
+            &serde_json::json!({"id":"copy"}),
+        )
+        .expect("a")];
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(key(KeyCode::Enter, false));
+        let raised: Vec<String> = app.action_menu.as_ref().expect("open").keys.clone();
+        assert_eq!(raised.len(), 1);
+
+        // The data underneath changes completely while the menu is up.
+        app.snapshot.insert(
+            "/bots",
+            serde_json::json!({"bots":[{"name":"someone-else","instrument":"ETH-USD"}]}),
+        );
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(key(KeyCode::Enter, false));
+
+        let published = app.snapshot.get("/console/actions").expect("published");
+        assert_eq!(
+            published["actions"][0]["rows"],
+            serde_json::json!(raised),
+            "the rows the operator was looking at when they pressed Enter"
+        );
     }
 
     /// Window verbs act on the layer that has FOCUS.

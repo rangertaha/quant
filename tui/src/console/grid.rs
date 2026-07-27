@@ -133,6 +133,16 @@ pub enum GridEvent {
     Ignored,
     /// Visual-mode submit: the selected row keys, to hand to a host action.
     Submit(Vec<String>),
+    /// `Enter` on a selection with actions available: open the menu over these
+    /// rows (or this column).
+    ///
+    /// Separate from `Submit` because they mean different things to the host —
+    /// `Submit` is "do the one thing this widget does with rows", `Act` is "ask
+    /// the operator which of several".
+    Act {
+        keys: Vec<String>,
+        column: Option<String>,
+    },
     /// Edit-mode config change: the grid's config keys (`hidden`/`columns`/
     /// `highlights`) to merge into the widget's persisted config.
     ConfigChanged(Value),
@@ -686,9 +696,14 @@ pub struct Grid {
     filters: Vec<Filter>,
     highlights: Vec<Rule>,
     alerts: Vec<Alert>,
-    /// This pane's own row actions — see [`super::action`]. The file's defaults
-    /// are merged in at menu time, so they are NOT here.
+    /// This pane's own row actions — see [`super::action`]. Persisted.
     actions: Vec<super::action::Action>,
+    /// The file's defaults, pushed in by the host every frame and NEVER
+    /// persisted: they belong to `actions.toml`, not to this pane. Kept
+    /// separate from `actions` for exactly that reason — merging them into the
+    /// pane's own would write the whole default set into every widget's config
+    /// the first time anything else on the grid was edited.
+    default_actions: Vec<super::action::Action>,
     /// Explicit column order/inclusion; empty = infer from the data.
     columns_cfg: Vec<String>,
     /// Persisted rules this grid could NOT read, kept verbatim under their
@@ -755,6 +770,7 @@ impl Grid {
             .collect();
         Grid {
             actions,
+            default_actions: Vec::new(),
             mode: Mode::Normal,
             cursor: 0,
             sel: None,
@@ -1046,6 +1062,22 @@ impl Grid {
         self.actions = actions;
     }
 
+    /// Hand the grid the file's default actions.
+    ///
+    /// Pushed every frame by the host rather than read once when the widget is
+    /// built, so editing `actions.toml` reaches panes that are already open.
+    pub fn set_default_actions(&mut self, defaults: &[super::action::Action]) {
+        if self.default_actions != defaults {
+            self.default_actions = defaults.to_vec();
+        }
+    }
+
+    /// Everything `Enter` will offer here: this pane's, then the defaults it
+    /// did not name.
+    pub fn menu_actions(&self) -> Vec<super::action::Action> {
+        super::action::merge(&self.actions, &self.default_actions)
+    }
+
     /// Whether the live search line is drawn at all.
     ///
     /// The condition was written out three times — here, in `body_h`, and in
@@ -1288,6 +1320,36 @@ impl Grid {
         let n = vis.len();
         let vcols = self.visible_columns(columns).len();
         let page = (self.area_h.saturating_sub(1) / 2).max(1) as usize;
+        // NORMAL-mode Enter opens the action menu — but only when there is
+        // something to offer. With no actions configured it falls through to
+        // the widget, which is where `Enter` already means something on some
+        // panes (a record editor opens on it), and taking that over by default
+        // would be a behaviour change nobody asked for.
+        if self.mode == Mode::Normal && chord.code == KeyCode::Enter {
+            let any = !self.menu_actions().is_empty();
+            match self.highlight {
+                Highlight::Row if any => {
+                    if let Some(key) = self.selected_key(columns, rows) {
+                        return GridEvent::Act {
+                            keys: vec![key],
+                            column: None,
+                        };
+                    }
+                }
+                // A marked COLUMN acts on the column, not on a row — the
+                // operator marked the column for a reason.
+                Highlight::Col if any => {
+                    let cols = self.visible_columns(columns);
+                    if let Some(c) = cols.get(self.col) {
+                        return GridEvent::Act {
+                            keys: Vec::new(),
+                            column: Some(c.key.clone()),
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
         // Visual-mode-only keys: enter/leave and submit.
         match (self.mode, chord.code) {
             (Mode::Normal, KeyCode::Char('v')) => {
@@ -1322,9 +1384,18 @@ impl Grid {
             }
             (Mode::Visual, KeyCode::Enter) | (Mode::Visual, KeyCode::Char('y')) => {
                 let keys = self.selected_keys(columns, rows);
+                let menu = chord.code == KeyCode::Enter && !self.menu_actions().is_empty();
                 self.mode = Mode::Normal;
                 self.anchor = None;
-                return GridEvent::Submit(keys);
+                // `y` always yanks; `Enter` asks WHICH action when there are
+                // any. Splitting them keeps the yank an operator already has
+                // rather than replacing it with a menu they now have to
+                // dismiss.
+                return if menu {
+                    GridEvent::Act { keys, column: None }
+                } else {
+                    GridEvent::Submit(keys)
+                };
             }
             _ => {}
         }

@@ -371,6 +371,18 @@ pub enum Request {
         severity: String,
         message: String,
     },
+    /// `Enter` on a grid selection: offer these ACTIONS over these rows (or
+    /// this column) and emit the chosen one's event.
+    ///
+    /// The actions ride with the request rather than being looked up by the
+    /// host, because the merge of this pane's own with the file's defaults is
+    /// the grid's answer and re-deriving it in the app would be a second one.
+    Act {
+        source: String,
+        actions: Vec<crate::console::action::Action>,
+        keys: Vec<String>,
+        column: Option<String>,
+    },
 }
 
 /// The result of routing a key to the focused widget.
@@ -686,6 +698,12 @@ pub(crate) fn grid_key(
         GridEvent::Submit(keys) => KeyOutcome::Effect(vec![Request::Submit {
             source: source.to_string(),
             keys,
+        }]),
+        GridEvent::Act { keys, column } => KeyOutcome::Effect(vec![Request::Act {
+            source: source.to_string(),
+            actions: grid.menu_actions(),
+            keys,
+            column,
         }]),
         GridEvent::ConfigChanged(config) => {
             KeyOutcome::Effect(vec![Request::SetConfig { config }])
