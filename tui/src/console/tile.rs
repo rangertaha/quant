@@ -285,6 +285,19 @@ impl Tile {
         }
     }
 
+    /// The node at `path`, read-only — the mirror of [`at_path_mut`], which
+    /// stops short at a leaf the same way rather than indexing past it.
+    fn at_path(&self, path: &[usize]) -> Option<&Tile> {
+        let mut node = self;
+        for &i in path {
+            node = match node {
+                Tile::Split { children, .. } => children.get(i)?,
+                leaf => return Some(leaf),
+            };
+        }
+        Some(node)
+    }
+
     fn at_path_mut(&mut self, path: &[usize]) -> &mut Tile {
         let mut node = self;
         for &i in path {
@@ -534,6 +547,39 @@ impl Tile {
             return true;
         }
         false
+    }
+
+    /// The layout of the focused node's parent — the container a layout command
+    /// acts on.
+    pub fn parent_layout(&self) -> Option<SplitLayout> {
+        let path = self.focus_path();
+        let target = if path.is_empty() {
+            self
+        } else {
+            self.at_path(&path[..path.len() - 1])?
+        };
+        match target {
+            Tile::Split { layout, .. } => Some(*layout),
+            Tile::Leaf { .. } => None,
+        }
+    }
+
+    /// Toggle the focused node's parent between the two SPLIT orientations —
+    /// i3's `layout toggle split`.
+    ///
+    /// Rows becomes Cols and back. From a TABBED or STACKED parent it lands on
+    /// Cols, which is i3's behaviour and the useful one: the command's job is to
+    /// get you into a split, and a key that silently did nothing on a tabbed
+    /// container would read as broken. `Ctrl-w b` gets you back.
+    pub fn toggle_parent_split(&mut self) -> bool {
+        match self.parent_layout() {
+            Some(SplitLayout::Rows) => self.set_parent_layout(SplitLayout::Cols),
+            Some(SplitLayout::Cols) => self.set_parent_layout(SplitLayout::Rows),
+            Some(SplitLayout::Tabbed | SplitLayout::Stacked) => {
+                self.set_parent_layout(SplitLayout::Cols)
+            }
+            None => false,
+        }
     }
 
     /// Change the focused pane's parent split layout (Rows↔Cols↔Tabbed↔Stacked).
@@ -1087,6 +1133,42 @@ mod tests {
         assert!(t.equalize_focused());
         if let Tile::Split { weights, .. } = &t {
             assert_eq!(weights, &vec![500, 500]);
+        }
+    }
+
+    /// `Ctrl-w e` — i3's `layout toggle split`. The orientation swaps and swaps
+    /// back, and it is never a dead key: from a tabbed or stacked container it
+    /// lands in a split, which is what the command is for.
+    #[test]
+    fn toggling_the_split_swaps_orientation_and_always_lands_in_one() {
+        let mut t = split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]);
+        assert_eq!(t.parent_layout(), Some(SplitLayout::Cols));
+
+        assert!(t.toggle_parent_split());
+        assert_eq!(t.parent_layout(), Some(SplitLayout::Rows), "cols → rows");
+        assert!(t.toggle_parent_split());
+        assert_eq!(t.parent_layout(), Some(SplitLayout::Cols), "and back");
+
+        // Not a dead key on a tabbed or stacked container: the point of the
+        // command is to get INTO a split, and one that silently did nothing
+        // there would read as broken.
+        for from in [SplitLayout::Tabbed, SplitLayout::Stacked] {
+            let mut t = split(from, vec![Tile::leaf("a"), Tile::leaf("b")]);
+            assert!(t.toggle_parent_split(), "{from:?} toggles");
+            assert_eq!(t.parent_layout(), Some(SplitLayout::Cols), "from {from:?}");
+        }
+
+        // The children are untouched — this changes how they are ARRANGED, not
+        // what they are.
+        let mut t = split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b"), Tile::leaf("c")],
+        );
+        t.toggle_parent_split();
+        if let Tile::Split { children, .. } = &t {
+            assert_eq!(children.len(), 3);
+        } else {
+            panic!("still a split");
         }
     }
 

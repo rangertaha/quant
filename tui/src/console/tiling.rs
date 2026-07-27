@@ -3585,6 +3585,8 @@ impl App {
             "equalize" => drop(self.tree.equalize_focused()),
             "resize-grow" => drop(self.tree.resize_focused(Dir::Right, step)),
             "resize-shrink" => drop(self.tree.resize_focused(Dir::Right, -step)),
+            // i3's `layout toggle split`: swap the container's orientation.
+            "layout-toggle-split" => drop(self.tree.toggle_parent_split()),
             "layout-tabbed" => drop(self.tree.set_parent_layout(SplitLayout::Tabbed)),
             "layout-stacked" => drop(self.tree.set_parent_layout(SplitLayout::Stacked)),
             "tab-next" => self.cycle_root_tab(1),
@@ -7439,6 +7441,32 @@ mod tests {
         let f = frame(&mut app, 100, 12);
         assert!(!f.contains("connecting to"), "cleared: {f}");
         assert!(!app.animating(), "and stops asking for repaints");
+    }
+
+    /// `Ctrl-w e` reaches the toggle, end to end through the keymap.
+    #[test]
+    fn ctrl_w_e_toggles_the_split_orientation() {
+        let mut app = sample_app();
+        // A real split to act on.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('v'), false)); // split cols
+        app.handle_key(key(KeyCode::Enter, false)); // take the picker's choice
+        let before = app.tree.parent_layout();
+        assert!(before.is_some(), "there is a parent split now");
+
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('e'), false));
+        let after = app.tree.parent_layout();
+        assert_ne!(after, before, "ctrl-w e swapped the orientation");
+        assert!(
+            matches!(after, Some(SplitLayout::Rows) | Some(SplitLayout::Cols)),
+            "and landed in a split: {after:?}"
+        );
+
+        // And back.
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('e'), false));
+        assert_eq!(app.tree.parent_layout(), before);
     }
 
     /// `:events` opens the health board, and shows it filled rather than empty.
