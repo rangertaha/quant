@@ -32,8 +32,11 @@ pub struct Faults {
     pub error_rate: f64,
     /// Gap between frames on `/events`.
     pub stream_every: Duration,
-    /// Every Nth frame of `/events` is MALFORMED — truncated JSON, an unknown
-    /// event type, a missing field. 0 disables it.
+    /// Every Nth frame of `/events` is MALFORMED, in rotation: truncated JSON,
+    /// an empty event name, a `null` payload, and a frame with no `data:` line
+    /// — the four the stream parser has to survive (the CLI help lists the same
+    /// four; this used to name an unknown event type and a missing field, which
+    /// it has never sent). 0 disables it.
     ///
     /// A stream that is always well-formed only ever exercises the happy path,
     /// and the consumer bug worth catching is the one where a single bad frame
@@ -156,10 +159,24 @@ impl Server {
 
     /// `GET /events` — an SSE stream of the world as it moves.
     ///
-    /// Emits the same SHAPES the polled routes serve, so a consumer can be
-    /// written against either. Every `malformed_every`-th frame is deliberately
-    /// broken and every 13th carries an `error` event: a stream that is always
-    /// well-formed only ever tests the happy path.
+    /// ONE RECORD PER FRAME, with a stable shape and a unique `id`.
+    ///
+    /// It used to rotate three payloads — a bots list, an alerts list, an
+    /// account object — on the theory that a consumer could then be written
+    /// against either the stream or the polled routes. It cannot: an SSE
+    /// consumer fixes its columns from the first frame that carries records and
+    /// lays every later frame against them, so two frames in three rendered as
+    /// rows with every cell blank. Worse, each frame re-sent the WHOLE
+    /// collection onto an append-only stream, so the same five bot names piled
+    /// up under the same five row identities until the cursor could not be
+    /// moved off the oldest copy.
+    ///
+    /// A stream is a sequence of events, so that is what this sends. The polled
+    /// routes still serve the collections.
+    ///
+    /// Every `malformed_every`-th frame is deliberately broken and every 13th
+    /// carries an `error` event: a stream that is always well-formed only ever
+    /// tests the happy path.
     fn events_stream(self: &Arc<Self>) -> Response {
         let me = Arc::clone(self);
         let mut n: u64 = 0;
@@ -194,16 +211,68 @@ impl Server {
                 me.journal.log(Level::Error, "events", "error frame");
                 return Some(format!("event: error\ndata: {body}\n\n"));
             }
-            // Ordinary traffic: a bot tick, an account tick, an alert — the
-            // shapes the widgets already parse.
+            // Ordinary traffic: one event, one row. Same keys every time, and
+            // an `id` no other frame carries.
             let w = me.lock_world();
-            let body = match n % 3 {
-                0 => {
-                    serde_json::json!({ "seq": n, "kind": "account", "account": w.account_json() })
+            let (kind, subject, detail, value) = match n % 3 {
+                0 => (
+                    "account",
+                    "equity".to_string(),
+                    "mark to market".to_string(),
+                    w.account_json()
+                        .get("equity")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                ),
+                1 => {
+                    let bots = w.bots_json();
+                    let bots = bots.get("bots").and_then(|v| v.as_array());
+                    let b = bots.and_then(|bs| bs.get((n as usize / 3) % bs.len().max(1)));
+                    let name = b
+                        .and_then(|b| b.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("bot")
+                        .to_string();
+                    let state = b
+                        .and_then(|b| b.get("state"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let pos = b
+                        .and_then(|b| b.get("position"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    ("bot", name, state, pos)
                 }
-                1 => serde_json::json!({ "seq": n, "kind": "bots", "bots": w.bots_json() }),
-                _ => serde_json::json!({ "seq": n, "kind": "alerts", "alerts": w.alerts_json() }),
+                _ => {
+                    let alerts = w.alerts_json();
+                    let alerts = alerts.get("alerts").and_then(|v| v.as_array());
+                    let a = alerts.and_then(|as_| as_.get((n as usize / 3) % as_.len().max(1)));
+                    let sym = a
+                        .and_then(|a| a.get("symbol"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let op = a
+                        .and_then(|a| a.get("op"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let px = a
+                        .and_then(|a| a.get("price"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    ("alert", sym, op, px)
+                }
             };
+            let body = serde_json::json!({
+                "id": format!("ev-{n:06}"),
+                "seq": n,
+                "kind": kind,
+                "subject": subject,
+                "detail": detail,
+                "value": value,
+            });
             drop(w);
             Some(format!("event: tick\ndata: {body}\n\n"))
         }))

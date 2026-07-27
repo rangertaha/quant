@@ -133,6 +133,13 @@ fn run(cli: Cli) -> Result<(), String> {
     if cli.tick_ms == 0 {
         return Err("--tick-ms must be at least 1 (use --frozen to hold the world still)".into());
     }
+    // The same guard, for the same reason: a zero sleep between frames writes
+    // as fast as the socket drains, pinning a core on both ends and overflowing
+    // the consumer's bounded channel — a mock reporting climbing drops while
+    // "working".
+    if cli.stream_ms == 0 {
+        return Err("--stream-ms must be at least 1".into());
+    }
 
     let listener =
         TcpListener::bind(&cli.addr).map_err(|e| format!("cannot listen on {}: {e}", cli.addr))?;

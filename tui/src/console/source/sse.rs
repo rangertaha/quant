@@ -22,7 +22,10 @@ use crate::console::table::{rows_against, Table};
 /// A half-open socket — the peer gone, the FIN never delivered — reads as a
 /// connection that is simply quiet, and without this the driver would sit in
 /// `running` forever on a feed that ended hours ago. SSE servers send comment
-/// keep-alives precisely so this can be enforced; the mock's `/events` does.
+/// keep-alives precisely so this can be enforced. NOTE: `quantui-mock` sends
+/// none — its `/events` emits only data frames — so against the mock this
+/// timeout rests on the frame cadence alone, and `--stream-ms` above 90s trips
+/// it on a healthy connection.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Cap on one line's length, so a server that never sends a newline cannot make
@@ -117,17 +120,21 @@ impl DataSource for SseSource {
                 };
                 if self.columns.is_empty() {
                     let shaped = Table::from_json(&value);
-                    // Wait for a frame that actually HAS records. The shaper
-                    // never returns an empty column list — it synthesises one
-                    // so an empty payload still draws a header — so a
-                    // `!is_empty()` guard here was dead code, and the first
-                    // frame carrying an empty array (the mock's own `/events`
-                    // sends one at boot) locked this source onto a nameless
-                    // placeholder column. `self.columns` survives reconnects,
-                    // so every cell of every later row rendered blank forever
-                    // while the status board said `running` with rows climbing.
-                    // ...and only remember the shape once the consumer HAS it:
-                    // a declaration dropped for a full channel would otherwise
+                    // Two conditions, both learned the hard way.
+                    //
+                    // Wait for a frame that actually HAS records: the shaper
+                    // never returns an empty column list — it synthesises one so
+                    // an empty payload still draws a header — so a `!is_empty()`
+                    // guard on the COLUMNS was dead code, and a first frame
+                    // carrying an empty array (see
+                    // `an_empty_first_frame_does_not_poison_the_columns`) locked
+                    // this source onto a nameless placeholder. `self.columns`
+                    // survives reconnects, so every cell of every later row
+                    // rendered blank for the life of the process while the
+                    // status board read `running` with rows climbing.
+                    //
+                    // And only remember the shape once the consumer HAS it: a
+                    // declaration dropped for a full channel would otherwise
                     // never be resent, and every row after it would be laid
                     // against columns the consumer never received.
                     if !shaped.rows.is_empty() && sink.declare(shaped.columns.clone()) {

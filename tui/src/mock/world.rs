@@ -161,6 +161,9 @@ pub struct World {
     bots: Vec<Bot>,
     brokers: Vec<Broker>,
     runs: Vec<Run>,
+    /// How many runs have ever been created — the source of their ids. The
+    /// LIST is capped; the counter is not.
+    runs_created: u64,
     price_alerts: Vec<PriceAlert>,
     plugins: Vec<Plugin>,
     entities: Vec<Entity>,
@@ -218,6 +221,7 @@ impl World {
         let mut w = World {
             rng: Lcg::new(seed),
             tick: 0,
+            runs_created: 0,
             kill_switch,
             equity: 250_000.0,
             bots: vec![
@@ -775,7 +779,12 @@ impl World {
         const SYMBOLS: [&str; 6] = [
             "BTC-USD", "ETH-USD", "SOL-USD", "ADA-USD", "DOGE-USD", "LTC-USD",
         ];
-        let n = self.runs.len() + 1;
+        // Monotonic, not `runs.len() + 1`: the list is capped at 60, so once it
+        // filled, every run created afterwards was called `run-0061` — dozens
+        // of rows sharing one id, which is what the Runs widget keys its cursor
+        // and its row-addressed actions on.
+        self.runs_created += 1;
+        let n = self.runs_created;
         Run {
             id: format!("run-{n:04}"),
             kind: KINDS[self.rng.below(KINDS.len())],
@@ -1541,5 +1550,26 @@ mod tests {
                 e.id,
             );
         }
+    }
+
+    /// Run ids stay unique after the list hits its cap.
+    ///
+    /// Regression: the id came from `runs.len() + 1`, and the list is capped at
+    /// 60 — so every run created after that was `run-0061`. The Runs widget
+    /// keys its cursor and its row-addressed actions on that id, so dozens of
+    /// rows became indistinguishable.
+    #[test]
+    fn run_ids_stay_unique_past_the_list_cap() {
+        let mut w = World::new(7, false, false);
+        for _ in 0..120 {
+            let r = w.new_run();
+            w.runs.push(r);
+            if w.runs.len() > 60 {
+                w.runs.remove(0);
+            }
+        }
+        let ids: std::collections::BTreeSet<&str> =
+            w.runs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), w.runs.len(), "every run has its own id");
     }
 }

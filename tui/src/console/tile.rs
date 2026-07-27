@@ -704,10 +704,15 @@ fn equal_weights(n: usize) -> Vec<u16> {
     if n == 0 {
         return Vec::new();
     }
-    let n16 = n as u16;
-    let base = PPT / n16;
-    let rem = PPT - base * n16;
-    (0..n16).map(|i| base + u16::from(i < rem)).collect()
+    // In usize, not u16: a split with 65536 children made `n as u16` wrap to
+    // zero and this divided by it — a panic inside `load`, before the console
+    // could draw anything, on a file only hand-editing could produce but which
+    // nothing then set aside. Past PPT children the base is 0 and the first PPT
+    // of them carry the whole width; the sum still comes to PPT, which is all
+    // the layout requires.
+    let base = (usize::from(PPT) / n) as u16;
+    let rem = usize::from(PPT) - usize::from(base) * n;
+    (0..n).map(|i| base + u16::from(i < rem)).collect()
 }
 
 /// Keep proportions but rescale to sum exactly `PPT`; falls back to equal
@@ -736,6 +741,22 @@ fn renormalize(w: &[u16], n: usize) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A split with more children than `u16` can count does not panic.
+    ///
+    /// Regression: `n as u16` wrapped to zero at 65536 and the divide went with
+    /// it — a panic inside `load`, before the console could draw anything, on a
+    /// file nothing would then set aside. Only hand-editing or a generator
+    /// produces such a tree, but the failure was total.
+    #[test]
+    fn weights_survive_a_child_count_past_u16() {
+        for n in [1usize, 3, 1000, 1001, 65535, 65536, 70000] {
+            let w = equal_weights(n);
+            assert_eq!(w.len(), n, "one weight per child at n={n}");
+            let sum: u32 = w.iter().map(|x| u32::from(*x)).sum();
+            assert_eq!(sum, u32::from(PPT), "they still sum to PPT at n={n}");
+        }
+    }
     use super::*;
 
     fn split(layout: SplitLayout, children: Vec<Tile>) -> Tile {
