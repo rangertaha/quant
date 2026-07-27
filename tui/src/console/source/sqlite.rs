@@ -52,7 +52,6 @@ impl DataSource for SqliteSource {
             return Err(SourceError::config("no query configured"));
         }
 
-        let mut declared: Option<Vec<Column>> = None;
         loop {
             if cancel.is_cancelled() {
                 return Ok(());
@@ -65,11 +64,13 @@ impl DataSource for SqliteSource {
                 .await
                 .map_err(|e| SourceError::transient(format!("query task failed: {e}")))??;
 
-            if declared.as_ref() != Some(&table.columns) {
-                sink.columns(table.columns.clone());
-                declared = Some(table.columns);
+            // Rows only once the consumer has the shape to lay them against:
+            // a declaration dropped for a full channel is retried next poll,
+            // and sending rows regardless would have them truncated to the
+            // columns it still had.
+            if sink.declare(table.columns) {
+                sink.send(Batch::Replace(table.rows));
             }
-            sink.send(Batch::Replace(table.rows));
 
             if !cancel.sleep(self.cfg.every).await {
                 return Ok(());
@@ -269,6 +270,30 @@ mod tests {
         assert_eq!(t.rows[0].cells[1].text, "<3 bytes>");
         // The row had no usable identity, so it fell back to its position.
         assert_eq!(t.rows[0].key, "#0");
+    }
+
+    /// A first column that repeats does not hand two rows one identity.
+    ///
+    /// `SELECT symbol, ...` over a book or a trade log repeats by nature. The
+    /// grid keys the cursor, the visual anchor and alert dedup on the row key,
+    /// so two rows called `BTC-USD` meant: an alert on the second never fired
+    /// (the first had already armed that `rule|row`), and the cursor jumped to
+    /// the first on every poll.
+    #[test]
+    fn a_repeated_first_column_still_gives_each_row_its_own_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = db(
+            dir.path(),
+            "CREATE TABLE trades (symbol TEXT, px REAL);
+             INSERT INTO trades VALUES ('BTC-USD', 1.0), ('BTC-USD', 2.0);",
+        );
+        let t = query(&path, "SELECT symbol, px FROM trades").expect("read");
+        assert!(!t.has_duplicate_keys(), "keys: {:?}", keys(&t));
+        assert_eq!(keys(&t), ["BTC-USD", "BTC-USD#1"]);
+    }
+
+    fn keys(t: &crate::console::table::Table) -> Vec<String> {
+        t.rows.iter().map(|r| r.key.clone()).collect()
     }
 
     #[test]

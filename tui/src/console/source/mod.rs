@@ -212,6 +212,10 @@ pub struct Sink {
     /// Batches accepted since the attempt began — the evidence that a
     /// connection actually WORKED before it broke.
     delivered: Arc<AtomicU64>,
+    /// The columns the consumer has, as far as this sink knows: what makes
+    /// [`declare`](Sink::declare) idempotent, and what a dropped declaration
+    /// deliberately leaves unset so the next call retries.
+    declared: Arc<std::sync::Mutex<Option<Vec<Column>>>>,
 }
 
 impl Sink {
@@ -220,13 +224,40 @@ impl Sink {
             tx,
             dropped,
             delivered: Arc::new(AtomicU64::new(0)),
+            declared: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
-    /// Declare the columns. Call before the first batch; a driver whose shape
-    /// depends on the data (a SQL query) calls it once it knows.
-    pub fn columns(&self, columns: Vec<Column>) {
-        self.offer(Event::Columns(columns));
+    /// Declare the columns, unless the consumer already has exactly these.
+    ///
+    /// Call before the first batch; a driver whose shape depends on the data (a
+    /// SQL query) calls it once it knows, and again whenever the shape changes.
+    /// Re-declaring the SAME columns is suppressed here rather than by each
+    /// driver, because resending them every poll would reset the operator's
+    /// column widths and hidden set on every tick.
+    ///
+    /// Returns whether the consumer now HAS them — true when the declaration
+    /// landed or was already in force, false when the channel was full. Every
+    /// driver used to keep its own `declared` copy and update it whether or not
+    /// the offer got through: one dropped declaration during a lag burst and
+    /// the shape was never sent again, after which `Table::new` truncated every
+    /// row to the columns the consumer still had. For SSE, which declares once
+    /// on connect, that meant every cell of every row blank for the life of the
+    /// process.
+    pub fn declare(&self, columns: Vec<Column>) -> bool {
+        let mut last = self
+            .declared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.as_ref() == Some(&columns) {
+            return true;
+        }
+        if self.offer(Event::Columns(columns.clone())) {
+            *last = Some(columns);
+            true
+        } else {
+            false
+        }
     }
 
     /// Deliver rows. Returns whether they were accepted — a driver that cares
@@ -456,6 +487,36 @@ mod tests {
         // loss must be counted rather than swallowed.
         assert!(!sink.send(Batch::Replace(vec![])));
         assert_eq!(sink.dropped(), 1);
+    }
+
+    /// A dropped column declaration is offered again; an accepted one is not.
+    ///
+    /// Regression: each driver kept its own "already declared" flag and set it
+    /// whether or not the offer landed. One full channel during a lag burst and
+    /// the shape was never sent again — after which every row was truncated to
+    /// the columns the consumer still had, silently and for good.
+    #[tokio::test]
+    async fn a_dropped_column_declaration_is_retried() {
+        let cols = vec![crate::console::table::column(
+            "px",
+            crate::console::widget::Align::Left,
+        )];
+        let (tx, mut rx) = mpsc::channel(1);
+        let sink = Sink::new(tx, Arc::new(AtomicU64::new(0)));
+        assert!(sink.send(Batch::Replace(vec![])), "fills the channel");
+        assert!(
+            !sink.declare(cols.clone()),
+            "the consumer does NOT have them"
+        );
+
+        rx.recv().await;
+        assert!(sink.declare(cols.clone()), "retried once there is room");
+        assert!(matches!(rx.try_recv(), Ok(Event::Columns(_))));
+
+        // The same shape again is suppressed — resending would reset the
+        // operator's column widths and hidden set every poll.
+        assert!(sink.declare(cols), "already in force");
+        assert!(rx.try_recv().is_err(), "nothing was resent");
     }
 
     #[test]

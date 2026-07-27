@@ -12,7 +12,6 @@
 use std::time::Duration;
 
 use super::{Batch, Cancel, Config, DataSource, Sink, SourceError, SourceInfo};
-use crate::console::grid::Column;
 use crate::console::table::Table;
 
 /// How long a single request may take before it is treated as a failure. Must
@@ -53,24 +52,20 @@ impl DataSource for HttpSource {
             .build()
             .map_err(SourceError::transient)?;
 
-        // Columns are sent once, from the first payload that has any. Resending
-        // them every poll would reset the operator's column widths and hidden
-        // set on every tick.
-        let mut declared: Option<Vec<Column>> = None;
-
         loop {
             if cancel.is_cancelled() {
                 return Ok(());
             }
             let value = fetch(&client, &url, &token).await?;
             let Table { columns, rows } = Table::from_json(&value);
-            if declared.as_ref() != Some(&columns) {
-                sink.columns(columns.clone());
-                declared = Some(columns);
-            }
             // A poll result IS the table — replace, so a row deleted upstream
-            // does not live on screen forever.
-            sink.send(Batch::Replace(rows));
+            // does not live on screen forever. Rows only once the consumer has
+            // the shape: a declaration dropped for a full channel is retried
+            // next poll, and rows sent meanwhile would be truncated to the
+            // columns it still had.
+            if sink.declare(columns) {
+                sink.send(Batch::Replace(rows));
+            }
 
             if !cancel.sleep(self.cfg.every).await {
                 return Ok(());

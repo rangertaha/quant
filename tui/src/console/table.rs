@@ -33,11 +33,17 @@ pub use json::rows_against;
 
 /// Columns and the rows that fill them.
 ///
-/// The invariant, enforced by the constructors and by
-/// [`normalize`](Table::normalize): **every row has exactly one cell per
-/// column**. A short row draws a ragged table; a long one silently hides data
-/// past the last header. Neither is worth catching at the render layer, where
-/// the producer that caused it is no longer in scope.
+/// Two invariants, enforced by the constructors and by
+/// [`normalize`](Table::normalize):
+///
+/// 1. **Every row has exactly one cell per column.** A short row draws a ragged
+///    table; a long one silently hides data past the last header. Neither is
+///    worth catching at the render layer, where the producer that caused it is
+///    no longer in scope.
+/// 2. **Every row key is unique.** The key is the row's identity — what the
+///    cursor, the visual anchor and alert dedup are all held by — so a repeat
+///    is two rows the grid cannot tell apart, so a repeat is suffixed with the
+///    row's position.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Table {
     pub columns: Vec<Column>,
@@ -110,7 +116,7 @@ impl Table {
         }
     }
 
-    /// Give every row exactly one cell per column.
+    /// Give every row exactly one cell per column, and its own identity.
     ///
     /// Public because a widget that builds rows incrementally can call it once
     /// at the end rather than counting cells as it goes.
@@ -122,14 +128,42 @@ impl Table {
                 row.cells.push(GridCell::text(""));
             }
         }
+        self.dedupe_keys();
     }
 
-    /// Whether any two rows share an identity.
+    /// Suffix a repeated row key with its position, so no two rows share one
+    /// identity.
     ///
-    /// Not fixed automatically: a duplicate key means the *producer* has no
-    /// real identity for its rows and should say so (by falling back to an
-    /// index), rather than having one silently invented underneath it. Used by
-    /// tests and by the `sources` widget's diagnostics.
+    /// This used to be refused on principle — a duplicate key meant the
+    /// producer had no real identity and "should say so" — but nothing ever
+    /// listened: [`has_duplicate_keys`](Self::has_duplicate_keys) had no caller
+    /// outside the tests, so "reported" meant reported to nobody while the grid
+    /// quietly misbehaved. Identity is what the cursor, the visual anchor and
+    /// alert dedup are keyed on, and `SELECT symbol, ...` over a trade log
+    /// repeats by nature: the second `BTC-USD` row could never raise an alert
+    /// (the first had already armed that `rule|row`) and the cursor jumped back
+    /// to the first on every poll.
+    ///
+    /// Per row rather than dropping the whole table to positional keys: the
+    /// rows that DO have an identity keep it, which is what holds a cursor
+    /// still while a source streams.
+    fn dedupe_keys(&mut self) {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (i, row) in self.rows.iter_mut().enumerate() {
+            if seen.insert(row.key.clone()) {
+                continue;
+            }
+            row.key = format!("{}#{i}", row.key);
+            // The disambiguated key can itself collide with a literal one.
+            while !seen.insert(row.key.clone()) {
+                row.key.push('#');
+            }
+        }
+    }
+
+    /// Whether any two rows share an identity — the invariant
+    /// [`normalize`](Self::normalize) enforces, asserted by tests and available
+    /// to a widget that builds rows without going through a `Table`.
     pub fn has_duplicate_keys(&self) -> bool {
         let mut seen = std::collections::BTreeSet::new();
         self.rows.iter().any(|r| !seen.insert(r.key.as_str()))
@@ -226,13 +260,25 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_identities_are_reported_not_repaired() {
+    fn duplicate_identities_are_disambiguated_by_position() {
         let table = Table::of(&["x"], vec![row("same", &["1"]), row("same", &["2"])]);
-        assert!(
-            table.has_duplicate_keys(),
-            "the producer has no real identity and should be told, not patched"
-        );
+        assert!(!table.has_duplicate_keys());
+        assert_eq!(table.rows[0].key, "same", "the first keeps its identity");
+        assert_eq!(table.rows[1].key, "same#1");
+        // The one that already had an identity of its own is untouched.
         assert!(!t().has_duplicate_keys());
+    }
+
+    /// The suffix does not collide with a row that literally carries it.
+    #[test]
+    fn a_disambiguated_key_that_already_exists_is_pushed_further() {
+        let table = Table::of(
+            &["x"],
+            vec![row("a", &["1"]), row("a", &["2"]), row("a#1", &["3"])],
+        );
+        assert!(!table.has_duplicate_keys(), "{:?}", table.rows);
+        assert_eq!(table.rows[1].key, "a#1");
+        assert_eq!(table.rows[2].key, "a#1#2", "the literal one moved aside");
     }
 
     #[test]

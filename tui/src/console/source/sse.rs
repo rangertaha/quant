@@ -120,9 +120,12 @@ impl DataSource for SseSource {
                     // placeholder column. `self.columns` survives reconnects,
                     // so every cell of every later row rendered blank forever
                     // while the status board said `running` with rows climbing.
-                    if !shaped.rows.is_empty() {
-                        self.columns = shaped.columns.clone();
-                        sink.columns(shaped.columns);
+                    // ...and only remember the shape once the consumer HAS it:
+                    // a declaration dropped for a full channel would otherwise
+                    // never be resent, and every row after it would be laid
+                    // against columns the consumer never received.
+                    if !shaped.rows.is_empty() && sink.declare(shaped.columns.clone()) {
+                        self.columns = shaped.columns;
                     }
                 }
                 if self.columns.is_empty() {
