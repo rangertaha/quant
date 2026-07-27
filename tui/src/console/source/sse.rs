@@ -111,10 +111,23 @@ impl DataSource for SseSource {
                 };
                 if self.columns.is_empty() {
                     let shaped = Table::from_json(&value);
-                    if !shaped.columns.is_empty() {
+                    // Wait for a frame that actually HAS records. The shaper
+                    // never returns an empty column list — it synthesises one
+                    // so an empty payload still draws a header — so a
+                    // `!is_empty()` guard here was dead code, and the first
+                    // frame carrying an empty array (the mock's own `/events`
+                    // sends one at boot) locked this source onto a nameless
+                    // placeholder column. `self.columns` survives reconnects,
+                    // so every cell of every later row rendered blank forever
+                    // while the status board said `running` with rows climbing.
+                    if !shaped.rows.is_empty() {
                         self.columns = shaped.columns.clone();
                         sink.columns(shaped.columns);
                     }
+                }
+                if self.columns.is_empty() {
+                    // Nothing to lay the frame against yet.
+                    continue;
                 }
                 let rows = rows_against(&value, &self.columns, self.seen);
                 self.seen += rows.len();
@@ -380,6 +393,63 @@ mod tests {
         };
         // Not malformed: a scalar shapes into a one-cell row.
         assert_eq!(f.json(), Some(serde_json::json!(42)));
+    }
+
+    /// An empty first frame must not fix the header.
+    ///
+    /// The shaper synthesises a placeholder column for an empty payload so a
+    /// table always has a header. Adopting THAT as the stream's shape — which
+    /// the old guard could not prevent, because the column list is never empty
+    /// — left every later cell blank forever, across reconnects, while the
+    /// status board reported `running` with rows climbing.
+    #[tokio::test]
+    async fn an_empty_first_frame_does_not_poison_the_columns() {
+        use crate::console::source::{State, Supervisor};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut r = BufReader::new(sock.try_clone().expect("clone"));
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                  data: {\"seq\":1,\"alerts\":[]}\n\n\
+                  data: {\"alerts\":[{\"id\":\"a\",\"px\":7}]}\n\n",
+            );
+            let _ = sock.flush();
+            std::thread::sleep(Duration::from_secs(2));
+        });
+
+        let mut cfg = Config::new("ev", "sse");
+        cfg.dsn = format!("http://{addr}");
+        let mut sup = Supervisor::new();
+        sup.start(cfg);
+        for _ in 0..300 {
+            sup.drain();
+            if sup.get("ev").is_some_and(|s| !s.rows().is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let svc = sup.get("ev").expect("svc");
+        assert_eq!(*svc.state(), State::Running);
+        assert_eq!(
+            svc.columns().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            ["id", "px"],
+            "the header came from the first frame WITH records"
+        );
+        assert_eq!(svc.rows()[0].cells[0].text, "a", "and the cells are filled");
     }
 
     #[tokio::test]

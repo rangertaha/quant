@@ -67,14 +67,37 @@ fn records(v: &Value) -> Vec<Value> {
     match v {
         Value::Array(items) => items.clone(),
         Value::Object(map) => {
-            // The envelope case: one field holding the array. Chosen by the
-            // LOWEST KEY, computed here rather than taken from the map's
-            // iteration order — see the module note on `preserve_order`.
+            // The envelope case: one field holding the array.
+            //
+            // Preferring an array OF OBJECTS is what the rule always said and
+            // the code did not do. Taking the lowest-keyed array of any element
+            // type breaks the column-vector shape that ClickHouse, Presto and
+            // the InfluxDB family all return —
+            // `{"columns": ["ts","price"], "rows": [{...}]}` — because
+            // `columns` sorts first and holds strings: its elements became the
+            // table and every actual row was discarded, with no error and a
+            // `running` state. A sidecar `{"errors": [], "data": [...]}` fails
+            // the same way.
+            //
+            // Lowest key still decides BETWEEN arrays of objects, so the choice
+            // stays deterministic (see the module note on `preserve_order`).
+            let objects = |v: &&Value| {
+                matches!(v, Value::Array(items)
+                    if items.iter().any(|i| matches!(i, Value::Object(_))))
+            };
             let chosen = map
                 .iter()
-                .filter(|(_, v)| matches!(v, Value::Array(_)))
+                .filter(|(_, v)| objects(v))
                 .min_by(|(a, _), (b, _)| a.cmp(b))
-                .map(|(_, v)| v);
+                .map(|(_, v)| v)
+                // Nothing holds records: fall back to any array, so a payload
+                // of bare scalars still shows something.
+                .or_else(|| {
+                    map.iter()
+                        .filter(|(_, v)| matches!(v, Value::Array(_)))
+                        .min_by(|(a, _), (b, _)| a.cmp(b))
+                        .map(|(_, v)| v)
+                });
             match chosen {
                 Some(Value::Array(items)) => items.clone(),
                 // No array field: the object itself is one record.
@@ -380,6 +403,32 @@ mod tests {
             "c has nowhere to go, and a is blank"
         );
         assert_eq!(rows[0].key, "#3", "the offset keeps stream keys unique");
+    }
+
+    /// A sidecar array must not beat the records. This is the shape ClickHouse
+    /// / Presto / InfluxDB return, and `columns` sorts before `rows`.
+    #[test]
+    fn a_column_vector_envelope_shows_its_rows_not_its_column_names() {
+        let v = json!({
+            "columns": ["ts", "price"],
+            "rows": [{"ts": 1, "price": 61234.5}, {"ts": 2, "price": 61240.0}],
+        });
+        let Table { columns: cols, rows } = table(&v);
+        assert_eq!(titles(&cols), ["price", "ts"], "the records won: {cols:?}");
+        assert_eq!(rows.len(), 2, "every data row was being discarded");
+        assert_eq!(texts(&rows[0]), ["61234.5", "1"]);
+
+        // The same for an empty sidecar that sorts first.
+        let v = json!({"errors": [], "data": [{"id": "a"}]});
+        assert_eq!(table(&v).rows.len(), 1);
+    }
+
+    /// With no array of records anywhere, a scalar array is still better than
+    /// nothing.
+    #[test]
+    fn a_scalar_array_is_still_used_when_there_are_no_records() {
+        let Table { rows, .. } = table(&json!({"values": [1, 2, 3]}));
+        assert_eq!(rows.len(), 3);
     }
 
     #[test]

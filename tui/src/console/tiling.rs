@@ -3948,6 +3948,17 @@ fn event_loop(
         // and stops there — it must not clear a "reconnecting…" banner.
         if app.sync_sources() {
             app.dirty = true;
+            // Alert rules live on the widget and are evaluated by `poll`. Rows
+            // arriving from a SOURCE have to drive that too, or a grid fed by a
+            // driver — the one ingress that needs no server at all — could
+            // never fire an alert in production while a test calling
+            // `poll_widgets` directly said it could. Exactly the bug the
+            // comment below records for tick widgets, repeated for the third
+            // ingress.
+            let reqs = app.poll_widgets();
+            for r in reqs {
+                app.dispatch_request(r);
+            }
         }
         // Fold any completed fetches — a success proves reachability and
         // re-renders.
