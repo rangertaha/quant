@@ -2701,6 +2701,60 @@ mod tests {
         assert!(bar.contains(&"d"), "the cursor bar is on the newest row: {bar:?}");
     }
 
+    /// Visual mode on a STREAMING grid: what is drawn and what is yanked are
+    /// the same rows, whichever way the anchor resolves.
+    ///
+    /// The two halves resolve independently — `render` goes through
+    /// `selection_range(&vis)` and `selected_keys` calls it too — so this pins
+    /// that they agree while rows PREPEND underneath them, which is when they
+    /// would come apart.
+    #[test]
+    fn a_visual_selection_on_a_streaming_grid_yanks_what_it_highlights() {
+        let c = cols(&["asset"]);
+        let before = rows(&[("r3", &["c"]), ("r2", &["b"]), ("r1", &["a"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.follow_stream();
+        g.set_area(20, 10);
+
+        // Anchor OFF the live edge — move down first, so the anchor is an
+        // identity rather than "row 0 means follow the newest".
+        g.handle_key(chord('j'), &c, &before); // on r2
+        g.handle_key(chord('v'), &c, &before); // anchor r2
+        g.handle_key(chord('j'), &c, &before); // extend to r1
+        assert_eq!(g.selected_keys(&c, &before), vec!["r2", "r1"]);
+
+        // Two rows arrive at the top. The selection is anchored by identity, so
+        // it still names the same two rows and has not grown.
+        let after = rows(&[
+            ("r5", &["e"]),
+            ("r4", &["d"]),
+            ("r3", &["c"]),
+            ("r2", &["b"]),
+            ("r1", &["a"]),
+        ]);
+        assert_eq!(
+            g.selected_keys(&c, &after),
+            vec!["r2", "r1"],
+            "the selection held its rows while the stream grew above it"
+        );
+
+        // And the DRAWN band is those same rows — the two resolve separately,
+        // so a drift would hand the host rows the operator never saw selected.
+        // The cursor row inside the band wears `Focus` and the rest `Selected`,
+        // so "highlighted" is either.
+        let drawn: Vec<String> = g
+            .render(&c, &after)
+            .iter()
+            .filter(|r| {
+                r.cells
+                    .iter()
+                    .any(|cell| matches!(cell.tone, Tone::Selected | Tone::Focus))
+            })
+            .map(|r| r.cells[0].text.clone())
+            .collect();
+        assert_eq!(drawn, vec!["b".to_string(), "a".to_string()], "same rows");
+    }
+
     /// `h`/`l` moved a column cursor that nothing ever drew — it was read only
     /// to decide the horizontal scroll window, so on a table whose columns all
     /// fit, pressing `l` changed nothing visible and columns read as

@@ -686,6 +686,17 @@ impl Tile {
         let new_id = new.id();
         let path = self.focus_path();
         if path.is_empty() {
+            // A LEAF root becomes a split holding both. The tiling tree's root
+            // is always a split, but a FLOAT's root is the pane it was made
+            // from — and a float that could never hold a second pane was a
+            // window manager missing half its job. Silently doing nothing was
+            // the previous answer.
+            if self.is_leaf_root() {
+                self.split_root_with(SplitLayout::Cols, new);
+                self.normalize();
+                self.refocus_to_id(new_id);
+                return;
+            }
             if let Tile::Split {
                 children,
                 weights,
@@ -721,6 +732,17 @@ impl Tile {
     pub fn wrap_split(&mut self, layout: SplitLayout, spec: WidgetSpec) {
         let path = self.focus_path();
         if path.is_empty() {
+            // Same as `add_widget` at a leaf root, but honouring the layout the
+            // operator asked for — splitting a one-pane float rows-wise should
+            // give rows.
+            if self.is_leaf_root() {
+                let new = leaf_of(spec);
+                let new_id = new.id();
+                self.split_root_with(layout, new);
+                self.normalize();
+                self.refocus_to_id(new_id);
+                return;
+            }
             self.add_widget(spec);
             return;
         }
@@ -743,6 +765,21 @@ impl Tile {
         }
         self.normalize();
         self.refocus_to_id(new_id);
+    }
+
+    /// Is this whole layer a single pane? True only for a float made from one
+    /// pane — the tiling tree's root is always a split.
+    fn is_leaf_root(&self) -> bool {
+        matches!(self, Tile::Leaf { .. })
+    }
+
+    /// Replace a leaf root with a split holding it and `new`.
+    fn split_root_with(&mut self, layout: SplitLayout, new: Tile) {
+        let taken = std::mem::replace(self, Tile::leaf("__tmp"));
+        *self = Tile::split(layout, vec![taken, new]);
+        if let Tile::Split { focused, .. } = self {
+            *focused = 1;
+        }
     }
 
     /// Close the focused leaf; normalize collapses the hole and focus lands on

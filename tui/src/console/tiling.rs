@@ -4706,10 +4706,17 @@ impl App {
                 let place = picker.place;
                 self.picker = None;
                 let spec = spec_from_pick(&kind);
+                // Into the layer that has FOCUS. These were the last three
+                // window verbs still addressing `self.tree` directly: adding a
+                // pane while working in a float put it behind the float, in the
+                // tiling layer, where the operator was not looking — and a
+                // float holding one pane can hold two, which is what makes it
+                // worth splitting.
+                let layer = self.focused_layer_mut();
                 match place {
-                    Place::Add => self.tree.add_widget(spec),
-                    Place::SplitRows => self.tree.wrap_split(SplitLayout::Rows, spec),
-                    Place::SplitCols => self.tree.wrap_split(SplitLayout::Cols, spec),
+                    Place::Add => layer.add_widget(spec),
+                    Place::SplitRows => layer.wrap_split(SplitLayout::Rows, spec),
+                    Place::SplitCols => layer.wrap_split(SplitLayout::Cols, spec),
                 }
             }
             // The shared line editor, so this search box answers `Ctrl-W` and
@@ -11124,6 +11131,42 @@ mod tests {
             app.float_focus,
             Some(0),
             "and the survivor has focus, not the tiling layer"
+        );
+    }
+
+    /// Adding or splitting while a FLOAT has focus builds inside the float.
+    ///
+    /// These were the last three window verbs addressing the tiling tree
+    /// directly: the new pane appeared behind the float, in a layer the
+    /// operator was not looking at, and a float could never hold more than the
+    /// one pane it was made from.
+    #[test]
+    fn adding_a_pane_while_a_float_has_focus_builds_inside_the_float() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 24);
+        app.handle_key(alt(KeyCode::Char('f')));
+        assert_eq!(app.float_focus, Some(0), "{}", app.status.0);
+        let mut tiled_before = Vec::new();
+        app.tree.leaf_ids(&mut tiled_before);
+        assert_eq!(app.floats[0].tile.pane_count(), 1, "one pane in the float");
+
+        // Split the float: pick the first catalog entry off the picker.
+        app.handle_key(alt(KeyCode::Char('s')));
+        assert!(app.picker.is_some(), "the picker opened");
+        app.handle_key(key(KeyCode::Enter, false));
+
+        assert_eq!(
+            app.floats[0].tile.pane_count(),
+            2,
+            "the pane landed in the float: {}",
+            app.status.0
+        );
+        let mut tiled_after = Vec::new();
+        app.tree.leaf_ids(&mut tiled_after);
+        assert_eq!(
+            tiled_after, tiled_before,
+            "and not behind it, in the layer nobody was looking at"
         );
     }
 
