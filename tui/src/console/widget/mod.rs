@@ -410,12 +410,12 @@ pub trait Widget {
     /// a widget with CRUD keys of its own overrides and calls the grid after
     /// asking [`Grid::owns_keys`](super::grid::Grid::owns_keys).
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        let Some((c, r)) = self.grid_data(snap) else {
+        let Some(t) = self.grid_table(snap) else {
             return KeyOutcome::Ignored;
         };
         let source = self.grid_source();
         match self.grid_mut() {
-            Some(g) => grid_key(g, key, &c, &r, &source),
+            Some(g) => grid_key(g, key, &t.columns, &t.rows, &source),
             None => KeyOutcome::Ignored,
         }
     }
@@ -460,12 +460,12 @@ pub trait Widget {
     ///
     /// Default: evaluate the grid's alert rules and drain its config notices.
     fn poll(&mut self, snap: &Snapshot) -> Vec<Request> {
-        let Some((c, r)) = self.grid_data(snap) else {
+        let Some(t) = self.grid_table(snap) else {
             return Vec::new();
         };
         let source = self.grid_source();
         match self.grid_mut() {
-            Some(g) => grid_poll(g, &c, &r, &source),
+            Some(g) => grid_poll(g, &t.columns, &t.rows, &source),
             None => Vec::new(),
         }
     }
@@ -497,6 +497,25 @@ pub trait Widget {
     /// eaten by the app's key leaders, a config editor that never drew.
     fn grid_data(&self, _snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
         None
+    }
+    /// This widget's rows as a [`Table`](super::table::Table) — what every
+    /// consumer of `grid_data` should use.
+    ///
+    /// `Table` exists to hold two invariants its own doc says "the constructors
+    /// enforce": every row has one cell per column, and every row key is unique.
+    /// `grid_data` returns the raw pair those constructors were built to
+    /// abolish, and fifteen widgets build it by hand — so the cursor, the alert
+    /// dedup, clicks and `Request::Delete` were all reading rows that had never
+    /// been through `normalize`/`dedupe_keys`. A record with no `id` keyed every
+    /// such row the same, and two of them were one row as far as the grid could
+    /// tell.
+    ///
+    /// Defaulted here rather than pushed onto each widget, so no implementor has
+    /// to remember: a kind that keeps returning the raw pair still gets the
+    /// invariants, because they are applied on the way OUT. New consumers use
+    /// this and not `grid_data`.
+    fn grid_table(&self, snap: &Snapshot) -> Option<super::table::Table> {
+        self.grid_data(snap).map(super::table::Table::from)
     }
     /// What this widget's alerts are attributed to (its name in a notice).
     fn grid_source(&self) -> String {
@@ -531,12 +550,12 @@ pub trait Widget {
     /// A left-click inside the widget's content, at content-relative `(dx, dy)`.
     /// Default: a grid moves its cursor to the clicked row.
     fn on_click(&mut self, _dx: u16, dy: u16, snap: &Snapshot) -> KeyOutcome {
-        let Some((c, r)) = self.grid_data(snap) else {
+        let Some(t) = self.grid_table(snap) else {
             return KeyOutcome::Ignored;
         };
         match self.grid_mut() {
             Some(g) => {
-                if g.click_row(dy, &c, &r) {
+                if g.click_row(dy, &t.columns, &t.rows) {
                     KeyOutcome::Consumed
                 } else {
                     KeyOutcome::Ignored
@@ -548,12 +567,12 @@ pub trait Widget {
     /// A mouse wheel notch over the widget (`up` = towards the top). Default:
     /// a grid scrolls its cursor.
     fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
-        let Some((c, r)) = self.grid_data(snap) else {
+        let Some(t) = self.grid_table(snap) else {
             return KeyOutcome::Ignored;
         };
         match self.grid_mut() {
             Some(g) => {
-                if g.scroll(up, &c, &r) {
+                if g.scroll(up, &t.columns, &t.rows) {
                     KeyOutcome::Consumed
                 } else {
                     KeyOutcome::Ignored
@@ -995,6 +1014,44 @@ mod tests {
     /// widget the operator was told to configure unconfigurable. The contract
     /// is now inherited from `grid()`/`grid_data()`, and this asserts that no
     /// kind opts out of a piece of it by accident.
+    /// A snapshot built to break row identity on every route a widget reads:
+    /// records and rows with the id/name field ABSENT, and a repeated one.
+    ///
+    /// This is what a real server sends when a field is missing, and it is the
+    /// shape that produced duplicate keys — `unwrap_or("")` / `unwrap_or("?")`
+    /// collapses every such row onto one key.
+    fn hostile_snapshot() -> Snapshot {
+        let dup = |k: &str| {
+            json!([
+                { k: "same" },
+                { k: "same" },
+                {},
+                {},
+            ])
+        };
+        let mut snap = Snapshot::default();
+        for (route, key) in [
+            ("/bots", "name"),
+            ("/brokers", "name"),
+            ("/runs", "id"),
+            ("/alerts", "id"),
+            ("/entity/of/trader", "id"),
+            ("/plugins", "name"),
+        ] {
+            // Both the bare-array and the wrapped shapes, since widgets differ.
+            snap.insert(route, dup(key));
+        }
+        snap.insert("/bots", json!({"bots": dup("name")}));
+        snap.insert("/brokers", json!({"brokers": dup("name")}));
+        snap.insert("/runs", json!({"runs": dup("id")}));
+        snap.insert("/alerts", json!({"alerts": dup("id")}));
+        snap.insert("/entity/of/trader", json!({"entities": dup("id")}));
+        snap.insert("/plugins", json!({"plugins": dup("name")}));
+        snap.insert("/console/health", json!({"health": dup("component")}));
+        snap.insert("/console/alerts", json!({"alerts": dup("id")}));
+        snap
+    }
+
     #[test]
     fn every_grid_backed_widget_inherits_the_whole_grid_contract() {
         let cfg: BTreeMap<String, Value> = [("type".to_string(), json!("trader"))]
@@ -1035,6 +1092,34 @@ mod tests {
                 w.mode().is_some(),
                 "{kind}: the search mode shows in the title"
             );
+            // And its rows hold `Table`'s invariants — one cell per column, and
+            // KEYS THAT ARE UNIQUE. Fed a payload built to break both: records
+            // with no `id` and a repeated name, which is what a real server
+            // sends when a field is absent.
+            //
+            // The invariants are applied on the way out by `grid_table`, so a
+            // widget that keeps building the raw pair by hand still passes —
+            // which is the point. What this catches is a future consumer reading
+            // `grid_data` directly, or a `Table` constructor that stops
+            // enforcing.
+            let hostile = hostile_snapshot();
+            if let Some(t) = w.grid_table(&hostile) {
+                assert!(
+                    !t.has_duplicate_keys(),
+                    "{kind}: two rows share a key, so the cursor, the alert dedup \
+                     and a delete cannot tell them apart"
+                );
+                for (i, r) in t.rows.iter().enumerate() {
+                    assert_eq!(
+                        r.cells.len(),
+                        t.columns.len(),
+                        "{kind}: row {i} has {} cells for {} columns — a short row \
+                         silently never matches a rule on a later column",
+                        r.cells.len(),
+                        t.columns.len()
+                    );
+                }
+            }
             // And the SIZE the pane must reach before it draws at all. A grid
             // windows its own columns to whatever width it is given, so the
             // only honest minimum is the shared one — a widget that guessed at
