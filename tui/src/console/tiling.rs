@@ -885,6 +885,8 @@ pub struct App {
     /// aliases and argument shapes stay compiled, because dispatch and every
     /// `keybindings.toml` action name them.
     descriptions: super::command::Descriptions,
+    /// Frame and widget timings. Always collecting — see [`super::perf`].
+    perf: super::perf::Perf,
     /// The container an operator SELECTED with `focus parent`, by id.
     ///
     /// By id, not by a level count, because the selection has to expire when
@@ -1144,6 +1146,7 @@ impl App {
             last_body: None,
             float_rects: Vec::new(),
             descriptions: super::command::Descriptions::builtin(),
+            perf: super::perf::Perf::new(),
             selected: None,
             drag: None,
             key_echo: false,
@@ -1350,6 +1353,9 @@ impl App {
     pub(crate) fn heartbeat(&mut self) {
         self.last_heartbeat = Instant::now();
         let now = Instant::now();
+        // The console's own timings ride the same cadence as everything else's
+        // health — one place that asks every component how it is doing.
+        self.publish_perf();
 
         // Widgets — every one, whether or not it has anything to say.
         let mut reports: Vec<(String, super::widget::Health)> = Vec::new();
@@ -1447,6 +1453,42 @@ impl App {
             .collect();
         self.snapshot
             .insert("/console/health", serde_json::json!({ "health": rows }));
+    }
+
+    /// Mirror the frame counters into the snapshot, so the `perf` widget reads
+    /// them the way every widget reads its data.
+    ///
+    /// Published on the heartbeat rather than per frame: the numbers are a
+    /// rolling window, so a board that updated inside the frame it is measuring
+    /// would be measuring itself — and a redraw triggered by the counters
+    /// changing is a redraw the counters then count.
+    fn publish_perf(&mut self) {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        let widgets: Vec<serde_json::Value> = self
+            .perf
+            .by_widget()
+            .into_iter()
+            .map(|(kind, s)| {
+                serde_json::json!({
+                    "kind": kind,
+                    "calls": s.calls,
+                    "mean_ms": ms(s.mean()),
+                    "worst_ms": ms(s.worst),
+                })
+            })
+            .collect();
+        let mut body = serde_json::json!({
+            "p50_ms": ms(self.perf.p50()),
+            "p99_ms": ms(self.perf.p99()),
+            "drawn": self.perf.drawn,
+            "wasted": self.perf.wasted,
+            "sampled": self.perf.sampled(),
+            "widgets": widgets,
+        });
+        if let (Some(fps), Some(obj)) = (self.perf.fps(), body.as_object_mut()) {
+            obj.insert("fps".into(), serde_json::json!(fps));
+        }
+        self.snapshot.insert("/console/perf", body);
     }
 
     /// Whether the heartbeat is due.
@@ -2973,6 +3015,18 @@ impl App {
             "fixed" => self.set_container_fixed(true),
             "dynamic" => self.set_container_fixed(false),
             "events" => self.show_widget("health", "health"),
+            "perf" => match rest.first() {
+                Some(&"reset") => {
+                    self.perf.reset();
+                    self.publish_perf();
+                    self.status = ("frame counters reset".into(), Severity::Ok);
+                    self.dirty = true;
+                }
+                _ => {
+                    self.publish_perf();
+                    self.show_widget("perf", "frame timings");
+                }
+            },
             "keys" => {
                 self.key_echo = !self.key_echo;
                 self.status = if self.key_echo {
@@ -5020,7 +5074,8 @@ impl App {
         )
         .renaming(self.rename.as_ref())
         .scrolled(&self.pane_scroll)
-        .selecting(selected);
+        .selecting(selected)
+        .measuring(&mut self.perf);
         // The tiling layer first, then the floating one ON TOP of it. Drawing
         // order IS z-order, and `leaf_hits` is appended in the same order, so a
         // click resolved from the END finds the topmost float before the pane
@@ -6229,12 +6284,23 @@ fn event_loop(
         done: false,
     });
     let mut last_tick = Instant::now();
+    // The previous frame's screen, for the wasted-redraw count.
+    let mut last_screen: Option<ratatui::buffer::Buffer> = None;
     loop {
         if app.dirty {
             app.refresh_form_refs(); // fill reference pickers from fresh data
             app.sync_store(); // widget instances mirror the tree before drawing
             app.update_selection(); // publish the focused record for Detail panes
-            terminal.draw(|f| app.render(f)).map_err(oops)?;
+            let started = Instant::now();
+            let drawn = terminal.draw(|f| app.render(f)).map_err(oops)?;
+            // Did this frame CHANGE anything? `dirty` is set by a great many
+            // places, and a redraw that produces a byte-identical screen is
+            // work nobody received. Comparing the finished buffer is the only
+            // honest way to know — every cheaper proxy is a guess about which
+            // of those places was right.
+            let changed = last_screen.as_ref() != Some(drawn.buffer);
+            last_screen = Some(drawn.buffer.clone());
+            app.perf.frame(started.elapsed(), changed);
             app.dirty = false;
         }
         // Ask every component how it is doing, on a fixed cadence. Pulled here
@@ -10954,6 +11020,58 @@ mod tests {
             Some(host),
             "and it landed in the container that was active, not the one it left"
         );
+    }
+
+    /// `:perf` opens a pane showing the console's own frame timings, and the
+    /// numbers reach it through the SNAPSHOT like every other widget's data.
+    #[test]
+    fn perf_shows_the_frame_counters_and_names_the_slow_widget() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 24);
+
+        // Some frames, one of which changed nothing, and a widget that cost
+        // something to view.
+        app.perf.frame(std::time::Duration::from_millis(2), true);
+        app.perf.frame(std::time::Duration::from_millis(9), true);
+        app.perf.frame(std::time::Duration::from_millis(2), false);
+        app.perf
+            .widget("news", std::time::Duration::from_millis(7));
+        app.perf.widget("bots", std::time::Duration::from_micros(5));
+
+        app.run_command("perf");
+        let f = frame(&mut app, 160, 24);
+        assert!(f.contains("frame p50"), "the board is drawn: {f}");
+        assert!(f.contains("frame p99"), "{f}");
+        assert!(
+            f.contains("redrawn unchanged"),
+            "the wasted-redraw count is the point of it: {f}"
+        );
+        assert!(
+            f.contains("1 (33%)"),
+            "as a SHARE — the raw count means nothing without the total: {f}"
+        );
+        assert!(f.contains("view news"), "and it names the slow widget: {f}");
+        // Worst MEAN first, so the ranking answers "which one is slow" rather
+        // than "which one is called most".
+        let news = f.find("view news").expect("news");
+        let bots = f.find("view bots").expect("bots");
+        assert!(news < bots, "the expensive one leads: {f}");
+
+        // `:perf reset` forgets, so an operator can measure ONE operation
+        // rather than a whole session.
+        app.run_command("perf reset");
+        assert_eq!(app.perf.drawn, 0, "{}", app.status.0);
+
+        // Reaching for it twice does not litter the layout with copies.
+        let panes = |a: &App| {
+            let mut v = Vec::new();
+            a.tree.leaf_ids(&mut v);
+            v.len()
+        };
+        let before = panes(&app);
+        app.run_command("perf");
+        assert_eq!(panes(&app), before, "focus-or-create, not always-create");
     }
 
     /// Window verbs act on the layer that has FOCUS.

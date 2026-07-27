@@ -844,6 +844,8 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         "notices" => Some(Box::new(NoticesWidget::new(config))),
         // Every component's last word — see `:events`.
         "health" => Some(Box::new(HealthWidget::new(config))),
+        // The console's own frame timings — see `:perf`.
+        "perf" => Some(Box::new(PerfWidget::new(config))),
         "detail" => Some(Box::new(DetailWidget)),
         // A self-streaming demo table — needs no server, so the console can be
         // driven and designed with nothing running.
@@ -866,7 +868,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
 pub fn catalog() -> &'static [&'static str] {
     &[
         "account", "bots", "brokers", "flow", "runs", "alerts", "notices", "detail", "plugins",
-        "source", "sources", "mock", "bars", "news", "health",
+        "source", "sources", "mock", "bars", "news", "health", "perf",
     ]
 }
 
@@ -1278,7 +1280,8 @@ mod tests {
                 // generate their own data, and `sources` reports on services
                 // already running — asking for a source there would start one
                 // just by looking at the list.
-                "notices" | "detail" | "mock" | "bars" | "news" | "health" | "sources" => {
+                "notices" | "detail" | "mock" | "bars" | "news" | "health" | "sources"
+                | "perf" => {
                     assert!(w.data_needs().is_empty(), "{kind} is local, no route");
                 }
                 // CONFIGURED: a source-backed grid needs nothing until the

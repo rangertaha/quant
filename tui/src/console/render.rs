@@ -122,6 +122,11 @@ pub(crate) struct Ctx<'a> {
     hits: &'a mut Vec<LeafHit>,
     /// A rename in progress, drawn in place of the name it is replacing.
     rename: Option<&'a Rename>,
+    /// Frame/widget timings. Always collecting — see [`super::perf`].
+    ///
+    /// Here rather than measured around the whole draw, so a slow frame can
+    /// NAME the widget instead of leaving every pane on screen under suspicion.
+    perf: Option<&'a mut super::perf::Perf>,
     /// The container selected with `focus parent`, drawn around its whole area.
     ///
     /// A selection that changes what the next key does and shows nothing is a
@@ -152,7 +157,15 @@ impl<'a> Ctx<'a> {
             rename: None,
             scroll: None,
             selected: None,
+            perf: None,
         }
+    }
+
+    /// Collect per-widget timings into `p`. A builder because the render tests
+    /// measure nothing.
+    pub(crate) fn measuring(mut self, p: &'a mut super::perf::Perf) -> Ctx<'a> {
+        self.perf = Some(p);
+        self
     }
 
     /// Mark the container an operator selected with `focus parent`.
@@ -437,7 +450,12 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
                     .and_then(|m| m.get(id))
                     .copied()
                     .unwrap_or(0);
-                render_rows(f, inner, &w.view(snap), &theme, top);
+                let started = std::time::Instant::now();
+                let rows = w.view(snap);
+                if let Some(p) = cx.perf.as_deref_mut() {
+                    p.widget(&widget.kind, started.elapsed());
+                }
+                render_rows(f, inner, &rows, &theme, top);
             }
         }
         None => f.render_widget(

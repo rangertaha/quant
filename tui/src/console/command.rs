@@ -129,6 +129,12 @@ pub const ALL: &[Command] = &[
         help: "unpin this container's layout",
     },
     Command {
+        name: "perf",
+        aliases: &[],
+        args: "[reset]",
+        help: "show the console's own frame timings",
+    },
+    Command {
         name: "move",
         aliases: &[],
         args: "<1-9>",

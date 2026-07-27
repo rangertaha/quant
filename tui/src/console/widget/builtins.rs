@@ -534,6 +534,123 @@ impl Widget for HealthWidget {
     }
 }
 
+/// The console's own frame timings — `:perf`.
+///
+/// Reads the snapshot like every other widget rather than reaching into the
+/// App for the counters, so it is testable with nothing running and cannot
+/// hold a borrow the render walk needs. See [`crate::console::perf`] for why
+/// collection is unconditional and only this display is a command.
+pub struct PerfWidget {
+    grid: Grid,
+}
+
+impl PerfWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> PerfWidget {
+        PerfWidget {
+            grid: Grid::from_config(config),
+        }
+    }
+
+    pub(crate) fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        let columns = vec![
+            gcol("what", "what", Align::Left),
+            gcol("value", "value", Align::Right),
+            gcol("note", "note", Align::Left),
+        ];
+        let Some(p) = snap.get("/console/perf") else {
+            return (columns, Vec::new());
+        };
+        let num = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        let row = |key: &str, what: &str, value: String, note: &str, tone: Tone| GridRow {
+            key: key.to_string(),
+            cells: vec![
+                GridCell::text(what),
+                GridCell::text(value).toned(tone),
+                GridCell::text(note).toned(Tone::Muted),
+            ],
+        };
+        let ms = |v: f64| format!("{v:.2} ms");
+
+        let drawn = num("drawn");
+        let wasted = num("wasted");
+        // The share is the number worth reading: 400 wasted frames is alarming
+        // or irrelevant depending entirely on how many were drawn.
+        let share = if drawn > 0.0 { wasted / drawn * 100.0 } else { 0.0 };
+        let mut rows = vec![
+            row(
+                "p50",
+                "frame p50",
+                ms(num("p50_ms")),
+                "median",
+                Tone::Text,
+            ),
+            row(
+                "p99",
+                "frame p99",
+                ms(num("p99_ms")),
+                "the stalls an operator feels",
+                if num("p99_ms") > 16.0 {
+                    Tone::Warn
+                } else {
+                    Tone::Ok
+                },
+            ),
+            row("drawn", "frames drawn", format!("{drawn:.0}"), "", Tone::Text),
+            row(
+                "wasted",
+                "redrawn unchanged",
+                format!("{wasted:.0} ({share:.0}%)"),
+                "same screen as the frame before",
+                if share > 25.0 { Tone::Warn } else { Tone::Ok },
+            ),
+        ];
+        if let Some(fps) = p.get("fps").and_then(Value::as_f64) {
+            rows.push(row("fps", "frames/sec", format!("{fps:.1}"), "measured", Tone::Text));
+        }
+        for w in p.get("widgets").and_then(Value::as_array).into_iter().flatten() {
+            let kind = sstr(w, "kind");
+            rows.push(row(
+                &format!("w:{kind}"),
+                &format!("  view {kind}"),
+                ms(w.get("mean_ms").and_then(Value::as_f64).unwrap_or(0.0)),
+                &format!(
+                    "{} calls, worst {:.2} ms",
+                    w.get("calls").and_then(Value::as_u64).unwrap_or(0),
+                    w.get("worst_ms").and_then(Value::as_f64).unwrap_or(0.0)
+                ),
+                Tone::Text,
+            ));
+        }
+        (columns, rows)
+    }
+}
+
+impl Widget for PerfWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta::grid()
+    }
+    /// Local: the console already has the counters.
+    fn data_needs(&self) -> Vec<DataKey> {
+        Vec::new()
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let (c, r) = self.data(snap);
+        self.grid.render(&c, &r)
+    }
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
+    }
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
+    }
+    fn grid_source(&self) -> String {
+        "perf".into()
+    }
+}
+
 pub struct NoticesWidget {
     grid: Grid,
 }
