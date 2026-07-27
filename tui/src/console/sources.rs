@@ -1,13 +1,18 @@
 //! The **data sources** a grid widget can read from.
 //!
 //! Loaded once at startup from `console/sources.json`, alongside the other
-//! console-local config. Two ship built in — SQLite and SurrealDB — so the
-//! source dropdown is useful on a console that has never been configured, and
-//! so the file is an override rather than a prerequisite.
+//! console-local config. Two ship built in — a local SQLite file and an HTTP
+//! endpoint — so the source dropdown is useful on a console that has never been
+//! configured, and so the file is an override rather than a prerequisite.
 //!
-//! A source here is a NAME and how to reach it. What it returns is the SQL the
+//! A source here is a NAME and how to reach it. What it returns is the query the
 //! operator writes on the widget's SOURCE tab; this module only answers "what
 //! can that query be run against".
+//!
+//! This is the CONFIGURATION half. The runtime half — the driver that actually
+//! holds the connection — is [`super::source`], and [`Source::config`] is the
+//! bridge. Keeping the two apart means a malformed config file is a parse
+//! problem rather than a half-started service.
 //!
 //! Same contract as `settings.json` and `theme.json`: read if present, defaults
 //! if not, and a malformed file warns rather than refusing to start. The file is
@@ -15,22 +20,84 @@
 //! what is configured cannot change what is configured.
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 
+use super::config_modal::{interval_of, interval_secs};
+use super::source;
+
 /// One configured data source.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Source {
     /// What the dropdown shows and what a widget's `source` names.
     pub name: String,
-    /// Which engine runs the query — `sqlite` | `surrealdb`.
+    /// Which driver runs it. Must be one [`source::kinds`] offers; anything else
+    /// is reported as a failed service naming the kind, rather than silently
+    /// producing no data.
     #[serde(default)]
     pub kind: String,
-    /// Where it lives: a file path for SQLite, a URL for SurrealDB. Empty means
-    /// the server's own default for that engine.
+    /// Where it lives: a file path for `sqlite`, a URL for `http`/`sse`.
     #[serde(default)]
     pub dsn: String,
+    /// The query, for the drivers that take one. A widget may override it with
+    /// what the operator types on the SOURCE tab.
+    #[serde(default)]
+    pub query: String,
+    /// A bearer credential. Should NAME an environment variable
+    /// (`"$QUANT_INFLUX_TOKEN"`) rather than hold a secret — a file in a user
+    /// config directory sits at whatever mode the umask gave it, and an
+    /// unresolved name fails visibly instead of sending an empty credential.
+    #[serde(default)]
+    pub token: String,
+    /// How often a polling driver re-runs, as the same `1s`/`5m` spelling the
+    /// widget's ⟳ field uses. Absent means the default interval.
+    #[serde(default)]
+    pub refresh: String,
 }
+
+// Exercised by this module's tests, but nothing in the app calls them yet: the
+// supervisor is wired to the render tick in a later commit (task #21 — it lands
+// on the Msg funnel rather than polling). REMOVE with that change.
+#[allow(dead_code)]
+impl Source {
+    /// The runtime configuration this entry starts a service from.
+    ///
+    /// `query` and `refresh` are overridable per widget: two grids may read the
+    /// same database with different SQL on different cadences, so the file's
+    /// values are defaults rather than the last word.
+    pub fn config(&self, query: Option<&str>, refresh: Option<&str>) -> source::Config {
+        let query = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .unwrap_or(&self.query);
+        // One parser, shared with the widget's ⟳ field — a second spelling of
+        // "5m" here would eventually disagree with the one on screen.
+        let spelled = interval_of(refresh.or(Some(self.refresh.as_str())));
+        let secs = interval_secs(spelled).unwrap_or(1).max(1);
+        source::Config {
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            dsn: self.dsn.clone(),
+            query: query.to_string(),
+            token: self.token.clone(),
+            every: Duration::from_secs(secs),
+        }
+    }
+
+    /// Whether this build has a driver for it. A configured source whose kind
+    /// nothing can run is worth saying so about at load time, not at 3am.
+    pub fn is_runnable(&self) -> bool {
+        source::kinds().contains(&self.kind.as_str())
+    }
+}
+
+/// The cadence a seeded source polls at. Named once so [`builtin`] and
+/// [`default_file`] cannot spell it differently — `config.rs` asserts the seeded
+/// file parses back to exactly the built-ins, and two literals would eventually
+/// drift.
+const DEFAULT_REFRESH: &str = "1s";
 
 /// The file's shape: `{"sources": [...]}`.
 #[derive(Debug, Default, Deserialize)]
@@ -41,20 +108,30 @@ struct SourcesFile {
 
 /// The sources a console has before anyone configures one.
 ///
-/// These are the two stores the system actually keeps queryable data in, so a
-/// fresh console can point a grid at something real without an operator having
-/// to discover a config file first.
+/// Every entry here must be a kind [`source::build`] can actually construct —
+/// asserted by a test. A dropdown offering a driver the binary does not have is
+/// how "select a source, get an empty grid, with no error" happens; the previous
+/// default list offered SurrealDB, which nothing could run.
 pub fn builtin() -> Vec<Source> {
     vec![
         Source {
             name: "SQLite".into(),
             kind: "sqlite".into(),
             dsn: String::new(),
+            query: String::new(),
+            token: String::new(),
+            refresh: DEFAULT_REFRESH.into(),
         },
         Source {
-            name: "SurrealDB".into(),
-            kind: "surrealdb".into(),
+            name: "Engine".into(),
+            kind: "http".into(),
+            // The engine's own address, for a console pointed at a running
+            // `quant serve`. Empty by design: a default that guessed a port
+            // would fail confusingly on a machine where nothing is listening.
             dsn: String::new(),
+            query: String::new(),
+            token: String::new(),
+            refresh: DEFAULT_REFRESH.into(),
         },
     ]
 }
@@ -77,8 +154,9 @@ pub fn default_file() -> String {
     for (i, src) in all.iter().enumerate() {
         let comma = if i + 1 < all.len() { "," } else { "" };
         s.push_str(&format!(
-            "    {{\"name\": \"{}\", \"kind\": \"{}\", \"dsn\": \"\"}}{comma}\n",
-            src.name, src.kind
+            "    {{\"name\": \"{}\", \"kind\": \"{}\", \"dsn\": \"\", \
+             \"query\": \"\", \"refresh\": \"{}\"}}{comma}\n",
+            src.name, src.kind, src.refresh
         ));
     }
     s.push_str("  ]\n}\n");
@@ -124,9 +202,103 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let got = load(dir.path());
         let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["SQLite", "SurrealDB"]);
+        assert_eq!(names, ["SQLite", "Engine"]);
         assert_eq!(got[0].kind, "sqlite");
-        assert_eq!(got[1].kind, "surrealdb");
+        assert_eq!(got[1].kind, "http");
+    }
+
+    /// The dropdown and the driver registry must not drift apart. A default
+    /// offering a kind the binary cannot construct is how "select a source, get
+    /// an empty grid, with no error" happens — which is exactly what the
+    /// previous `surrealdb` default did.
+    #[test]
+    fn every_built_in_source_has_a_driver_that_can_run_it() {
+        for src in builtin() {
+            assert!(
+                src.is_runnable(),
+                "`{}` is offered by default but `{}` is not a kind this build \
+                 can run (have: {:?})",
+                src.name,
+                src.kind,
+                source::kinds()
+            );
+            assert!(source::build(&src.config(None, None)).is_some());
+        }
+    }
+
+    /// The file seeded on first run has to parse back into what produced it —
+    /// a default config the loader rejects is worse than none.
+    #[test]
+    fn the_seeded_file_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), &default_file());
+        let got = load(dir.path());
+        assert_eq!(
+            got.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+            builtin().iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(got[0].refresh, "1s");
+    }
+
+    #[test]
+    fn a_widget_overrides_the_files_query_and_cadence() {
+        let src = Source {
+            name: "books".into(),
+            kind: "sqlite".into(),
+            dsn: "/var/lib/quant/books.db".into(),
+            query: "SELECT 1".into(),
+            token: String::new(),
+            refresh: "30s".into(),
+        };
+        // No override: the file's own values.
+        let base = src.config(None, None);
+        assert_eq!(base.query, "SELECT 1");
+        assert_eq!(base.every, Duration::from_secs(30));
+        // Two grids may read the same database differently.
+        let mine = src.config(Some("SELECT 2"), Some("5m"));
+        assert_eq!(mine.query, "SELECT 2");
+        assert_eq!(mine.every, Duration::from_secs(300));
+        assert_eq!(mine.dsn, "/var/lib/quant/books.db", "the DSN is not overridable");
+        // A blank override is not an override — an empty SOURCE tab must not
+        // wipe the query the file configured.
+        assert_eq!(src.config(Some("   "), None).query, "SELECT 1");
+    }
+
+    /// An interval the parser cannot read must not become zero: a source
+    /// polling every 0s is a busy loop against whatever it reads.
+    #[test]
+    fn an_unparseable_interval_falls_back_rather_than_hammering() {
+        let src = Source {
+            name: "s".into(),
+            kind: "http".into(),
+            dsn: String::new(),
+            query: String::new(),
+            token: String::new(),
+            refresh: "banana".into(),
+        };
+        assert!(src.config(None, None).every >= Duration::from_secs(1));
+        let zero = Source {
+            refresh: "0s".into(),
+            ..src
+        };
+        assert!(zero.config(None, None).every >= Duration::from_secs(1));
+    }
+
+    /// A credential is named, never held. The file lives in a user config
+    /// directory at whatever mode the umask gave it.
+    #[test]
+    fn a_token_is_carried_through_as_a_reference_not_resolved_at_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            r#"{"sources":[{"name":"influx","kind":"http","token":"$QUANT_INFLUX_TOKEN"}]}"#,
+        );
+        let got = load(dir.path());
+        assert_eq!(got[0].token, "$QUANT_INFLUX_TOKEN");
+        // Resolution happens in the driver, where an unset variable becomes a
+        // visible failure naming it — not here, where it would be an empty
+        // string indistinguishable from "no credential configured".
+        assert_eq!(got[0].config(None, None).token, "$QUANT_INFLUX_TOKEN");
     }
 
     /// Loading never WRITES. Scaffolding the defaults is [`super::config`]'s
@@ -164,6 +336,7 @@ mod tests {
         assert_eq!(got.len(), 1, "no built-ins were added: {got:?}");
         assert_eq!(got[0].name, "books");
         assert_eq!(got[0].dsn, "/var/lib/quant/books.db");
+        assert!(got[0].is_runnable());
 
         // Including when it is empty — that means "none", not "defaults".
         write(dir.path(), r#"{"sources":[]}"#);
