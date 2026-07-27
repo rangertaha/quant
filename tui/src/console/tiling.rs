@@ -1908,7 +1908,7 @@ impl App {
     }
 
     /// The poll cadence: the FASTEST interval any visible widget asks for, and
-    /// never slower than [`REFRESH`].
+    /// never slower than the `REFRESH` floor.
     ///
     /// One cadence for the whole console, not a timer per widget. Fetches are
     /// coalesced across widgets by route, so a per-widget timer would still have

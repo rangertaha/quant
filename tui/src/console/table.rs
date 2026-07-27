@@ -59,7 +59,7 @@ impl Table {
     }
 
     /// Shape a JSON payload into a table — the rule shared by every source that
-    /// speaks JSON. See [`json`] for what counts as a record.
+    /// speaks JSON. See the `json` submodule for what counts as a record.
     pub fn from_json(v: &Value) -> Table {
         json::table(v)
     }

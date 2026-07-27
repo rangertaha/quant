@@ -10,7 +10,7 @@
 //!   that turn the reusable [`Grid`] substrate into a widget,
 //! - the [`build`]/[`catalog`] registry.
 //!
-//! The concrete built-in widgets live in [`builtins`]; scripted widgets
+//! The concrete built-in widgets live in `builtins`; scripted widgets
 //! (`super::script`) implement the same trait. To add a widget: implement
 //! `Widget` in `builtins`, then register its kind in `build`/`catalog`.
 

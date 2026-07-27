@@ -2,7 +2,7 @@
 //!
 //! Two halves, kept apart because they fail differently. [`score`] is the
 //! matcher: a subsequence fuzzy match that reports WHICH characters it matched,
-//! so the popup can show the operator why a candidate is in the list. [`offer`]
+//! so the popup can show the operator why a candidate is in the list. `offer`
 //! is the source: it decides what is even a candidate at the cursor, which
 //! depends on where the cursor is — the first word completes command names, and
 //! after that it completes that command's arguments.
