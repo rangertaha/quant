@@ -182,6 +182,69 @@ pub fn hints(theme: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The byte offset where the last word of `s` begins — where `Ctrl-W` cuts to.
+///
+/// Trailing whitespace goes with the word, so `Ctrl-W` after a space deletes the
+/// word before it rather than only the space.
+///
+/// Measured by CHARACTER, not by byte. `rfind` reports where the whitespace
+/// STARTS, and `+ 1` from there lands mid-character on any whitespace that is
+/// not one byte wide — a non-breaking space, an ideographic space, the U+2007
+/// a paste from a document carries. `String::truncate` asserts on a char
+/// boundary, so that was a panic in the key handler, which leaves the terminal
+/// in raw mode with no shell prompt.
+pub fn word_back(s: &str) -> usize {
+    let kept = s.trim_end();
+    match kept.rfind(char::is_whitespace) {
+        // `i` is the whitespace character's own offset; the word starts after
+        // however many bytes that character occupies.
+        Some(i) => i + kept[i..].chars().next().map_or(1, char::len_utf8),
+        None => 0,
+    }
+}
+
+/// Apply one readline edit to a buffer typed at its END — the console's `:`
+/// line, the find palette's query, a rename, a grid's search and its rule
+/// prompt. Returns whether the key was consumed, so the caller's own bindings
+/// (Enter, Esc, Tab) still see everything this does not take.
+///
+/// ONE definition, because these prompts are the same input drawn five ways and
+/// each hand-rolled copy answered a different subset: the `:` line understood
+/// `Ctrl-W`/`Ctrl-U`, the palette answered both by typing a `w` and a `u` into
+/// the query, and the rest ignored them. A field that answers `Ctrl-W` by
+/// inserting a `w` is worse than one that ignores it — the reflex is universal
+/// and the damage lands in what was typed.
+///
+/// [`TextInput`] is the same behaviour where there IS a caret; both cut words
+/// with [`word_back`], so the two cannot disagree about where a word begins.
+///
+/// Backspace on an EMPTY buffer is consumed here as a no-op. A caller for which
+/// that means something else — the `:` line closes on it, vim-style — checks
+/// before delegating.
+pub fn edit_end(buf: &mut String, chord: super::trie::Chord) -> bool {
+    use crossterm::event::KeyCode;
+    match chord.code {
+        KeyCode::Char('w') if chord.ctrl => {
+            buf.truncate(word_back(buf));
+            true
+        }
+        KeyCode::Char('u') if chord.ctrl => {
+            buf.clear();
+            true
+        }
+        // Any OTHER control or alt chord is not a character to insert.
+        KeyCode::Char(c) if !chord.ctrl && !chord.alt => {
+            buf.push(c);
+            true
+        }
+        KeyCode::Backspace => {
+            buf.pop();
+            true
+        }
+        _ => false,
+    }
+}
+
 /// A single-line **text / search input** with a cursor.
 ///
 /// Owns only its buffer and caret; rendering is a pure function of them, so a
@@ -230,14 +293,12 @@ impl TextInput {
         if k.modifiers.contains(KeyModifiers::CONTROL) {
             return match k.code {
                 KeyCode::Char('w') => {
-                    let head: String = self.value.chars().take(self.caret).collect();
-                    let kept = head.trim_end();
-                    let cut = kept
-                        .rfind(char::is_whitespace)
-                        .map(|i| kept[..i].chars().count() + 1)
-                        .unwrap_or(0);
+                    // Only what is BEFORE the caret is cut — the same word
+                    // boundary the caret-less prompts use, so `Ctrl-W` means one
+                    // thing everywhere in the console.
+                    let mut head: String = self.value.chars().take(self.caret).collect();
                     let tail: String = self.value.chars().skip(self.caret).collect();
-                    let head: String = head.chars().take(cut).collect();
+                    head.truncate(word_back(&head));
                     self.caret = head.chars().count();
                     self.value = head + &tail;
                     true
@@ -671,6 +732,100 @@ mod tests {
         // A normal box is actually centred.
         let r = centered(area, 4, 2);
         assert_eq!((r.x, r.y, r.width, r.height), (3, 1, 4, 2));
+    }
+
+    fn chord(c: char, ctrl: bool) -> super::super::trie::Chord {
+        super::super::trie::Chord {
+            code: KeyCode::Char(c),
+            ctrl,
+            alt: false,
+        }
+    }
+
+    /// `Ctrl-W` cuts to where the last word begins, trailing space and all.
+    #[test]
+    fn a_word_cut_takes_the_word_and_the_space_after_it() {
+        assert_eq!(word_back("new team"), 4);
+        assert_eq!(word_back("new team  "), 4, "trailing space goes with it");
+        assert_eq!(word_back("solo"), 0, "one word leaves nothing");
+        assert_eq!(word_back(""), 0);
+        assert_eq!(word_back("   "), 0, "whitespace alone");
+    }
+
+    /// The cut is a CHARACTER boundary, not a byte one.
+    ///
+    /// Regression: the offset was `rfind(whitespace) + 1`, which lands mid-
+    /// character on any whitespace wider than one byte — a non-breaking space
+    /// out of a paste, say. `String::truncate` asserts on that, so `Ctrl-W` in
+    /// the `:` line panicked inside the key handler and left the terminal in
+    /// raw mode with no shell prompt to fix it from.
+    #[test]
+    fn a_word_cut_survives_a_multibyte_space() {
+        for space in ['\u{a0}', '\u{2007}', '\u{3000}'] {
+            let line = format!("new{space}team");
+            let cut = word_back(&line);
+            assert!(
+                line.is_char_boundary(cut),
+                "{:?} cuts at a character boundary",
+                space
+            );
+            let mut buf = line.clone();
+            buf.truncate(cut); // the panic
+            assert_eq!(buf, format!("new{space}"));
+        }
+    }
+
+    /// ONE line editor behind every caret-less prompt: the `:` line, the find
+    /// palette, a rename, a grid's search and its rule prompt. A control chord
+    /// is an EDIT or it is refused — never a character to insert.
+    #[test]
+    fn the_line_editor_answers_the_readline_reflexes() {
+        let mut buf = String::new();
+        for c in "new team".chars() {
+            assert!(edit_end(&mut buf, chord(c, false)));
+        }
+        assert_eq!(buf, "new team");
+
+        assert!(
+            edit_end(&mut buf, chord('w', true)),
+            "ctrl-w deletes a word"
+        );
+        assert_eq!(buf, "new ");
+        assert!(
+            edit_end(&mut buf, chord('u', true)),
+            "ctrl-u kills the line"
+        );
+        assert_eq!(buf, "");
+
+        // An unbound control chord is refused, not typed — the caller's own
+        // bindings get it instead.
+        assert!(!edit_end(&mut buf, chord('x', true)));
+        assert_eq!(buf, "");
+        // Nor is an alt chord a character.
+        let alt = super::super::trie::Chord {
+            code: KeyCode::Char('b'),
+            ctrl: false,
+            alt: true,
+        };
+        assert!(!edit_end(&mut buf, alt));
+        assert_eq!(buf, "");
+
+        // Backspace on an empty buffer is consumed as a no-op; a caller for
+        // which it means something else checks before delegating.
+        let bs = super::super::trie::Chord {
+            code: KeyCode::Backspace,
+            ctrl: false,
+            alt: false,
+        };
+        assert!(edit_end(&mut buf, bs));
+        assert_eq!(buf, "");
+        // And nothing this does not understand is consumed.
+        let enter = super::super::trie::Chord {
+            code: KeyCode::Enter,
+            ctrl: false,
+            alt: false,
+        };
+        assert!(!edit_end(&mut buf, enter));
     }
 
     #[test]

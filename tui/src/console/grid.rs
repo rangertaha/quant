@@ -1032,19 +1032,18 @@ impl Grid {
                             }
                         }
                     }
-                    KeyCode::Backspace => {
+                    // The shared line editor — the same `Ctrl-W`/`Ctrl-U` the
+                    // `:` line and the palette answer to. A rule is the longest
+                    // thing typed anywhere in the console, so the prompt that
+                    // could least afford to be retyped was the one with no way
+                    // to cut a word.
+                    _ => {
                         if let Some(p) = &mut self.prompt {
-                            p.buf.pop();
-                            p.error = None;
+                            if super::ui::edit_end(&mut p.buf, chord) {
+                                p.error = None;
+                            }
                         }
                     }
-                    KeyCode::Char(c) if !chord.ctrl && !chord.alt => {
-                        if let Some(p) = &mut self.prompt {
-                            p.buf.push(c);
-                            p.error = None;
-                        }
-                    }
-                    _ => {}
                 }
                 return GridEvent::Consumed;
             }
@@ -1102,11 +1101,9 @@ impl Grid {
                     self.searching = false;
                 }
                 KeyCode::Enter => self.searching = false,
-                KeyCode::Backspace => {
-                    self.query.pop();
+                _ => {
+                    super::ui::edit_end(&mut self.query, chord);
                 }
-                KeyCode::Char(c) if !chord.ctrl && !chord.alt => self.query.push(c),
-                _ => {}
             }
             self.clamp(columns, rows);
             return GridEvent::Consumed;

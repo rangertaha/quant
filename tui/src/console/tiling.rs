@@ -1094,33 +1094,47 @@ impl App {
     }
 
     /// Route a key while the palette is open. Returns false if it is not open.
-    fn find_key(&mut self, code: crossterm::event::KeyCode) -> bool {
+    ///
+    /// Takes the whole EVENT, not just the code. Given the code alone every
+    /// control chord arrived stripped of its modifier and fell into the insert
+    /// arm: `Ctrl-W` typed a `w` into the query and `Ctrl-U` a `u`, so the two
+    /// universal ways to clear a prompt were the two fastest ways to corrupt it.
+    fn find_key(&mut self, k: &KeyEvent) -> bool {
         use crossterm::event::KeyCode;
         if self.find.is_none() {
             return false;
         }
+        let chord = Chord::from_event(k);
         let n = self.find_matches().len();
         let f = self.find.as_mut().expect("open");
-        match code {
-            KeyCode::Esc => {
-                self.find = None;
-                self.keys_since = None;
+        // `Ctrl-N`/`Ctrl-P` browse, as they do on the `:` line — plain `j`/`k`
+        // cannot, being letters the operator is typing.
+        let down = matches!(chord.code, KeyCode::Down)
+            || (chord.ctrl && chord.code == KeyCode::Char('n'));
+        let up =
+            matches!(chord.code, KeyCode::Up) || (chord.ctrl && chord.code == KeyCode::Char('p'));
+        if down {
+            f.sel = if n == 0 { 0 } else { (f.sel + 1) % n };
+        } else if up {
+            f.sel = if n == 0 { 0 } else { (f.sel + n - 1) % n };
+        } else {
+            match chord.code {
+                KeyCode::Esc => {
+                    self.find = None;
+                    self.keys_since = None;
+                }
+                KeyCode::Enter => self.find_confirm(),
+                // The shared line editor, so the palette answers `Ctrl-W` and
+                // `Ctrl-U` the way every other prompt in the console does.
+                _ => {
+                    if super::ui::edit_end(&mut f.query, chord) {
+                        // The selection is an index into the FILTERED list, so
+                        // it has to reset when the filter changes or it would
+                        // point at whatever now happens to sit at that position.
+                        f.sel = 0;
+                    }
+                }
             }
-            KeyCode::Backspace => {
-                f.query.pop();
-                f.sel = 0;
-            }
-            KeyCode::Down => f.sel = if n == 0 { 0 } else { (f.sel + 1) % n },
-            KeyCode::Up => f.sel = if n == 0 { 0 } else { (f.sel + n - 1) % n },
-            KeyCode::Enter => self.find_confirm(),
-            KeyCode::Char(c) => {
-                f.query.push(c);
-                // The selection is an index into the FILTERED list, so it has
-                // to reset when the filter changes or it would point at
-                // whatever now happens to sit at that position.
-                f.sel = 0;
-            }
-            _ => {}
         }
         self.dirty = true;
         true
@@ -1321,7 +1335,7 @@ impl App {
                 return;
             }
             Owner::Palette => {
-                self.find_key(k.code);
+                self.find_key(&k);
                 return;
             }
             Owner::CommandLine => {
@@ -1617,34 +1631,21 @@ impl App {
                     self.cmdline = Some(next);
                 }
             }
-            KeyCode::Backspace => {
-                // Deleting past the leader (empty line) closes it (vim); a
-                // non-empty line just loses its last char and stays open.
-                if buf.pop().is_none() {
-                    self.cmdline = None;
+            // Deleting past the leader (empty line) closes it (vim); a
+            // non-empty line falls through to the shared editor below and just
+            // loses its last character.
+            KeyCode::Backspace if buf.is_empty() => {
+                self.cmdline = None;
+                self.refresh_completion();
+            }
+            // Everything else that is text: the ONE line editor, so `Ctrl-W`
+            // and `Ctrl-U` mean here what they mean in the palette, in a
+            // rename, and in a grid's search.
+            _ => {
+                if super::ui::edit_end(buf, Chord::from_event(k)) {
+                    self.refresh_completion();
                 }
-                self.refresh_completion();
             }
-            // The readline edits, on the line's end (there is no caret here):
-            // `Ctrl-W` deletes the last word, `Ctrl-U` clears the line. Both are
-            // reflexes, and before this they typed a `w` and a `u` into the
-            // middle of a command instead.
-            KeyCode::Char('w') if ctrl => {
-                let kept = buf.trim_end();
-                let cut = kept.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-                buf.truncate(cut);
-                self.refresh_completion();
-            }
-            KeyCode::Char('u') if ctrl => {
-                buf.clear();
-                self.refresh_completion();
-            }
-            // Any OTHER control chord is not a character to insert.
-            KeyCode::Char(c) if !ctrl => {
-                buf.push(c);
-                self.refresh_completion();
-            }
-            _ => {}
         }
         self.dirty = true;
     }
@@ -1770,18 +1771,9 @@ impl App {
                     let (which, buf) = self.detail_edit.take().expect("editing");
                     self.commit_detail(which, buf.trim());
                 }
-                KeyCode::Backspace => {
-                    buf.pop();
-                }
-                KeyCode::Char(c)
-                    if !k
-                        .modifiers
-                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
-                {
-                    buf.push(c)
-                }
                 _ => {
                     let _ = which;
+                    super::ui::edit_end(buf, Chord::from_event(k));
                 }
             }
             self.dirty = true;
@@ -2475,17 +2467,13 @@ impl App {
                 let r = self.rename.take().expect("rename is some");
                 self.commit_rename(r.target, &r.buf);
             }
-            KeyCode::Backspace => {
-                r.buf.pop();
+            // The shared line editor: a rename is a text prompt like any other,
+            // and `Ctrl-W` on a two-word name is the reflex.
+            _ => {
+                if !super::ui::edit_end(&mut r.buf, Chord::from_event(k)) {
+                    return true; // swallowed, but changes nothing
+                }
             }
-            KeyCode::Char(c)
-                if !k
-                    .modifiers
-                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
-            {
-                r.buf.push(c);
-            }
-            _ => return true, // swallowed, but changes nothing
         }
         self.dirty = true;
         true
@@ -6162,6 +6150,73 @@ mod tests {
         app.handle_key(key(KeyCode::Esc, false));
         assert!(app.find.is_none(), "esc closes");
         assert_eq!(app.tree.focused_leaf().map(Tile::id), before, "no action");
+    }
+
+    /// The palette is a text prompt, so it answers the readline reflexes —
+    /// every prompt in the console runs the same line editor.
+    ///
+    /// Regression: the palette was handed the key CODE with its modifier
+    /// stripped, so `Ctrl-W` and `Ctrl-U` — the two universal ways to clear a
+    /// prompt — fell through to the insert arm and typed a `w` and a `u` into
+    /// the query instead.
+    #[test]
+    fn control_chords_edit_the_palette_query_rather_than_typing_into_it() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.open_find("");
+        for c in "order flow".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        let q = |app: &App| app.find.as_ref().map(|f| f.query.clone()).unwrap_or_default();
+        assert_eq!(q(&app), "order flow");
+
+        app.handle_key(key(KeyCode::Char('w'), true));
+        assert_eq!(q(&app), "order ", "ctrl-w cut the word");
+        app.handle_key(key(KeyCode::Char('u'), true));
+        assert_eq!(q(&app), "", "ctrl-u killed the line");
+        // An unbound control chord is ignored, not typed — and does not leak
+        // out to fire a binding either.
+        app.handle_key(key(KeyCode::Char('x'), true));
+        assert_eq!(q(&app), "");
+        assert!(app.find.is_some(), "still open");
+    }
+
+    /// `Ctrl-W` must not panic on a line holding whitespace wider than one
+    /// byte. A panic in the key handler leaves the terminal in raw mode, with
+    /// no shell prompt left to fix it from.
+    ///
+    /// Reachable by paste: a command or a name copied out of a document
+    /// carries non-breaking spaces, and the cut offset was a byte index that
+    /// landed in the middle of one.
+    #[test]
+    fn a_word_cut_never_panics_on_a_pasted_space() {
+        for space in ['\u{a0}', '\u{2007}', '\u{3000}'] {
+            // The `:` line…
+            let mut app = sample_app();
+            app.handle_key(key(KeyCode::Char(':'), false));
+            for c in format!("rename tab order{space}flow").chars() {
+                app.handle_key(key(KeyCode::Char(c), false));
+            }
+            app.handle_key(key(KeyCode::Char('w'), true));
+            assert_eq!(
+                app.cmdline.as_deref(),
+                Some(&*format!("rename tab order{space}")),
+                "{space:?} cut back to the word before it"
+            );
+
+            // …and the palette, which runs the same editor.
+            let mut app = sample_app();
+            app.slide_ms = 0;
+            app.open_find("");
+            for c in format!("order{space}flow").chars() {
+                app.handle_key(key(KeyCode::Char(c), false));
+            }
+            app.handle_key(key(KeyCode::Char('w'), true));
+            assert_eq!(
+                app.find.as_ref().map(|f| f.query.as_str()),
+                Some(&*format!("order{space}"))
+            );
+        }
     }
 
     #[test]
