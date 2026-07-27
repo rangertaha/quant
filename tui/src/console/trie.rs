@@ -1,5 +1,25 @@
 //! The keymap as a sequence trie — vim-nested key resolution (tiling.md §4).
 //!
+//! # The rule: i3 for the tiling system, vi for everything inside it
+//!
+//! The console is a hybrid, and the split is by LAYER, not by taste:
+//!
+//! | Layer | Feel | Keys |
+//! |---|---|---|
+//! | Windows — navigate and arrange panes | **i3** | `Alt`-modified: `alt-hjkl` focus, `alt-HJKL` move, `alt-v`/`alt-s` split, `alt-e` toggle, `alt-f` float, `alt-1..9` workspaces |
+//! | Content — act inside the focused widget | **vi** | bare keys: `hjkl`, `i`, `v`, `/`, `y`, `dd`, `g t` |
+//! | Application — tell the console to do something | **vi** | the `:` line: `:w`, `:q`, `:events` |
+//!
+//! **Modified means window, bare means content, `:` means application.** That
+//! one sentence decides every binding question, and every collision this
+//! console has had was the boundary leaking: the config editor's rail reading
+//! `alt-h` as its HELP mnemonic, and a grid reading a bare `e` as edit mode
+//! when the terminal split an `Alt+e` into `Esc` and `e`.
+//!
+//! It also says what NOT to bind. A bare letter must never reach the window
+//! layer — the operator is typing into something — and a modified chord must
+//! never be read as content, because the window layer owns those.
+//!
 //! Bindings are key SEQUENCES, not single keys. Keys are fed one at a time
 //! into a [`Pending`] state; each returns [`Resolve::Pending`] (a prefix of
 //! some binding — keep waiting, show which-key), [`Resolve::Action`] (a
@@ -589,6 +609,25 @@ fn default_bindings() -> Vec<Binding> {
         // where it is.
         b("normal", "ctrl-r", "find", "find a pane"),
         // tabs
+        // WORKSPACES, i3-style: `$mod+N` goes straight to one. Digits are vim
+        // COUNTS when bare, which is why these are modified — `resolve` only
+        // treats a digit as a count when no modifier is held, so the two
+        // meanings cannot collide.
+        b("normal", "alt-1", "tab 1", "workspace 1"),
+        b("normal", "alt-2", "tab 2", "workspace 2"),
+        b("normal", "alt-3", "tab 3", "workspace 3"),
+        b("normal", "alt-4", "tab 4", "workspace 4"),
+        b("normal", "alt-5", "tab 5", "workspace 5"),
+        b("normal", "alt-6", "tab 6", "workspace 6"),
+        b("normal", "alt-7", "tab 7", "workspace 7"),
+        b("normal", "alt-8", "tab 8", "workspace 8"),
+        b("normal", "alt-9", "tab 9", "workspace 9"),
+        // `$mod+d` is where i3 users reach for a launcher (dmenu/rofi), and
+        // finding a pane is the same gesture. `ctrl-r` stays as well: it is the
+        // reverse-search reflex and costs nothing to keep.
+        b("normal", "alt-d", "find", "find a pane"),
+        // And vim's own tab motions, because the root tabs ARE tabs to anyone
+        // coming from the other half of the hybrid.
         b("normal", "g t", "tab-next", "next tab"),
         b("normal", "g T", "tab-prev", "prev tab"),
         b("normal", "g ,", "rename tab", "rename tab"),
@@ -675,6 +714,61 @@ mod tests {
             }
         );
         assert!(!p.is_active(), "reset after firing");
+    }
+
+    /// The hybrid's rule, asserted: modified means WINDOW, bare means CONTENT.
+    ///
+    /// Every collision this console has had was that boundary leaking — the
+    /// config rail reading `alt-h` as its HELP mnemonic, a grid reading a bare
+    /// `e` as edit mode. A default that broke the rule would put the two layers
+    /// back in each other's way.
+    #[test]
+    fn the_window_layer_is_modified_and_never_takes_a_bare_letter() {
+        let km = Keymap::default();
+        for b in km.all().iter().filter(|b| b.mode == "normal") {
+            let first = b.seq.first().expect("a binding has a chord");
+            let bare_letter = matches!(first.code, KeyCode::Char(c) if c.is_ascii_alphanumeric())
+                && !first.ctrl
+                && !first.alt;
+            if bare_letter {
+                // The only bare-letter roots are vi's own: `g` for tab motions.
+                // Anything else here is a window command that would fire out of
+                // whatever the operator is typing.
+                assert_eq!(
+                    first.code,
+                    KeyCode::Char('g'),
+                    "{:?} starts on a bare letter — the window layer must be \
+                     modified, or it fires out of a text buffer",
+                    b.seq.iter().map(Chord::display).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    /// i3 workspaces: `$mod+N` goes straight to one, and a bare digit stays a
+    /// vim COUNT. The two meanings must not collide.
+    #[test]
+    fn modified_digits_are_workspaces_and_bare_digits_are_counts() {
+        let km = Keymap::default();
+        let mut p = Pending::default();
+
+        // Modified: a workspace jump, fired at once.
+        assert_eq!(
+            km.resolve(
+                "normal",
+                &mut p,
+                Chord { code: KeyCode::Char('3'), ctrl: false, alt: true }
+            ),
+            Resolve::Action {
+                name: "tab 3".into(),
+                count: None
+            }
+        );
+
+        // Bare: a count, which then prefixes the next action.
+        let mut p = Pending::default();
+        assert_eq!(km.resolve("normal", &mut p, ch('3')), Resolve::Pending);
+        assert_eq!(p.count, Some(3), "a bare digit still counts");
     }
 
     /// The window commands are ONE chord now. A leader that had to be typed

@@ -4664,6 +4664,20 @@ impl App {
             .style(self.theme.panel());
         let inner = block.inner(rect);
         f.render_widget(block, rect);
+        // What the page cannot show, it SAYS it cannot show. The list grows
+        // with every binding added, and a page that quietly stopped at the
+        // bottom of the box would read as "these are the keys" — the operator
+        // then concludes the one they wanted does not exist. Same rule as the
+        // which-key drawer.
+        let room = inner.height as usize;
+        let hidden = rows.len().saturating_sub(room);
+        if hidden > 0 && room > 0 {
+            rows.truncate(room.saturating_sub(1));
+            rows.push((
+                "…".to_string(),
+                format!("{hidden} more — widen or `:commands`"),
+            ));
+        }
         let lines: Vec<Line> = rows
             .iter()
             .map(|(k, help)| {
@@ -9388,10 +9402,22 @@ mod tests {
         app.handle_key(key(KeyCode::F(1), false));
         assert!(app.help);
         assert!(!app.animating(), "no slide when it is configured off");
-        let f = frame(&mut app, 100, 30);
+        // Tall enough for the whole list — a page that cannot fit it is a
+        // separate assertion below.
+        let f = frame(&mut app, 100, 44);
         assert!(f.contains("help · normal mode"), "help title: {f}");
         assert!(f.contains("add widget"), "lists a normal binding: {f}");
         assert!(f.contains("command line"), "lists the `:` affordance: {f}");
+
+        // On a page too short for every binding, what is missing is COUNTED.
+        // A page that quietly stopped at the bottom would read as "these are
+        // the keys", and the operator concludes theirs does not exist.
+        let short = frame(&mut app, 100, 16);
+        assert!(short.contains("more"), "the cap is visible: {short}");
+        assert!(
+            short.contains("command line"),
+            "and the `:` affordance is kept first, so it survives: {short}"
+        );
     }
 
     #[test]
