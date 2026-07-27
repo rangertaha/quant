@@ -96,7 +96,12 @@ impl MockWidget {
             .and_then(Value::as_u64)
             .unwrap_or(0x5EED_1234);
         let mut w = MockWidget {
-            grid: Grid::from_config(config),
+            grid: {
+                // It prepends: a new row every tick, at the front.
+                let mut g = Grid::from_config(config);
+                g.follow_stream();
+                g
+            },
             rows: VecDeque::new(),
             rng: Lcg::new(seed),
             last: BTreeMap::new(),

@@ -144,10 +144,19 @@ impl Supervisor {
     /// Idempotent — call it every tick.
     pub fn sync(&mut self, wanted: &[Config]) {
         for cfg in wanted {
-            if self.services.contains_key(&cfg.name) || self.halted.contains_key(&cfg.name) {
+            if self.halted.contains_key(&cfg.name) {
                 continue;
             }
-            self.start(cfg.clone());
+            match self.services.get(&cfg.name) {
+                // Already running the SAME thing.
+                Some(svc) if svc.cfg == *cfg => continue,
+                // Running something else under that name. Matching on the name
+                // alone meant an operator could edit the SQL on the SOURCE tab,
+                // save, watch the new query on screen, and have the driver keep
+                // running the old one until the pane was closed and reopened.
+                Some(_) => self.start(cfg.clone()),
+                None => self.start(cfg.clone()),
+            }
         }
         let keep: Vec<String> = wanted.iter().map(|c| c.name.clone()).collect();
         self.services.retain(|name, svc| {
@@ -736,6 +745,32 @@ mod tests {
         // at the call site.
         sup.sync(&[Config::new("a", "http")]);
         assert!(sup.is_running("a") && !sup.is_running("b"));
+    }
+
+    /// Editing a source's query restarts it. Keyed on the name alone, the
+    /// driver kept running the old SQL while the new one sat on screen.
+    #[tokio::test]
+    async fn sync_restarts_a_service_whose_config_changed() {
+        let mut sup = Supervisor::new();
+        let mut a = Config::new("feed", "http");
+        a.query = "SELECT 1".into();
+        sup.sync(std::slice::from_ref(&a));
+        let first = sup.get("feed").expect("started").started_at;
+
+        // Same config: no churn.
+        sup.sync(std::slice::from_ref(&a));
+        assert_eq!(sup.get("feed").expect("feed").started_at, first);
+
+        // New query: the running driver is replaced.
+        let mut b = a.clone();
+        b.query = "SELECT 2".into();
+        sup.sync(std::slice::from_ref(&b));
+        assert_eq!(sup.get("feed").expect("feed").config().query, "SELECT 2");
+        assert_ne!(
+            sup.get("feed").expect("feed").started_at,
+            first,
+            "it restarted rather than keeping the old query"
+        );
     }
 
     #[tokio::test]

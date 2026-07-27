@@ -525,6 +525,19 @@ pub struct Grid {
     /// what lets the cursor travel to the bottom of the pane before the rows
     /// start moving. Held in step by `clamp`, which runs after every key.
     top: usize,
+    /// Whether row 0 means "follow the newest" rather than "hold this row".
+    ///
+    /// OFF by default, and opt-in per widget, because the two behaviours are
+    /// right for different sources. A PREPENDING source pushes the cursor down
+    /// one place per tick, so a cursor parked at the live edge drifts into
+    /// history without the operator touching anything — there, position is what
+    /// they mean. Everywhere else identity is: a records table that repolls
+    /// must not let a new arrival at index 0 slide a different record under a
+    /// cursor the operator is about to press `e` on.
+    ///
+    /// Set unconditionally, this shipped the second bug: the edit form opened
+    /// on the wrong record and a save wrote to it.
+    tail_at_top: bool,
     /// An active rule-entry prompt (edit mode).
     prompt: Option<Prompt>,
     /// Alert `rule|row` keys currently matching — an alert fires once per
@@ -608,6 +621,7 @@ impl Grid {
             edit_cursor: 0,
             top: 0,
             last_ncols: 0,
+            tail_at_top: false,
             prompt: None,
             fired: BTreeSet::new(),
             notices,
@@ -729,7 +743,7 @@ impl Grid {
     /// the next refresh will resolve against.
     fn remember_cursor(&mut self, columns: &[Column], rows: &[GridRow]) {
         let vis = self.filtered(columns, rows);
-        // At the TOP of the list the cursor tracks the POSITION, not the row.
+        // At the top of a STREAMING list the cursor tracks the POSITION.
         //
         // Holding the row by identity is right everywhere else — the record an
         // operator selected must not slide out from under them. But a streaming
@@ -741,7 +755,7 @@ impl Grid {
         // been carried away from where the data arrives.
         //
         // So row 0 means "follow the newest", the way a log viewer does.
-        self.sel = if self.cursor == 0 {
+        self.sel = if self.cursor == 0 && self.tail_at_top {
             None
         } else {
             vis.get(self.cursor).map(|r| r.key.clone())
@@ -757,7 +771,7 @@ impl Grid {
         // pressed `v` on one row and `y` handed the host every row that had
         // arrived since.
         self.anchor_key = match self.anchor {
-            Some(0) => None,
+            Some(0) if self.tail_at_top => None,
             Some(a) => vis.get(a).map(|r| r.key.clone()),
             None => None,
         };
@@ -847,6 +861,11 @@ impl Grid {
         let visible = self.filtered(columns, rows);
         let i = self.cursor_in(&visible);
         visible.get(i).map(|r| r.key.clone())
+    }
+
+    /// Make row 0 follow the newest row — for a source that PREPENDS.
+    pub fn follow_stream(&mut self) {
+        self.tail_at_top = true;
     }
 
     pub fn set_area(&mut self, w: u16, h: u16) {
@@ -2396,6 +2415,7 @@ mod tests {
         let c = cols(&["asset"]);
         let before = rows(&[("r2", &["b"]), ("r1", &["a"])]);
         let mut g = Grid::from_config(&BTreeMap::new());
+        g.follow_stream(); // this grid's source prepends
         g.set_area(20, 10);
         // Down and back up: the cursor has been TOUCHED, which is what used to
         // latch it.
@@ -2454,6 +2474,31 @@ mod tests {
 
         g.handle_key(chord('h'), &c, &data);
         assert_ne!(head(&g).cells[0].tone, Tone::Muted, "`h` walks it back");
+    }
+
+    /// Without `follow_stream`, row 0 holds its ROW like any other.
+    ///
+    /// The tailing rule is right for a prepending source and wrong everywhere
+    /// else: a records table that repolls must not let a new arrival at index 0
+    /// slide a different record under a cursor the operator is about to press
+    /// `e` on — that opened the edit form on the wrong record and saved to it.
+    #[test]
+    fn a_non_streaming_grid_holds_its_row_at_the_top() {
+        let c = cols(&["asset"]);
+        let before = rows(&[("r2", &["b"]), ("r1", &["a"])]);
+        let mut g = Grid::from_config(&BTreeMap::new()); // no follow_stream
+        g.set_area(20, 10);
+        g.handle_key(chord('j'), &c, &before);
+        g.handle_key(chord('k'), &c, &before);
+        assert_eq!(g.selected_key(&c, &before).as_deref(), Some("r2"));
+
+        // A new record arrives at the front between polls.
+        let after = rows(&[("r3", &["c"]), ("r2", &["b"]), ("r1", &["a"])]);
+        assert_eq!(
+            g.selected_key(&c, &after).as_deref(),
+            Some("r2"),
+            "the record the operator selected must not slide out from under them"
+        );
     }
 
     /// The cursor is a ROW, not a position. A streaming source prepends, so a

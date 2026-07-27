@@ -1966,10 +1966,32 @@ impl App {
 
     /// The focused pane's widget kind — the status bar's right-hand label, the
     /// same role a file type plays in an editor's.
+    /// The focused widget's kind, plus its INTERACTION MODE when it is in one.
+    ///
+    /// The mode has to be somewhere. It used to ride on the pane border and was
+    /// taken off in 3c3258d, whose message claimed "the status bar carries the
+    /// mode, in one fixed place" — that was wrong. The status bar's mode block
+    /// is the KEYMAP's mode (`N`/`R`), which is a different thing; the widget's
+    /// was nowhere. Pressing `v` then produced no visible change at all, while
+    /// `y`, `d` and `e` all silently did something else.
+    ///
+    /// Here rather than back on the border: the border is per-pane chrome that
+    /// redrew its own title on every keystroke, and only the FOCUSED widget can
+    /// be in a mode anyway.
     fn focused_kind(&self) -> String {
-        match self.tree.focused_leaf() {
+        let kind = match self.tree.focused_leaf() {
             Some(Tile::Leaf { widget, .. }) => widget.kind.clone(),
-            _ => String::new(),
+            _ => return String::new(),
+        };
+        match self
+            .tree
+            .focused_leaf()
+            .map(Tile::id)
+            .and_then(|id| self.store.get(&id))
+            .and_then(|w| w.mode())
+        {
+            Some(m) => format!("{kind} · {}", m.to_uppercase()),
+            None => kind,
         }
     }
 
@@ -5476,6 +5498,30 @@ mod tests {
     /// so it takes the middle of the body rather than rising from the bottom
     /// edge clipped to a fraction of the height — which cut off the very list
     /// it exists to show.
+    /// Visual mode has to be VISIBLE somewhere.
+    ///
+    /// Taking the mode off the border (3c3258d) left it nowhere: the status
+    /// bar's mode block is the KEYMAP's mode, not the widget's. Pressing `v`
+    /// changed nothing on screen while `y`, `d` and `e` all silently did
+    /// something else.
+    #[test]
+    fn a_widgets_interaction_mode_is_visible_in_the_status_bar() {
+        use crossterm::event::KeyCode;
+        let mut app = sample_app();
+        let plain = frame(&mut app, 100, 30);
+        assert!(!plain.contains("VISUAL"), "not in a mode yet: {plain}");
+
+        app.handle_key(key(KeyCode::Char('v'), false));
+        let visual = frame(&mut app, 100, 30);
+        assert!(
+            visual.contains("VISUAL"),
+            "pressing `v` must change something on screen: {visual}"
+        );
+        // And it goes away again.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(!frame(&mut app, 100, 30).contains("VISUAL"));
+    }
+
     /// Clicking SAVE while typing a DETAIL field used to LOCK THE CONSOLE.
     ///
     /// SAVE routes `Esc` to the widget, which leaves edit mode and closes the
