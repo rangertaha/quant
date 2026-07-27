@@ -48,7 +48,14 @@ pub(super) fn table(v: &Value) -> Table {
         .enumerate()
         .map(|(i, r)| row(r, &columns, i))
         .collect();
-    Table { columns, rows }
+    // Through the CONSTRUCTOR, not the struct literal. `Table`'s own doc says
+    // the unique-key invariant is "enforced by the constructors", and this path
+    // built the literal directly — so a payload with two records sharing an
+    // `ID_KEYS` value (two rows for one symbol, say) produced two rows the grid
+    // could not tell apart: the cursor snapped back to the first on every poll
+    // and the second could never arm an alert. The sqlite path went through
+    // `Table::new` and came out right, so the two producers disagreed.
+    Table::new(columns, rows)
 }
 
 /// Rows only, against columns already known — the streaming case, where the

@@ -577,12 +577,19 @@ pub fn render(
     // The dropped list goes LAST so it lies over the tab body — a list drawn
     // under the content it overlaps is just corruption. It anchors under
     // whichever control opened it: the source header, or the MODE row.
-    if picker.open && tab == Tab::Detail {
+    //
+    // Gated on WHAT it is choosing, not merely on which tab is showing. The
+    // carets already are (`Pick::Source` / `Pick::Mode`); these two draw sites
+    // were not, and the tab can change under an open picker — clicking the rail
+    // switches tabs without closing it. So a MODE list left open and then a
+    // click on SOURCE drew `TRAIN/TEST/PAPER/LIVE` over the SQL body, under a
+    // caret drawn as shut, and `Enter` there wrote the MODE.
+    if picker.open && tab == Tab::Detail && picker.what == Pick::Mode {
         if let Some(row) = mode_row {
             render_picker_list(f, theme, picker, row, footer_y);
         }
     }
-    if picker.open && tab == Tab::Source {
+    if picker.open && tab == Tab::Source && picker.what == Pick::Source {
         // Full body width, not the field's: a narrower list leaves the rule and
         // the query text showing beside it, which reads as corruption rather
         // than as a menu floating over content.
@@ -1456,6 +1463,36 @@ mod tests {
         assert_eq!(seen, all.to_vec());
     }
 
+    /// A dropped list is drawn only for the setting it is CHOOSING.
+    ///
+    /// Regression: the draw was gated on which tab was showing, and the tab can
+    /// change under an open picker — clicking the rail switches tabs without
+    /// closing it. A MODE list left open and then a click on SOURCE drew
+    /// `TRAIN/TEST/PAPER/LIVE` over the SQL body, beneath a caret drawn as shut,
+    /// and `Enter` there wrote the mode.
+    #[test]
+    fn a_dropped_list_is_not_drawn_over_another_tabs_control() {
+        let cfg = json!({"source": "books", "sql": "SELECT 1", "mode": "paper"});
+        let picker = Picker {
+            what: Pick::Mode,
+            options: vec!["TRAIN".into(), "TEST".into(), "PAPER".into(), "LIVE".into()],
+            open: true,
+            ..Default::default()
+        };
+
+        // On its own tab it IS drawn.
+        let detail = draw_open_on(Tab::Detail, &cfg, &picker);
+        assert!(detail.contains("TRAIN"), "the mode list is drawn: {detail}");
+
+        // On SOURCE it is not — the picker is choosing a mode, and this tab's
+        // control is the data source.
+        let source = draw_open_on(Tab::Source, &cfg, &picker);
+        assert!(
+            !source.contains("TRAIN"),
+            "a mode list must not float over the SQL body: {source}"
+        );
+    }
+
     /// A long rule list SCROLLS TO ITS SELECTION, so the marked row is on
     /// screen — and `d` therefore deletes a rule the operator can see selected.
     ///
@@ -1570,6 +1607,35 @@ mod tests {
             );
         }
         assert_eq!(Tab::from_key('z'), None);
+    }
+
+    fn draw_open_on(tab: Tab, config: &Value, picker: &Picker) -> String {
+        let backend = ratatui::backend::TestBackend::new(70, 22);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::dark();
+        let detail = Detail::default();
+        term.draw(|f| {
+            let v = View {
+                title: "bots",
+                config,
+                picker,
+                detail: &detail,
+                scroll: 0,
+                selection: None,
+                prompt: None,
+            };
+            render(f, &theme, tab, &v, f.area());
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
     }
 
     fn draw_selected(

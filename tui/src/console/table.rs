@@ -206,6 +206,27 @@ pub fn toned_row(key: impl Into<String>, cells: Vec<(String, Tone)>) -> GridRow 
 
 #[cfg(test)]
 mod tests {
+
+    /// The JSON path holds the unique-key invariant, like every other producer.
+    ///
+    /// Regression: `from_json` built the struct literal directly instead of
+    /// going through `Table::new`, so `dedupe_keys` never ran on it — while the
+    /// type's doc says the invariant is enforced by the constructors and the
+    /// sqlite path, which does go through one, came out correct. Two rows with
+    /// the same key are two rows the grid cannot tell apart: the cursor snaps
+    /// back to the first on every poll and the second can never arm an alert.
+    #[test]
+    fn the_json_path_gives_duplicate_records_distinct_keys() {
+        let t = Table::from_json(&serde_json::json!([
+            {"symbol": "BTC-USD", "px": 1},
+            {"symbol": "BTC-USD", "px": 2},
+        ]));
+        assert_eq!(t.rows.len(), 2);
+        assert_ne!(
+            t.rows[0].key, t.rows[1].key,
+            "two rows under one key are indistinguishable to the grid"
+        );
+    }
     use super::*;
 
     fn t() -> Table {
