@@ -392,7 +392,7 @@ impl EntityStore {
     /// targets, and the matching relation is the one whose `target_type` is the
     /// target's actual type. That is what makes fan-out expressible: a dataflow
     /// node feeding both a strategy and an event log declares `feeds` twice, and
-    /// [`crate::dataflow::reconcile`] already walks every `feeds` relation. Were
+    /// dataflow reconciliation walks every `feeds` relation. Were
     /// the lookup by edge name alone, the first declaration would win and the
     /// second target would be rejected as a bad target type.
     pub async fn relate(&self, from_id: &str, edge: &str, to_id: &str) -> Result<()> {

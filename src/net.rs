@@ -94,10 +94,11 @@ pub fn http_client(profile: Profile) -> reqwest::Client {
         .expect("http client builds with constant settings")
 }
 
-/// The handshake budget for a websocket feed. Separate from the read-idle bound
-/// ([`crate::plugins::ingress::data_source::FEED_IDLE_TIMEOUT`]): that one
-/// catches a socket that goes silent AFTER connecting; this one catches a host
-/// that never completes the handshake at all.
+/// The handshake budget for a websocket feed. Separate from a read-idle bound,
+/// which catches a socket that goes silent AFTER connecting; this one catches a
+/// host that never completes the handshake at all. (The venue adapters that
+/// carried the read-idle constant went with `plugins`; the distinction still
+/// applies to any feed built on this client.)
 pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Connect a websocket, bounded and instrumented.

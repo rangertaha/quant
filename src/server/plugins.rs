@@ -3,9 +3,9 @@
 //! Realizes the model in [docs/operate/config.md](../../docs/operate/config.md): every plugin
 //! declares its config as a [`FieldSpec`] list; values default from the plugin's
 //! `conf.d/<name>.toml` drop-in and are overridable via the API. A `Secret`
-//! field holds the *name* of an entry in the [`SecretStore`](super::secrets),
-//! resolved by name at construction — the credential material lives only in the
-//! secret store, never in `conf.d`.
+//! field holds the *name* of an entry in a secret store, resolved by name at
+//! construction — the credential material lives only in that store, never in
+//! `conf.d`.
 //!
 //! This is enforced on the `config` map: [`validate`] rejects any secret-typed
 //! key there (`FieldKind::Secret` never `accepts` a config value), and

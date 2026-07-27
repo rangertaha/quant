@@ -122,12 +122,6 @@ chacha20poly1305 = "0.10"
 # and resolves fresh permissions from the auth store per request.
 jsonwebtoken = "9"
 uuid = { version = "1", features = ["v4"] }
-crossterm = "0.29.0"
-# The operator console (`quant console`) renders with ratatui over the same
-# crossterm backend — immediate-mode frames, constraint layout, TestBackend
-# for snapshot-style UI tests.
-ratatui = "0.30"
-
 # Superuser (uid 0) detection for platform-aware path resolution — Unix only;
 # Windows has no uid concept and falls back to per-user paths.
 [target.'cfg(unix)'.dependencies]

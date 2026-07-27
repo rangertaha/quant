@@ -19,10 +19,10 @@
 //!   `reason=stalled` means the idle bound fired on a silent/half-open socket
 //!
 //! Instrumented at the risk gate ([`crate::engine::risk::Gate::evaluate`]) — the
-//! single choke point every money path funnels through — at fill application,
-//! and in the feed reconnect wrapper
-//! ([`crate::plugins::ingress::data_source::stream_trades_resilient`]). The feed
-//! counters exist because a stalled feed is otherwise invisible outside the log:
+//! single choke point every money path funnels through — and at fill
+//! application. The feed reconnect wrapper that fed the feed counters went with
+//! the venue adapters; the counters remain because a stalled feed is otherwise
+//! invisible outside the log:
 //! `disconnects{reason="stalled"}` rising, or `items` flatlining, is the signal
 //! that the engine is deciding on a frozen price.
 
