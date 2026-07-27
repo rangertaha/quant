@@ -20,7 +20,7 @@
 // is a not-yet-adopted element rather than dead weight — but it IS unused, and
 // saying so here beats letting the warning be silenced invisibly at the call
 // site. `Select`/`TextInput` editing arrives with the modal's edit stage.
-#![allow(dead_code)]
+
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -264,6 +264,33 @@ impl TextInput {
             .nth(i)
             .map(|(b, _)| b)
             .unwrap_or(self.value.len())
+    }
+
+    /// The value as spans, with the caret drawn ON the character it sits on.
+    ///
+    /// Split out of [`line`](Self::line) so a caller that already has its own
+    /// label — a form row, say — can place the value itself instead of taking
+    /// this component's prompt. `line` is now this plus a prompt.
+    pub fn spans(&self, theme: &Theme, focused: bool) -> Vec<Span<'static>> {
+        let chars: Vec<char> = self.value.chars().collect();
+        let (before, after) = chars.split_at(self.caret.min(chars.len()));
+        let mut spans = vec![Span::raw(before.iter().collect::<String>())];
+        if focused {
+            // The caret sits ON the next character (or a space at the end), so
+            // it is visible without a real terminal cursor.
+            let (at, rest) = match after.split_first() {
+                Some((c, rest)) => (c.to_string(), rest.iter().collect::<String>()),
+                None => (" ".to_string(), String::new()),
+            };
+            spans.push(Span::styled(
+                at,
+                theme.focus().add_modifier(Modifier::REVERSED),
+            ));
+            spans.push(Span::raw(rest));
+        } else {
+            spans.push(Span::raw(after.iter().collect::<String>()));
+        }
+        spans
     }
 
     /// Render as `prompt value` with the caret shown under focus, or a muted

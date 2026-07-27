@@ -225,7 +225,16 @@ struct Picker {
 
 /// One editable field, its widget decided by the schema property type.
 enum FieldInput {
-    Text(String),
+    /// A text box with a real caret.
+    ///
+    /// This used to be a bare `String` that only `push`ed and `pop`ped, so the
+    /// caret was implicitly at the end and stayed there: no Left/Right, no
+    /// Home/End, no editing the middle. Fixing a typo in the first character of
+    /// a long value meant deleting the whole value and retyping it, which is
+    /// most of why filling in a form was unpleasant. [`ui::TextInput`] already
+    /// implemented all of it — character-indexed caret, insert-at-caret,
+    /// Delete — and was sitting unused.
+    Text(super::ui::TextInput),
     Bool(bool),
     Choice {
         options: Vec<String>,
@@ -290,14 +299,14 @@ impl Form {
                     .unwrap_or(0);
                 FieldInput::Choice { options, sel }
             }
-            _ => FieldInput::Text(
+            _ => FieldInput::Text(super::ui::TextInput::new(
                 cur.map(|v| {
                     v.as_str()
                         .map(String::from)
                         .unwrap_or_else(|| v.to_string())
                 })
                 .unwrap_or_default(),
-            ),
+            )),
         };
         Field {
             key,
@@ -445,7 +454,7 @@ impl Form {
                         key: key.clone(),
                         label: key,
                         required,
-                        input: FieldInput::Text(shown),
+                        input: FieldInput::Text(super::ui::TextInput::new(shown)),
                         readonly: true,
                     });
                     continue;
@@ -492,7 +501,7 @@ impl Form {
             }
             match &f.input {
                 FieldInput::Text(t) => {
-                    let t = t.trim();
+                    let t = t.value().trim();
                     if t.is_empty() {
                         if f.required {
                             return Err(format!("'{}' is required", f.key));
@@ -2718,7 +2727,7 @@ impl App {
                 self.form = None;
                 return;
             }
-            KeyCode::Up => form.focus = form.focus.saturating_sub(1),
+            KeyCode::Up | KeyCode::BackTab => form.focus = form.focus.saturating_sub(1),
             KeyCode::Down | KeyCode::Tab => form.focus = (form.focus + 1).min(n),
             KeyCode::Enter => {
                 if form.focus == n {
@@ -2760,13 +2769,12 @@ impl App {
             _ => {
                 if let Some(field) = form.fields.get_mut(form.focus) {
                     match &mut field.input {
-                        FieldInput::Text(t) => match code {
-                            KeyCode::Char(c) => t.push(c),
-                            KeyCode::Backspace => {
-                                t.pop();
-                            }
-                            _ => {}
-                        },
+                        // The component consumes what it understands and returns
+                        // false for anything else, so Tab/Enter/Esc still reach
+                        // the form's own handling above.
+                        FieldInput::Text(t) => {
+                            t.handle(code);
+                        }
                         FieldInput::Bool(b) => {
                             if matches!(code, KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right) {
                                 *b = !*b;
@@ -3628,14 +3636,27 @@ impl App {
         let mut lines: Vec<Line> = Vec::new();
         for (i, field) in form.fields.iter().enumerate() {
             let focused = i == form.focus;
+            let req = if field.required { "*" } else { " " };
+            let style = if focused {
+                self.theme.focus()
+            } else {
+                ratatui::style::Style::default()
+            };
+            // A text field draws its own caret, WHERE the caret actually is.
+            // The old code appended a bar to the end of the value, which was
+            // only ever right because the value could not be edited anywhere
+            // else.
+            if let FieldInput::Text(t) = &field.input {
+                let mut spans = vec![Span::styled(
+                    format!("{req}{:<14} ", field.label),
+                    style,
+                )];
+                spans.extend(t.spans(&self.theme, focused));
+                lines.push(Line::from(spans));
+                continue;
+            }
             let value = match &field.input {
-                FieldInput::Text(t) => {
-                    if focused {
-                        format!("{t}▏")
-                    } else {
-                        t.clone()
-                    }
-                }
+                FieldInput::Text(_) => unreachable!("handled above"),
                 FieldInput::Bool(b) => (if *b { "[x]" } else { "[ ]" }).to_string(),
                 FieldInput::Choice { options, sel } => {
                     format!(
@@ -3649,12 +3670,6 @@ impl App {
                         options.get(*sel).map(|(_, l)| l.as_str()).unwrap_or("—")
                     )
                 }
-            };
-            let req = if field.required { "*" } else { " " };
-            let style = if focused {
-                self.theme.focus()
-            } else {
-                ratatui::style::Style::default()
             };
             lines.push(Line::from(vec![
                 Span::styled(format!("{req}{:<14} ", field.label), style),
@@ -5075,7 +5090,7 @@ mod tests {
         // enabled synthetic + 3 fields
         assert_eq!(form.fields.len(), 4);
         assert!(matches!(form.fields[0].input, FieldInput::Bool(true)));
-        assert!(matches!(&form.fields[1].input, FieldInput::Text(t) if t == "https://x"));
+        assert!(matches!(&form.fields[1].input, FieldInput::Text(t) if t.value() == "https://x"));
         assert!(matches!(
             &form.fields[2].input,
             FieldInput::Choice { sel: 1, .. }
@@ -5427,6 +5442,76 @@ mod tests {
     /// so it takes the middle of the body rather than rising from the bottom
     /// edge clipped to a fraction of the height — which cut off the very list
     /// it exists to show.
+    /// A form field is a real text box: the caret moves, and an edit lands
+    /// where the caret is.
+    ///
+    /// It used to be a bare `String` that only appended and backspaced, so
+    /// fixing the first character of a long value meant deleting all of it.
+    #[test]
+    fn a_form_field_can_be_edited_anywhere_not_just_at_the_end() {
+        use crossterm::event::KeyCode;
+        let mut app = sample_app();
+        app.snapshot.insert("/entity/types", schema_snapshot());
+        app.form = Some(Form::build(
+            &app.snapshot,
+            "trader",
+            None,
+            &serde_json::Map::new(),
+        ));
+
+        for c in "Grcae".chars() {
+            app.form_key(KeyCode::Char(c));
+        }
+        let val = |app: &App| match &app.form.as_ref().expect("form").fields[0].input {
+            FieldInput::Text(t) => t.value().to_string(),
+            _ => panic!("field 0 is text"),
+        };
+        assert_eq!(val(&app), "Grcae");
+
+        // Fix the transposition in the MIDDLE: walk left and re-type.
+        for _ in 0..3 {
+            app.form_key(KeyCode::Left);
+        }
+        app.form_key(KeyCode::Delete);
+        app.form_key(KeyCode::Delete);
+        app.form_key(KeyCode::Char('a'));
+        app.form_key(KeyCode::Char('c'));
+        assert_eq!(val(&app), "Grace", "edited in place, not retyped");
+
+        // Home/End reach both ends.
+        app.form_key(KeyCode::Home);
+        app.form_key(KeyCode::Char('>'));
+        assert_eq!(val(&app), ">Grace");
+        app.form_key(KeyCode::End);
+        app.form_key(KeyCode::Char('<'));
+        assert_eq!(val(&app), ">Grace<");
+    }
+
+    /// Shift-Tab walks BACK through the fields. Only `Up` did before, so a
+    /// keyboard-only operator who overshot with Tab had to reach for an arrow.
+    #[test]
+    fn shift_tab_walks_the_form_backwards() {
+        use crossterm::event::KeyCode;
+        let mut app = sample_app();
+        app.snapshot.insert("/entity/types", schema_snapshot());
+        app.form = Some(Form::build(
+            &app.snapshot,
+            "trader",
+            None,
+            &serde_json::Map::new(),
+        ));
+        let focus = |app: &App| app.form.as_ref().expect("form").focus;
+        app.form_key(KeyCode::Tab);
+        app.form_key(KeyCode::Tab);
+        assert_eq!(focus(&app), 2);
+        app.form_key(KeyCode::BackTab);
+        assert_eq!(focus(&app), 1);
+        // And it stops at the top rather than wrapping past it.
+        app.form_key(KeyCode::BackTab);
+        app.form_key(KeyCode::BackTab);
+        assert_eq!(focus(&app), 0);
+    }
+
     #[test]
     fn the_help_page_is_centred_and_never_covers_the_bars() {
         let mut app = sample_app();
@@ -6216,7 +6301,7 @@ mod tests {
         assert!(form.collect().is_err());
         // fill it, pick tier=silver, toggle active
         if let FieldInput::Text(t) = &mut form.fields[0].input {
-            *t = "Ada".into();
+            *t = super::super::ui::TextInput::new("Ada");
         }
         if let FieldInput::Choice { sel, .. } = &mut form.fields[1].input {
             *sel = 1;
@@ -6238,7 +6323,7 @@ mod tests {
         cur.insert("name".into(), serde_json::json!("Grace"));
         cur.insert("tier".into(), serde_json::json!("silver"));
         let form = Form::build(&snap, "trader", Some("entity:g1".into()), &cur);
-        assert!(matches!(&form.fields[0].input, FieldInput::Text(t) if t == "Grace"));
+        assert!(matches!(&form.fields[0].input, FieldInput::Text(t) if t.value() == "Grace"));
         assert!(matches!(
             &form.fields[1].input,
             FieldInput::Choice { sel: 1, .. }
