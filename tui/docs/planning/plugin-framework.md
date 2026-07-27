@@ -179,6 +179,42 @@ Open question to settle before building: may a scripted command do what a
 the same ceiling, since the confirm already exists and a second ceiling is a
 second thing to get wrong.
 
+## Plugin configuration
+
+Each plugin reads its own file from the console's config directory, under the
+same contract as `settings.json`, `theme.json`, `sources.json` and
+`keybindings.json`: **read if present, defaults if not, malformed warns rather
+than refusing to start, and seeded on first run.**
+
+```
+~/.config/quant/console/
+  settings.json  theme.json  sources.json  keybindings.json   # the console's
+  plugins/
+    influx.json        # one per plugin, named for it
+    orderbook.json
+```
+
+Seeding goes through `config::ensure`, which already exists and already holds
+the rule that there is ONE seeding routine rather than one per module. A plugin
+supplies its path and its default text; `config::all()` becomes the built-in
+four PLUS whatever the registry contributes, instead of a fixed list. So a
+plugin gets a file the operator can open on first run, and cannot invent its own
+half of the contract.
+
+**Secrets do not go in it.** A SurrealDB password, an InfluxDB token and NATS
+credentials are exactly what these files would otherwise hold, sitting in a
+user config directory at whatever mode the umask gave them. The rule:
+
+- a config value may NAME an environment variable — `token = "$QUANT_INFLUX_TOKEN"` —
+  and the loader resolves it,
+- an unresolved `$VAR` is a *visible* error on that source (`failed`, with the
+  variable named), never an empty string quietly used as a password,
+- a plugin that wants a literal secret in the file gets it written `0600` on
+  Unix, and the status line says the file is holding a credential.
+
+The engine already reads `QUANT_INFLUXDB_TOKEN` from the environment; a console
+plugin pointing at the same variable means one credential, configured once.
+
 ## Build order
 
 1. `DataSource` trait + registry keyed on `sources.json`'s `kind`, and the
@@ -191,7 +227,8 @@ second thing to get wrong.
    features.
 5. `plugin.toml` discovery, wrapping today's `widgets/*.rhai` as the degenerate
    case.
-6. `commands()`, then `:plugins` — list, trust, reload, and *why a plugin did
+6. Per-plugin config through `config::ensure`, with `$VAR` resolution.
+7. `commands()`, then `:plugins` — list, trust, reload, and *why a plugin did
    not load*.
 
 ## What this does not do
