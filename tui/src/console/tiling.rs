@@ -4696,10 +4696,22 @@ impl App {
             "move-right" if self.float_focus.is_some() => { let _ = self.move_float(n * 20, 0, 0, 0); }
             "move-up" if self.float_focus.is_some() => { let _ = self.move_float(0, -(n * 20), 0, 0); }
             "move-down" if self.float_focus.is_some() => { let _ = self.move_float(0, n * 20, 0, 0); }
-            "move-left" => drop(self.focused_layer_mut().move_focused(Dir::Left)),
-            "move-right" => drop(self.focused_layer_mut().move_focused(Dir::Right)),
-            "move-up" => drop(self.focused_layer_mut().move_focused(Dir::Up)),
-            "move-down" => drop(self.focused_layer_mut().move_focused(Dir::Down)),
+            "move-left" => {
+                let sel = self.selected;
+                let _ = self.focused_layer_mut().move_focused(sel, Dir::Left);
+            }
+            "move-right" => {
+                let sel = self.selected;
+                let _ = self.focused_layer_mut().move_focused(sel, Dir::Right);
+            }
+            "move-up" => {
+                let sel = self.selected;
+                let _ = self.focused_layer_mut().move_focused(sel, Dir::Up);
+            }
+            "move-down" => {
+                let sel = self.selected;
+                let _ = self.focused_layer_mut().move_focused(sel, Dir::Down);
+            }
             // split/add open the widget picker; the chosen kind is placed.
             "split-rows" => self.open_picker(Place::SplitRows),
             "split-cols" => self.open_picker(Place::SplitCols),

@@ -971,36 +971,198 @@ impl Tile {
         changed
     }
 
-    /// Move the focused subtree one step in `dir` by swapping it with the
-    /// neighbouring sibling in a matching-orientation ancestor.
-    pub fn move_focused(&mut self, dir: Dir) -> bool {
-        let path = self.focus_path();
-        for depth in (0..path.len()).rev() {
-            let chosen = path[depth];
-            let split = self.at_path_mut(&path[..depth]);
-            if let Tile::Split {
-                layout,
-                children,
-                focused,
-                ..
-            } = split
-            {
-                if layout.orientation() != dir.orientation() {
-                    continue;
-                }
-                let target = if dir.forward() {
-                    (chosen + 1 < children.len()).then_some(chosen + 1)
-                } else {
-                    chosen.checked_sub(1)
+    /// The path of the node a MOVE acts on: the selected container, or the
+    /// focused pane when there is no selection.
+    ///
+    /// Not `container_path`, which answers a different question — it falls back
+    /// to the pane's PARENT, because that is the container a layout command
+    /// acts on. A move with nothing selected moves the pane itself.
+    fn moving_path(&self, selected: Option<u64>) -> Vec<usize> {
+        if selected.is_some() {
+            let c = self.container_path(selected);
+            if self.at_path(&c).map(Tile::id) == selected {
+                return c;
+            }
+        }
+        self.focus_path()
+    }
+
+    /// Move the selected node one step in `dir` — i3's `move <direction>`.
+    ///
+    /// Walk up to the nearest ancestor whose orientation matches the direction,
+    /// then look at the sibling that way:
+    ///
+    /// * a PANE — swap with it, staying at this depth;
+    /// * a CONTAINER — go INTO it, one level deeper, landing at the near edge;
+    /// * nothing (we are at the edge) — come OUT of this ancestor, one level
+    ///   shallower, landing beside it in its own parent.
+    ///
+    /// The last two are what let a layout be rearranged at all. Swapping alone
+    /// could only ever permute a container's children, so a pane could never
+    /// join the column beside it or leave the one it was in — the only way out
+    /// was to close the pane and add it again somewhere else, losing whatever
+    /// state the widget held.
+    ///
+    /// Promotion stops at the layer's root: a pane pushed past the edge of a
+    /// workspace would become a sibling of the workspaces, which is not a place
+    /// a pane can be.
+    pub fn move_focused(&mut self, selected: Option<u64>, dir: Dir) -> bool {
+        let node_path = self.moving_path(selected);
+        if node_path.is_empty() {
+            return false;
+        }
+        // Follow the MOVED node afterwards, by the pane inside it — a container
+        // that arrived somewhere the operator cannot see is a container they
+        // have lost.
+        let keep = self
+            .at_path(&node_path)
+            .and_then(Tile::focused_leaf)
+            .map(Tile::id);
+
+        for depth in (0..node_path.len()).rev() {
+            let idx = node_path[depth];
+            let ancestor = node_path[..depth].to_vec();
+            let (matches, len) = match self.at_path(&ancestor) {
+                Some(Tile::Split {
+                    layout, children, ..
+                }) => (layout.orientation() == dir.orientation(), children.len()),
+                _ => continue,
+            };
+            if !matches {
+                continue;
+            }
+            let neighbour = if dir.forward() {
+                (idx + 1 < len).then_some(idx + 1)
+            } else {
+                idx.checked_sub(1)
+            };
+            // Is this ancestor the node's OWN parent? If it is higher up, the
+            // node is inside one of its children rather than beside them, and
+            // i3's answer is to bring the node OUT to this level, beside the
+            // subtree it was in — not to drag that whole subtree along. Moving
+            // right out of a column should take the pane, not the column.
+            if depth + 1 != node_path.len() {
+                let at = if dir.forward() { idx + 1 } else { idx };
+                let last = node_path.len() - 1;
+                let parent = node_path[..last].to_vec();
+                let Some(node) = self.take_child(&parent, node_path[last]) else {
+                    return false;
                 };
-                if let Some(t) = target {
-                    children.swap(chosen, t);
-                    *focused = t;
+                // The ancestor's own children are untouched by that removal —
+                // the node came from deeper, and nothing has normalized yet —
+                // so `idx` still names the subtree it came out of.
+                self.put_child(&ancestor, at, node);
+                self.settle(keep);
+                return true;
+            }
+            match neighbour {
+                Some(n) => {
+                    let into = matches!(self.at_path(&ancestor), Some(Tile::Split { children, .. })
+                        if matches!(children[n], Tile::Split { .. }));
+                    let node = self.take_child(&ancestor, idx);
+                    let Some(node) = node else { return false };
+                    if into {
+                        // Descend. After removing `idx`, a neighbour that was
+                        // ahead of it has shifted back by one.
+                        let n = if n > idx { n - 1 } else { n };
+                        let mut target = ancestor.clone();
+                        target.push(n);
+                        // The NEAR edge: coming from the left you arrive at the
+                        // container's left end.
+                        let at = if dir.forward() {
+                            0
+                        } else {
+                            self.child_count(&target)
+                        };
+                        self.put_child(&target, at, node);
+                    } else {
+                        let at = if dir.forward() { idx + 1 } else { idx - 1 };
+                        self.put_child(&ancestor, at, node);
+                    }
+                    self.settle(keep);
+                    return true;
+                }
+                None => {
+                    // At the edge. Come out one level — unless this ancestor IS
+                    // the layer's root, which has no outside.
+                    if depth == 0 {
+                        continue;
+                    }
+                    let parent = node_path[..depth - 1].to_vec();
+                    // Nor into a FIXED root. In the tiling layer that is the
+                    // workspace strip, whose children are workspaces: a pane
+                    // pushed past the edge of its workspace would land beside
+                    // them as a top-level pane, which is not a place a pane can
+                    // be. A float's own root is not fixed, so a pane can still
+                    // come out to the top of the float it is in.
+                    if parent.is_empty() && self.is_fixed() {
+                        continue;
+                    }
+                    let a_idx = node_path[depth - 1];
+                    let Some(node) = self.take_child(&ancestor, idx) else {
+                        return false;
+                    };
+                    let at = if dir.forward() { a_idx + 1 } else { a_idx };
+                    self.put_child(&parent, at, node);
+                    self.settle(keep);
                     return true;
                 }
             }
         }
         false
+    }
+
+    /// Take child `idx` out of the split at `path`, re-equalising what is left.
+    fn take_child(&mut self, path: &[usize], idx: usize) -> Option<Tile> {
+        let Tile::Split {
+            children,
+            weights,
+            focused,
+            ..
+        } = self.at_path_mut(path)
+        else {
+            return None;
+        };
+        if idx >= children.len() {
+            return None;
+        }
+        let out = children.remove(idx);
+        *weights = equal_weights(children.len());
+        *focused = idx.min(children.len().saturating_sub(1));
+        Some(out)
+    }
+
+    /// Put `node` into the split at `path` at `at`, focusing it there.
+    fn put_child(&mut self, path: &[usize], at: usize, node: Tile) {
+        let Tile::Split {
+            children,
+            weights,
+            focused,
+            ..
+        } = self.at_path_mut(path)
+        else {
+            return;
+        };
+        let at = at.min(children.len());
+        children.insert(at, node);
+        *weights = equal_weights(children.len());
+        *focused = at;
+    }
+
+    /// How many children the split at `path` has.
+    fn child_count(&self, path: &[usize]) -> usize {
+        match self.at_path(path) {
+            Some(Tile::Split { children, .. }) => children.len(),
+            _ => 0,
+        }
+    }
+
+    /// Normalize and put the focus back on the pane that moved.
+    fn settle(&mut self, keep: Option<u64>) {
+        self.normalize();
+        if let Some(id) = keep {
+            self.focus_leaf(id);
+        }
     }
 }
 
@@ -1257,7 +1419,13 @@ mod tests {
     /// an ordinary subtree has to put that subtree one level down — the same
     /// shape the console has.
     fn rooted(inner: Tile) -> Tile {
-        Tile::split(SplitLayout::Tabbed, vec![inner])
+        // PINNED, as `App::new` pins it. The strip being fixed is what stops a
+        // pane being promoted out of its workspace, so a helper that left it
+        // dynamic would be a different shape from the console in the one way
+        // these tests care about.
+        let mut t = Tile::split(SplitLayout::Tabbed, vec![inner]);
+        t.set_fixed(true);
+        t
     }
 
     /// The one workspace of a `rooted` tree.
@@ -1328,6 +1496,184 @@ mod tests {
     /// they have to become containers or they cannot be numbered, themed or
     /// pinned. The exemption is what stops normalize from immediately undoing
     /// the wrap, which is what invariant 1 would otherwise do.
+    /// Moving INTO a neighbouring container — i3's `move` when the sibling in
+    /// that direction is a split rather than a window.
+    #[test]
+    fn moving_into_a_neighbouring_container_descends() {
+        // ws[ Cols[ a, Rows[ b, c ] ] ] — push `a` right, into the Rows.
+        let rows = split(SplitLayout::Rows, vec![Tile::leaf("b"), Tile::leaf("c")]);
+        let mut t = rooted(split(SplitLayout::Cols, vec![Tile::leaf("a"), rows]));
+        t.normalize();
+        let a = match workspace_of(&t) {
+            Tile::Split { children, .. } => children[0].id(),
+            _ => unreachable!(),
+        };
+        t.focus_leaf(a);
+
+        assert!(t.move_focused(None, Dir::Right), "it moved");
+        // The Cols is left holding one child and is the workspace, so it stays;
+        // `a` is now the FIRST child of the Rows — the near edge, since it
+        // arrived from the left.
+        let inner = match workspace_of(&t) {
+            Tile::Split { children, .. } => &children[0],
+            _ => unreachable!(),
+        };
+        match inner {
+            Tile::Split {
+                layout: SplitLayout::Rows,
+                children,
+                ..
+            } => {
+                assert_eq!(children.len(), 3, "it joined them: {children:?}");
+                assert_eq!(children[0].id(), a, "at the near edge");
+            }
+            other => panic!("descended into the Rows: {other:?}"),
+        }
+        assert_eq!(
+            t.focused_leaf().map(Tile::id),
+            Some(a),
+            "and the focus went with it"
+        );
+    }
+
+    /// Moving OUT at the edge — i3's `move` when there is no sibling that way.
+    #[test]
+    fn moving_past_the_edge_promotes_one_level() {
+        // ws[ Cols[ a, Rows[ b, c ] ] ] — push `b` up, out of the Rows.
+        let rows = split(SplitLayout::Rows, vec![Tile::leaf("b"), Tile::leaf("c")]);
+        let mut t = rooted(split(SplitLayout::Cols, vec![Tile::leaf("a"), rows]));
+        t.normalize();
+        let b = match workspace_of(&t) {
+            Tile::Split { children, .. } => match &children[1] {
+                Tile::Split { children, .. } => children[0].id(),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        t.focus_leaf(b);
+
+        assert!(t.move_focused(None, Dir::Up), "it moved");
+        // Out of the Rows and into the Cols, ahead of it. The Rows is left with
+        // one child and collapses, so the workspace is three columns.
+        match workspace_of(&t) {
+            Tile::Split {
+                layout: SplitLayout::Cols,
+                children,
+                ..
+            } => {
+                assert_eq!(children.len(), 3, "promoted: {children:?}");
+                assert_eq!(children[1].id(), b, "landing beside the container it left");
+                assert!(children.iter().all(Tile::is_leaf));
+            }
+            other => panic!("still a Cols workspace: {other:?}"),
+        }
+        assert_eq!(t.focused_leaf().map(Tile::id), Some(b), "focus followed");
+    }
+
+    /// A pane cannot be pushed out of its WORKSPACE — past that edge it would
+    /// become a sibling of the workspaces, which is not a place a pane can be.
+    #[test]
+    fn a_pane_cannot_be_promoted_out_of_its_workspace() {
+        let mut t = rooted(split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b")],
+        ));
+        t.normalize();
+        let before = format!("{t:?}");
+        // `a` is at the left edge of the workspace, and the workspace is the
+        // outermost thing a pane can be in.
+        assert!(!t.move_focused(None, Dir::Left), "refused");
+        assert_eq!(format!("{t:?}"), before, "and nothing moved");
+    }
+
+    /// When the matching ancestor is NOT the node's own parent, the node comes
+    /// OUT to that level beside the subtree it was in — it does not drag the
+    /// subtree along.
+    ///
+    /// Moving right out of a column should take the pane, not the column. The
+    /// old move swapped at the ancestor, so `move right` from inside a column
+    /// picked up the whole column and put it down on the other side of its
+    /// neighbour — every pane in it went somewhere the operator did not ask.
+    #[test]
+    fn a_pane_leaves_its_own_container_rather_than_dragging_it() {
+        // ws[ Cols[ Rows[a, b], c ] ] — `a` moves right, out of the Rows.
+        let rows = split(SplitLayout::Rows, vec![Tile::leaf("a"), Tile::leaf("b")]);
+        let mut t = rooted(split(SplitLayout::Cols, vec![rows, Tile::leaf("c")]));
+        t.normalize();
+        let ((a, b_id), c) = match workspace_of(&t) {
+            Tile::Split { children, .. } => (
+                match &children[0] {
+                    Tile::Split { children, .. } => (children[0].id(), children[1].id()),
+                    _ => unreachable!(),
+                },
+                children[1].id(),
+            ),
+            _ => unreachable!(),
+        };
+        t.focus_leaf(a);
+
+        assert!(t.move_focused(None, Dir::Right), "it moved");
+        // `a` came out beside the Rows it was in; the Rows was left holding `b`
+        // alone and collapsed into it.
+        match workspace_of(&t) {
+            Tile::Split { children, .. } => {
+                let ids: Vec<u64> = children.iter().map(Tile::id).collect();
+                assert_eq!(ids, vec![b_id, a, c], "b, a, c across: {children:?}");
+            }
+            other => panic!("a Cols workspace: {other:?}"),
+        }
+        assert_eq!(t.focused_leaf().map(Tile::id), Some(a), "focus followed");
+    }
+
+    /// With a container SELECTED, the move acts on the CONTAINER — which is a
+    /// different move from the one the pane inside it would make.
+    #[test]
+    fn a_selected_container_moves_as_one() {
+        // ws[ Cols[ Rows[a, b], c ] ], focus on `a`.
+        let build = || {
+            let rows = split(SplitLayout::Rows, vec![Tile::leaf("a"), Tile::leaf("b")]);
+            let mut t = rooted(split(SplitLayout::Cols, vec![rows, Tile::leaf("c")]));
+            t.normalize();
+            let (rows_id, a) = match workspace_of(&t) {
+                Tile::Split { children, .. } => (
+                    children[0].id(),
+                    match &children[0] {
+                        Tile::Split { children, .. } => children[0].id(),
+                        _ => unreachable!(),
+                    },
+                ),
+                _ => unreachable!(),
+            };
+            t.focus_leaf(a);
+            (t, rows_id, a)
+        };
+
+        // No selection: the PANE leaves the Rows (see the test above).
+        let (mut pane_move, _, _) = build();
+        assert!(pane_move.move_focused(None, Dir::Right));
+        assert_eq!(
+            workspace_of(&pane_move).pane_count(),
+            3,
+            "still three panes"
+        );
+        let flat = matches!(workspace_of(&pane_move), Tile::Split { children, .. }
+            if children.iter().all(Tile::is_leaf));
+        assert!(flat, "the Rows collapsed behind it");
+
+        // Rows SELECTED: the container swaps with `c`, whole, and stays a
+        // container.
+        let (mut container_move, rows_id, _) = build();
+        assert!(container_move.move_focused(Some(rows_id), Dir::Right));
+        match workspace_of(&container_move) {
+            Tile::Split { children, .. } => {
+                assert_eq!(children.len(), 2, "two columns: {children:?}");
+                assert_eq!(children[1].id(), rows_id, "the container moved past `c`");
+                assert_eq!(children[1].pane_count(), 2, "carrying both its panes");
+            }
+            other => panic!("a split: {other:?}"),
+        }
+    }
+
     #[test]
     fn a_top_level_pane_becomes_a_workspace_and_stays_one() {
         let mut t = split(
@@ -1743,11 +2089,11 @@ mod tests {
             vec![Tile::leaf("a"), Tile::leaf("b"), Tile::leaf("c")],
         );
         // focus 'a', move right → [b, a, c], focus follows to index 1
-        assert!(t.move_focused(Dir::Right));
+        assert!(t.move_focused(None, Dir::Right));
         check(&t, 0);
         assert_eq!(kinds(&t), vec!["b", "a", "c"]);
         assert_eq!(t.focused_leaf().map(focused_kind), Some("a".to_string()));
-        assert!(!t.move_focused(Dir::Up), "no vertical sibling in Cols");
+        assert!(!t.move_focused(None, Dir::Up), "no vertical sibling in Cols");
     }
 
     // --- randomized property test -------------------------------------------
