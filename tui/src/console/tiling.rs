@@ -6119,7 +6119,20 @@ mod tests {
             serde_json::json!({"brokers": [{"connected": true, "paper": false}]}),
         );
         let f = frame(&mut app, 60, 10);
-        assert!(f.contains("account · LIVE"), "live widget tag: {f}");
+        // The NAME is gone from the border; the money-at-risk tag is not.
+        // Scoped to the border LINE: the tab strip and the status bar both name
+        // the focused widget on purpose, and that is not what moved.
+        let border = |f: &str| {
+            f.lines()
+                .find(|l| l.contains('┌'))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(border(&f).contains("LIVE"), "live widget tag: {f}");
+        assert!(
+            !border(&f).to_ascii_lowercase().contains("account"),
+            "no name on the border: {f}"
+        );
 
         // Paper broker → no tag on the widget border.
         app.snapshot.insert(
@@ -6127,7 +6140,7 @@ mod tests {
             serde_json::json!({"brokers": [{"connected": true, "paper": true}]}),
         );
         let f = frame(&mut app, 60, 10);
-        assert!(!f.contains("account · LIVE"), "no live tag on paper: {f}");
+        assert!(!border(&f).contains("LIVE"), "no live tag on paper: {f}");
     }
 
     #[test]
@@ -6541,14 +6554,16 @@ mod tests {
             ]}),
         );
         // Header + both rows render; normal mode shows NO chrome (uncluttered),
-        // and the border shows the type, not the kind.
         let out = frame(&mut app, 60, 12);
         assert!(
             out.contains("NAME") && out.contains("STATE"),
             "header: {out}"
         );
         assert!(out.contains("Ada") && out.contains("Grace"), "rows: {out}");
-        assert!(out.contains("trader"), "border shows the type: {out}");
+        assert!(
+            !out.contains("trader"),
+            "the border carries no name — it is on the tab strip already: {out}"
+        );
         assert!(!out.contains("NORMAL"), "normal mode has no chrome: {out}");
         // j moves the cursor to the second record (routed to the grid).
         app.handle_key(key(KeyCode::Char('j'), false));

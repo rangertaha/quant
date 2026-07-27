@@ -189,7 +189,7 @@ pub(crate) fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool
 }
 
 fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut Ctx) {
-    let Tile::Leaf { id, name, widget } = tile else {
+    let Tile::Leaf { id, widget, .. } = tile else {
         return;
     };
     let (theme, snap) = (cx.theme, cx.snap);
@@ -200,8 +200,7 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
             cx.store.insert(*id, w);
         }
     }
-    let label = Rename::label_for(cx.rename, RenameTarget::Pane(*id))
-        .unwrap_or_else(|| leaf_label(name.as_deref(), widget));
+    let renaming = Rename::label_for(cx.rename, RenameTarget::Pane(*id));
     // The trading mode of the widget's data drives its border tint: LIVE reads
     // red (money at risk), TESTING amber, paper/other plain.
     let dmode = cx
@@ -218,8 +217,8 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         _ => dmode,
     };
     let dtag = match dmode {
-        DataMode::Live => " · LIVE",
-        DataMode::Testing => " · TEST",
+        DataMode::Live => "LIVE",
+        DataMode::Testing => "TEST",
         _ => "",
     };
     // Title carries the data mode tag + the widget's interaction mode.
@@ -228,9 +227,27 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         .get(id)
         .and_then(|w| w.mode())
         .map(str::to_uppercase);
-    let title = match &mode {
-        Some(m) => format!(" {label}{dtag} · {m} "),
-        None => format!(" {label}{dtag} "),
+    // The pane's NAME is not drawn on the border. It is already on the tab
+    // strip and in the config editor, and repeating it here spent a line of
+    // frame on something the operator picked and is looking straight at — while
+    // pushing the parts that are NOT redundant (the data-mode tag, the
+    // interaction mode) further from the eye.
+    //
+    // Two things still put text there, and both are exceptions on purpose:
+    // a rename in progress, because the operator is editing a name and has to
+    // see what they are typing where they are typing it; and the LIVE/TEST tag,
+    // which is the money-at-risk signal and never optional.
+    // Built from parts and joined, rather than formatted with a separator baked
+    // into each piece: with the name gone, a `" · LIVE"` written that way leaves
+    // the border reading `┌ · LIVE`, a separator with nothing on its left.
+    let parts: Vec<&str> = [renaming.as_deref().unwrap_or(""), dtag, mode.as_deref().unwrap_or("")]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect();
+    let title = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {} ", parts.join(" · "))
     };
     let (border_style, title_style) = match dmode {
         DataMode::Live => {
@@ -557,9 +574,15 @@ mod tests {
             frame.contains("MONITOR") && frame.contains("RISK"),
             "tab strip (uppercase): {frame}"
         );
+        // Panes are identified by the CONTENT they draw, not by a name on the
+        // border — the border no longer carries one.
         assert!(
-            frame.contains("bots") && frame.contains("runs"),
-            "both panes: {frame}"
+            frame.contains("INSTRUMENT") && frame.contains("RETURN"),
+            "both panes drew their own content: {frame}"
+        );
+        assert!(
+            !frame.contains("bots"),
+            "the pane's name is not repeated on its border: {frame}"
         );
         assert!(
             !frame.contains("alerts"),
@@ -577,8 +600,12 @@ mod tests {
             *focused = 1; // focus runs
         }
         let frame = draw(&t, 100, 12);
-        // both leaves rendered as bordered boxes with their kind
-        assert!(frame.contains("bots") && frame.contains("runs"), "{frame}");
+        // Both leaves rendered as bordered boxes. Identified by their own
+        // headers: the border carries no name.
+        assert!(
+            frame.contains("INSTRUMENT") && frame.contains("RETURN"),
+            "{frame}"
+        );
         assert!(
             frame.contains('┌') || frame.contains('│'),
             "borders drawn: {frame}"
