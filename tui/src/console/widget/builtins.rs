@@ -116,17 +116,24 @@ impl RunsWidget {
             .map(|arr| {
                 arr.iter()
                     .map(|r| {
-                        let ret = r.get("total_return").and_then(Value::as_f64).unwrap_or(0.0);
-                        let tone = if ret >= 0.0 { Tone::Ok } else { Tone::Danger };
+                        // An ABSENT return is not a flat one. `unwrap_or(0.0)`
+                        // drew a still-running or failed run as a green
+                        // "+0.00%" — a P&L figure the run never reported,
+                        // indistinguishable from a real break-even.
+                        let ret = r.get("total_return").and_then(Value::as_f64);
+                        let cell = match ret {
+                            Some(x) => GridCell::text(format!("{:+.2}%", x * 100.0))
+                                .valued(x * 100.0)
+                                .toned(if x >= 0.0 { Tone::Ok } else { Tone::Danger }),
+                            None => GridCell::text("—").toned(Tone::Muted),
+                        };
                         GridRow {
                             key: sstr(r, "id"),
                             cells: vec![
                                 GridCell::text(sstr(r, "id")),
                                 GridCell::text(sstr(r, "kind")),
                                 GridCell::text(sstr(r, "symbol")),
-                                GridCell::text(format!("{:+.2}%", ret * 100.0))
-                                    .valued(ret * 100.0)
-                                    .toned(tone),
+                                cell,
                             ],
                         }
                     })
@@ -1238,6 +1245,40 @@ mod records_key_tests {
                 panic!("'{c}' escaped while typing: {reqs:?}");
             }
         }
+    }
+
+    /// An unknown number is drawn as unknown, never as a value.
+    ///
+    /// `snum` mapped a MISSING key to `—` but a JSON `null` to the word
+    /// "null" — printed in a numeric column, and used as the notices row KEY,
+    /// where every null-`seq` row then collided on the identity "null". And a
+    /// run with no return was drawn as a green `+0.00%`: a P&L figure the run
+    /// never reported, indistinguishable from a real break-even.
+    #[test]
+    fn a_null_is_drawn_as_unknown_not_as_data() {
+        assert_eq!(snum(&serde_json::json!({ "price": null }), "price"), "—");
+        assert_eq!(snum(&serde_json::json!({}), "price"), "—");
+        assert_eq!(snum(&serde_json::json!({ "price": 12.5 }), "price"), "12.5");
+
+        let mut snap = Snapshot::default();
+        snap.insert(
+            "/runs",
+            serde_json::json!({ "runs": [
+                { "id": "done", "kind": "backtest", "symbol": "BTC", "total_return": 0.0 },
+                { "id": "running", "kind": "paper", "symbol": "BTC", "total_return": null },
+            ]}),
+        );
+        let (_, rows) = RunsWidget::new(&BTreeMap::new()).data(&snap);
+        let ret = |i: usize| rows[i].cells[3].clone();
+        assert_eq!(
+            ret(0).text,
+            "+0.00%",
+            "a real break-even still reads as one"
+        );
+        assert_eq!(ret(0).tone, Tone::Ok);
+        assert_eq!(ret(1).text, "—", "an absent return is not a flat one");
+        assert_eq!(ret(1).tone, Tone::Muted);
+        assert_eq!(ret(1).num, None, "and it is not comparable as zero");
     }
 
     /// Sanity: in NORMAL mode the widget still owns its CRUD keys.

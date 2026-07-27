@@ -624,8 +624,15 @@ pub(crate) fn alert_request(source: &str, fa: super::grid::FiredAlert) -> Reques
     }
 }
 
+/// A payload field as display text, with `—` for "not there".
+///
+/// A JSON `null` is "not there" exactly as much as a missing key is — it used
+/// to fall through to `Value::to_string()` and print the word `null` in a
+/// numeric column, and where the field is used as a row KEY (notices `seq`)
+/// every null-valued row collided on the identity `"null"`.
 pub(crate) fn snum(v: &Value, k: &str) -> String {
     v.get(k)
+        .filter(|x| !x.is_null())
         .map(|x| {
             x.as_str()
                 .map(String::from)
