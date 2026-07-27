@@ -182,6 +182,38 @@ pub fn hints(theme: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Eighth-width blocks, so a bar can end part way through a cell.
+///
+/// A terminal bar quantised to whole cells cannot tell 3% from 3.9% in twenty
+/// columns; the eighths give three more bits of resolution for free, and every
+/// terminal that can draw `█` can draw them.
+const EIGHTHS: [&str; 8] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
+
+/// A filled bar `frac` of the way across `width` columns, to the nearest eighth.
+///
+/// The console's ONE meter: the movers chart's bars and the status bar's
+/// progress are the same picture at different sizes, and a second
+/// implementation is how they come to round differently.
+///
+/// `frac` outside `[0, 1]` is clamped rather than trusted — it is a ratio of two
+/// live numbers, and one bad value must not draw past the column it was given.
+/// A non-zero fraction always gets at least a sliver, so "barely started" never
+/// renders as "not started".
+pub fn meter(frac: f64, width: usize) -> String {
+    if width == 0 || !frac.is_finite() || frac <= 0.0 {
+        return String::new();
+    }
+    let eighths = (frac.clamp(0.0, 1.0) * (width * 8) as f64).round() as usize;
+    let eighths = eighths.max(1);
+    let full = eighths / 8;
+    let rest = eighths % 8;
+    let mut out = "█".repeat(full.min(width));
+    if rest > 0 && full < width {
+        out.push_str(EIGHTHS[rest - 1]);
+    }
+    out
+}
+
 /// One row of a **ranked, filtered list** — the shape three surfaces share: the
 /// `:` line's completion popup, the pane finder, and the add-widget picker.
 ///

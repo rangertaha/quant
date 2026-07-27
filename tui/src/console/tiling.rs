@@ -728,6 +728,17 @@ pub struct App {
     /// modal because the modal is redrawn from scratch every frame — state kept
     /// there would shut the moment it opened.
     config_picker: super::config_modal::Picker,
+    /// What each reporter is working on, keyed by reporter.
+    ///
+    /// Keyed rather than a single slot because "all plugins and subsystems"
+    /// means two can be busy at once — a source doing its first load while a
+    /// job grinds — and last-writer-wins would flicker between them once per
+    /// update, showing neither. The bar draws the most recently updated one and
+    /// counts the rest.
+    progress: std::collections::BTreeMap<String, (String, Option<f64>, u64)>,
+    /// Bumped per update, so "most recent" is a fact rather than a guess about
+    /// map ordering.
+    progress_seq: u64,
     /// A widget's own content in the bottom drawer, if one has claimed it.
     ///
     /// Held by the app rather than by the widget because the drawer is ONE
@@ -893,6 +904,8 @@ impl App {
             sources: super::sources::builtin(),
             editor_request: false,
             config_picker: super::config_modal::Picker::default(),
+            progress: std::collections::BTreeMap::new(),
+            progress_seq: 0,
             panel: None,
             drawer: false,
             rename: None,
@@ -1042,6 +1055,35 @@ impl App {
         }
     }
 
+    /// What the status bar draws for progress: the most recently updated
+    /// reporter, and how many others are live.
+    ///
+    /// Most RECENT rather than first-by-name, because the map is ordered by
+    /// reporter name and the alphabet has nothing to do with what the operator
+    /// is waiting on.
+    fn progress_view(&self) -> Option<super::chrome::Progress> {
+        let (who, (label, frac, _)) = self
+            .progress
+            .iter()
+            .max_by_key(|(_, (_, _, seq))| *seq)?;
+        let _ = who;
+        Some(super::chrome::Progress {
+            label: label.clone(),
+            frac: *frac,
+            others: self.progress.len() - 1,
+            // A phase from wall-clock time, so an indeterminate spinner turns
+            // at the same rate on every machine rather than at whatever rate
+            // this terminal happens to deliver events.
+            phase: (self.started.elapsed().as_millis() / 120) as usize,
+        })
+    }
+
+    /// Whether anything is asking for a repaint on its own — an indeterminate
+    /// spinner has to keep turning even when nothing else is happening.
+    fn progress_animating(&self) -> bool {
+        self.progress.values().any(|(_, frac, _)| frac.is_none())
+    }
+
     /// Mirror the focused widget's selected record into the snapshot as
     /// `/console/selection`, so a Detail pane can follow it (in-instance
     /// master-detail). Widgets without a selection leave the last one in place.
@@ -1128,10 +1170,14 @@ impl App {
     /// Whether an animation is still in progress, so the run loop knows to keep
     /// redrawing instead of blocking on the next input event.
     pub(crate) fn animating(&self) -> bool {
-        self.slide_ms > 0
-            && self
-                .keys_since
-                .is_some_and(|t| t.elapsed().as_millis() < self.slide_ms)
+        // An indeterminate spinner has to keep turning with no input at all —
+        // one that froze the moment the operator stopped typing would read as
+        // the work having hung, which is the opposite of what it is for.
+        self.progress_animating()
+            || (self.slide_ms > 0
+                && self
+                    .keys_since
+                    .is_some_and(|t| t.elapsed().as_millis() < self.slide_ms))
     }
 
     /// Everything the palette can find: the open panes first (you are more
@@ -2972,6 +3018,21 @@ impl App {
     fn dispatch_request(&mut self, req: super::widget::Request) {
         use super::widget::Request;
         match req {
+            // A plugin or subsystem reporting on long-running work.
+            Request::Progress {
+                who,
+                label,
+                frac,
+                done,
+            } => {
+                if done {
+                    self.progress.remove(&who);
+                } else {
+                    self.progress_seq += 1;
+                    self.progress.insert(who, (label, frac, self.progress_seq));
+                }
+                self.dirty = true;
+            }
             // A widget claiming the shared bottom drawer. Empty lines take it
             // back down, so a plugin needs one request rather than two.
             Request::Drawer { title, lines } => {
@@ -3460,11 +3521,13 @@ impl App {
             None if matches!(sev, Severity::Warn | Severity::Error) => (msg.as_str(), *sev),
             None => (msg.as_str(), *sev),
         };
+        let progress = self.progress_view();
         super::chrome::render_status(
             f,
             bar,
             &self.theme,
             &super::chrome::Status {
+                progress: progress.as_ref(),
                 mode: &self.mode,
                 context: self.focused_context(),
                 message,
@@ -4430,8 +4493,10 @@ fn run_effect(
         | Request::Edit { .. }
         | Request::Submit { .. }
         | Request::SetConfig { .. }
-        // Claiming the drawer is a draw-time change, not I/O.
-        | Request::Drawer { .. } => {}
+        // Claiming the drawer and reporting progress are draw-time changes,
+        // not I/O.
+        | Request::Drawer { .. }
+        | Request::Progress { .. } => {}
         // A fired alert routes to BOTH the console log (Notices widget) and the
         // server notifier.
         Request::Alert {
@@ -6817,6 +6882,88 @@ mod tests {
             .and_then(|w| w.grid())
             .map(|g| g.query().to_string());
         assert_eq!(before, after, "the search survived the rebuild");
+    }
+
+    /// Any plugin or subsystem reports progress by sending one event; the
+    /// console owns the surface, so one reporter's bar cannot drift from
+    /// another's.
+    #[test]
+    fn a_plugin_reports_progress_into_the_status_bar() {
+        use super::super::widget::Request;
+        let mut app = sample_app();
+
+        app.dispatch_request(Request::Progress {
+            who: "books".into(),
+            label: "loading books".into(),
+            frac: Some(0.4),
+            done: false,
+        });
+        let f = frame(&mut app, 100, 12);
+        assert!(f.contains("loading books"), "the label: {f}");
+        assert!(f.contains("40%"), "the fraction: {f}");
+
+        // A SECOND reporter does not clobber the first: the most recent shows
+        // and the other is counted, rather than the two flickering.
+        app.dispatch_request(Request::Progress {
+            who: "backfill".into(),
+            label: "backfilling".into(),
+            frac: Some(0.1),
+            done: false,
+        });
+        let f = frame(&mut app, 100, 12);
+        assert!(f.contains("backfilling"), "the newest shows: {f}");
+        assert!(f.contains("+1"), "and the other is counted: {f}");
+
+        // `done` retires it. Progress that never clears is worse than none —
+        // the operator learns to ignore the row it sits in.
+        app.dispatch_request(Request::Progress {
+            who: "backfill".into(),
+            label: "backfilling".into(),
+            frac: None,
+            done: true,
+        });
+        let f = frame(&mut app, 100, 12);
+        assert!(!f.contains("backfilling"), "cleared: {f}");
+        assert!(f.contains("loading books"), "the other one remains: {f}");
+        assert!(!f.contains('+'), "and is alone again: {f}");
+
+        app.dispatch_request(Request::Progress {
+            who: "books".into(),
+            label: String::new(),
+            frac: None,
+            done: true,
+        });
+        let f = frame(&mut app, 100, 12);
+        assert!(!f.contains("loading books"), "the bar is gone: {f}");
+    }
+
+    /// An indeterminate reporter keeps the console repainting, or the spinner
+    /// would freeze the moment the operator stopped typing — which reads as the
+    /// work having hung.
+    #[test]
+    fn an_indeterminate_reporter_keeps_the_frame_alive() {
+        use super::super::widget::Request;
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        assert!(!app.animating(), "nothing to animate to begin with");
+
+        app.dispatch_request(Request::Progress {
+            who: "scan".into(),
+            label: "scanning".into(),
+            frac: None,
+            done: false,
+        });
+        assert!(app.animating(), "the spinner asks for repaints");
+
+        // A DETERMINATE one does not: it only changes when it is updated, and
+        // repainting for it would burn a core to redraw the same frame.
+        app.dispatch_request(Request::Progress {
+            who: "scan".into(),
+            label: "scanning".into(),
+            frac: Some(0.5),
+            done: false,
+        });
+        assert!(!app.animating(), "a measured bar redraws on update only");
     }
 
     /// `Ctrl-R` opens the finder — the reverse-search reflex, on its own key

@@ -40,6 +40,97 @@ use super::trie::WhichKey;
 
 // --- the status bar ---------------------------------------------------------
 
+/// Work in progress, reported by a plugin or a subsystem.
+///
+/// The status bar is the console's ONE progress surface. Anything long-running
+/// — a data source doing its first load, a widget fetching a page, a job the
+/// engine is grinding through — sends a
+/// [`Request::Progress`](crate::console::widget::Request::Progress) and appears
+/// here. There is nothing to register: a subsystem says what it is doing and how
+/// far along it is, and the console decides how that looks, which is what keeps
+/// one plugin's idea of a progress bar from drifting from another's.
+///
+/// The bar is the LAST thing to get space and the first to give it up. It sits
+/// between the message and the clock, and on a narrow terminal it is dropped
+/// entirely rather than pushing the mode block, the alarm or the clock off the
+/// row — those are the parts an operator cannot afford to lose, and progress is
+/// by definition temporary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Progress {
+    /// What is happening, in the reporter's own words. Truncated to fit.
+    pub label: String,
+    /// How far along, in `[0, 1]` — or `None` when the total is not knowable.
+    ///
+    /// Indeterminate is a first-class answer, not a failure to measure. A
+    /// streaming source cannot know how many rows are coming, and a spinner that
+    /// says "still working" is honest where a bar stuck at 0% reads as hung.
+    pub frac: Option<f64>,
+    /// How many OTHER reporters are active. Shown as `+N`, so a bar showing one
+    /// subsystem never implies it is the only one running.
+    pub others: usize,
+    /// Animation phase for the indeterminate case, from elapsed time — supplied
+    /// by the caller so this module stays a pure function of its inputs.
+    pub phase: usize,
+}
+
+/// The widest the progress group is allowed to draw.
+const PROGRESS_W: u16 = 30;
+/// Columns of actual bar inside that.
+const PROGRESS_BAR_W: usize = 10;
+/// The frames an indeterminate reporter cycles through.
+const SPINNER: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
+
+impl Progress {
+    /// The spans for the bar, and how many columns they take.
+    fn spans(&self, theme: &Theme) -> (Vec<Span<'static>>, u16) {
+        let base = Style::default().bg(theme.panel);
+        let extra = if self.others > 0 {
+            format!(" +{}", self.others)
+        } else {
+            String::new()
+        };
+        // The label gives up its columns first — the bar and the percentage are
+        // the parts that carry the information.
+        let room = (PROGRESS_W as usize)
+            .saturating_sub(PROGRESS_BAR_W + 6 + super::text::cols(&extra));
+        let label = super::text::truncate(&self.label, room);
+
+        let mut spans = vec![Span::styled(format!(" {label} "), base.fg(theme.muted))];
+        match self.frac {
+            Some(f) => {
+                let f = f.clamp(0.0, 1.0);
+                let filled = super::ui::meter(f, PROGRESS_BAR_W);
+                let pad = PROGRESS_BAR_W.saturating_sub(super::text::cols(&filled));
+                spans.push(Span::styled(filled, base.fg(theme.accent)));
+                // The unfilled part is DRAWN, not left blank: a bar with no
+                // track behind it gives the eye nothing to judge the fill
+                // against, so 30% and 60% look much the same at a glance.
+                spans.push(Span::styled("░".repeat(pad), base.fg(theme.border)));
+                spans.push(Span::styled(
+                    format!(" {:>3.0}%", f * 100.0),
+                    base.fg(theme.text),
+                ));
+            }
+            None => {
+                let frame = SPINNER[self.phase % SPINNER.len()];
+                spans.push(Span::styled(
+                    format!("{frame} working"),
+                    base.fg(theme.accent),
+                ));
+                spans.push(Span::styled(
+                    " ".repeat(PROGRESS_BAR_W.saturating_sub(8)),
+                    base,
+                ));
+            }
+        }
+        if !extra.is_empty() {
+            spans.push(Span::styled(extra, base.fg(theme.muted)));
+        }
+        let w: usize = spans.iter().map(|s| super::text::cols(&s.content)).sum();
+        (spans, w as u16)
+    }
+}
+
 /// Everything the status bar shows, gathered by the caller so this stays pure.
 pub struct Status<'a> {
     /// Key mode — `normal`, `resize`, … Rendered as its initial in a block.
@@ -53,6 +144,8 @@ pub struct Status<'a> {
     pub widget: String,
     /// Wall clock, `HH:MM`.
     pub clock: String,
+    /// What a plugin or subsystem is working on, if anything.
+    pub progress: Option<&'a Progress>,
 }
 
 /// One letter for the mode block. `normal` is `N`, `resize` is `R` — the
@@ -101,7 +194,27 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
     } else {
         format!(" ◇ {}  {} ", s.widget, s.clock)
     };
-    let right_w = right.chars().count() as u16;
+    // COLUMNS, not characters. The widget kind can be an entity type the
+    // operator named, and a wide-script one measured by character reserved half
+    // the cells it drew — pushing the clock off the row it is pinned to.
+    let right_w = super::text::cols(&right) as u16;
+
+    // Progress is the LAST thing to get space and the first to give it up: on a
+    // row too narrow for all of it, the bar is dropped rather than the mode
+    // block, the alarm or the clock. Those are what an operator cannot afford to
+    // lose; progress is by definition temporary.
+    let (prog_spans, prog_w) = match s.progress {
+        Some(p) => {
+            let (spans, w) = p.spans(theme);
+            let used = super::text::cols(&mode) + super::text::cols(&s.context) + 2;
+            if (area.width as usize) > used + right_w as usize + w as usize + 8 {
+                (spans, w)
+            } else {
+                (Vec::new(), 0)
+            }
+        }
+        None => (Vec::new(), 0),
+    };
 
     let mut left = vec![
         Span::styled(mode.clone(), mode_style(theme, s.mode)),
@@ -111,8 +224,9 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
     // every keystroke trains the operator to stop reading it, and then the one
     // that says "rejected" goes unread too.
     if !s.message.is_empty() {
-        let used = mode.chars().count() + s.context.chars().count() + 2;
-        let room = (area.width as usize).saturating_sub(used + right_w as usize + 1);
+        let used = super::text::cols(&mode) + super::text::cols(&s.context) + 2;
+        let room = (area.width as usize)
+            .saturating_sub(used + right_w as usize + prog_w as usize + 1);
         left.push(Span::styled(
             truncate(s.message, room),
             Style::default()
@@ -126,6 +240,16 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
         ));
     }
     f.render_widget(Paragraph::new(Line::from(left)), area);
+
+    // Progress sits immediately left of the right group, so the two read as one
+    // block on the right rather than the bar floating in the message's space.
+    if prog_w > 0 && area.width > right_w + prog_w {
+        let x = area.x + area.width - right_w - prog_w;
+        f.render_widget(
+            Paragraph::new(Line::from(prog_spans)),
+            Rect::new(x, area.y, prog_w, 1),
+        );
+    }
 
     // The right group, drawn last so it wins the cells it needs.
     if area.width > right_w {
@@ -561,6 +685,7 @@ mod tests {
                 theme,
                 &Status {
                     mode: "normal",
+                    progress: None,
                     context: "monitor".into(),
                     message: "saved",
                     severity: Severity::Ok,
@@ -590,6 +715,7 @@ mod tests {
                 theme,
                 &Status {
                     mode: "normal",
+                    progress: None,
                     context: "monitor".into(),
                     message: long,
                     severity: Severity::Error,
@@ -618,6 +744,7 @@ mod tests {
                 theme,
                 &Status {
                     mode: "normal",
+                    progress: None,
                     context: "monitor".into(),
                     message: &long,
                     severity: Severity::Error,
@@ -631,6 +758,99 @@ mod tests {
         assert!(bar.contains('…'), "the cut is marked: {bar:?}");
     }
 
+    fn bar_at(frac: Option<f64>, others: usize, width: u16) -> String {
+        let p = Progress {
+            label: "loading books".into(),
+            frac,
+            others,
+            phase: 1,
+        };
+        draw(width, 1, |f, area, theme| {
+            render_status(
+                f,
+                area,
+                theme,
+                &Status {
+                    mode: "normal",
+                    progress: Some(&p),
+                    context: "MONITOR".into(),
+                    message: "saved",
+                    severity: Severity::Info,
+                    widget: "bots".into(),
+                    clock: "14:03".into(),
+                },
+            );
+        })[0]
+            .clone()
+    }
+
+    /// The status bar is the console's ONE progress surface: any plugin or
+    /// subsystem reports into it and gets the same bar.
+    #[test]
+    fn progress_draws_a_bar_that_tracks_the_fraction() {
+        let empty = bar_at(Some(0.0), 0, 80);
+        let part = bar_at(Some(0.42), 0, 80);
+        let full = bar_at(Some(1.0), 0, 80);
+
+        assert!(empty.contains("0%") && empty.contains('░'), "{empty:?}");
+        assert!(part.contains("42%"), "{part:?}");
+        assert!(full.contains("100%"), "{full:?}");
+        // The fill grows with the fraction, and the unfilled TRACK is drawn —
+        // a bar with nothing behind it gives the eye nothing to judge against.
+        let filled = |s: &str| s.chars().filter(|c| *c == '█').count();
+        assert!(filled(&empty) < filled(&part), "{empty:?} vs {part:?}");
+        assert!(filled(&part) < filled(&full), "{part:?} vs {full:?}");
+        assert!(part.contains('░'), "the track is drawn: {part:?}");
+        // The label is there, and so is everything the bar must never displace.
+        assert!(part.contains("loading books"), "{part:?}");
+        assert!(part.contains("14:03") && part.starts_with(" N "), "{part:?}");
+    }
+
+    /// Work with no knowable total is a spinner, not a bar stuck at zero — one
+    /// that never moves reads as hung, which is the opposite of the truth.
+    #[test]
+    fn indeterminate_progress_spins_instead_of_showing_zero_percent() {
+        let s = bar_at(None, 0, 80);
+        assert!(!s.contains('%'), "no percentage it cannot know: {s:?}");
+        assert!(s.contains("working"), "{s:?}");
+        assert!(
+            SPINNER.iter().any(|g| s.contains(g)),
+            "a spinner frame is drawn: {s:?}"
+        );
+        // And it actually turns.
+        let frames: std::collections::BTreeSet<String> = (0..SPINNER.len())
+            .map(|phase| {
+                let p = Progress {
+                    label: "x".into(),
+                    frac: None,
+                    others: 0,
+                    phase,
+                };
+                let (spans, _) = p.spans(&Theme::dark());
+                spans.iter().map(|s| s.content.to_string()).collect()
+            })
+            .collect();
+        assert_eq!(frames.len(), SPINNER.len(), "every phase is distinct");
+    }
+
+    /// One bar, several reporters: it says how many others are live rather than
+    /// implying it is the only thing running.
+    #[test]
+    fn progress_says_when_it_is_not_the_only_reporter() {
+        assert!(bar_at(Some(0.6), 2, 80).contains("+2"));
+        assert!(!bar_at(Some(0.6), 0, 80).contains('+'));
+    }
+
+    /// Progress is the LAST thing to get space and the FIRST to give it up: on
+    /// a narrow row the bar is dropped, never the mode block or the clock.
+    #[test]
+    fn a_narrow_status_bar_drops_the_progress_not_the_clock() {
+        let narrow = bar_at(Some(0.42), 0, 40);
+        assert!(!narrow.contains("42%"), "the bar gave way: {narrow:?}");
+        assert!(narrow.contains("14:03"), "the clock survived: {narrow:?}");
+        assert!(narrow.starts_with(" N "), "and the mode block: {narrow:?}");
+    }
+
     #[test]
     fn a_non_normal_mode_gets_its_own_letter() {
         let lines = draw(40, 1, |f, area, theme| {
@@ -640,6 +860,7 @@ mod tests {
                 theme,
                 &Status {
                     mode: "resize",
+                    progress: None,
                     context: String::new(),
                     message: "",
                     severity: Severity::Info,

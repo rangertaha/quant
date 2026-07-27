@@ -257,6 +257,31 @@ pub enum Request {
     /// Edit-mode config change: merge `config`'s keys into the focused leaf's
     /// widget config (so it persists to the layout file).
     SetConfig { config: Value },
+    /// Report progress on something long-running.
+    ///
+    /// The status bar is the console's ONE progress surface — see
+    /// [`Progress`](crate::console::chrome::Progress). Any plugin or subsystem
+    /// sends this and appears there; there is nothing to register, and the
+    /// console owns how it looks so one reporter's bar cannot drift from
+    /// another's.
+    ///
+    /// `who` identifies the reporter, so two subsystems working at once do not
+    /// overwrite each other — the bar shows the most recent and says how many
+    /// others are live rather than pretending it is alone.
+    ///
+    /// `frac` is `None` for work whose total is not knowable; that is a real
+    /// answer, not a failure to measure, and it draws a spinner rather than a
+    /// bar stuck at 0% that reads as hung.
+    ///
+    /// **`done: true` clears it.** A reporter that finishes must say so —
+    /// progress that never retires is worse than none, because the operator
+    /// learns to ignore the row it sits in.
+    Progress {
+        who: String,
+        label: String,
+        frac: Option<f64>,
+        done: bool,
+    },
     /// Put this widget's own content in the console's bottom drawer.
     ///
     /// The drawer is a shared SURFACE, not one feature's overlay — see

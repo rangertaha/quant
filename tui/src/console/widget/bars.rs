@@ -59,33 +59,11 @@ const ASSETS: [(&str, f64); 8] = [
 const BAR_MAX: usize = 32;
 const BAR_MIN: usize = 6;
 
-/// Eighth-width blocks, so a bar can end part way through a cell.
+/// A filled bar, from the console's one meter — see [`ui::meter`].
 ///
-/// A terminal bar chart quantised to whole cells cannot tell 3% from 3.9% in a
-/// twenty-column pane; the eighths give it three more bits of resolution for
-/// free, and every terminal that can draw `█` can draw them.
-const EIGHTHS: [&str; 8] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
-
-/// A bar `frac` of the way across `width` columns, to the nearest eighth.
-///
-/// `frac` outside `[0, 1]` is clamped rather than trusted: it is a ratio of two
-/// live numbers, and one bad tick must not draw past the column it was given.
-/// A non-zero move always gets at least a sliver, so an asset that moved is
-/// never drawn as one that did not.
-fn bar(frac: f64, width: usize) -> String {
-    if width == 0 || !frac.is_finite() || frac <= 0.0 {
-        return String::new();
-    }
-    let eighths = (frac.clamp(0.0, 1.0) * (width * 8) as f64).round() as usize;
-    let eighths = eighths.max(1);
-    let full = eighths / 8;
-    let rest = eighths % 8;
-    let mut out = "█".repeat(full.min(width));
-    if rest > 0 && full < width {
-        out.push_str(EIGHTHS[rest - 1]);
-    }
-    out
-}
+/// It lived here first and moved when the status bar's progress needed the same
+/// picture: two implementations of a bar is how they come to round differently.
+use crate::console::ui::meter as bar;
 
 /// The axis a diverging bar grows out of.
 const AXIS: &str = "│";
