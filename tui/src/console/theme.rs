@@ -42,6 +42,18 @@ pub struct Theme {
     /// `"none"` removes the frame entirely and the focus tint falls to the
     /// title.
     pub borders: Borders,
+    /// Draw a pane's frame only when it is FOCUSED.
+    ///
+    /// A tiling console spends four lines per pane on a frame whose only job,
+    /// once the panes are placed, is to say which one has the keyboard. Drawing
+    /// just the focused one says the same thing with one frame instead of a
+    /// grid of them, and the eye lands on it rather than searching a lattice
+    /// for the one line that is tinted differently.
+    ///
+    /// The border CELLS are reserved either way — see [`super::render`] — so
+    /// nothing reflows as focus moves; an unfocused pane is inset by the gap its
+    /// frame would have occupied.
+    pub border_focus_only: bool,
     /// How much of the screen the which-key drawer may take, as a percentage.
     ///
     /// A PROPORTION rather than a row count. The right size is a property of
@@ -70,6 +82,7 @@ impl Theme {
             border: Color::Rgb(22, 33, 54),
             border_type: BorderType::Plain,
             borders: Borders::ALL,
+            border_focus_only: true,
             drawer_pct: 25,
         }
     }
@@ -154,6 +167,9 @@ struct ThemeFile {
     /// Naming edges is how a frame is made thinner — a terminal cell cannot
     /// hold half a line, so weight comes off by drawing fewer of them.
     borders: Option<String>,
+    /// Draw a pane's frame only when it is focused. Default `true`; set `false`
+    /// for a frame around every pane.
+    border_focus_only: Option<bool>,
     /// How much of the screen the which-key drawer may take, as a percentage.
     /// Default 25.
     drawer_pct: Option<u16>,
@@ -239,6 +255,9 @@ impl ThemeFile {
                      top/bottom/left/right — ignored"
                 ),
             }
+        }
+        if let Some(only) = self.border_focus_only {
+            base.border_focus_only = only;
         }
         if let Some(n) = self.drawer_pct {
             // Zero would make the drawer un-openable with no clue why; past 100
@@ -392,6 +411,21 @@ mod tests {
         assert_eq!(load(dir.path()).borders, Borders::NONE);
         write(dir.path(), r#"{"border_type": "none"}"#);
         assert_eq!(load(dir.path()).borders, Borders::NONE);
+    }
+
+    /// A frame around the focused pane only, by default — and a way back to the
+    /// lattice for an operator who wants every pane outlined.
+    #[test]
+    fn the_frame_is_focus_only_unless_the_file_says_otherwise() {
+        assert!(Theme::dark().border_focus_only, "the default");
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), r#"{"border_focus_only": false}"#);
+        assert!(!load(dir.path()).border_focus_only);
+        write(dir.path(), r#"{"border_focus_only": true}"#);
+        assert!(load(dir.path()).border_focus_only);
+        // Unset is the built-in value, not "off".
+        write(dir.path(), r##"{"accent": "#ff8800"}"##);
+        assert!(load(dir.path()).border_focus_only);
     }
 
     /// The only real way to thin a frame: draw fewer edges. A terminal cell is

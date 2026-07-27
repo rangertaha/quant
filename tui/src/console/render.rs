@@ -216,9 +216,19 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         Some(d) if danger(d) > danger(dmode) => d,
         _ => dmode,
     };
+    // Only LIVE earns a word on the frame.
+    //
+    // TEST used to be tagged beside it, and it was on nearly every pane on
+    // nearly every screen: with no broker attached every money-path widget
+    // reports Testing, so the tag was a header that said the same thing about
+    // everything and drew the eye for no event. A badge that is always on is
+    // not a signal — and it made LIVE, the one tag that matters, read as just
+    // another word in the same slot.
+    //
+    // The amber TINT stays. It costs no header row, and the frame's colour is
+    // still the answer to "what kind of data am I looking at".
     let dtag = match dmode {
         DataMode::Live => "LIVE",
-        DataMode::Testing => "TEST",
         _ => "",
     };
 
@@ -286,13 +296,37 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
         .borders(theme.borders)
         .border_type(theme.border_type)
         .border_style(border_style);
+    // GEOMETRY FIRST, and the same either way. The border cells are reserved
+    // whether or not the lines are drawn, so a widget keeps the same content
+    // area as focus moves — a frame that appeared and disappeared while also
+    // resizing what it surrounds would reflow every grid on screen on every
+    // `Ctrl-w` press, which is a worse distraction than the lattice.
     let inner = block.inner(area);
+    // Only the focused pane wears its frame: once the panes are placed, the
+    // frame's remaining job is to say which one has the keyboard, and one
+    // drawn frame says that better than a grid of them with one tinted
+    // differently.
+    //
+    // TWO panes keep it regardless, and both are things drawn ON the border
+    // line that must not be missed. A LIVE pane, because the red frame is the
+    // money-at-risk signal and it is not conditional on where the operator
+    // happens to be standing. And a rename in progress, because the operator is
+    // typing into that border.
+    //
+    // TEST is not one of them. It is the CALM state — the amber tag says no
+    // money is at risk — and with no broker attached every money-path widget
+    // reports it, so honouring it here would have kept a frame around nearly
+    // every pane and left this setting doing nothing on the machine it matters
+    // most on.
+    let must_frame = renaming.is_some() || dmode == DataMode::Live;
+    if on_focus || must_frame || !theme.border_focus_only {
+        f.render_widget(block, area);
+    }
     cx.hits.push(LeafHit {
         outer: area,
         inner,
         id: *id,
     });
-    f.render_widget(block, area);
     // Hand the widget its content area (so a scroller can window), then view.
     if let Some(w) = cx.store.get_mut(id) {
         w.on_area(inner.width, inner.height);
@@ -610,6 +644,180 @@ mod tests {
             frame.contains('┌') || frame.contains('│'),
             "borders drawn: {frame}"
         );
+    }
+
+    /// Draw and hand back the hitboxes too, so a test can ask what content area
+    /// each pane was actually given.
+    fn draw_hits(tile: &Tile, theme: &Theme, w: u16, h: u16) -> (String, Vec<LeafHit>) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let snap = Snapshot::default();
+        let mut store = Store::new();
+        let mut hits = Vec::new();
+        {
+            let mut cx = Ctx::new(theme, &snap, &mut store, &mut hits);
+            term.draw(|f| render_tree(f, f.area(), tile, true, &mut cx))
+                .unwrap();
+        }
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        (out, hits)
+    }
+
+    /// Only the FOCUSED pane wears a frame. Once the panes are placed the frame
+    /// says which one has the keyboard, and one drawn frame says that better
+    /// than a lattice with a single differently-tinted line in it.
+    #[test]
+    fn only_the_focused_pane_draws_its_border() {
+        let mut t = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+        );
+        if let Tile::Split { focused, .. } = &mut t {
+            *focused = 1;
+        }
+        let theme = Theme::dark();
+        let (frame, _) = draw_hits(&t, &theme, 100, 12);
+
+        // One box, not two: a `┌` per framed pane.
+        assert_eq!(
+            frame.matches('┌').count(),
+            1,
+            "exactly one pane is framed: {frame}"
+        );
+        // And it is the one with the keyboard — the corner sits in the right
+        // half, where the focused pane was laid out.
+        let corner = frame
+            .lines()
+            .find_map(|l| l.find('┌'))
+            .expect("a corner is drawn");
+        assert!(corner >= 50, "the FOCUSED pane is the framed one: {frame}");
+        // Both panes still drew their content.
+        assert!(
+            frame.contains("INSTRUMENT") && frame.contains("RETURN"),
+            "{frame}"
+        );
+
+        // Turning it off puts a frame back around every pane, for an operator
+        // who wants the lattice.
+        let boxed = Theme {
+            border_focus_only: false,
+            ..Theme::dark()
+        };
+        let (all, _) = draw_hits(&t, &boxed, 100, 12);
+        assert_eq!(all.matches('┌').count(), 2, "every pane framed: {all}");
+    }
+
+    /// The frame's CELLS are reserved whether or not its lines are drawn, so
+    /// nothing reflows as focus moves. A frame that appeared and also resized
+    /// what it surrounds would re-lay every grid on screen on every `Ctrl-w`.
+    #[test]
+    fn an_unframed_pane_keeps_the_content_area_a_framed_one_has() {
+        let mut t = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("bots"), Tile::leaf("runs")],
+        );
+        let theme = Theme::dark();
+
+        let mut inner_by_focus = Vec::new();
+        for focus in [0usize, 1] {
+            if let Tile::Split { focused, .. } = &mut t {
+                *focused = focus;
+            }
+            let (_, hits) = draw_hits(&t, &theme, 100, 12);
+            inner_by_focus.push(
+                hits.iter()
+                    .map(|h| (h.inner.width, h.inner.height))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            inner_by_focus[0], inner_by_focus[1],
+            "the content areas do not move when focus does"
+        );
+        // And they are inset by the frame, focused or not — not handed the
+        // border's cells.
+        let (_, hits) = draw_hits(&t, &theme, 100, 12);
+        for h in &hits {
+            assert!(
+                h.inner.width < h.outer.width && h.inner.height < h.outer.height,
+                "inset by the frame it reserves"
+            );
+        }
+    }
+
+    /// The money-at-risk tag lives ON the border line, so a pane carrying one
+    /// keeps its frame whether or not it is focused. A LIVE pane must look live
+    /// from across the room; the operator standing somewhere else does not make
+    /// it safe.
+    #[test]
+    fn a_live_pane_keeps_its_frame_when_it_is_not_focused() {
+        let mut live = crate::console::tile::WidgetSpec::new("bots");
+        live.config
+            .insert("mode".into(), serde_json::Value::String("LIVE".into()));
+        let mut t = Tile::split(
+            SplitLayout::Cols,
+            vec![
+                Tile::Leaf {
+                    id: Tile::leaf("bots").id(),
+                    name: None,
+                    widget: live,
+                },
+                Tile::leaf("runs"),
+            ],
+        );
+        if let Tile::Split { focused, .. } = &mut t {
+            *focused = 1; // focus the OTHER pane
+        }
+        let (frame, _) = draw_hits(&t, &Theme::dark(), 100, 12);
+        assert!(
+            frame.contains("LIVE"),
+            "the tag survives losing focus: {frame}"
+        );
+        assert_eq!(
+            frame.matches('┌').count(),
+            2,
+            "and so does the frame carrying it: {frame}"
+        );
+    }
+
+    /// TEST is not a badge. With no broker attached every money-path widget
+    /// reports Testing, so the tag was on nearly every pane on nearly every
+    /// screen — a header that said the same thing about everything, and one
+    /// that made LIVE read as just another word in the same slot.
+    #[test]
+    fn only_live_earns_a_word_on_the_frame() {
+        // A money-path widget with an empty snapshot: no broker, so Testing.
+        let t = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]);
+        let (frame, _) = draw_hits(&t, &Theme::dark(), 60, 10);
+        assert!(!frame.contains("TEST"), "no tag for the calm state: {frame}");
+
+        // The amber tint is what remains of it, and it costs no header.
+        let mut declared = crate::console::tile::WidgetSpec::new("bots");
+        declared
+            .config
+            .insert("mode".into(), serde_json::Value::String("TEST".into()));
+        assert_eq!(declared_mode(&declared), Some(DataMode::Testing));
+
+        // LIVE still says so, in words.
+        let mut live = crate::console::tile::WidgetSpec::new("bots");
+        live.config
+            .insert("mode".into(), serde_json::Value::String("LIVE".into()));
+        let t = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::Leaf {
+                id: Tile::leaf("bots").id(),
+                name: None,
+                widget: live,
+            }],
+        );
+        let (frame, _) = draw_hits(&t, &Theme::dark(), 60, 10);
+        assert!(frame.contains("LIVE"), "money at risk is named: {frame}");
     }
 
     #[test]
