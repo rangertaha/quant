@@ -226,7 +226,7 @@ pub fn mode_in(config: &Value) -> Option<&str> {
 pub fn rail_width() -> u16 {
     Tab::ALL
         .iter()
-        .map(|t| t.as_str().chars().count() as u16)
+        .map(|t| super::text::cols(t.as_str()) as u16)
         .max()
         .unwrap_or(8)
         + 1
@@ -314,7 +314,7 @@ pub fn interval_secs(s: &str) -> Option<u64> {
 
 /// How wide the interval field draws: ` ⟳` + the value + a trailing space.
 fn interval_w(value: &str) -> u16 {
-    value.chars().count() as u16 + 3
+    super::text::cols(value) as u16 + 3
 }
 
 /// Where a button sits: `(x0, x1, y, which)`.
@@ -564,8 +564,10 @@ fn render_picker_list(f: &mut Frame, theme: &Theme, picker: &Picker, field: Rect
         } else {
             Style::default().bg(theme.panel).fg(theme.text)
         };
-        let shown: String = name.chars().take(text_w).collect();
-        let pad = text_w.saturating_sub(shown.chars().count());
+        // COLUMNS: an option is operator text (a source name, a record
+        // label), so a wide one padded by characters overruns the list box.
+        let shown = super::text::truncate(name, text_w);
+        let pad = text_w.saturating_sub(super::text::cols(&shown));
         let mut spans = vec![
             // A tick on the highlighted row: the list is a CHOICE, and the
             // highlight alone reads as a cursor rather than a selection.
@@ -775,16 +777,8 @@ fn render_dropdown(f: &mut Frame, theme: &Theme, area: Rect, value: &str, open: 
         theme.selected()
     };
     let room = area.width as usize - 3; // a leading pad, then " ▾"
-    let shown: String = if value.chars().count() > room {
-        value
-            .chars()
-            .take(room.saturating_sub(1))
-            .chain(['…'])
-            .collect()
-    } else {
-        value.to_string()
-    };
-    let pad = room.saturating_sub(shown.chars().count());
+    let shown = super::text::truncate(value, room);
+    let pad = room.saturating_sub(super::text::cols(&shown));
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" ", field),
@@ -911,7 +905,7 @@ fn render_detail(
     y += 1;
     if y < area.y + area.height {
         let v = value_of(Field::Name);
-        let shown: String = v.chars().take(w.saturating_sub(2)).collect();
+        let shown = super::text::truncate(&v, w.saturating_sub(2));
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 format!(" {shown:<pad$}", pad = w.saturating_sub(1)),
@@ -940,8 +934,8 @@ fn render_detail(
             base
         };
         let room = w.saturating_sub(3);
-        let shown: String = v.chars().take(room).collect();
-        let pad = room.saturating_sub(shown.chars().count());
+        let shown = super::text::truncate(&v, room);
+        let pad = room.saturating_sub(super::text::cols(&shown));
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(" ", style),
@@ -1111,10 +1105,13 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
     for para in text.split('\n') {
         let mut line = String::new();
         for word in para.split_whitespace() {
+            // Wrapped by COLUMNS: a description or an error message is
+            // operator/server text, and measuring it by characters wrapped a
+            // wide one a line short of the box or a line past it.
             let need = if line.is_empty() {
-                word.chars().count()
+                super::text::cols(word)
             } else {
-                line.chars().count() + 1 + word.chars().count()
+                super::text::cols(&line) + 1 + super::text::cols(word)
             };
             if need > w && !line.is_empty() {
                 out.push(std::mem::take(&mut line));
@@ -1123,9 +1120,10 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
                 line.push(' ');
             }
             // A word longer than the box is broken rather than left to overflow.
-            if word.chars().count() > w {
+            if super::text::cols(word) > w {
                 for c in word.chars() {
-                    if line.chars().count() == w {
+                    let cw = super::text::cols(c.encode_utf8(&mut [0u8; 4]));
+                    if super::text::cols(&line) + cw > w {
                         out.push(std::mem::take(&mut line));
                     }
                     line.push(c);
@@ -1699,6 +1697,20 @@ mod tests {
         for line in wrap(&"word ".repeat(50), 12) {
             assert!(line.chars().count() <= 12, "{line:?} fits");
         }
+        // Measured in COLUMNS: a wide word is two cells per character, so
+        // counting characters wrapped it a line short of the box — and broke a
+        // long one past the right edge.
+        for line in wrap(&"服务器无法访问 ".repeat(10), 12) {
+            assert!(
+                super::super::text::cols(&line) <= 12,
+                "{line:?} fits the box in columns"
+            );
+        }
+        assert_eq!(
+            wrap("比特币以太坊", 5),
+            vec!["比特", "币以", "太坊"],
+            "a wide word breaks on the column budget, not the character count"
+        );
     }
 
     #[test]

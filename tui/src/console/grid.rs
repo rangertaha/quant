@@ -1649,7 +1649,15 @@ impl Grid {
                     cell
                 })
                 .collect();
-            out.push(row_of(cells));
+            // The row carries its IDENTITY out with it. `widget::Row::key` is
+            // documented as a stable identity "so selection holds under
+            // refresh", and the grid — the one place that HAS the identity —
+            // emitted an empty string, which the first consumer would have read
+            // as "every row is the same row".
+            out.push(Row {
+                key: r.key.clone(),
+                cells,
+            });
         }
         out
     }
@@ -1725,9 +1733,12 @@ impl Grid {
     }
 }
 
+/// A CHROME row — the header, the search line, a placeholder. Not data, so it
+/// gets a reserved identity rather than an empty one that could collide with a
+/// data row whose key is genuinely blank.
 fn row_of(cells: Vec<Cell>) -> Row {
     Row {
-        key: String::new(),
+        key: "__chrome__".into(),
         cells,
     }
 }
@@ -2386,6 +2397,28 @@ mod tests {
         let out = g.render(&c, &r);
         assert_eq!(out[0].cells.len(), 1, "state column hidden: {:?}", out[0]);
         assert_eq!(out[0].cells[0].text, "NAME");
+    }
+
+    /// A rendered row carries the identity of the row it came from.
+    ///
+    /// `widget::Row::key` is documented as a stable identity "so selection
+    /// holds under refresh", and the grid — the one place that has the
+    /// identity — emitted an empty string for every row.
+    #[test]
+    fn rendered_rows_carry_their_identity_out() {
+        let c = cols(&["name"]);
+        let r = rows(&[("bot-a", &["Ada"]), ("bot-b", &["Bob"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(20, 10);
+        let out = g.render(&c, &r);
+        assert_eq!(out[0].key, "__chrome__", "the header is not a data row");
+        assert_eq!(
+            out.iter()
+                .skip(1)
+                .map(|x| x.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bot-a", "bot-b"]
+        );
     }
 
     /// The cursor is a ROW, not a position. A streaming source prepends, so a

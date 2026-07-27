@@ -22,6 +22,17 @@ pub const PPT: u16 = 1000;
 /// Smallest ppt a pane may shrink to under `resize` before clamping.
 pub const MIN_PPT: u16 = 50;
 
+/// How deeply splits may nest.
+///
+/// Bounded by what the layout file can be READ at: `serde_json`'s default
+/// recursion limit is 128, and each level of the tree costs several of those
+/// (a node is an object holding an array holding nodes). A tree past this
+/// serializes happily and then fails to parse on the next launch — which
+/// `load` cannot tell from corruption, so it would set the operator's workspace
+/// aside and boot blank. 24 is far beyond any usable layout on a terminal (each
+/// level halves a pane) and far inside the limit.
+pub const MAX_DEPTH: usize = 24;
+
 /// How a split divides space among its children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitLayout {
@@ -416,6 +427,15 @@ impl Tile {
         let path = self.focus_path();
         if path.is_empty() {
             self.add_widget(spec);
+            return;
+        }
+        // Never nest deeper than the layout file can be read back at. A tree
+        // past `MAX_DEPTH` serializes fine and then fails `serde_json`'s
+        // recursion limit on load — where an unreadable file is indistinguishable
+        // from a corrupt one, so the console would set the operator's workspace
+        // aside as `tree.json.bad-<n>` and boot blank. Refusing the split keeps
+        // the console unable to write a file it cannot read.
+        if path.len() >= MAX_DEPTH {
             return;
         }
         let new = leaf_of(spec);
@@ -1112,6 +1132,34 @@ mod tests {
         } else {
             s
         }
+    }
+
+    /// The tree cannot be nested deeper than the layout file can be read back.
+    ///
+    /// Past `serde_json`'s recursion limit the file writes fine and then fails
+    /// to parse on the next launch, which `load` cannot tell from corruption —
+    /// so an operator who kept splitting would find their workspace set aside
+    /// as `tree.json.bad-1` and the console booted blank.
+    #[test]
+    fn splitting_stops_before_the_layout_file_becomes_unreadable() {
+        let mut t = Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("bots")]);
+        // Alternate orientations so nothing merges — the deepest possible tree.
+        for i in 0..(MAX_DEPTH * 2) {
+            let layout = if i % 2 == 0 {
+                SplitLayout::Cols
+            } else {
+                SplitLayout::Rows
+            };
+            t.wrap_split(layout, WidgetSpec::new("runs"));
+        }
+        let depth = t.focus_path().len();
+        assert!(depth <= MAX_DEPTH, "nesting stopped at {depth}");
+        // And what it wrote, it can read.
+        let json = super::super::persist::to_json(&t);
+        assert!(
+            super::super::persist::from_json(&json).is_ok(),
+            "the deepest tree the console can build still loads"
+        );
     }
 
     /// A nested split keeps its weights, its active child and its permission
