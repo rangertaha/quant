@@ -107,6 +107,12 @@ pub const ALL: &[Command] = &[
         help: "show the health of every component",
     },
     Command {
+        name: "keys",
+        aliases: &[],
+        args: "",
+        help: "echo each key as the console saw it (diagnose a terminal eating a chord)",
+    },
+    Command {
         name: "commands",
         aliases: &[],
         args: "",

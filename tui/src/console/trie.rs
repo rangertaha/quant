@@ -429,6 +429,32 @@ impl Keymap {
     ///
     /// An empty prefix lists the first key of every binding — what the spacebar
     /// drawer opens onto.
+    /// What `chord` WOULD do next, without consuming it — for `:keys`.
+    ///
+    /// A preview, so the diagnostic can say whether a key is bound without
+    /// firing it. Reporting on a key by running it would make the report itself
+    /// the reason the console did something.
+    pub fn resolve_preview(&self, mode: &str, pending: &Pending, chord: Chord) -> Option<String> {
+        let mut seq = pending.chords.clone();
+        seq.push(chord);
+        // An exact match fires; a prefix is still waiting.
+        if let Some(b) = self
+            .all()
+            .iter()
+            .find(|b| b.mode == mode && b.seq == seq)
+        {
+            return Some(b.action.clone());
+        }
+        if self
+            .all()
+            .iter()
+            .any(|b| b.mode == mode && b.seq.len() > seq.len() && b.seq.starts_with(&seq))
+        {
+            return Some("(prefix — waiting)".into());
+        }
+        None
+    }
+
     pub fn which_key_entries(&self, mode: &str, pending: &Pending) -> Vec<WhichKey> {
         let pre = &pending.chords;
         let mut out: Vec<WhichKey> = Vec::new();
@@ -488,7 +514,8 @@ impl Keymap {
         out
     }
 
-    #[cfg(test)]
+    /// Every binding, defaults and overlay. Used by the which-key listing and
+    /// by `:keys`, which previews what a chord would do without firing it.
     fn all(&self) -> &[Binding] {
         &self.bindings
     }
