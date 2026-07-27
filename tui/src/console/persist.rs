@@ -64,6 +64,10 @@ struct NodeDto {
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     hide_unless_permission: Option<String>,
+    /// Whether this container refuses layout changes. Absent means DYNAMIC,
+    /// which is what every layout written before the flag existed was.
+    #[serde(skip_serializing_if = "is_false", default)]
+    fixed: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     weights: Vec<u16>,
     #[serde(skip_serializing_if = "is_zero", default)]
@@ -80,26 +84,40 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Both arms name EVERY field of their variant — no `..`.
+///
+/// `fixed` was added to `Tile::Split` and read back by `from_dto`, but the
+/// writer's `..` swallowed it: the flag saved as absent, absent means dynamic,
+/// and the pin came back off. A destructure that lists every field turns the
+/// next such field into a compile error here instead of a guarantee that
+/// quietly expires at the next restart. `id` is deliberately dropped — ids are
+/// runtime identity, minted fresh on load.
 fn to_dto(t: &Tile) -> NodeDto {
     match t {
-        Tile::Leaf { name, widget, .. } => NodeDto {
+        Tile::Leaf { id: _, name, widget } => NodeDto {
             widget: Some(widget.kind.clone()),
             name: name.clone(),
             config: widget.config.clone().into_iter().collect(),
             ..Default::default()
         },
         Tile::Split {
+            id: _,
             layout,
             name,
             hide_unless_permission,
+            fixed,
             children,
             weights,
             focused,
-            ..
         } => NodeDto {
             split: Some(layout.as_str().to_string()),
             name: name.clone(),
             hide_unless_permission: hide_unless_permission.clone(),
+            fixed: *fixed,
             weights: weights.clone(),
             focused: *focused,
             children: children.iter().map(to_dto).collect(),
@@ -135,6 +153,7 @@ fn from_dto(d: NodeDto) -> Option<Tile> {
             layout,
             d.name,
             d.hide_unless_permission,
+            d.fixed,
             children,
             d.weights,
             d.focused,
@@ -404,6 +423,44 @@ fn set_aside(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// A pinned container is still pinned after a restart.
+    ///
+    /// `fixed` is a GUARANTEE — this container's layout does not change — and a
+    /// guarantee that survives only until the next boot is a convention. The
+    /// workspace strip is the case that matters: reload it unpinned and one
+    /// layout key rearranges every workspace instead of one pane.
+    #[test]
+    fn fixed_survives_the_round_trip() {
+        let mut root = Tile::root();
+        let mut dynamic = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]);
+        dynamic.set_fixed(false);
+        let mut pinned = Tile::split(SplitLayout::Rows, vec![Tile::leaf("runs")]);
+        pinned.set_fixed(true);
+        if let Tile::Split {
+            children, weights, ..
+        } = &mut root
+        {
+            children.push(dynamic);
+            children.push(pinned);
+            *weights = vec![crate::console::tile::PPT / 2; 2];
+        }
+
+        let json = to_json(&root);
+        let back = from_json(&json).expect("round trip");
+        assert!(back.is_fixed(), "the workspace container came back pinned");
+        let kids = match &back {
+            Tile::Split { children, .. } => children,
+            _ => panic!("a split"),
+        };
+        assert!(!kids[0].is_fixed(), "and a dynamic child came back dynamic");
+        assert!(kids[1].is_fixed(), "and a pinned child came back pinned");
+
+        // The common case costs nothing in the file — only the pinned node
+        // spends a key, so an existing layout does not grow a `fixed: false`
+        // on every split it has.
+        assert_eq!(json.matches("\"fixed\"").count(), 2, "{json}");
+    }
 
     /// A child that will not parse takes the FILE down, not just itself.
     ///

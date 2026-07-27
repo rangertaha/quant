@@ -194,6 +194,18 @@ pub enum Tile {
         name: Option<String>,
         /// Display hint only, never authorization (tiling.md §7).
         hide_unless_permission: Option<String>,
+        /// FIXED containers refuse layout changes; DYNAMIC ones allow them.
+        ///
+        /// A frame the operator built on purpose should not be one keystroke
+        /// from becoming something else. The workspace container is the case
+        /// that forced it — workspaces are presented as numbered tabs, and a
+        /// stray `alt-e` turning that strip into a column split would rearrange
+        /// the whole console rather than the pane the operator was looking at.
+        ///
+        /// Default DYNAMIC: a container the operator made by splitting is
+        /// theirs to keep changing, and having to unlock every new split would
+        /// make the flag a tax rather than a guarantee.
+        fixed: bool,
         children: Vec<Tile>,
         weights: Vec<u16>,
         focused: usize,
@@ -231,6 +243,7 @@ impl Tile {
         layout: SplitLayout,
         name: Option<String>,
         hide_unless_permission: Option<String>,
+        fixed: bool,
         children: Vec<Tile>,
         weights: Vec<u16>,
         focused: usize,
@@ -240,6 +253,7 @@ impl Tile {
             layout,
             name,
             hide_unless_permission,
+            fixed,
             children,
             weights,
             focused,
@@ -254,15 +268,52 @@ impl Tile {
             layout,
             name: None,
             hide_unless_permission: None,
+            fixed: false,
             children,
             weights,
             focused: 0,
         }
     }
 
-    /// The blank-start root: an empty `Tabbed` split (root exemption applies).
+    /// The blank-start root — the WORKSPACE container.
+    ///
+    /// FIXED and `Tabbed`, always. Workspaces are presented as numbered tabs,
+    /// and that presentation is the thing being addressed by `Alt+1`..`Alt+9`:
+    /// turning the strip into a column split would rearrange the whole console
+    /// out from under an operator who meant to rearrange one pane.
     pub fn root() -> Tile {
-        Tile::split(SplitLayout::Tabbed, Vec::new())
+        let mut t = Tile::split(SplitLayout::Tabbed, Vec::new());
+        t.set_fixed(true);
+        t
+    }
+
+    /// Whether this container refuses layout changes.
+    pub fn is_fixed(&self) -> bool {
+        matches!(self, Tile::Split { fixed: true, .. })
+    }
+
+    /// Mark a container fixed or dynamic. A leaf has no layout to fix.
+    pub fn set_fixed(&mut self, on: bool) -> bool {
+        match self {
+            Tile::Split { fixed, .. } => {
+                *fixed = on;
+                true
+            }
+            Tile::Leaf { .. } => false,
+        }
+    }
+
+    /// Set THIS container's layout, ignoring the fixed flag. The refusal lives
+    /// in `set_parent_layout`, which is what an operator key reaches; this is
+    /// for the code that establishes the invariant in the first place.
+    pub fn set_layout_here(&mut self, to: SplitLayout) -> bool {
+        match self {
+            Tile::Split { layout, .. } => {
+                *layout = to;
+                true
+            }
+            Tile::Leaf { .. } => false,
+        }
     }
 
     /// Attach a name (fluent, for tabs / the default layout / test construction).
@@ -694,6 +745,33 @@ impl Tile {
         }
     }
 
+    /// Pin or unpin the focused node's CONTAINER — its parent split.
+    ///
+    /// Here rather than in the app for the same reason `set_parent_layout` is:
+    /// the path arithmetic that finds a node's parent belongs in one place, and
+    /// a second copy is how the two come to disagree about which container is
+    /// "this" one.
+    pub fn set_parent_fixed(&mut self, on: bool) -> bool {
+        let path = self.focus_path();
+        let target = if path.is_empty() {
+            &mut *self
+        } else {
+            self.at_path_mut(&path[..path.len() - 1])
+        };
+        target.set_fixed(on)
+    }
+
+    /// Whether the focused node's parent refuses layout changes.
+    pub fn parent_is_fixed(&self) -> bool {
+        let path = self.focus_path();
+        let target = if path.is_empty() {
+            Some(self)
+        } else {
+            self.at_path(&path[..path.len() - 1])
+        };
+        target.is_some_and(Tile::is_fixed)
+    }
+
     /// Toggle the focused node's parent between the two SPLIT orientations —
     /// i3's `layout toggle split`.
     ///
@@ -702,6 +780,9 @@ impl Tile {
     /// get you into a split, and a key that silently did nothing on a tabbed
     /// container would read as broken. `Ctrl-w b` gets you back.
     pub fn toggle_parent_split(&mut self) -> bool {
+        if self.parent_is_fixed() {
+            return false;
+        }
         match self.parent_layout() {
             Some(SplitLayout::Rows) => self.set_parent_layout(SplitLayout::Cols),
             Some(SplitLayout::Cols) => self.set_parent_layout(SplitLayout::Rows),
@@ -721,6 +802,13 @@ impl Tile {
             } else {
                 self.at_path_mut(&path[..path.len() - 1])
             };
+            // A FIXED container refuses. The workspace strip is the case that
+            // matters: it is always tabs, and a stray layout key turning it
+            // into a column split would rearrange the whole console rather
+            // than the pane the operator was looking at.
+            if target.is_fixed() {
+                return false;
+            }
             if let Tile::Split { layout: l, .. } = target {
                 *l = layout;
                 true
@@ -784,6 +872,7 @@ fn normalize_child(tile: Tile) -> Option<Tile> {
             layout,
             name,
             hide_unless_permission,
+            fixed,
             children,
             weights,
             focused,
@@ -819,6 +908,7 @@ fn normalize_child(tile: Tile) -> Option<Tile> {
                         layout,
                         name,
                         hide_unless_permission,
+                        fixed,
                         children: normed,
                         weights,
                         focused: focused.min(after - 1),
@@ -844,6 +934,7 @@ fn normalize_children(parent: SplitLayout, children: Vec<Tile>) -> Vec<Tile> {
             layout,
             name: None,
             hide_unless_permission,
+            fixed,
             children: grandkids,
             weights,
             focused,
@@ -864,6 +955,7 @@ fn normalize_children(parent: SplitLayout, children: Vec<Tile>) -> Vec<Tile> {
                 layout,
                 name: None,
                 hide_unless_permission,
+                fixed,
                 children: grandkids,
                 weights,
                 focused,
@@ -1409,6 +1501,7 @@ mod tests {
             SplitLayout::Rows,
             None,
             Some("admin".into()),
+            false,
             vec![Tile::leaf("a"), Tile::leaf("b")],
             vec![800, 200],
             1,

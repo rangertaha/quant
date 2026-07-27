@@ -117,6 +117,18 @@ pub const ALL: &[Command] = &[
         help: "echo each key as the console saw it (diagnose a terminal eating a chord)",
     },
     Command {
+        name: "fixed",
+        aliases: &["fix"],
+        args: "",
+        help: "pin this container's layout — refuse layout changes",
+    },
+    Command {
+        name: "dynamic",
+        aliases: &["dyn"],
+        args: "",
+        help: "unpin this container's layout",
+    },
+    Command {
         name: "commands",
         aliases: &[],
         args: "",

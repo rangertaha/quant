@@ -685,15 +685,22 @@ pub(crate) fn tab_name(t: &Tile, _idx: usize) -> String {
 /// The width measurement (tiling::render_leaf hit-testing) uses this same value,
 /// so the hitboxes stay aligned; `:tab <name>` still matches the raw name.
 pub(crate) fn tab_label(t: &Tile, idx: usize) -> String {
-    // The NUMBER leads, because the number is how a workspace is reached:
-    // `Alt+3` goes to workspace 3, and a strip that showed only names made the
-    // operator count along it to work out which digit to press. i3 numbers its
-    // workspaces on the bar for exactly this reason.
+    // A workspace's title is its NUMBER. The number is how it is reached —
+    // `Alt+3` goes to workspace 3 — so it is the only label that always answers
+    // the question the strip is asked, and a strip of names made the operator
+    // count along it to work out which digit to press.
+    //
+    // A name, when there is one, follows the number rather than replacing it:
+    // an operator who named a workspace still has to be able to reach it.
     //
     // One definition, and the click map measures with it — see
-    // `tab_hit_boxes` — so the number cannot widen the label without the hit
-    // box widening too.
-    format!("{} {}", idx + 1, tab_name(t, idx).to_uppercase())
+    // `tab_hit_boxes` — so a name cannot widen the label without the hit box
+    // widening too.
+    let n = idx + 1;
+    match tab_name(t, idx) {
+        name if name.is_empty() => n.to_string(),
+        name => format!("{n} {}", name.to_uppercase()),
+    }
 }
 
 #[cfg(test)]

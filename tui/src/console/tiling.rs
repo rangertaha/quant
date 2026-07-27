@@ -1071,7 +1071,13 @@ enum Owner {
 }
 
 impl App {
-    pub fn new(tree: Tile) -> App {
+    pub fn new(mut tree: Tile) -> App {
+        // The root IS the workspace container, whoever built it: numbered tabs,
+        // pinned. Enforced here rather than in `Tile::root` so a tree that came
+        // from a saved layout — or from a test — cannot be a console whose
+        // workspace strip is a column nobody can change back.
+        tree.set_fixed(true);
+        tree.set_layout_here(SplitLayout::Tabbed);
         App {
             tree,
             keymap: Keymap::default(),
@@ -2935,6 +2941,8 @@ impl App {
             },
             "search" => self.cmd_search(rest),
             "find" => self.open_find(&rest.join(" ")),
+            "fixed" => self.set_container_fixed(true),
+            "dynamic" => self.set_container_fixed(false),
             "events" => self.show_widget("health", "health"),
             "keys" => {
                 self.key_echo = !self.key_echo;
@@ -3084,6 +3092,43 @@ impl App {
         f.place.clamp();
         self.dirty = true;
         true
+    }
+
+    /// Pin or unpin the focused pane's CONTAINER.
+    ///
+    /// Every container can be fixed or dynamic. A frame built on purpose should
+    /// not be one keystroke from becoming something else — but the default is
+    /// dynamic, because a container the operator made by splitting is theirs to
+    /// keep changing, and having to unlock every new split would make the flag
+    /// a tax rather than a guarantee.
+    fn set_container_fixed(&mut self, on: bool) {
+        // The workspace container is not the operator's to unpin. It is the
+        // root, so the focused pane's parent IS the root whenever a pane sits
+        // directly under it — and `:dynamic` there would turn the whole
+        // workspace strip into a split, which is not a thing `:dynamic` was
+        // ever meant to be able to do.
+        if !on && self.tree.focus_path().len() <= 1 {
+            self.status = (
+                "the workspace container is always fixed".into(),
+                Severity::Warn,
+            );
+            self.dirty = true;
+            return;
+        }
+        let ok = self.tree.set_parent_fixed(on);
+        self.status = if ok {
+            (
+                if on {
+                    "container fixed — layout changes refused".into()
+                } else {
+                    "container dynamic — layout changes allowed".into()
+                },
+                Severity::Ok,
+            )
+        } else {
+            ("nothing to fix here".into(), Severity::Warn)
+        };
+        self.dirty = true;
     }
 
     /// Go to workspace `n` (1-based), creating it if it is not there yet.
@@ -4264,6 +4309,17 @@ impl App {
             "resize-grow" => drop(self.tree.resize_focused(Dir::Right, step)),
             "resize-shrink" => drop(self.tree.resize_focused(Dir::Right, -step)),
             // i3's `layout toggle split`: swap the container's orientation.
+            "layout-toggle-split" | "layout-tabbed" | "layout-stacked"
+                if self.tree.parent_is_fixed() =>
+            {
+                // Refused, and it SAYS so. A fixed container that silently
+                // ignored the key would read as a broken key rather than as a
+                // container the operator chose to pin.
+                self.status = (
+                    "this container is fixed — `:dynamic` to unpin it".into(),
+                    Severity::Warn,
+                );
+            }
             "layout-toggle-split" => drop(self.tree.toggle_parent_split()),
             // i3's `floating toggle` and `focus mode_toggle`.
             "float-toggle" => self.toggle_floating(),
@@ -6246,6 +6302,13 @@ mod tests {
         }
     }
 
+    /// Wrap a pane arrangement in a workspace. The root is the WORKSPACE
+    /// container (numbered tabs, pinned), so panes that sit side by side live
+    /// one level down — the same shape the running console has.
+    fn workspace(inner: Tile) -> Tile {
+        Tile::split(SplitLayout::Tabbed, vec![inner])
+    }
+
     fn sample_app() -> App {
         let tree = Tile::split(
             SplitLayout::Tabbed,
@@ -6290,7 +6353,7 @@ mod tests {
                 Tile::leaf("bots"),
             ],
         );
-        let mut app = App::new(tree);
+        let mut app = App::new(workspace(tree));
         app.snapshot.insert(
             "/bots",
             serde_json::json!({"bots":[{"name":"band1","instrument":"BTC-USD","state":"RUNNING","position":"0.02"}]}),
@@ -6763,7 +6826,7 @@ mod tests {
             SplitLayout::Cols,
             vec![Tile::leaf("bots"), Tile::leaf("brokers")],
         );
-        let mut app = App::new(tree);
+        let mut app = App::new(workspace(tree));
         let _ = frame(&mut app, 120, 24);
 
         // Put the first pane into edit mode on ALERTS.
@@ -6901,7 +6964,7 @@ mod tests {
             SplitLayout::Cols,
             vec![Tile::leaf("bots"), Tile::leaf("brokers")],
         );
-        let mut app = App::new(tree);
+        let mut app = App::new(workspace(tree));
         let _ = frame(&mut app, 120, 24);
 
         // Open a description on the FIRST pane and start typing.
@@ -7107,7 +7170,7 @@ mod tests {
                 Tile::leaf("brokers"),
             ],
         );
-        let mut app = App::new(tree);
+        let mut app = App::new(workspace(tree));
         let _ = frame(&mut app, 120, 24);
 
         // Editor A: SOURCE, scrolled down.
@@ -7231,10 +7294,10 @@ mod tests {
 
     #[test]
     fn resize_mode_enters_resizes_and_esc_exits() {
-        let mut app = App::new(Tile::split(
+        let mut app = App::new(workspace(Tile::split(
             SplitLayout::Cols,
             vec![Tile::leaf("bots"), Tile::leaf("runs")],
-        ));
+        )));
         assert_eq!(app.mode, "normal");
         // Ctrl-w r → resize mode
         app.handle_key(alt(KeyCode::Char('r')));
@@ -7244,18 +7307,18 @@ mod tests {
         // lualine/vim convention, in place of the old `-- RESIZE --` line.
         let bar = f.lines().last().expect("a status bar");
         assert!(bar.starts_with(" R "), "mode block: {bar:?}");
-        // 'l' grows width in resize mode (not a normal-mode binding)
-        let before = if let Tile::Split { weights, .. } = &app.tree {
-            weights[0]
-        } else {
-            0
+        // 'l' grows width in resize mode (not a normal-mode binding). The
+        // weights that move are the WORKSPACE's, one level below the root.
+        let w0 = |app: &App| match &app.tree {
+            Tile::Split { children, .. } => match &children[0] {
+                Tile::Split { weights, .. } => weights[0],
+                _ => 0,
+            },
+            _ => 0,
         };
+        let before = w0(&app);
         app.handle_key(key(KeyCode::Char('l'), false));
-        let after = if let Tile::Split { weights, .. } = &app.tree {
-            weights[0]
-        } else {
-            0
-        };
+        let after = w0(&app);
         assert!(after > before, "resize grew width: {before} -> {after}");
         // Esc returns to normal
         app.handle_key(key(KeyCode::Esc, false));
@@ -9996,6 +10059,89 @@ mod tests {
         let up = frame(&mut app, 60, 14);
         assert!(up.contains("plug00"), "back at the top: {up}");
         assert_eq!(app.pane_scroll.get(&id).copied().unwrap_or(0), 0);
+    }
+
+    /// Workspaces are FIXED: their strip is always tabs, and a layout key
+    /// aimed at a pane cannot rearrange the whole console by accident.
+    #[test]
+    fn the_workspace_container_is_fixed_and_says_so() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        assert!(app.tree.is_fixed(), "the workspace container is pinned");
+        assert_eq!(app.tree.parent_layout(), Some(SplitLayout::Tabbed));
+
+        // With a single pane the focused node's parent IS the workspace
+        // container, so a layout key lands on it — and is refused, loudly.
+        app.handle_key(alt(KeyCode::Char('e')));
+        assert_eq!(
+            app.tree.parent_layout(),
+            Some(SplitLayout::Tabbed),
+            "the strip is still tabs"
+        );
+        assert!(
+            app.status.0.contains("fixed"),
+            "and it says why rather than looking like a broken key: {}",
+            app.status.0
+        );
+
+        // A container the operator MADE is dynamic — otherwise the flag is a
+        // tax on every split rather than a guarantee about the ones that
+        // matter.
+        app.handle_key(alt(KeyCode::Char('v')));
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(!app.tree.parent_is_fixed(), "a new split is dynamic");
+        let before = app.tree.parent_layout();
+        app.handle_key(alt(KeyCode::Char('e')));
+        assert_ne!(app.tree.parent_layout(), before, "and it toggles");
+
+        // `:fixed` pins it; `:dynamic` releases it.
+        app.run_command("fixed");
+        assert!(app.tree.parent_is_fixed(), "{}", app.status.0);
+        let pinned = app.tree.parent_layout();
+        app.handle_key(alt(KeyCode::Char('e')));
+        assert_eq!(app.tree.parent_layout(), pinned, "refused while pinned");
+        app.run_command("dynamic");
+        app.handle_key(alt(KeyCode::Char('e')));
+        assert_ne!(app.tree.parent_layout(), pinned, "and allowed again");
+    }
+
+    /// `:dynamic` cannot unpin the workspace strip itself.
+    #[test]
+    fn the_workspace_container_refuses_to_be_unpinned() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        // One pane, so the focused node's parent IS the workspace container.
+        app.run_command("dynamic");
+        assert!(app.tree.is_fixed(), "still pinned");
+        assert!(
+            app.status.0.contains("always fixed"),
+            "and says so: {}",
+            app.status.0
+        );
+    }
+
+    /// A workspace's title is its NUMBER — that is how it is reached.
+    #[test]
+    fn a_workspace_is_titled_by_its_number() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // An unnamed workspace is just the number, said once.
+        app.tree = Tile::root();
+        if let Tile::Split { children, weights, .. } = &mut app.tree {
+            children.push(Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]));
+            *weights = vec![super::super::tile::PPT];
+        }
+        let f = frame(&mut app, 90, 14);
+        assert!(f.contains(" 1 "), "the number is the title: {f}");
+        assert!(!f.contains("TAB 1"), "and not a made-up name: {f}");
+
+        // A NAMED one keeps its number in front — an operator who named a
+        // workspace still has to be able to reach it by digit.
+        app.run_command("rename tab desk");
+        let named = frame(&mut app, 90, 14);
+        assert!(named.contains("1 DESK"), "number then name: {named}");
     }
 
     /// The help page is a TABLE you can act from: a highlighted row, and Enter
