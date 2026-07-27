@@ -74,7 +74,7 @@ pub struct Progress {
 }
 
 /// The widest the progress group is allowed to draw.
-const PROGRESS_W: u16 = 30;
+const PROGRESS_W: u16 = 34;
 /// Columns of actual bar inside that.
 const PROGRESS_BAR_W: usize = 10;
 /// The frames an indeterminate reporter cycles through.
@@ -89,15 +89,27 @@ impl Progress {
         } else {
             String::new()
         };
-        // The label gives up its columns first — the bar and the percentage are
-        // the parts that carry the information.
-        let room = (PROGRESS_W as usize)
-            .saturating_sub(PROGRESS_BAR_W + 6 + super::text::cols(&extra));
+        // How much room the label gets depends on what is beside it. A
+        // DETERMINATE reporter spends its columns on the bar and the
+        // percentage, which is where the information is, and the label gives
+        // way first. An INDETERMINATE one has no bar and no number, so those
+        // columns belong to the label — and it needs them, because with nothing
+        // else to read the label IS the report. Charging it for a bar that is
+        // not drawn truncated "connecting to 127.0.0.1:7878" down to
+        // "connecting to…", which is the half that says nothing.
+        let room = (PROGRESS_W as usize).saturating_sub(
+            super::text::cols(&extra)
+                + match self.frac {
+                    Some(_) => PROGRESS_BAR_W + 6,
+                    None => 4,
+                },
+        );
         let label = super::text::truncate(&self.label, room);
 
-        let mut spans = vec![Span::styled(format!(" {label} "), base.fg(theme.muted))];
+        let mut spans = Vec::new();
         match self.frac {
             Some(f) => {
+                spans.push(Span::styled(format!(" {label} "), base.fg(theme.muted)));
                 let f = f.clamp(0.0, 1.0);
                 let filled = super::ui::meter(f, PROGRESS_BAR_W);
                 let pad = PROGRESS_BAR_W.saturating_sub(super::text::cols(&filled));
@@ -112,15 +124,13 @@ impl Progress {
                 ));
             }
             None => {
+                // The spinner then the label, and nothing else. The word
+                // "working" was there when the label had no room; now that it
+                // does, the label says what is happening far better than a
+                // generic word could.
                 let frame = SPINNER[self.phase % SPINNER.len()];
-                spans.push(Span::styled(
-                    format!("{frame} working"),
-                    base.fg(theme.accent),
-                ));
-                spans.push(Span::styled(
-                    " ".repeat(PROGRESS_BAR_W.saturating_sub(8)),
-                    base,
-                ));
+                spans.push(Span::styled(format!(" {frame} "), base.fg(theme.accent)));
+                spans.push(Span::styled(label, base.fg(theme.text)));
             }
         }
         if !extra.is_empty() {
@@ -812,7 +822,7 @@ mod tests {
     fn indeterminate_progress_spins_instead_of_showing_zero_percent() {
         let s = bar_at(None, 0, 80);
         assert!(!s.contains('%'), "no percentage it cannot know: {s:?}");
-        assert!(s.contains("working"), "{s:?}");
+        assert!(s.contains("loading books"), "the label gets the room: {s:?}");
         assert!(
             SPINNER.iter().any(|g| s.contains(g)),
             "a spinner frame is drawn: {s:?}"
@@ -849,6 +859,43 @@ mod tests {
         assert!(!narrow.contains("42%"), "the bar gave way: {narrow:?}");
         assert!(narrow.contains("14:03"), "the clock survived: {narrow:?}");
         assert!(narrow.starts_with(" N "), "and the mode block: {narrow:?}");
+    }
+
+    /// The bar is RIGHT-ALIGNED, immediately left of the widget name and clock
+    /// — not floating in the message's space. It is a right-hand-side status
+    /// indicator, and the right-hand side is where the eye already goes for the
+    /// clock and the focused widget.
+    #[test]
+    fn progress_sits_immediately_left_of_the_widget_name() {
+        for (label, frac) in [
+            ("loading books", Some(0.42)),
+            ("connecting to 127.0.0.1:7878", None),
+        ] {
+            let p = Progress { label: label.into(), frac, others: 0, phase: 1 };
+            let bar = draw(90, 1, |f, area, theme| {
+                render_status(f, area, theme, &Status {
+                    mode: "normal", progress: Some(&p),
+                    context: "MONITOR".into(), message: "saved",
+                    severity: Severity::Info, widget: "bots".into(), clock: "14:03".into(),
+                });
+            })[0]
+                .clone();
+
+            let widget_at = bar.find("◇ bots").expect("the widget name is drawn");
+            // Everything between the progress and the widget name is at most the
+            // single space the group carries — no gap, so the two read as one
+            // right-hand block.
+            let tail = &bar[..widget_at];
+            let gap = tail.len() - tail.trim_end().len();
+            assert!(gap <= 1, "progress is flush against the widget name: {bar:?}");
+            // And it is on the RIGHT: the message is far to its left.
+            let msg_at = bar.find("saved").expect("the message");
+            assert!(msg_at < widget_at, "{bar:?}");
+            assert!(
+                widget_at - msg_at > 20,
+                "the bar is right-aligned, not trailing the message: {bar:?}"
+            );
+        }
     }
 
     #[test]

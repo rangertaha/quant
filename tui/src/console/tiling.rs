@@ -152,6 +152,43 @@ const RECONNECT: Duration = Duration::from_secs(5);
 /// Startup grace before "no data yet" reads as unreachable rather than
 /// connecting.
 const GRACE: Duration = Duration::from_secs(4);
+
+/// The reporter name the connection uses on the status bar's progress surface.
+/// Named once so the announce, the retry and the retirement cannot disagree
+/// about which reporter they are talking about — a mismatch would leave a
+/// spinner turning forever with nothing able to clear it.
+const CONNECT: &str = "server";
+
+/// What a service should say on the progress surface, if anything.
+///
+/// A service announces itself from spawn until it is either working or beaten.
+/// Starting a source is the one moment the console has nothing to show for it —
+/// no rows yet, no error yet — and an empty grid is exactly what a BROKEN
+/// source looks like too. The spinner is what separates "coming" from "never".
+///
+/// `None` for every state that has ARRIVED somewhere the operator can see: rows
+/// on screen, or a state word and an error on the sources board. Progress
+/// retires there and stops competing for the status bar.
+fn source_progress(name: &str, state: &super::source::State) -> Option<String> {
+    match state {
+        super::source::State::Starting => Some(format!("starting {name}")),
+        // Retrying is still trying, and the attempt number is what makes that
+        // credible rather than possibly-wedged.
+        super::source::State::Retrying { attempt, .. } => {
+            Some(format!("retrying {name} #{attempt}"))
+        }
+        super::source::State::Running
+        | super::source::State::Lagging { .. }
+        | super::source::State::Failed { .. }
+        | super::source::State::Stopped => None,
+    }
+}
+
+/// Prefix for a data source's progress reporter, so the console can tell its
+/// own reporters from a plugin's and retire a service's when the service goes.
+/// One definition: the announce and the retirement deriving the key separately
+/// is how a spinner comes to turn forever with nothing able to clear it.
+const SOURCE_PROGRESS: &str = "source:";
 /// Safety data is fetched ALWAYS, regardless of which widgets are placed
 /// (tiling.md §10 — safety visibility is not optional).
 const SAFETY_ROUTES: [&str; 3] = ["/account", "/brokers", "/entity/types"];
@@ -1074,7 +1111,7 @@ impl App {
             // A phase from wall-clock time, so an indeterminate spinner turns
             // at the same rate on every machine rather than at whatever rate
             // this terminal happens to deliver events.
-            phase: (self.started.elapsed().as_millis() / 120) as usize,
+            phase: (self.started.elapsed().as_millis() / Self::SPINNER_MS as u128) as usize,
         })
     }
 
@@ -1169,16 +1206,45 @@ impl App {
 
     /// Whether an animation is still in progress, so the run loop knows to keep
     /// redrawing instead of blocking on the next input event.
+    /// Whether anything is asking for its own repaints. A thin reading of
+    /// [`repaint_interval`](Self::repaint_interval), kept because "is it
+    /// animating" is the question tests ask.
+    #[cfg(test)]
     pub(crate) fn animating(&self) -> bool {
-        // An indeterminate spinner has to keep turning with no input at all —
-        // one that froze the moment the operator stopped typing would read as
-        // the work having hung, which is the opposite of what it is for.
-        self.progress_animating()
-            || (self.slide_ms > 0
-                && self
-                    .keys_since
-                    .is_some_and(|t| t.elapsed().as_millis() < self.slide_ms))
+        self.repaint_interval().is_some()
     }
+
+    /// How soon the console must repaint itself with no input at all, if it
+    /// must at all.
+    ///
+    /// Two very different needs, and collapsing them to one boolean made the
+    /// slower one pay the faster one's price. A sliding panel wants a frame per
+    /// step; an indeterminate spinner changes once every
+    /// [`SPINNER_MS`](Self::SPINNER_MS) and can wait that long. Answering "yes,
+    /// animating" for both drove a 62Hz redraw for the whole time a server was
+    /// unreachable — which can be minutes, and which is exactly when an
+    /// operator does not want the console eating a core.
+    pub(crate) fn repaint_interval(&self) -> Option<Duration> {
+        let sliding = self.slide_ms > 0
+            && self
+                .keys_since
+                .is_some_and(|t| t.elapsed().as_millis() < self.slide_ms);
+        if sliding {
+            return Some(Duration::from_millis(16));
+        }
+        // A spinner has to keep turning with no input — one that froze the
+        // moment the operator stopped typing reads as the work having hung,
+        // which is the opposite of what it is for.
+        if self.progress_animating() {
+            return Some(Duration::from_millis(Self::SPINNER_MS));
+        }
+        None
+    }
+
+    /// How often an indeterminate spinner advances a frame. Matches the divisor
+    /// in [`progress_view`](Self::progress_view), so the console repaints
+    /// exactly when the glyph changes and never merely to redraw it identically.
+    const SPINNER_MS: u64 = 120;
 
     /// Everything the palette can find: the open panes first (you are more
     /// often going somewhere than adding something), then the placeable widget
@@ -3337,9 +3403,23 @@ impl App {
         self.supervisor.sync(&wanted);
 
         let changed = self.supervisor.drain();
+        // What each service should be reporting on the progress surface, decided
+        // from its state. Collected first because emitting goes through
+        // `dispatch_request`, which needs `&mut self` while `services()` is
+        // still borrowed.
+        let mut reports: Vec<(String, Option<String>)> = Vec::new();
         let mut live: Vec<String> = Vec::new();
         for (name, svc) in self.supervisor.services() {
             live.push(name.to_string());
+            // A service announces itself from spawn until it is either working
+            // or beaten. Starting a source is the one moment the console has
+            // nothing to show for it — no rows yet, no error yet — and an empty
+            // grid is exactly what a BROKEN source looks like too. The spinner
+            // is what separates "coming" from "never".
+            reports.push((
+                format!("{SOURCE_PROGRESS}{name}"),
+                source_progress(name, svc.state()),
+            ));
             self.snapshot.set_source(
                 name,
                 super::widget::SourceView {
@@ -3352,6 +3432,36 @@ impl App {
                 },
             );
         }
+        // Emit what was decided above. A service that has arrived — or that has
+        // disappeared entirely — retires its reporter, so a spinner cannot
+        // outlive the thing it was reporting on.
+        let gone: Vec<String> = self
+            .progress
+            .keys()
+            .filter(|k| k.starts_with(SOURCE_PROGRESS))
+            .filter(|k| !reports.iter().any(|(who, _)| who == *k))
+            .cloned()
+            .collect();
+        for who in gone {
+            self.dispatch_request(super::widget::Request::Progress {
+                who,
+                label: String::new(),
+                frac: None,
+                done: true,
+            });
+        }
+        for (who, label) in reports {
+            let done = label.is_none();
+            self.dispatch_request(super::widget::Request::Progress {
+                who,
+                label: label.unwrap_or_default(),
+                // A driver connecting has no total to report — it takes as long
+                // as the socket takes.
+                frac: None,
+                done,
+            });
+        }
+
         // A source that is gone must not leave its last rows on screen looking
         // live.
         self.snapshot.retain_sources(&live);
@@ -4332,6 +4442,19 @@ fn event_loop(
     let mut last_refresh = Instant::now() - REFRESH; // fetch immediately
     let mut last_reconnect = Instant::now();
     let mut reconnecting = false; // showing the "reconnecting…" status
+    // Say we are trying, from the first frame. The console draws its layout
+    // immediately and the widgets are empty until the first fetch lands, so
+    // without this a cold start against a server that is slow — or not running
+    // — is indistinguishable from a console that has finished and found
+    // nothing. The reporter is a subsystem like any other and uses the same
+    // status-bar surface a plugin would.
+    let mut connect_attempt: u32 = 1;
+    app.dispatch_request(super::widget::Request::Progress {
+        who: CONNECT.into(),
+        label: format!("connecting to {}", client.host()),
+        frac: None, // no total to know: it takes as long as it takes
+        done: false,
+    });
     let mut last_tick = Instant::now();
     loop {
         if app.dirty {
@@ -4385,7 +4508,19 @@ fn event_loop(
         // re-renders.
         if fetcher.drain(&mut app.snapshot) {
             app.dirty = true;
+            let first = app.last_ok.is_none();
             app.last_ok = Some(Instant::now());
+            // Connected. Retire the reporter — progress that never clears is
+            // worse than none, because the operator learns to ignore the row.
+            if first || reconnecting {
+                app.dispatch_request(super::widget::Request::Progress {
+                    who: CONNECT.into(),
+                    label: String::new(),
+                    frac: None,
+                    done: true,
+                });
+                connect_attempt = 1;
+            }
             // Fresh data proves we're back — clear the sticky "reconnecting…"
             // banner (it otherwise lingers after the server returns), but don't
             // bury an error the operator raised during the window.
@@ -4432,19 +4567,42 @@ fn event_loop(
                 app.status = ("reconnecting…".into(), Severity::Warn);
                 reconnecting = true;
             }
+            // Each retry says so, and says which attempt it is. A spinner that
+            // turns forever with no count cannot be told from one that is
+            // wedged; the number is what makes "still trying" credible.
+            connect_attempt = connect_attempt.saturating_add(1);
+            let verb = if app.last_ok.is_some() {
+                "reconnecting"
+            } else {
+                "connecting"
+            };
+            // Compact on purpose: the label has ~30 columns and the HOST plus
+            // the attempt both have to survive. `connecting to X (try 4)`
+            // truncated the count away, which was the half that made "still
+            // trying" credible rather than "possibly wedged".
+            app.dispatch_request(super::widget::Request::Progress {
+                who: CONNECT.into(),
+                label: format!("{verb} {} #{connect_attempt}", client.host()),
+                frac: None,
+                done: false,
+            });
             app.dirty = true;
         }
         // While a panel is sliding, poll briefly so the animation advances on
         // its own; otherwise wait the full interval and stay idle.
-        let wait = if app.animating() {
-            // A sliding panel needs a frame per step. Without this the loop
-            // spun at 62Hz drawing NOTHING: `dirty` was set once when the panel
-            // opened, so it appeared as a one-row sliver and only reached full
-            // height when an unrelated redraw happened to land.
-            app.dirty = true;
-            Duration::from_millis(16)
-        } else {
-            POLL
+        let wait = match app.repaint_interval() {
+            // Something is animating and asked for its own cadence. Without
+            // this the loop spun at 62Hz drawing NOTHING: `dirty` was set once
+            // when the panel opened, so it appeared as a one-row sliver and
+            // only reached full height when an unrelated redraw happened to
+            // land. The cadence comes from the animation rather than from here,
+            // so a spinner that changes six times a second does not get a
+            // sixty-times-a-second loop.
+            Some(d) => {
+                app.dirty = true;
+                d
+            }
+            None => POLL,
         };
         if event::poll(wait).map_err(oops)? {
             match event::read().map_err(oops)? {
@@ -6935,6 +7093,131 @@ mod tests {
         });
         let f = frame(&mut app, 100, 12);
         assert!(!f.contains("loading books"), "the bar is gone: {f}");
+    }
+
+    /// The connection is a subsystem like any other and reports on the same
+    /// surface a plugin uses.
+    ///
+    /// A cold start draws the layout immediately with every widget empty, so
+    /// without this a slow — or absent — server is indistinguishable from a
+    /// console that finished and found nothing.
+    #[test]
+    fn connecting_to_the_server_reports_progress() {
+        use super::super::widget::Request;
+        let mut app = sample_app();
+        app.slide_ms = 0;
+
+        // What the run loop announces before its first fetch.
+        app.dispatch_request(Request::Progress {
+            who: CONNECT.into(),
+            label: "connecting to 127.0.0.1:7878".into(),
+            frac: None,
+            done: false,
+        });
+        let f = frame(&mut app, 100, 12);
+        assert!(f.contains("connecting to"), "it says it is trying: {f}");
+        assert!(f.contains("127.0.0.1:7878"), "and to where: {f}");
+        assert!(!f.contains('%'), "no total it could know: {f}");
+        assert!(
+            app.animating(),
+            "the spinner keeps turning while we wait for the server"
+        );
+        // At the SPINNER's cadence, not a slide's — a server can be down for
+        // minutes, and a 62Hz redraw the whole time eats a core for nothing.
+        assert_eq!(
+            app.repaint_interval(),
+            Some(Duration::from_millis(App::SPINNER_MS))
+        );
+
+        // Connected: the reporter retires, or the operator learns to ignore
+        // that row.
+        app.dispatch_request(Request::Progress {
+            who: CONNECT.into(),
+            label: String::new(),
+            frac: None,
+            done: true,
+        });
+        let f = frame(&mut app, 100, 12);
+        assert!(!f.contains("connecting to"), "cleared: {f}");
+        assert!(!app.animating(), "and stops asking for repaints");
+    }
+
+    /// A data source announces itself from spawn until it is working or beaten.
+    ///
+    /// Starting a source is the one moment the console has nothing to show for
+    /// it — no rows yet, no error yet — and an empty grid is exactly what a
+    /// BROKEN source looks like. The spinner is what separates "coming" from
+    /// "never"; every state that has ARRIVED has something better to show.
+    #[test]
+    fn a_source_reports_while_starting_and_stops_once_it_has_arrived() {
+        use super::super::source::State;
+        assert_eq!(
+            source_progress("books", &State::Starting).as_deref(),
+            Some("starting books")
+        );
+        // Still trying — with the attempt, which is what makes it credible
+        // rather than possibly-wedged.
+        let retry = source_progress(
+            "books",
+            &State::Retrying {
+                error: "connection refused".into(),
+                attempt: 3,
+            },
+        );
+        assert_eq!(retry.as_deref(), Some("retrying books #3"));
+
+        // Arrived, one way or the other: rows on screen, or an error on the
+        // sources board. Either way the spinner has nothing to add.
+        for arrived in [
+            State::Running,
+            State::Lagging { dropped: 4 },
+            State::Failed {
+                error: "unknown source kind `nope`".into(),
+            },
+            State::Stopped,
+        ] {
+            assert_eq!(
+                source_progress("books", &arrived),
+                None,
+                "{arrived:?} has something better to show than a spinner"
+            );
+        }
+    }
+
+    /// A service's reporter retires when the service does — a spinner must not
+    /// outlive the thing it reports on.
+    #[test]
+    fn a_vanished_source_takes_its_progress_with_it() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.dispatch_request(super::super::widget::Request::Progress {
+            who: format!("{SOURCE_PROGRESS}ghost"),
+            label: "starting ghost".into(),
+            frac: None,
+            done: false,
+        });
+        assert!(frame(&mut app, 110, 12).contains("starting ghost"));
+
+        // No widget wants any source, so the supervisor holds none and the
+        // reconciliation retires every source reporter it finds.
+        app.sync_sources();
+        let f = frame(&mut app, 110, 12);
+        assert!(!f.contains("starting ghost"), "retired: {f}");
+        assert!(
+            app.progress.keys().all(|k| !k.starts_with(SOURCE_PROGRESS)),
+            "{:?}",
+            app.progress
+        );
+    }
+
+    /// The host is shown, never the base with a credential on it — a status bar
+    /// is the part of the screen an operator screenshots into an issue.
+    #[test]
+    fn the_connect_label_names_the_host_without_the_scheme_or_a_token() {
+        let c = super::super::data::Client::for_test("http://127.0.0.1:7878/");
+        assert_eq!(c.host(), "127.0.0.1:7878");
+        let c = super::super::data::Client::for_test("https://desk.internal:9000/api");
+        assert_eq!(c.host(), "desk.internal:9000");
     }
 
     /// An indeterminate reporter keeps the console repainting, or the spinner

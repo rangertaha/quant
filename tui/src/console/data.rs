@@ -40,6 +40,30 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    /// Where this client is pointed, for a human — the host and port, without
+    /// the scheme and without the token that may be riding alongside it.
+    ///
+    /// Never the full base with credentials attached: this is shown on the
+    /// status bar, and a status bar is the one part of the screen an operator
+    /// screenshots and pastes into an issue.
+    /// A client pointed at `base` with no credential — for tests that only need
+    /// to ask where it points.
+    #[cfg(test)]
+    pub(crate) fn for_test(base: &str) -> Client {
+        Client {
+            http: crate::client::net::http_client(crate::client::net::Profile::Control),
+            base: base.to_string(),
+            token: None,
+        }
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        let s = self.base.as_str();
+        let s = s.strip_prefix("https://").unwrap_or(s);
+        let s = s.strip_prefix("http://").unwrap_or(s);
+        s.split('/').next().unwrap_or(s).trim_end_matches('/')
+    }
+
     pub(crate) fn resolve(url_flag: Option<&str>) -> Self {
         let ep = crate::client::paths::resolve_client(url_flag);
         Client {
