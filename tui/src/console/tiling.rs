@@ -250,6 +250,17 @@ pub(crate) const HELP_TABS: [&str; 4] = ["NAV", "TABS", "WIDGETS", "COMMANDS"];
 pub(crate) struct Float {
     pub tile: Tile,
     pub place: super::tile::FloatRect,
+    /// Where it came FROM: its container's id and its index in it.
+    ///
+    /// Without this, un-floating dropped the pane beside whatever happened to
+    /// hold focus afterwards — float the left column of a workspace and it came
+    /// back as a row along the bottom. A toggle that does not return you to
+    /// where you were is not a toggle.
+    ///
+    /// `None` for a float restored from disk: ids are minted fresh on load, so
+    /// a saved one would name a container that no longer exists. Those fall
+    /// back to landing beside the focused pane, which is where a NEW pane goes.
+    pub origin: Option<(u64, usize)>,
 }
 
 /// Prefix for a data source's progress reporter, so the console can tell its
@@ -3018,15 +3029,25 @@ impl App {
         match self.float_focus.take() {
             // Floating → tiled.
             Some(i) if i < self.floats.len() => {
-                let f = self.floats.remove(i);
-                let id = f.tile.id();
-                self.tree.insert_beside_focus(f.tile);
-                self.tree.focus_leaf(id);
+                let Float { tile, origin, .. } = self.floats.remove(i);
+                let id = tile.id();
+                // Back where it came from, if that container is still there.
+                let unplaced = match origin {
+                    Some((container, index)) => self.tree.insert_at(container, index, tile),
+                    None => Some(tile),
+                };
+                if let Some(tile) = unplaced {
+                    self.tree.insert_beside_focus(tile);
+                    self.tree.focus_leaf(id);
+                }
                 self.status = ("tiled".into(), Severity::Info);
             }
             Some(_) => {}
             // Tiled → floating.
             None => {
+                // Read BEFORE the take — afterwards the focus has moved and the
+                // slot it came out of is not there to be asked about.
+                let origin = self.tree.focus_slot();
                 let Some(tile) = self.tree.take_focused() else {
                     // The root split IS the tiling layer; floating it would
                     // leave nothing to float over.
@@ -3040,7 +3061,11 @@ impl App {
                 place.x = place.x.saturating_add(step);
                 place.y = place.y.saturating_add(step);
                 place.clamp();
-                self.floats.push(Float { tile, place });
+                self.floats.push(Float {
+                    tile,
+                    place,
+                    origin,
+                });
                 self.float_focus = Some(self.floats.len() - 1);
                 self.status = ("floating".into(), Severity::Info);
             }
@@ -5757,6 +5782,9 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         .map(|f| Float {
             tile: f.tile,
             place: f.place,
+            // No origin across a restart: ids are minted fresh on load, so a
+            // saved one would name a container that no longer exists.
+            origin: None,
         })
         .collect();
     app.layout_path = path.clone();
@@ -10405,6 +10433,69 @@ mod tests {
             "and says so: {}",
             app.status.0
         );
+    }
+
+    /// `alt-f` floats the focused pane and `alt-f` again puts it BACK where it
+    /// was — not merely somewhere in the tree.
+    ///
+    /// Regression: un-floating inserted beside whatever held focus afterwards.
+    /// Float the left column of a workspace and it returned as a row along the
+    /// bottom, so the toggle rearranged the layout every time it was used.
+    #[test]
+    fn floating_a_pane_and_back_returns_it_to_its_own_slot() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        app.snapshot
+            .insert("/bots", serde_json::json!({"bots":[{"name":"b1"}]}));
+        let _ = frame(&mut app, 100, 20);
+
+        let shape = |app: &App| format!("{:?}", app.tree);
+        let before = shape(&app);
+        let floated = app.tree.focused_leaf().map(Tile::id).expect("a pane");
+
+        app.handle_key(alt(KeyCode::Char('f')));
+        assert_eq!(app.floats.len(), 1, "floating: {}", app.status.0);
+        assert_eq!(app.float_focus, Some(0), "and the float has focus");
+        assert!(
+            !shape(&app).contains(&format!("id: {floated}")),
+            "the pane left the tree"
+        );
+
+        app.handle_key(alt(KeyCode::Char('f')));
+        assert!(app.floats.is_empty(), "tiled: {}", app.status.0);
+        assert_eq!(app.float_focus, None);
+        assert_eq!(
+            shape(&app),
+            before,
+            "and the layout is exactly what it was, not merely holding the pane again"
+        );
+        assert_eq!(
+            app.tree.focused_leaf().map(Tile::id),
+            Some(floated),
+            "with the returned pane focused"
+        );
+    }
+
+    /// A float whose container has since gone still lands somewhere — beside
+    /// the focused pane, where a new pane goes.
+    #[test]
+    fn a_float_with_no_home_left_falls_back_rather_than_vanishing() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(alt(KeyCode::Char('f')));
+        assert_eq!(app.floats.len(), 1);
+
+        // Forget where it came from — the same state a float restored from disk
+        // is in, since ids are minted fresh on load.
+        app.floats[0].origin = None;
+        let id = app.floats[0].tile.id();
+        app.handle_key(alt(KeyCode::Char('f')));
+
+        assert!(app.floats.is_empty(), "{}", app.status.0);
+        let mut ids = Vec::new();
+        app.tree.leaf_ids(&mut ids);
+        assert!(ids.contains(&id), "the pane is back in the tree, somewhere");
     }
 
     /// The help page is a TABLE you can act from: a highlighted row, and Enter

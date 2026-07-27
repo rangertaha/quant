@@ -746,6 +746,57 @@ impl Tile {
         self.normalize();
     }
 
+    /// The id of the focused node's container and its index within it.
+    ///
+    /// What a float has to remember to be able to come BACK where it was.
+    /// Ids are stable for the life of the process; the index is a best effort,
+    /// clamped on return.
+    pub fn focus_slot(&self) -> Option<(u64, usize)> {
+        let path = self.focus_path();
+        let idx = *path.last()?;
+        let parent = if path.len() == 1 {
+            self
+        } else {
+            self.at_path(&path[..path.len() - 1])?
+        };
+        match parent {
+            Tile::Split { id, .. } => Some((*id, idx)),
+            Tile::Leaf { .. } => None,
+        }
+    }
+
+    /// Put `node` back into the container with `container` at `index`, focusing
+    /// it. Returns the node UNPLACED when that container is gone, so the caller
+    /// can fall back without having lost it.
+    pub fn insert_at(&mut self, container: u64, index: usize, node: Tile) -> Option<Tile> {
+        fn find(t: &mut Tile, want: u64) -> Option<&mut Tile> {
+            if t.id() == want {
+                return Some(t);
+            }
+            match t {
+                Tile::Split { children, .. } => children.iter_mut().find_map(|c| find(c, want)),
+                Tile::Leaf { .. } => None,
+            }
+        }
+        let id = node.id();
+        let Some(Tile::Split {
+            children,
+            weights,
+            focused,
+            ..
+        }) = find(self, container)
+        else {
+            return Some(node);
+        };
+        let at = index.min(children.len());
+        children.insert(at, node);
+        *weights = equal_weights(children.len());
+        *focused = at;
+        self.normalize();
+        self.focus_leaf(id);
+        None
+    }
+
     /// Grow (`delta > 0`) or shrink the focused pane along `dir`, taking from a
     /// neighbour, clamped so no sibling underflows `MIN_PPT`.
     pub fn resize_focused(&mut self, dir: Dir, delta: i16) -> bool {
