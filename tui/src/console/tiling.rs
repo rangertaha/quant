@@ -3673,6 +3673,27 @@ impl App {
         self.dirty = true;
     }
 
+    /// Place a bare DATA GRID beside the focused pane — no picker.
+    ///
+    /// `source` is the console's generic grid: it holds the whole grid contract
+    /// (cursor, search, filters, highlights, alerts, visual mode) and is pointed
+    /// at its data on the SOURCE tab of its own config editor. Unconfigured it
+    /// says so rather than drawing an empty box, which is what makes adding one
+    /// before deciding where its rows come from a reasonable thing to do.
+    ///
+    /// Straight to placement rather than through `Ctrl-w n`'s picker: the picker
+    /// exists to choose AMONG kinds, and this key already names the one it wants.
+    /// Into the focused LAYER, so it lands in a float when a float has focus.
+    fn add_data_grid(&mut self) {
+        self.focused_layer_mut()
+            .add_widget(super::tile::WidgetSpec::new("source"));
+        self.status = (
+            "data grid added — `i` then SOURCE to point it at its data".into(),
+            Severity::Ok,
+        );
+        self.dirty = true;
+    }
+
     /// Keys while the action menu is up: move the highlight, choose, dismiss.
     fn action_menu_key(&mut self, k: &KeyEvent) {
         let Some(menu) = self.action_menu.as_mut() else {
@@ -5041,6 +5062,7 @@ impl App {
             "split-rows" => self.open_picker(Place::SplitRows),
             "split-cols" => self.open_picker(Place::SplitCols),
             "add" => self.open_picker(Place::Add),
+            "add-grid" => self.add_data_grid(),
             "close" => self.close_focused_pane(),
             "equalize" => drop(self.focused_layer_mut().equalize_focused()),
             // The FLOAT branch, like `grow-width`/`shrink-height` above: these
@@ -11866,6 +11888,74 @@ mod tests {
             published["actions"][0]["rows"],
             serde_json::json!(raised),
             "the rows the operator was looking at when they pressed Enter"
+        );
+    }
+
+    /// `Alt-Enter` adds a data grid, with no picker in the way.
+    #[test]
+    fn alt_enter_adds_a_data_grid() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 24);
+        let before = {
+            let mut v = Vec::new();
+            app.tree.leaf_ids(&mut v);
+            v.len()
+        };
+
+        app.handle_key(alt(KeyCode::Enter));
+        assert!(app.picker.is_none(), "no picker: the key names its kind");
+        let mut after = Vec::new();
+        app.tree.leaf_ids(&mut after);
+        assert_eq!(after.len(), before + 1, "a pane was added: {}", app.status.0);
+
+        // It is a GRID — the whole grid contract, focused, ready to configure.
+        // Read after a frame, because the live instances are mirrored from the
+        // tree when one is drawn.
+        let f = frame(&mut app, 100, 24);
+        let id = app.tree.focused_leaf().map(Tile::id).expect("focused");
+        assert!(after.contains(&id), "the new pane has focus");
+        let w = app.store.get(&id).expect("a live instance");
+        assert!(w.grid().is_some(), "it is grid-backed");
+        assert_eq!(w.meta(), super::super::widget::WidgetMeta::grid());
+
+        // Unconfigured it SAYS so rather than drawing an empty box, which is what
+        // makes adding one before choosing its data reasonable.
+        assert!(
+            f.to_lowercase().contains("source"),
+            "it tells the operator what it needs: {f}"
+        );
+        assert!(
+            app.status.0.contains("data grid"),
+            "and the status says what happened: {}",
+            app.status.0
+        );
+    }
+
+    /// A data grid lands in the FLOAT when a float has focus, like every other
+    /// window command.
+    #[test]
+    fn alt_enter_adds_into_the_focused_layer() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 110, 26);
+        app.handle_key(alt(KeyCode::Char('f')));
+        let mut tiled_before = Vec::new();
+        app.tree.leaf_ids(&mut tiled_before);
+        assert_eq!(app.floats[0].tile.pane_count(), 1);
+
+        app.handle_key(alt(KeyCode::Enter));
+        assert_eq!(
+            app.floats[0].tile.pane_count(),
+            2,
+            "it landed in the float: {}",
+            app.status.0
+        );
+        let mut tiled_after = Vec::new();
+        app.tree.leaf_ids(&mut tiled_after);
+        assert_eq!(
+            tiled_after, tiled_before,
+            "and not behind it, in the layer nobody was looking at"
         );
     }
 

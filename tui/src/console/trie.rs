@@ -709,6 +709,13 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-v", "split-cols", "split cols"),
         b("normal", "alt-q", "close", "close"),
         b("normal", "alt-n", "add", "add widget"),
+        // A DATA GRID with no questions asked. `alt-n` opens the picker to
+        // choose among kinds; this key already knows which kind it wants, and a
+        // grid is the one an operator adds most. Modified, so it is a WINDOW
+        // command by the hybrid's rule — adding a pane is arranging the console,
+        // not acting inside a widget — which also leaves BARE `Enter` free for
+        // the row-action menu.
+        b("normal", "alt-enter", "add-grid", "add data grid"),
         b("normal", "alt-=", "equalize", "equalize"),
         b("normal", "alt-+", "resize-grow", "grow"),
         b("normal", "alt--", "resize-shrink", "shrink"),
