@@ -566,7 +566,15 @@ impl Tile {
         {
             let before = children.len();
             let taken = std::mem::take(children);
-            let normed = normalize_children(*layout, taken);
+            // The root's children are WORKSPACES, and a workspace is a
+            // container: not flattened away when it holds one pane, and wrapped
+            // back into one if a file or an `add` left a bare leaf up here.
+            // Everything that hangs on a container — a number for a title, a
+            // theme override, `fixed` — needs a container to hang on.
+            let normed: Vec<Tile> = normalize_children(*layout, taken, false)
+                .into_iter()
+                .map(as_workspace)
+                .collect();
             let after = normed.len();
             *weights = if after == before {
                 renormalize(weights, after)
@@ -960,7 +968,14 @@ fn bequeath(config: &BTreeMap<String, Value>, heir: &mut Tile) {
 }
 
 /// Normalize a non-root subtree; `None` means "remove me" (invariant 2).
-fn normalize_child(tile: Tile) -> Option<Tile> {
+///
+/// `dissolve` is false for the ROOT's children — the workspaces. A workspace
+/// with one pane left in it is still a workspace: dissolving it would replace
+/// the container with that pane, and with it goes everything the container
+/// carried that the pane cannot hold — its theme override, its `fixed` flag,
+/// and its identity as the thing `Alt+3` reaches. An EMPTY workspace is still
+/// removed; that is a different invariant and it still holds.
+fn normalize_child(tile: Tile, dissolve: bool) -> Option<Tile> {
     match tile {
         Tile::Leaf { .. } => Some(tile),
         Tile::Split {
@@ -975,10 +990,10 @@ fn normalize_child(tile: Tile) -> Option<Tile> {
             focused,
         } => {
             let before = children.len();
-            let normed = normalize_children(layout, children);
+            let normed = normalize_children(layout, children, true);
             match normed.len() {
                 0 => None, // invariant 2: empty split removed
-                1 => {
+                1 if dissolve => {
                     // invariant 1: flatten — transfer a tab name to the survivor.
                     let mut only = normed.into_iter().next().expect("len==1");
                     // And its CONFIG, which the survivor was inheriting a
@@ -1025,10 +1040,10 @@ fn normalize_child(tile: Tile) -> Option<Tile> {
 
 /// Normalize each child, drop the empties, and merge unnamed same-orientation
 /// splits into the parent (invariant 5).
-fn normalize_children(parent: SplitLayout, children: Vec<Tile>) -> Vec<Tile> {
+fn normalize_children(parent: SplitLayout, children: Vec<Tile>, dissolve: bool) -> Vec<Tile> {
     let mut out: Vec<Tile> = Vec::new();
     for child in children {
-        let Some(child) = normalize_child(child) else {
+        let Some(child) = normalize_child(child, dissolve) else {
             continue;
         };
         // Merge only UNNAMED same-orientation splits (a named split is a tab —
@@ -1045,7 +1060,13 @@ fn normalize_children(parent: SplitLayout, children: Vec<Tile>) -> Vec<Tile> {
             focused,
         } = child
         {
-            if layout == parent && parent.orientation() != Orientation::Stack {
+            // `dissolve` covers BOTH ways a container disappears — flattened
+            // into its one child, or merged into its parent. They are one
+            // question at the workspace layer: may this level's children be
+            // dissolved into it? Guarding only the flatten left the merge to
+            // depend on the root happening to be `Tabbed`, which is true but is
+            // not the reason.
+            if dissolve && layout == parent && parent.orientation() != Orientation::Stack {
                 // Merged away — its config goes down to the children that were
                 // inheriting it, for the same reason the flatten arm passes it
                 // on: a container disappearing into its parent must not take a
@@ -1078,6 +1099,19 @@ fn normalize_children(parent: SplitLayout, children: Vec<Tile>) -> Vec<Tile> {
         out.push(child);
     }
     out
+}
+
+/// A root child, as a container.
+///
+/// A workspace's title is its number and its name defaults to EMPTY, so the
+/// wrapper takes no name from the pane it wraps: a pane called `monitor` sitting
+/// at the top level used to make workspace 1 read "1 MONITOR", which named the
+/// workspace after whatever happened to be in it.
+fn as_workspace(t: Tile) -> Tile {
+    match t {
+        Tile::Split { .. } => t,
+        leaf => Tile::split(SplitLayout::Cols, vec![leaf]),
+    }
 }
 
 /// Equal ppt weights summing to `PPT`, remainder on the first children.
@@ -1144,8 +1178,34 @@ mod tests {
         Tile::split(layout, children)
     }
 
-    /// Every invariant, checked recursively. `is_root` gets the exemption.
-    fn check(t: &Tile, is_root: bool) {
+    /// A root holding `inner` as its one workspace.
+    ///
+    /// `normalize` is defined as "call me on the root", and the root is the
+    /// WORKSPACE strip: its children are exempt from being dissolved, because a
+    /// workspace has to stay a container. So a test about how normalize treats
+    /// an ordinary subtree has to put that subtree one level down — the same
+    /// shape the console has.
+    fn rooted(inner: Tile) -> Tile {
+        Tile::split(SplitLayout::Tabbed, vec![inner])
+    }
+
+    /// The one workspace of a `rooted` tree.
+    fn workspace_of(t: &Tile) -> &Tile {
+        match t {
+            Tile::Split { children, .. } => &children[0],
+            _ => panic!("a split"),
+        }
+    }
+
+    /// Every invariant, checked recursively, by DEPTH — the exemptions differ.
+    ///
+    /// 0 is the workspace container: it stays a split with no children at all.
+    /// 1 is a workspace: still dropped when empty ("empty containers are
+    /// removed if not used"), but never flattened into its one pane — a
+    /// workspace is a container, and its number, its theme override and its
+    /// `fixed` flag have nowhere else to live.
+    /// 2 and below: both invariants in full.
+    fn check(t: &Tile, depth: usize) {
         let Tile::Split {
             layout,
             children,
@@ -1162,41 +1222,116 @@ mod tests {
             assert_eq!(sum, u32::from(PPT), "weights sum to PPT");
             assert!(*focused < children.len(), "focused in range");
         }
-        if !is_root {
+        if depth >= 1 {
             assert!(!children.is_empty(), "no empty non-root split (inv 2)");
-            assert_ne!(children.len(), 1, "no single-child non-root split (inv 1)");
+        }
+        if depth >= 2 {
+            assert_ne!(
+                children.len(),
+                1,
+                "no single-child split below a workspace (inv 1)"
+            );
         }
         for c in children {
+            // Inv 5 does not reach the workspaces: they are never merged into
+            // the strip, whatever layout it happens to have.
             if let Tile::Split {
                 layout: cl,
                 name: None,
                 ..
             } = c
             {
-                if layout.orientation() != Orientation::Stack {
+                if depth >= 1 && layout.orientation() != Orientation::Stack {
                     assert_ne!(*cl, *layout, "no unmerged same-orientation split (inv 5)");
                 }
             }
-            check(c, false);
+            check(c, depth + 1);
         }
+    }
+
+    /// A top-level pane is WRAPPED into a workspace, and a workspace holding
+    /// one pane is not dissolved back into it.
+    ///
+    /// Both halves matter. The wrap is the migration path — every layout file
+    /// written before workspaces existed has bare panes at the top level, and
+    /// they have to become containers or they cannot be numbered, themed or
+    /// pinned. The exemption is what stops normalize from immediately undoing
+    /// the wrap, which is what invariant 1 would otherwise do.
+    #[test]
+    fn a_top_level_pane_becomes_a_workspace_and_stays_one() {
+        let mut t = split(
+            SplitLayout::Tabbed,
+            vec![Tile::leaf("a").named("mine"), Tile::leaf("b")],
+        );
+        t.normalize();
+        let Tile::Split { children, .. } = &t else {
+            panic!("a split")
+        };
+        assert_eq!(children.len(), 2, "still two workspaces");
+        for (i, c) in children.iter().enumerate() {
+            match c {
+                Tile::Split { name, children, .. } => {
+                    assert_eq!(
+                        *name, None,
+                        "workspace {i} is unnamed — its title is its number"
+                    );
+                    assert_eq!(children.len(), 1, "holding the pane it wrapped");
+                    assert!(children[0].is_leaf());
+                }
+                other => panic!("workspace {i} is a container: {other:?}"),
+            }
+        }
+        // The pane's own name is untouched — it was the PANE's, not the
+        // workspace's, and moving it up would have named the workspace after
+        // whatever happened to be in it.
+        let inner = match &children[0] {
+            Tile::Split { children, .. } => &children[0],
+            _ => unreachable!(),
+        };
+        assert!(matches!(inner, Tile::Leaf { name: Some(n), .. } if n == "mine"));
+
+        // Idempotent: a second pass neither wraps again nor unwraps.
+        let before = format!("{t:?}");
+        t.normalize();
+        let after = format!("{t:?}");
+        assert_eq!(before, after, "normalize settled");
+    }
+
+    /// An EMPTY workspace is still removed — the exemption is from being
+    /// dissolved, not from being dropped.
+    #[test]
+    fn an_empty_workspace_is_removed() {
+        let mut t = split(
+            SplitLayout::Tabbed,
+            vec![
+                split(SplitLayout::Cols, vec![Tile::leaf("a")]),
+                split(SplitLayout::Cols, vec![]),
+                split(SplitLayout::Cols, vec![Tile::leaf("b")]),
+            ],
+        );
+        t.normalize();
+        let Tile::Split { children, .. } = &t else {
+            panic!("a split")
+        };
+        assert_eq!(children.len(), 2, "the empty one is gone: {children:?}");
     }
 
     #[test]
     fn flatten_single_child_split() {
-        // Cols[ Rows[ leaf ] ]  →  Cols[ leaf ]  →  leaf (root would keep it).
-        let mut t = split(
+        // ws[ Cols[ Rows[ leaf ] ] ] → the workspace keeps its container, the
+        // two single-child splits inside it collapse into the leaf.
+        let mut t = rooted(split(
             SplitLayout::Cols,
             vec![split(SplitLayout::Rows, vec![Tile::leaf("a")])],
-        );
+        ));
         t.normalize();
-        check(&t, true);
-        // root Cols had one child (a Rows with one leaf) → both collapse; the
-        // root is exempt so it stays a split holding the surviving leaf.
-        if let Tile::Split { children, .. } = &t {
-            assert_eq!(children.len(), 1);
-            assert!(children[0].is_leaf());
-        } else {
-            panic!("root stays a split");
+        check(&t, 0);
+        match workspace_of(&t) {
+            Tile::Split { children, .. } => {
+                assert_eq!(children.len(), 1);
+                assert!(children[0].is_leaf(), "both inner splits collapsed");
+            }
+            other => panic!("the workspace stays a container: {other:?}"),
         }
     }
 
@@ -1211,7 +1346,7 @@ mod tests {
             ],
         );
         t.normalize();
-        check(&t, true);
+        check(&t, 0);
         if let Tile::Split { children, .. } = &t {
             assert_eq!(children.len(), 2, "empty middle split removed");
         }
@@ -1220,7 +1355,7 @@ mod tests {
     #[test]
     fn merge_same_orientation_unnamed() {
         // Cols[ a, Cols[ b, c ], d ] → Cols[ a, b, c, d ]
-        let mut t = split(
+        let t = split(
             SplitLayout::Cols,
             vec![
                 Tile::leaf("a"),
@@ -1228,9 +1363,10 @@ mod tests {
                 Tile::leaf("d"),
             ],
         );
+        let mut t = rooted(t);
         t.normalize();
-        check(&t, true);
-        if let Tile::Split { children, .. } = &t {
+        check(&t, 0);
+        if let Tile::Split { children, .. } = workspace_of(&t) {
             assert_eq!(children.len(), 4);
         }
     }
@@ -1246,7 +1382,7 @@ mod tests {
             ],
         );
         t.normalize();
-        check(&t, true);
+        check(&t, 0);
         if let Tile::Split { children, .. } = &t {
             assert_eq!(children.len(), 2, "named tab survives");
             assert!(matches!(&children[0], Tile::Split { name: Some(n), .. } if n == "left"));
@@ -1332,7 +1468,7 @@ mod tests {
         }
         assert_eq!(t.focused_leaf().map(Tile::id), Some(target_id));
         t.normalize();
-        check(&t, true);
+        check(&t, 0);
         assert_eq!(
             t.focused_leaf().map(Tile::id),
             Some(target_id),
@@ -1353,10 +1489,10 @@ mod tests {
     fn add_widget_on_blank_root_then_beside() {
         let mut t = Tile::root(); // empty Tabbed
         t.add_widget(WidgetSpec::new("bots"));
-        check(&t, true);
+        check(&t, 0);
         assert_eq!(t.focused_leaf().map(focused_kind), Some("bots".to_string()));
         t.add_widget(WidgetSpec::new("flow"));
-        check(&t, true);
+        check(&t, 0);
         assert_eq!(kinds(&t), vec!["bots", "flow"]);
         assert_eq!(t.focused_leaf().map(focused_kind), Some("flow".to_string()));
     }
@@ -1372,7 +1508,7 @@ mod tests {
     fn wrap_split_creates_a_split_and_focuses_new() {
         let mut t = split(SplitLayout::Tabbed, vec![Tile::leaf("bots")]);
         t.wrap_split(SplitLayout::Cols, WidgetSpec::new("runs"));
-        check(&t, true);
+        check(&t, 0);
         assert_eq!(t.focused_leaf().map(focused_kind), Some("runs".to_string()));
         // the tab now holds a Cols split of [bots, runs]
         assert_eq!(kinds(&t), vec!["bots", "runs"]);
@@ -1388,7 +1524,7 @@ mod tests {
             *focused = 1; // focus b
         }
         assert!(t.close_focused());
-        check(&t, true);
+        check(&t, 0);
         assert_eq!(kinds(&t), vec!["a", "c"]);
         // focus stays at index 1 → now 'c' (nearest survivor)
         assert_eq!(t.focused_leaf().map(focused_kind), Some("c".to_string()));
@@ -1396,7 +1532,7 @@ mod tests {
         assert!(t.close_focused());
         assert!(t.close_focused());
         assert!(!t.close_focused(), "blank root: nothing to close");
-        check(&t, true);
+        check(&t, 0);
     }
 
     #[test]
@@ -1476,7 +1612,13 @@ mod tests {
     /// lands in a split, which is what the command is for.
     #[test]
     fn toggling_the_split_swaps_orientation_and_always_lands_in_one() {
-        let mut t = split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]);
+        // Inside a workspace: the container a pane's keys reach is the one it
+        // is IN, which is the workspace or a split within it — never the strip.
+        let mut t = rooted(split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b")],
+        ));
+        t.normalize();
         assert_eq!(t.parent_layout(), Some(SplitLayout::Cols));
 
         assert!(t.toggle_parent_split());
@@ -1488,19 +1630,21 @@ mod tests {
         // command is to get INTO a split, and one that silently did nothing
         // there would read as broken.
         for from in [SplitLayout::Tabbed, SplitLayout::Stacked] {
-            let mut t = split(from, vec![Tile::leaf("a"), Tile::leaf("b")]);
+            let mut t = rooted(split(from, vec![Tile::leaf("a"), Tile::leaf("b")]));
+            t.normalize();
             assert!(t.toggle_parent_split(), "{from:?} toggles");
             assert_eq!(t.parent_layout(), Some(SplitLayout::Cols), "from {from:?}");
         }
 
         // The children are untouched — this changes how they are ARRANGED, not
         // what they are.
-        let mut t = split(
+        let mut t = rooted(split(
             SplitLayout::Cols,
             vec![Tile::leaf("a"), Tile::leaf("b"), Tile::leaf("c")],
-        );
+        ));
+        t.normalize();
         t.toggle_parent_split();
-        if let Tile::Split { children, .. } = &t {
+        if let Tile::Split { children, .. } = workspace_of(&t) {
             assert_eq!(children.len(), 3);
         } else {
             panic!("still a split");
@@ -1518,7 +1662,7 @@ mod tests {
                 ..
             }
         ));
-        check(&t, true);
+        check(&t, 0);
     }
 
     #[test]
@@ -1529,7 +1673,7 @@ mod tests {
         );
         // focus 'a', move right → [b, a, c], focus follows to index 1
         assert!(t.move_focused(Dir::Right));
-        check(&t, true);
+        check(&t, 0);
         assert_eq!(kinds(&t), vec!["b", "a", "c"]);
         assert_eq!(t.focused_leaf().map(focused_kind), Some("a".to_string()));
         assert!(!t.move_focused(Dir::Up), "no vertical sibling in Cols");
@@ -1627,11 +1771,14 @@ mod tests {
         if let Tile::Split { config, .. } = &mut inner {
             config.insert("theme".into(), tint());
         }
-        let mut root = Tile::split(SplitLayout::Tabbed, vec![inner, Tile::leaf("z")]);
+        let mut root = rooted(Tile::split(
+            SplitLayout::Tabbed,
+            vec![inner, Tile::leaf("z")],
+        ));
         root.normalize();
-        let heir = match &root {
+        let heir = match workspace_of(&root) {
             Tile::Split { children, .. } => &children[0],
-            _ => panic!("a split"),
+            other => panic!("a split: {other:?}"),
         };
         assert_eq!(
             heir.container_config().and_then(|c| c.get("theme")),
@@ -1648,11 +1795,14 @@ mod tests {
         if let Tile::Split { config, .. } = &mut absorbed {
             config.insert("theme".into(), tint());
         }
-        let mut root = Tile::split(SplitLayout::Cols, vec![absorbed, Tile::leaf("z")]);
+        let mut root = rooted(Tile::split(
+            SplitLayout::Cols,
+            vec![absorbed, Tile::leaf("z")],
+        ));
         root.normalize();
-        let kids = match &root {
+        let kids = match workspace_of(&root) {
             Tile::Split { children, .. } => children,
-            _ => panic!("a split"),
+            other => panic!("a split: {other:?}"),
         };
         let carried = kids
             .iter()
@@ -1677,11 +1827,14 @@ mod tests {
             config.insert("theme".into(), serde_json::json!({"accent": "#ff00ff"}));
             config.insert("other".into(), serde_json::json!(1));
         }
-        let mut root = Tile::split(SplitLayout::Tabbed, vec![parent, Tile::leaf("z")]);
+        let mut root = rooted(Tile::split(
+            SplitLayout::Tabbed,
+            vec![parent, Tile::leaf("z")],
+        ));
         root.normalize();
-        let heir = match &root {
+        let heir = match workspace_of(&root) {
             Tile::Split { children, .. } => &children[0],
-            _ => panic!("a split"),
+            other => panic!("a split: {other:?}"),
         };
         let cfg = heir.container_config().expect("a container");
         assert_eq!(
@@ -1713,11 +1866,14 @@ mod tests {
             _ => unreachable!(),
         };
         // Cols over [leaf, Rows[..]] — different orientation, so no merge.
-        let mut root = Tile::split(SplitLayout::Cols, vec![Tile::leaf("x"), inner]);
+        let mut root = rooted(Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("x"), inner],
+        ));
         root.focus_leaf(inner_leaf);
         root.normalize();
 
-        let Tile::Split { children, .. } = &root else {
+        let Tile::Split { children, .. } = workspace_of(&root) else {
             panic!("a split")
         };
         match &children[1] {
@@ -1734,15 +1890,15 @@ mod tests {
             other => panic!("the nested split survives as a split: {other:?}"),
         }
         // A same-orientation unnamed split still MERGES, as invariant 5 says.
-        let mut merged = Tile::split(
+        let mut merged = rooted(Tile::split(
             SplitLayout::Cols,
             vec![
                 Tile::leaf("x"),
                 Tile::split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]),
             ],
-        );
+        ));
         merged.normalize();
-        let Tile::Split { children, .. } = &merged else {
+        let Tile::Split { children, .. } = workspace_of(&merged) else {
             panic!("a split")
         };
         assert_eq!(children.len(), 3, "flattened: {children:?}");
@@ -1759,11 +1915,11 @@ mod tests {
             // random focus somewhere
             let focus_before = root.focused_leaf().map(Tile::id);
             root.normalize();
-            check(&root, true);
+            check(&root, 0);
             // idempotence: a second normalize changes nothing structurally.
             let mut again = root.clone();
             again.normalize();
-            check(&again, true);
+            check(&again, 0);
             // focus identity preserved when the leaf still exists.
             if let Some(id) = focus_before {
                 let mut ids = Vec::new();
