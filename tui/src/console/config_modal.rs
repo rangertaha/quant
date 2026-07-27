@@ -407,6 +407,9 @@ pub struct View<'a> {
     /// Where the grid's edit cursor is, so the row `j`/`k` moved to and `d`
     /// would delete is VISIBLY the selected one.
     pub selection: Option<(super::grid::EditSection, usize)>,
+    /// The rule being typed, if one is — it takes over the footer, because a
+    /// rule typed with no line to type it on is a rule typed blind.
+    pub prompt: Option<super::grid::PromptView<'a>>,
 }
 
 /// Draw the editor into `rect` and return the on-screen position of each tab,
@@ -516,6 +519,7 @@ pub fn render(
         tab,
         Rect::new(inner.x, footer_y, inner.width, FOOTER_H),
         rail_w,
+        v.prompt.as_ref(),
     );
     // The dropped list goes LAST so it lies over the tab body — a list drawn
     // under the content it overlaps is just corruption. It anchors under
@@ -1140,7 +1144,40 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
 /// The buttons that used to stack in the rail column here moved up to the
 /// header, beside the control they commit — so this row is now what its name
 /// says and nothing else.
-fn render_footer(f: &mut Frame, theme: &Theme, tab: Tab, area: Rect, rail_w: u16) {
+fn render_footer(
+    f: &mut Frame,
+    theme: &Theme,
+    tab: Tab,
+    area: Rect,
+    rail_w: u16,
+    prompt: Option<&super::grid::PromptView>,
+) {
+    // A rule being typed OWNS the footer: the hint it replaces is about how to
+    // start the thing that has already started, and the characters have to land
+    // somewhere the operator can see them.
+    if let Some(p) = prompt {
+        let line = match (p.error, p.buf.is_empty()) {
+            // The refusal, under what was typed — the buffer is kept, so the
+            // fix is an edit.
+            (Some(why), _) => Line::from(vec![
+                Span::styled(format!(" {} {}", p.label, p.buf), theme.focus()),
+                Span::styled(
+                    format!("  ✗ {why}"),
+                    theme.status(super::theme::Severity::Error),
+                ),
+            ]),
+            (None, true) => Line::from(vec![
+                Span::styled(format!(" {} ", p.label), theme.focus()),
+                Span::styled(p.grammar, theme.muted()),
+            ]),
+            (None, false) => Line::from(Span::styled(
+                format!(" {} {}▌", p.label, p.buf),
+                theme.focus(),
+            )),
+        };
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
     let status = match tab {
         Tab::Detail => "j k pick a field · Enter edit · PgUp/PgDn scroll",
         Tab::Source => "Enter pick source · +/- interval · ^E edit SQL · E detach",
@@ -1389,6 +1426,7 @@ mod tests {
                 detail: &Detail::default(),
                 scroll: 0,
                 selection: None,
+                prompt: None,
             };
             render(f, &theme, Tab::Source, &v, r);
         })
@@ -1417,6 +1455,7 @@ mod tests {
                 detail: &Detail::default(),
                 scroll: 0,
                 selection: None,
+                prompt: None,
             };
             render(f, &theme, tab, &v, r);
         })
@@ -1447,6 +1486,7 @@ mod tests {
                 detail: &Detail::default(),
                 scroll,
                 selection: None,
+                prompt: None,
             };
             hits = render(f, &theme, tab, &v, r);
         })

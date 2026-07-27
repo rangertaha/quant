@@ -43,8 +43,6 @@
 // removes this (tracked as its own task); a blanket allow is the cost until then.
 #![allow(dead_code)]
 
-
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -404,11 +402,12 @@ impl Config {
             return Ok(format!("${rest}"));
         }
         if var.is_empty() {
-            return Err(SourceError::config("`$` is not an environment variable name"));
+            return Err(SourceError::config(
+                "`$` is not an environment variable name",
+            ));
         }
-        std::env::var(var).map_err(|_| {
-            SourceError::config(format!("{var} is not set in the environment"))
-        })
+        std::env::var(var)
+            .map_err(|_| SourceError::config(format!("{var} is not set in the environment")))
     }
 }
 
@@ -567,11 +566,11 @@ mod tests {
     #[test]
     fn state_labels_and_severity() {
         assert_eq!(State::Running.label(), "running");
-        assert!(State::Failed {
-            error: "x".into()
-        }
-        .is_bad());
-        assert!(!State::Lagging { dropped: 9 }.is_bad(), "lagging is data, not a fault");
+        assert!(State::Failed { error: "x".into() }.is_bad());
+        assert!(
+            !State::Lagging { dropped: 9 }.is_bad(),
+            "lagging is data, not a fault"
+        );
         assert_eq!(
             State::Retrying {
                 error: "boom".into(),

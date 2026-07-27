@@ -157,7 +157,11 @@ mod tests {
         )
     }
 
-    async fn drain_until(sup: &mut Supervisor, name: &str, f: impl Fn(&super::super::Service) -> bool) {
+    async fn drain_until(
+        sup: &mut Supervisor,
+        name: &str,
+        f: impl Fn(&super::super::Service) -> bool,
+    ) {
         for _ in 0..400 {
             sup.drain();
             if sup.get(name).is_some_and(&f) {
@@ -165,7 +169,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("never held; state {:?}", sup.get(name).map(|s| s.state().clone()));
+        panic!(
+            "never held; state {:?}",
+            sup.get(name).map(|s| s.state().clone())
+        );
     }
 
     #[tokio::test]
@@ -183,7 +190,10 @@ mod tests {
         assert_eq!(*svc.state(), State::Running);
         assert_eq!(svc.rows()[0].key, "band1");
         assert_eq!(
-            svc.columns().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            svc.columns()
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
             ["name", "state"]
         );
     }
@@ -230,7 +240,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_error_carries_the_body_into_the_status() {
-        let body = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 17\r\n\r\ndatabase is down\n";
+        let body =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 17\r\n\r\ndatabase is down\n";
         let url = serve(body, 8);
         let mut cfg = Config::new("down", "http");
         cfg.dsn = url;
@@ -271,6 +282,9 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(err.contains("not JSON"), "{err}");
-        assert!(err.contains("<html>"), "the operator sees what came back: {err}");
+        assert!(
+            err.contains("<html>"),
+            "the operator sees what came back: {err}"
+        );
     }
 }

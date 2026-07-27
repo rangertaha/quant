@@ -257,7 +257,10 @@ mod tests {
         let mine = src.config(Some("SELECT 2"), Some("5m"));
         assert_eq!(mine.query, "SELECT 2");
         assert_eq!(mine.every, Duration::from_secs(300));
-        assert_eq!(mine.dsn, "/var/lib/quant/books.db", "the DSN is not overridable");
+        assert_eq!(
+            mine.dsn, "/var/lib/quant/books.db",
+            "the DSN is not overridable"
+        );
         // A blank override is not an override — an empty SOURCE tab must not
         // wipe the query the file configured.
         assert_eq!(src.config(Some("   "), None).query, "SELECT 1");

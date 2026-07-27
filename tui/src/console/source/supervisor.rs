@@ -17,9 +17,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
-use super::{
-    build, Batch, Cancel, Config, Event, Note, Sink, State, SINK_CAPACITY, WINDOW,
-};
+use super::{build, Batch, Cancel, Config, Event, Note, Sink, State, SINK_CAPACITY, WINDOW};
 use crate::console::grid::{Column, GridRow};
 
 /// How many times a transient failure is retried before a source is left
@@ -152,7 +150,8 @@ impl Supervisor {
         });
         // A source that is no longer configured cannot stay "halted" forever;
         // otherwise re-adding it to the config would silently never start.
-        self.halted.retain(|name, ()| keep.iter().any(|k| k == name));
+        self.halted
+            .retain(|name, ()| keep.iter().any(|k| k == name));
     }
 
     /// Start one source now, replacing any service already under that name.
@@ -738,7 +737,11 @@ mod tests {
         for i in 0..WINDOW + 100 {
             svc_rows.push(row(&i.to_string()));
         }
-        scripted(&mut sup, "s", vec![Step::Send(vec![Batch::Append(svc_rows)])]);
+        scripted(
+            &mut sup,
+            "s",
+            vec![Step::Send(vec![Batch::Append(svc_rows)])],
+        );
         drain_until(&mut sup, "s", |s| !s.rows().is_empty()).await;
         let svc = sup.get("s").expect("svc");
         assert_eq!(svc.rows().len(), WINDOW, "a day-long stream is bounded");
@@ -753,7 +756,11 @@ mod tests {
     #[tokio::test]
     async fn stopping_keeps_the_last_rows_on_screen() {
         let mut sup = Supervisor::new();
-        scripted(&mut sup, "s", vec![Step::Send(vec![Batch::Replace(vec![row("a")])])]);
+        scripted(
+            &mut sup,
+            "s",
+            vec![Step::Send(vec![Batch::Replace(vec![row("a")])])],
+        );
         drain_until(&mut sup, "s", |s| s.rows().len() == 1).await;
         sup.stop("s");
         let svc = sup.get("s").expect("still listed");

@@ -97,8 +97,10 @@ fn columns(records: &[Value]) -> Vec<Column> {
             Value::Object(map) => {
                 // Sorted per record, appended across records. Both halves are
                 // explicit so the header is identical in every build.
-                let mut fresh: Vec<&String> =
-                    map.keys().filter(|k| !keys.iter().any(|x| x == *k)).collect();
+                let mut fresh: Vec<&String> = map
+                    .keys()
+                    .filter(|k| !keys.iter().any(|x| x == *k))
+                    .collect();
                 fresh.sort();
                 keys.extend(fresh.into_iter().cloned());
             }
@@ -226,7 +228,10 @@ mod tests {
 
     #[test]
     fn an_array_of_objects_is_the_table() {
-        let Table { columns: cols, rows } = table(&json!([
+        let Table {
+            columns: cols,
+            rows,
+        } = table(&json!([
             {"symbol": "BTC-USD", "last": 61234.5},
             {"symbol": "ETH-USD", "last": 3410.0},
         ]));
@@ -234,12 +239,18 @@ mod tests {
         assert_eq!(titles(&cols), ["last", "symbol"]);
         assert_eq!(rows.len(), 2);
         assert_eq!(texts(&rows[0]), ["61234.5", "BTC-USD"]);
-        assert_eq!(rows[0].key, "BTC-USD", "an identifying field became the key");
+        assert_eq!(
+            rows[0].key, "BTC-USD",
+            "an identifying field became the key"
+        );
     }
 
     #[test]
     fn the_envelope_every_quant_route_uses_is_unwrapped() {
-        let Table { columns: cols, rows } = table(&json!({"bots": [{"name": "band1", "state": "RUNNING"}]}));
+        let Table {
+            columns: cols,
+            rows,
+        } = table(&json!({"bots": [{"name": "band1", "state": "RUNNING"}]}));
         assert_eq!(titles(&cols), ["name", "state"]);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key, "band1");
@@ -258,7 +269,10 @@ mod tests {
     fn a_key_only_later_rows_carry_is_appended_not_resorted() {
         // `aaa` sorts first, but the columns an operator is already reading
         // must not jump sideways when a new field turns up in row two.
-        let Table { columns: cols, rows } = table(&json!([
+        let Table {
+            columns: cols,
+            rows,
+        } = table(&json!([
             {"m": 1, "z": 2},
             {"z": 3, "aaa": 4},
         ]));
@@ -286,21 +300,30 @@ mod tests {
 
     #[test]
     fn a_null_does_not_unalign_a_numeric_column() {
-        let Table { columns: cols, rows } = table(&json!([{"n": 1}, {"n": null}]));
+        let Table {
+            columns: cols,
+            rows,
+        } = table(&json!([{"n": 1}, {"n": null}]));
         assert_eq!(cols[0].align, Align::Right);
         assert_eq!(texts(&rows[1]), [""], "null renders as empty, not \"null\"");
     }
 
     #[test]
     fn a_single_object_is_one_row() {
-        let Table { columns: cols, rows } = table(&json!({"equity": "1000", "mode": "paper"}));
+        let Table {
+            columns: cols,
+            rows,
+        } = table(&json!({"equity": "1000", "mode": "paper"}));
         assert_eq!(titles(&cols), ["equity", "mode"]);
         assert_eq!(rows.len(), 1);
     }
 
     #[test]
     fn scalars_get_a_column_so_the_grid_is_not_mysteriously_empty() {
-        let Table { columns: cols, rows } = table(&json!([1, 2, 3]));
+        let Table {
+            columns: cols,
+            rows,
+        } = table(&json!([1, 2, 3]));
         assert_eq!(titles(&cols), ["value"]);
         assert_eq!(texts(&rows[2]), ["3"]);
         let Table { rows: one, .. } = table(&json!(42));
@@ -309,7 +332,10 @@ mod tests {
 
     #[test]
     fn an_empty_payload_still_has_a_header() {
-        let Table { columns: cols, rows } = table(&json!([]));
+        let Table {
+            columns: cols,
+            rows,
+        } = table(&json!([]));
         assert_eq!(cols.len(), 1, "a headerless box reads as broken");
         assert!(rows.is_empty());
         assert!(table(&Value::Null).rows.is_empty());
@@ -348,7 +374,11 @@ mod tests {
         // A later frame carrying an extra field must not shift the columns —
         // the header is already drawn.
         let rows = rows_against(&json!([{"b": 9, "c": 5}]), &cols, 3);
-        assert_eq!(texts(&rows[0]), ["", "9"], "c has nowhere to go, and a is blank");
+        assert_eq!(
+            texts(&rows[0]),
+            ["", "9"],
+            "c has nowhere to go, and a is blank"
+        );
         assert_eq!(rows[0].key, "#3", "the offset keeps stream keys unique");
     }
 
@@ -360,6 +390,10 @@ mod tests {
         // fails this test.
         let v = json!({"zeta": [{"a": 1}], "alpha": [{"b": 2}]});
         let Table { columns: cols, .. } = table(&v);
-        assert_eq!(titles(&cols), ["b"], "`alpha` wins by key order, every time");
+        assert_eq!(
+            titles(&cols),
+            ["b"],
+            "`alpha` wins by key order, every time"
+        );
     }
 }

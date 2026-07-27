@@ -183,7 +183,9 @@ impl Parser {
                 let line = std::mem::take(&mut self.line);
                 // A trailing CR from CRLF line endings is part of the framing,
                 // not of the value.
-                let line = String::from_utf8_lossy(&line).trim_end_matches('\r').to_string();
+                let line = String::from_utf8_lossy(&line)
+                    .trim_end_matches('\r')
+                    .to_string();
                 if let Some(frame) = self.line(&line) {
                     out.push(frame);
                 }
@@ -276,7 +278,10 @@ mod tests {
     #[test]
     fn crlf_endings_do_not_leak_into_the_value() {
         let f = frames(&["data: {\"a\":1}\r\n\r\n"]);
-        assert_eq!(f[0].data, r#"{"a":1}"#, "a trailing CR is framing, not data");
+        assert_eq!(
+            f[0].data, r#"{"a":1}"#,
+            "a trailing CR is framing, not data"
+        );
         assert!(f[0].json().is_some(), "and it still parses");
     }
 
@@ -284,7 +289,10 @@ mod tests {
     fn multiple_data_lines_join_with_newlines() {
         let f = frames(&["data: {\ndata:   \"a\": 1\ndata: }\n\n"]);
         assert_eq!(f[0].data, "{\n  \"a\": 1\n}");
-        assert!(f[0].json().is_some(), "a pretty-printed payload still parses");
+        assert!(
+            f[0].json().is_some(),
+            "a pretty-printed payload still parses"
+        );
     }
 
     #[test]
@@ -432,7 +440,10 @@ mod tests {
         assert_eq!(svc.rows()[1].key, "b");
         assert_eq!(*svc.state(), State::Running);
         assert_eq!(
-            svc.columns().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            svc.columns()
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
             ["id", "px"],
             "the header came from the first good frame"
         );

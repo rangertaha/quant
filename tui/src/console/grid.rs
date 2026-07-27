@@ -278,7 +278,11 @@ fn parse_alert(v: &Value) -> Option<Alert> {
         col: v.get("col")?.as_str()?.to_string(),
         op: Op::parse(v.get("op").and_then(Value::as_str).unwrap_or("eq"))?,
         value: json_value_str(v.get("value")),
-        severity: valid_severity(v.get("severity").and_then(Value::as_str).unwrap_or("warn"))?
+        // `mid` — a severity `valid_severity` actually accepts. This defaulted
+        // to "warn", which the validator rejected, so the fallback could only
+        // ever return `None`: an alert written without a severity was dropped
+        // by the very line meant to give it one.
+        severity: valid_severity(v.get("severity").and_then(Value::as_str).unwrap_or("mid"))?
             .to_string(),
         message: v
             .get("message")
@@ -301,10 +305,16 @@ fn json_value_str(v: Option<&Value>) -> String {
 /// THE spelling rule, including the aliases. Anything that has to understand a
 /// severity — the rule parser here, the tone map in `widget` — normalises
 /// through this rather than listing the words again.
+///
+/// `warn` is an alias for `mid` because the console teaches that word two lines
+/// away: a HIGHLIGHT takes a TONE, whose vocabulary is `warn`/`danger`, so an
+/// operator writing an ALERT reaches for `warn` and used to have the whole rule
+/// silently refused. The vocabularies stay distinct; the obvious crossing is
+/// accepted rather than punished.
 pub(crate) fn valid_severity(s: &str) -> Option<&'static str> {
     match s.to_ascii_lowercase().as_str() {
         "low" => Some("low"),
-        "mid" | "medium" => Some("mid"),
+        "mid" | "medium" | "warn" | "warning" => Some("mid"),
         "high" => Some("high"),
         "critical" | "crit" => Some("critical"),
         _ => None,
@@ -360,6 +370,30 @@ fn parse_alert_expr(s: &str) -> Option<Alert> {
     })
 }
 
+/// Read one persisted rule array: the rules that parse, and — into `unparsed`,
+/// verbatim — the elements that do not.
+///
+/// The two halves are read in ONE place so a new rule kind cannot get the
+/// keeping-what-it-cannot-read half wrong by omission.
+fn read_rules<T>(
+    config: &std::collections::BTreeMap<String, Value>,
+    key: &'static str,
+    parse: fn(&Value) -> Option<T>,
+    unparsed: &mut std::collections::BTreeMap<&'static str, Vec<Value>>,
+) -> Vec<T> {
+    let Some(arr) = config.get(key).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut good = Vec::new();
+    for v in arr {
+        match parse(v) {
+            Some(rule) => good.push(rule),
+            None => unparsed.entry(key).or_default().push(v.clone()),
+        }
+    }
+    good
+}
+
 /// A rule-entry prompt shown in edit mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuleKind {
@@ -376,6 +410,49 @@ impl RuleKind {
             RuleKind::Alert => "alert?",
         }
     }
+
+    /// The grammar, shown when what was typed does not parse. An operator who
+    /// typed the wrong shape needs the right shape, not a rejection.
+    fn grammar(self) -> &'static str {
+        match self {
+            RuleKind::Filter => "col op value  (e.g. state = RUNNING)",
+            RuleKind::Highlight => "col op value tone [row|cell]  (e.g. pnl lt 0 danger row)",
+            RuleKind::Alert => "col op value severity [message]  (e.g. price gt 100 high breakout)",
+        }
+    }
+}
+
+/// An open rule-entry prompt: what is being written, what has been typed, and
+/// why the last attempt to commit it was refused.
+///
+/// The buffer SURVIVES a refusal. A rule the grid would not take used to close
+/// the prompt and vanish, so a single mistyped column meant retyping the whole
+/// expression — and, since nothing said why, retyping it the same way.
+#[derive(Debug, Clone)]
+struct Prompt {
+    kind: RuleKind,
+    buf: String,
+    error: Option<String>,
+}
+
+impl Prompt {
+    fn new(kind: RuleKind) -> Prompt {
+        Prompt {
+            kind,
+            buf: String::new(),
+            error: None,
+        }
+    }
+}
+
+/// An open rule prompt, as the editor draws it: the label, what has been typed,
+/// and the refusal to show under it.
+pub struct PromptView<'a> {
+    pub label: &'static str,
+    pub buf: &'a str,
+    pub error: Option<&'a str>,
+    /// The shape this rule kind takes, shown while the line is still empty.
+    pub grammar: &'static str,
 }
 
 /// One navigable item in the edit-mode list.
@@ -438,8 +515,8 @@ pub struct Grid {
     /// what lets the cursor travel to the bottom of the pane before the rows
     /// start moving. Held in step by `clamp`, which runs after every key.
     top: usize,
-    /// An active rule-entry prompt (edit mode): its kind + typed buffer.
-    prompt: Option<(RuleKind, String)>,
+    /// An active rule-entry prompt (edit mode).
+    prompt: Option<Prompt>,
     /// Alert `rule|row` keys currently matching — an alert fires once per
     /// crossing (re-arms when the row stops matching).
     fired: BTreeSet<String>,
@@ -462,6 +539,15 @@ pub struct Grid {
     alerts: Vec<Alert>,
     /// Explicit column order/inclusion; empty = infer from the data.
     columns_cfg: Vec<String>,
+    /// Persisted rules this grid could NOT read, kept verbatim under their
+    /// config key so they are written back out untouched.
+    ///
+    /// Dropping them was a quiet data-loss path with two steps: load
+    /// `filter_map`-ed the bad element away, and then the next unrelated edit —
+    /// toggling a column — re-emitted the whole array through `config_json` and
+    /// overwrote `tree.json` without it. One mistyped operator in one rule and
+    /// the console garbage-collected an operator's own rule off disk.
+    unparsed: std::collections::BTreeMap<&'static str, Vec<Value>>,
 }
 
 impl Grid {
@@ -485,21 +571,26 @@ impl Grid {
                     .collect()
             })
             .unwrap_or_default();
-        let highlights = config
-            .get("highlights")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(parse_rule).collect())
-            .unwrap_or_default();
-        let filters = config
-            .get("filters")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(parse_filter).collect())
-            .unwrap_or_default();
-        let alerts = config
-            .get("alerts")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(parse_alert).collect())
-            .unwrap_or_default();
+        // Each rule array is read into the rules that parse plus the elements
+        // that did not, VERBATIM — see `unparsed`. A rule the console cannot
+        // read is the operator's text, not the console's to delete.
+        let mut unparsed: std::collections::BTreeMap<&'static str, Vec<Value>> =
+            std::collections::BTreeMap::new();
+        let highlights = read_rules(config, "highlights", parse_rule, &mut unparsed);
+        let filters = read_rules(config, "filters", parse_filter, &mut unparsed);
+        let alerts = read_rules(config, "alerts", parse_alert, &mut unparsed);
+        // One notice per unreadable rule, drained by the host like any other:
+        // an inactive rule the operator believes is armed is exactly the state
+        // an alert exists to prevent.
+        let pending: Vec<Action> = unparsed
+            .iter()
+            .flat_map(|(key, bad)| {
+                bad.iter().map(move |v| Action::Notify {
+                    severity: "mid".into(),
+                    message: format!("unreadable {key} rule kept but INACTIVE: {v}"),
+                })
+            })
+            .collect();
         let script_name = config
             .get("script")
             .and_then(Value::as_str)
@@ -519,7 +610,7 @@ impl Grid {
             fired: BTreeSet::new(),
             script_name,
             listener: None,
-            pending: Vec::new(),
+            pending,
             config_dirty: false,
             area_w: 0,
             area_h: 0,
@@ -528,6 +619,7 @@ impl Grid {
             highlights,
             alerts,
             columns_cfg,
+            unparsed,
         }
     }
 
@@ -547,8 +639,8 @@ impl Grid {
     }
 
     pub fn mode_str(&self) -> &'static str {
-        if let Some((kind, _)) = &self.prompt {
-            kind.label()
+        if let Some(p) = &self.prompt {
+            p.kind.label()
         } else if self.searching {
             "search"
         } else {
@@ -563,6 +655,20 @@ impl Grid {
             "normal" => None,
             other => Some(other),
         }
+    }
+
+    /// The open rule prompt, for the editor to draw.
+    ///
+    /// The buffer had no renderer at all: `mode_str` put `filter?` in the pane
+    /// title and the characters went nowhere, so a rule was typed BLIND and a
+    /// refusal was indistinguishable from a rule that worked.
+    pub fn prompt(&self) -> Option<PromptView<'_>> {
+        self.prompt.as_ref().map(|p| PromptView {
+            label: p.kind.label(),
+            buf: &p.buf,
+            error: p.error.as_deref(),
+            grammar: p.kind.grammar(),
+        })
     }
 
     /// Is the grid capturing free text (search or a rule prompt)? While it is,
@@ -748,7 +854,10 @@ impl Grid {
                 let passes_filters = cols.iter().all(|(idx, f)| match idx {
                     // Unknown column → skip that filter (don't blank the grid).
                     None => true,
-                    Some(i) => r.cells.get(*i).is_some_and(|cell| f.op.test(cell, &f.value)),
+                    Some(i) => r
+                        .cells
+                        .get(*i)
+                        .is_some_and(|cell| f.op.test(cell, &f.value)),
                 });
                 let passes_search = self.query.is_empty()
                     || r.cells
@@ -791,19 +900,32 @@ impl Grid {
                 match chord.code {
                     KeyCode::Esc => self.prompt = None,
                     KeyCode::Enter => {
-                        let (kind, buf) = self.prompt.take().expect("prompt is some");
-                        if self.commit_rule(kind, buf.trim()) {
-                            return self.config_changed();
+                        let p = self.prompt.take().expect("prompt is some");
+                        let typed = p.buf.trim().to_string();
+                        match self.commit_rule(p.kind, &typed, columns) {
+                            Ok(()) => return self.config_changed(),
+                            // Refused: keep the prompt open with what was typed
+                            // and why it was refused, so the fix is an edit
+                            // rather than retyping the whole rule blind.
+                            Err(why) => {
+                                self.prompt = Some(Prompt {
+                                    kind: p.kind,
+                                    buf: p.buf,
+                                    error: Some(why),
+                                });
+                            }
                         }
                     }
                     KeyCode::Backspace => {
-                        if let Some((_, buf)) = &mut self.prompt {
-                            buf.pop();
+                        if let Some(p) = &mut self.prompt {
+                            p.buf.pop();
+                            p.error = None;
                         }
                     }
                     KeyCode::Char(c) if !chord.ctrl && !chord.alt => {
-                        if let Some((_, buf)) = &mut self.prompt {
-                            buf.push(c);
+                        if let Some(p) = &mut self.prompt {
+                            p.buf.push(c);
+                            p.error = None;
                         }
                     }
                     _ => {}
@@ -849,9 +971,9 @@ impl Grid {
                         return self.config_changed();
                     }
                 }
-                KeyCode::Char('f') => self.prompt = Some((RuleKind::Filter, String::new())),
-                KeyCode::Char('h') => self.prompt = Some((RuleKind::Highlight, String::new())),
-                KeyCode::Char('a') => self.prompt = Some((RuleKind::Alert, String::new())),
+                KeyCode::Char('f') => self.prompt = Some(Prompt::new(RuleKind::Filter)),
+                KeyCode::Char('h') => self.prompt = Some(Prompt::new(RuleKind::Highlight)),
+                KeyCode::Char('a') => self.prompt = Some(Prompt::new(RuleKind::Alert)),
                 _ => {}
             }
             return GridEvent::Consumed;
@@ -1239,10 +1361,21 @@ impl Grid {
         serde_json::json!({
             "hidden": self.hidden.iter().cloned().collect::<Vec<String>>(),
             "columns": self.columns_cfg,
-            "filters": self.filters.iter().map(filter_json).collect::<Vec<Value>>(),
-            "highlights": self.highlights.iter().map(rule_json).collect::<Vec<Value>>(),
-            "alerts": self.alerts.iter().map(alert_json).collect::<Vec<Value>>(),
+            "filters": self.with_unparsed("filters", self.filters.iter().map(filter_json)),
+            "highlights": self.with_unparsed("highlights", self.highlights.iter().map(rule_json)),
+            "alerts": self.with_unparsed("alerts", self.alerts.iter().map(alert_json)),
         })
+    }
+
+    /// One rule array as it goes back to disk: what the grid understands, then
+    /// what it kept without understanding. Writing only the first half is how
+    /// an unreadable rule got garbage-collected by an unrelated edit.
+    fn with_unparsed(&self, key: &'static str, good: impl Iterator<Item = Value>) -> Vec<Value> {
+        let mut out: Vec<Value> = good.collect();
+        if let Some(bad) = self.unparsed.get(key) {
+            out.extend(bad.iter().cloned());
+        }
+        out
     }
 
     /// Where the edit cursor is, as a list and an index — or `None` when the
@@ -1281,29 +1414,45 @@ impl Grid {
         v
     }
 
-    /// Parse a typed rule expression and add it. Returns whether it parsed.
-    fn commit_rule(&mut self, kind: RuleKind, s: &str) -> bool {
+    /// Parse a typed rule expression, check it against the LIVE columns, and add
+    /// it. `Err` carries what to tell the operator.
+    ///
+    /// Validation happens here, once, for all three rule kinds — because a rule
+    /// naming a column that does not exist fails DIFFERENTLY in each of them and
+    /// silently in all three: a filter matches every row, an alert never fires,
+    /// a highlight tones nothing. One typo, three unrelated-looking symptoms,
+    /// no message. Rules are checked where they are WRITTEN, where the operator
+    /// is still looking at what they typed.
+    fn commit_rule(&mut self, kind: RuleKind, s: &str, columns: &[Column]) -> Result<(), String> {
+        let known = |col: &str| columns.iter().any(|c| c.key == col);
+        let unknown = |col: &str| {
+            let names: Vec<&str> = columns.iter().map(|c| c.key.as_str()).take(6).collect();
+            format!("no column `{col}` — this grid has: {}", names.join(", "))
+        };
         match kind {
             RuleKind::Filter => match parse_filter_expr(s) {
+                Some(f) if !known(&f.col) => Err(unknown(&f.col)),
                 Some(f) => {
                     self.filters.push(f);
-                    true
+                    Ok(())
                 }
-                None => false,
+                None => Err(kind.grammar().to_string()),
             },
             RuleKind::Highlight => match parse_highlight_expr(s) {
+                Some(r) if !known(&r.col) => Err(unknown(&r.col)),
                 Some(r) => {
                     self.highlights.push(r);
-                    true
+                    Ok(())
                 }
-                None => false,
+                None => Err(kind.grammar().to_string()),
             },
             RuleKind::Alert => match parse_alert_expr(s) {
+                Some(a) if !known(&a.col) => Err(unknown(&a.col)),
                 Some(a) => {
                     self.alerts.push(a);
-                    true
+                    Ok(())
                 }
-                None => false,
+                None => Err(kind.grammar().to_string()),
             },
         }
     }
@@ -2160,10 +2309,7 @@ mod tests {
         let r = vec![
             GridRow {
                 key: "win".into(),
-                cells: vec![
-                    GridCell::text("win"),
-                    GridCell::text("+2.10%").valued(2.10),
-                ],
+                cells: vec![GridCell::text("win"), GridCell::text("+2.10%").valued(2.10)],
             },
             GridRow {
                 key: "loss".into(),
@@ -2287,7 +2433,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_invalid_rule_does_not_commit() {
+    fn edit_invalid_rule_does_not_commit_and_says_why() {
         let mut g = Grid::from_config(&BTreeMap::new());
         g.set_area(40, 10);
         let c = cols(&["name"]);
@@ -2295,13 +2441,144 @@ mod tests {
         g.handle_key(chord('e'), &c, &r);
         g.handle_key(chord('f'), &c, &r);
         typ(&mut g, "garbage", &c, &r);
-        // A non-parsing rule closes the prompt but emits no config change.
+        // A non-parsing rule emits no config change, and the prompt STAYS —
+        // holding what was typed and the grammar it did not match, so the fix
+        // is an edit rather than retyping the rule blind.
         let ev = g.handle_key(chord_key(KeyCode::Enter), &c, &r);
         assert_eq!(ev, GridEvent::Consumed);
-        assert_eq!(g.mode_str(), "edit", "prompt closed, back to the editor");
+        assert_eq!(g.mode_str(), "filter?", "the prompt is still open");
+        let p = g.prompt().expect("prompt open");
+        assert_eq!(p.buf, "garbage", "what was typed is kept");
+        assert!(p.error.expect("a reason").contains("col op value"));
+        // Typing again clears the refusal; Esc abandons the rule.
+        g.handle_key(chord_key(KeyCode::Backspace), &c, &r);
+        assert!(g.prompt().expect("still open").error.is_none());
+        g.handle_key(chord_key(KeyCode::Esc), &c, &r);
+        assert_eq!(g.mode_str(), "edit", "Esc closes the prompt");
         // No filter was added.
         g.handle_key(chord_key(KeyCode::Enter), &c, &r); // exit edit
         assert_eq!(g.render(&c, &r).len(), 2, "row still shows (no filter)");
+    }
+
+    /// A rule naming a column that does not exist is refused where it is
+    /// WRITTEN. It used to be accepted and persisted, then fail differently and
+    /// silently in each rule kind: a filter matched every row, an alert never
+    /// fired, a highlight toned nothing. One typo, no message.
+    #[test]
+    fn a_rule_naming_an_unknown_column_is_refused_at_the_prompt() {
+        let c = cols(&["name", "state"]);
+        let r = rows(&[("a", &["Ada", "RUN"])]);
+        for (open, text) in [
+            ('f', "stat = RUN"),
+            ('h', "stat = RUN danger row"),
+            ('a', "stat = RUN high halt"),
+        ] {
+            let mut g = Grid::from_config(&BTreeMap::new());
+            g.set_area(40, 10);
+            g.handle_key(chord('e'), &c, &r);
+            g.handle_key(chord(open), &c, &r);
+            typ(&mut g, text, &c, &r);
+            let ev = g.handle_key(chord_key(KeyCode::Enter), &c, &r);
+            assert_eq!(ev, GridEvent::Consumed, "{text} committed nothing");
+            let p = g.prompt().unwrap_or_else(|| panic!("{text}: prompt open"));
+            let why = p.error.unwrap_or_else(|| panic!("{text}: a reason"));
+            assert!(why.contains("no column `stat`"), "{text}: {why}");
+            assert!(why.contains("name, state"), "{text}: names the real ones");
+            // Nothing reached the config.
+            let cfg = g.config_json();
+            for key in ["filters", "highlights", "alerts"] {
+                assert!(
+                    cfg[key].as_array().is_none_or(|a| a.is_empty()),
+                    "{text}: {key} stayed empty"
+                );
+            }
+        }
+        // The same expression with the RIGHT column is taken.
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        g.handle_key(chord('e'), &c, &r);
+        g.handle_key(chord('f'), &c, &r);
+        typ(&mut g, "state = RUN", &c, &r);
+        assert!(matches!(
+            g.handle_key(chord_key(KeyCode::Enter), &c, &r),
+            GridEvent::ConfigChanged(_)
+        ));
+    }
+
+    /// A rule the grid cannot read is kept, not quietly deleted.
+    ///
+    /// The loss took two steps: load dropped the unreadable element, and the
+    /// next unrelated edit re-emitted the array without it and overwrote
+    /// `tree.json`. An operator lost a rule by toggling a column.
+    #[test]
+    fn an_unreadable_rule_survives_load_and_the_next_edit() {
+        let cfg: BTreeMap<String, Value> = [
+            (
+                "alerts".to_string(),
+                serde_json::json!([
+                    { "col": "state", "op": "eq", "value": "STOP", "severity": "high" },
+                    { "col": "state", "op": "wat", "value": "STOP" },
+                ]),
+            ),
+            (
+                "filters".to_string(),
+                serde_json::json!([{ "col": "state", "op": "nope", "value": "RUN" }]),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut g = Grid::from_config(&cfg);
+        // The operator is told, once per unreadable rule.
+        let notices = g.take_pending();
+        assert_eq!(notices.len(), 2, "one notice per bad rule: {notices:?}");
+        assert!(notices.iter().all(|a| matches!(
+            a, Action::Notify { message, .. } if message.contains("INACTIVE")
+        )));
+
+        // An unrelated edit (toggle a column) re-emits the config…
+        g.set_area(40, 10);
+        let c = cols(&["name", "state"]);
+        let r = rows(&[("a", &["Ada", "RUN"])]);
+        g.handle_key(chord('e'), &c, &r);
+        let ev = g.handle_key(chord(' '), &c, &r);
+        let cfg = match ev {
+            GridEvent::ConfigChanged(cfg) => cfg,
+            other => panic!("expected ConfigChanged, got {other:?}"),
+        };
+        // …carrying BOTH rules it could read and the ones it could not.
+        let alerts = cfg["alerts"].as_array().expect("alerts");
+        assert_eq!(alerts.len(), 2, "the unreadable alert is still there");
+        assert!(
+            alerts.iter().any(|a| a["op"] == "wat"),
+            "verbatim: {alerts:?}"
+        );
+        let filters = cfg["filters"].as_array().expect("filters");
+        assert_eq!(filters.len(), 1, "the unreadable filter survives too");
+    }
+
+    /// An alert written without a severity used to be dropped by the very line
+    /// meant to give it one: the default was `warn`, which the validator
+    /// rejected, so `unwrap_or("warn")?` could only ever return `None`. And
+    /// `warn` is the word the HIGHLIGHT grammar teaches, so operators typed it.
+    #[test]
+    fn an_alert_takes_a_default_severity_and_warn_means_mid() {
+        let cfg: BTreeMap<String, Value> = [(
+            "alerts".to_string(),
+            serde_json::json!([
+                { "col": "state", "op": "eq", "value": "STOP" },
+                { "col": "state", "op": "eq", "value": "HALT", "severity": "warn" },
+            ]),
+        )]
+        .into_iter()
+        .collect();
+        let g = Grid::from_config(&cfg);
+        let alerts = g.config_json()["alerts"].as_array().cloned().unwrap();
+        assert_eq!(alerts.len(), 2, "neither was dropped: {alerts:?}");
+        assert_eq!(alerts[0]["severity"], "mid", "the default validates");
+        assert_eq!(alerts[1]["severity"], "mid", "warn normalises to mid");
+        // And the typed grammar accepts it too.
+        assert_eq!(valid_severity("warn"), Some("mid"));
+        assert_eq!(valid_severity("nonsense"), None);
     }
 
     #[test]

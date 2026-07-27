@@ -30,8 +30,6 @@
 // removes this (tracked as its own task); a blanket allow is the cost until then.
 #![allow(dead_code)]
 
-
-
 use serde_json::Value;
 
 use super::grid::{Column, GridCell, GridRow};
@@ -77,7 +75,10 @@ impl Table {
     /// A table whose columns are titles and whose rows are plain text, for the
     /// widgets that build a fixed shape by hand.
     pub fn of(titles: &[&str], rows: Vec<GridRow>) -> Table {
-        Table::new(titles.iter().map(|t| column(t, Align::Left)).collect(), rows)
+        Table::new(
+            titles.iter().map(|t| column(t, Align::Left)).collect(),
+            rows,
+        )
     }
 
     pub fn is_empty(&self) -> bool {

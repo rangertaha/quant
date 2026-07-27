@@ -969,7 +969,8 @@ mod tests {
         let named = SourceWidget::new(&cfg);
         let (_, rows) = named.data(&snap);
         assert!(
-            rows[0].cells[0].text.contains("books") && rows[0].cells[0].text.contains("not running"),
+            rows[0].cells[0].text.contains("books")
+                && rows[0].cells[0].text.contains("not running"),
             "got {:?}",
             rows[0].cells[0].text
         );
@@ -1025,7 +1026,10 @@ mod tests {
         assert_eq!(rows[0].key, "dead");
         assert_eq!(rows[0].cells[1].text, "failed");
         assert_eq!(rows[0].cells[1].tone, Tone::Danger);
-        assert_eq!(rows[0].cells[4].text, "never", "it has never delivered a row");
+        assert_eq!(
+            rows[0].cells[4].text, "never",
+            "it has never delivered a row"
+        );
         assert_eq!(rows[0].cells[5].text, "connection refused");
         assert_eq!(rows[1].key, "live");
         assert_eq!(rows[1].cells[3].text, "12", "seen 12 even though empty now");

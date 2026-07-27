@@ -58,6 +58,16 @@ Formatting is presentation; comparison is data. A cell whose host declared no
 value falls back to parsing its text (`$1,200.00`, `+2.10%`), and only genuine
 words are ordered lexicographically.
 
+**A rule is validated where it is written, and never deleted behind the
+operator's back.** The three rule kinds resolve columns at apply time and fail
+differently when a column is missing — a filter matches everything, an alert
+never fires, a highlight tones nothing — so `commit_rule` checks the typed rule
+against the LIVE columns and refuses it on the prompt line, keeping the text and
+saying why. A rule the console cannot parse at all is kept verbatim and written
+back out (`Grid::unparsed`) with a notice: dropping it on load and re-emitting
+the array on the next unrelated edit silently garbage-collected operator rules
+off disk.
+
 **State is derived wherever it can be.** The config editor is shown exactly when
 a widget reports `edit` mode — there is no `modal_open` flag that could disagree
 with the widget about whether it is being edited. Same for the which-key drawer

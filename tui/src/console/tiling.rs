@@ -2272,7 +2272,14 @@ impl App {
                 } else {
                     format!("{running} sources, all healthy")
                 };
-                (text, if bad > 0 { Severity::Warn } else { Severity::Info })
+                (
+                    text,
+                    if bad > 0 {
+                        Severity::Warn
+                    } else {
+                        Severity::Info
+                    },
+                )
             }
             (Some(v @ ("start" | "stop" | "restart")), Some(n)) => {
                 // `start` resolves from the CONFIGURED list, because a source
@@ -3133,10 +3140,7 @@ impl App {
             self.snapshot.set_source(
                 name,
                 super::widget::SourceView {
-                    table: super::table::Table::new(
-                        svc.columns().to_vec(),
-                        svc.rows().to_vec(),
-                    ),
+                    table: super::table::Table::new(svc.columns().to_vec(), svc.rows().to_vec()),
                     state: svc.state().label().to_string(),
                     error: svc.state().error().map(str::to_string),
                     received: svc.received(),
@@ -3457,6 +3461,14 @@ impl App {
                 // Where THIS widget's edit cursor is — read from the widget
                 // itself, so the row the editor marks is the row `d` deletes.
                 selection: w.grid().and_then(|g| g.edit_selection()),
+                // Only the FOCUSED editor is being typed into; an unfocused
+                // one showing a live prompt line would be claiming keys it is
+                // not receiving.
+                prompt: if focused {
+                    w.grid().and_then(|g| g.prompt())
+                } else {
+                    None
+                },
             };
             // Each editor draws the tab IT is on, not the focused one's.
             // The FOCUSED editor's state is live on the App; everyone else's is
@@ -5247,9 +5259,6 @@ mod tests {
         assert_eq!(app.config_scroll, 0);
     }
 
-
-
-
     #[test]
     fn renders_tab_and_widget_rows() {
         let mut app = sample_app();
@@ -5948,6 +5957,30 @@ mod tests {
         assert!(
             prompting.contains("config"),
             "the editor stays open while the rule is typed: {prompting}"
+        );
+        // The empty line offers the grammar, so the shape is on screen before
+        // the first character is.
+        assert!(
+            prompting.contains("filter?") && prompting.contains("col op value"),
+            "the prompt line says what to type: {prompting}"
+        );
+
+        // The characters LAND somewhere visible. They used to go nowhere at
+        // all: the label was in the pane title and the buffer had no renderer,
+        // so a rule was typed blind and a refusal looked like a success.
+        for ch in "zzz = 1".chars() {
+            app.handle_key(key(KeyCode::Char(ch), false));
+        }
+        let typed = frame(&mut app, 90, 26);
+        assert!(typed.contains("zzz = 1"), "the buffer is drawn: {typed}");
+
+        // Enter on a rule naming no real column refuses it, ON the line, with
+        // the text kept.
+        app.handle_key(key(KeyCode::Enter, false));
+        let refused = frame(&mut app, 90, 26);
+        assert!(
+            refused.contains("no column") && refused.contains("zzz = 1"),
+            "the refusal is shown and the text kept: {refused}"
         );
 
         // Esc ends the prompt, still in edit mode, still open.

@@ -125,7 +125,10 @@ fn query(path: &str, sql: &str) -> Result<Table, SourceError> {
         let mut cells = Vec::with_capacity(ncols);
         for (i, is_num) in numeric.iter_mut().enumerate() {
             let raw = r.get_ref(i).map_err(SourceError::transient)?;
-            if !matches!(raw, ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Null) {
+            if !matches!(
+                raw,
+                ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Null
+            ) {
                 *is_num = false;
             }
             cells.push(GridCell::text(text(raw)));
@@ -192,7 +195,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("never held; state {:?}", sup.get(name).map(|s| s.state().clone()));
+        panic!(
+            "never held; state {:?}",
+            sup.get(name).map(|s| s.state().clone())
+        );
     }
 
     #[tokio::test]
@@ -215,7 +221,10 @@ mod tests {
         let svc = sup.get("fills").expect("svc");
         assert_eq!(*svc.state(), State::Running);
         assert_eq!(
-            svc.columns().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            svc.columns()
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
             ["id", "qty", "px"]
         );
         assert_eq!(svc.rows()[0].key, "f1");
@@ -232,7 +241,10 @@ mod tests {
     #[test]
     fn the_connection_is_read_only() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = db(dir.path(), "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1);");
+        let path = db(
+            dir.path(),
+            "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1);",
+        );
         // A console is a viewer. This must fail at the CONNECTION, so no query
         // an operator can type into a widget config can destroy data.
         let err = query(&path, "DELETE FROM t").expect_err("refused");
@@ -288,7 +300,10 @@ mod tests {
         cfg.query = "SELCT * FROM t".into();
         let mut sup = Supervisor::new();
         sup.start(cfg);
-        drain_until(&mut sup, "typo", |s| matches!(s.state(), State::Failed { .. })).await;
+        drain_until(&mut sup, "typo", |s| {
+            matches!(s.state(), State::Failed { .. })
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -298,7 +313,10 @@ mod tests {
         cfg.query = "SELECT 1".into();
         let mut sup = Supervisor::new();
         sup.start(cfg);
-        drain_until(&mut sup, "gone", |s| matches!(s.state(), State::Failed { .. })).await;
+        drain_until(&mut sup, "gone", |s| {
+            matches!(s.state(), State::Failed { .. })
+        })
+        .await;
         assert!(sup
             .get("gone")
             .expect("svc")
