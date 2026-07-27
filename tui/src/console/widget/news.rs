@@ -184,9 +184,15 @@ impl NewsWidget {
         // Weighted towards the middle: a wire where every headline is a strong
         // call is not a wire, and the neutral rows are what make a
         // `sentiment lt -0.5` filter show something worth seeing.
+        // 30 / 30 / 40 — the comment above says weighted towards the MIDDLE and
+        // the arms said the opposite: 40/30/30 made 70% of headlines strong
+        // calls and gave the sentiment column a positive mean, a mock market
+        // permanently mildly bullish. Neutral is now the plurality and the mean
+        // is ~0, which is what makes a `sentiment lt -0.5` filter show something
+        // worth seeing rather than most of the wire.
         let slant = match self.rng.below(10) {
-            0..=3 => Slant::Bullish,
-            4..=6 => Slant::Bearish,
+            0..=2 => Slant::Bullish,
+            3..=5 => Slant::Bearish,
             _ => Slant::Neutral,
         };
         let pool = slant.pool();
@@ -312,6 +318,53 @@ impl Widget for NewsWidget {
 
 #[cfg(test)]
 mod tests {
+
+    /// The wire is weighted towards the MIDDLE, as its own comment says.
+    ///
+    /// The arms said the opposite — 40% bullish, 30% bearish, 30% neutral — so
+    /// 70% of headlines were strong calls and the sentiment column had a
+    /// positive mean: a mock market permanently mildly bullish, and a
+    /// `sentiment lt -0.5` filter that showed most of the wire. The existing
+    /// tests only checked that all three slants OCCUR, never their weights.
+    #[test]
+    fn the_generated_wire_is_weighted_towards_neutral() {
+        // A large sample across several seeds, so this is about the weights and
+        // not about one draw.
+        let mut scores: Vec<f64> = Vec::new();
+        for seed in 0..8u64 {
+            let cfg: BTreeMap<String, Value> = [("seed".to_string(), Value::from(seed))]
+                .into_iter()
+                .collect();
+            let mut w = NewsWidget::new(&cfg);
+            for _ in 0..60 {
+                w.on_tick();
+            }
+            scores.extend(w.items.iter().map(|i| i.score));
+        }
+        assert!(scores.len() >= 200, "enough sample: {}", scores.len());
+
+        // NEUTRAL is the largest single group — that is what "weighted towards
+        // the middle" means with three slants, and what leaves room for a
+        // `sentiment lt -0.5` filter to select rather than to pass everything.
+        let bull = scores.iter().filter(|s| **s >= 0.35).count();
+        let bear = scores.iter().filter(|s| **s <= -0.35).count();
+        let mid = scores.len() - bull - bear;
+        assert!(
+            mid > bull && mid > bear,
+            "neutral leads: {mid} neutral, {bull} bullish, {bear} bearish"
+        );
+        // And no systematic DIRECTION, which is the defect: 40/30/30 gave the
+        // sentiment column a positive mean, a mock market permanently mildly
+        // bullish.
+        let mean = scores.iter().sum::<f64>() / scores.len() as f64;
+        assert!(
+            mean.abs() < 0.06,
+            "the wire has no built-in bias: mean {mean:.3}"
+        );
+        // Bullish and bearish are drawn evenly — within sampling noise.
+        let skew = (bull as f64 - bear as f64).abs() / scores.len() as f64;
+        assert!(skew < 0.10, "{bull} bullish vs {bear} bearish");
+    }
     use super::*;
 
     fn widget() -> NewsWidget {

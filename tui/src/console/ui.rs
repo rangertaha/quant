@@ -75,47 +75,7 @@ pub fn modal_frame(f: &mut Frame, theme: &Theme, rect: Rect, title: &str) -> Rec
     inner
 }
 
-/// What separates one tab label from the next. One constant, so [`tabs`] and
-/// [`tab_hits`] cannot disagree about where a label starts.
-const SEP: &str = " │ ";
 
-/// A tab strip: `ONE │ TWO │ THREE`, the active one bold and focus-coloured.
-pub fn tabs(theme: &Theme, labels: &[&str], active: usize) -> Line<'static> {
-    let mut spans = Vec::new();
-    for (i, label) in labels.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(SEP, theme.border(false)));
-        }
-        let style = if i == active {
-            theme.focus().add_modifier(Modifier::BOLD)
-        } else {
-            theme.title()
-        };
-        spans.push(Span::styled((*label).to_string(), style));
-    }
-    Line::from(spans)
-}
-
-/// Where each tab label sits within a [`tabs`] strip, as `[start, end]` column
-/// offsets from the strip's left edge.
-///
-/// Derived from the SAME separator width `tabs` draws with, so a click always
-/// lands on the label the operator sees. Two independent layout calculations
-/// would drift the moment either changed — which is precisely the bug where a
-/// tab strip looks right and clicks one tab to the left.
-pub fn tab_hits(labels: &[&str]) -> Vec<(u16, u16)> {
-    let mut out = Vec::with_capacity(labels.len());
-    let mut x: u16 = 0;
-    for (i, label) in labels.iter().enumerate() {
-        if i > 0 {
-            x += SEP.chars().count() as u16;
-        }
-        let w = label.chars().count() as u16;
-        out.push((x, x + w.saturating_sub(1)));
-        x += w;
-    }
-    out
-}
 
 /// How long a panel takes to slide fully into view, unless configured
 /// otherwise. Zero disables the animation entirely — which is what a test, a
@@ -1344,10 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn tabs_mark_the_active_one_and_hints_show_every_key() {
-        let line = tabs(&theme(), &["DATA", "FILTERS"], 1);
-        let t = text_of(&line);
-        assert!(t.contains("DATA") && t.contains("FILTERS") && t.contains('│'));
+    fn hints_show_every_key() {
         let h = text_of(&hints(&theme(), &[("s", "save"), ("esc", "cancel")]));
         assert!(h.contains("save") && h.contains("cancel"));
     }
