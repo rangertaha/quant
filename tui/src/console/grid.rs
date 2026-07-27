@@ -341,6 +341,16 @@ pub(crate) fn valid_severity(s: &str) -> Option<&'static str> {
     }
 }
 
+/// The severities, quietest first — the ONE ordering, so "the loudest of these"
+/// means the same thing wherever it is asked.
+const SEVERITIES: [&str; 4] = ["low", "mid", "high", "critical"];
+
+/// How loud a severity is. An unrecognised one ranks lowest rather than
+/// panicking; `valid_severity` is what refuses those at the door.
+fn severity_rank(s: &str) -> usize {
+    SEVERITIES.iter().position(|x| *x == s).unwrap_or(0)
+}
+
 /// Parse a compact filter expression: `col op value` (e.g. `state = RUNNING`).
 fn parse_filter_expr(s: &str) -> Option<Filter> {
     let t: Vec<&str> = s.split_whitespace().collect();
@@ -500,6 +510,23 @@ pub enum EditSection {
     Highlight,
     Alert,
 }
+
+/// Most alerts one poll may raise.
+///
+/// This is a bound on WORK, not on taste. Each fired alert becomes a
+/// `Request::Alert`, and the runtime answers each one with a POST to the
+/// notifier that it BLOCKS on, on the event-loop thread. `poll_alerts` produces
+/// one per (rule × matching row), which is a property of the data rather than of
+/// the configuration: a source returning twenty thousand rows against a rule
+/// that matches them all raised twenty thousand notifications, each a blocking
+/// round trip, and the console stopped redrawing until every one had finished or
+/// timed out. One rule and one careless query was enough.
+///
+/// Twenty is chosen to be past any plausible number an operator would read and
+/// far short of a number that stalls a frame. Whatever is held back is
+/// SUMMARISED rather than dropped quietly — a cap nobody is told about reads as
+/// "nothing else matched".
+const MAX_ALERTS_PER_POLL: usize = 20;
 
 /// An alert that just started matching — handed to the host to route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1355,6 +1382,29 @@ impl Grid {
             }
         }
         self.fired = current;
+        // Bounded, because every one of these becomes a BLOCKING round trip on
+        // the event-loop thread — see [`MAX_ALERTS_PER_POLL`].
+        if newly.len() > MAX_ALERTS_PER_POLL {
+            let dropped = newly.split_off(MAX_ALERTS_PER_POLL);
+            // Never a SILENT cap. The operator is told how many were held back,
+            // at the LOUDEST severity among them, so a single critical cannot be
+            // lost inside a flood of low ones.
+            let worst = dropped
+                .iter()
+                .map(|a| severity_rank(&a.severity))
+                .max()
+                .unwrap_or(0);
+            newly.push(FiredAlert {
+                severity: SEVERITIES[worst].to_string(),
+                message: format!(
+                    "{} more rows matched an alert rule this poll — not sent",
+                    dropped.len()
+                ),
+                // No row: the summary is about the rule set, not about any one
+                // record.
+                row: String::new(),
+            });
+        }
         newly
     }
 
@@ -3144,6 +3194,58 @@ mod tests {
         // A click past the last row clamps to the last.
         assert!(g.click_row(9, &c, &r));
         assert_eq!(g.selected_key(&c, &r).as_deref(), Some("c"));
+    }
+
+    /// A poll cannot raise an unbounded number of alerts.
+    ///
+    /// Each one becomes a `Request::Alert`, and the runtime answers each with a
+    /// POST it BLOCKS on, on the event-loop thread. The count is a property of
+    /// the DATA — one rule against a source returning twenty thousand matching
+    /// rows raised twenty thousand blocking round trips, and the console stopped
+    /// redrawing until they finished or timed out.
+    #[test]
+    fn a_flood_of_matching_rows_is_capped_and_summarised() {
+        let cfg: BTreeMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "alerts": [{"col":"state","op":"eq","value":"STOP","severity":"low","message":"halt"},
+                       {"col":"state","op":"eq","value":"STOP","severity":"critical","message":"boom"}]
+        }))
+        .expect("config");
+        let mut g = Grid::from_config(&cfg);
+        let c = cols(&["name", "state"]);
+        let many: Vec<(String, Vec<String>)> = (0..500)
+            .map(|i| (format!("r{i}"), vec![format!("n{i}"), "STOP".to_string()]))
+            .collect();
+        let data: Vec<GridRow> = many
+            .iter()
+            .map(|(k, cells)| GridRow {
+                key: k.clone(),
+                cells: cells.iter().map(GridCell::text).collect(),
+            })
+            .collect();
+
+        let fired = g.poll_alerts(&c, &data);
+        assert_eq!(
+            fired.len(),
+            MAX_ALERTS_PER_POLL + 1,
+            "capped, plus the line saying so"
+        );
+        let summary = fired.last().expect("a summary");
+        assert!(
+            summary.message.contains("more rows matched"),
+            "the cap is never silent: {summary:?}"
+        );
+        assert!(summary.row.is_empty(), "it is about the rules, not a record");
+        // The loudest severity among what was held back, so a single critical
+        // cannot be lost inside a flood of low ones.
+        assert_eq!(summary.severity, "critical", "{summary:?}");
+
+        // Everything that matched is still recorded as FIRED, so the next poll
+        // does not raise the same flood again — the cap bounds the reporting,
+        // not the re-arm.
+        assert!(
+            g.poll_alerts(&c, &data).is_empty(),
+            "a second poll of the same data is quiet"
+        );
     }
 
     #[test]
