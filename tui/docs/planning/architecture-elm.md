@@ -292,6 +292,72 @@ swallow, and add — it may **not** rewrite a message into a different one.
 Swallowing is visible (a key did nothing); silent substitution is a debugger's
 nightmare, and it would make `Trace` replay a lie.
 
+### A feature, end to end
+
+"Easy to plug in a feature" has to mean something checkable, so: a feature is
+**one type implementing one trait**, returning the pieces it wants. Nothing in
+the core is edited to add one.
+
+```rust
+/// Everything a feature can contribute. Every field has a default, so a plugin
+/// that only wants a command writes only `commands`.
+pub trait Feature {
+    fn name(&self) -> &str;
+
+    /// Config file under `console/plugins/<name>.json`, seeded on first run.
+    fn config(&self) -> Option<ConfigFile> { None }
+
+    fn components(&self) -> Vec<Registration> { Vec::new() }   // widgets, sources
+    fn middleware(&self) -> Vec<Box<dyn Middleware>> { Vec::new() }
+    fn commands(&self) -> &[Command] { &[] }
+    fn bindings(&self) -> &[Binding] { &[] }
+}
+```
+
+A worked example — a feature that records every session and adds `:replay`:
+
+```rust
+struct Recorder { dir: PathBuf }
+
+impl Feature for Recorder {
+    fn name(&self) -> &str { "recorder" }
+
+    fn config(&self) -> Option<ConfigFile> {
+        Some(ConfigFile::json(r#"{ "keep_sessions": 20 }"#))
+    }
+
+    // The whole feature: a layer that sees every message.
+    fn middleware(&self) -> Vec<Box<dyn Middleware>> {
+        vec![Box::new(Trace::to_dir(&self.dir))]
+    }
+
+    fn commands(&self) -> &[Command] {
+        &[Command { name: "replay", args: "<session>", help: "replay a session" }]
+    }
+
+    fn bindings(&self) -> &[Binding] {
+        &[Binding::normal("g r", "replay last")]
+    }
+}
+```
+
+Registering it is one line, and everything else follows: the command appears in
+`:commands` and in completion, the binding shows in the which-key drawer, the
+config file is written on first run, and the middleware starts seeing messages.
+No `match` arm anywhere in the core grows.
+
+**The same trait covers Rust and scripted features.** A `.rhai` plugin is a
+`Feature` implementation whose `components()` returns script-backed ones and
+whose `middleware()` is empty — scripts observe, they do not wrap the loop.
+Which is the capability ceiling stated structurally rather than checked at a
+call site.
+
+**What a feature cannot do**, enforced by the types rather than by review: it
+receives `&Model` and never `&mut`, so it may not reach into state it does not
+own; it returns `Cmd`s, which the `Guard` layer still vets; and it cannot forge
+a `Msg` that claims to be input. A feature adds capability to the console. It
+does not get to *become* the console.
+
 ## Layering
 
 ```
