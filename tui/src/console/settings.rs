@@ -67,6 +67,11 @@ pub enum ModKey {
 }
 
 impl ModKey {
+    /// Every supported modifier. A list that is written down is one a new
+    /// variant has to be added to — and `trie`'s conflict class test walks it,
+    /// so a modifier whose generated keymap collides fails the build.
+    pub const ALL: [ModKey; 2] = [ModKey::Alt, ModKey::Ctrl];
+
     /// The token `keybindings` spells it with — `alt-h`, `ctrl-h`.
     pub fn token(self) -> &'static str {
         match self {

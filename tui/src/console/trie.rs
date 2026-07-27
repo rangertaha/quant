@@ -629,22 +629,49 @@ fn b(mode: &str, keys: &str, action: &str, help: &str) -> Binding {
 /// modifier, would be two lists to keep in step, and the one nobody is using
 /// would rot.
 pub fn default_bindings_with(modifier: &str) -> Vec<Binding> {
-    default_bindings()
+    if modifier == "alt" {
+        return default_bindings();
+    }
+    // Only the window layer carries the mod key. A CONTENT binding (`g t`) is
+    // bare by the hybrid's rule and must stay bare.
+    let mut moved: Vec<(Binding, bool)> = default_bindings()
         .into_iter()
         .map(|mut b| {
-            // Only the window layer carries the mod key. A CONTENT binding
-            // (`g t`) is bare by the hybrid's rule and must stay bare.
-            if modifier != "alt" {
-                for c in &mut b.seq {
-                    if c.alt {
-                        c.alt = false;
-                        c.ctrl = true;
-                    }
+            let mut carried = false;
+            for c in &mut b.seq {
+                if c.alt {
+                    c.alt = false;
+                    c.ctrl = true;
+                    carried = true;
                 }
             }
-            b
+            (b, carried)
         })
-        .collect()
+        .collect();
+
+    // A rewritten chord can land on one that was ALREADY there. `alt-r`
+    // (resize) became `ctrl-r`, which is the fixed find-a-pane alias — and
+    // `resolve` takes the first match, so resize ended up with no key while the
+    // which-key drawer advertised `C-r  resize mode` for a key that opened the
+    // finder.
+    //
+    // The WINDOW binding wins and the fixed alias yields. The operator chose the
+    // modifier, so the layer that carries it is the one they asked for; and the
+    // alias is a convenience — `find` is still on the window layer's own key —
+    // whereas a window command losing its chord leaves a whole mode unreachable.
+    //
+    // Held by `every_mod_key_yields_a_conflict_free_map`, which walks
+    // `ModKey::ALL`: a future modifier that collides differently fails the build
+    // rather than silently shadowing something.
+    let carried: Vec<(String, Vec<Chord>)> = moved
+        .iter()
+        .filter(|(_, c)| *c)
+        .map(|(b, _)| (b.mode.clone(), b.seq.clone()))
+        .collect();
+    moved.retain(|(b, was_carried)| {
+        *was_carried || !carried.iter().any(|(m, s)| *m == b.mode && *s == b.seq)
+    });
+    moved.into_iter().map(|(b, _)| b).collect()
 }
 
 fn default_bindings() -> Vec<Binding> {
@@ -1181,6 +1208,79 @@ mod tests {
                     && c.seq[..a.seq.len()] == a.seq[..]
                 {
                     panic!("'{}' is a prefix of '{}'", a.action, c.action);
+                }
+            }
+        }
+    }
+
+    /// Under `ctrl`, the WINDOW command keeps the chord and the fixed alias
+    /// yields — and both actions are still reachable somewhere.
+    #[test]
+    fn a_window_command_wins_a_chord_from_a_fixed_alias() {
+        let ctrl = default_bindings_with("ctrl");
+        let on = |action: &str| -> Vec<String> {
+            ctrl.iter()
+                .filter(|b| b.action == action)
+                .map(|b| b.seq.iter().map(Chord::display).collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        // `alt-r` → `ctrl-r`, which the find alias had. Resize keeps it.
+        assert_eq!(on("mode:resize"), vec!["C-r".to_string()], "resize has its key");
+        // And `find` is still reachable — on the window layer's own key, which is
+        // why the alias is the one that can afford to yield.
+        let find = on("find");
+        assert!(!find.is_empty(), "find is still bound: {find:?}");
+        assert!(
+            !find.contains(&"C-r".to_string()),
+            "and not on the chord it lost: {find:?}"
+        );
+
+        // The `alt` map is untouched: both keep what they always had.
+        let alt = default_bindings_with("alt");
+        let alt_on = |action: &str| -> Vec<String> {
+            alt.iter()
+                .filter(|b| b.action == action)
+                .map(|b| b.seq.iter().map(Chord::display).collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        assert_eq!(alt_on("mode:resize"), vec!["A-r".to_string()]);
+        assert!(alt_on("find").contains(&"C-r".to_string()), "the alias survives");
+    }
+
+    /// EVERY supported mod key yields a map with no two bindings on one chord.
+    ///
+    /// The class test for the whole mod-key setting. `default_bindings_with`
+    /// rewrites every `alt` chord to the chosen modifier, and a rewritten chord
+    /// can land on one that was already there — `alt-r` (resize) became `ctrl-r`,
+    /// which was already the fixed find-a-pane alias. `resolve` takes the first
+    /// match, so resize had NO key at all, and `which_key_entries` overwrote the
+    /// label, so the drawer advertised `C-r  resize mode` for a key that opened
+    /// the finder.
+    ///
+    /// `no_default_binding_is_a_prefix_of_another` could not catch it: it only
+    /// inspects the `alt` map, and an exact duplicate is not a STRICT prefix, so
+    /// it would have passed even on the ctrl one.
+    #[test]
+    fn every_mod_key_yields_a_conflict_free_map() {
+        for modifier in super::super::settings::ModKey::ALL {
+            let token = modifier.token();
+            let bindings = default_bindings_with(token);
+            for (i, a) in bindings.iter().enumerate() {
+                for b in &bindings[i + 1..] {
+                    assert!(
+                        a.mode != b.mode || a.seq != b.seq,
+                        "mod_key = {token:?}: '{}' and '{}' are both on the same chord, \
+                         so one of them has no key and the drawer lies about it",
+                        a.action,
+                        b.action
+                    );
+                }
+                // And no binding is a strict prefix of another, in every map —
+                // the existing test only checked `alt`.
+                for b in &bindings {
+                    if a.mode == b.mode && a.seq.len() < b.seq.len() && b.seq[..a.seq.len()] == a.seq[..] {
+                        panic!("mod_key = {token:?}: '{}' is a prefix of '{}'", a.action, b.action);
+                    }
                 }
             }
         }
