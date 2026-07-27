@@ -185,7 +185,18 @@ enum Place {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FindItem {
     /// An open pane — selecting it moves focus there.
-    Pane { id: u64, label: String },
+    Pane {
+        id: u64,
+        label: String,
+        /// What the operator said this pane is FOR, off its DETAIL tab.
+        ///
+        /// Searched as well as shown. A layout of nine panes named `table`,
+        /// `records`, `source` is a layout whose names cannot tell them apart —
+        /// the description is the only place "the desk's open orders" is
+        /// written down, and a finder that could not see it made the operator
+        /// name every pane twice.
+        description: String,
+    },
     /// A placeable widget kind — selecting it adds one.
     Widget { kind: String },
 }
@@ -199,6 +210,15 @@ impl FindItem {
         }
     }
 
+    /// The second line of text a query may match — empty for anything that has
+    /// none.
+    fn description(&self) -> &str {
+        match self {
+            FindItem::Pane { description, .. } => description,
+            FindItem::Widget { .. } => "",
+        }
+    }
+
     /// A one-word category, so a list mixing panes and widgets is readable.
     fn kind_str(&self) -> &'static str {
         match self {
@@ -206,6 +226,18 @@ impl FindItem {
             FindItem::Widget { .. } => "widget",
         }
     }
+}
+
+/// One scored result: the item, and where the query matched its label.
+///
+/// The positions travel with the match because the popup draws them bright —
+/// the operator has to be able to see WHY a fuzzy hit is in the list, or a
+/// subsequence match reads as a random entry.
+struct FindHit {
+    item: FindItem,
+    /// Char indices into the LABEL that the query matched, or empty when the
+    /// match came from the description instead.
+    matched: Vec<usize>,
 }
 
 /// The find palette's state.
@@ -1043,6 +1075,12 @@ impl App {
                 } => out.push(FindItem::Pane {
                     id: *id,
                     label: name.clone().unwrap_or_else(|| widget.kind.clone()),
+                    description: widget
+                        .config
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
                 }),
                 Tile::Split { children, .. } => {
                     for c in children {
@@ -1068,18 +1106,68 @@ impl App {
         out
     }
 
-    /// The items matching the current query. Case-insensitive substring, not
-    /// fuzzy: a predictable match is easier to aim at than a clever one, and an
-    /// empty query lists everything so the palette doubles as a directory.
-    fn find_matches(&self) -> Vec<FindItem> {
+    /// The items matching the current query, best first.
+    ///
+    /// FUZZY, on the same [`score`](super::complete::score) the `:` line's
+    /// completion uses — one matcher for the console, so `ordfl` finds
+    /// `order flow` in both places and ranks it the same way. A substring
+    /// match, which this was, meant the operator had to know where in the name
+    /// their letters fell.
+    ///
+    /// The NAME and the DESCRIPTION are both searched. A name match outranks a
+    /// description match of equal quality, because the name is what the
+    /// operator is most likely to be aiming at — but a pane found only by its
+    /// description is still found, which is the whole reason descriptions are
+    /// worth typing.
+    ///
+    /// An empty query lists everything, in tree order, so the palette doubles
+    /// as a directory of what is open.
+    fn find_matches(&self) -> Vec<FindHit> {
         let Some(f) = &self.find else {
             return Vec::new();
         };
-        let q = f.query.to_ascii_lowercase();
-        self.find_items()
+        let q = f.query.trim();
+        if q.is_empty() {
+            return self
+                .find_items()
+                .into_iter()
+                .map(|item| FindHit {
+                    item,
+                    matched: Vec::new(),
+                })
+                .collect();
+        }
+        // How much a description match is discounted by. Enough that an equal
+        // match on the name always wins, small enough that a strong description
+        // match still beats a weak name one.
+        const IN_DESCRIPTION: i32 = 12;
+        let mut scored: Vec<(i32, usize, FindHit)> = self
+            .find_items()
             .into_iter()
-            .filter(|i| q.is_empty() || i.label().to_ascii_lowercase().contains(&q))
-            .collect()
+            .enumerate()
+            .filter_map(|(ord, item)| {
+                let on_label = super::complete::score(q, item.label());
+                let on_desc = match item.description() {
+                    "" => None,
+                    d => super::complete::score(q, d).map(|(s, _)| s - IN_DESCRIPTION),
+                };
+                // A match in the description lights no label positions, so it
+                // claims none — the popup would otherwise draw characters
+                // bright that the query never touched.
+                let (score, matched) = match (on_label, on_desc) {
+                    (Some((s, _)), Some(d)) if d > s => (d, Vec::new()),
+                    (Some((s, matched)), _) => (s, matched),
+                    (None, Some(d)) => (d, Vec::new()),
+                    (None, None) => return None,
+                };
+                Some((score, ord, FindHit { item, matched }))
+            })
+            .collect();
+        // Best first; ties in TREE ORDER rather than alphabetically, so a list
+        // of equally-good matches does not reshuffle itself relative to the
+        // layout the operator is looking at.
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, hit)| hit).collect()
     }
 
     /// Open the find palette, reusing the drawer's slide.
@@ -1144,7 +1232,7 @@ impl App {
     fn find_confirm(&mut self) {
         let matches = self.find_matches();
         let sel = self.find.as_ref().map(|f| f.sel).unwrap_or(0);
-        let Some(item) = matches.get(sel).cloned() else {
+        let Some(item) = matches.get(sel).map(|h| h.item.clone()) else {
             self.status = ("nothing matched".into(), Severity::Warn);
             self.find = None;
             self.keys_since = None;
@@ -1153,7 +1241,7 @@ impl App {
         self.find = None;
         self.keys_since = None;
         match item {
-            FindItem::Pane { id, label } => {
+            FindItem::Pane { id, label, .. } => {
                 if self.tree.focus_leaf(id) {
                     self.status = (format!("focused {label}"), Severity::Info);
                 }
@@ -3446,36 +3534,37 @@ impl App {
         }
     }
 
-    /// The find palette, in the same sliding drawer as the key overlay — same
-    /// geometry, same cap, same anchor above the input bar.
+    /// The find palette: a **centred float**, over the layout it searches.
+    ///
+    /// Floating rather than the sliding drawer it used to share with which-key.
+    /// The two are different acts: which-key is a glance at what is under your
+    /// fingers RIGHT NOW, which belongs at the edge beside the status bar, and
+    /// the finder is a thing you stop and look at while it covers the work —
+    /// which is where every fuzzy finder in every editor puts it. Sharing the
+    /// drawer also capped the list at a quarter of the screen, so a layout of
+    /// twenty panes showed four of them.
     fn render_find(&self, f: &mut Frame, area: ratatui::layout::Rect) {
         use ratatui::text::{Line, Span};
-        use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+        use ratatui::widgets::{Clear, Paragraph};
         let Some(find) = &self.find else { return };
         let matches = self.find_matches();
 
-        let w = 60u16.min(area.width.saturating_sub(2));
-        let cap = (area.height as u32 * self.keys_height_pct as u32 / 100) as u16;
-        // query line + matches, inside a border.
+        // Big enough to be a workspace, bounded so it still reads as a float
+        // over the layout rather than a screen that replaced it.
+        let w = 72u16.min(area.width.saturating_sub(4));
         let want = matches.len() as u16 + 3;
-        let h = want.min(cap.max(3)).min(area.height);
-        let elapsed = self
-            .keys_since
-            .map(|t| t.elapsed().as_millis())
-            .unwrap_or(self.slide_ms);
-        let revealed = super::ui::slide_reveal(h, elapsed, self.slide_ms);
-        let rect = super::ui::slide_up_rect(area, w, h, revealed);
-
+        let h = want
+            .max(6)
+            .min(area.height.saturating_sub(2))
+            .min(area.height);
+        let rect = super::ui::centered(area, w, h);
         f.render_widget(Clear, rect);
-        let block = Block::default()
-            .title(format!(" find · {} match(es) ", matches.len()))
-            .title_style(self.theme.title())
-            .borders(Borders::ALL)
-            .border_type(BorderType::Plain)
-            .border_style(self.theme.border(true))
-            .style(self.theme.panel());
-        let inner = block.inner(rect);
-        f.render_widget(block, rect);
+        let inner = super::ui::modal_frame(
+            f,
+            &self.theme,
+            rect,
+            &format!("find · {} match(es)", matches.len()),
+        );
         if inner.height == 0 {
             return;
         }
@@ -3490,16 +3579,44 @@ impl App {
         // scrolled out of view is indistinguishable from no selection at all.
         let rows = inner.height.saturating_sub(1) as usize;
         let top = find.sel.saturating_sub(rows.saturating_sub(1));
-        for (i, item) in matches.iter().enumerate().skip(top).take(rows) {
-            let style = if i == find.sel {
+        let text_w = inner.width.saturating_sub(9) as usize;
+        for (i, hit) in matches.iter().enumerate().skip(top).take(rows) {
+            let on = i == find.sel;
+            let base = if on {
                 self.theme.focus()
             } else {
                 self.theme.base()
             };
-            lines.push(Line::from(vec![
-                Span::styled(format!("{:<7} ", item.kind_str()), self.theme.title()),
-                Span::styled(item.label().to_string(), style),
-            ]));
+            let mut spans = vec![Span::styled(
+                format!("{:<7} ", hit.item.kind_str()),
+                self.theme.title(),
+            )];
+            // The matched characters are drawn bright and the rest plain, so
+            // the operator can see WHY a fuzzy hit is in the list — without
+            // that a subsequence match reads as a random entry.
+            for (ci, ch) in hit.item.label().chars().enumerate() {
+                let style = if hit.matched.contains(&ci) {
+                    base.fg(self.theme.accent)
+                        .add_modifier(ratatui::style::Modifier::BOLD)
+                } else {
+                    base
+                };
+                spans.push(Span::styled(ch.to_string(), style));
+            }
+            // The description follows, muted, on the same row — it is context
+            // for the name, and a second row per result would halve how many
+            // results fit.
+            let d = hit.item.description();
+            if !d.is_empty() {
+                let room = text_w.saturating_sub(super::text::cols(hit.item.label()) + 3);
+                if room > 3 {
+                    spans.push(Span::styled(
+                        format!("   {}", super::text::truncate(d, room)),
+                        self.theme.muted(),
+                    ));
+                }
+            }
+            lines.push(Line::from(spans));
         }
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -6071,19 +6188,19 @@ mod tests {
         app.open_find("");
         let all = app.find_matches();
         assert!(
-            all.iter().any(|i| matches!(i, FindItem::Pane { .. })),
+            all.iter().any(|h| matches!(h.item, FindItem::Pane { .. })),
             "open panes are findable"
         );
         assert!(
-            all.iter().any(|i| matches!(i, FindItem::Widget { .. })),
+            all.iter().any(|h| matches!(h.item, FindItem::Widget { .. })),
             "placeable widgets are findable"
         );
 
         // Typing filters, case-insensitively, and the drawer shows the result.
         let target = all
             .iter()
-            .find_map(|i| match i {
-                FindItem::Pane { label, id } => Some((label.clone(), *id)),
+            .find_map(|h| match &h.item {
+                FindItem::Pane { label, id, .. } => Some((label.clone(), *id)),
                 _ => None,
             })
             .expect("a pane");
@@ -6091,9 +6208,11 @@ mod tests {
             app.handle_key(key(KeyCode::Char(c), false));
         }
         let shown = frame(&mut app, 100, 30);
-        assert!(shown.contains("find ·"), "drawn in the drawer: {shown}");
+        assert!(shown.contains("find ·"), "the float is drawn: {shown}");
         assert!(
-            app.find_matches().iter().any(|i| i.label() == target.0),
+            app.find_matches()
+                .iter()
+                .any(|h| h.item.label() == target.0),
             "case-insensitive match"
         );
 
@@ -6119,7 +6238,7 @@ mod tests {
         let matches = app.find_matches();
         let idx = matches
             .iter()
-            .position(|i| matches!(i, FindItem::Widget { .. }))
+            .position(|h| matches!(h.item, FindItem::Widget { .. }))
             .expect("a widget entry");
         app.find.as_mut().unwrap().sel = idx;
         app.handle_key(key(KeyCode::Enter, false));
@@ -6127,6 +6246,106 @@ mod tests {
         assert!(app.find.is_none());
         let after = app.tree.focused_leaf().map(Tile::id);
         assert_ne!(after, before, "focus moved to the newly placed widget");
+    }
+
+    /// `Ctrl-R` opens the finder — the reverse-search reflex, on its own key
+    /// rather than under the window leader, because reaching a pane is the
+    /// most-used motion there is.
+    #[test]
+    fn ctrl_r_opens_the_finder() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        assert!(app.find.is_none());
+        app.handle_key(key(KeyCode::Char('r'), true));
+        assert!(app.find.is_some(), "ctrl-r opened it");
+        // And it is a FLOAT over the layout, not the bottom drawer: centred,
+        // so there is app above it as well as below.
+        let shown = frame(&mut app, 100, 30);
+        let rows: Vec<&str> = shown.lines().collect();
+        let top = rows
+            .iter()
+            .position(|l| l.contains("find ·"))
+            .expect("the finder is drawn");
+        assert!(top > 1, "it floats over the layout, not off the bottom: {top}");
+        assert!(
+            rows[..top].iter().any(|l| l.contains("INSTRUMENT")),
+            "the layout is still drawn above it: {shown}"
+        );
+    }
+
+    /// FUZZY, on the same matcher the `:` line uses — so `ordfl` finds
+    /// `order flow` in both places. A substring match made the operator know
+    /// where in the name their letters fell.
+    #[test]
+    fn the_finder_matches_a_scattered_query_and_ranks_the_best_first() {
+        let mut app = sample_app();
+        app.run_command("rename widget order flow");
+        app.open_find("ordfl");
+        let hits = app.find_matches();
+        assert!(
+            hits.iter().any(|h| h.item.label() == "order flow"),
+            "a subsequence found it: {:?}",
+            hits.iter().map(|h| h.item.label()).collect::<Vec<_>>()
+        );
+        // The matched positions travel with the hit, so the popup can show WHY
+        // it is in the list.
+        let hit = hits
+            .iter()
+            .find(|h| h.item.label() == "order flow")
+            .expect("found");
+        assert_eq!(hit.matched.len(), "ordfl".len(), "every letter placed");
+        let label: Vec<char> = "order flow".chars().collect();
+        for (q, at) in "ordfl".chars().zip(&hit.matched) {
+            assert_eq!(label[*at], q, "position {at} is the character it matched");
+        }
+        // Best first: an exact prefix outranks a scattered hit.
+        app.open_find("ord");
+        let ranked = app.find_matches();
+        assert_eq!(
+            ranked[0].item.label(),
+            "order flow",
+            "the prefix match leads: {:?}",
+            ranked.iter().take(3).map(|h| h.item.label()).collect::<Vec<_>>()
+        );
+    }
+
+    /// A pane is findable by what it is FOR, not only by what it is called.
+    ///
+    /// A layout of nine panes named `table`, `records`, `source` is one whose
+    /// names cannot tell them apart — the description is the only place "the
+    /// desk\'s open orders" is written down.
+    #[test]
+    fn the_finder_searches_descriptions_as_well_as_names() {
+        let mut app = sample_app();
+        // Give the focused pane a description, the way the DETAIL tab does.
+        let id = app.tree.focused_leaf().map(Tile::id).expect("a pane");
+        app.set_leaf_config(id, &serde_json::json!({"description": "the desk open orders"}));
+
+        app.open_find("desk");
+        let hits = app.find_matches();
+        let found = hits
+            .iter()
+            .find(|h| matches!(h.item, FindItem::Pane { id: i, .. } if i == id));
+        assert!(
+            found.is_some(),
+            "found by its description: {:?}",
+            hits.iter().take(5).map(|h| h.item.label()).collect::<Vec<_>>()
+        );
+        // No label characters are claimed as matched — the query never touched
+        // them, and lighting them would be a lie about where the hit came from.
+        assert!(
+            found.expect("found").matched.is_empty(),
+            "a description hit lights no label characters"
+        );
+        // A NAME match of equal quality still outranks a description match, so
+        // the thing the operator is most likely aiming at leads.
+        app.run_command("rename widget desk");
+        app.open_find("desk");
+        assert_eq!(
+            app.find_matches()[0].item.label(),
+            "desk",
+            "the name wins the tie"
+        );
     }
 
     /// The palette is a text prompt: keys must not leak into bindings, and Esc

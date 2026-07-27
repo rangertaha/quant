@@ -434,6 +434,16 @@ fn default_bindings() -> Vec<Binding> {
         // finger movement means "name this pane" under the window leader and
         // "name this tab" under the tab leader.
         b("normal", "ctrl-w ,", "rename widget", "rename pane"),
+        // The fuzzy finder over what is open, on its own key rather than under
+        // the `ctrl-w` window leader: it is how you GET to a pane, which is
+        // reached far more often than any of the commands that rearrange them,
+        // and a two-key sequence for the most-used motion is one key too many.
+        //
+        // `ctrl-r` because it is the reverse-search reflex — the chord every
+        // shell binds to "find me the thing I am thinking of", which is exactly
+        // what this does. `ctrl-w r` (resize mode) is a different key and stays
+        // where it is.
+        b("normal", "ctrl-r", "find", "find a pane"),
         // tabs
         b("normal", "g t", "tab-next", "next tab"),
         b("normal", "g T", "tab-prev", "prev tab"),
