@@ -11,7 +11,7 @@
 # Arrow, Parquet or SurrealDB, so it does not compile them: `cargo check -p
 # quantui` is a fraction of the workspace.
 [package]
-name = "quant-tui"
+name = "quantui"
 version = "0.0.0"
 edition = "2021"
 rust-version = "1.85"
@@ -24,7 +24,7 @@ description = "Terminal operator console for the quant trading system"
 # module's public surface — without one, every such item reads as dead and the
 # only remedy is a blanket allow that a genuinely unused item can then hide in.
 [lib]
-name = "quant_tui"
+name = "quantui"
 path = "src/lib.rs"
 
 [[bin]]

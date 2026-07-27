@@ -42,6 +42,15 @@ pub struct Theme {
     /// `"none"` removes the frame entirely and the focus tint falls to the
     /// title.
     pub borders: Borders,
+    /// Most rows of keys the which-key drawer grows to before it stops.
+    ///
+    /// A cap rather than a size: the drawer is only ever as tall as it needs to
+    /// be, and this is where it refuses to get taller. Configurable because the
+    /// right value is a property of the TERMINAL, not of the keymap — twelve
+    /// rows is generous on a laptop pane and stingy on a tall monitor, and the
+    /// layout widens into more columns to compensate, which is not always what
+    /// an operator wants.
+    pub drawer_rows: usize,
 }
 
 impl Theme {
@@ -59,6 +68,7 @@ impl Theme {
             border: Color::Rgb(22, 33, 54),
             border_type: BorderType::Plain,
             borders: Borders::ALL,
+            drawer_rows: 12,
         }
     }
 
@@ -142,6 +152,8 @@ struct ThemeFile {
     /// Naming edges is how a frame is made thinner — a terminal cell cannot
     /// hold half a line, so weight comes off by drawing fewer of them.
     borders: Option<String>,
+    /// Most rows of keys the which-key drawer grows to. Default 12.
+    drawer_rows: Option<usize>,
 }
 
 /// The defaults, as a file — see [`super::config`], which writes it on first
@@ -223,6 +235,15 @@ impl ThemeFile {
                     "⚠ theme.borders: {b:?} is not all/none or a list of \
                      top/bottom/left/right — ignored"
                 ),
+            }
+        }
+        if let Some(n) = self.drawer_rows {
+            // Zero would make the drawer un-openable with no clue why, and the
+            // render path already treats "no rows" as "draw nothing".
+            if n == 0 {
+                eprintln!("⚠ theme.drawer_rows: 0 would hide the drawer entirely — ignored");
+            } else {
+                base.drawer_rows = n;
             }
         }
         base

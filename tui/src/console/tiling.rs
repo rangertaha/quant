@@ -3279,7 +3279,8 @@ impl App {
         // what comes next, and the drawer is the answer.
         if self.drawer || self.pending.is_active() {
             let entries = self.keymap.which_key_entries(&self.mode, &self.pending);
-            let want = super::chrome::drawer_height(&entries, body.width);
+            let want =
+                super::chrome::drawer_height(&entries, body.width, self.theme.drawer_rows);
             let height = want.min(body.height);
             if height > 0 {
                 let area = Rect::new(body.x, bar.y - height, body.width, height);

@@ -296,11 +296,10 @@ pub struct DrawerLayout {
 
 /// Gutter between drawer columns.
 const GUTTER: usize = 3;
-/// Most rows of keys the drawer will show before it stops growing.
-const DRAWER_MAX_ROWS: usize = 12;
 
-/// Decide the drawer's shape for `n` entries in `width` columns.
-pub fn drawer_layout(entries: &[WhichKey], width: u16) -> DrawerLayout {
+/// Decide the drawer's shape for `n` entries in `width` columns, growing to at
+/// most `max_rows` before it widens into more columns instead.
+pub fn drawer_layout(entries: &[WhichKey], width: u16, max_rows: usize) -> DrawerLayout {
     let n = entries.len();
     if n == 0 {
         return DrawerLayout {
@@ -323,15 +322,15 @@ pub fn drawer_layout(entries: &[WhichKey], width: u16) -> DrawerLayout {
     let col_w = key_w + 3 + label_w;
     let usable = width.saturating_sub(2) as usize;
     let cols = ((usable + GUTTER) / (col_w + GUTTER)).clamp(1, n);
-    let rows = n.div_ceil(cols).min(DRAWER_MAX_ROWS);
+    let rows = n.div_ceil(cols).min(max_rows.max(1));
     // With a row cap in force, widen back out so nothing is dropped.
     let cols = n.div_ceil(rows).max(cols).min(n);
     DrawerLayout { cols, rows, col_w }
 }
 
 /// Total height the drawer needs: its rows, a blank line, and the footer.
-pub fn drawer_height(entries: &[WhichKey], width: u16) -> u16 {
-    let l = drawer_layout(entries, width);
+pub fn drawer_height(entries: &[WhichKey], width: u16, max_rows: usize) -> u16 {
+    let l = drawer_layout(entries, width, max_rows);
     if l.rows == 0 {
         return 0;
     }
@@ -349,7 +348,7 @@ pub fn render_drawer(f: &mut Frame, area: Rect, theme: &Theme, entries: &[WhichK
         Paragraph::new("").style(Style::default().bg(theme.panel)),
         area,
     );
-    let l = drawer_layout(entries, area.width);
+    let l = drawer_layout(entries, area.width, theme.drawer_rows);
     let key_w = entries
         .iter()
         .map(|e| e.key.chars().count())
@@ -623,7 +622,7 @@ mod tests {
     fn the_drawer_lays_keys_out_in_columns_and_never_drops_one() {
         for n in [1usize, 5, 12, 30, 60] {
             let entries = keys(n);
-            let l = drawer_layout(&entries, 100);
+            let l = drawer_layout(&entries, 100, 12);
             assert!(l.rows > 0 && l.cols > 0, "{n} entries");
             assert!(
                 l.cols * l.rows >= n,
@@ -632,6 +631,45 @@ mod tests {
                 l.rows
             );
         }
+    }
+
+    /// The row cap is what makes the drawer taller, and raising it must
+    /// actually make it taller rather than merely widening the columns.
+    #[test]
+    fn raising_the_row_cap_makes_the_drawer_taller() {
+        let entries: Vec<WhichKey> = (0..40)
+            .map(|i| WhichKey {
+                key: format!("k{i}"),
+                label: format!("action {i}"),
+                group: 0,
+            })
+            .collect();
+        // Narrow enough that the entries cannot all fit side by side, so the
+        // cap is what binds.
+        let short = drawer_layout(&entries, 40, 6);
+        let tall = drawer_layout(&entries, 40, 12);
+        assert_eq!(short.rows, 6);
+        assert_eq!(tall.rows, 12);
+        assert!(
+            drawer_height(&entries, 40, 12) > drawer_height(&entries, 40, 6),
+            "a higher cap has to yield a taller drawer"
+        );
+        // Nothing is ever dropped: the layout widens to fit whatever the cap
+        // will not hold.
+        assert!(short.cols * short.rows >= entries.len());
+        assert!(tall.cols * tall.rows >= entries.len());
+    }
+
+    /// A cap of zero would make the drawer un-openable with no clue why. The
+    /// theme loader refuses it, and the layout floors it regardless.
+    #[test]
+    fn a_zero_row_cap_cannot_produce_an_invisible_drawer() {
+        let entries = vec![WhichKey {
+            key: "q".into(),
+            label: "quit".into(),
+            group: 0,
+        }];
+        assert_eq!(drawer_layout(&entries, 40, 0).rows, 1);
     }
 
     #[test]
@@ -648,7 +686,7 @@ mod tests {
                 group: 15,
             },
         ];
-        let h = drawer_height(&entries, 80);
+        let h = drawer_height(&entries, 80, 12);
         let lines = draw(80, h, |f, area, theme| {
             render_drawer(f, area, theme, &entries, "");
         });
@@ -665,7 +703,7 @@ mod tests {
     #[test]
     fn the_drawer_names_the_prefix_it_is_showing() {
         let entries = keys(3);
-        let h = drawer_height(&entries, 60);
+        let h = drawer_height(&entries, 60, 12);
         let lines = draw(60, h, |f, area, theme| {
             render_drawer(f, area, theme, &entries, "C-w");
         });

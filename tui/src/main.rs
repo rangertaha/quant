@@ -12,7 +12,7 @@
 
 use clap::Parser;
 
-use quant_tui::{client, console};
+use quantui::{client, console};
 
 #[derive(Parser, Debug)]
 #[command(
