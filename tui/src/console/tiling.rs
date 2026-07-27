@@ -184,6 +184,45 @@ fn source_progress(name: &str, state: &super::source::State) -> Option<String> {
     }
 }
 
+/// A float being dragged by its header.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FloatDrag {
+    /// Index into `floats` — refreshed on every raise, since focusing a float
+    /// reorders the layer.
+    which: usize,
+    /// Where in the float the pointer grabbed it, in cells.
+    grab_x: u16,
+    grab_y: u16,
+    what: DragKind,
+    /// The float's rect when the grab began. A resize is measured from where it
+    /// STARTED, not from the last frame — accumulating deltas frame by frame
+    /// lets rounding to ppt drift the anchored corner across a long drag.
+    from: Rect,
+    /// And the same in PPT, which is what the float actually stores.
+    ///
+    /// The anchored edges come from HERE, not from `from`. Deriving them from
+    /// the drawn rect means a cell → ppt → cell round trip, and the floor in
+    /// each direction loses a row — so the corner the gesture is supposed to
+    /// hold still creeps as you drag.
+    from_place: super::tile::FloatRect,
+}
+
+/// What a drag is doing to the float.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DragKind {
+    /// Carry it — grabbed anywhere on the header.
+    Move,
+    /// Resize from the TOP-RIGHT corner, anchoring the bottom-left: drag
+    /// towards the lower left and it gets smaller, which is the direction the
+    /// grip is on.
+    ResizeTopRight,
+}
+
+/// How many cells at the right end of the header are the resize grip rather
+/// than drag surface. Two, so it is hittable without swallowing the header of a
+/// narrow float.
+const GRIP_W: u16 = 2;
+
 /// One floating pane: the tile that left the tree, and where it sits.
 pub(crate) struct Float {
     pub tile: Tile,
@@ -803,6 +842,26 @@ pub struct App {
     /// Order is Z-ORDER, last on top. Focusing a float raises it, so the one you
     /// are working in is the one you can see.
     floats: Vec<Float>,
+    /// The tiled body as the last frame laid it out — what a float's ppt is
+    /// measured against.
+    ///
+    /// Taken from the render pass rather than recomputed on a drag: the body is
+    /// what is left after the danger banner, the status bar and the `:` line
+    /// have taken their rows, and a second calculation of that would drift the
+    /// moment any of them changed.
+    last_body: Option<Rect>,
+    /// Where each float was DRAWN this frame, index-aligned with `floats`.
+    ///
+    /// Recorded by the render pass rather than recomputed on a click, for the
+    /// same reason the leaf hitboxes are: it is a property of the frame just
+    /// drawn, and a second calculation drifts the moment either changes.
+    float_rects: Vec<Rect>,
+    /// A float being dragged by its header, and where inside it the grab was.
+    ///
+    /// The OFFSET is what makes dragging feel right: without it the float jumps
+    /// so its corner meets the cursor on the first motion, which reads as the
+    /// pane being thrown rather than picked up.
+    drag: Option<FloatDrag>,
     /// Which float has the keyboard, if the floating layer does at all.
     ///
     /// `None` means the tiling layer is focused. This is i3's split between the
@@ -1001,6 +1060,9 @@ impl App {
             editor_request: false,
             config_picker: super::config_modal::Picker::default(),
             floats: Vec::new(),
+            last_body: None,
+            float_rects: Vec::new(),
+            drag: None,
             float_focus: None,
             startup_health: Vec::new(),
             health: std::collections::BTreeMap::new(),
@@ -3240,7 +3302,146 @@ impl App {
         self.drop_orphaned_detail_edit();
     }
 
+    /// A press on a float's HEADER — its top border row, where the title is —
+    /// picks it up. Returns whether the press was claimed.
+    ///
+    /// The header specifically, not the whole float: the body is the widget's,
+    /// and a pane that moved whenever you clicked a row would be unusable.
+    /// That is the same rule every window manager follows, and it is why the
+    /// title bar exists.
+    ///
+    /// Topmost first, because that is what the operator can see.
+    pub(crate) fn press_float_header(&mut self, col: u16, row: u16) -> bool {
+        let hit = self
+            .float_rects
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, r)| row == r.y && col >= r.x && col < r.x + r.width)
+            .map(|(i, r)| (i, *r));
+        let Some((i, rect)) = hit else {
+            return false;
+        };
+        // Picking a float up focuses and RAISES it — you cannot usefully drag
+        // something that stays behind another pane.
+        self.float_focus = Some(i);
+        self.cycle_raise_focused();
+        // The right end of the header is the RESIZE GRIP; the rest carries the
+        // float. Both live on the title row because that is the only chrome a
+        // float has — its body belongs to the widget, and a pane that resized
+        // when you clicked a data row would be unusable.
+        let grip = col + GRIP_W >= rect.x + rect.width;
+        self.drag = Some(FloatDrag {
+            which: self.float_focus.unwrap_or(i),
+            grab_x: col.saturating_sub(rect.x),
+            grab_y: row.saturating_sub(rect.y),
+            what: if grip {
+                DragKind::ResizeTopRight
+            } else {
+                DragKind::Move
+            },
+            from: rect,
+            from_place: self
+                .floats
+                .get(self.float_focus.unwrap_or(i))
+                .map(|f| f.place)
+                .unwrap_or_default(),
+        });
+        self.dirty = true;
+        true
+    }
+
+    /// Raise the focused float to the top of the layer, keeping focus on it.
+    fn cycle_raise_focused(&mut self) {
+        let Some(i) = self.float_focus else { return };
+        if i + 1 == self.floats.len() {
+            return; // already on top
+        }
+        let f = self.floats.remove(i);
+        self.floats.push(f);
+        self.float_focus = Some(self.floats.len() - 1);
+    }
+
+    /// The pointer moved with the button down: carry the float with it.
+    pub(crate) fn drag_float(&mut self, col: u16, row: u16, body: Rect) {
+        let Some(d) = self.drag else { return };
+        let Some(f) = self.floats.get_mut(d.which) else {
+            self.drag = None;
+            return;
+        };
+        if body.width == 0 || body.height == 0 {
+            return;
+        }
+        // Back to ppt, which is what the float is stored in — a position in
+        // cells would not survive the next terminal resize.
+        let ppt = |v: u16, span: u16| ((v as u32 * super::tile::PPT as u32) / span as u32) as u16;
+        match d.what {
+            DragKind::Move => {
+                // The grabbed point follows the cursor, so the float moves WITH
+                // the pointer rather than jumping its corner to it.
+                let x = col.saturating_sub(body.x).saturating_sub(d.grab_x);
+                let y = row.saturating_sub(body.y).saturating_sub(d.grab_y);
+                f.place.x = ppt(x, body.width);
+                f.place.y = ppt(y, body.height);
+            }
+            DragKind::ResizeTopRight => {
+                // The BOTTOM-LEFT corner is anchored: the left edge and the
+                // bottom edge stay where they are while the grabbed corner
+                // follows the pointer. Drag towards the lower left and the
+                // float shrinks, which is the direction the grip sits in.
+                let bottom = d.from.y + d.from.height;
+                let left = d.from.x;
+                let right = col.max(left + 1).min(body.x + body.width);
+                let top = row.min(bottom.saturating_sub(1)).max(body.y);
+                // The anchored edges are quantised ONCE and the span derived
+                // from them, rather than quantising the origin and the size
+                // separately. Rounded apart, `y` and `h` each land on their own
+                // ppt cell and their SUM drifts — so the bottom edge, which the
+                // whole gesture anchors on, creeps a row or two across a drag.
+                // The ANCHORED edges come from the stored ppt, exactly as it
+                // was when the grab began; only the edges the pointer is
+                // dragging are converted from cells. Taking the anchor from the
+                // drawn rect instead means a cell → ppt → cell round trip whose
+                // floor loses a row, so the corner the gesture holds still
+                // creeps away as you drag.
+                let left_ppt = d.from_place.x;
+                let bottom_ppt = d.from_place.y.saturating_add(d.from_place.h);
+                let right_ppt = ppt(right.saturating_sub(body.x), body.width);
+                let top_ppt = ppt(top.saturating_sub(body.y), body.height).min(bottom_ppt);
+                f.place.x = left_ppt;
+                f.place.y = top_ppt;
+                f.place.w = right_ppt.saturating_sub(left_ppt);
+                f.place.h = bottom_ppt.saturating_sub(top_ppt);
+            }
+        }
+        f.place.clamp();
+        self.dirty = true;
+    }
+
+    /// The button came up: the float stays where it was left.
+    pub(crate) fn end_drag(&mut self) {
+        if self.drag.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// The area the tiled body occupies — what a float's ppt is measured
+    /// against. Recomputed the same way the render pass does it.
+    pub(crate) fn body_rect(&self, screen: Rect) -> Rect {
+        // The render pass takes the banner, the status bar and the `:` line off
+        // the bottom (and a danger banner off the top); `float_rects` already
+        // reflects that, so the first drawn float is the cheapest honest source
+        // for the body's origin and span.
+        self.last_body.unwrap_or(screen)
+    }
+
     fn handle_mouse_inner(&mut self, col: u16, row: u16) {
+        // A press on a float's header picks it up, before anything else looks
+        // at the click: the header belongs to the window manager, not to the
+        // widget underneath it.
+        if self.press_float_header(col, row) {
+            return;
+        }
         // The help overlay is dismissed by any interaction (as with a key).
         if self.help {
             self.help = false;
@@ -4036,12 +4237,32 @@ impl App {
         // click resolved from the END finds the topmost float before the pane
         // it covers.
         render_tree(f, body, &self.tree, self.float_focus.is_none(), &mut cx);
+        self.last_body = Some(body);
+        self.float_rects.clear();
         for (i, fl) in self.floats.iter().enumerate() {
             let rect = fl.place.to_rect(body);
+            self.float_rects.push(rect);
             // Cleared first: a float that blended with the pane underneath
             // would read as corruption rather than as a window over it.
             f.render_widget(ratatui::widgets::Clear, rect);
             render_tree(f, rect, &fl.tile, self.float_focus == Some(i), &mut cx);
+            // The resize grip, drawn on the header's right end. An invisible
+            // handle is one nobody finds — and without it the top-right corner
+            // behaves differently from the rest of the header for no reason the
+            // operator can see.
+            if rect.width > GRIP_W + 2 {
+                f.render_widget(
+                    Paragraph::new(Line::from(ratatui::text::Span::styled(
+                        "◢",
+                        if self.float_focus == Some(i) {
+                            self.theme.focus()
+                        } else {
+                            self.theme.muted()
+                        },
+                    ))),
+                    Rect::new(rect.x + rect.width - 1, rect.y, 1, 1),
+                );
+            }
         }
 
         // --- the which-key drawer, growing upward off the status bar ---------
@@ -5145,6 +5366,14 @@ fn event_loop(
                     event::MouseEventKind::Down(event::MouseButton::Left) => {
                         app.handle_mouse(m.column, m.row);
                     }
+                    // Dragging a float by its header. Forwarded only while a
+                    // drag is live, so ordinary motion over the console costs
+                    // nothing.
+                    event::MouseEventKind::Drag(event::MouseButton::Left) => {
+                        let body = app.body_rect(terminal.size().map(|s| Rect::new(0, 0, s.width, s.height)).unwrap_or_default());
+                        app.drag_float(m.column, m.row, body);
+                    }
+                    event::MouseEventKind::Up(event::MouseButton::Left) => app.end_drag(),
                     event::MouseEventKind::ScrollUp => app.handle_scroll(m.column, m.row, true),
                     event::MouseEventKind::ScrollDown => app.handle_scroll(m.column, m.row, false),
                     _ => {}
@@ -7677,6 +7906,21 @@ mod tests {
         assert!(!app.animating(), "and stops asking for repaints");
     }
 
+    /// An app with one floated pane, drawn once so its rect is known.
+    fn float_app() -> App {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('v'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        let _ = frame(&mut app, 120, 30);
+        app.handle_key(key(KeyCode::Char('w'), true));
+        app.handle_key(key(KeyCode::Char('f'), false));
+        let _ = frame(&mut app, 120, 30);
+        assert_eq!(app.float_rects.len(), 1, "one float, drawn");
+        app
+    }
+
     /// `Ctrl-w f` moves a pane between the tiling layer and the floating one,
     /// and the pane keeps its identity — and so its widget instance — across
     /// the move. One that forgot where you were every time you floated it would
@@ -7743,6 +7987,111 @@ mod tests {
             app.focused_pane().map(Tile::id),
             Some(floated),
             "the click reached the float, not the pane behind it"
+        );
+    }
+
+    /// A float is dragged by its HEADER — its title row — and carries the
+    /// grab point with it, so it moves with the pointer rather than jumping a
+    /// corner to it.
+    #[test]
+    fn a_float_is_dragged_by_its_header() {
+        let mut app = float_app();
+        let body = app.last_body.expect("a body was laid out");
+        let before = app.float_rects[0];
+
+        // Grab the middle of the header, not the grip at its right end.
+        let grab_x = before.x + before.width / 2;
+        assert!(app.press_float_header(grab_x, before.y), "the header took it");
+        assert!(app.drag.is_some(), "a drag is live");
+
+        // Move down-right by a few cells; the float follows by the same.
+        app.drag_float(grab_x + 6, before.y + 3, body);
+        let _ = frame(&mut app, 120, 30);
+        let after = app.float_rects[0];
+        assert!(after.x > before.x && after.y > before.y, "{before:?} → {after:?}");
+        assert_eq!(after.width, before.width, "moving does not resize");
+        assert_eq!(after.height, before.height);
+
+        app.end_drag();
+        assert!(app.drag.is_none(), "the button came up");
+        // And it stayed put rather than springing back.
+        let _ = frame(&mut app, 120, 30);
+        assert_eq!(app.float_rects[0], after);
+    }
+
+    /// A press on the BODY of a float is the widget's, not the window
+    /// manager's. A pane that moved whenever a data row was clicked would be
+    /// unusable — which is the whole reason a title bar exists.
+    #[test]
+    fn dragging_only_starts_from_the_header() {
+        let mut app = float_app();
+        let r = app.float_rects[0];
+        assert!(!app.press_float_header(r.x + 2, r.y + 2), "the body is not a handle");
+        assert!(app.drag.is_none());
+        // Nor is the row below it, nor one above.
+        assert!(!app.press_float_header(r.x + 2, r.y + r.height - 1));
+    }
+
+    /// The right end of the header is a RESIZE GRIP: dragging it toward the
+    /// lower left shrinks the float, with the bottom-left corner anchored.
+    #[test]
+    fn the_top_right_corner_resizes_toward_the_lower_left() {
+        let mut app = float_app();
+        let body = app.last_body.expect("a body");
+        let before = app.float_rects[0];
+
+        // Grab the very last cell of the header — the grip.
+        let grip_x = before.x + before.width - 1;
+        assert!(app.press_float_header(grip_x, before.y));
+        assert_eq!(
+            app.drag.map(|d| d.what),
+            Some(DragKind::ResizeTopRight),
+            "the grip resizes; the rest of the header moves"
+        );
+
+        // Toward the lower left: narrower AND shorter.
+        app.drag_float(grip_x - 10, before.y + 4, body);
+        let _ = frame(&mut app, 120, 30);
+        let after = app.float_rects[0];
+        assert!(after.width < before.width, "narrower: {before:?} → {after:?}");
+        assert!(after.height < before.height, "shorter: {before:?} → {after:?}");
+
+        // The BOTTOM-LEFT corner is anchored — that is what makes the gesture
+        // read as dragging one corner rather than sliding the whole pane.
+        assert_eq!(after.x, before.x, "the left edge held");
+        assert_eq!(
+            after.y + after.height,
+            before.y + before.height,
+            "and so did the bottom"
+        );
+    }
+
+    /// An operator can always get a float back: it can never be shrunk to
+    /// nothing, nor dragged off the screen where its header is unreachable.
+    #[test]
+    fn a_float_cannot_be_dragged_away_or_shrunk_to_nothing() {
+        let mut app = float_app();
+        let body = app.last_body.expect("a body");
+        let r = app.float_rects[0];
+
+        // Shrink as hard as the gesture allows.
+        app.press_float_header(r.x + r.width - 1, r.y);
+        app.drag_float(0, body.y + body.height, body);
+        app.end_drag();
+        let _ = frame(&mut app, 120, 30);
+        let small = app.float_rects[0];
+        assert!(small.width >= 2 && small.height >= 2, "{small:?} is still visible");
+
+        // Drag it as far off-screen as the gesture allows.
+        app.press_float_header(small.x + 1, small.y);
+        app.drag_float(u16::MAX, u16::MAX, body);
+        app.end_drag();
+        let _ = frame(&mut app, 120, 30);
+        let moved = app.float_rects[0];
+        assert!(
+            moved.x + moved.width <= body.x + body.width
+                && moved.y + moved.height <= body.y + body.height,
+            "{moved:?} stayed on screen, so its header is still reachable"
         );
     }
 

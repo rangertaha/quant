@@ -60,11 +60,20 @@ impl FloatRect {
     /// The cells this occupies inside `body`.
     pub fn to_rect(self, body: ratatui::layout::Rect) -> ratatui::layout::Rect {
         let cell = |v: u16, span: u16| ((v as u32 * span as u32) / PPT as u32) as u16;
-        let w = cell(self.w, body.width).max(1).min(body.width);
-        let h = cell(self.h, body.height).max(1).min(body.height);
+        // Both EDGES are converted, and the span derived from them — never the
+        // origin and the size converted separately. `cell(y) + cell(h)` is not
+        // `cell(y + h)`, so converting them apart lets the far edge land a row
+        // off, and a float being resized from one corner appears to drag the
+        // anchored corner along with it.
+        let x0 = cell(self.x, body.width);
+        let x1 = cell(self.x.saturating_add(self.w), body.width).min(body.width);
+        let y0 = cell(self.y, body.height);
+        let y1 = cell(self.y.saturating_add(self.h), body.height).min(body.height);
+        let w = x1.saturating_sub(x0).max(1).min(body.width);
+        let h = y1.saturating_sub(y0).max(1).min(body.height);
         ratatui::layout::Rect {
-            x: body.x + cell(self.x, body.width).min(body.width - w),
-            y: body.y + cell(self.y, body.height).min(body.height - h),
+            x: body.x + x0.min(body.width.saturating_sub(w)),
+            y: body.y + y0.min(body.height.saturating_sub(h)),
             width: w,
             height: h,
         }
