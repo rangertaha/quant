@@ -3697,14 +3697,19 @@ impl App {
         let home = self.tree.parent_container_id(self.selected);
 
         // Out of whichever layer holds it, the same question `close` asks.
-        let node = match self.float_focus.filter(|&i| i < self.floats.len()) {
+        // Where it came FROM, so a refusal can put it back there. Taking a
+        // float and then "putting it back" into the TREE destroyed the float
+        // while the status line said the move had not happened.
+        let from_float = self.float_focus.filter(|&i| i < self.floats.len());
+        let node = match from_float {
             Some(i) => {
                 self.float_focus = None;
-                Some(self.floats.remove(i).tile)
+                let f = self.floats.remove(i);
+                Some((f.tile, Some(f.place)))
             }
-            None => self.tree.take_focused(),
+            None => self.tree.take_focused().map(|t| (t, None)),
         };
-        let Some(node) = node else {
+        let Some((node, place)) = node else {
             self.status = ("nothing to move".into(), Severity::Warn);
             return;
         };
@@ -3725,9 +3730,19 @@ impl App {
                     format!("workspace {n} does not exist — {} is next", have + 1),
                     Severity::Warn,
                 );
-                // Put it back rather than lose it.
-                self.tree.insert_beside_focus(node);
-                self.tree.focus_leaf(moved);
+                // Put it back WHERE IT WAS. A float returned to the tiling
+                // tree is a float destroyed, and the message above says the
+                // move did not happen — so the layout must not have changed.
+                match place {
+                    Some(place) => {
+                        self.floats.push(Float { tile: node, place });
+                        self.float_focus = Some(self.floats.len() - 1);
+                    }
+                    None => {
+                        self.tree.insert_beside_focus(node);
+                        self.tree.focus_leaf(moved);
+                    }
+                }
                 return;
             }
             if let Tile::Split {
@@ -5216,11 +5231,19 @@ impl App {
         self.leaf_hits.clear();
         // Read before the borrow: `container_path` walks the tree, and `Ctx`
         // takes it mutably.
+        //
+        // Compared by IDENTITY, not by presence. `container_at` deliberately
+        // falls back to the focused pane's parent when the selection has
+        // expired, so `is_some()` only asked whether an id was still stored —
+        // and the frame was then painted around the FALLBACK container, one the
+        // operator never selected. Move focus out of a selection and the double
+        // frame followed you to your new pane's parent, which also happens to be
+        // where the next `:theme` would write.
         let selected = self
             .tree
             .container_at(self.selected)
-            .filter(|_| self.selected.is_some())
-            .map(Tile::id);
+            .map(Tile::id)
+            .filter(|id| Some(*id) == self.selected);
         let mut cx = super::render::Ctx::new(
             self.theme,
             &self.snapshot,
@@ -11084,6 +11107,38 @@ mod tests {
         assert_eq!(app.selected, None, "and cleared: {}", app.status.0);
     }
 
+    /// An EXPIRED selection is not drawn.
+    ///
+    /// Regression: the frame was drawn whenever an id was still stored, but
+    /// `container_at` falls back to the focused pane's parent once the id is no
+    /// longer an ancestor — so the double frame followed the operator to a
+    /// container they never selected, which is also where the next `:theme`
+    /// would write.
+    #[test]
+    fn a_stale_selection_is_not_drawn_around_the_fallback_container() {
+        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("bots"), Tile::leaf("runs")]);
+        let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("account"), inner]);
+        let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![outer]));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(alt(KeyCode::Char('l'))); // into the Rows
+        app.handle_key(alt(KeyCode::Char('a'))); // select the Cols
+        app.handle_key(alt(KeyCode::Char('A'))); // down to the Rows
+        // The frame is drawn while the selection is live.
+        let live = frame(&mut app, 100, 20);
+        assert!(live.contains('╔') || live.contains('║'), "a double frame: {live}");
+
+        // Leave the Rows entirely — `account` is outside it, so the stored id is
+        // no longer an ancestor of the focused pane.
+        app.handle_key(alt(KeyCode::Char('h')));
+        assert!(app.selected.is_some(), "the id is still stored");
+        let stale = frame(&mut app, 100, 20);
+        assert!(
+            !stale.contains('╔') && !stale.contains('║'),
+            "and nothing is framed: {stale}"
+        );
+    }
+
     /// The selection EXPIRES when focus leaves it — no reset call to forget.
     #[test]
     fn moving_focus_out_of_a_selection_drops_it() {
@@ -11204,6 +11259,43 @@ mod tests {
             panic!("a split")
         };
         assert!(children[3].has_leaf(moved), "with the pane in it");
+    }
+
+    /// A REFUSED `:move <n>` leaves the float exactly where it was.
+    ///
+    /// Regression: the pane was taken out of whichever layer held it, and the
+    /// "put it back rather than lose it" path was hard-coded to the tiling
+    /// tree — so a refused move destroyed the float the operator was working
+    /// in while the status line said the move had not happened.
+    #[test]
+    fn a_refused_move_does_not_destroy_the_float() {
+        let mut app = App::new(default_layout());
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+        app.handle_key(alt(KeyCode::Char('f')));
+        assert_eq!(app.floats.len(), 1, "{}", app.status.0);
+        let floated = app.floats[0].tile.focused_leaf().map(Tile::id).expect("a pane");
+        let place = app.floats[0].place;
+        let mut tiled_before = Vec::new();
+        app.tree.leaf_ids(&mut tiled_before);
+
+        // 7 does not exist and 4 is next.
+        app.run_command("move 7");
+        assert!(app.status.0.contains("4 is next"), "{}", app.status.0);
+        assert_eq!(app.floats.len(), 1, "the float survived: {}", app.status.0);
+        assert_eq!(
+            app.floats[0].tile.focused_leaf().map(Tile::id),
+            Some(floated),
+            "and it is the same pane"
+        );
+        assert_eq!(app.floats[0].place, place, "in the same place");
+        assert_eq!(app.float_focus, Some(0), "still focused");
+        let mut tiled_after = Vec::new();
+        app.tree.leaf_ids(&mut tiled_after);
+        assert_eq!(
+            tiled_after, tiled_before,
+            "and nothing was added to the tiling layer"
+        );
     }
 
     /// Un-floating puts the pane in the ACTIVE container — the one the tiling

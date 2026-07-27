@@ -1202,9 +1202,18 @@ impl Tile {
         if node_path.len() <= target.len() {
             return false;
         }
-        let Some(Tile::Split { layout, .. }) = self.at_path(&target) else {
+        let Some(Tile::Split { layout, fixed, .. }) = self.at_path(&target) else {
             return false;
         };
+        // A PINNED container refuses, like every other layout change. Only the
+        // root's flag was tested — enough to protect the strip, and the doc
+        // above claimed the target was "the shallowest ancestor that is NOT
+        // fixed" while nothing checked the target's own flag. So `:fixed` on a
+        // workspace refused `alt-e` and `layout tabbed` and then let `move
+        // down` rewrite the same container to rows, silently.
+        if *fixed {
+            return false;
+        }
         let was = *layout;
         if was == dir.layout() {
             // Already this orientation — the walk would have found it. Refuse
@@ -2334,6 +2343,26 @@ mod tests {
             }
             other => panic!("re-oriented, not wrapped: {other:?}"),
         }
+    }
+
+    /// A PINNED container refuses to be re-oriented, like every other layout
+    /// change `:fixed` refuses.
+    #[test]
+    fn reorienting_refuses_a_fixed_container() {
+        let mut t = rooted(split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b")],
+        ));
+        t.normalize();
+        assert!(t.set_parent_fixed(None, true), "pin the workspace");
+        let before = format!("{t:?}");
+        assert!(!t.move_focused(None, Dir::Down), "refused");
+        assert_eq!(format!("{t:?}"), before, "and nothing was rewritten");
+
+        // Unpinned, the same move works — so the refusal is the flag, not the
+        // shape.
+        assert!(t.set_parent_fixed(None, false));
+        assert!(t.move_focused(None, Dir::Down));
     }
 
     /// The WORKSPACE STRIP is never re-oriented. It is pinned, and turning it
