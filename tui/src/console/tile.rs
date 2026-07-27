@@ -162,6 +162,14 @@ impl Dir {
             Dir::Up | Dir::Down => Orientation::Vertical,
         }
     }
+
+    /// The split layout a move in this direction needs.
+    fn layout(self) -> SplitLayout {
+        match self.orientation() {
+            Orientation::Horizontal => SplitLayout::Cols,
+            _ => SplitLayout::Rows,
+        }
+    }
     fn forward(self) -> bool {
         matches!(self, Dir::Right | Dir::Down)
     }
@@ -1065,7 +1073,20 @@ impl Tile {
                 }) => (layout.orientation() == dir.orientation(), children.len()),
                 _ => continue,
             };
-            if !matches {
+            // An ancestor with ONE child is walked past even when its
+            // orientation matches, as i3 does: it has no sibling to move
+            // relative to, so stopping there would consume the move on a step
+            // that rearranged nothing.
+            //
+            // DEFENSIVE, not a fix — no test bites it, and that is worth
+            // saying rather than leaving a reader to assume it is load-bearing.
+            // `normalize` dissolves every single-child container except a
+            // workspace, and promoting out of a workspace is already refused
+            // because the strip above it is fixed. So both paths reach the same
+            // place today. It is here because it is what the direction MEANS,
+            // and the two reasons it is currently unreachable are somebody
+            // else's invariants rather than this function's.
+            if !matches || len < 2 {
                 continue;
             }
             let neighbour = if dir.forward() {
@@ -1146,7 +1167,78 @@ impl Tile {
                 }
             }
         }
-        false
+        // NOTHING above matches the direction: every ancestor is the wrong
+        // orientation, so there is no existing container this move could
+        // happen in. i3 makes one — moving `up` in a workspace that is all
+        // columns turns the workspace vertical and puts the container on top —
+        // and refusing instead left `move up` doing nothing at all in the most
+        // ordinary layout there is.
+        self.reorient(node_path, dir, keep)
+    }
+
+    /// Re-orient the outermost container the node may restructure, and move the
+    /// node to the near end of it.
+    ///
+    /// The old arrangement is wrapped in a split of its OWN layout first, so
+    /// the panes that were beside each other stay beside each other — only the
+    /// moved one comes out. `normalize` drops that wrapper when nothing is left
+    /// in it, which is what makes the one-pane case collapse to a plain
+    /// re-orientation rather than a split holding a single child.
+    ///
+    /// The target is the shallowest ancestor that is NOT fixed: the workspace
+    /// in the tiling layer, whose strip above it is pinned and not the
+    /// operator's to re-orient, and the root itself inside a float.
+    fn reorient(&mut self, node_path: Vec<usize>, dir: Dir, keep: Option<u64>) -> bool {
+        let target: Vec<usize> = if self.is_fixed() {
+            match node_path.first() {
+                Some(i) => vec![*i],
+                None => return false,
+            }
+        } else {
+            Vec::new()
+        };
+        // The node must be strictly inside the target, or there is nothing to
+        // take it out of.
+        if node_path.len() <= target.len() {
+            return false;
+        }
+        let Some(Tile::Split { layout, .. }) = self.at_path(&target) else {
+            return false;
+        };
+        let was = *layout;
+        if was == dir.layout() {
+            // Already this orientation — the walk would have found it. Refuse
+            // rather than wrap a container in a copy of itself.
+            return false;
+        }
+
+        let last = node_path.len() - 1;
+        let Some(node) = self.take_child(&node_path[..last], node_path[last]) else {
+            return false;
+        };
+        let Some(Tile::Split {
+            layout,
+            children,
+            weights,
+            focused,
+            ..
+        }) = self.at_path_mut(&target).into()
+        else {
+            return false;
+        };
+        let rest = std::mem::take(children);
+        let keeper = Tile::split(was, rest);
+        *layout = dir.layout();
+        // The near end: moving down puts it at the bottom, up at the top.
+        *children = if dir.forward() {
+            vec![keeper, node]
+        } else {
+            vec![node, keeper]
+        };
+        *weights = equal_weights(children.len());
+        *focused = usize::from(dir.forward());
+        self.settle(keep);
+        true
     }
 
     /// Take child `idx` out of the split at `path`, re-equalising what is left.
@@ -2130,7 +2222,140 @@ mod tests {
         check(&t, 0);
         assert_eq!(kinds(&t), vec!["b", "a", "c"]);
         assert_eq!(t.focused_leaf().map(focused_kind), Some("a".to_string()));
-        assert!(!t.move_focused(None, Dir::Up), "no vertical sibling in Cols");
+        // Up, in a Cols with nothing vertical above it, RE-ORIENTS rather than
+        // doing nothing — see `a_move_with_no_matching_ancestor_reorients`.
+        assert!(t.move_focused(None, Dir::Up));
+        assert!(matches!(&t, Tile::Split { layout: SplitLayout::Rows, .. }));
+    }
+
+    /// When no ancestor has the direction's orientation, the move RE-ORIENTS
+    /// the outermost container it may restructure and lands at the near end.
+    ///
+    /// i3 does this, and refusing instead left `move up` doing nothing at all
+    /// in the most ordinary layout there is — a workspace that is all columns.
+    #[test]
+    fn a_move_with_no_matching_ancestor_reorients() {
+        // ws[ Cols[a, b, c] ] — `a` moves DOWN, so the workspace becomes rows
+        // with `a` at the bottom and the other two still beside each other.
+        let mut t = rooted(split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b"), Tile::leaf("c")],
+        ));
+        t.normalize();
+        let a = match workspace_of(&t) {
+            Tile::Split { children, .. } => children[0].id(),
+            _ => unreachable!(),
+        };
+        t.focus_leaf(a);
+
+        assert!(t.move_focused(None, Dir::Down), "it moved");
+        match workspace_of(&t) {
+            Tile::Split {
+                layout: SplitLayout::Rows,
+                children,
+                ..
+            } => {
+                assert_eq!(children.len(), 2, "the rest stayed together: {children:?}");
+                assert_eq!(children[1].id(), a, "and `a` is at the bottom");
+                // `b` and `c` are still side by side — only the moved pane came
+                // out, the layout it left is intact.
+                match &children[0] {
+                    Tile::Split {
+                        layout: SplitLayout::Cols,
+                        children,
+                        ..
+                    } => assert_eq!(children.len(), 2),
+                    other => panic!("the others kept their columns: {other:?}"),
+                }
+            }
+            other => panic!("the workspace turned vertical: {other:?}"),
+        }
+        assert_eq!(t.focused_leaf().map(Tile::id), Some(a), "focus followed");
+    }
+
+    /// A move finds the level where the direction MEANS something, walking
+    /// past the containers where it does not.
+    ///
+    /// Here the workspace holds a single child, so it has no sibling to offer;
+    /// the Rows inside it is where `down` has a neighbour. (This passes with or
+    /// without the explicit single-child guard in `move_focused` — the guard is
+    /// documented there as defensive for exactly that reason.)
+    #[test]
+    fn a_single_child_ancestor_is_not_where_a_move_stops() {
+        // ws[ Cols[ Rows[a, b] ] ] — the workspace holds ONE child. `a` moves
+        // down: the Rows is the level where down means something.
+        let inner = split(SplitLayout::Rows, vec![Tile::leaf("a"), Tile::leaf("b")]);
+        let mut t = rooted(split(SplitLayout::Cols, vec![inner]));
+        t.normalize();
+        // The workspace is a Cols holding exactly ONE child, the Rows.
+        let rows_of = |t: &Tile| match workspace_of(t) {
+            Tile::Split {
+                layout: SplitLayout::Cols,
+                children,
+                ..
+            } => {
+                assert_eq!(children.len(), 1, "the workspace has one child");
+                match &children[0] {
+                    Tile::Split {
+                        layout: SplitLayout::Rows,
+                        children,
+                        ..
+                    } => children.iter().map(Tile::id).collect::<Vec<u64>>(),
+                    other => panic!("a Rows inside it: {other:?}"),
+                }
+            }
+            other => panic!("a Cols workspace: {other:?}"),
+        };
+        let ids = rows_of(&t);
+        let (a, b) = (ids[0], ids[1]);
+        t.focus_leaf(a);
+
+        assert!(t.move_focused(None, Dir::Down), "it moved");
+        // Swapped WITHIN the rows — the Cols above has no sibling to offer, so
+        // it is walked past rather than promoted out of or re-oriented.
+        assert_eq!(rows_of(&t), vec![b, a], "swapped with its sibling");
+    }
+
+    /// With ONE pane there is nothing to keep together, so the wrapper collapses
+    /// and the container is simply re-oriented.
+    #[test]
+    fn reorienting_a_single_pane_does_not_leave_a_wrapper() {
+        let mut t = rooted(split(SplitLayout::Cols, vec![Tile::leaf("a")]));
+        t.normalize();
+        assert!(t.move_focused(None, Dir::Up), "it moved");
+        match workspace_of(&t) {
+            Tile::Split {
+                layout: SplitLayout::Rows,
+                children,
+                ..
+            } => {
+                assert_eq!(children.len(), 1, "no empty wrapper left: {children:?}");
+                assert!(children[0].is_leaf());
+            }
+            other => panic!("re-oriented, not wrapped: {other:?}"),
+        }
+    }
+
+    /// The WORKSPACE STRIP is never re-oriented. It is pinned, and turning it
+    /// into a column split would rearrange every workspace rather than the pane
+    /// the operator was moving.
+    #[test]
+    fn reorienting_stops_below_the_workspace_strip() {
+        let mut t = rooted(split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b")],
+        ));
+        t.normalize();
+        let strip = match &t {
+            Tile::Split { layout, .. } => *layout,
+            _ => unreachable!(),
+        };
+        assert!(t.move_focused(None, Dir::Down), "the workspace re-oriented");
+        assert!(
+            matches!(&t, Tile::Split { layout, .. } if *layout == strip),
+            "and the strip did not"
+        );
+        assert!(t.is_fixed(), "still pinned");
     }
 
     // --- randomized property test -------------------------------------------
