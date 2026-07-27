@@ -297,6 +297,94 @@ pub struct DrawerLayout {
 /// Gutter between drawer columns.
 const GUTTER: usize = 3;
 
+/// The bottom drawer as a **surface**, not as one feature's overlay.
+///
+/// The drawer is the console's shared bottom edge: a panel that grows upward
+/// off the status bar, capped at a share of the screen, never covering the bar
+/// or the danger banner above it. Which-key was the first thing to use it and
+/// for a while the only thing, which is how its geometry ended up written into
+/// its renderer.
+///
+/// It is a surface because more than one thing wants it. A widget — and in this
+/// console a widget IS the plugin, a Rust type implementing
+/// [`Widget`](crate::console::widget::Widget) — can raise
+/// [`Request::Drawer`](crate::console::widget::Request::Drawer) and get the same
+/// panel, the same cap and the same anchoring as the built-in overlay, rather
+/// than inventing a rectangle at the bottom of the screen and getting the edge
+/// cases wrong. There is nothing to register and no second layout path: a
+/// plugin hands over a title and some lines.
+pub struct Panel {
+    /// Shown on the drawer's top edge, so the operator knows what is talking.
+    pub title: String,
+    /// The body, one string per row. Plain text: a plugin describes WHAT to
+    /// show and the console decides how it looks, which is what keeps a
+    /// plugin's panel from drifting out of the theme.
+    pub lines: Vec<String>,
+}
+
+/// How tall a drawer may be: a share of the space above the bar, at least one
+/// row so it can never be open-but-invisible.
+///
+/// ONE definition, used by every caller. The cap was computed at the two call
+/// sites that wanted it, which is how the same drawer came to be a quarter of
+/// the screen in one place and three quarters in another.
+pub fn drawer_cap(available: u16, pct: u16) -> usize {
+    (available as u32 * pct as u32 / 100).max(1) as usize
+}
+
+/// Where a drawer of `want` rows sits: against the top of `bar`, growing up,
+/// clipped to what is above it.
+pub fn drawer_rect(body: Rect, bar_y: u16, want: u16) -> Rect {
+    let height = want.min(body.height);
+    Rect::new(body.x, bar_y.saturating_sub(height), body.width, height)
+}
+
+/// How tall a [`Panel`] wants to be: its lines, its title row and its edges,
+/// within `cap`.
+pub fn panel_height(panel: &Panel, cap: usize) -> u16 {
+    if panel.lines.is_empty() {
+        return 0;
+    }
+    (panel.lines.len() + 2).min(cap.max(3)) as u16
+}
+
+/// Draw a plugin's [`Panel`] into the drawer: a framed, lifted box with the
+/// plugin's title on its edge and its lines inside, scrolled to the top and
+/// clipped to the room available.
+pub fn render_panel(f: &mut Frame, area: Rect, theme: &Theme, panel: &Panel) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    f.render_widget(Clear, area);
+    let block = ratatui::widgets::Block::default()
+        .title(format!(" {} ", panel.title))
+        .title_style(theme.focus())
+        .borders(ratatui::widgets::Borders::ALL)
+        .border_type(theme.border_type)
+        .border_style(theme.border(true))
+        .style(Style::default().bg(theme.panel));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+    // Clipped to COLUMNS, so a wide character in a plugin's line cannot push
+    // the panel's own edge off the screen.
+    let text_w = inner.width as usize;
+    let lines: Vec<Line<'static>> = panel
+        .lines
+        .iter()
+        .take(inner.height as usize)
+        .map(|l| {
+            Line::from(Span::styled(
+                super::text::truncate(l, text_w),
+                Style::default().fg(theme.text).bg(theme.panel),
+            ))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 /// Decide the drawer's shape for `n` entries in `width` columns, growing to at
 /// most `max_rows` before it widens into more columns instead.
 pub fn drawer_layout(entries: &[WhichKey], width: u16, max_rows: usize) -> DrawerLayout {

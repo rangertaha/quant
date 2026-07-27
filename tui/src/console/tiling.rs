@@ -648,7 +648,6 @@ pub struct App {
     /// Zero disables the animation — a setting, not a hard-coded taste.
     slide_ms: u128,
     /// How much of the space above the input bar the key overlay may occupy.
-    keys_height_pct: u16,
     /// Per-leaf widget instances (cursor state survives refresh).
     store: super::widget::Store,
     /// The (kind, config) each live instance in `store` was built from — what
@@ -689,6 +688,13 @@ pub struct App {
     /// modal because the modal is redrawn from scratch every frame — state kept
     /// there would shut the moment it opened.
     config_picker: super::config_modal::Picker,
+    /// A widget's own content in the bottom drawer, if one has claimed it.
+    ///
+    /// Held by the app rather than by the widget because the drawer is ONE
+    /// surface: two widgets each drawing their own panel at the bottom of the
+    /// screen would draw over each other, and the last one rendered would win
+    /// silently. The most recent claim owns it.
+    panel: Option<super::chrome::Panel>,
     /// Whether the which-key drawer is held open. It also opens by itself
     /// whenever a key sequence is mid-build, so this flag is only about the
     /// spacebar having asked for it with no prefix typed yet.
@@ -830,7 +836,6 @@ impl App {
             keys_since: None,
             find: None,
             slide_ms: super::ui::SLIDE_MS,
-            keys_height_pct: 75,
             store: super::widget::Store::new(),
             built: std::collections::HashMap::new(),
             effects: Vec::new(),
@@ -841,6 +846,7 @@ impl App {
             sources: super::sources::builtin(),
             editor_request: false,
             config_picker: super::config_modal::Picker::default(),
+            panel: None,
             drawer: false,
             rename: None,
             config_scroll: 0,
@@ -2898,6 +2904,16 @@ impl App {
     fn dispatch_request(&mut self, req: super::widget::Request) {
         use super::widget::Request;
         match req {
+            // A widget claiming the shared bottom drawer. Empty lines take it
+            // back down, so a plugin needs one request rather than two.
+            Request::Drawer { title, lines } => {
+                self.panel = if lines.is_empty() {
+                    None
+                } else {
+                    Some(super::chrome::Panel { title, lines })
+                };
+                self.dirty = true;
+            }
             Request::New { type_name } => {
                 self.form = Some(Form::build(
                     &self.snapshot,
@@ -3303,16 +3319,17 @@ impl App {
         // It is up when the spacebar asked for it, and also whenever a key
         // sequence is mid-build — a prefix you have started IS a question about
         // what comes next, and the drawer is the answer.
+        // ONE cap and ONE anchor for everything that uses the bottom edge, so a
+        // plugin's panel is the same size and in the same place as the built-in
+        // overlay. Both were computed at their own call sites before, which is
+        // how the same drawer came to be a quarter of the screen in one place
+        // and three quarters in another.
+        let cap = super::chrome::drawer_cap(body.height, self.theme.drawer_pct);
         if self.drawer || self.pending.is_active() {
             let entries = self.keymap.which_key_entries(&self.mode, &self.pending);
-            // The cap is a share of the SCREEN, resolved here because this is
-            // the only place that knows how tall the screen is. `chrome` still
-            // decides the shape; it is told the ceiling rather than guessing.
-            let cap = (body.height as u32 * self.theme.drawer_pct as u32 / 100).max(1) as usize;
             let want = super::chrome::drawer_height(&entries, body.width, cap);
-            let height = want.min(body.height);
-            if height > 0 {
-                let area = Rect::new(body.x, bar.y - height, body.width, height);
+            let area = super::chrome::drawer_rect(body, bar.y, want);
+            if area.height > 0 {
                 let prefix = self
                     .pending
                     .chords
@@ -3322,6 +3339,13 @@ impl App {
                     .join(" ");
                 super::chrome::render_drawer(f, area, &self.theme, &entries, &prefix, cap);
             }
+        } else if let Some(panel) = &self.panel {
+            // A widget's own panel — the same surface, yielded to which-key
+            // while that is up, because which-key is an answer to a key the
+            // operator is holding down RIGHT NOW and cannot wait.
+            let want = super::chrome::panel_height(panel, cap);
+            let area = super::chrome::drawer_rect(body, bar.y, want);
+            super::chrome::render_panel(f, area, &self.theme, panel);
         }
 
         // --- the status bar: always drawn ------------------------------------
@@ -4029,7 +4053,6 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     {
         let s = super::settings::load(&crate::client::paths::config_dir());
         app.slide_ms = s.slide_ms;
-        app.keys_height_pct = s.keys_height_pct;
         // The palette and container border style are the operator's too.
         app.theme = super::theme::load(&crate::client::paths::config_dir());
         // The data sources a grid can read from — built-ins unless configured.
@@ -4265,7 +4288,9 @@ fn run_effect(
         Request::New { .. }
         | Request::Edit { .. }
         | Request::Submit { .. }
-        | Request::SetConfig { .. } => {}
+        | Request::SetConfig { .. }
+        // Claiming the drawer is a draw-time change, not I/O.
+        | Request::Drawer { .. } => {}
         // A fired alert routes to BOTH the console log (Notices widget) and the
         // server notifier.
         Request::Alert {
@@ -6246,6 +6271,92 @@ mod tests {
         assert!(app.find.is_none());
         let after = app.tree.focused_leaf().map(Tile::id);
         assert_ne!(after, before, "focus moved to the newly placed widget");
+    }
+
+    /// The bottom drawer is a SURFACE, not one feature\'s overlay: a widget —
+    /// which is what a plugin is in this console — can claim it with its own
+    /// title and lines, and gets the console\'s geometry for free.
+    #[test]
+    fn a_widget_can_claim_the_bottom_drawer() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 30);
+
+        app.dispatch_request(super::super::widget::Request::Drawer {
+            title: "depth".into(),
+            lines: vec!["bid 64210.50 x 2.4".into(), "ask 64211.00 x 1.1".into()],
+        });
+        let shown = frame(&mut app, 100, 30);
+        assert!(shown.contains("depth"), "the plugin\'s title: {shown}");
+        assert!(shown.contains("bid 64210.50"), "its lines: {shown}");
+
+        // It sits on the bottom edge, above the status bar — not over it.
+        let rows: Vec<&str> = shown.lines().collect();
+        let at = rows
+            .iter()
+            .position(|l| l.contains("bid 64210.50"))
+            .expect("drawn");
+        assert!(at > rows.len() / 2, "on the bottom edge: row {at}");
+        assert!(at < rows.len() - 1, "never over the status bar: row {at}");
+
+        // Empty lines take it back down, so a plugin needs one request, not two.
+        app.dispatch_request(super::super::widget::Request::Drawer {
+            title: "depth".into(),
+            lines: Vec::new(),
+        });
+        let gone = frame(&mut app, 100, 30);
+        assert!(!gone.contains("bid 64210.50"), "closed: {gone}");
+    }
+
+    /// Which-key outranks a plugin\'s panel while it is up: it answers a key
+    /// the operator is holding down right now and cannot wait its turn.
+    #[test]
+    fn which_key_takes_the_drawer_back_while_it_is_up() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.dispatch_request(super::super::widget::Request::Drawer {
+            title: "depth".into(),
+            lines: vec!["bid 64210.50 x 2.4".into()],
+        });
+        assert!(frame(&mut app, 100, 30).contains("bid 64210.50"));
+
+        app.handle_key(key(KeyCode::Char(' '), false)); // open which-key
+        assert!(app.drawer);
+        let shown = frame(&mut app, 100, 30);
+        assert!(
+            !shown.contains("bid 64210.50"),
+            "the panel stood aside: {shown}"
+        );
+        // And it comes back when which-key goes away — the claim is not lost.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(!app.drawer);
+        assert!(frame(&mut app, 100, 30).contains("bid 64210.50"));
+    }
+
+    /// One cap for the bottom edge, at a quarter of the screen. It was computed
+    /// at each call site, which is how the same drawer came to be a quarter in
+    /// one place and three quarters in another.
+    #[test]
+    fn the_drawer_is_capped_at_a_quarter_of_the_screen() {
+        assert_eq!(super::super::theme::Theme::dark().drawer_pct, 25);
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // Far more lines than a quarter of the screen can hold.
+        app.dispatch_request(super::super::widget::Request::Drawer {
+            title: "flood".into(),
+            lines: (0..100).map(|i| format!("line {i}")).collect(),
+        });
+        let h = 40u16;
+        let shown = frame(&mut app, 100, h);
+        let drawn = shown
+            .lines()
+            .filter(|l| l.contains("line "))
+            .count();
+        let quarter = (h as usize) / 4;
+        assert!(
+            drawn > 0 && drawn <= quarter,
+            "{drawn} rows drawn, a quarter of {h} is {quarter}"
+        );
     }
 
     /// `Ctrl-R` opens the finder — the reverse-search reflex, on its own key

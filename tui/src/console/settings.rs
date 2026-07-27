@@ -21,10 +21,19 @@ pub struct Settings {
     /// the animation — for a test, a screen reader, a slow terminal, or simply
     /// an operator who does not want motion.
     pub slide_ms: u128,
-    /// How much of the space ABOVE the input bar a sliding panel may occupy, as
-    /// a percentage. The panel's bottom edge sits at the top of the bar and it
-    /// grows upward from there, so the bar — and the danger banner above it —
-    /// stay visible whatever this is set to.
+    /// DEPRECATED, and accepted only so an existing file still parses.
+    ///
+    /// It capped the find palette, which was a sliding panel and is now a
+    /// centred float — so this stopped meaning anything. The one remaining
+    /// share-of-the-screen knob is `theme.drawer_pct`, which caps the bottom
+    /// drawer at a quarter.
+    ///
+    /// Kept rather than deleted because the struct is `deny_unknown_fields` and
+    /// `default_file` wrote this key on first run: removing it would make every
+    /// existing settings.json fail to parse, taking `slide_ms` down with it. It
+    /// is reported on load, so an operator is told it does nothing instead of
+    /// wondering why — a setting that silently no-ops is the failure this note
+    /// exists to avoid.
     pub keys_height_pct: u16,
 }
 
@@ -42,10 +51,9 @@ impl Default for Settings {
 /// has to keep agreeing with.
 pub fn default_file() -> String {
     let d = Settings::default();
-    format!(
-        "{{\n  \"slide_ms\": {},\n  \"keys_height_pct\": {}\n}}\n",
-        d.slide_ms, d.keys_height_pct
-    )
+    // The deprecated key is NOT written into a fresh file — it is accepted for
+    // the files that already have it, not offered to new ones.
+    format!("{{\n  \"slide_ms\": {}\n}}\n", d.slide_ms)
 }
 
 /// The settings file's path under a config directory.
@@ -64,7 +72,17 @@ pub fn load(config_dir: &Path) -> Settings {
         return Settings::default();
     };
     match serde_json::from_str::<Settings>(&text) {
-        Ok(s) => s,
+        Ok(s) => {
+            if text.contains("keys_height_pct") {
+                eprintln!(
+                    "⚠ {}: keys_height_pct no longer does anything — the find \
+                     palette is a centred float now. The bottom drawer's share \
+                     of the screen is theme.drawer_pct.",
+                    p.display()
+                );
+            }
+            s
+        }
         Err(e) => {
             eprintln!("⚠ {}: {e} — console defaults used", p.display());
             Settings::default()

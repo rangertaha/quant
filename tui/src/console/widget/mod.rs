@@ -257,6 +257,21 @@ pub enum Request {
     /// Edit-mode config change: merge `config`'s keys into the focused leaf's
     /// widget config (so it persists to the layout file).
     SetConfig { config: Value },
+    /// Put this widget's own content in the console's bottom drawer.
+    ///
+    /// The drawer is a shared SURFACE, not one feature's overlay — see
+    /// [`Panel`](crate::console::chrome::Panel). A widget is what a plugin is
+    /// in this console (a Rust type implementing [`Widget`]), so this is how a
+    /// plugin gets a panel of its own with the console's geometry: the same
+    /// cap, the same anchoring above the status bar, the same theme. It says
+    /// what to show; the console says how it looks.
+    ///
+    /// Empty `lines` closes it, so a widget that has nothing to say need not
+    /// know a second request to take it back down.
+    Drawer {
+        title: String,
+        lines: Vec<String>,
+    },
     /// An alert rule matched a row — the app logs it locally (the Notices
     /// widget) and forwards it to the server notifier.
     Alert {
