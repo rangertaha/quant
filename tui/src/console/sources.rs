@@ -68,9 +68,22 @@ impl Source {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .unwrap_or(&self.query);
+        // A blank override is not an override, exactly as for `query` above.
+        // `or` alone kept a `Some("")`, which `interval_of` then read as "not
+        // set" and answered with the GLOBAL default — so a source configured
+        // `"refresh": "30s"` would have polled every second, thirty times the
+        // rate the operator asked for, had any caller passed an empty string.
+        // Today none does (the fetch layer filters blanks before it gets here),
+        // which is exactly why this is worth closing now rather than after the
+        // caller that does turns up.
+        //
         // One parser, shared with the widget's ⟳ field — a second spelling of
         // "5m" here would eventually disagree with the one on screen.
-        let spelled = interval_of(refresh.or(Some(self.refresh.as_str())));
+        let refresh = refresh
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or(&self.refresh);
+        let spelled = interval_of(Some(refresh));
         let secs = interval_secs(spelled).unwrap_or(1).max(1);
         source::Config {
             name: self.name.clone(),
@@ -259,8 +272,17 @@ mod tests {
             "the DSN is not overridable"
         );
         // A blank override is not an override — an empty SOURCE tab must not
-        // wipe the query the file configured.
+        // wipe the query the file configured. The same holds for the cadence:
+        // `or` alone kept the empty string, which read as "not set" and fell to
+        // the GLOBAL default, so a source configured 30s would have polled
+        // thirty times as often.
         assert_eq!(src.config(Some("   "), None).query, "SELECT 1");
+        assert_eq!(
+            src.config(None, Some("")).every,
+            Duration::from_secs(30),
+            "a blank cadence keeps the file's, not the global default"
+        );
+        assert_eq!(src.config(None, Some("  ")).every, Duration::from_secs(30));
     }
 
     /// An interval the parser cannot read must not become zero: a source

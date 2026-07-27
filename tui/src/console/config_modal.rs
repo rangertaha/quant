@@ -304,14 +304,23 @@ pub fn step_interval(current: &str, delta: i32) -> &'static str {
 ///
 /// Unparseable → `None`, so a caller decides what to do about it rather than
 /// silently getting a poll rate nobody asked for.
+///
+/// The multiply is CHECKED. `refresh` is a string out of the layout file and
+/// out of `sources.json`, both of which an operator edits by hand, and a run of
+/// digits that parses as a `u64` can still overflow when it is scaled to
+/// seconds. `1000000000000000000m` did: a panic in a debug build — inside the
+/// poll path, which leaves the terminal in raw mode — and in release it wrapped
+/// silently to some 147 billion years, so the source simply never polled again
+/// and said nothing about why. An absurd value now behaves like any other
+/// unreadable one and falls back to the default.
 pub fn interval_secs(s: &str) -> Option<u64> {
     let s = s.trim();
     let (digits, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
     let n: u64 = digits.parse().ok()?;
     match unit {
         "s" => Some(n),
-        "m" => Some(n * 60),
-        "h" => Some(n * 3600),
+        "m" => n.checked_mul(60),
+        "h" => n.checked_mul(3600),
         _ => None,
     }
 }
@@ -1639,6 +1648,22 @@ mod tests {
             None,
             "a number with no unit is not one"
         );
+        // A run of digits that parses as a u64 can still overflow when it is
+        // scaled to seconds. `refresh` comes out of hand-edited files, so this
+        // is reachable: it panicked in a debug build — inside the poll path,
+        // which leaves the terminal in raw mode — and in release wrapped to
+        // ~147 billion years, so the source silently never polled again.
+        for absurd in [
+            "1000000000000000000m",
+            "1000000000000000000h",
+            "18446744073709551615m",
+            "18446744073709551615h",
+        ] {
+            assert_eq!(interval_secs(absurd), None, "{absurd} overflows to None");
+        }
+        // The largest value that does NOT overflow still parses, so the guard
+        // refuses only what it must.
+        assert_eq!(interval_secs("1000000h"), Some(3_600_000_000));
     }
 
     /// An empty source field says what to DO with it, not what it is.
