@@ -16,12 +16,17 @@
 //! 4. A **single object** is a one-row table.
 //! 5. An **array of scalars** is a one-column table.
 //!
-//! Columns are the union of every record's keys, in the order they are first
-//! seen while walking the records. Within one record that is key order, because
-//! `serde_json` parses an object into a `BTreeMap` and the payload's own field
-//! order is gone before this code runs; across records it means a field that
-//! only later rows carry is appended rather than resorted, so the columns an
-//! operator is reading do not jump sideways when a new key appears.
+//! Columns are the union of every record's keys: **sorted within a record**,
+//! then **appended across records**, so a field only later rows carry does not
+//! resort the header an operator is already reading.
+//!
+//! The sort is EXPLICIT, and that matters. `serde_json`'s `Map` is a `BTreeMap`
+//! by default but an `IndexMap` under the `preserve_order` feature — and features
+//! unify across a workspace, so another crate turning it on would silently
+//! change this console's column order. Relying on the map's own iteration order
+//! made `cargo test -p quant-tui` and `cargo test --workspace` disagree. Column
+//! order is presentation this module owns; it must not be a function of who else
+//! is in the build graph.
 
 use serde_json::{Map, Value};
 
@@ -62,10 +67,15 @@ fn records(v: &Value) -> Vec<Value> {
     match v {
         Value::Array(items) => items.clone(),
         Value::Object(map) => {
-            // The envelope case: one field holding the array. `map` is a
-            // `BTreeMap`, so "the first" is the first by key — a stable choice
-            // rather than one that depends on serialization order.
-            match map.values().find(|v| matches!(v, Value::Array(_))) {
+            // The envelope case: one field holding the array. Chosen by the
+            // LOWEST KEY, computed here rather than taken from the map's
+            // iteration order — see the module note on `preserve_order`.
+            let chosen = map
+                .iter()
+                .filter(|(_, v)| matches!(v, Value::Array(_)))
+                .min_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, v)| v);
+            match chosen {
                 Some(Value::Array(items)) => items.clone(),
                 // No array field: the object itself is one record.
                 _ => vec![v.clone()],
@@ -85,11 +95,12 @@ fn columns(records: &[Value]) -> Vec<Column> {
     for r in records {
         match r {
             Value::Object(map) => {
-                for k in map.keys() {
-                    if !keys.iter().any(|x| x == k) {
-                        keys.push(k.clone());
-                    }
-                }
+                // Sorted per record, appended across records. Both halves are
+                // explicit so the header is identical in every build.
+                let mut fresh: Vec<&String> =
+                    map.keys().filter(|k| !keys.iter().any(|x| x == *k)).collect();
+                fresh.sort();
+                keys.extend(fresh.into_iter().cloned());
             }
             _ => scalar = true,
         }
@@ -228,10 +239,9 @@ mod tests {
         assert_eq!(rows[0].key, "band1");
     }
 
-    /// Within a record the order is key order — `serde_json` has already
-    /// discarded the payload's field order by the time this runs. Asserted so
-    /// the header is known to be *stable*, which is what a reader actually
-    /// depends on.
+    /// Within a record the order is key order, sorted explicitly. Asserted so
+    /// the header is known to be *stable* — including across builds, which it
+    /// was not while this leaned on `serde_json`'s map ordering.
     #[test]
     fn column_order_within_a_record_is_key_order() {
         let Table { columns: cols, .. } = table(&json!([{"ts": 1, "symbol": "X", "id": "a"}]));
@@ -338,8 +348,10 @@ mod tests {
 
     #[test]
     fn the_first_array_field_by_key_order_is_chosen_deterministically() {
-        // Two array fields: the choice must not depend on which one serde
-        // happened to yield first.
+        // Two array fields. The choice must not depend on which one serde
+        // yielded first — which, under `preserve_order`, is insertion order.
+        // `zeta` is written FIRST here precisely so a map-order implementation
+        // fails this test.
         let v = json!({"zeta": [{"a": 1}], "alpha": [{"b": 2}]});
         let Table { columns: cols, .. } = table(&v);
         assert_eq!(titles(&cols), ["b"], "`alpha` wins by key order, every time");
