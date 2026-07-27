@@ -16,8 +16,14 @@ use std::path::Path;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{BorderType, Borders};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
+/// `Copy` because the render walk now carries a theme rather than borrowing
+/// one: a container may override tokens for its subtree, so the theme in hand
+/// changes as the walk descends. Every field is already `Copy` and the whole
+/// struct is a few dozen bytes, so passing it by value costs less than the
+/// lifetime plumbing an override would otherwise need.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
     /// The page ground — deep navy, painted under every frame.
     pub bg: Color,
@@ -142,15 +148,21 @@ impl Theme {
 
 // --- the operator's theme file ----------------------------------------------
 
-/// `console/theme.toml`, every field optional.
+/// A PARTIAL theme: every field optional, absent meaning "inherit".
 ///
 /// Same contract as `settings.toml`: read if present, defaults for anything
 /// absent, and a malformed file warns rather than refusing to start. Absent
-/// fields are not "unset" — they are the built-in value, so an operator can
+/// fields are not "unset" — they are the inherited value, so an operator can
 /// re-tint one token without restating the palette.
-#[derive(Debug, Default, Deserialize)]
+///
+/// The same type serves `theme.toml` and a CONTAINER's override, because they
+/// are the same operation: some tokens named, the rest inherited. Two types
+/// would have meant two merge functions, and two merge functions drift — the
+/// file would grow a key the container could not set, or the two would
+/// disagree about what a bad colour does.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct ThemeFile {
+pub struct Overlay {
     bg: Option<String>,
     panel: Option<String>,
     text: Option<String>,
@@ -196,6 +208,11 @@ pub fn default_file() -> String {
     // The keys are documented here and left commented out.
     "# Console palette and frame. Every key is optional; anything absent uses the
 # built-in value, so uncomment only what you want to change.
+#
+# These are the DEFAULTS for the whole console. Any container can override the
+# same keys for itself and everything inside it — `:theme accent #ff00ff` sets
+# one on the container the focused pane is in, `:theme clear` removes it. The
+# override lives in the layout file, so it stays with the container it tints.
 
 # How a pane's frame is drawn: plain | rounded | thick | double | none.
 border_type = \"plain\"
@@ -229,8 +246,14 @@ pub fn load(config_dir: &Path) -> Theme {
     let Some((p, text)) = super::config::read(config_dir, "theme") else {
         return Theme::dark();
     };
-    match text.parse::<ThemeFile>() {
-        Ok(file) => file.apply(Theme::dark()),
+    match text.parse::<Overlay>() {
+        Ok(file) => {
+            let (theme, problems) = file.apply_reporting(Theme::dark());
+            for problem in problems {
+                eprintln!("⚠ {}: {problem}", p.display());
+            }
+            theme
+        }
         Err(e) => {
             eprintln!("⚠ {}: {e} — console theme defaults used", p.display());
             Theme::dark()
@@ -238,27 +261,48 @@ pub fn load(config_dir: &Path) -> Theme {
     }
 }
 
-impl ThemeFile {
-    /// Overlay this file onto `base`. A colour that will not parse is reported
-    /// and skipped: one typo should cost that one token, not the palette.
-    fn apply(self, mut base: Theme) -> Theme {
-        let set = |slot: &mut Color, spec: Option<String>, name: &str| {
+impl Overlay {
+    /// True when this overlay names nothing — worth skipping, and worth not
+    /// writing to the layout file.
+    pub fn is_empty(&self) -> bool {
+        *self == Overlay::default()
+    }
+
+    /// Overlay this onto `base`, discarding complaints. Used on the render
+    /// walk, where a per-frame message would be a per-frame message.
+    pub fn apply(self, base: Theme) -> Theme {
+        self.apply_reporting(base).0
+    }
+
+    /// Overlay this onto `base`, RETURNING what it could not use rather than
+    /// printing it. A value that will not parse is skipped: one typo should
+    /// cost that one token, not the palette.
+    ///
+    /// Returning the complaints instead of printing them is what lets a
+    /// container carry an overlay at all — this runs on every frame there, and
+    /// `eprintln!` on a render walk writes over the console it is drawing.
+    pub fn apply_reporting(self, mut base: Theme) -> (Theme, Vec<String>) {
+        let mut problems: Vec<String> = Vec::new();
+        let set = |slot: &mut Color,
+                   spec: Option<String>,
+                   name: &str,
+                   problems: &mut Vec<String>| {
             if let Some(s) = spec {
                 match parse_color(&s) {
                     Some(c) => *slot = c,
-                    None => eprintln!("⚠ theme.{name}: {s:?} is not a color — ignored"),
+                    None => problems.push(format!("{name}: {s:?} is not a color — ignored")),
                 }
             }
         };
-        set(&mut base.bg, self.bg, "bg");
-        set(&mut base.panel, self.panel, "panel");
-        set(&mut base.text, self.text, "text");
-        set(&mut base.muted, self.muted, "muted");
-        set(&mut base.accent, self.accent, "accent");
-        set(&mut base.ok, self.ok, "ok");
-        set(&mut base.warn, self.warn, "warn");
-        set(&mut base.danger, self.danger, "danger");
-        set(&mut base.border, self.border, "border");
+        set(&mut base.bg, self.bg, "bg", &mut problems);
+        set(&mut base.panel, self.panel, "panel", &mut problems);
+        set(&mut base.text, self.text, "text", &mut problems);
+        set(&mut base.muted, self.muted, "muted", &mut problems);
+        set(&mut base.accent, self.accent, "accent", &mut problems);
+        set(&mut base.ok, self.ok, "ok", &mut problems);
+        set(&mut base.warn, self.warn, "warn", &mut problems);
+        set(&mut base.danger, self.danger, "danger", &mut problems);
+        set(&mut base.border, self.border, "border", &mut problems);
 
         if let Some(t) = self.border_type {
             match t.to_ascii_lowercase().as_str() {
@@ -269,19 +313,19 @@ impl ThemeFile {
                 // A frame type of "none" means the same thing as no edges; both
                 // spellings are offered because both are the obvious guess.
                 "none" => base.borders = Borders::NONE,
-                other => eprintln!(
-                    "⚠ theme.border_type: {other:?} is not one of \
+                other => problems.push(format!(
+                    "border_type: {other:?} is not one of \
                      plain/rounded/thick/double/none — ignored"
-                ),
+                )),
             }
         }
         if let Some(b) = self.borders {
             match parse_borders(&b) {
                 Some(edges) => base.borders = edges,
-                None => eprintln!(
-                    "⚠ theme.borders: {b:?} is not all/none or a list of \
+                None => problems.push(format!(
+                    "borders: {b:?} is not all/none or a list of \
                      top/bottom/left/right — ignored"
-                ),
+                )),
             }
         }
         if let Some(only) = self.border_focus_only {
@@ -291,15 +335,15 @@ impl ThemeFile {
             // Zero would make the drawer un-openable with no clue why; past 100
             // is not a proportion of anything.
             if n == 0 || n > 100 {
-                eprintln!(
-                    "⚠ theme.drawer_pct: {n} is not a usable percentage of the \
+                problems.push(format!(
+                    "drawer_pct: {n} is not a usable percentage of the \
                      screen (1-100) — ignored"
-                );
+                ));
             } else {
                 base.drawer_pct = n;
             }
         }
-        base
+        (base, problems)
     }
 }
 

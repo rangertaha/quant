@@ -184,6 +184,23 @@ impl WidgetSpec {
     }
 }
 
+/// A container's persisted parts, as one value.
+///
+/// `split_full` took them positionally until the list reached eight — four of
+/// them optional-or-scalar and adjacent, which is one transposition away from a
+/// layout that loads wrong and says nothing. Named fields at the call site cost
+/// a struct and remove the whole failure mode.
+pub(crate) struct SplitParts {
+    pub layout: SplitLayout,
+    pub name: Option<String>,
+    pub hide_unless_permission: Option<String>,
+    pub fixed: bool,
+    pub config: BTreeMap<String, Value>,
+    pub children: Vec<Tile>,
+    pub weights: Vec<u16>,
+    pub focused: usize,
+}
+
 /// The tree. `Split` is an i3 container; `Leaf` holds one widget. Both may be
 /// named (tabs are named children of the root `Tabbed` split).
 #[derive(Debug, Clone)]
@@ -206,6 +223,15 @@ pub enum Tile {
         /// theirs to keep changing, and having to unlock every new split would
         /// make the flag a tax rather than a guarantee.
         fixed: bool,
+        /// This container's own config, overriding what it inherits from its
+        /// parent and inherited in turn by everything under it.
+        ///
+        /// Same shape as a leaf's `WidgetSpec::config` on purpose — one
+        /// persisted representation and one merge rule rather than two that
+        /// drift. The key the renderer reads is `theme`, holding a partial
+        /// [`super::theme::Overlay`]: a container that names `accent` re-tints
+        /// its whole subtree and nothing outside it.
+        config: BTreeMap<String, Value>,
         children: Vec<Tile>,
         weights: Vec<u16>,
         focused: usize,
@@ -239,21 +265,24 @@ impl Tile {
     /// Reconstruct a split from persisted parts (fresh runtime id). Weights /
     /// focus are taken as-is; call `normalize` afterwards to enforce invariants
     /// on a possibly hand-edited file.
-    pub(crate) fn split_full(
-        layout: SplitLayout,
-        name: Option<String>,
-        hide_unless_permission: Option<String>,
-        fixed: bool,
-        children: Vec<Tile>,
-        weights: Vec<u16>,
-        focused: usize,
-    ) -> Tile {
+    pub(crate) fn split_full(parts: SplitParts) -> Tile {
+        let SplitParts {
+            layout,
+            name,
+            hide_unless_permission,
+            fixed,
+            config,
+            children,
+            weights,
+            focused,
+        } = parts;
         Tile::Split {
             id: fresh_id(),
             layout,
             name,
             hide_unless_permission,
             fixed,
+            config,
             children,
             weights,
             focused,
@@ -269,6 +298,7 @@ impl Tile {
             name: None,
             hide_unless_permission: None,
             fixed: false,
+            config: BTreeMap::new(),
             children,
             weights,
             focused: 0,
@@ -301,6 +331,46 @@ impl Tile {
             }
             Tile::Leaf { .. } => false,
         }
+    }
+
+    /// This container's own config overrides, if it is a container.
+    pub fn container_config(&self) -> Option<&BTreeMap<String, Value>> {
+        match self {
+            Tile::Split { config, .. } => Some(config),
+            Tile::Leaf { .. } => None,
+        }
+    }
+
+    /// Edit the focused node's CONTAINER config — its parent split's.
+    ///
+    /// Beside `set_parent_layout` and `set_parent_fixed` for the reason all
+    /// three are here: the arithmetic that finds a node's parent belongs in one
+    /// place. Returns false when there is no container to edit.
+    pub fn with_parent_config(&mut self, f: impl FnOnce(&mut BTreeMap<String, Value>)) -> bool {
+        let path = self.focus_path();
+        let target = if path.is_empty() {
+            &mut *self
+        } else {
+            self.at_path_mut(&path[..path.len() - 1])
+        };
+        match target {
+            Tile::Split { config, .. } => {
+                f(config);
+                true
+            }
+            Tile::Leaf { .. } => false,
+        }
+    }
+
+    /// The focused node's container config, for reading.
+    pub fn parent_config(&self) -> Option<&BTreeMap<String, Value>> {
+        let path = self.focus_path();
+        let target = if path.is_empty() {
+            self
+        } else {
+            self.at_path(&path[..path.len() - 1])?
+        };
+        target.container_config()
     }
 
     /// Set THIS container's layout, ignoring the fixed flag. The refusal lives
@@ -863,6 +933,32 @@ fn leaf_of(spec: WidgetSpec) -> Tile {
     }
 }
 
+/// Hand a departing container's config down to a node that was inheriting it.
+///
+/// Called wherever normalize DELETES a container — the flatten arm and the
+/// merge arm. Both used to drop everything the container carried except its
+/// name, which was fine while a container carried nothing else; now it carries
+/// an override its children were already rendering with.
+///
+/// The heir's own keys win: it was overriding its parent before, and a parent
+/// disappearing should not promote the parent's opinion over the child's.
+fn bequeath(config: &BTreeMap<String, Value>, heir: &mut Tile) {
+    if config.is_empty() {
+        return;
+    }
+    let slot = match heir {
+        Tile::Split { config, .. } => config,
+        // A leaf's config is its WIDGET's — different keyspace entirely, and
+        // merging a container's `theme` into it would hand the widget a key it
+        // has no idea what to do with. A leaf under a vanishing container just
+        // inherits from whatever the container's parent was.
+        Tile::Leaf { .. } => return,
+    };
+    for (k, v) in config {
+        slot.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+}
+
 /// Normalize a non-root subtree; `None` means "remove me" (invariant 2).
 fn normalize_child(tile: Tile) -> Option<Tile> {
     match tile {
@@ -873,6 +969,7 @@ fn normalize_child(tile: Tile) -> Option<Tile> {
             name,
             hide_unless_permission,
             fixed,
+            config,
             children,
             weights,
             focused,
@@ -884,6 +981,12 @@ fn normalize_child(tile: Tile) -> Option<Tile> {
                 1 => {
                     // invariant 1: flatten — transfer a tab name to the survivor.
                     let mut only = normed.into_iter().next().expect("len==1");
+                    // And its CONFIG, which the survivor was inheriting a
+                    // moment ago. Dropping it would make a container's theme
+                    // vanish the instant its second pane closed — an override
+                    // that survives only while you keep the layout you had is
+                    // not one you can rely on. The survivor's own keys win.
+                    bequeath(&config, &mut only);
                     if let Some(n) = name {
                         match &mut only {
                             Tile::Split {
@@ -909,6 +1012,7 @@ fn normalize_child(tile: Tile) -> Option<Tile> {
                         name,
                         hide_unless_permission,
                         fixed,
+                        config,
                         children: normed,
                         weights,
                         focused: focused.min(after - 1),
@@ -935,13 +1039,21 @@ fn normalize_children(parent: SplitLayout, children: Vec<Tile>) -> Vec<Tile> {
             name: None,
             hide_unless_permission,
             fixed,
+            config,
             children: grandkids,
             weights,
             focused,
         } = child
         {
             if layout == parent && parent.orientation() != Orientation::Stack {
-                out.extend(grandkids);
+                // Merged away — its config goes down to the children that were
+                // inheriting it, for the same reason the flatten arm passes it
+                // on: a container disappearing into its parent must not take a
+                // theme override with it.
+                out.extend(grandkids.into_iter().map(|mut g| {
+                    bequeath(&config, &mut g);
+                    g
+                }));
                 continue;
             }
             // Put it back together from the pieces the match moved out —
@@ -956,6 +1068,7 @@ fn normalize_children(parent: SplitLayout, children: Vec<Tile>) -> Vec<Tile> {
                 name: None,
                 hide_unless_permission,
                 fixed,
+                config,
                 children: grandkids,
                 weights,
                 focused,
@@ -1495,17 +1608,106 @@ mod tests {
     /// away the one it had just normalized. So every nested resize was lost on
     /// the next add/close/set-layout AND on every restart (load normalizes),
     /// and the tab an unnamed nested Tabbed split was on reset to the first.
+    /// A container that normalize DELETES hands its config to whoever inherits
+    /// its place.
+    ///
+    /// Both deletion paths: the flatten (one child left) and the merge (an
+    /// unnamed same-orientation split absorbed into its parent). Either used to
+    /// drop everything but the name, so a workspace's tint vanished the moment
+    /// its second pane closed.
+    #[test]
+    fn a_vanishing_container_hands_its_config_down() {
+        let tint = || serde_json::json!({"accent": "#ff00ff"});
+
+        // FLATTEN: an inner container with one child is replaced by that child.
+        let mut inner = Tile::split(SplitLayout::Rows, vec![Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b")],
+        )]);
+        if let Tile::Split { config, .. } = &mut inner {
+            config.insert("theme".into(), tint());
+        }
+        let mut root = Tile::split(SplitLayout::Tabbed, vec![inner, Tile::leaf("z")]);
+        root.normalize();
+        let heir = match &root {
+            Tile::Split { children, .. } => &children[0],
+            _ => panic!("a split"),
+        };
+        assert_eq!(
+            heir.container_config().and_then(|c| c.get("theme")),
+            Some(&tint()),
+            "the survivor carries what it was already rendering with"
+        );
+
+        // MERGE: an unnamed Cols split inside a Cols parent is absorbed, and
+        // its children were inheriting its tint.
+        let mut absorbed = Tile::split(SplitLayout::Cols, vec![
+            Tile::split(SplitLayout::Rows, vec![Tile::leaf("a"), Tile::leaf("b")]),
+            Tile::split(SplitLayout::Rows, vec![Tile::leaf("c"), Tile::leaf("d")]),
+        ]);
+        if let Tile::Split { config, .. } = &mut absorbed {
+            config.insert("theme".into(), tint());
+        }
+        let mut root = Tile::split(SplitLayout::Cols, vec![absorbed, Tile::leaf("z")]);
+        root.normalize();
+        let kids = match &root {
+            Tile::Split { children, .. } => children,
+            _ => panic!("a split"),
+        };
+        let carried = kids
+            .iter()
+            .filter(|k| k.container_config().and_then(|c| c.get("theme")) == Some(&tint()))
+            .count();
+        assert_eq!(carried, 2, "both orphans kept the tint they were drawn with");
+    }
+
+    /// An heir's OWN config wins over the one it inherits — it was overriding
+    /// its parent a moment ago, and the parent going away is not a promotion.
+    #[test]
+    fn an_heir_keeps_its_own_keys() {
+        let mut child = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b")],
+        );
+        if let Tile::Split { config, .. } = &mut child {
+            config.insert("theme".into(), serde_json::json!({"accent": "#00ff00"}));
+        }
+        let mut parent = Tile::split(SplitLayout::Rows, vec![child]);
+        if let Tile::Split { config, .. } = &mut parent {
+            config.insert("theme".into(), serde_json::json!({"accent": "#ff00ff"}));
+            config.insert("other".into(), serde_json::json!(1));
+        }
+        let mut root = Tile::split(SplitLayout::Tabbed, vec![parent, Tile::leaf("z")]);
+        root.normalize();
+        let heir = match &root {
+            Tile::Split { children, .. } => &children[0],
+            _ => panic!("a split"),
+        };
+        let cfg = heir.container_config().expect("a container");
+        assert_eq!(
+            cfg.get("theme"),
+            Some(&serde_json::json!({"accent": "#00ff00"})),
+            "its own key held"
+        );
+        assert_eq!(
+            cfg.get("other"),
+            Some(&serde_json::json!(1)),
+            "and a key it did not have was inherited"
+        );
+    }
+
     #[test]
     fn normalize_keeps_a_nested_split_it_does_not_merge() {
-        let inner = Tile::split_full(
-            SplitLayout::Rows,
-            None,
-            Some("admin".into()),
-            false,
-            vec![Tile::leaf("a"), Tile::leaf("b")],
-            vec![800, 200],
-            1,
-        );
+        let inner = Tile::split_full(SplitParts {
+            layout: SplitLayout::Rows,
+            name: None,
+            hide_unless_permission: Some("admin".into()),
+            fixed: false,
+            config: BTreeMap::new(),
+            children: vec![Tile::leaf("a"), Tile::leaf("b")],
+            weights: vec![800, 200],
+            focused: 1,
+        });
         let inner_leaf = match &inner {
             Tile::Split { children, .. } => children[1].id(),
             _ => unreachable!(),

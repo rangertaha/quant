@@ -2941,6 +2941,7 @@ impl App {
             },
             "search" => self.cmd_search(rest),
             "find" => self.open_find(&rest.join(" ")),
+            "theme" => self.cmd_container_theme(rest, c),
             "fixed" => self.set_container_fixed(true),
             "dynamic" => self.set_container_fixed(false),
             "events" => self.show_widget("health", "health"),
@@ -3129,6 +3130,164 @@ impl App {
             ("nothing to fix here".into(), Severity::Warn)
         };
         self.dirty = true;
+    }
+
+    /// `:theme <key> <value>` / `:theme clear` — override theme tokens for the
+    /// focused pane's CONTAINER, and so for everything inside it.
+    ///
+    /// Container-scoped for the same reason `:fixed` is: an i3 command acts on
+    /// the container you are in. Tinting one workspace, or one column of panes,
+    /// is the thing an operator actually wants — a global re-tint is what
+    /// `theme.toml` is for.
+    fn cmd_container_theme(&mut self, rest: &[&str], c: &super::command::Command) {
+        match rest {
+            ["clear"] | ["reset"] | ["none"] => {
+                let had = self
+                    .tree
+                    .parent_config()
+                    .is_some_and(|cfg| cfg.contains_key("theme"));
+                let ok = self.tree.with_parent_config(|cfg| {
+                    cfg.remove("theme");
+                });
+                self.status = match (ok, had) {
+                    (false, _) => ("no container here to theme".into(), Severity::Warn),
+                    (true, false) => ("this container had no theme override".into(), Severity::Info),
+                    (true, true) => ("theme override cleared".into(), Severity::Ok),
+                };
+            }
+            [key, value @ ..] if !value.is_empty() => {
+                let raw = value.join(" ");
+                self.set_container_theme_key(key, &raw);
+            }
+            _ => self.status = (format!("usage: {}", c.usage()), Severity::Warn),
+        }
+        // NOT saved here. `save_layout_now` reports "layout saved", which would
+        // land on top of the message this command just wrote — including the
+        // one explaining why a key was refused. A theme override is a layout
+        // change like `:fixed`, and persists the same way: on `:write` and on
+        // exit.
+        self.dirty = true;
+    }
+
+    /// Set one key of the focused container's theme override, VALIDATING it
+    /// first so a typo is answered now rather than by a subtree that quietly
+    /// keeps the colour it had.
+    fn set_container_theme_key(&mut self, key: &str, raw: &str) {
+        // The value's type is the file's: `true`/`false` and bare numbers mean
+        // what they mean in TOML, anything else is a string. Guessing here is
+        // what lets `:theme accent #56aaff` and `:theme drawer_pct 40` both be
+        // typed the obvious way.
+        let value = match raw {
+            "true" => serde_json::Value::Bool(true),
+            "false" => serde_json::Value::Bool(false),
+            _ => match raw.parse::<u64>() {
+                Ok(n) => serde_json::Value::from(n),
+                Err(_) => serde_json::Value::String(raw.to_string()),
+            },
+        };
+
+        // Merge onto what is already there, then check the WHOLE thing parses:
+        // `deny_unknown_fields` is what catches a misspelt token, and it can
+        // only speak for a complete object.
+        let mut merged: serde_json::Map<String, serde_json::Value> = self
+            .tree
+            .parent_config()
+            .and_then(|cfg| cfg.get("theme"))
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        merged.insert(key.to_string(), value);
+        let candidate = serde_json::Value::Object(merged);
+
+        let over = match serde_json::from_value::<super::theme::Overlay>(candidate.clone()) {
+            Ok(o) => o,
+            Err(_) => {
+                self.status = (
+                    format!("{key:?} is not a theme key — see console/theme.toml"),
+                    Severity::Warn,
+                );
+                return;
+            }
+        };
+        // Parsed as a key, but is the VALUE usable? `apply_reporting` is the
+        // same check the theme file gets, so `#gg0000` is refused here for the
+        // same reason and with the same words.
+        let (_, problems) = over.apply_reporting(self.theme);
+        if let Some(first) = problems.first() {
+            self.status = (first.clone(), Severity::Warn);
+            return;
+        }
+
+        let ok = self.tree.with_parent_config(|cfg| {
+            cfg.insert("theme".into(), candidate);
+        });
+        self.status = if ok {
+            (
+                format!("theme.{key} = {raw} for this container"),
+                Severity::Ok,
+            )
+        } else {
+            ("no container here to theme".into(), Severity::Warn)
+        };
+    }
+
+    /// Report container theme overrides the renderer cannot use.
+    ///
+    /// The render walk skips a bad override SILENTLY — it runs every frame, and
+    /// a complaint there would either scribble over the console or repeat
+    /// forever. So the complaint is made once, here, after the layout loads:
+    /// hand-editing `tree.json` is the way a bad override gets in, and a
+    /// subtree that quietly renders with its parent's colours is exactly the
+    /// kind of thing an operator would otherwise stare at.
+    fn check_container_themes(&mut self) {
+        fn walk(t: &Tile, out: &mut Vec<String>) {
+            if let Some(spec) = t.container_config().and_then(|c| c.get("theme")) {
+                let label = super::render::tab_name(t, 0);
+                let who = if label.is_empty() {
+                    "a container".to_string()
+                } else {
+                    format!("container {label:?}")
+                };
+                match serde_json::from_value::<super::theme::Overlay>(spec.clone()) {
+                    Ok(o) => {
+                        for p in o.apply_reporting(Theme::dark()).1 {
+                            out.push(format!("{who}: {p}"));
+                        }
+                    }
+                    Err(e) => out.push(format!("{who}: theme override unreadable — {e}")),
+                }
+            }
+            if let Tile::Split { children, .. } = t {
+                for c in children {
+                    walk(c, out);
+                }
+            }
+        }
+        let mut problems = Vec::new();
+        walk(&self.tree, &mut problems);
+        let Some(first) = problems.first() else {
+            return;
+        };
+        // Say how many, not just the first — a count is the difference between
+        // "one typo" and "this file is wrong throughout".
+        self.status = if problems.len() == 1 {
+            (first.clone(), Severity::Warn)
+        } else {
+            (
+                format!("{first} (+{} more)", problems.len() - 1),
+                Severity::Warn,
+            )
+        };
+        self.health.insert(
+            "config:theme".into(),
+            (
+                super::widget::Health::Degraded(format!(
+                    "{} container theme override(s) unusable",
+                    problems.len()
+                )),
+                Instant::now(),
+            ),
+        );
+        self.publish_health();
     }
 
     /// Go to workspace `n` (1-based), creating it if it is not there yet.
@@ -4558,7 +4717,7 @@ impl App {
 
         self.leaf_hits.clear();
         let mut cx = super::render::Ctx::new(
-            &self.theme,
+            self.theme,
             &self.snapshot,
             &mut self.store,
             &mut self.leaf_hits,
@@ -5672,6 +5831,10 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
             Severity::Info,
         );
     }
+    // After the theme is loaded — the check compares against a real base — and
+    // before the first draw, so an override the renderer is about to ignore is
+    // named rather than just not happening.
+    app.check_container_themes();
     if let Some(note) = loaded.note {
         app.status = (note, Severity::Warn);
     } else if !have_write {
@@ -10104,6 +10267,73 @@ mod tests {
         app.run_command("dynamic");
         app.handle_key(alt(KeyCode::Char('e')));
         assert_ne!(app.tree.parent_layout(), pinned, "and allowed again");
+    }
+
+    /// `:theme` writes to the CONTAINER, validates before it writes, and
+    /// clears.
+    #[test]
+    fn container_theme_is_set_validated_and_cleared() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+
+        app.run_command("theme accent #ff00ff");
+        let over = app
+            .tree
+            .parent_config()
+            .and_then(|c| c.get("theme"))
+            .cloned()
+            .expect("an override on the container");
+        assert_eq!(over["accent"], "#ff00ff", "{}", app.status.0);
+
+        // A second key MERGES rather than replacing — otherwise every token
+        // after the first would silently drop the one before it.
+        app.run_command("theme drawer_pct 40");
+        let over = app
+            .tree
+            .parent_config()
+            .and_then(|c| c.get("theme"))
+            .cloned()
+            .expect("still there");
+        assert_eq!(over["accent"], "#ff00ff", "first key kept");
+        assert_eq!(over["drawer_pct"], 40, "and typed as a number, not a string");
+
+        // A misspelt token is refused NOW, with the override left as it was.
+        app.run_command("theme acccent #00ff00");
+        assert!(
+            app.status.0.contains("not a theme key"),
+            "said so: {}",
+            app.status.0
+        );
+        let over = app
+            .tree
+            .parent_config()
+            .and_then(|c| c.get("theme"))
+            .cloned()
+            .expect("untouched");
+        assert!(over.get("acccent").is_none(), "and nothing was written");
+
+        // A real token with an unusable value is refused the same way.
+        app.run_command("theme accent notacolour");
+        assert!(
+            app.status.0.contains("not a color"),
+            "said so: {}",
+            app.status.0
+        );
+        assert_eq!(
+            app.tree.parent_config().and_then(|c| c.get("theme")).unwrap()["accent"],
+            "#ff00ff",
+            "and the good value survived"
+        );
+
+        app.run_command("theme clear");
+        assert!(
+            app.tree
+                .parent_config()
+                .is_none_or(|c| !c.contains_key("theme")),
+            "cleared: {}",
+            app.status.0
+        );
     }
 
     /// `:dynamic` cannot unpin the workspace strip itself.

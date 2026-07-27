@@ -113,7 +113,10 @@ pub(crate) struct LeafHit {
 /// The render walk's shared inputs — theme + data (read) and the widget store +
 /// click-hitbox sink (written) — bundled so the recursive fns stay small.
 pub(crate) struct Ctx<'a> {
-    theme: &'a Theme,
+    /// The theme IN FORCE here — carried by value, not borrowed, because a
+    /// container may override tokens for its subtree and the walk has to be
+    /// able to hand its children a different one. `Theme` is `Copy`.
+    theme: Theme,
     snap: &'a Snapshot,
     store: &'a mut Store,
     hits: &'a mut Vec<LeafHit>,
@@ -131,7 +134,7 @@ pub(crate) struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     pub(crate) fn new(
-        theme: &'a Theme,
+        theme: Theme,
         snap: &'a Snapshot,
         store: &'a mut Store,
         hits: &'a mut Vec<LeafHit>,
@@ -166,7 +169,38 @@ impl<'a> Ctx<'a> {
 
 /// Render `tile` into `area`. `on_focus` = this node is on the root→leaf focus
 /// path (so a leaf with `on_focus` is THE focused leaf).
+///
+/// A container's `theme` override is applied HERE, on the way in, and undone on
+/// the way out — so it reaches the container's own frame and tab strip as well
+/// as everything under it, and reaches nothing beside it. Applying it in
+/// `render_leaf` instead would have themed the panes but not the chrome that
+/// holds them, which is the half of a container an operator is looking at when
+/// they tint it.
 pub(crate) fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut Ctx) {
+    let inherited = cx.theme;
+    cx.theme = subtree_theme(inherited, tile);
+    render_tree_inner(f, area, tile, on_focus, cx);
+    cx.theme = inherited;
+}
+
+/// `base` with this node's container override applied, if it has one.
+fn subtree_theme(base: Theme, tile: &Tile) -> Theme {
+    let Some(config) = tile.container_config() else {
+        return base;
+    };
+    let Some(spec) = config.get("theme") else {
+        return base;
+    };
+    // A `theme` that will not parse leaves the subtree with what it inherited,
+    // silently — this runs every frame, and the place that REPORTS the problem
+    // is `App::check_container_themes`, once, where the operator can read it.
+    match serde_json::from_value::<super::theme::Overlay>(spec.clone()) {
+        Ok(over) => over.apply(base),
+        Err(_) => base,
+    }
+}
+
+fn render_tree_inner(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut Ctx) {
     if area.width < MIN_W || area.height < MIN_H {
         f.render_widget(Paragraph::new("▢").style(cx.theme.muted()), area);
         return;
@@ -181,7 +215,7 @@ pub(crate) fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool
             ..
         } => {
             if children.is_empty() {
-                render_splash(f, area, cx.theme);
+                render_splash(f, area, &cx.theme);
                 return;
             }
             match layout {
@@ -371,7 +405,7 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
                     .and_then(|m| m.get(id))
                     .copied()
                     .unwrap_or(0);
-                render_rows(f, inner, &w.view(snap), theme, top);
+                render_rows(f, inner, &w.view(snap), &theme, top);
             }
         }
         None => f.render_widget(
@@ -708,6 +742,7 @@ mod tests {
     use super::*;
     use crate::console::tile::SplitLayout;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use ratatui::Terminal;
 
     fn draw(tile: &Tile, w: u16, h: u16) -> String {
@@ -716,7 +751,7 @@ mod tests {
         let snap = Snapshot::default();
         let mut store = Store::new();
         let mut hits = Vec::new();
-        let mut cx = Ctx::new(&theme, &snap, &mut store, &mut hits);
+        let mut cx = Ctx::new(theme, &snap, &mut store, &mut hits);
         term.draw(|f| render_tree(f, f.area(), tile, true, &mut cx))
             .unwrap();
         let buf = term.backend().buffer().clone();
@@ -832,6 +867,119 @@ mod tests {
         );
     }
 
+    /// Draw and hand back the BUFFER, so a test can ask what colour a cell was.
+    fn draw_buf(tile: &Tile, theme: Theme, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let snap = Snapshot::default();
+        let mut store = Store::new();
+        let mut hits = Vec::new();
+        {
+            let mut cx = Ctx::new(theme, &snap, &mut store, &mut hits);
+            term.draw(|f| render_tree(f, f.area(), tile, true, &mut cx))
+                .unwrap();
+        }
+        term.backend().buffer().clone()
+    }
+
+    /// Every foreground colour drawn in a column band, so a test can ask what
+    /// palette one side of a split was rendered with.
+    fn fg_colors(buf: &ratatui::buffer::Buffer, x0: u16, x1: u16) -> Vec<Color> {
+        let mut out = Vec::new();
+        for y in 0..buf.area.height {
+            for x in x0..x1.min(buf.area.width) {
+                let c = &buf[(x, y)];
+                if c.symbol().trim().is_empty() {
+                    continue;
+                }
+                if !out.contains(&c.style().fg.unwrap_or(Color::Reset)) {
+                    out.push(c.style().fg.unwrap_or(Color::Reset));
+                }
+            }
+        }
+        out
+    }
+
+    /// A container's theme override reaches everything INSIDE it and nothing
+    /// beside it.
+    ///
+    /// This is the whole point of hanging the override on a container: an
+    /// operator tints one workspace, or one column, and the rest of the console
+    /// keeps the palette it had.
+    #[test]
+    fn a_container_theme_override_reaches_its_subtree_and_stops_there() {
+        let tinted = Color::Rgb(255, 0, 255);
+        let mut left = Tile::split(SplitLayout::Rows, vec![Tile::leaf("bots")]);
+        if let Tile::Split { config, .. } = &mut left {
+            config.insert(
+                "theme".into(),
+                serde_json::json!({"text": "#ff00ff", "muted": "#ff00ff"}),
+            );
+        }
+        let t = Tile::split(SplitLayout::Cols, vec![left, Tile::leaf("runs")]);
+
+        let buf = draw_buf(&t, Theme::dark(), 100, 12);
+        let left_colors = fg_colors(&buf, 1, 48);
+        let right_colors = fg_colors(&buf, 52, 99);
+        assert!(
+            left_colors.contains(&tinted),
+            "the overriding container drew with its own text colour: {left_colors:?}"
+        );
+        assert!(
+            !right_colors.contains(&tinted),
+            "and its sibling did not: {right_colors:?}"
+        );
+    }
+
+    /// An override on a container nested inside another wins for its own
+    /// subtree — the walk MERGES down, it does not restart from the file.
+    #[test]
+    fn a_nested_override_wins_over_the_one_it_inherits() {
+        let outer_tint = Color::Rgb(255, 0, 255);
+        let inner_tint = Color::Rgb(0, 255, 0);
+        let mut inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("runs")]);
+        if let Tile::Split { config, .. } = &mut inner {
+            config.insert(
+                "theme".into(),
+                serde_json::json!({"text": "#00ff00", "muted": "#00ff00"}),
+            );
+        }
+        let mut outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots"), inner]);
+        if let Tile::Split { config, .. } = &mut outer {
+            config.insert(
+                "theme".into(),
+                serde_json::json!({"text": "#ff00ff", "muted": "#ff00ff"}),
+            );
+        }
+
+        let buf = draw_buf(&outer, Theme::dark(), 100, 12);
+        let left = fg_colors(&buf, 1, 48);
+        let right = fg_colors(&buf, 52, 99);
+        assert!(
+            left.contains(&outer_tint) && !left.contains(&inner_tint),
+            "the outer override holds where nothing overrides it: {left:?}"
+        );
+        assert!(
+            right.contains(&inner_tint) && !right.contains(&outer_tint),
+            "and the inner one wins inside itself: {right:?}"
+        );
+    }
+
+    /// A `theme` value the renderer cannot read leaves the subtree with what it
+    /// inherited — and says nothing, every frame, on purpose.
+    #[test]
+    fn an_unreadable_override_falls_back_rather_than_failing_the_frame() {
+        let mut t = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]);
+        if let Tile::Split { config, .. } = &mut t {
+            config.insert("theme".into(), serde_json::json!({"nonsense": 3}));
+        }
+        let buf = draw_buf(&t, Theme::dark(), 60, 8);
+        let drawn = fg_colors(&buf, 0, 60);
+        assert!(
+            drawn.contains(&Theme::dark().text) || drawn.contains(&Theme::dark().muted),
+            "still drawn with the inherited palette: {drawn:?}"
+        );
+    }
+
     /// Draw and hand back the hitboxes too, so a test can ask what content area
     /// each pane was actually given.
     fn draw_hits(tile: &Tile, theme: &Theme, w: u16, h: u16) -> (String, Vec<LeafHit>) {
@@ -840,7 +988,7 @@ mod tests {
         let mut store = Store::new();
         let mut hits = Vec::new();
         {
-            let mut cx = Ctx::new(theme, &snap, &mut store, &mut hits);
+            let mut cx = Ctx::new(*theme, &snap, &mut store, &mut hits);
             term.draw(|f| render_tree(f, f.area(), tile, true, &mut cx))
                 .unwrap();
         }

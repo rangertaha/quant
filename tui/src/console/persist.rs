@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::tile::{SplitLayout, Tile, WidgetSpec};
+use super::tile::{SplitLayout, SplitParts, Tile, WidgetSpec};
 
 /// The newest `version` this build understands.
 pub const VERSION: u32 = 1;
@@ -110,6 +110,7 @@ fn to_dto(t: &Tile) -> NodeDto {
             name,
             hide_unless_permission,
             fixed,
+            config,
             children,
             weights,
             focused,
@@ -118,6 +119,10 @@ fn to_dto(t: &Tile) -> NodeDto {
             name: name.clone(),
             hide_unless_permission: hide_unless_permission.clone(),
             fixed: *fixed,
+            // The SAME `config` key a leaf uses. One field on the wire, so a
+            // container's override reads the way a widget's does and neither
+            // spelling has to be remembered.
+            config: config.clone().into_iter().collect(),
             weights: weights.clone(),
             focused: *focused,
             children: children.iter().map(to_dto).collect(),
@@ -149,15 +154,16 @@ fn from_dto(d: NodeDto) -> Option<Tile> {
             .into_iter()
             .map(from_dto)
             .collect::<Option<Vec<_>>>()?;
-        Some(Tile::split_full(
+        Some(Tile::split_full(SplitParts {
             layout,
-            d.name,
-            d.hide_unless_permission,
-            d.fixed,
+            name: d.name,
+            hide_unless_permission: d.hide_unless_permission,
+            fixed: d.fixed,
+            config: d.config.into_iter().collect(),
             children,
-            d.weights,
-            d.focused,
-        ))
+            weights: d.weights,
+            focused: d.focused,
+        }))
     } else {
         None
     }
@@ -460,6 +466,46 @@ mod tests {
         // spends a key, so an existing layout does not grow a `fixed: false`
         // on every split it has.
         assert_eq!(json.matches("\"fixed\"").count(), 2, "{json}");
+    }
+
+    /// A container's config survives the round trip, on the same `config` key a
+    /// leaf uses.
+    #[test]
+    fn container_config_survives_the_round_trip() {
+        let mut root = Tile::root();
+        let mut tinted = Tile::split(SplitLayout::Cols, vec![Tile::leaf("bots")]);
+        if let Tile::Split { config, .. } = &mut tinted {
+            config.insert("theme".into(), serde_json::json!({"accent": "#ff00ff"}));
+        }
+        if let Tile::Split {
+            children, weights, ..
+        } = &mut root
+        {
+            children.push(tinted);
+            children.push(Tile::split(SplitLayout::Cols, vec![Tile::leaf("runs")]));
+            *weights = vec![crate::console::tile::PPT / 2; 2];
+        }
+
+        let json = to_json(&root);
+        let back = from_json(&json).expect("round trip");
+        let kids = match &back {
+            Tile::Split { children, .. } => children,
+            _ => panic!("a split"),
+        };
+        assert_eq!(
+            kids[0].container_config().and_then(|c| c.get("theme")),
+            Some(&serde_json::json!({"accent": "#ff00ff"})),
+            "{json}"
+        );
+        assert!(
+            kids[1].container_config().is_some_and(|c| c.is_empty()),
+            "a container with no override writes no key"
+        );
+        assert_eq!(
+            json.matches("\"config\"").count(),
+            1,
+            "and costs nothing in the file: {json}"
+        );
     }
 
     /// A child that will not parse takes the FILE down, not just itself.

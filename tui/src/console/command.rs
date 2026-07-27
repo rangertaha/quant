@@ -129,6 +129,12 @@ pub const ALL: &[Command] = &[
         help: "unpin this container's layout",
     },
     Command {
+        name: "theme",
+        aliases: &[],
+        args: "<key> <value> | clear",
+        help: "override a theme token for this container and everything in it",
+    },
+    Command {
         name: "commands",
         aliases: &[],
         args: "",
