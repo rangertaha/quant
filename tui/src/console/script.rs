@@ -138,8 +138,8 @@ impl Registry {
     pub fn empty() -> Registry {
         let event_sink = Collected::default();
         Registry {
-            engine: Arc::new(sandbox(MAX_OPS, Collected::default())),
-            event_engine: Arc::new(sandbox(MAX_LISTENER_OPS, event_sink.clone())),
+            engine: Arc::new(sandbox(MAX_OPS, None)),
+            event_engine: Arc::new(sandbox(MAX_LISTENER_OPS, Some(event_sink.clone()))),
             event_sink,
             scripts: BTreeMap::new(),
             skipped: Vec::new(),
@@ -149,9 +149,9 @@ impl Registry {
     /// Load every trusted `*.rhai` in `dir`. Untrusted or uncompilable files are
     /// skipped (recorded in [`Registry::skipped`]), never loaded.
     pub fn load(dir: &Path, trust: &Trust) -> Registry {
-        let engine = Arc::new(sandbox(MAX_OPS, Collected::default()));
+        let engine = Arc::new(sandbox(MAX_OPS, None));
         let event_sink = Collected::default();
-        let event_engine = Arc::new(sandbox(MAX_LISTENER_OPS, event_sink.clone()));
+        let event_engine = Arc::new(sandbox(MAX_LISTENER_OPS, Some(event_sink.clone())));
         let mut scripts = BTreeMap::new();
         let mut skipped = Vec::new();
         let entries = match std::fs::read_dir(dir) {
@@ -379,9 +379,26 @@ fn parse_actions(out: Dynamic) -> Vec<Action> {
         return Vec::new();
     }
     if out.is::<Array>() {
+        // Bounded exactly like the host-call path. It was not, and the two ways
+        // of saying the same thing then behaved differently in the way that
+        // matters: an array of notifies is one BLOCKING POST each, on the UI
+        // thread, inside the run loop's effect drain — a hook returning a
+        // computed notice per filtered row froze the console for as long as
+        // that took, on every cursor move. `set_max_array_size` allows 50_000.
         return out
             .try_cast::<Array>()
-            .map(|arr| arr.into_iter().filter_map(parse_action).collect())
+            .map(|arr| {
+                let over = arr.len() > MAX_COLLECTED;
+                let mut acts: Vec<Action> = arr
+                    .into_iter()
+                    .take(MAX_COLLECTED.saturating_sub(usize::from(over)))
+                    .filter_map(parse_action)
+                    .collect();
+                if over {
+                    acts.push(dropped_notice());
+                }
+                acts
+            })
             .unwrap_or_default();
     }
     parse_action(out).into_iter().collect()
@@ -430,8 +447,14 @@ fn parse_action(v: Dynamic) -> Option<Action> {
             _ => None,
         };
     }
-    // `#{ write: #{ type, id?, props } }` — a gated entity write.
-    if let Some(write) = obj.get("write").and_then(Value::as_object) {
+    // `#{ write: #{ type, id?, props } }` — a gated entity write. Committal
+    // like `notify` and `keys`: a `write` key means "this is a write", so a
+    // malformed one is REFUSED rather than falling through to a sibling view
+    // action. `#{ write: "note", filter: [] }` used to fall past this and be
+    // read as "clear every filter" — persisted, wiping the operator's saved
+    // filters on the strength of a key that says the opposite.
+    if obj.contains_key("write") {
+        let write = obj.get("write").and_then(Value::as_object)?;
         // A listener controls `type`/`id`; refuse anything that could escape the
         // `/entity/…` URL prefix (a `..` segment is collapsed by URL
         // normalization and would redirect a confirmed write, e.g. to `/orders`).
@@ -589,14 +612,30 @@ pub(crate) type Collected = std::sync::Arc<std::sync::Mutex<Vec<Action>>>;
 /// operation budget. Excess is dropped with a single warning.
 const MAX_COLLECTED: usize = 64;
 
-/// Push a collected action, bounded.
+/// Push a collected action, bounded — and say so, once, when the bound bites.
+///
+/// The warning the doc-comment above promised did not exist: excess actions
+/// were dropped in silence, so a hook that raised 500 notices produced 64 and
+/// the operator had no way to know the rest existed. The notice takes the last
+/// slot rather than an extra one, so the bound stays a bound.
 fn collect(sink: &Collected, action: Action) {
     let mut g = match sink.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    if g.len() < MAX_COLLECTED {
-        g.push(action);
+    match g.len() {
+        n if n + 1 < MAX_COLLECTED => g.push(action),
+        n if n + 1 == MAX_COLLECTED => g.push(dropped_notice()),
+        _ => {}
+    }
+}
+
+/// The one notice that says the rest were dropped. Shared by both action paths
+/// (host calls and a returned array) so they cannot word it differently.
+fn dropped_notice() -> Action {
+    Action::Notify {
+        severity: "mid".into(),
+        message: format!("script raised more than {MAX_COLLECTED} actions — the rest were dropped"),
     }
 }
 
@@ -608,7 +647,14 @@ fn collect(sink: &Collected, action: Action) {
 /// declare what it wants, not assemble it. Building a notify map in interpreted
 /// Rhai costs operations from the script's own budget and gives every script a
 /// different way to spell the same thing.
-fn sandbox(max_ops: u64, sink: Collected) -> Engine {
+/// `sink` is `None` for the WIDGET engine, which has nowhere to put an action:
+/// its `view` is a pure function of the snapshot and its `on_key` may only
+/// consume or ignore. Registering the notify family there anyway gave every
+/// widget script a `warn()` that compiled, ran, and pushed into an `Arc` no one
+/// held the other end of — silence that reads exactly like success. Absent, the
+/// call fails as an unknown function and the widget draws the error row it
+/// draws for any other script fault.
+fn sandbox(max_ops: u64, sink: Option<Collected>) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(max_ops);
     engine.set_max_call_levels(32);
@@ -630,6 +676,20 @@ fn sandbox(max_ops: u64, sink: Collected) -> Engine {
     engine.disable_symbol("import");
     engine.on_print(|_| {});
     engine.on_debug(|_, _, _| {});
+
+    // `log(message)` — to the central log file only, never the notice log. A
+    // script tracing its own behaviour must not be forced to shout at the
+    // operator to do it. Available to EVERY script, sink or not: it needs no
+    // destination in the console.
+    engine.register_fn("log", move |message: &str| {
+        if !message.is_empty() {
+            tracing::info!(target: "console::script", "{message}");
+        }
+    });
+
+    let Some(sink) = sink else {
+        return engine;
+    };
 
     // `notify(severity, message)` and the severity shorthands. An empty message
     // is dropped rather than raising a blank notice — the same rule the
@@ -665,15 +725,6 @@ fn sandbox(max_ops: u64, sink: Collected) -> Engine {
             }
         });
     }
-
-    // `log(message)` — to the central log file only, never the notice log. A
-    // script tracing its own behaviour must not be forced to shout at the
-    // operator to do it.
-    engine.register_fn("log", move |message: &str| {
-        if !message.is_empty() {
-            tracing::info!(target: "console::script", "{message}");
-        }
-    });
 
     // `keys()` — slide up the bindings overlay. Read-only, so no confirm.
     let s = sink.clone();
@@ -905,7 +956,7 @@ mod tests {
     /// must not be able to pull in code the ledger never saw.
     #[test]
     fn a_script_cannot_import_another_file() {
-        let engine = sandbox(MAX_OPS, Collected::default());
+        let engine = sandbox(MAX_OPS, None);
         let err = engine
             .compile(r#"import "/etc/passwd" as x; fn view(d) { [] }"#)
             .expect_err("import must not compile");
@@ -915,6 +966,38 @@ mod tests {
         );
         // And even reached dynamically there is no resolver to serve it.
         assert!(engine.compile(r#"fn f() { import "x" as y; }"#).is_err());
+    }
+
+    /// A WIDGET script has nowhere to put a notice, so `warn()` must fail
+    /// loudly rather than compile, run, and vanish.
+    ///
+    /// The view engine registered the notify family against a throwaway sink
+    /// nobody held the other end of: `warn("stale data")` inside a `view`
+    /// produced no notice, no log line and no error — silence indistinguishable
+    /// from success, on a call the author had every reason to expect to work.
+    /// `log()` still works, because it needs no destination in the console.
+    #[test]
+    fn a_widget_script_cannot_notify_and_is_told_so() {
+        let engine = sandbox(MAX_OPS, None);
+        let ast = engine
+            .compile(r#"fn view(d) { warn("stale"); [] }"#)
+            .expect("it compiles — the failure is at the call");
+        let mut scope = Scope::new();
+        let err = engine
+            .call_fn::<Dynamic>(&mut scope, &ast, "view", (Map::new(),))
+            .expect_err("warn is not a function here");
+        assert!(
+            format!("{err}").contains("warn"),
+            "the error names the call: {err}"
+        );
+        // `log` needs no sink and still works.
+        let ast = engine
+            .compile(r#"fn view(d) { log("tracing"); [] }"#)
+            .expect("compiles");
+        let mut scope = Scope::new();
+        assert!(engine
+            .call_fn::<Dynamic>(&mut scope, &ast, "view", (Map::new(),))
+            .is_ok());
     }
 
     /// The second trigger for the key overlay: a widget script asks for it.
@@ -941,7 +1024,7 @@ mod tests {
     use crossterm::event::KeyCode;
 
     fn compile(src: &str) -> ScriptWidget {
-        let engine = Arc::new(sandbox(MAX_OPS, Collected::default()));
+        let engine = Arc::new(sandbox(MAX_OPS, None));
         let ast = engine.compile(src).expect("script compiles");
         let compiled = compile_meta(&engine, ast);
         ScriptWidget {
@@ -952,7 +1035,7 @@ mod tests {
 
     fn listener(src: &str) -> Listener {
         let sink = Collected::default();
-        let engine = Arc::new(sandbox(MAX_LISTENER_OPS, sink.clone()));
+        let engine = Arc::new(sandbox(MAX_LISTENER_OPS, Some(sink.clone())));
         let ast = engine.compile(src).expect("listener compiles");
         let compiled = compile_meta(&engine, ast);
         Listener {
@@ -1050,6 +1133,75 @@ mod tests {
             },
         );
         assert_eq!(acts.len(), MAX_COLLECTED, "capped, not unbounded");
+        // And the cap SAYS so. It used to drop in silence, so an operator saw
+        // 64 notices with no way to know 436 more had existed.
+        assert!(
+            acts.iter().any(|a| matches!(
+                a, Action::Notify { message, .. } if message.contains("the rest were dropped")
+            )),
+            "the drop is reported: {acts:?}"
+        );
+    }
+
+    /// The RETURNED array is bounded exactly like the host-call path.
+    ///
+    /// It was not, and the difference was the one that hurts: each `notify`
+    /// becomes one BLOCKING POST on the UI thread inside the run loop's effect
+    /// drain, so a hook returning one notice per row froze the console for as
+    /// long as that took — on every cursor move — while the same script written
+    /// with `warn()` calls was capped at 64.
+    #[test]
+    fn a_returned_array_of_actions_is_bounded_too() {
+        let l = listener(
+            r#"fn on_cursor(row) {
+                 let out = [];
+                 let i = 0;
+                 while i < 500 { out.push(#{ notify: #{ severity: "low", message: "n" } }); i += 1; }
+                 out
+               }"#,
+        );
+        let acts = l.on_cursor(RowView {
+            key: "r1",
+            fields: &[],
+        });
+        assert_eq!(acts.len(), MAX_COLLECTED, "capped, not 500");
+        assert!(
+            acts.iter().any(|a| matches!(
+                a, Action::Notify { message, .. } if message.contains("the rest were dropped")
+            )),
+            "and it says so: {acts:?}"
+        );
+    }
+
+    /// A `write` key that is not a map is REFUSED, not read as its sibling.
+    ///
+    /// `#{ write: "note", filter: [] }` fell past the write branch into the
+    /// view-reshaping ones and was read as "clear every filter" — which
+    /// persists, wiping the operator's saved filters on the strength of a key
+    /// that said the opposite. `notify` and `keys` were already committal.
+    #[test]
+    fn a_malformed_write_is_refused_not_read_as_a_sibling_filter() {
+        let l = listener(r#"fn on_cursor(row) { #{ write: "note", filter: [] } }"#);
+        let acts = l.on_cursor(RowView {
+            key: "r1",
+            fields: &[],
+        });
+        assert!(
+            acts.is_empty(),
+            "nothing at all, not a filter wipe: {acts:?}"
+        );
+        // A well-formed write still works.
+        let l = listener(
+            r#"fn on_cursor(row) { #{ write: #{ type: "trader", props: #{ name: "a" } } } }"#,
+        );
+        let acts = l.on_cursor(RowView {
+            key: "r1",
+            fields: &[],
+        });
+        assert!(
+            matches!(acts.as_slice(), [Action::Write { .. }]),
+            "{acts:?}"
+        );
     }
 
     #[test]

@@ -47,3 +47,10 @@ fn on_key(key)  { "ignored" }                              // optional
   write data, place orders, or arm money — see the
   [full doc](../../docs/planning/console/widget-plugins.md) for the security
   model and the list of data routes you can read.
+- A widget script has **no notice channel**: `notify`/`info`/`warn`/`alert`/
+  `critical` exist only for LISTENER scripts, which have somewhere to put them.
+  Calling one from a `view` is an error, drawn as the widget's error row. Use
+  `log("…")` to trace — it goes to the console's log file and shouts at nobody.
+- A listener's actions are **bounded**, whether raised by calling `warn()` or by
+  returning an array: past 64 the rest are dropped and one notice says so. Each
+  action costs real work on the UI thread, so an unbounded list is a freeze.
