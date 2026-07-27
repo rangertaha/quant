@@ -107,6 +107,10 @@ pub fn all(config_dir: &Path) -> Vec<File> {
             path: super::trie::path(config_dir),
             default: super::trie::default_file(),
         },
+        File {
+            path: super::command::path(config_dir),
+            default: super::command::default_file(),
+        },
     ]
 }
 

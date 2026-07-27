@@ -160,16 +160,196 @@ pub fn resolve(verb: &str) -> Option<&'static Command> {
         .find(|c| c.name == verb || c.aliases.contains(&verb))
 }
 
-/// `(usage, help)` for every command, sorted — for `:commands`.
-pub fn listing() -> Vec<(String, &'static str)> {
-    let mut out: Vec<(String, &'static str)> = ALL.iter().map(|c| (c.usage(), c.help)).collect();
+/// `(usage, help)` for every command, sorted — for `:commands` and the help
+/// page's COMMANDS tab.
+///
+/// Takes the operator's [`Descriptions`] rather than reading `Command::help`
+/// directly, so the two display sites cannot disagree about whether an override
+/// applies. They are the ONLY places command help is shown; everything else
+/// (completion, dispatch, usage errors) uses the name and the argument shape,
+/// which are not the operator's to change.
+pub fn listing(d: &Descriptions) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = ALL
+        .iter()
+        .map(|c| (c.usage(), d.help_for(c).to_string()))
+        .collect();
     out.sort();
     out
+}
+
+/// The operator's command descriptions — `console/commands.toml`.
+///
+/// Only the one-line HELP is overridable. Names, aliases and argument shapes
+/// are not: dispatch matches on the name and a `keybindings.toml` action names
+/// it too, so letting a config file rename a command would break the binding
+/// that reaches it and the usage message that explains it. Describing a command
+/// differently is a note to yourself; renaming one is a fork.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Descriptions(std::collections::BTreeMap<String, String>);
+
+impl Descriptions {
+    /// The built-in help, with nothing overridden.
+    pub fn builtin() -> Descriptions {
+        Descriptions::default()
+    }
+
+    /// This command's help — the operator's, if they wrote one.
+    pub fn help_for(&self, c: &Command) -> &str {
+        self.0.get(c.name).map(String::as_str).unwrap_or(c.help)
+    }
+
+    /// Build from a name→help map, REPORTING names that are not commands.
+    ///
+    /// A typo'd name would otherwise be a line in a config file that does
+    /// nothing, with the operator looking at the command it was meant to
+    /// describe and wondering why their text is not there.
+    pub fn from_map(map: std::collections::BTreeMap<String, String>) -> (Descriptions, Vec<String>) {
+        let mut problems = Vec::new();
+        let mut kept = std::collections::BTreeMap::new();
+        for (name, help) in map {
+            match resolve(&name) {
+                // Resolved through an ALIAS: keep it under the canonical name,
+                // since that is what `help_for` looks up. Refusing would make
+                // `q = "..."` a silent no-op for describing `quit`.
+                Some(c) => {
+                    kept.insert(c.name.to_string(), help);
+                }
+                None => problems.push(format!("commands.{name}: not a command — ignored")),
+            }
+        }
+        (Descriptions(kept), problems)
+    }
+
+    /// True when the operator has overridden nothing.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The commands file's path under a config directory.
+pub fn path(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join("console").join("commands.toml")
+}
+
+/// The defaults, as a file — see [`super::config`], which writes it on first
+/// run. Every command listed, commented out, with its built-in text: an
+/// operator editing this file wants to see what they are changing from, and a
+/// list they have to go and find elsewhere is one they will not edit.
+pub fn default_file() -> String {
+    let mut out = String::from(
+        "# One-line descriptions for the `:` commands, shown by `:commands` and
+         # on the COMMANDS tab of the help page (F1).
+         #
+         # Only the DESCRIPTION is yours to change. Names, aliases and argument
+         # shapes are not: dispatch matches on the name and a keybinding action
+         # names it too, so renaming one here would break the key that reaches it.
+         #
+         # Uncomment a line and write your own.
+
+         [descriptions]
+",
+    );
+    for c in ALL {
+        out.push_str(&format!("# {} = {:?}\n", c.name, c.help));
+    }
+    out
+}
+
+/// Load the operator's descriptions, with anything unreadable reported rather
+/// than swallowed.
+pub fn load(config_dir: &std::path::Path) -> (Descriptions, Vec<String>) {
+    let Some((p, text)) = super::config::read(config_dir, "commands") else {
+        return (Descriptions::builtin(), Vec::new());
+    };
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default, deny_unknown_fields)]
+    struct File {
+        descriptions: std::collections::BTreeMap<String, String>,
+    }
+    match text.parse::<File>() {
+        Ok(f) => Descriptions::from_map(f.descriptions),
+        Err(e) => (
+            Descriptions::builtin(),
+            vec![format!("{}: {e} — built-in descriptions used", p.display())],
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An operator's description replaces the built-in one, everywhere it is
+    /// shown — and a name that is not a command is REPORTED, not swallowed.
+    #[test]
+    fn descriptions_override_by_name_and_report_what_they_cannot_match() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("close".into(), "shut this pane".to_string());
+        // Through an alias: `q` is `quit`, and describing it by the spelling
+        // you type is the obvious thing to try.
+        map.insert("q".into(), "leave".to_string());
+        map.insert("clsoe".into(), "typo".to_string());
+        let (d, problems) = Descriptions::from_map(map);
+
+        let close = resolve("close").expect("a command");
+        assert_eq!(d.help_for(close), "shut this pane");
+        let quit = resolve("quit").expect("a command");
+        assert_eq!(d.help_for(quit), "leave", "resolved through the alias");
+        let write = resolve("write").expect("a command");
+        assert_eq!(d.help_for(write), write.help, "untouched keeps the built-in");
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("clsoe"), "{problems:?}");
+        assert!(problems[0].contains("not a command"), "{problems:?}");
+
+        // And the listing — the only place help is shown — carries it.
+        let shown = listing(&d);
+        assert!(
+            shown.iter().any(|(u, h)| u == "close" && h == "shut this pane"),
+            "{shown:?}"
+        );
+    }
+
+    /// The shipped template PARSES — a default file that a fresh console
+    /// writes and then refuses to read would break the console it just set up.
+    #[test]
+    fn the_template_parses_and_an_uncommented_line_takes_effect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = path(dir.path());
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(&path, default_file()).expect("write");
+        let (d, problems) = load(dir.path());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(d.is_empty(), "every line is commented out");
+
+        // Uncomment one and it applies.
+        let live = default_file().replace("# close = ", "close = ");
+        std::fs::write(&path, live).expect("write");
+        let (d, problems) = load(dir.path());
+        assert!(problems.is_empty(), "{problems:?}");
+        let close = resolve("close").expect("a command");
+        assert_eq!(d.help_for(close), close.help, "the built-in text, now explicit");
+        assert!(!d.is_empty(), "and it is an override");
+    }
+
+    /// The shipped template lists EVERY command, so an operator editing it can
+    /// see what they are changing from.
+    #[test]
+    fn the_template_lists_every_command() {
+        let t = default_file();
+        for c in ALL {
+            assert!(
+                t.contains(&format!("# {} =", c.name)),
+                "{} is missing from commands.toml",
+                c.name
+            );
+        }
+        // Commented out: a template that took effect would freeze today's
+        // wording into the operator's file, and a later improvement to the
+        // built-in text would never reach anyone who had started the console.
+        let (parsed, problems) = load(std::path::Path::new("/nonexistent"));
+        assert!(parsed.is_empty() && problems.is_empty(), "absent file is fine");
+    }
 
     #[test]
     fn an_alias_resolves_to_its_canonical_command() {
@@ -207,7 +387,7 @@ mod tests {
 
     #[test]
     fn the_listing_is_stable_and_complete() {
-        let l = listing();
+        let l = listing(&Descriptions::builtin());
         assert_eq!(l.len(), ALL.len());
         let mut sorted = l.clone();
         sorted.sort();

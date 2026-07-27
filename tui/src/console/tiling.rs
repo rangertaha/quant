@@ -879,6 +879,12 @@ pub struct App {
     /// same reason the leaf hitboxes are: it is a property of the frame just
     /// drawn, and a second calculation drifts the moment either changes.
     float_rects: Vec<Rect>,
+    /// The operator's command descriptions, from `console/commands.toml`.
+    ///
+    /// Overlaid on the built-in help rather than replacing the table: names,
+    /// aliases and argument shapes stay compiled, because dispatch and every
+    /// `keybindings.toml` action name them.
+    descriptions: super::command::Descriptions,
     /// The container an operator SELECTED with `focus parent`, by id.
     ///
     /// By id, not by a level count, because the selection has to expire when
@@ -1137,6 +1143,7 @@ impl App {
             floats: Vec::new(),
             last_body: None,
             float_rects: Vec::new(),
+            descriptions: super::command::Descriptions::builtin(),
             selected: None,
             drag: None,
             key_echo: false,
@@ -3639,7 +3646,7 @@ impl App {
     /// `:commands` — every command and what it does, from the registry, so the
     /// list cannot fall behind what dispatch accepts.
     fn cmd_commands(&mut self) {
-        let list = super::command::listing()
+        let list = super::command::listing(&self.descriptions)
             .into_iter()
             .map(|(usage, help)| format!("{usage} — {help}"))
             .collect::<Vec<_>>()
@@ -5389,11 +5396,11 @@ impl App {
             ),
             _ => (
                 "COMMANDS · the `:` line",
-                super::command::listing()
+                super::command::listing(&self.descriptions)
                     .into_iter()
                     .map(|(usage, help)| HelpRow {
                         keys: format!(":{usage}"),
-                        help: help.to_string(),
+                        help,
                         // The usage carries its argument placeholders, so what
                         // lands on the `:` line is the VERB and the operator
                         // types the rest — putting `<n|name>` on the line would
@@ -6041,6 +6048,33 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         app.theme = super::theme::load(&dir);
         // The data sources a grid can read from — built-ins unless configured.
         app.sources = super::sources::load(&dir);
+        // And the operator's own words for what each command does.
+        let (descriptions, problems) = super::command::load(&dir);
+        app.descriptions = descriptions;
+        // A name that is not a command is a line in a config file that does
+        // NOTHING — the operator looks at the command it was meant to describe
+        // and wonders why their text is not there. Said once, where it can be
+        // read: `eprintln!` here is written under the alternate screen.
+        if let Some(first) = problems.first() {
+            app.status = (
+                if problems.len() == 1 {
+                    first.clone()
+                } else {
+                    format!("{first} (+{} more)", problems.len() - 1)
+                },
+                Severity::Warn,
+            );
+            app.health.insert(
+                "config:commands".into(),
+                (
+                    super::widget::Health::Degraded(format!(
+                        "{} description(s) name no command",
+                        problems.len()
+                    )),
+                    Instant::now(),
+                ),
+            );
+        }
         // Each of these falls back to defaults on a malformed file and says so
         // with `eprintln!` — which the console has already covered with the
         // alternate screen by the time anyone could read it. So the operator's
