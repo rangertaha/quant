@@ -51,7 +51,10 @@ impl BotsWidget {
                                 GridCell::text(sstr(b, "name")),
                                 GridCell::text(sstr(b, "instrument")),
                                 GridCell::text(state).toned(stone),
-                                GridCell::text(sstr(b, "position")),
+                                // Through `gnum`: a figure is a rendering AND a
+                                // quantity, and `position eq 0` on a flat bot
+                                // matched nothing while the cell read `0.0000`.
+                                gnum(b, "position"),
                             ],
                         }
                     })

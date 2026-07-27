@@ -772,11 +772,35 @@ pub(crate) fn snum(v: &Value, k: &str) -> String {
 ///
 /// Every widget showing a figure from a payload should build its cell here —
 /// one place that knows a number is both a rendering and a quantity.
+///
+/// A JSON **string** counts as a number. The server sends money and decimals as
+/// strings (`"equity": "10412.50"`, `"price": "70000.00"`) to avoid float
+/// rounding on the wire, and `as_f64` is `None` for every one of them — so the
+/// cell carried no value and `Op::Eq`/`Ne`, which consult only the value, could
+/// not match it. `price eq 70000` matched NOTHING while the operator read
+/// `70000.00` on screen, and `price ne 70000` fired on that same row. That is
+/// the failure the whole typed-value axis exists to prevent, reappearing because
+/// the wire format is a string.
 pub(crate) fn gnum(v: &Value, k: &str) -> super::grid::GridCell {
     let cell = super::grid::GridCell::text(snum(v, k));
-    match v.get(k).and_then(Value::as_f64) {
+    match number_of(v.get(k)) {
         Some(x) => cell.valued(x),
         None => cell,
+    }
+}
+
+/// A JSON value as a quantity, whether it arrived as a number or as a string.
+///
+/// One definition, so a caller cannot be right about the rendering and wrong
+/// about the value.
+pub(crate) fn number_of(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64(),
+        // Trimmed, and a leading `+` allowed: both appear in payloads, and
+        // `"+2.10"` parsing to `None` is exactly how a formatted figure ends up
+        // with no quantity behind it.
+        Value::String(s) => s.trim().trim_start_matches('+').parse::<f64>().ok(),
+        _ => None,
     }
 }
 
@@ -894,6 +918,71 @@ pub fn catalog() -> &'static [&'static str] {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A figure the server sent as a STRING still carries its quantity, so an
+    /// `eq` rule can match it.
+    ///
+    /// Regression class: the server encodes money and decimals as JSON strings
+    /// to avoid float rounding on the wire, `as_f64` is `None` for all of them,
+    /// and `Op::Eq`/`Ne` consult only the value. So `price eq 70000` matched
+    /// nothing while the operator read `70000.00`, and `price ne 70000` fired on
+    /// that row — the exact failure the typed-value axis exists to prevent.
+    #[test]
+    fn a_string_encoded_figure_still_carries_its_number() {
+        let payload = json!({
+            "price": "70000.00",
+            "plain": 70000.0,
+            "signed": "+2.10",
+            "spaced": "  -0.0250 ",
+            "words": "n/a",
+            "nothing": null,
+        });
+        for k in ["price", "plain"] {
+            assert_eq!(
+                gnum(&payload, k).num,
+                Some(70000.0),
+                "{k}: a figure must carry its quantity"
+            );
+        }
+        assert_eq!(gnum(&payload, "signed").num, Some(2.10), "a leading + is a sign");
+        assert_eq!(gnum(&payload, "spaced").num, Some(-0.0250), "trimmed");
+        // Not everything in a string is a number, and inventing one would be
+        // worse than carrying none.
+        assert_eq!(gnum(&payload, "words").num, None);
+        assert_eq!(gnum(&payload, "nothing").num, None);
+        assert_eq!(gnum(&payload, "absent").num, None);
+
+        // And the rule that could not match now does — asserted through a real
+        // FILTER, which is the path an operator's rule actually takes. `0.0000`
+        // is what a flat bot's position renders as.
+        let flat = json!({"position": "0.0000"});
+        let cell = gnum(&flat, "position");
+        assert_eq!(cell.text, "0.0000", "the rendering is unchanged");
+
+        let cols = vec![crate::console::table::column("position", Align::Right)];
+        let rows = vec![crate::console::grid::GridRow {
+            key: "b1".into(),
+            cells: vec![cell],
+        }];
+        let matching = crate::console::grid::Grid::from_config(&BTreeMap::from([(
+            "filters".to_string(),
+            json!([{"col": "position", "op": "eq", "value": "0"}]),
+        )]));
+        assert_eq!(
+            matching.render(&cols, &rows).len(),
+            2,
+            "`position eq 0` keeps the row the operator can see (header + row)"
+        );
+        let excluding = crate::console::grid::Grid::from_config(&BTreeMap::from([(
+            "filters".to_string(),
+            json!([{"col": "position", "op": "ne", "value": "0"}]),
+        )]));
+        assert_eq!(
+            excluding.render(&cols, &rows).len(),
+            1,
+            "and `ne 0` filters it out (header only)"
+        );
+    }
 
     /// Every kind that is grid-backed answers the WHOLE grid contract.
     ///
