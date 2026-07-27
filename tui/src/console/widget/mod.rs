@@ -1014,6 +1014,106 @@ mod tests {
     /// widget the operator was told to configure unconfigurable. The contract
     /// is now inherited from `grid()`/`grid_data()`, and this asserts that no
     /// kind opts out of a piece of it by accident.
+    /// The notices pane FOLLOWS its stream: a cursor on the newest notice stays
+    /// on the newest notice as more arrive.
+    ///
+    /// `/console/alerts` prepends — the app pushes each notice to the front — so
+    /// the top of the list is the live edge. Without `follow_stream` the cursor
+    /// is pushed down one place per alert and drifts into history with the
+    /// operator touching nothing. The other two prepending grids opt in; this one
+    /// did not.
+    #[test]
+    fn the_notices_pane_holds_the_live_edge_as_alerts_arrive() {
+        let notices = |seqs: &[u64]| {
+            let alerts: Vec<Value> = seqs
+                .iter()
+                .map(|n| json!({"seq": n, "severity": "mid", "source": "s", "message": "m"}))
+                .collect();
+            let mut snap = Snapshot::default();
+            snap.insert("/console/alerts", json!({"alerts": alerts}));
+            snap
+        };
+        let mut w = build("notices", &BTreeMap::new()).expect("notices builds");
+        w.on_area(60, 10);
+
+        // Newest first, as the app publishes them. TOUCH the cursor — down and
+        // back up — which is what used to latch it to a position.
+        let before = notices(&[2, 1]);
+        let down = crate::console::trie::Chord {
+            code: crossterm::event::KeyCode::Char('j'),
+            ctrl: false,
+            alt: false,
+        };
+        let up = crate::console::trie::Chord {
+            code: crossterm::event::KeyCode::Char('k'),
+            ctrl: false,
+            alt: false,
+        };
+        w.on_key(down, &before);
+        w.on_key(up, &before);
+        let key_now = |w: &dyn Widget, snap: &Snapshot| -> Option<String> {
+            let t = w.grid_table(snap)?;
+            w.grid()?.selected_key(&t.columns, &t.rows)
+        };
+        assert_eq!(key_now(&*w, &before).as_deref(), Some("2"), "on the newest");
+
+        // Two more fire. The cursor must still be on the newest, not pushed down
+        // into history.
+        let after = notices(&[4, 3, 2, 1]);
+        assert_eq!(
+            key_now(&*w, &after).as_deref(),
+            Some("4"),
+            "the top of the list IS the live edge — it must not drift to 2"
+        );
+    }
+
+    /// A pane reading a MONEY route reports the system's data mode.
+    ///
+    /// The class test. `data_mode` defaults to `DataMode::Other`, which
+    /// `render::danger()` ranks BELOW `Testing` — so a widget that forgets to
+    /// override it draws with the calmest border and no LIVE tag, quieter than
+    /// the generated demo panes beside it. `RunsWidget` forgot, and `/runs`
+    /// carries live runs and their realised return.
+    ///
+    /// The rule is DERIVED from what the widget asks for, not from a list of
+    /// widget names: a kind that declares a money route must follow
+    /// `system_mode`. A new one lands in the check by construction.
+    #[test]
+    fn every_money_pane_reports_the_system_data_mode() {
+        // The routes that carry real positions, balances or realised P&L.
+        const MONEY: [&str; 5] = ["/account", "/bots", "/brokers", "/runs", "/flow"];
+
+        // A snapshot with a CONNECTED, non-paper broker: `system_mode` answers
+        // `Live`, and the default `Other` cannot be mistaken for it.
+        let mut live = Snapshot::default();
+        live.insert(
+            "/brokers",
+            json!({"brokers": [{"name": "x", "connected": true, "paper": false}]}),
+        );
+        assert_eq!(system_mode(&live), DataMode::Live, "the fixture is live");
+
+        let cfg: BTreeMap<String, Value> = BTreeMap::new();
+        let mut checked = 0;
+        for kind in catalog() {
+            let w = build(kind, &cfg).unwrap_or_else(|| panic!("{kind} builds"));
+            let money = w.data_needs().iter().any(|d| match d {
+                DataKey::Route(r) => MONEY.contains(&r.as_str()),
+                DataKey::Source(_) => false,
+            });
+            if !money {
+                continue;
+            }
+            checked += 1;
+            assert_eq!(
+                w.data_mode(&live),
+                DataMode::Live,
+                "{kind} reads a money route and must report the system mode — \
+                 the default `Other` draws calmer than a demo pane"
+            );
+        }
+        assert!(checked >= 4, "the money panes were actually exercised");
+    }
+
     /// A snapshot built to break row identity on every route a widget reads:
     /// records and rows with the id/name field ABSENT, and a repeated one.
     ///

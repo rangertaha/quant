@@ -154,6 +154,13 @@ impl Widget for RunsWidget {
     fn data_needs(&self) -> Vec<DataKey> {
         vec![DataKey::Route("/runs".into())]
     }
+    /// `/runs` carries LIVE runs and their realised return, so this pane is a
+    /// money pane and must say so. The default is `Other`, which `danger()` ranks
+    /// BELOW `Testing` — so a pane of live P&L drew with the calmest border and
+    /// no LIVE tag, quieter than the generated demo panes beside it.
+    fn data_mode(&self, snap: &Snapshot) -> DataMode {
+        system_mode(snap)
+    }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
         let (c, r) = self.data(snap);
         self.grid.render(&c, &r)
@@ -661,6 +668,13 @@ pub struct NoticesWidget {
 impl NoticesWidget {
     pub fn new(config: &BTreeMap<String, Value>) -> NoticesWidget {
         let mut grid = Grid::from_config(config);
+        // `/console/alerts` PREPENDS — the app pushes each new notice to the
+        // front — so the top of the list is the live edge. Without this a cursor
+        // parked on the newest notice is pushed down one place per alert and
+        // drifts into history without the operator touching anything, which is
+        // the failure `follow_stream` exists to prevent. The other two prepending
+        // grids (`mock`, `news`) already opt in.
+        grid.follow_stream();
         // Alert rules here cannot run (see `poll`), so an operator who wrote
         // some is told once rather than left with rules that look armed.
         if grid.alert_count() > 0 {
