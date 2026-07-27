@@ -671,7 +671,7 @@ fn render_splash(f: &mut Frame, area: Rect, theme: &Theme) {
 /// Separate from [`tab_label`] because the strip shouts and the file does not.
 /// `:rename` seeds from this; seeding from the label instead retyped a tab
 /// called `monitor` as `MONITOR` and quietly persisted the new case.
-pub(crate) fn tab_name(t: &Tile, idx: usize) -> String {
+pub(crate) fn tab_name(t: &Tile, _idx: usize) -> String {
     match t {
         Tile::Split { name: Some(n), .. } | Tile::Leaf { name: Some(n), .. } => n.clone(),
         Tile::Leaf { widget, .. } => widget.kind.clone(),

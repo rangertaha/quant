@@ -4989,12 +4989,12 @@ impl App {
         let w = (area.width as u32 * 3 / 4) as u16;
         let h = (area.height as u32 * 3 / 4) as u16;
         let rect = super::ui::centered(area, w.max(20), h.max(6));
-        let inner = super::ui::modal_frame(
-            f,
-            &self.theme,
-            rect,
-            &format!("help · {} mode", self.mode),
-        );
+        // Just "help". The mode was in the title because the page used to list
+        // one mode's bindings and nothing else; it now has a rail naming four
+        // layers, and a title that also named a mode was the only thing on the
+        // page claiming to scope what was below it — while the rail actually
+        // does.
+        let inner = super::ui::modal_frame(f, &self.theme, rect, "help");
         if inner.height == 0 {
             return;
         }
@@ -7688,7 +7688,7 @@ mod tests {
         let lines: Vec<String> = f.lines().map(str::to_string).collect();
         let top = lines
             .iter()
-            .position(|l| l.contains("help ·"))
+            .position(|l| l.contains("┌ help"))
             .expect("the overlay is drawn");
         let bottom = lines
             .iter()
@@ -7722,20 +7722,20 @@ mod tests {
     fn the_key_overlay_slides_up_and_lists_the_active_bindings() {
         let mut app = sample_app();
         let closed = frame(&mut app, 80, 24);
-        assert!(!closed.contains("help ·"), "closed by default");
+        assert!(!closed.contains("┌ help"), "closed by default");
 
         app.show_keys();
         assert!(app.animating(), "a fresh open is still sliding");
         // Mid-slide it is anchored to the bottom, not centred.
         let mid = frame(&mut app, 80, 24);
-        assert!(mid.contains("help ·") || app.animating(), "{mid}");
+        assert!(mid.contains("┌ help") || app.animating(), "{mid}");
 
         // Once settled it lists the bindings ACTIVE in the current mode, and
         // the command line, which is an affordance rather than a binding.
         app.keys_since = Some(Instant::now() - Duration::from_millis(app.slide_ms as u64 + 50));
         assert!(!app.animating(), "the slide finishes");
         let open = frame(&mut app, 80, 24);
-        assert!(open.contains("help ·"), "{open}");
+        assert!(open.contains("┌ help"), "{open}");
         // The page is grouped by layer and scrolls, so what is visible is the
         // FIRST section — not everything. `command line` lives with the other
         // `:` commands at the end, and reaching it is the scroll test's job.
@@ -7757,7 +7757,7 @@ mod tests {
         app.handle_key(key(KeyCode::Esc, false));
         assert!(app.keys_since.is_none(), "the slide clock is reset");
         let after = frame(&mut app, 80, 24);
-        assert!(!after.contains("help ·"), "{after}");
+        assert!(!after.contains("┌ help"), "{after}");
     }
 
     #[test]
@@ -9858,7 +9858,7 @@ mod tests {
         assert!(app.help);
         assert!(!app.animating(), "no slide when it is configured off");
         let f = frame(&mut app, 110, 40);
-        assert!(f.contains("help · normal mode"), "help title: {f}");
+        assert!(f.contains("┌ help"), "help title: {f}");
 
         // GROUPED BY LAYER, because that is the rule that makes the keymap
         // predictable — a flat alphabetical list hides it entirely.
@@ -9869,7 +9869,7 @@ mod tests {
         // with enough of the console visible behind it to keep your place.
         let title = f
             .lines()
-            .find(|l| l.contains("help ·"))
+            .find(|l| l.contains("┌ help"))
             .expect("the help box is drawn");
         let chars: Vec<char> = title.chars().collect();
         let l = chars.iter().position(|c| *c == '┌').expect("box left");
