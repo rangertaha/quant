@@ -153,7 +153,16 @@ pub struct Fetcher {
     /// route was fine — which is the repaint this suppression exists to prevent,
     /// arrived at from the other direction.
     error: Option<(String, String)>,
-    reported: Option<(String, String)>,
+    /// The last message reported PER ROUTE.
+    ///
+    /// A single slot could only remember one route, and every message is
+    /// route-prefixed so two routes never produce the same one — so with a
+    /// server down and `/account` and `/runs` both failing, each poll found a
+    /// different pair than the one remembered and reported it. The status line
+    /// was repainted every cycle with alternating errors, each clobbered before
+    /// it could be read: the exact repaint the suppression exists to prevent,
+    /// reached with two dead routes instead of one.
+    reported: std::collections::BTreeMap<String, String>,
 }
 
 impl Fetcher {
@@ -166,7 +175,7 @@ impl Fetcher {
             in_flight: HashSet::new(),
             gen: 0,
             error: None,
-            reported: None,
+            reported: std::collections::BTreeMap::new(),
         }
     }
 
@@ -225,9 +234,7 @@ impl Fetcher {
                     // THIS route recovered, so its next failure is a new outage.
                     // Only its own — another route's success says nothing about
                     // whether this one is still broken.
-                    if self.reported.as_ref().is_some_and(|(r, _)| *r == f.route) {
-                        self.reported = None;
-                    }
+                    self.reported.remove(&f.route);
                     snap.insert(f.route, data);
                     changed = true;
                 }
@@ -250,10 +257,10 @@ impl Fetcher {
     /// then silent for the session.
     pub fn take_error(&mut self) -> Option<String> {
         let (route, message) = self.error.take()?;
-        if self.reported.as_ref() == Some(&(route.clone(), message.clone())) {
+        if self.reported.get(&route) == Some(&message) {
             return None;
         }
-        self.reported = Some((route, message.clone()));
+        self.reported.insert(route, message.clone());
         Some(message)
     }
 }
@@ -263,6 +270,53 @@ mod tests {
     use super::*;
     use crate::console::tile::SplitLayout;
     use serde_json::json;
+
+    /// TWO routes failing at once do not defeat the suppression.
+    ///
+    /// Regression: `reported` held one route, and every message is
+    /// route-prefixed so two routes never produce the same one — so with a server
+    /// down each poll found a different pair than the one remembered and reported
+    /// it. The status line was repainted every cycle with alternating errors, each
+    /// clobbered before it could be read: the very repaint the suppression exists
+    /// to prevent. Both earlier tests used a single route.
+    #[test]
+    fn two_routes_failing_at_once_are_each_said_once() {
+        let mut f = Fetcher::new(Client::for_test("http://127.0.0.1:1"));
+        let acct = || Some(("/account".to_string(), "/account: no JSON".to_string()));
+        let runs = || Some(("/runs".to_string(), "/runs: no JSON".to_string()));
+
+        // Each is announced once.
+        f.error = acct();
+        assert!(f.take_error().is_some(), "the first route");
+        f.error = runs();
+        assert!(f.take_error().is_some(), "the second route");
+
+        // And then NEITHER repaints, however they interleave.
+        for _ in 0..5 {
+            f.error = acct();
+            assert_eq!(f.take_error(), None, "/account is not repainted");
+            f.error = runs();
+            assert_eq!(f.take_error(), None, "/runs is not repainted");
+        }
+
+        // One recovering re-arms only ITSELF.
+        let mut snap = Snapshot::default();
+        f.tx.send(Fetched {
+            gen: f.gen,
+            route: "/runs".into(),
+            data: Ok(json!({"runs": []})),
+        })
+        .expect("send");
+        f.drain(&mut snap);
+        f.error = runs();
+        assert!(f.take_error().is_some(), "/runs broke again, so it is said");
+        f.error = acct();
+        assert_eq!(
+            f.take_error(),
+            None,
+            "/account never recovered, so it is still the same outage"
+        );
+    }
 
     /// A route that breaks, recovers and breaks AGAIN is reported again.
     ///

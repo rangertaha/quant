@@ -958,6 +958,9 @@ pub struct App {
     action_menu: Option<ActionMenu>,
     /// Every action event this session has emitted, newest last, bounded.
     action_log: Vec<serde_json::Value>,
+    /// The source names currently in conflict, so a standing conflict is said
+    /// once rather than on every tick.
+    source_conflicts: Vec<String>,
     /// Row actions offered on every grid, from `console/actions.toml`. A pane's
     /// own are merged over these at menu time — see [`super::action`].
     default_actions: Vec<super::action::Action>,
@@ -1226,6 +1229,7 @@ impl App {
             perf: super::perf::Perf::new(),
             action_menu: None,
             action_log: Vec::new(),
+            source_conflicts: Vec::new(),
             default_actions: Vec::new(),
             selected: None,
             drag: None,
@@ -5136,7 +5140,17 @@ impl App {
         // different `sql` or `refresh` cannot both be honoured — the first wins
         // — so the operator is told rather than left with a pane quietly
         // showing another pane's query.
-        for name in self.supervisor.sync(&wanted) {
+        // Reported when the SET of conflicts changes, not on every tick.
+        // `sync_sources` runs once per event-loop iteration and `sync` re-reports
+        // a standing conflict each time, so writing the status here unconditionally
+        // meant any other message — "layout saved", a fetch error, a `:theme`
+        // refusal, a fired alert — was readable for exactly one frame.
+        let conflicts = self.supervisor.sync(&wanted);
+        let changed = conflicts != self.source_conflicts;
+        if changed {
+            self.source_conflicts = conflicts.clone();
+        }
+        for name in conflicts {
             self.health.insert(
                 format!("{SOURCE_PROGRESS}{name}"),
                 (
@@ -5146,10 +5160,12 @@ impl App {
                     Instant::now(),
                 ),
             );
-            self.status = (
-                format!("`{name}`: two panes want different settings — the first is running"),
-                Severity::Warn,
-            );
+            if changed {
+                self.status = (
+                    format!("`{name}`: two panes want different settings — the first is running"),
+                    Severity::Warn,
+                );
+            }
         }
 
         let changed = self.supervisor.drain();
