@@ -49,6 +49,13 @@ Two binaries:
 cells with *tones* (`Focus`, `Danger`, `Muted`), never styles. One theme decides
 what a tone looks like. This is why a theme change needs no widget edits.
 
+**The cursor is a row, not a position.** The grid stores the row's key and
+resolves it to an index against the rows in hand — in `render`, in every key
+handler, and at both ends of a visual selection. A positional cursor drifted
+under a streaming source (which prepends), so the bar crawled off the operator's
+row and `y` submitted rows they had never highlighted. When the row genuinely
+disappears, the clamped index is the fallback.
+
 **Rules compare values, not renderings.** A `GridCell` carries the number it
 displays, and `filters`/`highlights`/`alerts` order by that number. Comparing
 the formatted text is wrong in a way that looks right: a return rendered

@@ -496,15 +496,29 @@ pub struct FiredAlert {
 /// The grid's persistent interaction + config state.
 pub struct Grid {
     mode: Mode,
-    /// Cursor row, an index into the *filtered* rows.
+    /// Cursor row, an index into the *filtered* rows — where the cursor is,
+    /// once [`sel`](Self::sel) has said which row that is.
     cursor: usize,
+    /// The IDENTITY of the row the cursor is on. The index is a position in a
+    /// list that the next refresh may reorder; the key is the row.
+    ///
+    /// A streaming source prepends, so a positional cursor crawled away from
+    /// the row the operator had chosen — visibly, at the rate rows arrived —
+    /// and a visual selection yanked with `y` handed the host rows that had
+    /// never been highlighted. Resolved against the live rows before every
+    /// move, re-remembered after; `None`, or a key no longer present, falls
+    /// back to the clamped index, which is the right answer when the row the
+    /// operator was on has genuinely gone.
+    sel: Option<String>,
     /// Cursor column, an index into the *visible* columns.
     col: usize,
     /// Search query; empty when inactive. `searching` = currently typing it.
     query: String,
     searching: bool,
-    /// Visual-mode selection anchor (the other end is the cursor).
+    /// Visual-mode selection anchor (the other end is the cursor), as an index
+    /// and — for the same reason as [`sel`](Self::sel) — as an identity.
     anchor: Option<usize>,
+    anchor_key: Option<String>,
     /// Edit-mode cursor over the flat list of editable items.
     edit_cursor: usize,
     /// How many columns `edit_items` last put at the front of its flat list.
@@ -599,10 +613,12 @@ impl Grid {
         Grid {
             mode: Mode::Normal,
             cursor: 0,
+            sel: None,
             col: 0,
             query: String::new(),
             searching: false,
             anchor: None,
+            anchor_key: None,
             edit_cursor: 0,
             top: 0,
             last_ncols: 0,
@@ -691,12 +707,62 @@ impl Grid {
         self.is_capturing() || self.mode != Mode::Normal
     }
 
+    /// Where the cursor is in `vis`: the row it is ON if that row is still
+    /// there, else the stored index clamped into range.
+    ///
+    /// Pure, so `render` (which must not mutate) resolves identically to the
+    /// key handlers — the bar is drawn on the row a key would act on.
+    fn cursor_in(&self, vis: &[&GridRow]) -> usize {
+        if let Some(key) = &self.sel {
+            if let Some(i) = vis.iter().position(|r| &r.key == key) {
+                return i;
+            }
+        }
+        self.cursor.min(vis.len().saturating_sub(1))
+    }
+
+    /// The visual anchor's position in `vis`, resolved the same way.
+    fn anchor_in(&self, vis: &[&GridRow]) -> Option<usize> {
+        if let Some(key) = &self.anchor_key {
+            if let Some(i) = vis.iter().position(|r| &r.key == key) {
+                return Some(i);
+            }
+        }
+        self.anchor.map(|a| a.min(vis.len().saturating_sub(1)))
+    }
+
+    /// Bring the stored index back onto the row the operator can see, BEFORE a
+    /// move is applied to it — otherwise `j` moves one row down from wherever
+    /// the row has drifted to, not from where the bar is.
+    fn resolve_cursor(&mut self, columns: &[Column], rows: &[GridRow]) {
+        let vis = self.filtered(columns, rows);
+        self.cursor = self.cursor_in(&vis);
+        if self.anchor.is_some() {
+            self.anchor = self.anchor_in(&vis);
+        }
+    }
+
+    /// Record which row the cursor now points AT, after a move — the identity
+    /// the next refresh will resolve against.
+    fn remember_cursor(&mut self, columns: &[Column], rows: &[GridRow]) {
+        let vis = self.filtered(columns, rows);
+        self.sel = vis.get(self.cursor).map(|r| r.key.clone());
+        // The anchor is remembered on the same terms, and forgotten with the
+        // selection it belongs to — a stale key would resurrect a range the
+        // operator has already cancelled.
+        self.anchor_key = match self.anchor {
+            Some(a) => vis.get(a).map(|r| r.key.clone()),
+            None => None,
+        };
+    }
+
     /// Scroll the cursor by a few rows (mouse wheel). Returns whether it moved.
     pub fn scroll(&mut self, up: bool, columns: &[Column], rows: &[GridRow]) -> bool {
         let n = self.filtered(columns, rows).len();
         if n == 0 {
             return false;
         }
+        self.resolve_cursor(columns, rows);
         const STEP: usize = 3;
         let new = if up {
             self.cursor.saturating_sub(STEP)
@@ -705,6 +771,7 @@ impl Grid {
         };
         if new != self.cursor {
             self.cursor = new;
+            self.remember_cursor(columns, rows);
             true
         } else {
             false
@@ -717,6 +784,9 @@ impl Grid {
         self.query = q.to_string();
         self.searching = false;
         self.cursor = 0;
+        // A new query is a new list: the row that was under the cursor is not
+        // the row that should be under it now.
+        self.sel = None;
     }
 
     /// The current search query, for reporting what a command did.
@@ -742,11 +812,13 @@ impl Grid {
             return false;
         }
         let body_h = self.body_h();
-        let cursor = self.cursor.min(vis.len() - 1);
+        let cursor = self.cursor_in(&vis);
         let top = window_start(self.top, cursor, body_h, vis.len());
         let target = (top + (dy - hdr)).min(vis.len() - 1);
-        if target != self.cursor {
+        if target != cursor {
             self.cursor = target;
+            drop(vis);
+            self.remember_cursor(columns, rows);
             true
         } else {
             false
@@ -757,9 +829,8 @@ impl Grid {
     /// selection identity a host can act on (e.g. the records widget's CRUD).
     pub fn selected_key(&self, columns: &[Column], rows: &[GridRow]) -> Option<String> {
         let visible = self.filtered(columns, rows);
-        visible
-            .get(self.cursor.min(visible.len().saturating_sub(1)))
-            .map(|r| r.key.clone())
+        let i = self.cursor_in(&visible);
+        visible.get(i).map(|r| r.key.clone())
     }
 
     pub fn set_area(&mut self, w: u16, h: u16) {
@@ -878,10 +949,16 @@ impl Grid {
         self.last_ncols = columns.len();
         // A listener sees every key event.
         self.fire_key(chord, columns, rows);
-        let cursor_before = self.cursor;
+        // The cursor is an identity that a refresh may have moved: put the
+        // index back on that row before the key acts on it, and record the row
+        // it lands on afterwards.
+        self.resolve_cursor(columns, rows);
+        let sel_before = self.sel.clone();
         let ev = self.handle_key_inner(chord, columns, rows);
-        // A listener sees cursor moves.
-        if self.cursor != cursor_before {
+        self.remember_cursor(columns, rows);
+        // A listener sees cursor moves — by row, so a refresh that shuffles the
+        // list under a still cursor is not reported as a move.
+        if self.sel != sel_before {
             self.fire_cursor(columns, rows);
         }
         ev
@@ -1094,20 +1171,23 @@ impl Grid {
     }
 
     /// The inclusive `[lo, hi]` row range currently selected in visual mode.
-    fn selection_range(&self, len: usize) -> Option<(usize, usize)> {
-        let anchor = self.anchor?;
-        if self.mode != Mode::Visual || len == 0 {
+    ///
+    /// Both ends are resolved by IDENTITY against the rows in hand, so a
+    /// refresh between `v` and `y` cannot hand the host a range of rows the
+    /// operator never highlighted.
+    fn selection_range(&self, vis: &[&GridRow]) -> Option<(usize, usize)> {
+        if self.mode != Mode::Visual || vis.is_empty() {
             return None;
         }
-        let cur = self.cursor.min(len - 1);
-        let a = anchor.min(len - 1);
-        Some((a.min(cur), a.max(cur)))
+        let anchor = self.anchor_in(vis)?;
+        let cur = self.cursor_in(vis);
+        Some((anchor.min(cur), anchor.max(cur)))
     }
 
     /// The keys of the rows selected in visual mode (empty if not visual).
     fn selected_keys(&self, columns: &[Column], rows: &[GridRow]) -> Vec<String> {
         let vis = self.filtered(columns, rows);
-        match self.selection_range(vis.len()) {
+        match self.selection_range(&vis) {
             Some((lo, hi)) => vis[lo..=hi].iter().map(|r| r.key.clone()).collect(),
             None => Vec::new(),
         }
@@ -1272,10 +1352,7 @@ impl Grid {
             return;
         }
         let vis = self.filtered(columns, rows);
-        let Some(row) = vis
-            .get(self.cursor.min(vis.len().saturating_sub(1)))
-            .copied()
-        else {
+        let Some(row) = vis.get(self.cursor_in(&vis)).copied() else {
             return;
         };
         let fields = row_fields(columns, row);
@@ -1299,9 +1376,7 @@ impl Grid {
             return;
         }
         let vis = self.filtered(columns, rows);
-        let row = vis
-            .get(self.cursor.min(vis.len().saturating_sub(1)))
-            .copied();
+        let row = vis.get(self.cursor_in(&vis)).copied();
         let fields = row.map(|r| row_fields(columns, r));
         let key = row.map(|r| r.key.clone());
         let disp = chord.display();
@@ -1502,7 +1577,9 @@ impl Grid {
             return vec![row_of(vec![Cell::text("no columns").toned(Tone::Muted)])];
         }
         let vis = self.filtered(columns, rows);
-        let cursor = self.cursor.min(vis.len().saturating_sub(1));
+        // By identity, so the bar stays on the operator's row while a streaming
+        // source shuffles the list under it.
+        let cursor = self.cursor_in(&vis);
 
         // Horizontal window: columns fit into the width, keeping the cursor col
         // visible. Column i's source index is looked up from the host row.
@@ -1530,7 +1607,7 @@ impl Grid {
                 .collect(),
         ));
 
-        let selection = self.selection_range(vis.len());
+        let selection = self.selection_range(&vis);
         for (ri, r) in vis.iter().enumerate().skip(top).take(body_h) {
             let is_cursor = ri == cursor;
             let is_selected = !is_cursor && selection.is_some_and(|(lo, hi)| ri >= lo && ri <= hi);
@@ -2292,6 +2369,83 @@ mod tests {
         let out = g.render(&c, &r);
         assert_eq!(out[0].cells.len(), 1, "state column hidden: {:?}", out[0]);
         assert_eq!(out[0].cells[0].text, "NAME");
+    }
+
+    /// The cursor is a ROW, not a position. A streaming source prepends, so a
+    /// positional cursor crawled away from the row the operator chose — at the
+    /// rate rows arrived — and the bar ended up on a row that did not exist
+    /// when they pressed `j`.
+    #[test]
+    fn the_cursor_holds_its_row_when_the_list_grows_underneath() {
+        let c = cols(&["asset"]);
+        let before = rows(&[("r3", &["c"]), ("r2", &["b"]), ("r1", &["a"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(20, 10);
+        g.handle_key(chord('j'), &c, &before); // cursor onto r2
+        assert_eq!(g.selected_key(&c, &before).as_deref(), Some("r2"));
+
+        // Two new rows arrive at the FRONT, the way a stream delivers them.
+        let after = rows(&[
+            ("r5", &["e"]),
+            ("r4", &["d"]),
+            ("r3", &["c"]),
+            ("r2", &["b"]),
+            ("r1", &["a"]),
+        ]);
+        assert_eq!(
+            g.selected_key(&c, &after).as_deref(),
+            Some("r2"),
+            "same row, new position"
+        );
+        // And the bar is drawn on it, not on whatever slid into index 1.
+        let out = g.render(&c, &after);
+        let bar: Vec<&str> = out
+            .iter()
+            .filter(|r| r.cells.iter().all(|cell| cell.tone == Tone::Focus))
+            .map(|r| r.cells[0].text.as_str())
+            .collect();
+        assert_eq!(bar, vec!["b"], "the focus bar is on r2: {out:?}");
+        // A move continues from where the operator sees the bar.
+        g.handle_key(chord('j'), &c, &after);
+        assert_eq!(g.selected_key(&c, &after).as_deref(), Some("r1"));
+
+        // When the row genuinely goes away, the index is the fallback.
+        let gone = rows(&[("r5", &["e"]), ("r4", &["d"])]);
+        assert!(
+            g.selected_key(&c, &gone).is_some(),
+            "still points at a row that exists"
+        );
+    }
+
+    /// A visual selection is a set of ROWS. A refresh between `v` and `y` used
+    /// to hand the host whatever now sat between the two indices — rows the
+    /// operator had never highlighted.
+    #[test]
+    fn a_visual_selection_survives_a_refresh_that_reorders_the_rows() {
+        let c = cols(&["asset"]);
+        let before = rows(&[("r3", &["c"]), ("r2", &["b"]), ("r1", &["a"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(20, 10);
+        g.handle_key(chord('j'), &c, &before); // onto r2
+        g.handle_key(chord('v'), &c, &before); // anchor on r2
+        g.handle_key(chord('j'), &c, &before); // extend to r1
+
+        let after = rows(&[
+            ("r5", &["e"]),
+            ("r4", &["d"]),
+            ("r3", &["c"]),
+            ("r2", &["b"]),
+            ("r1", &["a"]),
+        ]);
+        let ev = g.handle_key(chord('y'), &c, &after);
+        match ev {
+            GridEvent::Submit(keys) => assert_eq!(
+                keys,
+                vec!["r2".to_string(), "r1".to_string()],
+                "the rows that were highlighted, not the positions"
+            ),
+            other => panic!("expected Submit, got {other:?}"),
+        }
     }
 
     /// A rule orders by the VALUE a cell renders, not by its rendering.
