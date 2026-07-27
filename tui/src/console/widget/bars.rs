@@ -263,10 +263,11 @@ fn money(v: f64) -> String {
 
 impl Widget for BarsWidget {
     fn meta(&self) -> WidgetMeta {
-        WidgetMeta {
-            min_w: 34,
-            min_h: 3,
-        }
+        // The SHARED grid floor. This widget declared its own 34×3 — a
+        // guess at how wide its columns happen to be — and a pane narrower
+        // than the guess drew a placeholder instead of the data the grid
+        // would have windowed to fit.
+        WidgetMeta::grid()
     }
 
     /// None: it generates its own data, so it works with nothing running.

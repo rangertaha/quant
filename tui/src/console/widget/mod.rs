@@ -109,7 +109,7 @@ pub struct Row {
 }
 
 /// A widget's static shape — drives the min-size render rule.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WidgetMeta {
     pub min_w: u16,
     pub min_h: u16,
@@ -117,6 +117,12 @@ pub struct WidgetMeta {
 
 impl WidgetMeta {
     /// The floor every GRID-backed widget shares.
+    ///
+    /// New grid widgets take their `meta()` from here and nowhere else — the
+    /// class test `every_grid_backed_widget_inherits_the_whole_grid_contract`
+    /// fails the build for one that rolls its own, because the failure it
+    /// causes is invisible: the pane just draws a placeholder, in the narrow
+    /// layouts nobody tests in.
     ///
     /// ONE definition rather than a number per widget. Each grid widget used to
     /// declare its own (24, 28, 20, 16 …), which was a guess at how wide its
@@ -919,6 +925,16 @@ mod tests {
             assert!(
                 w.mode().is_some(),
                 "{kind}: the search mode shows in the title"
+            );
+            // And the SIZE the pane must reach before it draws at all. A grid
+            // windows its own columns to whatever width it is given, so the
+            // only honest minimum is the shared one — a widget that guessed at
+            // how wide its columns happened to be drew a `▢` placeholder
+            // instead of the data it could have shown.
+            assert_eq!(
+                w.meta(),
+                WidgetMeta::grid(),
+                "{kind}: a grid widget takes its minimum size from                  `WidgetMeta::grid()`, not a guess of its own"
             );
         }
         assert!(checked >= 9, "the grid widgets were actually exercised");
