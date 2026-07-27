@@ -1207,6 +1207,32 @@ impl App {
         }
     }
 
+    /// Whether the `:` line owns input — for tests asserting the console is
+    /// still responsive.
+    #[cfg(test)]
+    fn input_owner_is_command_line(&self) -> bool {
+        matches!(self.input_owner(), Owner::CommandLine)
+    }
+
+    /// Drop a DETAIL buffer that has outlived the editor it belongs to.
+    ///
+    /// `input_owner` claims `Owner::DetailField` whenever `detail_edit` is
+    /// `Some`, but `detail_key` refuses to serve unless the config editor is
+    /// open on the DETAIL tab. Nothing used to clear the buffer when the editor
+    /// closed, and `Some` with the editor shut is reachable — clicking SAVE
+    /// while typing a Name does it, because SAVE routes `Esc` to the widget,
+    /// which leaves edit mode and closes the editor underneath the buffer.
+    ///
+    /// In that state the owner swallowed every KEY and `modal_open()` swallowed
+    /// every CLICK, leaving only Ctrl-C: the console had to be killed. Rather
+    /// than teach the owner to tolerate the stale state, the state is not
+    /// allowed to persist.
+    fn drop_orphaned_detail_edit(&mut self) {
+        if self.detail_edit.is_some() && !self.config_modal_open() {
+            self.detail_edit = None;
+        }
+    }
+
     pub fn handle_key(&mut self, k: KeyEvent) {
         self.dirty = true;
         // Focus may have moved since the last key (a click, a command). Pick up
@@ -1217,6 +1243,7 @@ impl App {
         self.sync_editor_focus();
         self.handle_key_inner(k);
         self.sync_editor_focus();
+        self.drop_orphaned_detail_edit();
     }
 
     fn handle_key_inner(&mut self, k: KeyEvent) {
@@ -2421,6 +2448,10 @@ impl App {
         self.sync_editor_focus();
         self.handle_mouse_inner(col, row);
         self.sync_editor_focus();
+        // A click can close the editor underneath a field being typed into —
+        // SAVE does exactly that. Checked here, after the handler, because that
+        // is where the editor's state settles.
+        self.drop_orphaned_detail_edit();
     }
 
     fn handle_mouse_inner(&mut self, col: u16, row: u16) {
@@ -2932,9 +2963,12 @@ impl App {
         let wanted: Vec<super::source::Config> = super::fetch::visible_needs(&self.tree)
             .sources
             .iter()
-            .filter_map(|name| {
-                let src = self.sources.iter().find(|s| &s.name == name)?;
-                Some(src.config(None, None))
+            .filter_map(|need| {
+                let src = self.sources.iter().find(|s| s.name == need.name)?;
+                // The widget's own SQL and cadence win over the file's, which
+                // are defaults. Passing `None, None` here threw away everything
+                // the operator typed on the SOURCE tab.
+                Some(src.config(need.query.as_deref(), need.refresh.as_deref()))
             })
             .collect();
         self.supervisor.sync(&wanted);
@@ -5442,6 +5476,50 @@ mod tests {
     /// so it takes the middle of the body rather than rising from the bottom
     /// edge clipped to a fraction of the height — which cut off the very list
     /// it exists to show.
+    /// Clicking SAVE while typing a DETAIL field used to LOCK THE CONSOLE.
+    ///
+    /// SAVE routes `Esc` to the widget, which leaves edit mode and closes the
+    /// editor. The half-typed buffer survived, so `input_owner` kept claiming
+    /// `Owner::DetailField` while `detail_key` refused to serve — every key
+    /// swallowed — and `modal_open()` swallowed every click too. Only Ctrl-C
+    /// escaped.
+    #[test]
+    fn saving_while_typing_a_detail_field_does_not_lock_the_console() {
+        use crossterm::event::KeyCode;
+        let mut app = sample_app();
+        let _ = frame(&mut app, 100, 30);
+        // Into the config editor, DETAIL tab, editing the Name.
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.handle_key(key(KeyCode::Char('D'), false));
+        app.handle_key(key(KeyCode::Enter, false));
+        app.handle_key(key(KeyCode::Char('x'), false));
+        assert!(app.detail_edit.is_some(), "a field is capturing");
+
+        // Close the editor out from under the buffer, the way SAVE does.
+        app.route_to_widget(Chord {
+            code: KeyCode::Esc,
+            ctrl: false,
+            alt: false,
+        });
+        app.sync_editor_focus();
+        app.drop_orphaned_detail_edit();
+        assert!(
+            !app.config_modal_open(),
+            "the editor closed, which is the whole setup"
+        );
+        assert!(
+            app.detail_edit.is_none(),
+            "a buffer that outlived its editor swallows every key and click"
+        );
+
+        // The console still responds: a quit binding reaches the app.
+        app.handle_key(key(KeyCode::Char(':'), false));
+        assert!(
+            app.input_owner_is_command_line(),
+            "keys reach the console again"
+        );
+    }
+
     /// A form field is a real text box: the caret moves, and an edit lands
     /// where the caret is.
     ///

@@ -23,7 +23,23 @@ use super::widget::{self, DataKey, Snapshot};
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Needs {
     pub routes: Vec<String>,
-    pub sources: Vec<String>,
+    /// The sources wanted, each with the widget's own overrides.
+    pub sources: Vec<SourceNeed>,
+}
+
+/// A source a widget wants, and how THAT widget wants it read.
+///
+/// The name alone was not enough: `sources.json` holds defaults, and the SOURCE
+/// tab lets an operator give one widget its own SQL and its own interval. Asking
+/// only for the name silently dropped both, so an operator could write a query,
+/// save it, watch it on screen, and have the driver run the file's empty one.
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceNeed {
+    pub name: String,
+    /// The widget's SQL, if it set any.
+    pub query: Option<String>,
+    /// The widget's ⟳ interval, if it set one.
+    pub refresh: Option<String>,
 }
 
 pub fn visible_needs(tree: &Tile) -> Needs {
@@ -41,17 +57,30 @@ pub fn visible_routes(tree: &Tile) -> Vec<String> {
     visible_needs(tree).routes
 }
 
-fn collect(t: &Tile, routes: &mut BTreeSet<String>, sources: &mut BTreeSet<String>) {
+fn collect(t: &Tile, routes: &mut BTreeSet<String>, sources: &mut BTreeSet<SourceNeed>) {
     match t {
         Tile::Leaf { widget, .. } => {
             if let Some(w) = widget::build(&widget.kind, &widget.config) {
+                let text = |k: &str| {
+                    widget
+                        .config
+                        .get(k)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                };
                 for need in w.data_needs() {
                     match need {
                         DataKey::Route(r) => {
                             routes.insert(r);
                         }
-                        DataKey::Source(s) => {
-                            sources.insert(s);
+                        DataKey::Source(name) => {
+                            sources.insert(SourceNeed {
+                                name,
+                                query: text("sql"),
+                                refresh: text("refresh"),
+                            });
                         }
                     }
                 }
@@ -231,8 +260,8 @@ mod tests {
         let needs = visible_needs(&t);
         assert_eq!(needs.routes, vec!["/bots".to_string()]);
         assert_eq!(
-            needs.sources,
-            vec!["books".to_string()],
+            needs.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["books"],
             "the hidden tab's source is not started just by existing"
         );
         // The thin wrapper agrees with the walk it delegates to.
@@ -243,7 +272,10 @@ mod tests {
         }
         let needs = visible_needs(&t);
         assert!(needs.routes.is_empty());
-        assert_eq!(needs.sources, vec!["ledger".to_string()]);
+        assert_eq!(
+            needs.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["ledger"]
+        );
     }
 
     #[test]

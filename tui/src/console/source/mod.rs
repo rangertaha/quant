@@ -209,11 +209,18 @@ pub(crate) enum Note {
 pub struct Sink {
     tx: mpsc::Sender<Event>,
     dropped: Arc<AtomicU64>,
+    /// Batches accepted since the attempt began — the evidence that a
+    /// connection actually WORKED before it broke.
+    delivered: Arc<AtomicU64>,
 }
 
 impl Sink {
     pub(crate) fn new(tx: mpsc::Sender<Event>, dropped: Arc<AtomicU64>) -> Sink {
-        Sink { tx, dropped }
+        Sink {
+            tx,
+            dropped,
+            delivered: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Declare the columns. Call before the first batch; a driver whose shape
@@ -230,7 +237,10 @@ impl Sink {
 
     fn offer(&self, ev: Event) -> bool {
         match self.tx.try_send(ev) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.delivered.fetch_add(1, Ordering::Relaxed);
+                true
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 false
@@ -246,6 +256,11 @@ impl Sink {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Whether this attempt has delivered anything at all.
+    pub(crate) fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::Relaxed)
+    }
+
     /// Forget the drop count, at the start of a fresh attempt.
     ///
     /// Reset HERE, in the producer's timeline, rather than when the supervisor
@@ -254,6 +269,7 @@ impl Sink {
     /// have already happened on the new connection.
     pub(crate) fn reset_dropped(&self) {
         self.dropped.store(0, Ordering::Relaxed);
+        self.delivered.store(0, Ordering::Relaxed);
     }
 
     /// Try to report a lifecycle transition without counting a failure as data

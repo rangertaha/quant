@@ -20,11 +20,20 @@ use tokio::sync::{mpsc, watch};
 use super::{build, Batch, Cancel, Config, Event, Note, Sink, State, SINK_CAPACITY, WINDOW};
 use crate::console::grid::{Column, GridRow};
 
-/// How many times a transient failure is retried before a source is left
-/// [`State::Failed`] for the operator. Six attempts at the backoff below spans
-/// about two minutes — long enough to ride out a database restart, short enough
-/// that a genuinely broken source is not still pretending at breakfast.
-pub const MAX_ATTEMPTS: u32 = 6;
+/// How many CONSECUTIVE failures before a source is left [`State::Failed`] for
+/// the operator.
+///
+/// Consecutive is the important word: the count resets as soon as an attempt
+/// delivers anything, so a source that blips once an hour and recovers each
+/// time never exhausts it. Counting failures over the whole process lifetime
+/// meant a healthy source that had survived six unrelated hiccups was retired
+/// permanently.
+///
+/// Eight attempts at the backoff below spans about a minute
+/// (0.5 + 1 + 2 + 4 + 8 + 16 + 30), which rides out a database restart. Six
+/// spanned ~15s despite the comment here claiming two minutes, and never
+/// reached [`BACKOFF_CAP`] at all — the cap was unreachable code.
+pub const MAX_ATTEMPTS: u32 = 8;
 
 /// First retry delay; doubles per attempt up to [`BACKOFF_CAP`].
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
@@ -42,6 +51,9 @@ pub struct Service {
     /// "running but empty" diagnosis.
     received: u64,
     dropped: Arc<AtomicU64>,
+    /// The drop count as of the previous drain, so `drain` can tell a FRESH
+    /// loss from an old one it has already reported.
+    dropped_seen: u64,
     last_row_at: Option<Instant>,
     started_at: Instant,
     rx: mpsc::Receiver<Event>,
@@ -167,6 +179,7 @@ impl Supervisor {
             rows: Vec::new(),
             received: 0,
             dropped: Arc::clone(&dropped),
+            dropped_seen: 0,
             last_row_at: None,
             started_at: Instant::now(),
             rx,
@@ -237,17 +250,29 @@ impl Supervisor {
             }
             // Lag is observed here rather than reported by the driver: the
             // driver knows it dropped a batch, but only the supervisor knows
-            // whether that is still true after a drain. `Starting` counts too —
-            // a sink that overflows before the first drain leaves the service
-            // still showing `starting` with rows already lost.
+            // whether that is still true after a drain.
+            //
+            // Keyed on FRESH drops, not on the running total. A one-off burst
+            // used to pin a service at `lagging` for the life of the
+            // connection: the total never fell, and `apply` refused to restore
+            // `Running` while lagging, so a feed that dropped five batches at
+            // connect and then ran cleanly for eight hours still read `lagging`
+            // — the state word lying in the other direction.
             let dropped = svc.dropped();
-            match (&svc.state, dropped) {
-                (State::Running | State::Starting, d) if d > 0 => {
-                    svc.state = State::Lagging { dropped: d };
+            let fresh = dropped > svc.dropped_seen;
+            svc.dropped_seen = dropped;
+            match (&svc.state, fresh) {
+                (State::Running | State::Starting, true) => {
+                    svc.state = State::Lagging { dropped };
                     changed = true;
                 }
-                (State::Lagging { dropped: shown }, d) if *shown != d => {
-                    svc.state = State::Lagging { dropped: d };
+                (State::Lagging { .. }, true) => {
+                    svc.state = State::Lagging { dropped };
+                    changed = true;
+                }
+                // Caught up: no new losses this drain, so stop saying so.
+                (State::Lagging { .. }, false) => {
+                    svc.state = State::Running;
                     changed = true;
                 }
                 _ => {}
@@ -279,7 +304,7 @@ fn apply(svc: &mut Service, ev: Event) {
             // Rows arriving is what "running" means. It also clears a stale
             // `Retrying` — a reconnect that starts delivering has recovered,
             // whatever the last error said.
-            if !matches!(svc.state, State::Lagging { .. } | State::Stopped) {
+            if !matches!(svc.state, State::Stopped) {
                 svc.state = State::Running;
             }
         }
@@ -324,6 +349,14 @@ async fn service_loop(
                     // Cancellation often surfaces as a broken read. Reporting it
                     // as a failure would make every shutdown look like a fault.
                     return;
+                }
+                // An attempt that delivered rows was a WORKING connection. What
+                // follows is a fresh failure, not the next step of an old one:
+                // a polling driver only returns on error, so without this every
+                // blip over the process lifetime accumulated and a source that
+                // was up 99.9% of the day retired itself by evening.
+                if sink.delivered() > 0 {
+                    attempt = 0;
                 }
                 attempt += 1;
                 let fatal = !e.retryable() || attempt >= MAX_ATTEMPTS;
@@ -489,6 +522,7 @@ mod tests {
                 rows: Vec::new(),
                 received: 0,
                 dropped: Arc::clone(&dropped),
+                dropped_seen: 0,
                 last_row_at: None,
                 started_at: Instant::now(),
                 rx,
@@ -585,6 +619,53 @@ mod tests {
         assert_eq!(*sup.get("s").expect("svc").state(), State::Running);
     }
 
+    /// A source that RECOVERS starts its retry budget over.
+    ///
+    /// The count is of CONSECUTIVE failures. Counted over the process lifetime,
+    /// an `http` source against a service redeployed once an hour incremented
+    /// on every deploy, streamed perfectly in between, and retired itself
+    /// permanently on the sixth — after being up 99.9% of the day.
+    #[tokio::test(start_paused = true)]
+    async fn a_recovery_resets_the_retry_budget() {
+        let mut sup = Supervisor::new();
+        // Alternate: fail, work, fail, work, … far more times than
+        // MAX_ATTEMPTS. None of the failures is consecutive, so none is fatal.
+        let mut runs = Vec::new();
+        for _ in 0..(MAX_ATTEMPTS * 2 + 4) {
+            runs.push(Step::SendThenFail(vec![Batch::Replace(vec![row("a")])]));
+        }
+        scripted(&mut sup, "s", runs);
+        for _ in 0..20_000 {
+            sup.drain();
+            if matches!(sup.get("s").map(Service::state), Some(State::Failed { .. })) {
+                panic!("a source that keeps recovering was retired");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A one-off burst must not pin the service at `lagging` forever.
+    #[tokio::test]
+    async fn lag_clears_once_the_service_catches_up() {
+        let mut sup = Supervisor::new();
+        let batches: Vec<Batch> = (0..SINK_CAPACITY + 10)
+            .map(|i| Batch::Append(vec![row(&i.to_string())]))
+            .collect();
+        scripted(&mut sup, "s", vec![Step::Send(batches)]);
+        drain_until(&mut sup, "s", |s| {
+            matches!(s.state(), State::Lagging { .. })
+        })
+        .await;
+        // The driver has stopped producing; nothing new is being lost. The
+        // total never falls, so a state keyed on the total would say `lagging`
+        // for the life of the connection.
+        drain_until(&mut sup, "s", |s| *s.state() == State::Running).await;
+        assert!(
+            sup.get("s").expect("svc").dropped() > 0,
+            "the loss is still COUNTED, it just is not the current state"
+        );
+    }
+
     #[tokio::test]
     async fn a_config_error_fails_immediately_instead_of_retrying() {
         let mut sup = Supervisor::new();
@@ -613,9 +694,9 @@ mod tests {
         scripted(&mut sup, "s", runs);
         // Each iteration advances virtual time by its own 5ms sleep — the
         // runtime jumps to the EARLIEST deadline, which is this loop's, not the
-        // backoff's. Six attempts span ~15s of schedule, so the budget has to
-        // cover it: 8000 × 5ms = 40s virtual, and none of it is real.
-        for _ in 0..8000 {
+        // backoff's. Eight attempts span ~62s of schedule, so the budget has to
+        // cover it: 20000 × 5ms = 100s virtual, and none of it is real.
+        for _ in 0..20_000 {
             sup.drain();
             if matches!(sup.get("s").map(Service::state), Some(State::Failed { .. })) {
                 assert_eq!(
