@@ -137,13 +137,47 @@ impl Supervisor {
         self.services.contains_key(name)
     }
 
-    /// Make the running set match `wanted`.
+    /// Make the running set match `wanted`. Returns the names `wanted` asked
+    /// for TWICE with different settings — see below.
     ///
     /// Starts a service for every wanted config that is not running and has not
     /// been halted; stops and forgets every running one no longer wanted.
     /// Idempotent — call it every tick.
-    pub fn sync(&mut self, wanted: &[Config]) {
+    ///
+    /// **One name, one service.** `services` is keyed by name, and it used to
+    /// be only a convention that `wanted` held one config per name — the caller
+    /// builds it from the visible panes, and two panes reading the same source
+    /// with different `sql` or `refresh` produce two configs under one name.
+    /// The loop below then matched the running service against the first
+    /// (mismatch → start), and against the second (mismatch → start again),
+    /// every tick: with the console's 200 ms poll that is five to ten driver
+    /// spawns and cancels a SECOND, forever, each `start` rebuilding the
+    /// service with empty rows — so both panes showed a permanently blank grid
+    /// and an `http`/`sse` source reconnected several times a second.
+    ///
+    /// Now the first config for a name wins and the rest are REPORTED. A
+    /// deterministic winner with a warning beats an arbitrary one in silence:
+    /// the operator has two panes that disagree about what they are asking for,
+    /// and only they can say which is right.
+    pub fn sync(&mut self, wanted: &[Config]) -> Vec<String> {
+        // Collapse to one config per name FIRST, so the rest of this function
+        // works in the same keyspace as `services` does.
+        let mut first: Vec<&Config> = Vec::new();
+        let mut conflicts: Vec<String> = Vec::new();
         for cfg in wanted {
+            match first.iter().find(|k| k.name == cfg.name) {
+                // The same pane's config asked for twice is not a conflict —
+                // two panes reading a source identically is the normal case.
+                Some(kept) if *kept == cfg => {}
+                Some(_) => {
+                    if !conflicts.contains(&cfg.name) {
+                        conflicts.push(cfg.name.clone());
+                    }
+                }
+                None => first.push(cfg),
+            }
+        }
+        for cfg in first {
             if self.halted.contains_key(&cfg.name) {
                 continue;
             }
@@ -173,6 +207,7 @@ impl Supervisor {
         // otherwise re-adding it to the config would silently never start.
         self.halted
             .retain(|name, ()| keep.iter().any(|k| k == name));
+        conflicts
     }
 
     /// Start one source now, replacing any service already under that name.
@@ -877,6 +912,51 @@ mod tests {
         // at the call site.
         sup.sync(&[Config::new("a", "http")]);
         assert!(sup.is_running("a") && !sup.is_running("b"));
+    }
+
+    /// Two panes asking for the SAME source with DIFFERENT settings must not
+    /// make the supervisor restart it on every tick.
+    ///
+    /// Regression: `services` is keyed by name but `wanted` was not, so the
+    /// running service mismatched the first config (→ start) and then the
+    /// second (→ start again), every tick. At the console's 200 ms poll that is
+    /// five to ten spawns and cancels a second, forever — and because `start`
+    /// rebuilds the service with empty rows, BOTH panes showed a permanently
+    /// blank grid.
+    #[tokio::test]
+    async fn two_configs_for_one_name_do_not_restart_each_other_forever() {
+        let mut sup = Supervisor::new();
+        let mut a = Config::new("feed", "scripted");
+        a.query = "SELECT 1".into();
+        let mut b = Config::new("feed", "scripted");
+        b.query = "SELECT 2".into();
+
+        let conflicts = sup.sync(&[a.clone(), b.clone()]);
+        assert_eq!(conflicts, vec!["feed".to_string()], "and it says so");
+        assert_eq!(sup.services().count(), 1, "one name, one service");
+        let running = sup
+            .services()
+            .next()
+            .map(|(_, s)| s.cfg.clone())
+            .expect("a service");
+        assert_eq!(running, a, "the FIRST config wins, deterministically");
+
+        // The point: further identical ticks start nothing. `started_at` is the
+        // witness — `start` builds a whole new Service, so a restart moves it.
+        let born = sup.services().next().map(|(_, s)| s.started_at).expect("one");
+        for _ in 0..5 {
+            let again = sup.sync(&[a.clone(), b.clone()]);
+            assert_eq!(again, vec!["feed".to_string()], "still reported");
+        }
+        let now = sup.services().next().map(|(_, s)| s.started_at).expect("one");
+        assert_eq!(born, now, "the service was never torn down and rebuilt");
+
+        // The SAME config twice is not a conflict — two panes reading a source
+        // identically is the normal case.
+        assert!(
+            sup.sync(&[a.clone(), a.clone()]).is_empty(),
+            "identical duplicates are fine"
+        );
     }
 
     /// Editing a source's query restarts it. Keyed on the name alone, the

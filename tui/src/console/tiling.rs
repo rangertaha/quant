@@ -4808,7 +4808,25 @@ impl App {
                 Some(src.config(need.query.as_deref(), need.refresh.as_deref()))
             })
             .collect();
-        self.supervisor.sync(&wanted);
+        // One name, one service. Two panes reading the same source with
+        // different `sql` or `refresh` cannot both be honoured — the first wins
+        // — so the operator is told rather than left with a pane quietly
+        // showing another pane's query.
+        for name in self.supervisor.sync(&wanted) {
+            self.health.insert(
+                format!("{SOURCE_PROGRESS}{name}"),
+                (
+                    super::widget::Health::Degraded(format!(
+                        "two panes want different settings for `{name}` — the first is running"
+                    )),
+                    Instant::now(),
+                ),
+            );
+            self.status = (
+                format!("`{name}`: two panes want different settings — the first is running"),
+                Severity::Warn,
+            );
+        }
 
         let changed = self.supervisor.drain();
         // What each service should be reporting on the progress surface, decided
