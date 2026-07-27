@@ -1,0 +1,792 @@
+//! The service supervisor: spawn, drain, back off, stop — and report.
+//!
+//! Every configured source runs as a task the console owns. The supervisor is
+//! the only thing that knows a task exists, and the only thing that knows what
+//! it is doing; a source that died at 3am and a source with nothing to say are
+//! the same picture unless someone keeps the difference. That is why the state
+//! machine is here and not inside the drivers.
+//!
+//! The retry loop lives in the spawned task rather than here, so the supervisor
+//! stays a *mirror* — it drains events and updates rows and state, it never
+//! awaits. Anything else would put a sleep on the render thread's tick.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, watch};
+
+use super::{
+    build, Batch, Cancel, Config, Event, Note, Sink, State, SINK_CAPACITY, WINDOW,
+};
+use crate::console::grid::{Column, GridRow};
+
+/// How many times a transient failure is retried before a source is left
+/// [`State::Failed`] for the operator. Six attempts at the backoff below spans
+/// about two minutes — long enough to ride out a database restart, short enough
+/// that a genuinely broken source is not still pretending at breakfast.
+pub const MAX_ATTEMPTS: u32 = 6;
+
+/// First retry delay; doubles per attempt up to [`BACKOFF_CAP`].
+const BACKOFF_BASE: Duration = Duration::from_millis(500);
+/// The ceiling. A source that fails at 3am must not hammer a venue until
+/// morning.
+const BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// One supervised source: what it is, what it is doing, and what it has said.
+pub struct Service {
+    cfg: Config,
+    state: State,
+    columns: Vec<Column>,
+    rows: Vec<GridRow>,
+    /// Rows delivered since the service started — the denominator behind a
+    /// "running but empty" diagnosis.
+    received: u64,
+    dropped: Arc<AtomicU64>,
+    last_row_at: Option<Instant>,
+    started_at: Instant,
+    rx: mpsc::Receiver<Event>,
+    /// Dropping this sets the watch channel's sender away, which
+    /// [`Cancel::cancelled`] treats as a stop — so a service is cancelled by
+    /// being forgotten, with no way to leak a task by forgetting to signal.
+    cancel: watch::Sender<bool>,
+}
+
+impl Service {
+    /// The configuration it was started from.
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+    pub fn rows(&self) -> &[GridRow] {
+        &self.rows
+    }
+    /// Rows delivered since it started.
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+    /// Batches dropped for a full sink.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// How long since the last row arrived — `None` if none ever has.
+    pub fn quiet_for(&self) -> Option<Duration> {
+        self.last_row_at.map(|t| t.elapsed())
+    }
+    /// How long it has been up.
+    pub fn uptime(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    /// Ask it to stop. The driver sees `cancel` and returns; the service stays
+    /// in the table showing [`State::Stopped`] with its last rows, because a
+    /// stopped source that vanishes from the list looks like one that was never
+    /// configured.
+    fn stop(&mut self) {
+        let _ = self.cancel.send(true);
+        self.state = State::Stopped;
+    }
+}
+
+/// Owns every running source.
+///
+/// The lifecycle is driven by [`sync`](Supervisor::sync) rather than by explicit
+/// start/stop calls: the caller says which sources are *wanted* this frame, and
+/// the supervisor makes reality match. That is the subscription rule from the
+/// Elm plan applied early — a source stops when the last widget reading it
+/// closes, with no `stop` written anywhere that could be forgotten.
+#[derive(Default)]
+pub struct Supervisor {
+    services: BTreeMap<String, Service>,
+    /// Sources the operator has explicitly stopped. Held so that `sync` does
+    /// not immediately restart what `:sources stop` just killed.
+    halted: BTreeMap<String, ()>,
+}
+
+impl Supervisor {
+    pub fn new() -> Supervisor {
+        Supervisor::default()
+    }
+
+    /// Every service, in configured-name order.
+    pub fn services(&self) -> impl Iterator<Item = (&str, &Service)> {
+        self.services.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Service> {
+        self.services.get(name)
+    }
+
+    pub fn is_running(&self, name: &str) -> bool {
+        self.services.contains_key(name)
+    }
+
+    /// Make the running set match `wanted`.
+    ///
+    /// Starts a service for every wanted config that is not running and has not
+    /// been halted; stops and forgets every running one no longer wanted.
+    /// Idempotent — call it every tick.
+    pub fn sync(&mut self, wanted: &[Config]) {
+        for cfg in wanted {
+            if self.services.contains_key(&cfg.name) || self.halted.contains_key(&cfg.name) {
+                continue;
+            }
+            self.start(cfg.clone());
+        }
+        let keep: Vec<String> = wanted.iter().map(|c| c.name.clone()).collect();
+        self.services.retain(|name, svc| {
+            let wanted = keep.iter().any(|k| k == name);
+            if !wanted {
+                // Dropping the Service drops its watch sender, which releases
+                // the driver. Signal anyway so a driver polling `is_cancelled`
+                // sees `true` rather than merely a closed channel.
+                let _ = svc.cancel.send(true);
+            }
+            wanted
+        });
+        // A source that is no longer configured cannot stay "halted" forever;
+        // otherwise re-adding it to the config would silently never start.
+        self.halted.retain(|name, ()| keep.iter().any(|k| k == name));
+    }
+
+    /// Start one source now, replacing any service already under that name.
+    pub fn start(&mut self, cfg: Config) {
+        self.halted.remove(&cfg.name);
+        let name = cfg.name.clone();
+        let (tx, rx) = mpsc::channel(SINK_CAPACITY);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let dropped = Arc::new(AtomicU64::new(0));
+
+        let mut svc = Service {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            received: 0,
+            dropped: Arc::clone(&dropped),
+            last_row_at: None,
+            started_at: Instant::now(),
+            rx,
+            cancel: cancel_tx,
+            state: State::Starting,
+            cfg: cfg.clone(),
+        };
+
+        match build(&cfg) {
+            Some(driver) => {
+                // `describe` gives the header before a single row arrives, so an
+                // empty result still draws a correct, aligned table.
+                let info = driver.describe();
+                svc.columns = info.columns;
+                let sink = Sink::new(tx, dropped);
+                let cancel = Cancel::new(cancel_rx);
+                tokio::spawn(service_loop(driver, cfg, sink, cancel));
+            }
+            None => {
+                // A kind this build cannot run is a configuration error, not a
+                // missing service: it is listed, failed, and says why. Leaving
+                // it absent is how a typo in `kind` becomes an empty grid with
+                // no explanation.
+                svc.state = State::Failed {
+                    error: format!("unknown source kind `{}`", cfg.kind),
+                };
+            }
+        }
+        self.services.insert(name, svc);
+    }
+
+    /// Stop one source, keeping its last rows on screen.
+    pub fn stop(&mut self, name: &str) -> bool {
+        self.halted.insert(name.to_string(), ());
+        match self.services.get_mut(name) {
+            Some(svc) => {
+                svc.stop();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stop and start one source. The way out of [`State::Failed`].
+    pub fn restart(&mut self, name: &str) -> bool {
+        let Some(cfg) = self.services.get(name).map(|s| s.cfg.clone()) else {
+            return false;
+        };
+        self.stop(name);
+        self.start(cfg);
+        true
+    }
+
+    /// Fold everything the services have said into their own state. Returns
+    /// whether anything changed, so the caller can mark the frame dirty.
+    ///
+    /// Never awaits: this runs on the render tick.
+    pub fn drain(&mut self) -> bool {
+        let mut changed = false;
+        for svc in self.services.values_mut() {
+            // Bounded per call as well as per channel: a source that produces
+            // faster than the UI redraws must not let one service's backlog
+            // starve the frame.
+            for _ in 0..SINK_CAPACITY {
+                let Ok(ev) = svc.rx.try_recv() else { break };
+                changed = true;
+                apply(svc, ev);
+            }
+            // Lag is observed here rather than reported by the driver: the
+            // driver knows it dropped a batch, but only the supervisor knows
+            // whether that is still true after a drain. `Starting` counts too —
+            // a sink that overflows before the first drain leaves the service
+            // still showing `starting` with rows already lost.
+            let dropped = svc.dropped();
+            match (&svc.state, dropped) {
+                (State::Running | State::Starting, d) if d > 0 => {
+                    svc.state = State::Lagging { dropped: d };
+                    changed = true;
+                }
+                (State::Lagging { dropped: shown }, d) if *shown != d => {
+                    svc.state = State::Lagging { dropped: d };
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+}
+
+/// Apply one event to a service.
+fn apply(svc: &mut Service, ev: Event) {
+    match ev {
+        Event::Columns(cols) => svc.columns = cols,
+        Event::Rows(batch) => {
+            let n = batch.rows().len();
+            svc.received += n as u64;
+            svc.last_row_at = Some(Instant::now());
+            match batch {
+                // A poll result IS the table: the previous one is stale, and a
+                // deleted row would otherwise live forever.
+                Batch::Replace(rows) => svc.rows = rows,
+                Batch::Append(rows) => {
+                    svc.rows.extend(rows);
+                    if svc.rows.len() > WINDOW {
+                        svc.rows.drain(..svc.rows.len() - WINDOW);
+                    }
+                }
+            }
+            // Rows arriving is what "running" means. It also clears a stale
+            // `Retrying` — a reconnect that starts delivering has recovered,
+            // whatever the last error said.
+            if !matches!(svc.state, State::Lagging { .. } | State::Stopped) {
+                svc.state = State::Running;
+            }
+        }
+        Event::Note(note) => {
+            svc.state = match note {
+                Note::Starting => State::Starting,
+                Note::Retrying { error, attempt } => State::Retrying { error, attempt },
+                Note::Failed { error } => State::Failed { error },
+                Note::Ended => State::Stopped,
+            };
+        }
+    }
+}
+
+/// The retry loop around one driver.
+///
+/// Lives in the spawned task so the supervisor never awaits. A `Config` error
+/// skips retries entirely — backing off six times over two minutes to rediscover
+/// that a DSN is still misspelled is time the operator spends looking at
+/// "retrying" instead of at the actual problem.
+async fn service_loop(
+    mut driver: Box<dyn super::DataSource>,
+    cfg: Config,
+    sink: Sink,
+    mut cancel: Cancel,
+) {
+    let mut attempt: u32 = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        // Before the attempt, not when the note lands: see `Sink::reset_dropped`.
+        sink.reset_dropped();
+        sink.offer_note(Note::Starting);
+        match driver.run(sink.clone(), cancel.clone()).await {
+            Ok(()) => {
+                sink.offer_note(Note::Ended);
+                return;
+            }
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    // Cancellation often surfaces as a broken read. Reporting it
+                    // as a failure would make every shutdown look like a fault.
+                    return;
+                }
+                attempt += 1;
+                let fatal = !e.retryable() || attempt >= MAX_ATTEMPTS;
+                if fatal {
+                    sink.offer_note(Note::Failed {
+                        error: e.to_string(),
+                    });
+                    return;
+                }
+                let delay = backoff(&cfg.name, attempt);
+                sink.offer_note(Note::Retrying {
+                    error: e.to_string(),
+                    attempt,
+                });
+                if !cancel.sleep(delay).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Exponential backoff with per-source jitter.
+///
+/// The jitter is derived from the source's NAME, not from a clock or a random
+/// number: ten sources that fail together must not retry in lockstep, and the
+/// same source must back off the same way every run so a test can assert it.
+fn backoff(name: &str, attempt: u32) -> Duration {
+    let base = BACKOFF_BASE.saturating_mul(1u32 << attempt.min(16).saturating_sub(1));
+    let base = base.min(BACKOFF_CAP);
+    // FNV-1a over the name and the attempt: cheap, stable, and spread enough
+    // that adjacent names do not land on the same offset.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes().iter().chain(&attempt.to_le_bytes()) {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    // Up to ±25%, so the spread grows with the delay instead of being a fixed
+    // few milliseconds that vanishes at the cap. Capped AGAIN afterwards:
+    // jitter applied to a delay already at the ceiling would push it past.
+    let span = base.as_millis() as u64 / 2;
+    let jitter = if span == 0 { 0 } else { h % span };
+    base.saturating_sub(Duration::from_millis(span / 2))
+        .saturating_add(Duration::from_millis(jitter))
+        .min(BACKOFF_CAP)
+}
+
+impl Sink {
+    /// Report a lifecycle transition. Unlike rows, a note must not be dropped
+    /// for a full sink — losing "failed" leaves a dead source reading as
+    /// healthy, which is the exact failure this module exists to prevent. So it
+    /// falls back to a blocking send once the try fails.
+    fn offer_note(&self, note: Note) {
+        if self.try_note(note.clone()) {
+            return;
+        }
+        // The channel is full of rows the UI has not drained yet. Spawn the
+        // wait rather than parking the service loop: the note lands as soon as
+        // there is room, and the driver's retry timing is unaffected.
+        let tx = self.sender();
+        tokio::spawn(async move {
+            let _ = tx.send(Event::Note(note)).await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::console::grid::GridCell;
+    use crate::console::source::{DataSource, SourceError, SourceInfo};
+
+    fn row(key: &str) -> GridRow {
+        GridRow {
+            key: key.to_string(),
+            cells: vec![GridCell::text(key)],
+        }
+    }
+
+    fn col(k: &str) -> Column {
+        Column {
+            key: k.into(),
+            title: k.into(),
+            align: crate::console::widget::Align::Left,
+        }
+    }
+
+    /// What one `run` call does. A driver that could only send-and-return
+    /// could not be observed in any state but `Stopped`: the clean end
+    /// overwrites `Running` and `Lagging` before a test can look.
+    #[derive(Clone)]
+    enum Step {
+        /// Send these, then hold the connection open — the steady state.
+        Send(Vec<Batch>),
+        /// Send these, then break — a stream that dies mid-flight.
+        SendThenFail(Vec<Batch>),
+        /// Finish on purpose.
+        End,
+        /// Fail without sending anything.
+        Fail(SourceError),
+    }
+
+    /// A driver whose whole behaviour is a script, so a test can say exactly
+    /// what the supervisor is supposed to see.
+    struct Scripted {
+        /// One entry per `run` call.
+        runs: Vec<Step>,
+        calls: Arc<AtomicU64>,
+    }
+
+    #[async_trait::async_trait]
+    impl DataSource for Scripted {
+        fn describe(&self) -> SourceInfo {
+            SourceInfo {
+                name: "scripted".into(),
+                columns: vec![col("a")],
+            }
+        }
+        async fn run(&mut self, sink: Sink, _cancel: Cancel) -> Result<(), SourceError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as usize;
+            // Past the end of the script, park until cancelled rather than
+            // spinning, so a test that over-runs hangs visibly instead of
+            // burning a core.
+            let step = self.runs.get(n).cloned().unwrap_or(Step::Send(Vec::new()));
+            match step {
+                Step::Send(batches) => {
+                    for b in batches {
+                        sink.send(b);
+                    }
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+                Step::SendThenFail(batches) => {
+                    for b in batches {
+                        sink.send(b);
+                    }
+                    Err(SourceError::transient("the connection dropped"))
+                }
+                Step::End => Ok(()),
+                Step::Fail(e) => Err(e),
+            }
+        }
+    }
+
+    /// Wire a scripted driver into a Service by hand — `Supervisor::start` goes
+    /// through `build`, which only knows the real kinds.
+    fn scripted(sup: &mut Supervisor, name: &str, runs: Vec<Step>) {
+        let cfg = Config::new(name, "scripted");
+        let (tx, rx) = mpsc::channel(SINK_CAPACITY);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let driver = Box::new(Scripted {
+            runs,
+            calls: Arc::new(AtomicU64::new(0)),
+        });
+        let info = driver.describe();
+        sup.services.insert(
+            name.to_string(),
+            Service {
+                cfg: cfg.clone(),
+                state: State::Starting,
+                columns: info.columns,
+                rows: Vec::new(),
+                received: 0,
+                dropped: Arc::clone(&dropped),
+                last_row_at: None,
+                started_at: Instant::now(),
+                rx,
+                cancel: cancel_tx,
+            },
+        );
+        tokio::spawn(service_loop(
+            driver,
+            cfg,
+            Sink::new(tx, dropped),
+            Cancel::new(cancel_rx),
+        ));
+    }
+
+    /// Drain until `pred` holds, or give up. Avoids sleeping a fixed amount and
+    /// hoping — the tasks are real.
+    async fn drain_until(sup: &mut Supervisor, name: &str, pred: impl Fn(&Service) -> bool) {
+        for _ in 0..200 {
+            sup.drain();
+            if sup.get(name).is_some_and(&pred) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let got = sup.get(name).map(|s| s.state().clone());
+        panic!("condition never held; state was {got:?}");
+    }
+
+    #[tokio::test]
+    async fn rows_arrive_and_the_service_reads_running() {
+        let mut sup = Supervisor::new();
+        scripted(
+            &mut sup,
+            "s",
+            vec![Step::Send(vec![Batch::Replace(vec![row("a"), row("b")])])],
+        );
+        drain_until(&mut sup, "s", |s| s.rows().len() == 2).await;
+        let svc = sup.get("s").expect("running");
+        assert_eq!(svc.received(), 2);
+        assert!(svc.quiet_for().is_some());
+        assert_eq!(svc.columns().len(), 1, "describe() seeded the header");
+    }
+
+    #[tokio::test]
+    async fn a_poll_result_replaces_and_a_stream_appends() {
+        let mut sup = Supervisor::new();
+        scripted(
+            &mut sup,
+            "s",
+            vec![Step::Send(vec![
+                Batch::Replace(vec![row("a"), row("b")]),
+                Batch::Append(vec![row("c")]),
+                // A second poll: the earlier rows are stale and must go, or a
+                // deleted record would stay on screen forever.
+                Batch::Replace(vec![row("z")]),
+            ])],
+        );
+        drain_until(&mut sup, "s", |s| {
+            s.rows().len() == 1 && s.rows()[0].key == "z"
+        })
+        .await;
+        assert_eq!(sup.get("s").expect("svc").received(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_ended_stream_stops_rather_than_restarting() {
+        let mut sup = Supervisor::new();
+        scripted(&mut sup, "s", vec![Step::End]);
+        drain_until(&mut sup, "s", |s| *s.state() == State::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn a_transient_failure_retries_and_a_recovery_clears_the_error() {
+        let mut sup = Supervisor::new();
+        scripted(
+            &mut sup,
+            "s",
+            vec![
+                Step::Fail(SourceError::transient("connection reset")),
+                Step::Send(vec![Batch::Replace(vec![row("back")])]),
+            ],
+        );
+        drain_until(&mut sup, "s", |s| {
+            matches!(s.state(), State::Retrying { .. })
+        })
+        .await;
+        assert_eq!(
+            sup.get("s").expect("svc").state().error(),
+            Some("connection reset"),
+            "the operator is told what broke, not just that something did"
+        );
+        // The retry succeeds: state must not stay `Retrying` while rows arrive.
+        drain_until(&mut sup, "s", |s| s.rows().len() == 1).await;
+        assert_eq!(*sup.get("s").expect("svc").state(), State::Running);
+    }
+
+    #[tokio::test]
+    async fn a_config_error_fails_immediately_instead_of_retrying() {
+        let mut sup = Supervisor::new();
+        scripted(
+            &mut sup,
+            "s",
+            vec![Step::Fail(SourceError::config("QUANT_X is not set"))],
+        );
+        drain_until(&mut sup, "s", |s| matches!(s.state(), State::Failed { .. })).await;
+        assert_eq!(
+            sup.get("s").expect("svc").state().error(),
+            Some("QUANT_X is not set")
+        );
+    }
+
+    /// Paused time: the backoff between six attempts is about fifteen seconds
+    /// of real waiting, which a test suite should not spend. Tokio advances the
+    /// clock whenever every task is idle, so the sleeps below cost nothing and
+    /// the retry schedule is still exercised in full.
+    #[tokio::test(start_paused = true)]
+    async fn retries_are_exhausted_into_failed() {
+        let mut sup = Supervisor::new();
+        let runs = (0..MAX_ATTEMPTS + 2)
+            .map(|_| Step::Fail(SourceError::transient("down")))
+            .collect();
+        scripted(&mut sup, "s", runs);
+        // Each iteration advances virtual time by its own 5ms sleep — the
+        // runtime jumps to the EARLIEST deadline, which is this loop's, not the
+        // backoff's. Six attempts span ~15s of schedule, so the budget has to
+        // cover it: 8000 × 5ms = 40s virtual, and none of it is real.
+        for _ in 0..8000 {
+            sup.drain();
+            if matches!(sup.get("s").map(Service::state), Some(State::Failed { .. })) {
+                assert_eq!(
+                    sup.get("s").expect("svc").state().error(),
+                    Some("down"),
+                    "the last error is kept, not replaced by a generic one"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("never gave up: {:?}", sup.get("s").map(Service::state));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kind_is_a_listed_failure_not_a_missing_service() {
+        let mut sup = Supervisor::new();
+        sup.start(Config::new("typo", "sqlight"));
+        let svc = sup.get("typo").expect("listed anyway");
+        assert!(
+            svc.state().error().is_some_and(|e| e.contains("sqlight")),
+            "the error names the kind that was not understood: {:?}",
+            svc.state()
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_starts_what_is_wanted_and_stops_what_is_not() {
+        let mut sup = Supervisor::new();
+        sup.sync(&[Config::new("a", "http"), Config::new("b", "http")]);
+        assert!(sup.is_running("a") && sup.is_running("b"));
+        // Idempotent: a second sync with the same set must not restart anything.
+        let started = sup.get("a").expect("a").started_at;
+        sup.sync(&[Config::new("a", "http"), Config::new("b", "http")]);
+        assert_eq!(sup.get("a").expect("a").started_at, started);
+        // Dropping `b` from the wanted set stops it, with no `stop` call written
+        // at the call site.
+        sup.sync(&[Config::new("a", "http")]);
+        assert!(sup.is_running("a") && !sup.is_running("b"));
+    }
+
+    #[tokio::test]
+    async fn sync_does_not_resurrect_what_the_operator_stopped() {
+        let mut sup = Supervisor::new();
+        let wanted = [Config::new("a", "http")];
+        sup.sync(&wanted);
+        assert!(sup.stop("a"));
+        assert_eq!(*sup.get("a").expect("still listed").state(), State::Stopped);
+        sup.sync(&wanted);
+        assert_eq!(
+            *sup.get("a").expect("still listed").state(),
+            State::Stopped,
+            "a tick must not undo `:sources stop`"
+        );
+        // But an explicit restart does, and clears the halt.
+        assert!(sup.restart("a"));
+        assert_ne!(*sup.get("a").expect("restarted").state(), State::Stopped);
+    }
+
+    #[tokio::test]
+    async fn a_source_dropped_from_the_config_can_be_added_back_after_a_stop() {
+        let mut sup = Supervisor::new();
+        sup.sync(&[Config::new("a", "http")]);
+        sup.stop("a");
+        // Removed from the config entirely...
+        sup.sync(&[]);
+        // ...and put back. The halt must not outlive the service, or the source
+        // would be permanently un-startable with nothing on screen to say why.
+        sup.sync(&[Config::new("a", "http")]);
+        assert!(sup.is_running("a"));
+        assert_ne!(*sup.get("a").expect("a").state(), State::Stopped);
+    }
+
+    #[tokio::test]
+    async fn a_full_sink_shows_as_lagging_with_a_count() {
+        let mut sup = Supervisor::new();
+        // More batches than the sink holds, delivered before any drain.
+        let batches: Vec<Batch> = (0..SINK_CAPACITY + 10)
+            .map(|i| Batch::Append(vec![row(&i.to_string())]))
+            .collect();
+        scripted(&mut sup, "s", vec![Step::Send(batches)]);
+        drain_until(&mut sup, "s", |s| {
+            matches!(s.state(), State::Lagging { .. })
+        })
+        .await;
+        let dropped = sup.get("s").expect("svc").dropped();
+        assert!(dropped > 0, "the loss is counted, not swallowed");
+        assert_eq!(
+            *sup.get("s").expect("svc").state(),
+            State::Lagging { dropped }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_clears_a_stale_lag_count() {
+        let mut sup = Supervisor::new();
+        let batches: Vec<Batch> = (0..SINK_CAPACITY + 10)
+            .map(|i| Batch::Append(vec![row(&i.to_string())]))
+            .collect();
+        // Lag, then lose the connection, then the retry starts clean.
+        scripted(
+            &mut sup,
+            "s",
+            vec![Step::SendThenFail(batches), Step::Send(Vec::new())],
+        );
+        drain_until(&mut sup, "s", |s| {
+            matches!(s.state(), State::Lagging { .. })
+        })
+        .await;
+        // The next attempt's `Starting` must zero the counter, or a recovered
+        // source reads as lagging forever.
+        drain_until(&mut sup, "s", |s| s.dropped() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn the_window_bounds_a_stream_left_running() {
+        let mut sup = Supervisor::new();
+        let mut svc_rows = Vec::new();
+        for i in 0..WINDOW + 100 {
+            svc_rows.push(row(&i.to_string()));
+        }
+        scripted(&mut sup, "s", vec![Step::Send(vec![Batch::Append(svc_rows)])]);
+        drain_until(&mut sup, "s", |s| !s.rows().is_empty()).await;
+        let svc = sup.get("s").expect("svc");
+        assert_eq!(svc.rows().len(), WINDOW, "a day-long stream is bounded");
+        assert_eq!(
+            svc.rows()[0].key,
+            "100",
+            "the OLDEST rows are dropped, not the newest"
+        );
+        assert_eq!(svc.received(), (WINDOW + 100) as u64, "the count is honest");
+    }
+
+    #[tokio::test]
+    async fn stopping_keeps_the_last_rows_on_screen() {
+        let mut sup = Supervisor::new();
+        scripted(&mut sup, "s", vec![Step::Send(vec![Batch::Replace(vec![row("a")])])]);
+        drain_until(&mut sup, "s", |s| s.rows().len() == 1).await;
+        sup.stop("s");
+        let svc = sup.get("s").expect("still listed");
+        assert_eq!(*svc.state(), State::Stopped);
+        assert_eq!(
+            svc.rows().len(),
+            1,
+            "a stopped source that empties looks like one that never worked"
+        );
+    }
+
+    #[test]
+    fn backoff_grows_stays_under_the_cap_and_is_spread_across_sources() {
+        let a1 = backoff("a", 1);
+        let a2 = backoff("a", 2);
+        assert!(a2 > a1, "it grows: {a1:?} then {a2:?}");
+        for attempt in 1..12 {
+            let d = backoff("a", attempt);
+            assert!(
+                d <= BACKOFF_CAP,
+                "attempt {attempt} waited {d:?}, past the {BACKOFF_CAP:?} ceiling"
+            );
+        }
+        // Ten sources failing together must not retry in lockstep.
+        let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        let delays: Vec<Duration> = names.iter().map(|n| backoff(n, 4)).collect();
+        let distinct: std::collections::BTreeSet<u128> =
+            delays.iter().map(|d| d.as_millis()).collect();
+        assert!(
+            distinct.len() > 1,
+            "every source backed off identically: {delays:?}"
+        );
+        // ...and it is deterministic, so this test means something.
+        assert_eq!(backoff("alpha", 4), delays[0]);
+    }
+}

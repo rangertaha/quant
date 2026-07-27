@@ -175,7 +175,7 @@ impl Server {
                 me.journal.log(
                     Level::Warn,
                     "events",
-                    &format!("malformed frame #{n} (kind {which})"),
+                    format!("malformed frame #{n} (kind {which})"),
                 );
                 return Some(match which {
                     0 => format!("event: bot\ndata: {{\"name\": \"band{n}\", \"state\": \n\n"),

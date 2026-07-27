@@ -19,7 +19,7 @@ use super::widget::{Align, Cell, Row, Tone};
 use crossterm::event::KeyCode;
 
 /// A grid column: a data key plus how to present it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     pub key: String,
     pub title: String,
@@ -28,7 +28,7 @@ pub struct Column {
 
 /// One cell of a grid row: display text plus the host's semantic tone (e.g.
 /// `RUNNING` → ok). The grid overlays cursor/selection/highlight tones on top.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GridCell {
     pub text: String,
     pub tone: Tone,
@@ -49,7 +49,7 @@ impl GridCell {
 
 /// One data row: a stable identity and one cell per column (parallel to the
 /// host's column order).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GridRow {
     /// Stable identity of the row (used for visual-mode selection/submit).
     pub key: String,

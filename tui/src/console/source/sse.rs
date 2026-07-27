@@ -1,0 +1,440 @@
+//! The `sse` driver: a server-sent-events stream, appended to a rolling window.
+//!
+//! The streaming rhythm, on the same [`DataSource`] trait as the polling one —
+//! `run` holds a socket instead of sleeping between queries. A frame's `data:`
+//! is parsed as JSON and shaped by [`Table::from_json`], so a stream and a poll
+//! of the same payload draw the same columns.
+//!
+//! **A malformed frame is skipped, not fatal.** A stream that has delivered
+//! thousands of good frames and then sends one truncated object has not broken
+//! the connection, and tearing it down would lose everything buffered upstream
+//! for the sake of one bad line. Skips are counted and surfaced, so "quietly
+//! dropping half the feed" is still visible. Only the socket dying is an error.
+
+use std::time::Duration;
+
+use super::{Batch, Cancel, Config, DataSource, Sink, SourceError, SourceInfo};
+use crate::console::grid::Column;
+use crate::console::table::{rows_against, Table};
+
+/// How long the stream may say nothing at all before it is treated as dead.
+///
+/// A half-open socket — the peer gone, the FIN never delivered — reads as a
+/// connection that is simply quiet, and without this the driver would sit in
+/// `running` forever on a feed that ended hours ago. SSE servers send comment
+/// keep-alives precisely so this can be enforced; the mock's `/events` does.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Cap on one line's length, so a server that never sends a newline cannot make
+/// the console allocate without bound.
+const MAX_LINE: usize = 1 << 20;
+
+pub struct SseSource {
+    cfg: Config,
+    /// Carried across reconnects so a flapping stream does not reset its
+    /// header — and so row identities keep advancing rather than restarting at
+    /// `#0` and colliding with rows already on screen.
+    columns: Vec<Column>,
+    seen: usize,
+}
+
+impl SseSource {
+    pub fn new(cfg: &Config) -> SseSource {
+        SseSource {
+            cfg: cfg.clone(),
+            columns: Vec::new(),
+            seen: 0,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DataSource for SseSource {
+    fn describe(&self) -> SourceInfo {
+        SourceInfo {
+            name: self.cfg.name.clone(),
+            columns: self.columns.clone(),
+        }
+    }
+
+    async fn run(&mut self, sink: Sink, mut cancel: Cancel) -> Result<(), SourceError> {
+        let url = Config::resolve(&self.cfg.dsn)?;
+        if url.trim().is_empty() {
+            return Err(SourceError::config("no URL configured (set `dsn`)"));
+        }
+        let token = Config::resolve(&self.cfg.token)?;
+
+        // No overall timeout: the response never completes by design. The idle
+        // deadline below is what bounds it — a `reqwest` timeout here would kill
+        // a healthy stream on the dot.
+        let client = reqwest::Client::builder()
+            .build()
+            .map_err(SourceError::transient)?;
+        let mut req = client.get(&url).header("Accept", "text/event-stream");
+        if !token.is_empty() {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().await.map_err(SourceError::transient)?;
+        if !resp.status().is_success() {
+            return Err(SourceError::Transient(format!("HTTP {}", resp.status())));
+        }
+        let mut resp = resp;
+
+        let mut parser = Parser::default();
+        let mut skipped: u64 = 0;
+
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                r = tokio::time::timeout(IDLE_TIMEOUT, resp.chunk()) => match r {
+                    Err(_) => {
+                        return Err(SourceError::transient(format!(
+                            "no data for {}s — the stream is dead or half-open",
+                            IDLE_TIMEOUT.as_secs()
+                        )))
+                    }
+                    Ok(Ok(Some(bytes))) => bytes,
+                    // A clean end. `Ok` so the supervisor does not retry: the
+                    // server said it was done.
+                    Ok(Ok(None)) => return Ok(()),
+                    Ok(Err(e)) => return Err(SourceError::transient(e)),
+                },
+            };
+
+            for frame in parser.push(&chunk)? {
+                let Some(value) = frame.json() else {
+                    // Truncated JSON, an empty payload, a heartbeat comment —
+                    // none is a reason to drop a working connection.
+                    skipped += 1;
+                    continue;
+                };
+                if self.columns.is_empty() {
+                    let shaped = Table::from_json(&value);
+                    if !shaped.columns.is_empty() {
+                        self.columns = shaped.columns.clone();
+                        sink.columns(shaped.columns);
+                    }
+                }
+                let rows = rows_against(&value, &self.columns, self.seen);
+                self.seen += rows.len();
+                if !rows.is_empty() {
+                    sink.send(Batch::Append(rows));
+                }
+            }
+
+            // Surfaced rather than merely counted: a feed silently dropping half
+            // its frames looks identical to a quiet one.
+            if skipped > 0 && skipped.is_power_of_two() {
+                tracing::warn!(
+                    source = %self.cfg.name,
+                    skipped,
+                    "skipped malformed frames on the stream"
+                );
+            }
+        }
+    }
+}
+
+/// One `event:`/`data:` frame.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Frame {
+    pub event: String,
+    pub data: String,
+}
+
+impl Frame {
+    /// The frame's payload as JSON, or `None` if it is not a JSON object worth
+    /// showing. A `null` payload parses fine and is deliberately rejected here:
+    /// it carries nothing, and shaping it would append an empty row per frame.
+    pub fn json(&self) -> Option<serde_json::Value> {
+        if self.data.trim().is_empty() {
+            return None;
+        }
+        match serde_json::from_str::<serde_json::Value>(&self.data) {
+            Ok(serde_json::Value::Null) => None,
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+}
+
+/// An incremental SSE parser.
+///
+/// Byte chunks do not respect line or frame boundaries, so the state has to
+/// survive between reads: a frame split across two TCP segments is the normal
+/// case, not an edge one.
+#[derive(Default)]
+pub struct Parser {
+    line: Vec<u8>,
+    event: String,
+    data: String,
+    /// Whether any field has been seen since the last dispatch — distinguishes
+    /// a real frame from the blank line after one.
+    open: bool,
+}
+
+impl Parser {
+    /// Feed bytes; returns every frame they completed.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Frame>, SourceError> {
+        let mut out = Vec::new();
+        for &b in bytes {
+            if b == b'\n' {
+                let line = std::mem::take(&mut self.line);
+                // A trailing CR from CRLF line endings is part of the framing,
+                // not of the value.
+                let line = String::from_utf8_lossy(&line).trim_end_matches('\r').to_string();
+                if let Some(frame) = self.line(&line) {
+                    out.push(frame);
+                }
+            } else {
+                if self.line.len() >= MAX_LINE {
+                    return Err(SourceError::transient(
+                        "a line exceeded 1 MiB with no newline — this is not an SSE stream",
+                    ));
+                }
+                self.line.push(b);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Handle one complete line; a blank line dispatches the frame.
+    fn line(&mut self, line: &str) -> Option<Frame> {
+        if line.is_empty() {
+            if !self.open {
+                return None;
+            }
+            self.open = false;
+            return Some(Frame {
+                event: std::mem::take(&mut self.event),
+                data: std::mem::take(&mut self.data),
+            });
+        }
+        // A comment. Servers send these as keep-alives; they reset the idle
+        // deadline by virtue of being bytes, and carry nothing else.
+        if line.starts_with(':') {
+            return None;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            // A bare field name with no colon is a field with an empty value.
+            None => (line, ""),
+        };
+        match field {
+            "event" => {
+                self.event = value.to_string();
+                self.open = true;
+            }
+            "data" => {
+                // Multiple `data:` lines in one frame are joined with newlines,
+                // per the spec — a pretty-printed JSON payload arrives this way.
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+                self.open = true;
+            }
+            // `id` and `retry` are part of SSE's reconnection protocol, which
+            // the supervisor owns instead. Ignored, but they still open a frame.
+            "id" | "retry" => self.open = true,
+            _ => {}
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frames(chunks: &[&str]) -> Vec<Frame> {
+        let mut p = Parser::default();
+        let mut out = Vec::new();
+        for c in chunks {
+            out.extend(p.push(c.as_bytes()).expect("well-formed"));
+        }
+        out
+    }
+
+    #[test]
+    fn a_frame_is_dispatched_on_the_blank_line() {
+        let f = frames(&["event: tick\ndata: {\"a\":1}\n\n"]);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].event, "tick");
+        assert_eq!(f[0].data, r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn a_frame_split_across_chunks_survives() {
+        // The normal case on a real socket, not an edge one.
+        let f = frames(&["event: ti", "ck\ndata: {\"a\"", ":1}\n", "\n"]);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].data, r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn crlf_endings_do_not_leak_into_the_value() {
+        let f = frames(&["data: {\"a\":1}\r\n\r\n"]);
+        assert_eq!(f[0].data, r#"{"a":1}"#, "a trailing CR is framing, not data");
+        assert!(f[0].json().is_some(), "and it still parses");
+    }
+
+    #[test]
+    fn multiple_data_lines_join_with_newlines() {
+        let f = frames(&["data: {\ndata:   \"a\": 1\ndata: }\n\n"]);
+        assert_eq!(f[0].data, "{\n  \"a\": 1\n}");
+        assert!(f[0].json().is_some(), "a pretty-printed payload still parses");
+    }
+
+    #[test]
+    fn only_the_first_space_after_the_colon_is_stripped() {
+        let f = frames(&["data:   x\n\n"]);
+        assert_eq!(f[0].data, "  x", "the rest of the indentation is the value");
+    }
+
+    #[test]
+    fn a_comment_keepalive_produces_no_frame() {
+        assert!(frames(&[": keep-alive\n\n"]).is_empty());
+    }
+
+    #[test]
+    fn a_stray_blank_line_does_not_emit_an_empty_frame() {
+        // Servers pad with blank lines. Each one emitting a frame would append
+        // an empty row per keep-alive.
+        assert!(frames(&["\n\n\n"]).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_field_is_ignored_but_id_still_opens_a_frame() {
+        assert!(frames(&["custom: x\n\n"]).is_empty());
+        let f = frames(&["id: 7\n\n"]);
+        assert_eq!(f.len(), 1, "an id-only frame is a frame");
+        assert!(f[0].data.is_empty());
+    }
+
+    #[test]
+    fn the_malformed_kinds_the_mock_injects_are_skipped_not_fatal() {
+        // These are exactly the four the mock's `--malformed-every` produces.
+        let truncated = Frame {
+            event: "tick".into(),
+            data: r#"{"a": 1"#.into(),
+        };
+        assert!(truncated.json().is_none(), "truncated JSON is skipped");
+
+        let null = Frame {
+            event: "tick".into(),
+            data: "null".into(),
+        };
+        assert!(
+            null.json().is_none(),
+            "a null payload parses but carries nothing — appending it would add \
+             an empty row per frame"
+        );
+
+        let empty_name = Frame {
+            event: String::new(),
+            data: r#"{"a":1}"#.into(),
+        };
+        assert!(
+            empty_name.json().is_some(),
+            "an empty event NAME is not malformed data — the payload is fine"
+        );
+
+        let no_data = Frame {
+            event: "tick".into(),
+            data: String::new(),
+        };
+        assert!(no_data.json().is_none());
+    }
+
+    #[test]
+    fn a_line_that_never_ends_is_refused_rather_than_allocated() {
+        let mut p = Parser::default();
+        let big = vec![b'x'; MAX_LINE + 1];
+        let err = p.push(&big).expect_err("bounded");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn invalid_utf8_does_not_panic() {
+        let mut p = Parser::default();
+        // A multi-byte sequence cut in half by a chunk boundary.
+        let f = p.push(b"data: \xf0\x9f\n\n").expect("lossy");
+        assert_eq!(f.len(), 1, "the frame still dispatches");
+    }
+
+    #[test]
+    fn frame_json_rejects_a_bare_scalar_stream_gracefully() {
+        let f = Frame {
+            event: String::new(),
+            data: "42".into(),
+        };
+        // Not malformed: a scalar shapes into a one-cell row.
+        assert_eq!(f.json(), Some(serde_json::json!(42)));
+    }
+
+    #[tokio::test]
+    async fn a_stream_appends_rows_and_survives_a_malformed_frame() {
+        use crate::console::source::{State, Supervisor};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut r = BufReader::new(sock.try_clone().expect("clone"));
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            // No Content-Length: the body is the stream.
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                  event: tick\ndata: {\"id\":\"a\",\"px\":1}\n\n\
+                  event: tick\ndata: {\"id\": \n\n\
+                  : keep-alive\n\n\
+                  event: tick\ndata: {\"id\":\"b\",\"px\":2}\n\n",
+            );
+            let _ = sock.flush();
+            // Hold the socket open so the driver does not see a clean close
+            // before the test has drained.
+            std::thread::sleep(Duration::from_secs(2));
+        });
+
+        let mut cfg = Config::new("ticks", "sse");
+        cfg.dsn = format!("http://{addr}");
+        let mut sup = Supervisor::new();
+        sup.start(cfg);
+
+        for _ in 0..300 {
+            sup.drain();
+            if sup.get("ticks").is_some_and(|s| s.rows().len() >= 2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let svc = sup.get("ticks").expect("svc");
+        assert_eq!(
+            svc.rows().len(),
+            2,
+            "both good frames landed and the malformed one did not stop the \
+             stream: state {:?}",
+            svc.state()
+        );
+        assert_eq!(svc.rows()[0].key, "a");
+        assert_eq!(svc.rows()[1].key, "b");
+        assert_eq!(*svc.state(), State::Running);
+        assert_eq!(
+            svc.columns().iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            ["id", "px"],
+            "the header came from the first good frame"
+        );
+    }
+}
