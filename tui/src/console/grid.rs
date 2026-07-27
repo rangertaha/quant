@@ -746,10 +746,18 @@ impl Grid {
         } else {
             vis.get(self.cursor).map(|r| r.key.clone())
         };
-        // The anchor is remembered on the same terms, and forgotten with the
-        // selection it belongs to — a stale key would resurrect a range the
-        // operator has already cancelled.
+        // The anchor is remembered on the SAME terms as the cursor, and
+        // forgotten with the selection it belongs to — a stale key would
+        // resurrect a range the operator has already cancelled.
+        //
+        // "Same terms" is load-bearing: index 0 tracks the position, so an
+        // anchor there must too. Held by identity while the cursor was
+        // positional, the two ends of a selection resolved differently and a
+        // prepending stream grew the range one row per tick — the operator
+        // pressed `v` on one row and `y` handed the host every row that had
+        // arrived since.
         self.anchor_key = match self.anchor {
+            Some(0) => None,
             Some(a) => vis.get(a).map(|r| r.key.clone()),
             None => None,
         };
@@ -812,9 +820,17 @@ impl Grid {
             return false;
         }
         let body_h = self.body_h();
+        // Below the last DRAWN data row there is no row to select — the search
+        // prompt lives there now, and a click on a prompt you are typing into
+        // must do nothing. Without this the click mapped past the window and
+        // scrolled the pane to a row that was not on screen.
+        let offset = dy - hdr;
+        if offset >= body_h {
+            return false;
+        }
         let cursor = self.cursor_in(&vis);
         let top = window_start(self.top, cursor, body_h, vis.len());
-        let target = (top + (dy - hdr)).min(vis.len() - 1);
+        let target = (top + offset).min(vis.len() - 1);
         if target != cursor {
             self.cursor = target;
             drop(vis);
@@ -1510,11 +1526,36 @@ impl Grid {
         // data, so a half-empty table does not leave it floating in the middle
         // of the pane.
         if self.showing_search() {
-            while out.len() < body_h + self.header_rows() {
+            // On a pane too short for header + data + prompt, a DATA row gives
+            // way — never the prompt. `body_h` floors at one row, so the three
+            // could add up past a two-row tile, and the renderer truncates from
+            // the END: the prompt was the first thing dropped. An operator
+            // typing into a field that is not on screen, while every keystroke
+            // silently filters the rows, is the worst of the possible outcomes.
+            // ONE bound for both the trim and the pad. Computed separately
+            // they disagreed: the trim cut the pane to fit and the pad put the
+            // rows straight back, so the prompt overflowed anyway.
+            let area_h = self.area_h as usize;
+            let room = if area_h > 0 {
+                area_h.saturating_sub(self.header_rows() + 1)
+            } else {
+                body_h
+            };
+            let want = self.header_rows() + room;
+            out.truncate(want);
+            while out.len() < want {
                 out.push(row_of(vec![Cell::text("")]));
             }
-            out.push(row_of(vec![Cell::text(format!("/{}█", self.query))
-                .toned(Tone::Focus)]));
+            // The block cursor means "keys are going HERE". A committed query
+            // stays on screen as a filter — `showing_search` is true whenever
+            // the query is non-empty — but it is no longer capturing, so it
+            // must not advertise that it is.
+            let line = if self.searching {
+                Cell::text(format!("/{}█", self.query)).toned(Tone::Focus)
+            } else {
+                Cell::text(format!("/{}", self.query)).toned(Tone::Muted)
+            };
+            out.push(row_of(vec![line]));
         }
         out
     }
@@ -2162,6 +2203,116 @@ mod tests {
                 .map(|x| x.key.as_str())
                 .collect::<Vec<_>>(),
             vec!["bot-a", "bot-b"]
+        );
+    }
+
+    /// The prompt survives a pane too short to hold everything, and a DATA row
+    /// gives way instead. An operator typing into a field that is not on screen
+    /// — while every keystroke filters the rows — is the worst outcome
+    /// available.
+    #[test]
+    fn a_short_pane_drops_a_data_row_not_the_prompt() {
+        let c = cols(&["asset"]);
+        let data = rows(&[("r1", &["AAA"]), ("r2", &["AAB"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 2); // header + one more line, and a search open
+        g.handle_key(chord('/'), &c, &data);
+        g.handle_key(chord('a'), &c, &data);
+
+        let out = g.render(&c, &data);
+        assert!(
+            out.len() <= 2,
+            "emitted {} rows for a 2-row pane — the renderer truncates from the \
+             END, so the extra would cost the prompt",
+            out.len()
+        );
+        assert!(
+            out.last().expect("rows").cells[0].text.starts_with('/'),
+            "the prompt is the surviving last row: {:?}",
+            out.iter().map(|r| &r.cells[0].text).collect::<Vec<_>>()
+        );
+    }
+
+    /// A COMMITTED query keeps filtering and stays on screen, but must stop
+    /// advertising that it is capturing keys.
+    #[test]
+    fn a_committed_query_drops_the_block_cursor() {
+        let c = cols(&["asset"]);
+        let data = rows(&[("r1", &["AAA"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        g.handle_key(chord('/'), &c, &data);
+        g.handle_key(chord('a'), &c, &data);
+        let typing = g.render(&c, &data).last().expect("prompt").cells[0].clone();
+        assert_eq!(typing.text, "/a█");
+        assert_eq!(typing.tone, Tone::Focus);
+
+        g.handle_key(
+            Chord {
+                code: KeyCode::Enter,
+                ctrl: false,
+                alt: false,
+            },
+            &c,
+            &data,
+        );
+        let committed = g.render(&c, &data).last().expect("prompt").cells[0].clone();
+        assert_eq!(
+            committed.text, "/a",
+            "no block cursor once the keys go elsewhere"
+        );
+        assert_eq!(committed.tone, Tone::Muted, "it reads as a filter, not a prompt");
+    }
+
+    /// A click on the SEARCH PROMPT must not move the cursor.
+    #[test]
+    fn clicking_the_search_prompt_is_a_no_op() {
+        let c = cols(&["asset"]);
+        let data: Vec<GridRow> = (0..100)
+            .map(|i| GridRow {
+                key: format!("r{i}"),
+                cells: vec![GridCell::text("a")],
+            })
+            .collect();
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        g.handle_key(chord('/'), &c, &data);
+        g.handle_key(chord('a'), &c, &data);
+        let before = g.selected_key(&c, &data);
+        // dy 9 is the last line of a 10-row pane — the prompt itself.
+        assert!(
+            !g.click_row(9, &c, &data),
+            "the prompt is not a row: cursor went to {:?}",
+            g.selected_key(&c, &data)
+        );
+        assert_eq!(g.selected_key(&c, &data), before);
+    }
+
+    /// A visual selection must not GROW on its own while the stream runs.
+    #[test]
+    fn a_visual_selection_at_the_live_edge_does_not_grow_by_itself() {
+        let c = cols(&["asset"]);
+        let before = rows(&[("r2", &["b"]), ("r1", &["a"])]);
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 10);
+        // Start a visual selection at the live edge — one row.
+        g.handle_key(chord('v'), &c, &before);
+        assert_eq!(g.render(&c, &before).iter().filter(|r| r.cells.iter().any(|x| x.tone == Tone::Selected)).count(), 0);
+
+        // A row streams in. The operator has pressed nothing.
+        let after = rows(&[("r3", &["c"]), ("r2", &["b"]), ("r1", &["a"])]);
+        let painted = g
+            .render(&c, &after)
+            .iter()
+            .filter(|r| {
+                r.cells
+                    .iter()
+                    .any(|x| x.tone == Tone::Selected || x.tone == Tone::Focus)
+            })
+            .count();
+        assert_eq!(
+            painted, 1,
+            "the selection grew without a keypress: {painted} rows are marked"
         );
     }
 
