@@ -123,6 +123,14 @@ struct SourcesFile {
 /// default list offered SurrealDB, which nothing could run.
 pub fn builtin() -> Vec<Source> {
     vec![
+        // Behind the same cargo feature as its DRIVER. Offered unconditionally,
+        // a `--no-default-features` build listed SQLite in the dropdown and in
+        // the seeded `sources.toml` while `source::build` returned `None` for
+        // it — select it, get a failed service and an empty grid, which is
+        // exactly the outcome this list's doc says it exists to prevent. The
+        // guarding test asserted the property and therefore FAILED in that
+        // build rather than preventing it.
+        #[cfg(feature = "sqlite")]
         Source {
             name: "SQLite".into(),
             kind: "sqlite".into(),
@@ -186,19 +194,48 @@ pub fn default_file() -> String {
 /// they did not ask for would make the file a suggestion instead of a setting.
 /// An empty list is honoured the same way — it means "none".
 pub fn load(config_dir: &Path) -> Vec<Source> {
+    load_reporting(config_dir).0
+}
+
+/// [`load`], plus what it could not use.
+///
+/// A `refresh` the interval parser cannot read falls back to the DEFAULT rate,
+/// which is the right rate — but silently. `refresh = "5min"` (the unit is
+/// `s|m|h`, so `min` is not one) polled every second, three hundred times what
+/// the operator asked for, and nothing anywhere said the value had not been
+/// understood. A fallback that is correct and unexplained is still a setting the
+/// operator believes is in effect.
+pub fn load_reporting(config_dir: &Path) -> (Vec<Source>, Vec<String>) {
     let Some((p, text)) = super::config::read(config_dir, "sources") else {
-        return builtin();
+        return (builtin(), Vec::new());
     };
     match text.parse::<SourcesFile>() {
-        Ok(f) => f
-            .sources
-            .into_iter()
-            .filter(|s| !s.name.trim().is_empty())
-            .collect(),
-        Err(e) => {
-            eprintln!("⚠ {}: {e} — built-in data sources used", p.display());
-            builtin()
+        Ok(f) => {
+            let mut problems = Vec::new();
+            let kept: Vec<Source> = f
+                .sources
+                .into_iter()
+                .filter(|s| !s.name.trim().is_empty())
+                .inspect(|s| {
+                    let spelled = super::config_modal::interval_of(Some(&s.refresh));
+                    if super::config_modal::interval_secs(spelled).is_none() {
+                        problems.push(format!(
+                            "sources.{}: refresh {:?} is not a duration like `30s`, \
+                             `5m` or `1h` — polling every {} instead",
+                            s.name, s.refresh, DEFAULT_REFRESH
+                        ));
+                    }
+                })
+                .collect();
+            (kept, problems)
         }
+        Err(e) => (
+            builtin(),
+            vec![format!(
+                "{}: {e} — built-in data sources used",
+                p.display()
+            )],
+        ),
     }
 }
 
@@ -217,9 +254,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let got = load(dir.path());
         let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
+        // SQLite is offered only when its DRIVER is compiled in, so the expected
+        // list is feature-dependent — asserting it unconditionally is what made
+        // this test FAIL on `--no-default-features` instead of guarding it.
+        #[cfg(feature = "sqlite")]
         assert_eq!(names, ["SQLite", "Engine"]);
-        assert_eq!(got[0].kind, "sqlite");
-        assert_eq!(got[1].kind, "http");
+        #[cfg(not(feature = "sqlite"))]
+        assert_eq!(names, ["Engine"], "no driver, no offer");
+        // Whatever is offered, the engine is always there and every entry is
+        // runnable — the property that matters in either build.
+        assert!(names.contains(&"Engine"));
+        assert!(got.iter().all(Source::is_runnable));
     }
 
     /// The dropdown and the driver registry must not drift apart. A default
@@ -350,19 +395,53 @@ mod tests {
         assert_eq!(got, builtin());
     }
 
+    /// An unreadable `refresh` is REPORTED, not silently defaulted.
+    ///
+    /// The fallback rate is right — it is the same default an unset `refresh`
+    /// gets — but `refresh = "5min"` asked for five minutes and got one second,
+    /// three hundred times the rate, with nothing saying the value had not been
+    /// understood. A fallback that is correct and unexplained is still a setting
+    /// the operator believes is in effect.
+    #[test]
+    fn an_unreadable_refresh_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            "[[sources]]\nname = \"books\"\nkind = \"http\"\nrefresh = \"5min\"\n",
+        );
+        let (got, problems) = load_reporting(dir.path());
+        assert_eq!(got.len(), 1, "the source still loads");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("books"), "it names the source: {problems:?}");
+        assert!(problems[0].contains("5min"), "and the value: {problems:?}");
+
+        // A readable one says nothing.
+        write(
+            dir.path(),
+            "[[sources]]\nname = \"books\"\nkind = \"http\"\nrefresh = \"5m\"\n",
+        );
+        assert!(load_reporting(dir.path()).1.is_empty(), "5m is fine");
+        // And so does an absent one — that means the default, not a mistake.
+        write(dir.path(), "[[sources]]\nname = \"books\"\nkind = \"http\"\n");
+        assert!(load_reporting(dir.path()).1.is_empty(), "absent is fine");
+    }
+
     /// A configured list REPLACES the built-ins. Appending to it would mean an
     /// operator could never remove a source they do not have.
     #[test]
     fn a_configured_list_is_the_whole_list() {
         let dir = tempfile::tempdir().expect("tempdir");
+        // `http` rather than `sqlite`: the point of this test is that a
+        // configured list REPLACES the built-ins, which has nothing to do with
+        // which drivers are compiled in.
         write(
             dir.path(),
-            "[[sources]]\nname = \"books\"\nkind = \"sqlite\"\ndsn = \"/var/lib/quant/books.db\"\n",
+            "[[sources]]\nname = \"books\"\nkind = \"http\"\ndsn = \"http://127.0.0.1:9/books\"\n",
         );
         let got = load(dir.path());
         assert_eq!(got.len(), 1, "no built-ins were added: {got:?}");
         assert_eq!(got[0].name, "books");
-        assert_eq!(got[0].dsn, "/var/lib/quant/books.db");
+        assert_eq!(got[0].dsn, "http://127.0.0.1:9/books");
         assert!(got[0].is_runnable());
 
         // Including when it is empty — that means "none", not "defaults".

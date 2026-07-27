@@ -6454,7 +6454,11 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // The palette and container border style are the operator's too.
         app.theme = super::theme::load(&dir);
         // The data sources a grid can read from — built-ins unless configured.
-        app.sources = super::sources::load(&dir);
+        let (sources, source_problems) = super::sources::load_reporting(&dir);
+        app.sources = sources;
+        for p in source_problems {
+            app.status = (p, Severity::Warn);
+        }
         // The row actions every grid offers.
         let (actions, action_problems) = super::action::load(&dir);
         app.default_actions = actions;

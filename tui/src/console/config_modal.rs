@@ -214,12 +214,14 @@ impl Picker {
         self.options.get(self.sel).map(String::as_str)
     }
 
+    /// Keep the highlight in view, through the console's ONE windowing rule.
+    ///
+    /// Against `PICKER_ROWS`, which is the most the list may ever take — the
+    /// renderer may have been given fewer and re-derives with the real number,
+    /// which is the authoritative answer because only it knows the room it got.
+    /// This keeps `top` from drifting between frames; it is not a second rule.
     fn scroll_into_view(&mut self) {
-        if self.sel < self.top {
-            self.top = self.sel;
-        } else if self.sel >= self.top + PICKER_ROWS {
-            self.top = self.sel + 1 - PICKER_ROWS;
-        }
+        self.top = super::ui::window_start(self.top, self.sel, PICKER_ROWS, self.options.len());
     }
 
     /// How many rows the open list occupies.
@@ -641,10 +643,12 @@ fn render_picker_list(f: &mut Frame, theme: &Theme, picker: &Picker, field: Rect
     // Derived rather than corrected-in-place because only the renderer knows
     // how much room it was given, and a value written back would be a second
     // copy to keep in step.
-    let top = picker
-        .top
-        .min(picker.sel)
-        .max((picker.sel + 1).saturating_sub(rows));
+    //
+    // The same `window_start` every other list uses. This was the last
+    // hand-rolled copy of the rule, and it happened to be correct — which is
+    // precisely how a rule ends up with four implementations that all look fine
+    // until one of them drifts.
+    let top = super::ui::window_start(picker.top, picker.sel, rows, picker.options.len());
 
     for (row, idx) in (top..picker.options.len()).take(rows).enumerate() {
         let name = &picker.options[idx];
