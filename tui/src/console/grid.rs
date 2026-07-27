@@ -182,17 +182,33 @@ impl Op {
 
     /// Evaluate `cell <op> value`.
     ///
-    /// `eq`/`ne`/`contains` are text questions and stay on the text — an
-    /// operator filtering `state = RUNNING` means the word. `gt`/`lt` are
+    /// `contains` is a text question and stays on the text. `gt`/`lt` are
     /// ordering questions and take the cell's VALUE where there is one (see
     /// [`GridCell`]), then the number its text parses as, and only then fall
     /// back to lexicographic order — which is meaningful for `id gt r5` and
     /// meaningless for a formatted number, hence the two attempts before it.
+    ///
+    /// `eq`/`ne` are text questions FIRST — an operator filtering
+    /// `state = RUNNING` means the word — and then, if the text did not match,
+    /// a numeric one against the cell's declared value. A column of prices
+    /// renders `60000.00` while declaring `60000`, so `close eq 60000` matched
+    /// nothing at all: the operator can see the number they typed and the
+    /// filter disagrees with their eyes.
+    ///
+    /// In that order, and against the DECLARED value only, so this can never
+    /// take a match away. Numeric-first would: a cell declaring
+    /// `0.30000000000000004` and rendering `0.30` matches `eq 0.30` on the text
+    /// and would fail on the float. And parsing the cell's TEXT here would
+    /// widen `eq` to make `007` equal `7`, which is not what an operator
+    /// filtering an identifier means.
     fn test(self, cell: &GridCell, value: &str) -> bool {
         let (c, v) = (cell.text.trim(), value.trim());
+        // The same number, as the cell DECLARED it rather than as it drew it.
+        let same_number =
+            || matches!((cell.num, numeric(v)), (Some(a), Some(b)) if (a - b).abs() < f64::EPSILON);
         match self {
-            Op::Eq => c == v,
-            Op::Ne => c != v,
+            Op::Eq => c == v || same_number(),
+            Op::Ne => !(c == v || same_number()),
             Op::Contains => c.to_lowercase().contains(&v.to_lowercase()),
             Op::Gt | Op::Lt => match (cell.num.or_else(|| numeric(c)), numeric(v)) {
                 (Some(a), Some(b)) => {
@@ -3249,6 +3265,50 @@ mod tests {
             assert!(!Grid::chrome_means_editing(Some(other)), "{other}");
         }
         assert!(!Grid::chrome_means_editing(None));
+    }
+
+    /// `eq` sees the number the operator can SEE, not only the string it was
+    /// drawn as.
+    ///
+    /// A price column renders `60000.00` while declaring `60000`, so
+    /// `close eq 60000` matched nothing — the filter disagreed with the
+    /// operator's eyes. Text is still tried first, and the numeric attempt uses
+    /// the DECLARED value only, so nothing that matched before stops matching.
+    #[test]
+    fn eq_matches_a_formatted_number_without_losing_a_text_match() {
+        let formatted = GridCell::text("60000.00").valued(60_000.0);
+        assert!(Op::Eq.test(&formatted, "60000"), "the number as shown");
+        assert!(Op::Eq.test(&formatted, "60000.00"), "and as drawn");
+        assert!(!Op::Ne.test(&formatted, "60000"));
+        assert!(Op::Eq.test(&formatted, " 60000 "), "whitespace is trimmed");
+        assert!(!Op::Eq.test(&formatted, "60001"));
+
+        // A percentage, the way the movers board draws one.
+        let pct = GridCell::text("+4.65%").valued(4.65);
+        assert!(Op::Eq.test(&pct, "4.65"));
+        assert!(Op::Eq.test(&pct, "+4.65%"), "the text still matches too");
+
+        // TEXT FIRST, so a float that does not compare equal to its own
+        // rendering keeps the match it had. `0.1 + 0.2` is the standard example.
+        let lossy = GridCell::text("0.30").valued(0.1 + 0.2);
+        assert!(
+            Op::Eq.test(&lossy, "0.30"),
+            "the text match survives the float"
+        );
+
+        // A word is still a word: `state = RUNNING` means the word, and a cell
+        // with no declared value is never widened into a number.
+        let word = GridCell::text("RUNNING");
+        assert!(Op::Eq.test(&word, "RUNNING"));
+        assert!(!Op::Eq.test(&word, "running"), "eq is exact; contains is not");
+        assert!(Op::Contains.test(&word, "runn"));
+
+        // An identifier is not widened either: parsing the cell's TEXT would
+        // have made `007` equal `7`, which is not what filtering an id means.
+        let id = GridCell::text("007");
+        assert!(!Op::Eq.test(&id, "7"), "an id is not a number");
+        assert!(Op::Eq.test(&id, "007"));
+        assert!(Op::Ne.test(&id, "7"));
     }
 
     /// A poll cannot raise an unbounded number of alerts.
