@@ -133,6 +133,15 @@ pub struct Fetcher {
     /// the status line three times a second.
     error: Option<String>,
     reported: Option<String>,
+    /// Whether the route that produced `reported` has SUCCEEDED since.
+    ///
+    /// What tells a route still failing (say it once) apart from a route that
+    /// broke, recovered and broke again (a second outage, worth saying again).
+    /// Without it `reported` was never cleared by anything, so a recurring
+    /// failure was announced once per PROCESS: after any other status message
+    /// overwrote the line, a route failing every three seconds left the operator
+    /// with an empty widget and no text for the rest of the session.
+    recovered: bool,
 }
 
 impl Fetcher {
@@ -146,6 +155,7 @@ impl Fetcher {
             gen: 0,
             error: None,
             reported: None,
+            recovered: false,
         }
     }
 
@@ -201,6 +211,9 @@ impl Fetcher {
             self.in_flight.remove(&f.route);
             match f.data {
                 Ok(data) => {
+                    // A success means the next failure of this route is a NEW
+                    // outage, not the same one still going.
+                    self.recovered = true;
                     snap.insert(f.route, data);
                     changed = true;
                 }
@@ -215,14 +228,18 @@ impl Fetcher {
     /// the same thing keeps failing — the caller shows this on the status line,
     /// which must not be repainted three times a second by one dead route.
     ///
-    /// A success does not clear it: the reachability banner already says when
+    /// A success does not CLEAR it — the reachability banner already says when
     /// the server came back, and an error that scrolled past unread is worse
-    /// than a stale one.
+    /// than a stale one — but it does mean the next identical failure is a new
+    /// outage rather than the same one still going, and a new outage is said
+    /// again. Otherwise a recurring failure was announced once per process and
+    /// then silent for the session.
     pub fn take_error(&mut self) -> Option<String> {
         let e = self.error.take()?;
-        if self.reported.as_deref() == Some(e.as_str()) {
+        if self.reported.as_deref() == Some(e.as_str()) && !self.recovered {
             return None;
         }
+        self.recovered = false;
         self.reported = Some(e.clone());
         Some(e)
     }
@@ -233,6 +250,45 @@ mod tests {
     use super::*;
     use crate::console::tile::SplitLayout;
     use serde_json::json;
+
+    /// A route that breaks, recovers and breaks AGAIN is reported again.
+    ///
+    /// Regression: `reported` was never cleared by anything, so an identical
+    /// error was announced once per PROCESS. After any other status message
+    /// overwrote the line, a route failing every three-second cycle left the
+    /// operator with an empty widget and no text for the rest of the session.
+    #[test]
+    fn a_second_outage_is_reported_even_with_the_same_message() {
+        let mut f = Fetcher::new(Client::for_test("http://127.0.0.1:1"));
+        let boom = || "/account did not answer with JSON".to_string();
+
+        // First outage: said.
+        f.error = Some(boom());
+        assert_eq!(f.take_error().as_deref(), Some(boom().as_str()));
+        // Still failing: said once, not three times a second.
+        f.error = Some(boom());
+        assert_eq!(f.take_error(), None, "the same outage is not repainted");
+
+        // It RECOVERS, then breaks again with the same message. That is a new
+        // outage and the operator is told.
+        let mut snap = Snapshot::default();
+        f.tx.send(Fetched {
+            gen: f.gen,
+            route: "/account".into(),
+            data: Ok(json!({"ok": true})),
+        })
+        .expect("send");
+        f.drain(&mut snap);
+        f.error = Some(boom());
+        assert_eq!(
+            f.take_error().as_deref(),
+            Some(boom().as_str()),
+            "a second outage is said again"
+        );
+        // And once again suppressed while it keeps failing.
+        f.error = Some(boom());
+        assert_eq!(f.take_error(), None);
+    }
 
     /// A failed fetch is REPORTED, and the same failure is reported once.
     ///
