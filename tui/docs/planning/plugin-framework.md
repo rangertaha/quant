@@ -115,9 +115,18 @@ from the UI unless something makes the difference visible.
 
 **The kinds, and how each is driven.** Sources are Rust drivers IN the console,
 polling on the widget's own refresh interval (the `⟳1s` field already on the
-SOURCE header) and returning a **polars `DataFrame`**. One adapter turns a frame
-into the `Vec<Row>` the grid already renders, so every source works with the
-existing cursor, filters, highlight rules and alerts for free.
+SOURCE header) and emitting **`Row`s** — the type widgets already return. So a
+source works with the existing cursor, filters, highlight rules and alerts with
+no adapter at all.
+
+A DataFrame layer was considered and dropped. It would sit between a driver and
+a renderer that does not want columns: the grid draws rows of semantic cells,
+and every capability a frame would have bought — filtering, search, highlight
+rules — the grid already has. What it would have cost is real: a large
+dependency, a fixed schema a JSON stream cannot promise, and chunk
+fragmentation on any source left running for an hour. Column TYPES still matter
+for alignment, and those come from `describe()`, which has to be authoritative
+anyway.
 
 | Kind | Driver | Shape |
 |---|---|---|
@@ -126,6 +135,11 @@ existing cursor, filters, highlight rules and alerts for free.
 | `influxdb` | `reqwest` (already a dependency) | poll: Flux over HTTP |
 | `nats` | `async-nats` | **subscribe**, not poll — see below |
 | `sse`, `ws` | `reqwest` / `tokio-tungstenite` | subscribe |
+
+A streaming source emits records as they arrive; the supervisor drains them on
+tick and the widget keeps a rolling window. Batching happens at the drain
+boundary that already exists, so a chatty stream costs one redraw, not one per
+message.
 
 **NATS is not a database.** It is a bus: you subscribe and messages arrive, there
 is nothing to query on a timer. Modelling it as "periodically query" would mean
@@ -136,17 +150,17 @@ belongs with `sse`/`ws` as a *streaming* source — and the `DataSource` trait's
 a streaming driver is a `run` loop with a socket. One trait, two rhythms, no
 special case.
 
-**Polars earns its weight** — a `DataFrame` gives the grid typed columns for
-alignment, and gives a future source aggregation and joins without each driver
-inventing them. But it is a large tree, as is `surrealdb`. Contain it with cargo
-features, defaulting to the cheap ones:
+**Keep the dependency cost visible.** `rusqlite` is small and `influxdb` is just
+`reqwest`, which is already here; `surrealdb` and `async-nats` are not. Put each
+behind a cargo feature so an operator who wants SQLite does not compile
+SurrealDB:
 
 ```toml
 [features]
-default  = ["sqlite", "influxdb"]     # rusqlite is small; influx is just reqwest
-sqlite   = ["dep:rusqlite", "dep:polars"]
-surreal  = ["dep:surrealdb", "dep:polars"]
-nats     = ["dep:async-nats", "dep:polars"]
+default = ["sqlite", "influxdb"]     # rusqlite is small; influx is just reqwest
+sqlite  = ["dep:rusqlite"]
+surreal = ["dep:surrealdb"]
+nats    = ["dep:async-nats"]
 ```
 
 So an operator who wants SQLite does not compile SurrealDB, and the zero-
@@ -167,9 +181,8 @@ second thing to get wrong.
 
 ## Build order
 
-1. `DataSource` trait + registry keyed on `sources.json`'s `kind`, the
-   supervisor (spawn, bounded sink, drain-on-tick, backoff, cancel), and the
-   `DataFrame` → `Vec<Row>` adapter — the piece every driver shares.
+1. `DataSource` trait + registry keyed on `sources.json`'s `kind`, and the
+   supervisor: spawn, bounded sink, drain-on-tick, backoff, cancel.
 2. The `sources` widget and `:sources` — states, last error, rates. Built with
    the supervisor, not after it: an unobservable service is the thing to avoid.
 3. `sse` and `ws` sources (the mock already serves SSE with deliberately
