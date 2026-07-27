@@ -899,7 +899,17 @@ impl App {
             config_scroll: 0,
             detail_focus: super::config_modal::Field::default(),
             detail_edit: None,
+            // The default workspace's file. Under test it is a scratch path
+            // instead: `App::new` is called by forty-odd tests, `run` overwrites
+            // this for the real thing, and a test that reached a save — `:write`,
+            // `:wq`, or SAVE in the config editor — would otherwise write over
+            // the layout of whoever ran `cargo test`. Nothing warns about that
+            // and the damage is silent, so the path is never the real one unless
+            // the console is really running.
+            #[cfg(not(test))]
             layout_path: layout_path(None),
+            #[cfg(test)]
+            layout_path: std::env::temp_dir().join("quantui-test-scratch-layout.json"),
             tab_hits: Vec::new(),
             config_tab_hits: Vec::new(),
             config_rect: None,
@@ -6325,6 +6335,27 @@ mod tests {
         }
     }
 
+    /// A test must never write the layout of whoever ran `cargo test`.
+    ///
+    /// `App::new` fills `layout_path` from the operator's own config directory,
+    /// and forty-odd tests call it. Any one of them reaching a save — `:write`,
+    /// `:wq`, or SAVE in the config editor — would have overwritten a real
+    /// workspace, silently and with nothing to warn about it.
+    #[test]
+    fn a_test_app_never_points_at_the_real_layout_file() {
+        let app = sample_app();
+        assert_ne!(
+            app.layout_path,
+            layout_path(None),
+            "a test app must not be able to save over the real layout"
+        );
+        // And a save actually lands on the scratch path rather than failing.
+        let mut app = app;
+        app.run_command("write");
+        assert!(app.layout_path.exists(), "saved somewhere harmless");
+        let _ = std::fs::remove_file(&app.layout_path);
+    }
+
     /// Every command in the registry has a dispatch arm behind it.
     ///
     /// `run_action` matches on the command NAME, and its fallback reports
@@ -6339,9 +6370,6 @@ mod tests {
     fn every_registered_command_is_actually_implemented() {
         for c in super::super::command::ALL {
             let mut app = sample_app();
-            // `write`/`wq` would otherwise save to the REAL layout path, which
-            // `App::new` points at the operator's own config directory.
-            app.read_only = true;
             app.run_command(c.name);
             assert!(
                 !app.status.0.contains("not implemented"),
@@ -6359,7 +6387,6 @@ mod tests {
             // memory reaches for.
             for a in c.aliases {
                 let mut app = sample_app();
-                app.read_only = true;
                 app.run_command(a);
                 assert!(
                     !app.status.0.contains("not implemented")
