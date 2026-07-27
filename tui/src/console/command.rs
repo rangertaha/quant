@@ -101,6 +101,12 @@ pub const ALL: &[Command] = &[
         help: "find a pane or widget and go to it",
     },
     Command {
+        name: "events",
+        aliases: &["health"],
+        args: "",
+        help: "show the health of every component",
+    },
+    Command {
         name: "commands",
         aliases: &[],
         args: "",

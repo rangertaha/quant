@@ -189,6 +189,28 @@ fn source_progress(name: &str, state: &super::source::State) -> Option<String> {
 /// One definition: the announce and the retirement deriving the key separately
 /// is how a spinner comes to turn forever with nothing able to clear it.
 const SOURCE_PROGRESS: &str = "source:";
+
+/// How often every component is asked how it is doing.
+///
+/// Frequent enough that a component going quiet is noticed while it still
+/// matters, slow enough that the harvest is free — it walks the widget store
+/// and reads state the console already holds.
+const HEARTBEAT: Duration = Duration::from_secs(5);
+
+/// How long the connection spinner keeps spinning before it goes quiet.
+///
+/// A progress bar earns its place by being temporary. One that turns for the
+/// whole time a server is down stops being information and becomes a moving
+/// object the eye learns to filter — taking the surface with it, so the next
+/// thing to report progress is filtered too. After this the connection is
+/// steady-state bad, which is what the health board and the status message are
+/// for; retries continue either way.
+const CONNECT_QUIET: Duration = Duration::from_secs(20);
+
+/// How long a component may go unheard from before its last word stops being
+/// believed. Three heartbeats: one missed beat is a slow frame, three is a
+/// component that has stopped answering.
+const HEALTH_STALE: Duration = Duration::from_secs(15);
 /// Safety data is fetched ALWAYS, regardless of which widgets are placed
 /// (tiling.md §10 — safety visibility is not optional).
 const SAFETY_ROUTES: [&str; 3] = ["/account", "/brokers", "/entity/types"];
@@ -765,6 +787,15 @@ pub struct App {
     /// modal because the modal is redrawn from scratch every frame — state kept
     /// there would shut the moment it opened.
     config_picker: super::config_modal::Picker,
+    /// The last health each component reported, and when.
+    ///
+    /// The timestamp is the point of a PERIODIC report: a component that stops
+    /// sending goes stale and says so, where the last "ok" it managed would
+    /// otherwise sit there looking current forever. Silence is the failure mode
+    /// health checks exist to catch.
+    health: std::collections::BTreeMap<String, (super::widget::Health, Instant)>,
+    /// When the heartbeat last harvested every component.
+    last_heartbeat: Instant,
     /// What each reporter is working on, keyed by reporter.
     ///
     /// Keyed rather than a single slot because "all plugins and subsystems"
@@ -941,6 +972,8 @@ impl App {
             sources: super::sources::builtin(),
             editor_request: false,
             config_picker: super::config_modal::Picker::default(),
+            health: std::collections::BTreeMap::new(),
+            last_heartbeat: Instant::now(),
             progress: std::collections::BTreeMap::new(),
             progress_seq: 0,
             panel: None,
@@ -1090,6 +1123,134 @@ impl App {
             self.built
                 .insert(id, (widget.kind.clone(), widget.config.clone()));
         }
+    }
+
+    /// Ask every component how it is doing, and record it.
+    ///
+    /// Pull, not push, for everything the console can see for itself: a widget
+    /// answers [`Widget::health`] (defaulted, so nothing has to remember), the
+    /// server connection and each data source are derived from state already
+    /// held. Anything the console CANNOT see pushes a
+    /// [`Request::Health`](super::widget::Request::Health) instead, and lands in
+    /// the same table.
+    ///
+    /// Pulling is what makes "every component" true. A push-only design reports
+    /// on exactly the components that remembered to implement it, which are
+    /// never the ones that break.
+    pub(crate) fn heartbeat(&mut self) {
+        self.last_heartbeat = Instant::now();
+        let now = Instant::now();
+
+        // Widgets — every one, whether or not it has anything to say.
+        let mut reports: Vec<(String, super::widget::Health)> = Vec::new();
+        for (id, w) in &self.store {
+            let name = Self::leaf_by_id(&self.tree, *id)
+                .and_then(|t| match t {
+                    Tile::Leaf { name, widget, .. } => {
+                        Some(super::render::leaf_label(name.as_deref(), widget))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| format!("widget:{id}"));
+            reports.push((format!("widget:{name}"), w.health(&self.snapshot)));
+        }
+
+        // The server connection.
+        let conn = match self.last_ok {
+            Some(t) if t.elapsed() <= STALE => super::widget::Health::Ok,
+            Some(t) => super::widget::Health::Down(format!(
+                "no data for {}s",
+                t.elapsed().as_secs()
+            )),
+            None if self.started.elapsed() <= GRACE => super::widget::Health::Ok,
+            None => super::widget::Health::Down("never connected".into()),
+        };
+        reports.push(("server".into(), conn));
+
+        // Each data source, from the state its service is already in.
+        for (name, svc) in self.supervisor.services() {
+            let h = match svc.state() {
+                super::source::State::Running => super::widget::Health::Ok,
+                super::source::State::Starting => super::widget::Health::Degraded("starting".into()),
+                super::source::State::Lagging { dropped } => {
+                    super::widget::Health::Degraded(format!("dropped {dropped}"))
+                }
+                super::source::State::Retrying { error, attempt } => {
+                    super::widget::Health::Degraded(format!("retry #{attempt}: {error}"))
+                }
+                super::source::State::Failed { error } => {
+                    super::widget::Health::Down(error.clone())
+                }
+                super::source::State::Stopped => super::widget::Health::Down("stopped".into()),
+            };
+            reports.push((format!("source:{name}"), h));
+        }
+
+        let live: Vec<String> = reports.iter().map(|(who, _)| who.clone()).collect();
+        for (who, h) in reports {
+            self.health.insert(who, (h, now));
+        }
+        // A component that no longer exists is not unhealthy — it is gone. Only
+        // things the console can still name are kept, so a closed pane does not
+        // leave a permanent "stale" entry nobody can act on.
+        self.health
+            .retain(|who, _| live.iter().any(|l| l == who) || !who.starts_with("widget:"));
+        self.publish_health();
+        self.dirty = true;
+    }
+
+    /// Mirror the board into the snapshot, so the `health` widget reads it the
+    /// same way every other widget reads its data — through the snapshot,
+    /// rather than reaching into the app for a private field.
+    fn publish_health(&mut self) {
+        let rows: Vec<serde_json::Value> = self
+            .health_board()
+            .into_iter()
+            .map(|(who, h, stale)| {
+                serde_json::json!({
+                    "component": who,
+                    "state": h.label(),
+                    "detail": h.why(),
+                    "stale": stale,
+                })
+            })
+            .collect();
+        self.snapshot
+            .insert("/console/health", serde_json::json!({ "health": rows }));
+    }
+
+    /// Whether the heartbeat is due.
+    pub(crate) fn heartbeat_due(&self) -> bool {
+        self.last_heartbeat.elapsed() >= HEARTBEAT
+    }
+
+    /// Every component's health as the board shows it, worst first, with
+    /// anything unheard-from marked stale.
+    ///
+    /// Stale is reported as DEGRADED rather than left at its last word: a
+    /// component that has stopped answering is not known to be fine, and the
+    /// whole reason the report is periodic is so that silence is visible.
+    pub(crate) fn health_board(&self) -> Vec<(String, super::widget::Health, bool)> {
+        let mut out: Vec<(String, super::widget::Health, bool)> = self
+            .health
+            .iter()
+            .map(|(who, (h, at))| {
+                let stale = at.elapsed() > HEALTH_STALE;
+                let shown = if stale && *h == super::widget::Health::Ok {
+                    super::widget::Health::Degraded(format!(
+                        "no report for {}s",
+                        at.elapsed().as_secs()
+                    ))
+                } else {
+                    h.clone()
+                };
+                (who.clone(), shown, stale)
+            })
+            .collect();
+        // Worst first: the board exists to answer "is anything wrong", and the
+        // answer must not be below the fold.
+        out.sort_by(|a, b| b.1.rank().cmp(&a.1.rank()).then_with(|| a.0.cmp(&b.0)));
+        out
     }
 
     /// What the status bar draws for progress: the most recently updated
@@ -2482,6 +2643,7 @@ impl App {
             },
             "search" => self.cmd_search(rest),
             "find" => self.open_find(&rest.join(" ")),
+            "events" => self.show_widget("health", "health"),
             "commands" => self.cmd_commands(),
             "help" => self.show_keys(),
             // Unreachable while the table and this match agree; reported rather
@@ -2494,6 +2656,48 @@ impl App {
                 )
             }
         }
+    }
+
+    /// Focus a pane of `kind`, adding one if there is none.
+    ///
+    /// Focus-or-create rather than always-create: a command run twice should
+    /// take the operator to the thing, not litter the layout with copies of it.
+    /// That is what makes `:events` safe to reach for repeatedly, which is how
+    /// a health board is actually used.
+    fn show_widget(&mut self, kind: &str, what: &str) {
+        // Already open somewhere? Go there.
+        let existing = {
+            let mut found = None;
+            fn walk(t: &Tile, kind: &str, found: &mut Option<u64>) {
+                match t {
+                    Tile::Leaf { id, widget, .. } if widget.kind == kind && found.is_none() => {
+                        *found = Some(*id);
+                    }
+                    Tile::Split { children, .. } => {
+                        for c in children {
+                            walk(c, kind, found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk(&self.tree, kind, &mut found);
+            found
+        };
+        match existing {
+            Some(id) => {
+                self.tree.focus_leaf(id);
+                self.status = (format!("{what}: here"), Severity::Info);
+            }
+            None => {
+                self.tree.add_widget(spec_from_pick(kind));
+                self.status = (format!("{what}: opened"), Severity::Ok);
+            }
+        }
+        // The board is assembled on a heartbeat; asking for it should not mean
+        // waiting up to one for the pane to fill.
+        self.heartbeat();
+        self.dirty = true;
     }
 
     /// `:search [term]` — set the focused widget's row search; no term clears
@@ -3084,6 +3288,13 @@ impl App {
     fn dispatch_request(&mut self, req: super::widget::Request) {
         use super::widget::Request;
         match req {
+            // Anything reporting its own health. Stamped on arrival, so
+            // staleness is measured from when it was last HEARD FROM rather
+            // than from what it claimed.
+            Request::Health { who, health } => {
+                self.health.insert(who, (health, Instant::now()));
+                self.dirty = true;
+            }
             // A plugin or subsystem reporting on long-running work.
             Request::Progress {
                 who,
@@ -4464,6 +4675,13 @@ fn event_loop(
             terminal.draw(|f| app.render(f)).map_err(oops)?;
             app.dirty = false;
         }
+        // Ask every component how it is doing, on a fixed cadence. Pulled here
+        // rather than left to each component to remember: a health check that
+        // only covers the components which implemented it never covers the ones
+        // that break.
+        if app.heartbeat_due() {
+            app.heartbeat();
+        }
         // Advance self-updating widgets (the mock stream) on the shortest
         // cadence any of them asked for. Costs nothing when none animates.
         if let Some(every) = app.tick_due() {
@@ -4567,9 +4785,6 @@ fn event_loop(
                 app.status = ("reconnecting…".into(), Severity::Warn);
                 reconnecting = true;
             }
-            // Each retry says so, and says which attempt it is. A spinner that
-            // turns forever with no count cannot be told from one that is
-            // wedged; the number is what makes "still trying" credible.
             connect_attempt = connect_attempt.saturating_add(1);
             let verb = if app.last_ok.is_some() {
                 "reconnecting"
@@ -4580,11 +4795,26 @@ fn event_loop(
             // the attempt both have to survive. `connecting to X (try 4)`
             // truncated the count away, which was the half that made "still
             // trying" credible rather than "possibly wedged".
+            // The spinner says "still trying", and after CONNECT_QUIET it stops
+            // saying it.
+            //
+            // A progress bar earns its place by being temporary. One that turns
+            // for the whole time a server is down is not information — it is a
+            // moving object in the corner of the eye that the operator learns to
+            // filter out, and it takes the surface with it, so the NEXT thing
+            // to report progress is filtered out too. It also holds the repaint
+            // cadence open indefinitely.
+            //
+            // What is actually wrong does not go away with it: the health board
+            // carries the connection as `down`, and the status message still
+            // says `reconnecting…`. Those are steady state; a spinner is not.
+            let quiet = app.started.elapsed() > CONNECT_QUIET
+                && app.last_ok.is_none_or(|t| t.elapsed() > CONNECT_QUIET);
             app.dispatch_request(super::widget::Request::Progress {
                 who: CONNECT.into(),
                 label: format!("{verb} {} #{connect_attempt}", client.host()),
                 frac: None,
-                done: false,
+                done: quiet,
             });
             app.dirty = true;
         }
@@ -4654,7 +4884,8 @@ fn run_effect(
         // Claiming the drawer and reporting progress are draw-time changes,
         // not I/O.
         | Request::Drawer { .. }
-        | Request::Progress { .. } => {}
+        | Request::Progress { .. }
+        | Request::Health { .. } => {}
         // A fired alert routes to BOTH the console log (Notices widget) and the
         // server notifier.
         Request::Alert {
@@ -7140,6 +7371,95 @@ mod tests {
         let f = frame(&mut app, 100, 12);
         assert!(!f.contains("connecting to"), "cleared: {f}");
         assert!(!app.animating(), "and stops asking for repaints");
+    }
+
+    /// `:events` opens the health board, and shows it filled rather than empty.
+    #[test]
+    fn events_shows_every_components_health() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 110, 20);
+
+        app.run_command("events");
+        let f = frame(&mut app, 110, 20);
+        assert!(f.contains("COMPONENT") && f.contains("STATE"), "the board: {f}");
+        // Filled on open — the heartbeat is every few seconds and asking for the
+        // board should not mean waiting one out in front of an empty pane.
+        assert!(f.contains("server"), "the connection is listed: {f}");
+        assert!(
+            f.contains("widget:"),
+            "and every open widget reports without opting in: {f}"
+        );
+
+        // Run twice: it goes BACK to the board rather than opening a second.
+        let panes = |app: &App| {
+            let mut n = 0;
+            fn walk(t: &Tile, n: &mut usize) {
+                match t {
+                    Tile::Leaf { widget, .. } if widget.kind == "health" => *n += 1,
+                    Tile::Split { children, .. } => children.iter().for_each(|c| walk(c, n)),
+                    _ => {}
+                }
+            }
+            walk(&app.tree, &mut n);
+            n
+        };
+        assert_eq!(panes(&app), 1);
+        app.run_command("events");
+        assert_eq!(panes(&app), 1, "focus-or-create, never create-again");
+        // The alias reaches the same place.
+        app.run_command("health");
+        assert_eq!(panes(&app), 1);
+    }
+
+    /// A component that stops reporting goes STALE — silence is the failure
+    /// mode a periodic health check exists to catch, so its last "ok" must not
+    /// sit there looking current forever.
+    #[test]
+    fn a_component_that_goes_quiet_stops_being_believed() {
+        use super::super::widget::Health;
+        let mut app = sample_app();
+
+        // Heard from just now: believed.
+        app.dispatch_request(super::super::widget::Request::Health {
+            who: "plugin:feed".into(),
+            health: Health::Ok,
+        });
+        let board = app.health_board();
+        let (_, h, stale) = board
+            .iter()
+            .find(|(w, _, _)| w == "plugin:feed")
+            .expect("listed");
+        assert_eq!(*h, Health::Ok);
+        assert!(!stale);
+
+        // Unheard-from for longer than the window: its own claim is no longer
+        // the answer.
+        app.health.insert(
+            "plugin:feed".into(),
+            (Health::Ok, Instant::now() - HEALTH_STALE - Duration::from_secs(1)),
+        );
+        let board = app.health_board();
+        let (_, h, stale) = board
+            .iter()
+            .find(|(w, _, _)| w == "plugin:feed")
+            .expect("listed");
+        assert!(stale, "marked stale");
+        assert!(
+            matches!(h, Health::Degraded(w) if w.contains("no report")),
+            "and no longer reported as ok: {h:?}"
+        );
+
+        // Worst first, so "is anything wrong" is never below the fold.
+        app.dispatch_request(super::super::widget::Request::Health {
+            who: "plugin:zzz".into(),
+            health: Health::Down("socket closed".into()),
+        });
+        assert_eq!(
+            app.health_board()[0].0,
+            "plugin:zzz",
+            "the worst is at the top whatever it is called"
+        );
     }
 
     /// A data source announces itself from spawn until it is working or beaten.

@@ -211,6 +211,53 @@ impl Snapshot {
     }
 }
 
+/// How a component says it is doing.
+///
+/// Deliberately three states, not a boolean. "Working" and "broken" leaves
+/// nowhere to put the case that matters most operationally — a component that
+/// is still serving but has stopped being trustworthy (a feed that has gone
+/// quiet, a source dropping batches, a connection on its fourth retry). That is
+/// the state you want to see BEFORE it becomes an outage, and a boolean rounds
+/// it to "fine".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Health {
+    /// Doing its job.
+    Ok,
+    /// Still serving, but not to be trusted — say why.
+    Degraded(String),
+    /// Not serving — say why.
+    Down(String),
+}
+
+impl Health {
+    /// The one-word label, for a grid column and a status glyph.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Health::Ok => "ok",
+            Health::Degraded(_) => "degraded",
+            Health::Down(_) => "down",
+        }
+    }
+
+    /// Why, when there is a why.
+    pub fn why(&self) -> &str {
+        match self {
+            Health::Ok => "",
+            Health::Degraded(w) | Health::Down(w) => w,
+        }
+    }
+
+    /// How bad, for picking the worst of several. The ONE ordering, so
+    /// "the worst component" means the same thing everywhere it is asked.
+    pub fn rank(&self) -> u8 {
+        match self {
+            Health::Ok => 0,
+            Health::Degraded(_) => 1,
+            Health::Down(_) => 2,
+        }
+    }
+}
+
 /// An effect a widget's `on_key` asks the runtime to perform (the widget never
 /// performs I/O itself).
 #[derive(Debug, Clone, PartialEq)]
@@ -257,6 +304,20 @@ pub enum Request {
     /// Edit-mode config change: merge `config`'s keys into the focused leaf's
     /// widget config (so it persists to the layout file).
     SetConfig { config: Value },
+    /// Say how this component is doing.
+    ///
+    /// Sent PERIODICALLY, which is the whole point: a component that stops
+    /// reporting goes STALE and says so, where a one-shot "I am fine" is
+    /// indistinguishable from a component that died immediately after sending
+    /// it. Silence is the failure mode health checks exist to catch, so silence
+    /// has to be visible.
+    ///
+    /// Every widget reports automatically — see [`Widget::health`], which has a
+    /// default — so a plugin gets a heartbeat without writing any code and one
+    /// with something to say overrides. System components (the server
+    /// connection, each data source) are harvested from state the console
+    /// already holds. This request is the door for anything that is neither.
+    Health { who: String, health: Health },
     /// Report progress on something long-running.
     ///
     /// The status bar is the console's ONE progress surface — see
@@ -429,6 +490,21 @@ pub trait Widget {
     fn wants_raw_keys(&self) -> bool {
         self.grid().is_some_and(|g| g.is_capturing())
     }
+    /// How this widget is doing, asked on the console's heartbeat.
+    ///
+    /// DEFAULTED, so every plugin reports without writing a line — a health
+    /// check each widget had to remember to send is one that the widgets which
+    /// most need it forget. A widget with something to say overrides; the
+    /// default answers for the common case, which is a widget that is simply
+    /// drawing what it was given.
+    ///
+    /// Grid-backed widgets inherit an answer derived from their data source, so
+    /// a source that has failed shows as a failed WIDGET too rather than as an
+    /// empty grid the operator has to interpret.
+    fn health(&self, _snap: &Snapshot) -> Health {
+        Health::Ok
+    }
+
     /// The trading mode of the data this widget shows — drives its border tint.
     /// Default: `Other` (not money-path). Money-path monitors override this.
     fn data_mode(&self, _snap: &Snapshot) -> DataMode {
@@ -760,6 +836,8 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         "records" => Some(Box::new(RecordsWidget::new(config))),
         "table" => Some(Box::new(TableWidget::new(config))),
         "notices" => Some(Box::new(NoticesWidget::new(config))),
+        // Every component's last word — see `:events`.
+        "health" => Some(Box::new(HealthWidget::new(config))),
         "detail" => Some(Box::new(DetailWidget)),
         // A self-streaming demo table — needs no server, so the console can be
         // driven and designed with nothing running.
@@ -782,7 +860,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
 pub fn catalog() -> &'static [&'static str] {
     &[
         "account", "bots", "brokers", "flow", "runs", "alerts", "notices", "detail", "plugins",
-        "source", "sources", "mock", "bars", "news",
+        "source", "sources", "mock", "bars", "news", "health",
     ]
 }
 
@@ -1063,7 +1141,7 @@ mod tests {
                 // generate their own data, and `sources` reports on services
                 // already running — asking for a source there would start one
                 // just by looking at the list.
-                "notices" | "detail" | "mock" | "bars" | "news" | "sources" => {
+                "notices" | "detail" | "mock" | "bars" | "news" | "health" | "sources" => {
                     assert!(w.data_needs().is_empty(), "{kind} is local, no route");
                 }
                 // CONFIGURED: a source-backed grid needs nothing until the

@@ -443,6 +443,97 @@ impl Widget for AlertsWidget {
 /// Console-local notices — the alerts this console has fired from grid rules,
 /// newest first. Reads the synthetic `/console/alerts` the app maintains (no
 /// server route), on the shared Grid.
+/// **HEALTH** — every component's last word, worst first.
+///
+/// The console asks each component how it is doing on a heartbeat and records
+/// the answer; this draws the table. Reads `/console/health` out of the
+/// snapshot like any other widget reads its data, rather than reaching into the
+/// app for a private field — so it is a widget, not a special case, and search,
+/// filters, highlight rules and alerts all work on it.
+///
+/// Worst first, decided upstream: the board exists to answer "is anything
+/// wrong", and that answer must never be below the fold.
+///
+/// A STALE component reads `degraded`, not `ok`. One that has stopped answering
+/// is not known to be fine, and silence is the failure mode a periodic health
+/// check exists to catch.
+pub struct HealthWidget {
+    grid: Grid,
+}
+
+impl HealthWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> HealthWidget {
+        HealthWidget {
+            grid: Grid::from_config(config),
+        }
+    }
+
+    pub(crate) fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        let columns = vec![
+            gcol("component", "component", Align::Left),
+            gcol("state", "state", Align::Left),
+            gcol("detail", "detail", Align::Left),
+        ];
+        let rows = snap
+            .get("/console/health")
+            .and_then(|v| v.get("health"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|h| {
+                        let state = sstr(h, "state");
+                        // Tone carries the meaning, so a board scanned at a
+                        // glance reads before it is read.
+                        let tone = match state.as_str() {
+                            "ok" => Tone::Ok,
+                            "degraded" => Tone::Warn,
+                            _ => Tone::Danger,
+                        };
+                        GridRow {
+                            // The component names itself uniquely, and the
+                            // cursor must hold as the board reorders on every
+                            // heartbeat — worst-first means rows move.
+                            key: sstr(h, "component"),
+                            cells: vec![
+                                GridCell::text(sstr(h, "component")),
+                                GridCell::text(state).toned(tone),
+                                GridCell::text(sstr(h, "detail")).toned(Tone::Muted),
+                            ],
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (columns, rows)
+    }
+}
+
+impl Widget for HealthWidget {
+    fn meta(&self) -> WidgetMeta {
+        WidgetMeta::grid()
+    }
+    /// Local: the console assembles the board from what it already knows.
+    fn data_needs(&self) -> Vec<DataKey> {
+        Vec::new()
+    }
+    fn view(&self, snap: &Snapshot) -> Vec<Row> {
+        let (c, r) = self.data(snap);
+        self.grid.render(&c, &r)
+    }
+    fn grid(&self) -> Option<&crate::console::grid::Grid> {
+        Some(&self.grid)
+    }
+    fn grid_mut(&mut self) -> Option<&mut crate::console::grid::Grid> {
+        Some(&mut self.grid)
+    }
+    fn grid_data(&self, snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
+        Some(self.data(snap))
+    }
+    fn grid_source(&self) -> String {
+        "health".into()
+    }
+}
+
 pub struct NoticesWidget {
     grid: Grid,
 }
