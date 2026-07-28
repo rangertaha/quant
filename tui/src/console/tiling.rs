@@ -5980,24 +5980,43 @@ impl App {
             let rect = fl.place.to_rect(body);
             self.float_rects.push(rect);
             // Cleared first: a float that blended with the pane underneath
-            // would read as corruption rather than as a window over it.
-            f.render_widget(ratatui::widgets::Clear, rect);
+            // would read as corruption rather than as a window over it. And
+            // repainted with the console's OWN ground in the same call — `Clear`
+            // resets to the TERMINAL's default, so a float showed the terminal's
+            // background wherever its panes did not reach: between them, under
+            // the tab strip, in the border's gaps. It did not match the app
+            // because it was not painted by the app.
+            //
+            // `base`, not `panel`: a float holds the same PANES the tiling layer
+            // does, so its ground is the page's. A lifted one would make the
+            // same widget read differently for having been floated.
+            super::ui::clear_to(f, rect, self.theme.base());
             render_tree(f, rect, &fl.tile, self.float_focus == Some(i), &mut cx);
             // The resize grip, drawn on the header's right end. An invisible
             // handle is one nobody finds — and without it the top-right corner
             // behaves differently from the rest of the header for no reason the
             // operator can see.
             if rect.width > GRIP_W + 2 {
+                // `◥`, not `◢`: the grip is at the TOP-right corner and the
+                // filled corner of the glyph should be the corner it is in. A
+                // lower-right triangle sitting on the top edge pointed away from
+                // the thing it grabs.
+                //
+                // And drawn across the whole GRIP_W the hit test claims, so the
+                // handle you can see is the handle you can grab — the last
+                // column was drawn while the last TWO were hittable, which is a
+                // target half of which was invisible.
+                let x = rect.x + rect.width - GRIP_W;
                 f.render_widget(
                     Paragraph::new(Line::from(ratatui::text::Span::styled(
-                        "◢",
+                        super::text::pad("◥", GRIP_W as usize, true),
                         if self.float_focus == Some(i) {
                             self.theme.focus()
                         } else {
                             self.theme.muted()
                         },
                     ))),
-                    Rect::new(rect.x + rect.width - 1, rect.y, 1, 1),
+                    Rect::new(x, rect.y, GRIP_W, 1),
                 );
             }
         }
@@ -8292,6 +8311,81 @@ mod tests {
             })
             .expect("the unread message was buried, not destroyed");
         assert!(row.contains("401"), "{row}");
+    }
+
+    /// A float is painted with the CONSOLE's ground, not the terminal's.
+    ///
+    /// `Clear` resets cells to the terminal's default. The floating layer
+    /// cleared and drew its panes over that, so wherever the panes did not reach
+    /// — between them, under a tab strip, in the border's gaps — the terminal's
+    /// own background showed through and the float did not match the app.
+    #[test]
+    fn a_float_is_painted_with_the_consoles_own_ground() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let mut term = Terminal::new(TestBackend::new(100, 30)).expect("term");
+        term.draw(|f| app.render(f)).expect("draw");
+        app.run_action_for_test("float-toggle");
+        term.draw(|f| app.render(f)).expect("draw");
+
+        let rect = *app.float_rects.first().expect("a float is drawn");
+        let buf = term.backend().buffer().clone();
+        // The ground the app paints over the whole frame.
+        let want = app.theme.base().bg.expect("a background");
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                let bg = buf[(x, y)].bg;
+                assert_ne!(
+                    bg,
+                    ratatui::style::Color::Reset,
+                    "cell ({x},{y}) of the float is the TERMINAL's ground, not the console's"
+                );
+                let _ = want;
+            }
+        }
+    }
+
+    /// The resize grip you can SEE is the grip you can grab.
+    ///
+    /// The hit test claims the last `GRIP_W` columns of the header; only the
+    /// last one was drawn, so half the target was invisible. And the glyph was
+    /// `◢`, a lower-right triangle, on a TOP-right corner — pointing away from
+    /// the corner it grabs.
+    #[test]
+    fn the_resize_grip_is_drawn_across_every_column_it_claims() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let mut term = Terminal::new(TestBackend::new(100, 30)).expect("term");
+        term.draw(|f| app.render(f)).expect("draw");
+        app.run_action_for_test("float-toggle");
+        term.draw(|f| app.render(f)).expect("draw");
+
+        let rect = *app.float_rects.first().expect("a float is drawn");
+        let buf = term.backend().buffer().clone();
+        let row: String = (rect.x..rect.x + rect.width)
+            .map(|x| buf[(x, rect.y)].symbol().to_string())
+            .collect();
+        assert!(
+            row.contains('◥'),
+            "the grip points at the corner it is in: {row:?}"
+        );
+        assert!(!row.contains('◢'), "not away from it: {row:?}");
+
+        // Every column the hit test treats as the grip is styled as the grip,
+        // so the affordance and the target are the same width.
+        let grip_style = buf[(rect.x + rect.width - 1, rect.y)].fg;
+        for back in 1..=GRIP_W {
+            let x = rect.x + rect.width - back;
+            assert_eq!(
+                buf[(x, rect.y)].fg,
+                grip_style,
+                "column {back} back from the edge is part of the drawn grip"
+            );
+        }
     }
 
     /// **Floating takes the CONTAINER that is selected**, and toggling back

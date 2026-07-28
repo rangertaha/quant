@@ -30,6 +30,22 @@ use ratatui::Frame;
 
 use super::theme::Theme;
 
+/// Clear a rect and repaint it with a GROUND.
+///
+/// `Clear` alone resets the cells to the TERMINAL's default, not the console's.
+/// Anything drawn over that shows the terminal's own background wherever the
+/// content does not reach — between panes, under a tab strip, in a border's
+/// gaps — so a surface that cleared and did not repaint was a hole in the theme.
+///
+/// Both halves in one call, because the second is the half that gets forgotten:
+/// `modal_frame` painted its ground only after every modal had rows a shade off
+/// its own background, and the floating layer cleared without one until an
+/// operator noticed a float did not match the app.
+pub fn clear_to(f: &mut Frame, rect: Rect, ground: Style) {
+    f.render_widget(Clear, rect);
+    f.render_widget(Paragraph::new("").style(ground), rect);
+}
+
 /// Centre a `w`×`h` box inside `area`, clamped so it always fits.
 ///
 /// Every floating surface used to compute this itself, with slightly different
@@ -52,7 +68,7 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
 /// Clearing first is what makes it float over the layout instead of blending
 /// with whatever it covers.
 pub fn modal_frame(f: &mut Frame, theme: &Theme, rect: Rect, title: &str) -> Rect {
-    f.render_widget(Clear, rect);
+    clear_to(f, rect, Style::default().bg(theme.panel));
     // A modal always keeps all four edges — it floats over other content and
     // needs a closed outline to read as separate — but its line WEIGHT follows
     // the theme, so a console configured thin does not sprout a heavy dialog.
