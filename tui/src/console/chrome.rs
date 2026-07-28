@@ -219,9 +219,16 @@ fn mode_style(theme: &Theme, mode: &str) -> Style {
 /// that list instead of near the top: it was budgeted after everything else and
 /// could be truncated to nothing while the decorative widget-kind group kept its
 /// full width.
-pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
+/// Returns whether the MESSAGE was drawn — the caller clears its `line_fresh`
+/// from this, because being seen is what ends the contest between two messages.
+///
+/// Not `#[must_use]`: every test here calls this as the tail expression of a draw
+/// closure, and annotating it would mean nine `let _ =` bindings that say
+/// nothing. `an_alarm_does_not_silence_the_console_or_the_burial` is what holds
+/// the app to using it, and it fails when the app clears the flag regardless.
+pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bool {
     if area.height == 0 || area.width == 0 {
-        return;
+        return false;
     }
     f.render_widget(
         Paragraph::new("").style(Style::default().bg(theme.panel)),
@@ -314,21 +321,35 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
                 .bg(theme.panel)
                 .add_modifier(Modifier::BOLD),
         ));
-    } else if !s.message.is_empty() {
-        let used = mode_w + super::text::cols(&context) + 2;
+    }
+    // The message goes BESIDE the alarm, in whatever is left.
+    //
+    // Not instead of it: a live broker keeps `⚠ LIVE BROKER ARMED` on the row for
+    // the whole session, and an alarm that replaced the message meant an armed
+    // console could never say anything again — `:w` refused, a route 401, a
+    // rejected order, all silent for as long as the condition held. The alarm
+    // still gets its columns first; the message gets the remainder or nothing.
+    let mut said = false;
+    if !s.message.is_empty() {
+        let used = mode_w + super::text::cols(&context) + alarm_w + 2;
         let room = (area.width as usize)
             .saturating_sub(used + right_w as usize + prog_w as usize + 1);
-        left.push(Span::styled(
-            truncate(s.message, room),
-            Style::default()
-                .fg(match s.severity {
-                    Severity::Info => theme.muted,
-                    Severity::Ok => theme.ok,
-                    Severity::Warn => theme.warn,
-                    Severity::Error => theme.danger,
-                })
-                .bg(theme.panel),
-        ));
+        // Below this there is no room for a message plus its cut marker, and half
+        // a word is not a message. Reported, so the caller knows it was not said.
+        if room >= 4 {
+            left.push(Span::styled(
+                truncate(s.message, room),
+                Style::default()
+                    .fg(match s.severity {
+                        Severity::Info => theme.muted,
+                        Severity::Ok => theme.ok,
+                        Severity::Warn => theme.warn,
+                        Severity::Error => theme.danger,
+                    })
+                    .bg(theme.panel),
+            ));
+            said = true;
+        }
     }
     f.render_widget(Paragraph::new(Line::from(left)), area);
 
@@ -364,6 +385,7 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
             rect,
         );
     }
+    said
 }
 
 /// Cut to `max` display columns, marking the cut with `…` so a truncated

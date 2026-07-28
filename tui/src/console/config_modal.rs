@@ -772,10 +772,14 @@ fn render_header(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        let shown: String = set
-            .chars()
-            .take(field.width.saturating_sub(2) as usize)
-            .collect();
+        // COLUMNS, and MARKED. This was the one measurement in this file that
+        // counted characters on operator text: a source named `比特币行情…`
+        // yielded up to twice the columns it was budgeted, so ratatui clipped the
+        // line at the rect edge — cut with no `…` to say so, and with the
+        // boundary cell dropped when a double-width character straddled it. The
+        // same name on the SOURCE tab was correctly marked, by a sibling that
+        // used the shared helper.
+        let shown = super::text::truncate(set, field.width.saturating_sub(2) as usize);
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(format!(" {shown}"), theme.muted()))),
             field,

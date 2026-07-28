@@ -4725,6 +4725,22 @@ impl App {
         // tab is reachable with the mouse alone. Checked BEFORE the modal guard
         // because the config modal is derived from the widget's edit mode and
         // is deliberately not one of the input-owning overlays.
+        // A modal overlay owns all input — the tree behind it is inert (mirrors
+        // `handle_key`'s modal guard), so a stray click can't drive it.
+        //
+        // BEFORE the config editor's own hit tests, which is the order the
+        // painter uses. It used to come after them, which made the pointer a
+        // THIRD hand-kept precedence beside the keyboard's and the painter's —
+        // and once `Owner::ALL` moved the editors to the bottom of the paint
+        // stack, a picker or a form painted OVER an editor while the editor was
+        // still clicked first. Clicking a picker row in its leftmost columns hit
+        // the editor's tab rail underneath: the selection did not move, the click
+        // looked dead, and the covered editor silently changed tab. The same
+        // ordering is how clicking SOURCE while typing a Name orphaned the DETAIL
+        // buffer, which needed its own repair.
+        if self.modal_open() {
+            return;
+        }
         if self.config_modal_open() {
             // The footer buttons first: they sit in the rail column, so a click
             // there would otherwise be tested against the tab rows above them.
@@ -4767,11 +4783,6 @@ impl App {
             // Leaving the editor by clicking elsewhere shuts the dropdown with
             // it — a menu floating over a pane nobody is editing is debris.
             self.config_picker.close();
-        }
-        // A modal overlay owns all input — the tree behind it is inert (mirrors
-        // `handle_key`'s modal guard), so a stray click can't drive it.
-        if self.modal_open() {
-            return;
         }
         // 1. The root tab strip.
         // From the END: strips are pushed in draw order and a nested one is drawn
@@ -5779,10 +5790,6 @@ impl App {
         // An alarm outranks whatever the console last said. A "saved" sitting
         // where "LIVE BROKER ARMED" should be is the one failure mode this
         // chrome exists to prevent.
-        // Drawn NOW, so whatever is written next is not competing with this —
-        // the operator has read it. This is the one place `line_fresh` clears,
-        // because being seen is what ends the contest.
-        self.line_fresh = false;
         let (msg, sev) = self.status();
         // The alarm travels as ITSELF, not in the message slot. Passed as the
         // message it inherited the message's place in the bar's width budget,
@@ -5790,7 +5797,13 @@ impl App {
         // the decorative widget-kind group kept its full width.
         let (message, severity) = (msg, sev);
         let progress = self.progress_view();
-        super::chrome::render_status(
+        // Cleared only if the message was actually DRAWN — being SEEN is what ends
+        // the contest, and `render_status` is the only thing that knows whether
+        // there was room. Clearing it unconditionally made the whole arbitration
+        // inert exactly when it mattered: with an alarm up the message used to be
+        // suppressed entirely, so every message was marked read while nothing was
+        // on screen, `bury` never ran, and `status:overwritten` stayed empty.
+        let said = super::chrome::render_status(
             f,
             bar,
             &self.theme,
@@ -5805,6 +5818,9 @@ impl App {
                 clock: chrono::Local::now().format("%H:%M").to_string(),
             },
         );
+        if said {
+            self.line_fresh = false;
+        }
 
         // --- the overlays ----------------------------------------------------
         // Painted from `Owner::ALL`, reversed: least-important first, so
@@ -7972,12 +7988,117 @@ mod tests {
     /// Clicking another config tab while typing a DETAIL field does not wedge
     /// the console.
     ///
+    /// An ALARM does not silence the console, and does not make the burial
+    /// mechanism inert.
+    ///
+    /// Regression in this session's own work, found adversarially. `render`
+    /// cleared `line_fresh` unconditionally while `render_status` drew no message
+    /// at all when an alarm was up — so with `⚠ LIVE BROKER ARMED` on the row (a
+    /// live broker keeps it there for the whole session) every message was marked
+    /// READ while nothing was on screen. `bury` never ran, `status:overwritten`
+    /// stayed empty, and a `:w` refusal or a 401 was destroyed in silence. The
+    /// arbitration was inert exactly when it mattered.
+    #[test]
+    fn an_alarm_does_not_silence_the_console_or_the_burial() {
+        use super::super::widget::Health;
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // A permanent alarm: the kill switch.
+        app.snapshot.insert(
+            "/account",
+            serde_json::json!({"equity": "10412.50", "kill_switch": true}),
+        );
+
+        // The message is drawn BESIDE it, not instead of it.
+        app.say("layout is read-only", Severity::Warn);
+        let f = frame(&mut app, 120, 20);
+        assert!(f.contains("⚠ KILL SWITCH TRIPPED"), "{f}");
+        assert!(
+            f.contains("layout is read-only"),
+            "an armed console can still say things:\n{f}"
+        );
+
+        // On a row with no room for it, the message is NOT counted as read — so
+        // the next write buries it instead of destroying it.
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.snapshot.insert(
+            "/account",
+            serde_json::json!({"equity": "10412.50", "kill_switch": true}),
+        );
+        app.say("401 on /bots — check the token", Severity::Error);
+        let f = frame(&mut app, 34, 20);
+        assert!(f.contains("⚠ KILL SWITCH TRIPPED"), "the alarm still wins:\n{f}");
+        assert!(!f.contains("401"), "and there was no room for the message:\n{f}");
+
+        app.say("saved", Severity::Ok);
+        app.heartbeat();
+        let row = app
+            .health
+            .get("status:overwritten")
+            .map(|(h, _)| match h {
+                Health::Ok => String::new(),
+                Health::Degraded(m) | Health::Down(m) => m.clone(),
+            })
+            .expect("the unread message was buried, not destroyed");
+        assert!(row.contains("401"), "{row}");
+    }
+
+    /// A click goes to the overlay that is ON TOP, not to whatever is under it.
+    ///
+    /// Regression from `Owner::ALL`: the paint order became derived, which moved
+    /// the config editors to the BOTTOM of the stack — correctly, since their
+    /// owners rank lowest — while the click path still tested the editor's tab
+    /// and button hit boxes before the modal guard. So a picker painted over an
+    /// editor had its leftmost columns claimed by the editor's rail underneath:
+    /// the picker selection did not move, the click looked dead, and the covered
+    /// editor silently jumped to another tab.
+    ///
+    /// The pointer was a THIRD hand-kept precedence beside the keyboard's and
+    /// the painter's. Now all three read the same order.
+    #[test]
+    fn a_click_reaches_the_overlay_on_top_not_the_editor_beneath_it() {
+        use super::super::config_modal::Tab;
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode: editor open
+        let _ = frame(&mut app, 120, 30);
+        app.set_config_tab(Tab::Filters);
+        let _ = frame(&mut app, 120, 30);
+        let rail: Vec<(u16, u16, u16, Tab)> = app.config_tab_hits.clone();
+        assert!(!rail.is_empty(), "the rail is drawn");
+
+        // Now open the picker OVER it.
+        app.open_picker(Place::Add);
+        let _ = frame(&mut app, 120, 30);
+        assert_eq!(app.input_owner(), Owner::Picker, "the picker has the keyboard");
+
+        // Click where the editor's rail used to be.
+        let (x, _, y, other) = *rail
+            .iter()
+            .find(|(.., t)| *t != Tab::Filters)
+            .expect("another tab");
+        app.handle_mouse(x, y);
+        assert_eq!(
+            app.config_tab(),
+            Tab::Filters,
+            "the covered editor did not change tab under the picker"
+        );
+        let _ = other;
+    }
+
     /// `input_owner` claims every key for the field while `detail_edit` is
     /// `Some`, and `detail_key` refuses to serve unless the editor is on the
     /// DETAIL tab — so with the tab changed underneath it, every keystroke was
     /// swallowed by a handler that declined to handle it. Esc, Enter, `:`, all
-    /// dead; only Ctrl-C got out. The click path reaches the tab strip before
-    /// the modal guard, so this is one click away from a normal edit.
+    /// dead; only Ctrl-C got out.
+    ///
+    /// The tab change is now REFUSED rather than repaired: a field that owns the
+    /// keyboard owns the pointer too, which is what the modal guard says and
+    /// what the painter agrees with. The click path used to reach the config rail
+    /// BEFORE that guard, which made the orphan state one click from a normal
+    /// edit — and was the same ordering that let a picker painted over an editor
+    /// have its clicks land on the editor's rail underneath.
     #[test]
     fn changing_the_config_tab_while_typing_a_field_does_not_eat_every_key() {
         use super::super::config_modal::Tab;
@@ -7987,22 +8108,36 @@ mod tests {
         app.handle_key(key(KeyCode::Enter, false)); // start typing NAME
         assert!(app.detail_edit.is_some(), "a field is open");
 
-        // Click another tab in the config rail.
+        // Click another tab in the config rail: refused, because the field owns
+        // the pointer while it owns the keyboard.
         let _ = frame(&mut app, 90, 24);
-        let (x, _, y, tab) = *app
+        let (x, _, y, other) = *app
             .config_tab_hits
             .iter()
             .find(|(.., t)| *t != Tab::Detail)
             .expect("another tab is drawn");
         app.handle_mouse(x, y);
-        assert_eq!(app.config_tab(), tab, "the click landed");
+        assert_eq!(
+            app.config_tab(),
+            Tab::Detail,
+            "the tab cannot be pulled out from under a field being typed"
+        );
+        assert!(app.detail_edit.is_some(), "and the buffer is intact");
 
-        // The console still answers its keys.
+        // The console still answers its keys — the point of the original bug.
+        app.handle_key(key(KeyCode::Esc, false));
         app.handle_key(key(KeyCode::Char(':'), false));
         assert!(
             app.input_owner_is_command_line(),
             "`:` still opens the command line"
         );
+
+        // And with nothing typing, the same click DOES land — the guard is about
+        // who owns input, not about disabling the rail.
+        app.handle_key(key(KeyCode::Esc, false));
+        let _ = frame(&mut app, 90, 24);
+        app.handle_mouse(x, y);
+        assert_eq!(app.config_tab(), other, "the rail still works");
     }
 
     /// DETAIL is the operator's own labelling: what this widget is CALLED and
