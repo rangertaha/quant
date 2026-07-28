@@ -8227,8 +8227,9 @@ mod tests {
         let inner_id = app.tree.at_path(&[0, 1]).expect("the container").id();
 
         // Columns — the SAME orientation as its parent, which is the case that
-        // used to dissolve it.
-        app.handle_key(alt(KeyCode::Char('v')));
+        // used to dissolve it. `alt-B` is `layout splith` (i3 binds no key for
+        // it; the unshifted `alt-b` is i3's `split h`, which ADDS a container).
+        app.handle_key(alt(KeyCode::Char('B')));
 
         let inner = app.tree.at_path(&[0, 1]).expect("the container survives");
         assert_eq!(inner.id(), inner_id, "the same container, not a rebuilt one");
@@ -8313,22 +8314,22 @@ mod tests {
         assert_eq!(kinds.len(), 3, "and the inner one did not grow");
     }
 
-    /// `mod-S` / `mod-V` make a NEW container around what is selected.
+    /// `mod-v` / `mod-b` make a NEW container around what is selected.
     ///
-    /// i3's `split`. The verbs existed but had no key: unbinding them from
-    /// `mod-s`/`mod-v` was right — arranging what is there and putting something
-    /// new there are two acts — but it left the only verb that CREATES a
-    /// container reachable only as `:split-rows`.
+    /// i3's `split v` / `split h`. The verbs existed but had no key at all —
+    /// unbinding them from the layout keys was right, since arranging what is
+    /// there and putting something new there are two acts, but it left the only
+    /// verb that CREATES a container reachable only as `:split-rows`.
     #[test]
-    fn a_shifted_layout_key_makes_a_new_container() {
+    fn a_split_key_makes_a_new_container() {
         let mut app = sample_app();
         app.slide_ms = 0;
         let _ = frame(&mut app, 120, 30);
         let before = app.tree.pane_count();
 
         // The picker opens — a new container needs something to put in it.
-        app.handle_key(alt(KeyCode::Char('V')));
-        assert!(app.picker.is_some(), "mod-V opens the picker to place into");
+        app.handle_key(alt(KeyCode::Char('b')));
+        assert!(app.picker.is_some(), "mod-b opens the picker to place into");
         app.handle_key(key(KeyCode::Enter, false));
 
         assert_eq!(app.tree.pane_count(), before + 1, "a pane was placed");
@@ -13557,7 +13558,7 @@ mod tests {
     /// first without the second — arranging what is already there and putting
     /// something new there are two acts.
     #[test]
-    fn alt_s_and_alt_v_set_the_layout_without_adding_a_widget() {
+    fn the_layout_keys_set_the_layout_without_adding_a_widget() {
         // Two panes, so the container has an orientation worth setting.
         let inner = Tile::split(
             SplitLayout::Cols,
@@ -13574,17 +13575,18 @@ mod tests {
         let before = count(&app);
         assert_eq!(app.tree.parent_layout(None), Some(SplitLayout::Cols));
 
-        // `A-s` → rows. No picker, no new pane.
-        app.handle_key(alt(KeyCode::Char('s')));
+        // `A-V` → rows. No picker, no new pane. (Shifted: the unshifted `A-v`
+        // is i3's `split v`, which ADDS a container.)
+        app.handle_key(alt(KeyCode::Char('V')));
         assert!(app.picker.is_none(), "no picker: this is not a placement");
         assert_eq!(app.tree.parent_layout(None), Some(SplitLayout::Rows));
         assert_eq!(count(&app), before, "and nothing was added");
 
-        // `A-v` → cols, and it SETS rather than toggling: pressing it twice
+        // `A-B` → cols, and it SETS rather than toggling: pressing it twice
         // leaves cols, where a toggle would have gone back to rows.
-        app.handle_key(alt(KeyCode::Char('v')));
+        app.handle_key(alt(KeyCode::Char('B')));
         assert_eq!(app.tree.parent_layout(None), Some(SplitLayout::Cols));
-        app.handle_key(alt(KeyCode::Char('v')));
+        app.handle_key(alt(KeyCode::Char('B')));
         assert_eq!(
             app.tree.parent_layout(None),
             Some(SplitLayout::Cols),
@@ -13599,16 +13601,17 @@ mod tests {
         assert_eq!(count(&app), before + 1, "a pane was added: {}", app.status().0);
     }
 
-    /// A FIXED container refuses the new layout keys too, and says so.
+    /// A FIXED container refuses every layout key, and says so.
     #[test]
-    fn a_fixed_container_refuses_alt_s_and_alt_v() {
+    fn a_fixed_container_refuses_the_layout_keys() {
         let mut app = sample_app();
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 20);
-        app.handle_key(alt(KeyCode::Char('v')));
+        app.handle_key(alt(KeyCode::Char('V')));
         let pinned = app.tree.parent_layout(None);
         app.run_command("fixed");
-        for c in ['s', 'v'] {
+        // Every key that SETS a layout: rows, cols, stacked, tabbed, toggle.
+        for c in ['V', 'B', 's', 'w', 'e'] {
             app.say(String::new(), Severity::Info);
             app.handle_key(alt(KeyCode::Char(c)));
             assert_eq!(app.tree.parent_layout(None), pinned, "A-{c} refused");

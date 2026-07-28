@@ -705,25 +705,28 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-K", "move-up", "move ↑"),
         b("normal", "alt-L", "move-right", "move →"),
         // structure
-        // LAYOUT, not placement. These set the container's orientation and add
-        // nothing — arranging what is already there and putting something new
-        // there are two acts, and one key doing both meant you could not have the
-        // first without the second. `split-rows`/`split-cols` (split AND place,
-        // via the picker) are still actions an operator can bind; they are simply
-        // not what these keys do.
-        b("normal", "alt-s", "layout-rows", "rows"),
-        b("normal", "alt-v", "layout-cols", "cols"),
-        // SHIFTED: make a new container of that orientation and put something in
-        // it. Same letter as the layout key, because it is the same axis — and
-        // shifted, which already means "the bigger version of this" throughout
-        // the map (`alt-h` focuses left, `alt-H` MOVES left).
         //
-        // These are i3's `split`, and they had no key at all: unbinding them
-        // from `alt-s`/`alt-v` was right — arranging what is there and putting
-        // something new there are two acts — but it left the only verb that
-        // CREATES a container unreachable except by `:split-rows`.
-        b("normal", "alt-S", "split-rows", "new rows container"),
-        b("normal", "alt-V", "split-cols", "new cols container"),
+        // i3's keys, unshifted; the console's own additions, shifted.
+        //
+        // SPLIT — make a new container and put something in it. `v` is i3's
+        // `split v`: the new pane goes BELOW, so the children stack vertically,
+        // which is `Rows` here. `b` is i3's `split h` (side by side, `Cols`),
+        // moved off `h` because that focuses left — the same collision i3 users
+        // hit whenever they take h/j/k/l for focus.
+        //
+        // One difference from i3, and it is deliberate: `split` there is LAZY,
+        // marking the container and doing nothing visible until the next window
+        // opens into it. The console has no windows arriving from outside, and a
+        // split with nothing to put in it leaves an empty container that
+        // `normalize` removes — so these split AND place, through the picker.
+        b("normal", "alt-v", "split-rows", "new rows container"),
+        b("normal", "alt-b", "split-cols", "new cols container"),
+        // SHIFTED: set the container's layout outright, adding nothing. i3 has
+        // these as `layout splitv`/`splith` but binds neither by default — only
+        // the `alt-e` toggle below — so they are the console's addition, on the
+        // same letter as the split that shares their axis.
+        b("normal", "alt-V", "layout-rows", "rows"),
+        b("normal", "alt-B", "layout-cols", "cols"),
         b("normal", "alt-q", "close", "close"),
         b("normal", "alt-d", "add", "add widget"),
         // A DATA GRID with no questions asked. `alt-n` opens the picker to
@@ -747,8 +750,9 @@ fn default_bindings() -> Vec<Binding> {
         // on the column rather than the pane in it. `alt-A` steps back down.
         b("normal", "alt-a", "focus-parent", "select parent container"),
         b("normal", "alt-A", "focus-child", "select child container"),
-        b("normal", "alt-b", "layout-tabbed", "tabbed"),
-        b("normal", "alt-B", "layout-stacked", "stacked"),
+        // i3's `$mod+w` and `$mod+s`, exactly.
+        b("normal", "alt-w", "layout-tabbed", "tabbed"),
+        b("normal", "alt-s", "layout-stacked", "stacked"),
         // Rename, in place. `,` on each leader, the way `tmux` spells
         // rename-window: the leader says WHAT is being renamed, so the same
         // finger movement means "name this pane" under the window leader and
@@ -875,6 +879,58 @@ fn fold_families(entries: Vec<WhichKey>) -> Vec<WhichKey> {
 
 #[cfg(test)]
 mod tests {
+
+    /// **The window layer is i3's, key for key.**
+    ///
+    /// Not a resemblance — the actual bindings, so an operator with i3 fingers
+    /// is not learning a second dialect. Held as a test because a keymap drifts
+    /// one convenient exception at a time, and the exceptions are invisible
+    /// until someone with the muscle memory sits down.
+    ///
+    /// The three places it CANNOT match, and why:
+    ///
+    /// * `split h` is on `b`, not `h`. `h` focuses left. This is the same
+    ///   collision every i3 user hits the moment they take h/j/k/l for focus,
+    ///   and `b` is the usual answer.
+    /// * `kill` stays on `alt-q`, not `alt-Q`: that is `quit`, and the console
+    ///   exiting is worse than a pane closing.
+    /// * `$mod+f` is fullscreen in i3; there is no fullscreen here, so `alt-f`
+    ///   keeps float-toggle (i3's `$mod+Shift+space`).
+    #[test]
+    fn the_window_layer_matches_i3() {
+        let by_chord = |chord: &str| -> Option<String> {
+            default_bindings()
+                .into_iter()
+                .find(|b| b.mode == "normal" && seq_str(&b.seq) == chord)
+                .map(|b| b.action)
+        };
+        // (chord, action, what i3 calls it)
+        for (chord, action, i3) in [
+            ("A-a", "focus-parent", "$mod+a focus parent"),
+            ("A-e", "layout-toggle-split", "$mod+e layout toggle split"),
+            ("A-s", "layout-stacked", "$mod+s layout stacking"),
+            ("A-w", "layout-tabbed", "$mod+w layout tabbed"),
+            ("A-v", "split-rows", "$mod+v split v — the new pane goes below"),
+            ("A-b", "split-cols", "$mod+h split h, moved off the focus key"),
+        ] {
+            assert_eq!(
+                by_chord(chord).as_deref(),
+                Some(action),
+                "{chord} should be `{action}` — i3's {i3}"
+            );
+        }
+
+        // And the console's own additions are SHIFTED, so nothing unshifted
+        // means something other than what i3 means by it.
+        for (chord, action) in [("A-V", "layout-rows"), ("A-B", "layout-cols")] {
+            assert_eq!(by_chord(chord).as_deref(), Some(action), "{chord}");
+        }
+    }
+
+    /// The spelling of a chord, for the test above.
+    fn seq_str(seq: &[Chord]) -> String {
+        seq.iter().map(Chord::display).collect::<Vec<_>>().join(" ")
+    }
     /// A long digit run must saturate, not overflow. Ten `9`s panicked the TUI
     /// in debug builds and wrapped to a small count in release.
     #[test]
