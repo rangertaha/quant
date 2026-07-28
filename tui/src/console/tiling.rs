@@ -12678,6 +12678,43 @@ mod tests {
         }
     }
 
+    /// **Overlays STACK.** Help over a form keeps the form, and closing help
+    /// returns to it.
+    ///
+    /// Pinned because the Elm plan's sketch of `Focus` is a single mutually
+    /// exclusive value, and migrating `help` into one would silently destroy the
+    /// form underneath it — the operator opens help to check a key, presses
+    /// anything, and the record they were half way through filling in is gone.
+    /// `Owner::ALL` decides who has the KEYBOARD; it does not say the thing
+    /// beneath has stopped existing.
+    ///
+    /// So this is the shape the migration has to preserve, and the reason
+    /// `Focus` cannot simply absorb the remaining owners one by one. See
+    /// `docs/planning/architecture-elm.md` §Migration step 1.
+    #[test]
+    fn an_overlay_over_another_does_not_destroy_it() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+        app.snapshot.insert("/entity/types", schema_snapshot());
+        app.form = Some(Form::build(
+            &app.snapshot,
+            "trader",
+            None,
+            &serde_json::Map::new(),
+        ));
+        assert_eq!(app.input_owner(), Owner::Form);
+
+        // Help goes ON TOP.
+        app.help = true;
+        assert_eq!(app.input_owner(), Owner::Help, "help takes the keyboard");
+        assert!(app.form.is_some(), "and the form is still there under it");
+
+        // And closing it returns to what was beneath, not to nobody.
+        app.help = false;
+        assert_eq!(app.input_owner(), Owner::Form);
+    }
+
     /// The owners that have moved into [`Focus`] are MUTUALLY EXCLUSIVE by
     /// construction — not by anything remembering to close the other one.
     ///
@@ -14327,3 +14364,4 @@ mod tests {
         );
     }
 }
+

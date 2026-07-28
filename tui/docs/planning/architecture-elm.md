@@ -84,6 +84,26 @@ pub enum Focus {
 unreachable but still representable. Holding the payload inside the variant
 makes them impossible, and deletes the `Option` soup.
 
+> **Correction, from building it.** A single mutually exclusive value is the
+> WRONG shape for this console, and the sketch above is wrong. Overlays *stack*:
+> opening help over a half-filled form keeps the form, and closing help returns
+> to it — pinned by `an_overlay_over_another_does_not_destroy_it`. Migrating
+> `help` into a flat `Focus` would destroy the form the moment the operator
+> pressed a key to dismiss the help they opened to check one.
+>
+> Two different questions were being conflated:
+>
+> * **Who has the keyboard?** `Owner::ALL` — a static precedence, already built,
+>   and read by the keyboard, the painter and the pointer alike.
+> * **What is open, and what is underneath it?** A STACK. Closing the top
+>   returns to what was beneath rather than to whatever else happens to still be
+>   `Some`, which is what the tracked "input-ownership stack" item always meant.
+>
+> So `Focus` is the payload of ONE open overlay, and `App` holds a stack of
+> them. The owners migrated so far (`Rename`, `Relations`) are genuinely
+> exclusive and sit in a one-deep stack, which is why they were a safe pair to
+> start with; the ones that nest need the stack before they can move.
+
 ## Msg
 
 ```rust
