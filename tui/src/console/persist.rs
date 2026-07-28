@@ -111,6 +111,11 @@ fn to_dto(t: &Tile) -> NodeDto {
             hide_unless_permission,
             fixed,
             config,
+            // NOT written. Whether a tree is the workspace strip is a property
+            // of WHERE it is, not of what is in it — a file that said otherwise
+            // could only be wrong, so the loader sets it from the position it
+            // reads the tree out of.
+            workspaces: _,
             children,
             weights,
             focused,
@@ -274,8 +279,13 @@ pub fn load(path: &Path) -> Loaded {
     };
     match from_json_with_floats(&text) {
         Ok((mut tree, mut floats)) => {
+            // From the POSITION, before normalizing: this is the tiling tree, so
+            // it is the workspace strip, and the floats are not. The flag is not
+            // in the file — a file that disagreed could only be wrong.
+            tree.set_workspace_root(true);
             tree.normalize();
             for f in &mut floats {
+                f.tile.set_workspace_root(false);
                 f.tile.normalize();
             }
             Loaded {

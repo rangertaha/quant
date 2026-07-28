@@ -240,6 +240,27 @@ pub enum Tile {
         /// [`super::theme::Overlay`]: a container that names `accent` re-tints
         /// its whole subtree and nothing outside it.
         config: BTreeMap<String, Value>,
+        /// This Split's children are WORKSPACES — true of exactly one node in
+        /// the console, the tiling tree's root.
+        ///
+        /// It changes what [`Tile::normalize`] guarantees, which is why it is a
+        /// property of the node and not of the caller. A workspace is a
+        /// container: never flattened into its one pane, and a bare leaf up here
+        /// is wrapped back into one, because its number, its theme override and
+        /// its `fixed` flag have nowhere else to live.
+        ///
+        /// Every OTHER root wants the ordinary invariants, and the float layer
+        /// is a root — `add_widget`, `move_focused` and the rest run on whichever
+        /// layer has focus. While this was unconditional, a two-pane float
+        /// normalized to `Cols[Cols[a], Cols[b]]`: each pane sealed in a wrapper
+        /// `normalize` could not undo, so `Ctrl-w H` swapped the panes and put
+        /// them straight back, returning `true` while changing nothing, and
+        /// `container_path` addressed the invisible wrapper instead of the float.
+        ///
+        /// NOT persisted. It is a property of WHERE a tree is, not of what is in
+        /// it, so it is set from the position on load — see [`super::persist`] —
+        /// rather than read from a file that could disagree.
+        workspaces: bool,
         children: Vec<Tile>,
         weights: Vec<u16>,
         focused: usize,
@@ -291,6 +312,9 @@ impl Tile {
             hide_unless_permission,
             fixed,
             config,
+            // Never, from here. `split_full` rebuilds an ORDINARY container —
+            // the strip is marked by `App::new` and by `persist`, from position.
+            workspaces: false,
             children,
             weights,
             focused,
@@ -307,6 +331,7 @@ impl Tile {
             hide_unless_permission: None,
             fixed: false,
             config: BTreeMap::new(),
+            workspaces: false,
             children,
             weights,
             focused: 0,
@@ -322,7 +347,28 @@ impl Tile {
     pub fn root() -> Tile {
         let mut t = Tile::split(SplitLayout::Tabbed, Vec::new());
         t.set_fixed(true);
+        t.set_workspace_root(true);
         t
+    }
+
+    /// Whether this node's children are workspaces — see the field.
+    pub fn is_workspace_root(&self) -> bool {
+        matches!(self, Tile::Split { workspaces: true, .. })
+    }
+
+    /// Mark (or unmark) this node as the workspace strip.
+    ///
+    /// Called from exactly two kinds of place: [`Tile::root`], and wherever a
+    /// tree is INSTALLED as the tiling layer — `App::new` and `persist::load`.
+    /// A float is never marked, which is the whole point.
+    pub fn set_workspace_root(&mut self, on: bool) -> bool {
+        match self {
+            Tile::Split { workspaces, .. } => {
+                *workspaces = on;
+                true
+            }
+            Tile::Leaf { .. } => false,
+        }
     }
 
     /// Whether this container refuses layout changes.
@@ -688,10 +734,15 @@ impl Tile {
     }
 
     /// Apply the normalization invariants (tiling.md §3), preserving the
-    /// focused node's identity. The root is exempt from flatten/empty-drop:
-    /// it stays a `Split` even with 0 or 1 children.
+    /// focused node's identity. Any root is exempt from flatten/empty-drop: it
+    /// stays a `Split` even with 0 or 1 children.
+    ///
+    /// The WORKSPACE strip gets one more guarantee, and only it: its children
+    /// are containers, kept as containers. See the `workspaces` field for what
+    /// applying that to a float root did.
     pub fn normalize(&mut self) {
         let keep_focus = self.focused_leaf().map(Tile::id);
+        let strip = self.is_workspace_root();
         if let Tile::Split {
             layout,
             children,
@@ -702,14 +753,17 @@ impl Tile {
         {
             let before = children.len();
             let taken = std::mem::take(children);
-            // The root's children are WORKSPACES, and a workspace is a
+            // The strip's children are WORKSPACES, and a workspace is a
             // container: not flattened away when it holds one pane, and wrapped
             // back into one if a file or an `add` left a bare leaf up here.
             // Everything that hangs on a container — a number for a title, a
             // theme override, `fixed` — needs a container to hang on.
-            let normed: Vec<Tile> = normalize_children(*layout, taken, false)
+            //
+            // Any other root — a float — wants the ordinary invariants, so it
+            // dissolves and does not wrap.
+            let normed: Vec<Tile> = normalize_children(*layout, taken, !strip)
                 .into_iter()
-                .map(as_workspace)
+                .map(|c| if strip { as_workspace(c) } else { c })
                 .collect();
             let after = normed.len();
             *weights = if after == before {
@@ -1412,6 +1466,11 @@ fn normalize_child(tile: Tile, dissolve: bool) -> Option<Tile> {
             hide_unless_permission,
             fixed,
             config,
+            // A CHILD of a strip is a workspace, never a strip itself, so this
+            // is false here — but it is carried rather than assumed, because
+            // rebuilding a node with a field dropped is how `fixed` once got
+            // silently reset on every normalize.
+            workspaces,
             children,
             weights,
             focused,
@@ -1455,6 +1514,7 @@ fn normalize_child(tile: Tile, dissolve: bool) -> Option<Tile> {
                         hide_unless_permission,
                         fixed,
                         config,
+                        workspaces,
                         children: normed,
                         weights,
                         focused: focused.min(after - 1),
@@ -1482,6 +1542,7 @@ fn normalize_children(parent: SplitLayout, children: Vec<Tile>, dissolve: bool) 
             hide_unless_permission,
             fixed,
             config,
+            workspaces,
             children: grandkids,
             weights,
             focused,
@@ -1517,6 +1578,7 @@ fn normalize_children(parent: SplitLayout, children: Vec<Tile>, dissolve: bool) 
                 hide_unless_permission,
                 fixed,
                 config,
+                workspaces,
                 children: grandkids,
                 weights,
                 focused,
@@ -1619,6 +1681,10 @@ mod tests {
         // these tests care about.
         let mut t = Tile::split(SplitLayout::Tabbed, vec![inner]);
         t.set_fixed(true);
+        // And MARKED as the strip, as `App::new` marks it. This is what makes
+        // its children workspaces; without it these tests would be exercising a
+        // float layer's invariants while claiming to be about workspaces.
+        t.set_workspace_root(true);
         t
     }
 
@@ -1870,10 +1936,14 @@ mod tests {
 
     #[test]
     fn a_top_level_pane_becomes_a_workspace_and_stays_one() {
+        // Built like `App::new` builds it: the STRIP, whose children are
+        // workspaces. An unmarked root is a float layer, and a float does not
+        // wrap its panes in anything.
         let mut t = split(
             SplitLayout::Tabbed,
             vec![Tile::leaf("a").named("mine"), Tile::leaf("b")],
         );
+        t.set_workspace_root(true);
         t.normalize();
         let Tile::Split { children, .. } = &t else {
             panic!("a split")
@@ -2748,3 +2818,4 @@ mod tests {
         }
     }
 }
+

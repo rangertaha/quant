@@ -1196,6 +1196,12 @@ impl App {
         // workspace strip is a column nobody can change back.
         tree.set_fixed(true);
         tree.set_layout_here(SplitLayout::Tabbed);
+        // And it is THE workspace strip — the one node whose children are
+        // workspaces. Marked here, at the single funnel every tiling tree
+        // passes through, so it cannot be forgotten by a caller that built its
+        // root some other way. A float never comes through here, which is
+        // exactly why its root is not marked and gets the ordinary invariants.
+        tree.set_workspace_root(true);
         // And SHAPED now, not at the first mutation: normalize is what wraps a
         // bare pane at the top level into a workspace. Leaving it until
         // something else happened to call it meant the console started with a
@@ -11983,6 +11989,113 @@ mod tests {
             "and it says what it did: {}",
             app.status.0
         );
+    }
+
+    /// A FLOAT is not the workspace strip, so it gets the ordinary invariants:
+    /// no single-child wrappers, and its panes can actually be reordered.
+    ///
+    /// Regression: `normalize` applied the strip's rules to whatever it was
+    /// called on, and it is called on the float layer by `add_widget`,
+    /// `move_focused`, `close_focused` and by `persist` on load. A two-pane float
+    /// became `Cols[Cols[a], Cols[b]]` — each pane sealed in a wrapper the
+    /// no-dissolve rule made permanent — so `Ctrl-w H` swapped them and put them
+    /// straight back, returning `true` while changing nothing, and the container
+    /// verbs addressed the invisible wrapper instead of the float.
+    ///
+    /// A CLASS test: it walks every verb that mutates a layer, on a float, and
+    /// asserts the tree it leaves behind. A verb added later that normalizes the
+    /// float wrongly fails here rather than shipping.
+    #[test]
+    fn a_float_layer_holds_the_ordinary_invariants_not_the_workspaces_one() {
+        // No single-child split BELOW the root — the invariant the strip is
+        // exempt from at depth 1 and a float is not. Every root keeps the
+        // ordinary root exemption: it stays a Split holding its last pane,
+        // because there is nothing above it to flatten into.
+        fn no_wrappers(t: &Tile, what: &str) {
+            fn below(t: &Tile, what: &str) {
+                if let Tile::Split { children, .. } = t {
+                    assert_ne!(children.len(), 1, "single-child wrapper after {what}: {t:?}");
+                    for c in children {
+                        below(c, what);
+                    }
+                }
+            }
+            if let Tile::Split { children, .. } = t {
+                for c in children {
+                    below(c, what);
+                }
+            }
+        }
+        let kinds = |t: &Tile| {
+            fn walk(t: &Tile, v: &mut Vec<String>) {
+                match t {
+                    Tile::Leaf { widget, .. } => v.push(widget.kind.clone()),
+                    Tile::Split { children, .. } => children.iter().for_each(|c| walk(c, v)),
+                }
+            }
+            let mut v = Vec::new();
+            walk(t, &mut v);
+            v
+        };
+
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 110, 30);
+        app.toggle_floating();
+        assert!(app.float_focus.is_some(), "floating: {}", app.status.0);
+
+        // Every layer-mutating verb, in turn, each leaving a valid float.
+        app.floats[0]
+            .tile
+            .add_widget(super::super::tile::WidgetSpec::new("news"));
+        no_wrappers(&app.floats[0].tile, "add");
+        assert!(
+            !app.floats[0].tile.is_workspace_root(),
+            "a float is never the strip"
+        );
+
+        // And `move` really moves: the panes come back in the other order.
+        let before = kinds(&app.floats[0].tile);
+        assert_eq!(before.len(), 2, "{before:?}");
+        assert!(app.floats[0].tile.move_focused(None, Dir::Left));
+        let after = kinds(&app.floats[0].tile);
+        assert_ne!(after, before, "the panes actually swapped: {after:?}");
+        no_wrappers(&app.floats[0].tile, "move");
+
+        // Set-layout, close, and a save/load round trip.
+        app.floats[0].tile.set_layout_here(SplitLayout::Rows);
+        no_wrappers(&app.floats[0].tile, "set-layout");
+        let _ = app.floats[0].tile.close_focused();
+        no_wrappers(&app.floats[0].tile, "close");
+
+        // Through the file, which normalizes both layers on the way back in.
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 110, 30);
+        app.toggle_floating();
+        app.floats[0]
+            .tile
+            .add_widget(super::super::tile::WidgetSpec::new("news"));
+        let saved: Vec<super::super::persist::SavedFloat> = app
+            .floats
+            .iter()
+            .map(|f| super::super::persist::SavedFloat {
+                tile: f.tile.clone(),
+                place: f.place,
+            })
+            .collect();
+        let text = super::super::persist::to_json_with_floats(&app.tree, &saved);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("layout.json");
+        std::fs::write(&path, &text).expect("write");
+        let loaded = super::super::persist::load(&path);
+        assert!(loaded.tree.is_workspace_root(), "`load` marks the tree");
+        assert!(!loaded.floats.is_empty(), "and read the float back");
+        for f in &loaded.floats {
+            assert!(!f.tile.is_workspace_root(), "and no float became one");
+            no_wrappers(&f.tile, "load");
+        }
     }
 
     /// The middleware stack is IN the publish path: an event chosen from the
