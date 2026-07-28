@@ -3696,7 +3696,8 @@ impl App {
             Some(_) => {}
             // Tiled → floating.
             None => {
-                let Some(tile) = self.tree.take_focused() else {
+                let sel = self.selected;
+                let Some(tile) = self.tree.take_focused(sel) else {
                     // The root split IS the tiling layer; floating it would
                     // leave nothing to float over.
                     self.say("nothing to float", Severity::Warn);
@@ -4315,7 +4316,9 @@ impl App {
                 let f = self.floats.remove(i);
                 Some((f.tile, Some(f.place)))
             }
-            None => self.tree.take_focused().map(|t| (t, None)),
+            // The SELECTED container, if one is — `move` addresses the same
+            // node `float` and `split` do.
+            None => self.tree.take_focused(self.selected).map(|t| (t, None)),
         };
         let Some((node, place)) = node else {
             self.say("nothing to move", Severity::Warn);
@@ -8289,6 +8292,72 @@ mod tests {
             })
             .expect("the unread message was buried, not destroyed");
         assert!(row.contains("401"), "{row}");
+    }
+
+    /// **Floating takes the CONTAINER that is selected**, and toggling back
+    /// returns it whole.
+    ///
+    /// `take_focused` used `focus_path`, which is always a LEAF. So `focus
+    /// parent` then `float` took one pane OUT of the container that was
+    /// selected and floated that, leaving the container behind with a hole in
+    /// it — and toggling back put a pane, not the container, somewhere else
+    /// again. i3 floats whatever is focused, container included.
+    ///
+    /// Third instance of one shape: a layer verb computing its own target
+    /// instead of asking the resolver. `add` and `split` were the first two.
+    #[test]
+    fn floating_takes_the_selected_container_whole() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![
+                    Tile::leaf("bots"),
+                    Tile::split(
+                        SplitLayout::Rows,
+                        vec![Tile::leaf("runs"), Tile::leaf("news")],
+                    ),
+                ],
+            )],
+        );
+        let _ = frame(&mut app, 120, 30);
+        // Focus INTO the nested container first — from the outer pane its
+        // parent is the workspace, which `focus parent` correctly refuses to
+        // select as "already the outermost container".
+        app.handle_key(alt(KeyCode::Char('l')));
+        app.run_action_for_test("focus-parent");
+        let selected = app.selected.expect("focus parent selected a container");
+
+        // Whatever `focus parent` selected, THAT is what floats — asserted as
+        // the rule rather than a pane count, which depends on where focus
+        // happened to be.
+        let want = {
+            let c = app.tree.container_at(Some(selected)).expect("a container");
+            let mut v = Vec::new();
+            c.leaf_ids(&mut v);
+            v
+        };
+        assert!(want.len() > 1, "a container, not a lone pane");
+
+        app.run_action_for_test("float-toggle");
+        let floated = {
+            let f = app.floats.first().expect("it floated");
+            let mut v = Vec::new();
+            f.tile.leaf_ids(&mut v);
+            v
+        };
+        assert_eq!(floated, want, "the whole container went, not a pane out of it");
+
+        // And back: every pane returns, together, still one container.
+        app.run_action_for_test("float-toggle");
+        assert!(app.floats.is_empty(), "the float is gone");
+        let mut back = Vec::new();
+        app.tree.leaf_ids(&mut back);
+        for id in &want {
+            assert!(back.contains(id), "pane {id} came back");
+        }
     }
 
     /// i3's relative workspace targets: `next`, `prev`, and `back_and_forth`.

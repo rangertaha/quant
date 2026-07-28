@@ -944,8 +944,17 @@ impl Tile {
     ///
     /// `None` at the root: the root split is the tiling layer itself, and
     /// floating it would leave nothing to float over.
-    pub fn take_focused(&mut self) -> Option<Tile> {
-        let path = self.focus_path();
+    pub fn take_focused(&mut self, selected: Option<u64>) -> Option<Tile> {
+        // The node the operator is ADDRESSING — the selected container, or the
+        // focused pane when nothing is selected. `moving_path` is the same
+        // resolver `move` and `split` use.
+        //
+        // It used to be `focus_path`, which is always a LEAF. So `focus parent`
+        // then `float` took one pane OUT of the container that was selected and
+        // floated that, leaving the container behind with a hole in it — and
+        // toggling back put a pane, not the container, somewhere else again.
+        // i3 floats whatever is focused, container included.
+        let path = self.moving_path(selected);
         if path.is_empty() {
             return None;
         }
