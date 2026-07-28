@@ -322,6 +322,37 @@ pub(crate) struct ActionMenu {
 pub(crate) struct Float {
     pub tile: Tile,
     pub place: super::tile::FloatRect,
+    /// Where it came from, so it can go back there.
+    ///
+    /// The container it left, by ID, and the index it sat at. By id because
+    /// taking a pane out can empty containers and every index after them shifts;
+    /// by index within that container because "third of four" is the position an
+    /// operator means when they say the same place.
+    ///
+    /// `None` when the origin is unknowable — a float restored from the layout
+    /// file, which does not record one.
+    pub home: Option<Home>,
+}
+
+/// Where a float came from.
+///
+/// A SIBLING, not just the container. Taking a pane out of a two-pane container
+/// leaves it with one child, and a single-child container is flattened away — so
+/// by the time the float is toggled back, the container it left may no longer
+/// exist and its id names nothing. The sibling does exist: flattening promotes
+/// it, it keeps its id, and "put me back next to that" survives every
+/// rearrangement of the tree around it.
+///
+/// The container and index are kept as a fallback for the case with no sibling
+/// at all — a lone pane in its own container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Home {
+    /// The pane it sat immediately after, or before when it was first.
+    pub sibling: Option<u64>,
+    /// Which side of that sibling.
+    pub after: bool,
+    pub container: u64,
+    pub index: usize,
 }
 
 /// Prefix for a data source's progress reporter, so the console can tell its
@@ -3681,22 +3712,73 @@ impl App {
         match self.float_focus.take() {
             // Floating → tiled.
             Some(i) if i < self.floats.len() => {
-                let Float { tile, .. } = self.floats.remove(i);
+                let Float { tile, home, .. } = self.floats.remove(i);
                 let id = tile.id();
-                // Into the ACTIVE container — the one the tiling layer's focus
-                // is in, which is where a new pane would go. Not back to the
-                // slot it left: by the time an operator floats something,
-                // works in it and sends it back, the container it came from may
-                // be somewhere they are no longer looking, and a pane that
-                // reappeared there would have to be hunted for.
-                self.tree.insert_beside_focus(tile);
-                self.tree.focus_leaf(id);
-                self.say("tiled", Severity::Info);
+                // BACK WHERE IT CAME FROM. Pop out, push back into the same
+                // place.
+                //
+                // This reverses ab88a0c, which put it in the active container on
+                // the reasoning that the origin might be somewhere the operator
+                // is no longer looking. In use that was wrong twice over: the
+                // slot is what an operator means by toggling, and
+                // `insert_beside_focus` did not even do what its name says — it
+                // PUSHED, so the pane came back at the far right of whatever
+                // container had focus, which is neither where it left nor beside
+                // anything.
+                //
+                // The fallback is still the active container, for a home that no
+                // longer exists — its container closed while the pane was
+                // floating — and it says so, because a pane arriving somewhere
+                // unexpected without explanation is the thing being fixed.
+                // The LEAF to land on, read before the tile moves: floating a
+                // container gives a tile whose own id is not a leaf, and
+                // `focus_leaf` would silently do nothing with it.
+                let focus_on = tile.focused_leaf().map(Tile::id).unwrap_or(id);
+                let mut orphan = Some(tile);
+                let mut landed = false;
+                if let Some(h) = home {
+                    // Next to the SIBLING first, since the container it left may
+                    // have been flattened away when it did. Each of these hands
+                    // the tile BACK when its anchor is gone — dropping that
+                    // return value would lose the pane outright.
+                    // Each anchor is tried in turn and every one HANDS THE TILE
+                    // BACK when it cannot place it, so `node` is only ever taken
+                    // when there is somewhere to try — a `take()` evaluated
+                    // beside a condition that turns out false drops the pane.
+                    let mut node = orphan.take();
+                    if let Some(sib) = h.sibling {
+                        if let Some(n) = node.take() {
+                            match self.tree.insert_next_to(sib, h.after, n) {
+                                None => landed = true,
+                                Some(back) => node = Some(back),
+                            }
+                        }
+                    }
+                    if let Some(n) = node.take() {
+                        match self.tree.insert_into(h.container, h.index, n) {
+                            None => landed = true,
+                            Some(back) => orphan = Some(back),
+                        }
+                    }
+                }
+                if let Some(t) = orphan {
+                    self.tree.insert_beside_focus(t);
+                }
+                self.tree.focus_leaf(focus_on);
+                self.say(
+                    if landed { "tiled" } else { "tiled — its container is gone" },
+                    Severity::Info,
+                );
             }
             Some(_) => {}
             // Tiled → floating.
             None => {
                 let sel = self.selected;
+                // WHERE IT IS, before it is taken — the container it sits in and
+                // the index it sits at, so `toggle` can put it back in the same
+                // place. Read first: taking it is what makes the answer
+                // unavailable.
+                let home = self.tree.home_of(sel);
                 let Some(tile) = self.tree.take_focused(sel) else {
                     // The root split IS the tiling layer; floating it would
                     // leave nothing to float over.
@@ -3710,7 +3792,7 @@ impl App {
                 place.x = place.x.saturating_add(step);
                 place.y = place.y.saturating_add(step);
                 place.clamp();
-                self.floats.push(Float { tile, place });
+                self.floats.push(Float { tile, place, home });
                 self.float_focus = Some(self.floats.len() - 1);
                 self.say("floating", Severity::Info);
             }
@@ -4314,7 +4396,11 @@ impl App {
             Some(i) => {
                 self.float_focus = None;
                 let f = self.floats.remove(i);
-                Some((f.tile, Some(f.place)))
+                // Its HOME travels with it, so a refusal below can restore the
+                // float exactly as it was — a float put back without one would
+                // have forgotten where it came from, which is the bug this whole
+                // change is about.
+                Some((f.tile, Some((f.place, f.home))))
             }
             // The SELECTED container, if one is — `move` addresses the same
             // node `float` and `split` do.
@@ -4342,8 +4428,15 @@ impl App {
                 // tree is a float destroyed, and the message above says the
                 // move did not happen — so the layout must not have changed.
                 match place {
-                    Some(place) => {
-                        self.floats.push(Float { tile: node, place });
+                    Some((place, was_home)) => {
+                        // A refusal restores the float exactly as it was, home
+                        // included — the move did not happen, so nothing about
+                        // it may have changed.
+                        self.floats.push(Float {
+                            tile: node,
+                            place,
+                            home: was_home,
+                        });
                         self.float_focus = Some(self.floats.len() - 1);
                     }
                     None => {
@@ -7177,6 +7270,11 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         .map(|f| Float {
             tile: f.tile,
             place: f.place,
+            // The layout file does not record where a float came FROM — a
+            // console restarted has no slot to return one to, and inventing one
+            // would put the pane somewhere it has never been. It falls back to
+            // the active container, and says so.
+            home: None,
         })
         .collect();
     app.layout_path = path.clone();
@@ -8440,6 +8538,68 @@ mod tests {
                 grip_style,
                 "column {back} back from the edge is part of the drawn grip"
             );
+        }
+    }
+
+    /// **A float always lands somewhere.** Whatever its home turns out to be.
+    ///
+    /// A class test, because the placing path tries three anchors in turn — the
+    /// sibling it sat by, the container it left, then the active container — and
+    /// each hands the tile BACK when it cannot take it. Getting that wrong loses
+    /// the pane outright, and I got it wrong twice while writing it: once by
+    /// dropping a returned tile, once by evaluating `take()` beside a condition
+    /// that turned out false.
+    #[test]
+    fn a_float_toggled_back_is_never_lost() {
+        let shapes: [fn() -> Tile; 3] = [
+            // A lone pane in a workspace: no sibling at all.
+            || Tile::split(SplitLayout::Tabbed, vec![Tile::leaf("bots")]),
+            // Two panes: a sibling, and the container survives.
+            || {
+                Tile::split(
+                    SplitLayout::Tabbed,
+                    vec![Tile::split(
+                        SplitLayout::Cols,
+                        vec![Tile::leaf("bots"), Tile::leaf("runs")],
+                    )],
+                )
+            },
+            // Nested: floating from the inner container flattens it away, so
+            // the container id recorded in the home names nothing by the time
+            // the pane comes back.
+            || {
+                Tile::split(
+                    SplitLayout::Tabbed,
+                    vec![Tile::split(
+                        SplitLayout::Cols,
+                        vec![
+                            Tile::leaf("bots"),
+                            Tile::split(
+                                SplitLayout::Rows,
+                                vec![Tile::leaf("runs"), Tile::leaf("news")],
+                            ),
+                        ],
+                    )],
+                )
+            },
+        ];
+
+        for (i, shape) in shapes.into_iter().enumerate() {
+            let mut app = App::new(shape());
+            app.slide_ms = 0;
+            let _ = frame(&mut app, 110, 26);
+            let mut before = Vec::new();
+            app.tree.leaf_ids(&mut before);
+            before.sort_unstable();
+
+            app.handle_key(alt(KeyCode::Char('f')));
+            app.handle_key(alt(KeyCode::Char('f')));
+
+            assert!(app.floats.is_empty(), "shape {i}: back in the tree");
+            let mut after = Vec::new();
+            app.tree.leaf_ids(&mut after);
+            after.sort_unstable();
+            assert_eq!(after, before, "shape {i}: every pane is still there");
         }
     }
 
@@ -12831,10 +12991,21 @@ mod tests {
         );
     }
 
-    /// Un-floating puts the pane in the ACTIVE container — the one the tiling
-    /// layer's focus is in, which is where a new pane would go.
+    /// **Un-floating puts the pane back WHERE IT CAME FROM** — pop out, push
+    /// back into the same place.
+    ///
+    /// This reverses the rule the test used to assert (the ACTIVE container, on
+    /// the reasoning that the origin might be somewhere the operator is no
+    /// longer looking). In use that was wrong twice over: the slot is what an
+    /// operator means by toggling, and `insert_beside_focus` did not do what its
+    /// name says — it PUSHED, so the pane came back at the far right of whatever
+    /// container had focus, which is neither where it left nor beside anything.
+    ///
+    /// The scenario is unchanged and is the strong one: the float is sent back
+    /// from a DIFFERENT WORKSPACE, so "where it came from" and "where focus is"
+    /// are as far apart as the console goes.
     #[test]
-    fn un_floating_places_the_pane_in_the_active_container() {
+    fn un_floating_puts_the_pane_back_where_it_came_from() {
         let mut app = App::new(default_layout());
         app.slide_ms = 0;
         app.snapshot
@@ -12847,7 +13018,11 @@ mod tests {
             .focused_leaf()
             .map(Tile::id)
             .expect("a pane");
-        let left_from = app.tree.parent_container_id(None);
+        // Where it came FROM, recorded when it left — the container it was in
+        // may since have been flattened away by its own departure, which is why
+        // the home anchors on a SIBLING and why reading it after the fact would
+        // be reading a different question.
+        let home = app.floats[0].home.expect("it remembered where it was");
 
         // Back to the tiling layer, and over to another WORKSPACE — as far from
         // where the float came from as the console goes.
@@ -12858,7 +13033,11 @@ mod tests {
             .tree
             .parent_container_id(None)
             .expect("the active container");
-        assert_ne!(Some(host), left_from, "somewhere else, or this proves nothing");
+        assert_ne!(
+            Some(host),
+            Some(home.container),
+            "somewhere else, or this proves nothing"
+        );
 
         // Reach the float again — `alt-f` from the tiling layer would float
         // another pane — and send it back.
@@ -12871,10 +13050,20 @@ mod tests {
             Some(floated),
             "the returned pane is focused"
         );
+        // Next to the sibling it left — the anchor that survives the container
+        // being flattened.
+        let sib = home.sibling.expect("it had a neighbour");
+        let sib_at = app.tree.path_of(sib).expect("the neighbour is still there");
+        let back_at = app.tree.path_of(floated).expect("the pane is back");
         assert_eq!(
+            sib_at[..sib_at.len() - 1],
+            back_at[..back_at.len() - 1],
+            "back in the same container as the pane it used to sit by"
+        );
+        assert_ne!(
             app.tree.parent_container_id(None),
             Some(host),
-            "and it landed in the container that was active, not the one it left"
+            "and NOT in the container that happened to be active"
         );
     }
 

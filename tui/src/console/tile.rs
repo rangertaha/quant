@@ -1004,6 +1004,123 @@ impl Tile {
     /// The return half. It lands where a new widget would — the operator's
     /// attention is already there, and a pane that reappeared somewhere else in
     /// the layout would have to be hunted for.
+    /// Put `node` back into container `id` at `index`, or hand it back if that
+    /// container is gone.
+    ///
+    /// Returns `None` on success and `Some(node)` when there was nowhere to put
+    /// it — the caller still owns the tile and must place it somewhere, which is
+    /// what makes "the container closed while it was floating" impossible to
+    /// silently drop.
+    ///
+    /// The index is CLAMPED rather than refused: a container that lost panes
+    /// while this one was away still has a last position, and "as close to where
+    /// it was as still exists" is what an operator means.
+    pub fn insert_into(&mut self, id: u64, index: usize, node: Tile) -> Option<Tile> {
+        let Some(path) = self.path_of(id) else {
+            return Some(node);
+        };
+        let target = self.at_path_mut(&path);
+        let Tile::Split {
+            children,
+            weights,
+            focused,
+            ..
+        } = target
+        else {
+            return Some(node);
+        };
+        let at = index.min(children.len());
+        children.insert(at, node);
+        *weights = equal_weights(children.len());
+        *focused = at;
+        self.normalize();
+        None
+    }
+
+    /// The container a float would come OUT of, and the index it sits at.
+    ///
+    /// The same node `take_focused` will take — `moving_path` — so the position
+    /// recorded is the position vacated. Asking any other way is how a restore
+    /// puts a pane back somewhere it never was.
+    pub(crate) fn home_of(&self, selected: Option<u64>) -> Option<super::tiling::Home> {
+        let path = self.moving_path(selected);
+        let index = *path.last()?;
+        let parent = self.at_path(&path[..path.len() - 1])?;
+        let Tile::Split { children, .. } = parent else {
+            return None;
+        };
+        // The pane BEFORE it, or the one after when it is first. Either is a
+        // node that outlives the container: flattening promotes a survivor and
+        // it keeps its id.
+        let (sibling, after) = match index.checked_sub(1) {
+            Some(prev) => (children.get(prev).map(Tile::id), true),
+            None => (children.get(index + 1).map(Tile::id), false),
+        };
+        Some(super::tiling::Home {
+            sibling,
+            after,
+            container: parent.id(),
+            index,
+        })
+    }
+
+    /// Put `node` immediately after (or before) the node with id `sibling`.
+    ///
+    /// Returns `Some(node)` when that sibling is no longer in the tree, so the
+    /// caller still owns it — see [`insert_into`](Self::insert_into).
+    pub fn insert_next_to(&mut self, sibling: u64, after: bool, node: Tile) -> Option<Tile> {
+        let Some(path) = self.path_of(sibling) else {
+            return Some(node);
+        };
+        let Some(&idx) = path.last() else {
+            return Some(node); // the sibling IS the root
+        };
+        let parent = self.at_path_mut(&path[..path.len() - 1]);
+        let Tile::Split {
+            children,
+            weights,
+            focused,
+            ..
+        } = parent
+        else {
+            return Some(node);
+        };
+        let at = if after { idx + 1 } else { idx };
+        let at = at.min(children.len());
+        children.insert(at, node);
+        *weights = equal_weights(children.len());
+        *focused = at;
+        self.normalize();
+        None
+    }
+
+    /// The path of the node with this id, if it is still in the tree.
+    pub fn path_of(&self, id: u64) -> Option<Vec<usize>> {
+        fn walk(t: &Tile, id: u64, at: &mut Vec<usize>) -> bool {
+            if t.id() == id {
+                return true;
+            }
+            if let Tile::Split { children, .. } = t {
+                for (i, c) in children.iter().enumerate() {
+                    at.push(i);
+                    if walk(c, id, at) {
+                        return true;
+                    }
+                    at.pop();
+                }
+            }
+            false
+        }
+        let mut at = Vec::new();
+        walk(self, id, &mut at).then_some(at)
+    }
+
+    /// Append `node` to the container the focus is in.
+    ///
+    /// NOT "beside" — it pushes, and the name has been lying since it was
+    /// written. Kept as the FALLBACK for a float whose home is gone; anything
+    /// that means "next to the focused pane" wants `add_widget`, which inserts
+    /// after it.
     pub fn insert_beside_focus(&mut self, node: Tile) {
         let path = self.focus_path();
         let target = if path.is_empty() {
