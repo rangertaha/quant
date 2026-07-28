@@ -1217,6 +1217,75 @@ enum Owner {
     None,
 }
 
+/// Where an owner is DRAWN.
+///
+/// Not one per owner: the config editor draws its own dropdown and its DETAIL
+/// field, so three owners share that layer. Two are not overlays at all — a
+/// rename is drawn in place on the tab strip or a pane border, and a widget
+/// capturing raw text draws inside its own pane — and those paint with the
+/// tree, wherever it happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    /// Drawn with the tree or a pane, not as an overlay.
+    InPlace,
+    CommandLine,
+    Picker,
+    Form,
+    Relations,
+    ConfigEditors,
+    Palette,
+    ActionMenu,
+    Help,
+}
+
+impl Owner {
+    /// **The console's input precedence, loudest first.**
+    ///
+    /// One list, and both halves of the console read it: [`App::input_owner`]
+    /// takes the first active entry, and [`App::render`] paints the active
+    /// layers in reverse. They were two independently written orderings of the
+    /// same eleven overlays, and nothing tied them — an owner that is active but
+    /// not drawn is a frozen console, and an owner drawn under something else is
+    /// a keystroke going somewhere the operator cannot see. Both have shipped:
+    /// the config dropdown could own input while neither draw site fired
+    /// (f10f076), and a DETAIL buffer outliving its editor swallowed every key
+    /// AND every click, leaving only Ctrl-C. Each was repaired at its own site.
+    ///
+    /// The two orderings also simply disagreed: `Form` outranked `Relations` and
+    /// was drawn underneath it, `Picker` outranked `ActionMenu` and was drawn
+    /// below it, and the config editor's dropdown ranked under three overlays it
+    /// was painted over. Nothing reached two of those at once, so they were
+    /// latent — which is what the two shipped freezes are the reachable end of.
+    const ALL: [Owner; 11] = [
+        Owner::Help,
+        Owner::Rename,
+        Owner::Palette,
+        Owner::CommandLine,
+        Owner::Form,
+        Owner::Relations,
+        Owner::Picker,
+        Owner::ActionMenu,
+        Owner::Dropdown,
+        Owner::DetailField,
+        Owner::WidgetRaw,
+    ];
+
+    /// The layer this owner is drawn on.
+    fn layer(self) -> Layer {
+        match self {
+            Owner::Help => Layer::Help,
+            Owner::Palette => Layer::Palette,
+            Owner::CommandLine => Layer::CommandLine,
+            Owner::Form => Layer::Form,
+            Owner::Relations => Layer::Relations,
+            Owner::Picker => Layer::Picker,
+            Owner::ActionMenu => Layer::ActionMenu,
+            Owner::Dropdown | Owner::DetailField => Layer::ConfigEditors,
+            Owner::Rename | Owner::WidgetRaw | Owner::None => Layer::InPlace,
+        }
+    }
+}
+
 impl App {
     pub fn new(mut tree: Tile) -> App {
         // The root IS the workspace container, whoever built it: numbered tabs,
@@ -2117,35 +2186,90 @@ impl App {
     /// input precedence, stated in one place instead of spread across twenty
     /// early-returns.
     fn input_owner(&self) -> Owner {
+        Owner::ALL
+            .into_iter()
+            .find(|o| self.overlay_active(*o))
+            .unwrap_or(Owner::None)
+    }
+
+    /// Is this overlay up?
+    ///
+    /// The per-owner half of the precedence rule — [`Owner::ALL`] is the order,
+    /// this is the predicate, and `input_owner` and `render` are the two readers.
+    /// Split apart so the painter can ask about a layer without re-deriving who
+    /// owns the keyboard.
+    fn overlay_active(&self, o: Owner) -> bool {
         // A partial key sequence (`Ctrl-w …`) is not ownership — it is a leader
         // mid-flight, and the trie must get its second key. So the two owners
         // that would otherwise swallow it stand aside while one is pending.
         let pending = self.pending.is_active();
-        if self.help {
-            Owner::Help
-        } else if self.rename.is_some() {
-            Owner::Rename
-        } else if self.find.is_some() {
-            Owner::Palette
-        } else if self.cmdline.is_some() {
-            Owner::CommandLine
-        } else if self.form.is_some() {
-            Owner::Form
-        } else if self.relations.is_some() {
-            Owner::Relations
-        } else if self.picker.is_some() {
-            Owner::Picker
-        } else if self.action_menu.is_some() {
-            Owner::ActionMenu
-        } else if self.config_modal_open() && self.config_picker.open && !pending {
-            Owner::Dropdown
-        } else if self.detail_edit.is_some() {
-            Owner::DetailField
-        } else if self.focused_wants_raw() && !pending {
-            Owner::WidgetRaw
-        } else {
-            Owner::None
+        match o {
+            Owner::Help => self.help,
+            Owner::Rename => self.rename.is_some(),
+            Owner::Palette => self.find.is_some(),
+            Owner::CommandLine => self.cmdline.is_some(),
+            Owner::Form => self.form.is_some(),
+            Owner::Relations => self.relations.is_some(),
+            Owner::Picker => self.picker.is_some(),
+            Owner::ActionMenu => self.action_menu.is_some(),
+            Owner::Dropdown => self.config_modal_open() && self.config_picker.open && !pending,
+            // The buffer AND an editor open on the DETAIL tab — exactly what
+            // `detail_key` requires before it will serve.
+            //
+            // The predicate used to be the buffer alone, and `Some` with the
+            // editor shut is reachable: clicking SAVE mid-Name routes `Esc` to
+            // the widget, which leaves edit mode and closes the editor
+            // underneath the buffer. The owner then swallowed every KEY and
+            // `modal_open()` swallowed every CLICK, leaving only Ctrl-C — the
+            // console had to be killed. `drop_orphaned_detail_edit` clears the
+            // stale buffer, but it is a repair; this is the rule, and it is the
+            // same rule the class test holds for every owner: what claims the
+            // keyboard is what will actually be drawn.
+            Owner::DetailField => {
+                self.detail_edit.is_some()
+                    && self.config_modal_open()
+                    && self.config_tab() == super::config_modal::Tab::Detail
+            }
+            Owner::WidgetRaw => self.focused_wants_raw() && !pending,
+            Owner::None => false,
         }
+    }
+
+    /// The overlay layers to paint, bottom-most first.
+    ///
+    /// DERIVED from [`Owner::ALL`], reversed — the least-important overlay is
+    /// painted first and the most-important last, so whoever has the keyboard is
+    /// on top. That is the coupling that did not exist: the draw order was a
+    /// separate sequence of `if …is_some()` calls whose order WAS the z-order,
+    /// maintained by hand next to a precedence list it did not read.
+    ///
+    /// Only the layers that are actually up, and each once — three owners share
+    /// the config editors' layer.
+    fn overlay_layers(&self) -> Vec<Layer> {
+        let mut out: Vec<Layer> = Vec::new();
+        for o in Owner::ALL.into_iter().rev() {
+            let l = o.layer();
+            if l == Layer::InPlace || out.contains(&l) {
+                continue;
+            }
+            if self.overlay_active(o) || self.layer_up(l) {
+                out.push(l);
+            }
+        }
+        out
+    }
+
+    /// Whether a layer is up for reasons of its own, beyond an owner on it
+    /// having the keyboard.
+    ///
+    /// One case, and it is the reason a layer is not simply "an owner is
+    /// active": the config editors are drawn whenever any widget is in edit
+    /// mode, and its two owners — the dropdown and a DETAIL field — are only
+    /// sometimes among them. The pass also CLEARS the tab and button hit maps
+    /// and re-derives which editor is focused, so skipping it would leave click
+    /// targets pointing into an editor that has closed.
+    fn layer_up(&self, l: Layer) -> bool {
+        matches!(l, Layer::ConfigEditors)
     }
 
     /// Whether the `:` line owns input — for tests asserting the console is
@@ -5680,69 +5804,101 @@ impl App {
             },
         );
 
-        // --- the `:` command line and its completion popup -------------------
-        if let Some(line) = &self.cmdline {
-            super::chrome::render_cmdline(f, cmd, &self.theme, line);
-            if let Some(c) = &mut self.completion {
-                // Anchored on the STATUS BAR, not on the `:` line below it: the
-                // popup grows upward from the top of the chrome, so it covers
-                // widgets — which are redrawn next frame — and never the mode,
-                // the alarm or the clock.
-                if let Some(area) = super::chrome::popup_area(bar, f.area(), c) {
-                    // Report the height back, so the next `Up`/`Down` scrolls
-                    // against what was DRAWN rather than against `MAX_ROWS`. The
-                    // box is bounded by the space above the `:` line, and only
-                    // this call knows how much that was.
-                    c.rows = Some(area.height as usize);
-                    super::chrome::render_completion(f, area, &self.theme, c);
-                }
+        // --- the overlays ----------------------------------------------------
+        // Painted from `Owner::ALL`, reversed: least-important first, so
+        // whoever has the KEYBOARD ends up on top. This used to be a hand-kept
+        // sequence of `if …is_some()` calls whose order was the z-order, sitting
+        // beside a precedence list it never read — and the two disagreed.
+        for layer in self.overlay_layers() {
+            self.render_overlay(f, layer, body, cmd, bar);
+        }
+    }
+
+    /// Paint one overlay layer. The ORDER is [`App::overlay_layers`]' business.
+    fn render_overlay(
+        &mut self,
+        f: &mut Frame,
+        layer: Layer,
+        body: ratatui::layout::Rect,
+        cmd: ratatui::layout::Rect,
+        bar: ratatui::layout::Rect,
+    ) {
+        match layer {
+            // Never reached — it is not an overlay, and `overlay_layers` filters
+            // it out. Named rather than wildcarded so a layer added later is a
+            // compile error here instead of an overlay that silently never
+            // draws, which is one of the two failures this rewrite is about.
+            Layer::InPlace => {}
+            Layer::CommandLine => {
+                if let Some(line) = &self.cmdline {
+                    super::chrome::render_cmdline(f, cmd, &self.theme, line);
+                    if let Some(c) = &mut self.completion {
+                        // Anchored on the STATUS BAR, not on the `:` line below it: the
+                        // popup grows upward from the top of the chrome, so it covers
+                        // widgets — which are redrawn next frame — and never the mode,
+                        // the alarm or the clock.
+                        if let Some(area) = super::chrome::popup_area(bar, f.area(), c) {
+                            // Report the height back, so the next `Up`/`Down` scrolls
+                            // against what was DRAWN rather than against `MAX_ROWS`. The
+                            // box is bounded by the space above the `:` line, and only
+                            // this call knows how much that was.
+                            c.rows = Some(area.height as usize);
+                            super::chrome::render_completion(f, area, &self.theme, c);
+                        }
             }
         }
-
-        if self.picker.is_some() {
-            self.render_picker(f);
-        }
-        if let Some(form) = &self.form {
-            self.render_form(f, form);
-        }
-        if let Some(rel) = &self.relations {
-            self.render_relations(f, rel);
-        }
-        // The widget config editors: one for EVERY widget in edit mode, not just
-        // the focused one. Editing is a property of each widget, so clicking
-        // another pane moves focus without closing the editor you left — the
-        // editors stay put and the keys follow the focus.
-        //
-        // Still derived from each widget's own mode: there is no second flag
-        // that could disagree with a widget about whether it is being edited.
-        self.sync_editor_focus();
-        self.config_tab_hits.clear();
-        self.config_btn_hits.clear();
-        self.config_rect = None;
-        // Forget the tab of anything that has stopped editing (or been closed),
-        // so a leaf id reused by a later pane cannot inherit it.
-        //
-        // Asked of the STORE, not of what was just drawn. `leaf_hits` holds only
-        // the VISIBLE leaves, so an editor on a background root tab counted as
-        // "stopped editing" and lost its tab — switch away and back and it had
-        // silently reset to SOURCE.
-        // Something to borrow for an editor with no parked picker.
-        let shut_picker = super::config_modal::Picker::default();
-        self.editors.retain(|id, _| {
-            self.store
-                .get(id)
-                .is_some_and(|w| super::grid::Grid::chrome_means_editing(w.mode()))
-        });
-        let focused_id = self.focused_pane().map(Tile::id);
-        // From the hit map the render walk just built, so every editor is drawn
-        // over the pane it belongs to.
-        let panes: Vec<(u64, Rect)> = self.leaf_hits.iter().map(|h| (h.id, h.outer)).collect();
-        for (id, pane) in panes {
-            let Some(w) = self.store.get(&id) else {
-                continue;
-            };
-            if !super::grid::Grid::chrome_means_editing(w.mode()) {
-                continue;
+            }
+            Layer::Picker => {
+                if self.picker.is_some() {
+                    self.render_picker(f);
+                }
+            }
+            Layer::Form => {
+                if let Some(form) = &self.form {
+                    self.render_form(f, form);
+                }
+            }
+            Layer::Relations => {
+                if let Some(rel) = &self.relations {
+                    self.render_relations(f, rel);
+                }
+            }
+            Layer::ConfigEditors => {
+                // The widget config editors: one for EVERY widget in edit mode, not just
+                // the focused one. Editing is a property of each widget, so clicking
+                // another pane moves focus without closing the editor you left — the
+                // editors stay put and the keys follow the focus.
+                //
+                // Still derived from each widget's own mode: there is no second flag
+                // that could disagree with a widget about whether it is being edited.
+                self.sync_editor_focus();
+                self.config_tab_hits.clear();
+                self.config_btn_hits.clear();
+                self.config_rect = None;
+                // Forget the tab of anything that has stopped editing (or been closed),
+                // so a leaf id reused by a later pane cannot inherit it.
+                //
+                // Asked of the STORE, not of what was just drawn. `leaf_hits` holds only
+                // the VISIBLE leaves, so an editor on a background root tab counted as
+                // "stopped editing" and lost its tab — switch away and back and it had
+                // silently reset to SOURCE.
+                // Something to borrow for an editor with no parked picker.
+                let shut_picker = super::config_modal::Picker::default();
+                self.editors.retain(|id, _| {
+                    self.store
+                        .get(id)
+                        .is_some_and(|w| super::grid::Grid::chrome_means_editing(w.mode()))
+                });
+                let focused_id = self.focused_pane().map(Tile::id);
+                // From the hit map the render walk just built, so every editor is drawn
+                // over the pane it belongs to.
+                let panes: Vec<(u64, Rect)> = self.leaf_hits.iter().map(|h| (h.id, h.outer)).collect();
+                for (id, pane) in panes {
+                    let Some(w) = self.store.get(&id) else {
+                        continue;
+                    };
+                    if !super::grid::Grid::chrome_means_editing(w.mode()) {
+                        continue;
             }
             let Some(cfg) = w.config_json() else { continue };
             // The LEAF's persisted config carries `type` and the source; the
@@ -5870,18 +6026,26 @@ impl App {
                 self.config_sel_seen = selection;
             }
         }
-        if self.find.is_some() {
-            self.render_find(f, body);
-        }
-        if self.action_menu.is_some() {
-            self.render_action_menu(f, body);
-        }
-        if self.help {
-            // `body`, not the whole frame: the overlay rises from the TOP of
-            // the input bar and must never cover it (the operator has to see
-            // what they are typing) nor the danger banner above it (a forced
-            // safety signal that nothing may obscure).
-            self.render_help(f, body);
+            }
+            Layer::Palette => {
+                if self.find.is_some() {
+                    self.render_find(f, body);
+                }
+            }
+            Layer::ActionMenu => {
+                if self.action_menu.is_some() {
+                    self.render_action_menu(f, body);
+                }
+            }
+            Layer::Help => {
+                if self.help {
+                    // `body`, not the whole frame: the overlay rises from the TOP of
+                    // the input bar and must never cover it (the operator has to see
+                    // what they are typing) nor the danger banner above it (a forced
+                    // safety signal that nothing may obscure).
+                    self.render_help(f, body);
+                }
+            }
         }
     }
 
@@ -12267,6 +12431,207 @@ mod tests {
         for f in &loaded.floats {
             assert!(!f.tile.is_workspace_root(), "and no float became one");
             no_wrappers(&f.tile, "load");
+        }
+    }
+
+    /// **An owner that has the keyboard is on screen.**
+    ///
+    /// The class test for the whole overlay stack. `input_owner` was one
+    /// documented precedence chain and DRAWING was a separate sequence of
+    /// `if …is_some()` calls whose order was the z-order, with nothing tying
+    /// them. An owner active but not drawn is a frozen console; an owner drawn
+    /// under something else is a keystroke going somewhere the operator cannot
+    /// see. Both have shipped — the config dropdown could own input while
+    /// neither draw site fired, and a DETAIL buffer outliving its editor
+    /// swallowed every key and every click, leaving only Ctrl-C — and each was
+    /// repaired at its own site rather than by a rule.
+    ///
+    /// So: for every owner, put the console in that state, assert it owns input,
+    /// and assert its layer is actually on the screen.
+    #[test]
+    fn every_owner_that_holds_the_keyboard_is_drawn() {
+        // What each owner's layer puts on screen when it is up.
+        let marker = |o: Owner| -> Option<&'static str> {
+            match o {
+                Owner::Help => Some("help"),
+                Owner::Palette => Some("find ·"),
+                Owner::CommandLine => Some(":"),
+                Owner::Form => Some("new trader"),
+                Owner::Relations => Some("relations ·"),
+                Owner::Picker => Some("add widget ·"),
+                Owner::ActionMenu => Some("act on"),
+                Owner::Dropdown | Owner::DetailField => Some("SOURCE"),
+                // Not overlays: a rename is drawn in place on the tab strip, and
+                // a widget capturing raw text draws inside its own pane.
+                Owner::Rename | Owner::WidgetRaw | Owner::None => None,
+            }
+        };
+
+        let mut checked = 0;
+        for owner in Owner::ALL {
+            let Some(mark) = marker(owner) else { continue };
+            let mut app = sample_app();
+            app.slide_ms = 0;
+            let _ = frame(&mut app, 120, 30);
+            set_up_owner(&mut app, owner);
+            let _ = frame(&mut app, 120, 30);
+
+            assert_eq!(
+                app.input_owner(),
+                owner,
+                "{owner:?}: the state did not give it the keyboard"
+            );
+            let drawn = frame(&mut app, 120, 30);
+            assert!(
+                drawn.contains(mark),
+                "{owner:?} owns the keyboard but `{mark}` is not on screen:\n{drawn}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 8, "only {checked} owners exercised");
+    }
+
+    /// An overlay whose state is stale does not hold the keyboard hostage.
+    ///
+    /// This is the shipped freeze: `Some` in `detail_edit` with the editor shut
+    /// is reachable — clicking SAVE mid-Name routes `Esc` to the widget, which
+    /// leaves edit mode and closes the editor underneath the buffer. The owner
+    /// then swallowed every KEY and `modal_open()` swallowed every CLICK,
+    /// leaving only Ctrl-C. It was repaired by clearing the buffer; the rule is
+    /// that an owner claims the keyboard only when its layer will be drawn.
+    #[test]
+    fn a_stale_overlay_buffer_does_not_own_the_keyboard() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+
+        // A DETAIL buffer with no editor open at all.
+        app.detail_edit = Some((super::super::config_modal::Field::Name, "Ada".into()));
+        assert_ne!(
+            app.input_owner(),
+            Owner::DetailField,
+            "nothing is drawn for it, so it does not get the keys"
+        );
+        assert!(!app.modal_open(), "nor the clicks");
+
+        // And with the editor open but on ANOTHER tab, which is one click away:
+        // the click path reaches the config rail before the modal guard.
+        app.handle_key(key(KeyCode::Char('i'), false));
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        app.detail_edit = Some((super::super::config_modal::Field::Name, "Ada".into()));
+        assert_ne!(app.input_owner(), Owner::DetailField, "its tab is not showing");
+
+        // On its own tab it owns input, as it should.
+        app.set_config_tab(super::super::config_modal::Tab::Detail);
+        app.detail_edit = Some((super::super::config_modal::Field::Name, "Ada".into()));
+        assert_eq!(app.input_owner(), Owner::DetailField);
+    }
+
+    /// The paint order is DERIVED from the precedence order, so the two cannot
+    /// disagree.
+    ///
+    /// They did: `Form` outranked `Relations` and was drawn underneath it,
+    /// `Picker` outranked `ActionMenu` and was drawn below it, and the config
+    /// editor's dropdown ranked under three overlays it was painted over.
+    #[test]
+    fn the_paint_order_is_the_reverse_of_the_precedence_order() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+        // Everything up at once — a state the console does not reach, which is
+        // exactly why the two orderings were free to drift. Set directly rather
+        // than through `set_up_owner`, because going through the keyboard means
+        // whichever overlay is already up swallows the key for the next one.
+        set_up_owner(&mut app, Owner::Rename);
+        set_up_owner(&mut app, Owner::Palette);
+        app.cmdline = Some(String::new());
+        set_up_owner(&mut app, Owner::Form);
+        set_up_owner(&mut app, Owner::Relations);
+        set_up_owner(&mut app, Owner::Picker);
+        app.action_menu = Some(ActionMenu {
+            actions: Vec::new(),
+            sel: 0,
+            top: 0,
+            source: "bots".into(),
+            keys: vec!["a".into()],
+            column: None,
+        });
+        set_up_owner(&mut app, Owner::Dropdown);
+        app.detail_edit = Some((super::super::config_modal::Field::Name, String::new()));
+        // Last: opening a picker or a palette dismisses the key overlay.
+        app.help = true;
+        let layers = app.overlay_layers();
+
+        // Every layer, once, and in reverse precedence: the LAST painted is the
+        // layer of the owner that has the keyboard.
+        let mut expect: Vec<Layer> = Vec::new();
+        for o in Owner::ALL.into_iter().rev() {
+            let l = o.layer();
+            if l != Layer::InPlace && !expect.contains(&l) {
+                expect.push(l);
+            }
+        }
+        assert_eq!(layers, expect, "the painter follows Owner::ALL");
+        assert_eq!(
+            layers.last().copied(),
+            Some(app.input_owner().layer()),
+            "whoever has the keyboard is painted last, so nothing covers them"
+        );
+    }
+
+    /// Put the console into the state that gives `owner` the keyboard.
+    fn set_up_owner(app: &mut App, owner: Owner) {
+        match owner {
+            Owner::Help => app.help = true,
+            Owner::Rename => {
+                let id = app.focused_pane().map(Tile::id).expect("a pane");
+                app.rename = Some(super::super::render::Rename {
+                    target: super::super::render::RenameTarget::Pane(id),
+                    buf: "x".into(),
+                });
+            }
+            Owner::Palette => app.open_find(""),
+            Owner::CommandLine => app.handle_key(key(KeyCode::Char(':'), false)),
+            Owner::Form => {
+                app.snapshot.insert("/entity/types", schema_snapshot());
+                app.form = Some(Form::build(
+                    &app.snapshot,
+                    "trader",
+                    None,
+                    &serde_json::Map::new(),
+                ));
+            }
+            Owner::Relations => {
+                app.relations = Some(RelationsView {
+                    record_id: "r1".into(),
+                    record_label: "Ada".into(),
+                    edges: Vec::new(),
+                    edge_sel: 0,
+                    rel_sel: 0,
+                    picker: None,
+                });
+            }
+            Owner::Picker => app.open_picker(Place::Add),
+            Owner::ActionMenu => {
+                app.default_actions = vec![super::super::action::Action::parse(
+                    &serde_json::json!({"id": "copy"}),
+                )
+                .expect("an action")];
+                app.handle_key(key(KeyCode::Enter, false));
+            }
+            Owner::Dropdown => {
+                app.handle_key(key(KeyCode::Char('i'), false));
+                app.config_picker.open = true;
+            }
+            Owner::DetailField => {
+                app.handle_key(key(KeyCode::Char('i'), false));
+                // On the DETAIL tab, which is where the field is drawn — the
+                // owner predicate now requires it, because a buffer whose tab is
+                // not showing is the orphan state that froze the console.
+                app.set_config_tab(super::super::config_modal::Tab::Detail);
+                app.detail_edit = Some((super::super::config_modal::Field::Name, String::new()));
+            }
+            Owner::WidgetRaw | Owner::None => {}
         }
     }
 
