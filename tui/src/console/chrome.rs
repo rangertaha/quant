@@ -422,10 +422,7 @@ pub fn render_cmdline(f: &mut Frame, area: Rect, theme: &Theme, input: &str) {
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(format!(":{input}"), accent),
-            Span::styled(
-                " ",
-                theme.chip(theme.accent),
-            ),
+            super::ui::caret(theme),
         ]))
         .style(Style::default().bg(theme.bg)),
         area,

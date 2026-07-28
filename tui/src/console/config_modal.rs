@@ -1245,9 +1245,26 @@ fn render_editor(
     // the SOURCE tab was a blank rectangle with nothing anywhere saying a query
     // goes in it.
     if sql.is_empty() && editing.is_none() {
+        // `e`, NOT Enter. Enter opens the SOURCE LIST — an operator following
+        // this line got a dropdown over the box they were trying to type in,
+        // and the row that told them to press it is the one place that should
+        // have known better. Same mistake as the ` s save` the status line used
+        // to name, and the same test now covers both.
         let hint = vec![
             Line::from(Span::styled(
-                " no query — Enter to write one, ^E for $EDITOR",
+                " no query yet — press e to write one, F5 to run it",
+                theme.muted(),
+            )),
+            Line::from(""),
+            // A STARTER, because "write a query" is not help if you do not know
+            // what this source answers to. `INFO FOR DB` is SurrealQL's "what
+            // is in here" and needs nothing to exist yet.
+            Line::from(Span::styled(
+                "   INFO FOR DB;                    what tables exist",
+                theme.muted(),
+            )),
+            Line::from(Span::styled(
+                "   SELECT * FROM trade LIMIT 20;   the first rows of one",
                 theme.muted(),
             )),
             Line::from(""),
@@ -1293,10 +1310,9 @@ fn render_editor(
         // Enter would look like it did nothing.
         let at_end = sql.ends_with('\n') || sql.is_empty();
         if at_end {
-            lines.push(Line::from(Span::styled(" \u{2588}", theme.cursor())));
+            lines.push(Line::from(vec![Span::raw(" "), ui::caret(theme)]));
         } else if let Some(last) = lines.last_mut() {
-            last.spans
-                .push(Span::styled("\u{2588}", theme.cursor()));
+            last.spans.push(ui::caret(theme));
         }
     }
     // FOLLOW THE CURSOR while typing — the last line — so a query longer than
@@ -3200,5 +3216,69 @@ mod tests {
             .filter(|l| l.contains('\u{2588}'))
             .count();
         assert_eq!(bar_rows, 0, "nothing to scroll, so no bar: {frame}");
+    }
+
+
+    /// The query box's caret is SEEN. It was drawn on every frame and was the
+    /// same colour as the paper: `\u{2588}` is a FILLED glyph, so the terminal
+    /// paints the whole cell in `Theme::cursor`'s foreground — the page ground
+    /// — and the accent background behind it is never visible.
+    #[test]
+    fn the_query_box_caret_is_visible_against_the_page() {
+        let theme = Theme::dark();
+        let picker = Picker::default();
+        let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT 1"});
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 18)).unwrap();
+        term.draw(|f| {
+            let v = View {
+                title: "bots",
+                config: &config,
+                picker: &picker,
+                actions: &[],
+                query: Some("SELECT 1"),
+                scroll: 0,
+                selection: None,
+                side: Some(Side::Body),
+                activity: &[],
+                response_scroll: 0,
+                follow_response: true,
+                follow_selection: false,
+                prompt: None,
+            };
+            render(f, &theme, Tab::Source, &v, f.area());
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+
+        // A caret is drawn at all.
+        let found = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                buf[(x, y)].style().bg == Some(theme.accent) && buf[(x, y)].symbol() == " "
+            });
+        let (x, y) = found.expect("a caret is drawn");
+        assert_ne!(
+            buf[(x, y)].style().bg,
+            Some(theme.bg),
+            "it is not the colour of the paper it sits on"
+        );
+
+        // **The defect itself**, asserted directly: no cell anywhere is a
+        // FILLED glyph painted in the page ground.
+        //
+        // Checking only that "a caret exists" was not enough — the first
+        // version of this test did that, found the leading SPACE of the broken
+        // span, and passed against the very code it was written to catch.
+        let invisible: Vec<(u16, u16)> = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                buf[(x, y)].symbol() == "\u{2588}" && buf[(x, y)].style().fg == Some(theme.bg)
+            })
+            .collect();
+        assert!(
+            invisible.is_empty(),
+            "block glyphs drawn in the page ground — invisible — at {invisible:?}"
+        );
     }
 }

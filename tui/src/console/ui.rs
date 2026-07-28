@@ -202,6 +202,24 @@ pub fn field(theme: &Theme, label: &str, value: impl Into<String>) -> Line<'stat
     ])
 }
 
+/// **THE block caret** — the solid mark that says "your next character lands
+/// here".
+///
+/// A SPACE with the accent as its BACKGROUND, never a `█` glyph. That
+/// distinction is the whole reason this exists: `█` is a filled glyph, so a
+/// terminal paints the entire cell in the FOREGROUND colour and the background
+/// behind it is never seen. Drawn with [`Theme::cursor`] — whose foreground is
+/// the page ground — the caret came out dark navy on a dark navy page, and the
+/// query box on the config editor's SOURCE tab appeared to have no cursor at
+/// all. It was there on every frame; it was the same colour as the paper.
+///
+/// The `:` command line had always drawn a space and was fine, which is how
+/// there came to be two block carets and only one of them visible. New text
+/// surfaces use this rather than picking a glyph.
+pub fn caret(theme: &Theme) -> Span<'static> {
+    Span::styled(" ", theme.chip(theme.accent))
+}
+
 /// A row of key hints — `s save    esc cancel` — for a modal footer.
 pub fn hints(theme: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::new();
@@ -1466,5 +1484,68 @@ mod tests {
     fn hints_show_every_key() {
         let h = text_of(&hints(&theme(), &[("s", "save"), ("esc", "cancel")]));
         assert!(h.contains("save") && h.contains("cancel"));
+    }
+
+    /// **A caret is VISIBLE.** Asserted as a property, not as a colour.
+    ///
+    /// The bug this exists to stop: `\u{2588}` is a FILLED glyph, so a terminal
+    /// paints the whole cell in the FOREGROUND colour and whatever background
+    /// the style carries is never seen. `Theme::cursor`'s foreground is the
+    /// page ground, so a `\u{2588}` drawn with it is the same colour as the
+    /// paper — present on every frame, invisible on all of them.
+    #[test]
+    fn the_caret_is_a_space_on_a_background_and_not_a_filled_glyph() {
+        let theme = Theme::dark();
+        let c = caret(&theme);
+        assert_eq!(
+            c.content, " ",
+            "a SPACE — a filled glyph hides the background it is drawn on"
+        );
+        assert_eq!(
+            c.style.bg,
+            Some(theme.accent),
+            "and the accent is what is actually seen"
+        );
+        // NOT asserted: the foreground. A space has no glyph, so its fg is
+        // never seen and pinning it would constrain the wrong thing — the
+        // first version of this test did, and failed against correct code.
+        // The hazard it was reaching for (a filled glyph drawn in the page
+        // ground) is what `nothing_hand_rolls_a_block_caret` actually catches.
+    }
+
+    /// Nothing draws a block caret by hand. There were two — the `:` line's
+    /// (correct) and the config editor's query box (invisible) — and the drift
+    /// between them WAS the bug.
+    #[test]
+    fn nothing_hand_rolls_a_block_caret() {
+        let files: [(&str, &str); 3] = [
+            ("chrome.rs", include_str!("chrome.rs")),
+            ("config_modal.rs", include_str!("config_modal.rs")),
+            ("tiling.rs", include_str!("tiling.rs")),
+        ];
+        let mut offenders = Vec::new();
+        for (name, source) in files {
+            let prod = source
+                .split_once("\n#[cfg(test)]\nmod tests {")
+                .map_or(source, |(before, _)| before);
+            for (i, line) in prod.lines().enumerate() {
+                // BOTH spellings. The source writes this character as an
+                // ESCAPE, not literally, so matching only the literal char made
+                // this test pass against a hand-rolled caret — vacuously, which
+                // is the worst way for a class test to pass.
+                //
+                // A full block in a styled span is a caret someone drew
+                // themselves. Block glyphs used as METERS are a different thing
+                // and live in `bar`.
+                let block = line.contains('\u{2588}') || line.contains("\\u{2588}");
+                if block && line.contains("Span::styled") {
+                    offenders.push(format!("{name}:{}: {}", i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "these draw a block caret instead of calling `ui::caret`: {offenders:#?}"
+        );
     }
 }
