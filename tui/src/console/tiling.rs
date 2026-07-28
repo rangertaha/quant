@@ -1010,6 +1010,10 @@ pub struct App {
     /// Row actions offered on every grid, from `console/actions.toml`. A pane's
     /// own are merged over these at menu time — see [`super::action`].
     default_actions: Vec<super::action::Action>,
+    /// The workspace we were on before this one, for `:workspace back` —
+    /// i3's `back_and_forth`. The one an operator switches to most, and the only
+    /// one they cannot name without remembering its number.
+    last_workspace: Option<usize>,
     /// Layers in the path of every published action event — see
     /// [`super::middleware`]. Empty unless `middleware.toml` configures one.
     middleware: super::middleware::Stack,
@@ -1488,6 +1492,7 @@ impl App {
             action_log: Vec::new(),
             source_conflicts: Vec::new(),
             default_actions: Vec::new(),
+            last_workspace: None,
             middleware: super::middleware::Stack::new(),
             selected: None,
             drag: None,
@@ -3494,10 +3499,34 @@ impl App {
             },
             "search" => self.cmd_search(rest),
             "find" => self.open_find(&rest.join(" ")),
-            "move" => match rest.first().and_then(|a| a.parse::<usize>().ok()) {
-                Some(n) => self.move_to_workspace(n),
-                None => self.say(format!("usage: {}", c.usage()), Severity::Warn),
-            },
+            // i3's `move container to workspace <n|next|prev|back>`. The
+            // relative ones matter because moving a pane one workspace over is
+            // the common case and naming the number is the part you have to stop
+            // and work out.
+            "move" => {
+                let here = match &self.tree {
+                    Tile::Split { focused, .. } => *focused + 1,
+                    Tile::Leaf { .. } => 1,
+                };
+                let n = match &self.tree {
+                    Tile::Split { children, .. } => children.len().max(1),
+                    Tile::Leaf { .. } => 1,
+                };
+                match rest.first().copied() {
+                    Some("next") => self.move_to_workspace(here % n + 1),
+                    Some("prev") => {
+                        self.move_to_workspace(if here == 1 { n } else { here - 1 });
+                    }
+                    Some("back") => match self.last_workspace {
+                        Some(w) => self.move_to_workspace(w),
+                        None => self.say("no workspace to go back to", Severity::Info),
+                    },
+                    _ => match rest.first().and_then(|a| a.parse::<usize>().ok()) {
+                        Some(n) => self.move_to_workspace(n),
+                        None => self.say(format!("usage: {}", c.usage()), Severity::Warn),
+                    },
+                }
+            }
             "theme" => self.cmd_container_theme(rest, c),
             "fixed" => self.set_container_fixed(true),
             "dynamic" => self.set_container_fixed(false),
@@ -3958,12 +3987,19 @@ impl App {
     /// 7 from 2 would otherwise conjure four empty workspaces the operator did
     /// not ask for and now has to close.
     fn goto_workspace(&mut self, n: usize) {
-        let Tile::Split { children, .. } = &self.tree else {
+        let Tile::Split { children, focused, .. } = &self.tree else {
             self.say("no workspaces here", Severity::Warn);
             return;
         };
         let have = children.len();
+        // Where we are LEAVING, so `back` can return to it. Recorded only on a
+        // real move: switching to the workspace you are already on would
+        // otherwise make `back` a no-op that points at itself.
+        let from = *focused + 1;
         if n <= have {
+            if from != n {
+                self.last_workspace = Some(from);
+            }
             if let Tile::Split { focused, .. } = &mut self.tree {
                 *focused = n - 1;
             }
@@ -4663,8 +4699,32 @@ impl App {
     /// `:tab <n|name>` — focus a root tab by 1-based index or by leaf name.
     fn cmd_tab(&mut self, rest: &[&str]) {
         if rest.is_empty() {
-            self.say("usage: workspace <1-9|name>", Severity::Warn);
+            self.say("usage: workspace <1-9|name|next|prev|back>", Severity::Warn);
             return;
+        }
+        // i3's relative targets. `back` is `workspace back_and_forth`: the one
+        // you were on, which is the workspace an operator switches to most and
+        // the only one they cannot name without remembering its number.
+        match rest.first().copied() {
+            Some("next") => {
+                self.cycle_root_tab(1);
+                self.dirty = true;
+                return;
+            }
+            Some("prev") => {
+                self.cycle_root_tab(-1);
+                self.dirty = true;
+                return;
+            }
+            Some("back") => {
+                match self.last_workspace {
+                    Some(n) => self.goto_workspace(n),
+                    None => self.say("no workspace to go back to", Severity::Info),
+                }
+                self.dirty = true;
+                return;
+            }
+            _ => {}
         }
         // The WHOLE remainder is the name: `:rename` accepts a name with spaces,
         // so `:tab` has to be able to address one. An index is still a single
@@ -8229,6 +8289,80 @@ mod tests {
             })
             .expect("the unread message was buried, not destroyed");
         assert!(row.contains("401"), "{row}");
+    }
+
+    /// i3's relative workspace targets: `next`, `prev`, and `back_and_forth`.
+    ///
+    /// `back` is the one that matters — the workspace an operator switches to
+    /// most, and the only one they cannot name without stopping to work out its
+    /// number.
+    #[test]
+    fn workspaces_can_be_reached_relatively_and_come_back() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let here = |a: &App| match &a.tree {
+            Tile::Split { focused, .. } => *focused + 1,
+            Tile::Leaf { .. } => 0,
+        };
+        // Three workspaces: switching to one that does not exist yet makes it,
+        // as i3 does.
+        app.run_command("workspace 2");
+        app.run_command("workspace 3");
+        assert_eq!(here(&app), 3);
+
+        app.run_command("workspace next");
+        assert_eq!(here(&app), 1, "next wraps");
+        app.run_command("workspace prev");
+        assert_eq!(here(&app), 3, "and prev wraps the other way");
+
+        // `back` returns to where we came from.
+        app.run_command("workspace 1");
+        assert_eq!(here(&app), 1);
+        app.run_command("workspace back");
+        assert_eq!(here(&app), 3, "back to the one we left");
+        app.run_command("workspace back");
+        assert_eq!(here(&app), 1, "and back again — it is a toggle");
+
+        // Switching to the workspace you are ALREADY on does not make `back`
+        // point at itself.
+        app.run_command("workspace 1");
+        app.run_command("workspace 1");
+        app.run_command("workspace back");
+        assert_eq!(here(&app), 3, "still the last one actually left");
+    }
+
+    /// And a pane can be MOVED to a relative workspace — i3's
+    /// `move container to workspace next|prev|back`.
+    #[test]
+    fn a_pane_moves_to_a_relative_workspace() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // Panes on the CURRENT workspace, not in the whole tree.
+        let panes = |a: &App| {
+            let Tile::Split {
+                children, focused, ..
+            } = &a.tree
+            else {
+                panic!("a strip")
+            };
+            let mut v = Vec::new();
+            children[*focused].leaf_ids(&mut v);
+            v.len()
+        };
+        app.run_command("workspace 2");
+        // Two here, so moving one does not empty the workspace and renumber the
+        // rest under the test.
+        app.tree
+            .add_widget(None, super::super::tile::WidgetSpec::new("news"));
+        assert_eq!(panes(&app), 2);
+
+        app.run_command("move prev");
+        assert!(
+            app.status().0.contains('1'),
+            "it says where it went: {}",
+            app.status().0
+        );
+        assert_eq!(panes(&app), 1, "one pane left this workspace");
     }
 
     /// **`mod-s` / `mod-v` change the container's LAYOUT and nothing else.**

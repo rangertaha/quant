@@ -77,7 +77,7 @@ pub const ALL: &[Command] = &[
         // resolve here, so the console has ONE concept under three spellings
         // rather than two concepts that drift.
         aliases: &["tab", "ws"],
-        args: "<1-9|name>",
+        args: "<1-9|name|next|prev|back>",
         help: "go to a workspace, creating the next one if it is not there",
     },
     Command {
@@ -137,8 +137,8 @@ pub const ALL: &[Command] = &[
     Command {
         name: "move",
         aliases: &[],
-        args: "<1-9>",
-        help: "move this pane to workspace <n>",
+        args: "<1-9|next|prev|back>",
+        help: "move this pane to another workspace",
     },
     Command {
         name: "theme",

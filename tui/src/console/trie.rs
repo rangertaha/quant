@@ -773,6 +773,15 @@ fn default_bindings() -> Vec<Binding> {
         // COUNTS when bare, which is why these are modified — `resolve` only
         // treats a digit as a count when no modifier is held, so the two
         // meanings cannot collide.
+        // i3's `workspace back_and_forth`. `Tab` for "the one you were on" is
+        // the convention every window manager and every browser already trained
+        // the hand for, and it is what i3 users bind it to — i3 itself ships the
+        // command with no key.
+        //
+        // `workspace next`/`prev` stay commands with no binding, as in i3: the
+        // numbers are how you move between workspaces, and three more rows in
+        // the drawer for keys nobody presses is a worse trade than typing them.
+        b("normal", "alt-tab", "workspace back", "last workspace"),
         b("normal", "alt-1", "workspace 1", "workspace 1"),
         b("normal", "alt-2", "workspace 2", "workspace 2"),
         b("normal", "alt-3", "workspace 3", "workspace 3"),
