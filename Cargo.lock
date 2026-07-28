@@ -5579,6 +5579,7 @@ dependencies = [
  "crossterm",
  "directories",
  "libc",
+ "percent-encoding",
  "ratatui",
  "reqwest 0.13.4",
  "rusqlite",

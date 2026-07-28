@@ -192,13 +192,43 @@ impl From<(Vec<Column>, Vec<GridRow>)> for Table {
 /// actually uses — still broken.
 pub fn number_of(v: Option<&Value>) -> Option<f64> {
     match v? {
-        Value::Number(n) => n.as_f64(),
-        // Trimmed, and a leading `+` allowed: both appear in payloads, and
-        // `"+2.10"` parsing to `None` is exactly how a formatted figure ends up
-        // with no quantity behind it.
-        Value::String(s) => s.trim().trim_start_matches('+').parse::<f64>().ok(),
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => decimal(s.trim()),
         _ => None,
     }
+}
+
+/// A string that is a FIGURE, not an identifier that happens to be digits.
+///
+/// The distinction matters because `Op::Eq` compares the quantity when a cell
+/// has one: attaching a number to every parseable string made `id eq 7` match a
+/// row whose id is `007`, and `id ne 7` exclude it — which is not what filtering
+/// an id means, and which `grid`'s own test says must not happen. That test
+/// passed anyway, because it builds its cell by hand; the production path was
+/// the one that broke the rule.
+///
+/// So: a plain decimal only. An optional sign, digits, an optional fractional
+/// part — and NO redundant leading zero, which is what marks a padded
+/// identifier (`007`, `0042`). `1e9`, `0x10`, `NaN` and `inf` are not figures
+/// either: the last two are worse than useless, because a non-finite value makes
+/// both `Gt` and `Lt` false and the row vanishes from either comparison.
+fn decimal(s: &str) -> Option<f64> {
+    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (int, frac) = match body.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (body, None),
+    };
+    if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    // `0` and `0.25` are figures; `007` and `00.5` are padding.
+    if int.len() > 1 && int.starts_with('0') {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|x| x.is_finite())
 }
 
 /// A cell for a figure: the text as rendered, plus the quantity behind it.
@@ -261,6 +291,38 @@ mod tests {
         assert_eq!(number_of(Some(&serde_json::json!("n/a"))), None);
         assert_eq!(number_of(Some(&serde_json::json!(null))), None);
         assert_eq!(number_of(None), None);
+
+        // An IDENTIFIER that happens to be digits is NOT widened into a number.
+        // `grid`'s own test says `007` must not equal `7`; it passed while the
+        // production path broke the rule, because it built its cell by hand.
+        assert_eq!(number_of(Some(&serde_json::json!("007"))), None, "padded id");
+        assert_eq!(number_of(Some(&serde_json::json!("0042"))), None);
+        assert_eq!(number_of(Some(&serde_json::json!("00.5"))), None);
+        // But a plain zero and a fraction below one still are figures.
+        assert_eq!(number_of(Some(&serde_json::json!("0"))), Some(0.0));
+        assert_eq!(number_of(Some(&serde_json::json!("0.25"))), Some(0.25));
+        assert_eq!(number_of(Some(&serde_json::json!("-0.0250"))), Some(-0.025));
+
+        // Nor is anything that is not a plain decimal. `NaN`/`inf` matter most:
+        // a non-finite value makes `Gt` AND `Lt` false, so the row vanishes from
+        // either comparison rather than falling back to text.
+        for not_a_figure in ["1e9", "0x10", "NaN", "inf", "-inf", "1.2.3", "5m", ""] {
+            assert_eq!(
+                number_of(Some(&serde_json::json!(not_a_figure))),
+                None,
+                "{not_a_figure:?} is not a figure"
+            );
+        }
+        assert_eq!(number_of(Some(&serde_json::json!(f64::NAN))), None, "nor a NaN number");
+
+        // And an id column from a REAL payload keeps `eq` exact.
+        let t = Table::from_json(&serde_json::json!([
+            {"id": "007", "px": "1.50"},
+            {"id": "7", "px": "2.50"},
+        ]));
+        let id = t.column_index("id").expect("id column");
+        assert_eq!(t.rows[0].cells[id].num, None, "`007` is an id, not 7");
+        assert_eq!(t.rows[1].cells[id].num, Some(7.0), "`7` is a number");
 
         // And the JSON table path — what an http/sse source produces — carries it.
         let t = Table::from_json(&serde_json::json!([

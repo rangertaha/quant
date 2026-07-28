@@ -689,9 +689,18 @@ pub(crate) fn tab_hit_boxes(
         // ` label ` then a one-column gap, left to right — exactly what
         // `render_tabbed` pushes.
         let mut x = area.x;
+        let right = area.x.saturating_add(area.width);
         for (i, child) in children.iter().enumerate() {
+            // CLIPPED to the strip. A label that overflows is truncated on
+            // screen, so a hit box running past the edge claims cells the strip
+            // does not own — and with strips now collected at every depth, a
+            // narrow column's tabs stole clicks from the pane to its right.
+            if x >= right {
+                break;
+            }
             let w = super::text::cols(&tab_label(child, i)) as u16 + 2;
-            out.push((x, x + w.saturating_sub(1), area.y, child.id()));
+            let x1 = (x + w.saturating_sub(1)).min(right.saturating_sub(1));
+            out.push((x, x1, area.y, child.id()));
             x += w + 1;
         }
     }
@@ -717,7 +726,12 @@ fn render_stacked(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
     let [strip, body] =
         Layout::vertical([Constraint::Length(rows as u16), Constraint::Fill(1)]).areas(area);
     if let Some(hits) = cx.tabs.as_deref_mut() {
-        hits.extend(tab_hit_boxes(children, strip, true));
+        // The FULL area, not the strip. `tab_hit_boxes` re-derives the row count
+        // with `stacked_rows`, which subtracts the body row — handed the strip,
+        // it subtracted that row a SECOND time and returned one box fewer than
+        // was drawn, so the last title of every stacked container was dead to the
+        // mouse. `strip.y == area.y`, so the positions are identical.
+        hits.extend(tab_hit_boxes(children, area, true));
     }
 
     for (i, child) in children.iter().enumerate().take(rows) {
@@ -1407,6 +1421,64 @@ mod tests {
     /// A stacked split's titles are clickable where they are DRAWN — the click
     /// map used to compute the strip's geometry itself, knew only about a
     /// horizontal row, and measured labels in characters rather than columns.
+    /// A STACKED container's hit boxes cover every title it draws — including
+    /// the last.
+    ///
+    /// Regression: the walk handed `tab_hit_boxes` the STRIP, and it re-derives
+    /// the row count with `stacked_rows`, which subtracts the body row. Handed a
+    /// strip that had already had it subtracted, it returned one box fewer than
+    /// was drawn, so the last title of every stacked container was dead to the
+    /// mouse and the wheel.
+    #[test]
+    fn a_stacked_strip_has_a_hit_box_for_every_title_it_draws() {
+        let theme = Theme::dark();
+        for n in 2..=4usize {
+            let kids: Vec<Tile> = (0..n).map(|i| Tile::leaf(format!("w{i}"))).collect();
+            let mut t = Tile::split(SplitLayout::Stacked, kids);
+            if let Tile::Split { children, .. } = &t {
+                let ids: Vec<u64> = children.iter().map(Tile::id).collect();
+                let mut hits = Vec::new();
+                let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+                let snap = Snapshot::default();
+                let mut store = Store::new();
+                let mut leaf = Vec::new();
+                {
+                    let mut cx = Ctx::new(theme, &snap, &mut store, &mut leaf).tabbing(&mut hits);
+                    term.draw(|f| render_tree(f, f.area(), &t, true, &mut cx)).unwrap();
+                }
+                let got: Vec<u64> = hits.iter().map(|&(.., id)| id).collect();
+                assert_eq!(got, ids, "every one of the {n} titles is clickable");
+            }
+            // Silence the unused-mut warning on the branch that never runs.
+            let _ = &mut t;
+        }
+    }
+
+    /// A tabbed strip's hit boxes stay INSIDE the strip.
+    ///
+    /// Regression: they were emitted for every child with `x` growing unbounded.
+    /// Harmless while only the root's full-width strip was collected; with strips
+    /// collected at every depth, a narrow column's tabs claimed cells belonging to
+    /// the pane on its right, and a click there selected a tab instead.
+    #[test]
+    fn tab_hit_boxes_do_not_reach_past_their_strip() {
+        let kids: Vec<Tile> = (0..6)
+            .map(|i| Tile::leaf("bots").named(format!("a-long-tab-name-{i}")))
+            .collect();
+        // A narrow strip: the labels cannot all fit.
+        let area = Rect::new(0, 0, 30, 1);
+        let boxes = tab_hit_boxes(&kids, area, false);
+        assert!(!boxes.is_empty(), "some tabs fit");
+        for (x0, x1, _, _) in boxes {
+            assert!(x0 < area.x + area.width, "a box starts inside: {x0}");
+            assert!(
+                x1 < area.x + area.width,
+                "and ends inside: {x1} past {}",
+                area.width
+            );
+        }
+    }
+
     #[test]
     fn tab_hit_boxes_follow_the_layout_and_measure_in_columns() {
         let kids = vec![
