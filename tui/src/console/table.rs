@@ -230,7 +230,7 @@ impl From<(Vec<Column>, Vec<GridRow>)> for Table {
 /// unnoticed — half of an operator's rules worked.
 ///
 /// ONE definition, used by every row builder: `widget::gnum` for server routes,
-/// `json::row` for HTTP/SSE sources, and the sqlite driver. It was fixed in
+/// `json::row` for JSON sources, and the sqlite driver. It was fixed in
 /// `gnum` alone first, which left the source path — the one every data source
 /// actually uses — still broken.
 pub fn number_of(v: Option<&Value>) -> Option<f64> {
@@ -321,7 +321,7 @@ mod tests {
     ///
     /// The class test. It was fixed in `widget::gnum` first and that left the
     /// path every data source uses — `json::row` — still comparing text: an `eq`
-    /// filter on any http/sse source matched nothing while the number was on
+    /// filter on any JSON source matched nothing while the number was on
     /// screen, and `ne` fired on that row. `Gt`/`Lt` worked via a text fallback,
     /// which is how half-working hid it.
     #[test]
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(t.rows[0].cells[id].num, None, "`007` is an id, not 7");
         assert_eq!(t.rows[1].cells[id].num, Some(7.0), "`7` is a number");
 
-        // And the JSON table path — what an http/sse source produces — carries it.
+        // And the JSON table path — what an http source produces — carries it.
         let t = Table::from_json(&serde_json::json!([
             {"symbol": "BTC-USD", "price": "70000.00", "qty": 3},
         ]));

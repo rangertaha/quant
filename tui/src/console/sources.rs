@@ -38,7 +38,7 @@ pub struct Source {
     /// producing no data.
     #[serde(default)]
     pub kind: String,
-    /// Where it lives: a file path for `sqlite`, a URL for `http`/`sse`.
+    /// Where it lives: a file path for `sqlite`, a URL for `http`/`surrealdb`.
     #[serde(default)]
     pub dsn: String,
     /// The query, for the drivers that take one. A widget may override it with
@@ -138,7 +138,7 @@ impl Source {
             // Needs all three: a server, and which namespace/database on it.
             "surrealdb" => set(&self.dsn) && set(&self.namespace) && set(&self.database),
             // A URL or a file path.
-            "http" | "sse" | "sqlite" => set(&self.dsn),
+            "http" | "sqlite" => set(&self.dsn),
             // An unknown kind cannot be judged, and guessing would refuse
             // something that works.
             _ => true,
@@ -291,8 +291,8 @@ pub fn default_file() -> String {
 # The console\'s OWN database is not listed here — it is one switch in
 # settings.toml ([database] enabled). This file is for everything else.
 #
-# kind:    sqlite | http | surrealdb | sse
-# dsn:     a file path for sqlite, a URL for http/sse/surrealdb
+# kind:    sqlite | http | surrealdb
+# dsn:     a file path for sqlite, a URL for http/surrealdb
 # query:   the default query; a widget may override it
 # refresh: how often a polling driver re-runs — 1s 5s 30s 1m 5m 1h
 # token:   NAMES an environment variable (\"$QUANT_INFLUX_TOKEN\"). Never put a

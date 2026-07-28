@@ -48,7 +48,6 @@ pub mod http;
 pub mod surreal;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
-pub mod sse;
 
 mod supervisor;
 
@@ -540,7 +539,6 @@ pub fn build(cfg: &Config) -> Option<Box<dyn DataSource>> {
     match cfg.kind.as_str() {
         "http" => Some(Box::new(http::HttpSource::new(cfg))),
         "surrealdb" => Some(Box::new(surreal::SurrealSource::new(cfg))),
-        "sse" => Some(Box::new(sse::SseSource::new(cfg))),
         #[cfg(feature = "sqlite")]
         "sqlite" => Some(Box::new(sqlite::SqliteSource::new(cfg))),
         _ => None,
@@ -556,7 +554,6 @@ pub fn kinds() -> &'static [&'static str] {
     &[
         "http",
         "surrealdb",
-        "sse",
         #[cfg(feature = "sqlite")]
         "sqlite",
     ]

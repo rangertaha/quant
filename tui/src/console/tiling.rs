@@ -9173,7 +9173,7 @@ mod tests {
             refresh: String::new(),
             ..Default::default()
         };
-        app.sources = vec![src("alpha", "http"), src("beta", "sse")];
+        app.sources = vec![src("alpha", "http"), src("beta", "sqlite")];
         let _ = frame(&mut app, 110, 26);
         app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
         app.set_config_tab(super::super::config_modal::Tab::Source);
