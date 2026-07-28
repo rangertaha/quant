@@ -1302,14 +1302,14 @@ fn state_note(view: &super::SourceView) -> Option<String> {
 /// legitimately returns nothing are the same empty box otherwise, which is the
 /// failure the whole supervisor exists to prevent — it would be undone here by
 /// rendering only the rows.
-pub struct SourceWidget {
+pub struct DataWidget {
     source: String,
     grid: Grid,
 }
 
-impl SourceWidget {
-    pub fn new(config: &BTreeMap<String, Value>) -> SourceWidget {
-        SourceWidget {
+impl DataWidget {
+    pub fn new(config: &BTreeMap<String, Value>) -> DataWidget {
+        DataWidget {
             source: config
                 .get("source")
                 .and_then(Value::as_str)
@@ -1366,7 +1366,7 @@ impl SourceWidget {
     }
 }
 
-impl Widget for SourceWidget {
+impl Widget for DataWidget {
     fn meta(&self) -> WidgetMeta {
         WidgetMeta::grid()
     }
@@ -1678,7 +1678,7 @@ mod records_key_tests {
                 ]),
             ),
         ]);
-        let mut w = SourceWidget::new(&config);
+        let mut w = DataWidget::new(&config);
         let mut snap = Snapshot::default();
         snap.set_source(
             "prices",
@@ -1697,6 +1697,6 @@ mod records_key_tests {
             other => panic!("expected one alert naming the source, got {other:?}"),
         }
         // With none configured it still says what kind of pane it is.
-        assert_eq!(SourceWidget::new(&BTreeMap::new()).grid_source(), "source");
+        assert_eq!(DataWidget::new(&BTreeMap::new()).grid_source(), "source");
     }
 }

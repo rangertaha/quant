@@ -940,7 +940,15 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
         // A generated news wire: headline, sentiment, asset, source.
         "news" => Some(Box::new(news::NewsWidget::new(config))),
         // A grid fed by a data source rather than a server route.
-        "source" => Some(Box::new(SourceWidget::new(config))),
+        //
+        // `source` is the name this shipped under and is still accepted, so a
+        // layout file written before the rename still loads. It was one letter
+        // from `sources` — the supervisor's status board — and shared its word
+        // with the config editor's SOURCE tab, which is where you pick the
+        // source this reads. Three things one letter apart is three things an
+        // operator has to keep straight; `data` is what the pane actually
+        // shows.
+        "data" | "source" => Some(Box::new(DataWidget::new(config))),
         // The supervisor's own status board.
         "sources" => Some(Box::new(SourcesWidget::new(config))),
         "plugins" => Some(Box::new(PluginsWidget::new())),
@@ -953,7 +961,7 @@ pub fn build(kind: &str, config: &BTreeMap<String, Value>) -> Option<Box<dyn Wid
 pub fn catalog() -> &'static [&'static str] {
     &[
         "account", "bots", "brokers", "flow", "runs", "alerts", "notices", "detail", "plugins",
-        "source", "sources", "mock", "bars", "news", "health", "perf",
+        "data", "sources", "mock", "bars", "news", "health", "perf",
     ]
 }
 
@@ -1179,7 +1187,7 @@ mod tests {
     /// A widget reading a source that has DIED says so — on the pane and on the
     /// health board.
     ///
-    /// Regression: `SourceWidget::data` returned only `view.table`, dropping
+    /// Regression: `DataWidget::data` returned only `view.table`, dropping
     /// `state` and `error`, and the trait's `health` returned `Ok`
     /// unconditionally despite a doc three lines above saying it derives from
     /// the data source. The supervisor keeps the last table when a driver dies,
@@ -1696,18 +1704,22 @@ mod tests {
                 // CONFIGURED: a source-backed grid needs nothing until the
                 // operator names a source. Declaring one while unconfigured
                 // would start a service with an empty name.
-                "source" => {
+                "data" => {
                     assert!(w.data_needs().is_empty(), "unconfigured, so nothing to run");
-                    let named = build(
-                        "source",
-                        &BTreeMap::from([("source".to_string(), json!("books"))]),
-                    )
-                    .expect("source builds");
-                    assert_eq!(
-                        named.data_needs(),
-                        vec![DataKey::Source("books".into())],
-                        "once named it asks for a SOURCE, not a route"
-                    );
+                    // Under BOTH names: `source` is what this shipped as, and a
+                    // layout file written before the rename must still load.
+                    for kind in ["data", "source"] {
+                        let named = build(
+                            kind,
+                            &BTreeMap::from([("source".to_string(), json!("books"))]),
+                        )
+                        .unwrap_or_else(|| panic!("{kind} builds"));
+                        assert_eq!(
+                            named.data_needs(),
+                            vec![DataKey::Source("books".into())],
+                            "{kind}: once named it asks for a SOURCE, not a route"
+                        );
+                    }
                 }
                 // Everything else is a server route.
                 _ => assert!(!w.data_needs().is_empty(), "{kind} declares data"),
@@ -1721,7 +1733,7 @@ mod tests {
     #[test]
     fn a_source_grid_explains_an_empty_box_instead_of_showing_one() {
         let snap = Snapshot::default();
-        let unconfigured = SourceWidget::new(&BTreeMap::new());
+        let unconfigured = DataWidget::new(&BTreeMap::new());
         let (_, rows) = unconfigured.data(&snap);
         assert!(
             rows[0].cells[0].text.contains("no data source selected"),
@@ -1730,7 +1742,7 @@ mod tests {
         );
 
         let cfg = BTreeMap::from([("source".to_string(), json!("books"))]);
-        let named = SourceWidget::new(&cfg);
+        let named = DataWidget::new(&cfg);
         let (_, rows) = named.data(&snap);
         assert!(
             rows[0].cells[0].text.contains("books")
@@ -1858,5 +1870,50 @@ mod tests {
         // Anything the system would not accept as a severity stays plain.
         assert_eq!(severity_tone("banana"), Tone::Text);
         assert_eq!(severity_tone(""), Tone::Text);
+    }
+
+    /// **A layout written before the rename still loads.**
+    ///
+    /// `source` is the kind this widget shipped as, and a saved layout on an
+    /// operator's disk names it. An alias that only lived in `build` would be
+    /// half the promise — the pane also has to keep its grid config (columns,
+    /// filters, alerts), because a widget that loads but forgets what it was
+    /// showing is not a widget that loaded.
+    #[test]
+    fn a_layout_that_names_the_old_kind_still_builds_the_same_pane() {
+        let cfg: BTreeMap<String, Value> = [
+            ("source".to_string(), json!("books")),
+            ("hidden".to_string(), json!(["px"])),
+        ]
+        .into_iter()
+        .collect();
+        let old = build("source", &cfg).expect("the old name still builds");
+        let new = build("data", &cfg).expect("and so does the new one");
+        assert_eq!(old.data_needs(), new.data_needs(), "same source");
+        assert_eq!(
+            old.config_json(),
+            new.config_json(),
+            "and the same config — including what the operator hid"
+        );
+        assert!(
+            old.grid().is_some(),
+            "still a grid, so it keeps the whole grid contract"
+        );
+    }
+
+    /// The picker offers ONE of the two names. Offering both would put two
+    /// entries in the list that build the identical pane, which reads as two
+    /// different widgets.
+    #[test]
+    fn the_picker_offers_the_new_name_and_not_the_alias() {
+        assert!(catalog().contains(&"data"), "the name it is now: {:?}", catalog());
+        assert!(
+            !catalog().contains(&"source"),
+            "and not the alias, which would read as a second widget: {:?}",
+            catalog()
+        );
+        // `sources` — the supervisor's status board — is a DIFFERENT widget and
+        // stays. Being one letter from the old name is why this rename happened.
+        assert!(catalog().contains(&"sources"));
     }
 }

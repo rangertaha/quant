@@ -35,7 +35,12 @@ Two binaries:
 - **`tiling.rs`** — the App. Owns the tree, the widget store, all transient UI
   state, and the event loop. It is large; §5 says what that costs.
 - **`render.rs`** — the draw walk. A pure function of the tree plus a `Ctx`.
-- **`widget/`** — the widget trait and the twelve built-ins. A widget declares
+- **`widget/`** — the widget trait and the built-ins. `data` is the
+  source-backed grid — point it at a data source and it shows whatever that
+  source returns; it is what the SOURCE tab configures. It shipped as `source`,
+  which is still accepted so saved layouts load, but that name was one letter
+  from `sources` (the supervisor's status board) and shared its word with the
+  config editor's SOURCE tab. A widget declares
   what data it needs, renders semantic rows, and answers keys; it never draws.
 - **`grid.rs`** — the table engine seven widgets share (cursor, filters,
   highlights, alerts, column order, windowing).
