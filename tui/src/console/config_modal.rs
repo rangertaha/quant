@@ -485,6 +485,12 @@ pub struct View<'a> {
     /// Drawn, not merely tracked: a focus that moves invisibly is a focus the
     /// operator has to discover by pressing something and seeing what happens.
     pub side: Option<Side>,
+    /// What the pane's data source has been doing, oldest first.
+    ///
+    /// Drawn under the query on the SOURCE tab: you write a query above and
+    /// read what came back below. Empty for a pane whose source has done
+    /// nothing yet, which the pane says rather than drawing a blank rectangle.
+    pub activity: &'a [super::activity::Line],
     /// The query being typed into the SOURCE body, if it is being typed.
     ///
     /// `None` means "show what is stored". The buffer lives in the app beside
@@ -597,7 +603,19 @@ pub fn render(
     // Every body scrolls the same way, and reports back the offset it actually
     // used so the caller's stored one cannot outlive the content it pointed at.
     let body_top = match tab {
-        Tab::Source => render_editor(f, theme, config, body, v.scroll, v.query),
+        Tab::Source => {
+            let (top, rule) = render_source(f, theme, config, body, v.scroll, v.query, v.activity);
+            // Where the LOGS rule meets the rail's divider, exactly as the
+            // header's rule does above it, so the body reads as one frame
+            // rather than two lines that happen to touch.
+            if let Some(y) = rule {
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled("├", theme.border(false)))),
+                    Rect::new(inner.x + rail_width(), y, 1, 1),
+                );
+            }
+            top
+        }
         Tab::Filters => render_scrolled(
             f,
             theme,
@@ -996,6 +1014,122 @@ fn render_dropdown(f: &mut Frame, theme: &Theme, area: Rect, value: &str, open: 
 /// own `$EDITOR` (`^E`) — the mechanism `git commit` and `k9s` use, and the only
 /// honest way to offer "nvim, vim, vi" without embedding a terminal emulator
 /// inside a terminal emulator.
+/// The SOURCE tab's body: the QUERY on top, the source's LOG underneath.
+///
+/// Two stacked sections, because they are the two halves of one question. The
+/// tab used to be the query alone, and what the query DID went to the status
+/// line — one slot, overwritten by the next message — or to
+/// `SourceView::error`, one value that a later success erased. So an operator
+/// typing a query that failed every other poll had nowhere to look: the pane
+/// was empty, the line said something else by then, and nothing recorded which
+/// polls had worked.
+///
+/// The log gets the larger share, per the shape this was drawn as. The query is
+/// usually one statement; the log is where the reading happens.
+///
+/// Below [`SPLIT_MIN`] rows there is no room for two sections and a rule
+/// between them, so the query keeps the whole body — a two-row log under a
+/// two-row query is worse than either alone.
+fn render_source(
+    f: &mut Frame,
+    theme: &Theme,
+    config: &Value,
+    area: Rect,
+    top: usize,
+    editing: Option<&str>,
+    activity: &[super::activity::Line],
+) -> (usize, Option<u16>) {
+    if area.height < SPLIT_MIN {
+        return (render_editor(f, theme, config, area, top, editing), None);
+    }
+    // The log takes the larger share of what is left after the rule.
+    let usable = area.height - 1;
+    let logs_h = (usable * LOG_SHARE / 100).max(3);
+    let query_h = usable - logs_h;
+    let query = Rect::new(area.x, area.y, area.width, query_h);
+    let body_top = render_editor(f, theme, config, query, top, editing);
+
+    // A titled rule, so the two sections read as two and the first log line is
+    // not mistaken for the last line of the query.
+    let rule_y = area.y + query_h;
+    let title = " LOGS ";
+    let dashes = (area.width as usize).saturating_sub(super::text::cols(title) + 1);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("─", theme.border(false)),
+            Span::styled(title, theme.muted()),
+            Span::styled("─".repeat(dashes), theme.border(false)),
+        ])),
+        Rect::new(area.x, rule_y, area.width, 1),
+    );
+
+    render_log(
+        f,
+        theme,
+        Rect::new(area.x, rule_y + 1, area.width, logs_h),
+        activity,
+    );
+    // The junction is the CALLER's to draw: it owns the rail and therefore
+    // knows which column the divider is in. Deriving it here from `area.x - 1`
+    // would be the same geometry computed twice, which is how the editor's
+    // click map and its draw came to disagree by a row once already.
+    (body_top, Some(rule_y))
+}
+
+/// How tall the SOURCE body must be before it is worth splitting in two.
+///
+/// Three rows of query, a rule, and three of log.
+const SPLIT_MIN: u16 = 7;
+
+/// The log's share of the split, as a percentage. The log reads larger because
+/// the query is usually one statement and the log is where the reading happens.
+const LOG_SHARE: u16 = 60;
+
+/// The log pane: the newest lines, oldest first, each `time · severity · what`.
+///
+/// Shows the TAIL and never scrolls. A log pane that had to be scrolled to
+/// reach what just happened would be answering the wrong question — the
+/// operator is here because something is wrong NOW. The full history is
+/// bounded at [`super::activity::KEEP`] anyway.
+fn render_log(f: &mut Frame, theme: &Theme, area: Rect, lines: &[super::activity::Line]) {
+    if area.height == 0 {
+        return;
+    }
+    if lines.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " nothing yet — this pane's source has not reported",
+                theme.muted(),
+            ))),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        return;
+    }
+    // The TAIL: the newest lines that fit.
+    let start = lines.len().saturating_sub(area.height as usize);
+    for (i, line) in lines[start..].iter().enumerate() {
+        let y = area.y + i as u16;
+        let text = super::text::truncate(
+            &line.text(),
+            (area.width as usize).saturating_sub(TIME_W + 2),
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!(" {} ", line.at), theme.muted()),
+                // The severity is the message's own colour rather than a
+                // separate column — a log line that has to be read twice, once
+                // for the word and once for the text, is a column wasted on a
+                // terminal that has colour.
+                Span::styled(text, theme.status(line.severity).bg(theme.panel)),
+            ])),
+            Rect::new(area.x, y, area.width, 1),
+        );
+    }
+}
+
+/// Columns the timestamp occupies, plus its leading space: ` 14:03:11 `.
+const TIME_W: usize = 9;
+
 fn render_editor(
     f: &mut Frame,
     theme: &Theme,
@@ -1760,6 +1894,7 @@ mod tests {
                 // Tests draw the editor as the pane being DRIVEN unless they say
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
+                activity: &[],
                 follow_selection: true,
                 prompt: None,
             };
@@ -1808,6 +1943,7 @@ mod tests {
                 // Tests draw the editor as the pane being DRIVEN unless they say
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
+                activity: &[],
                 follow_selection: false,
                 prompt: None,
             };
@@ -1842,6 +1978,7 @@ mod tests {
                 // Tests draw the editor as the pane being DRIVEN unless they say
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
+                activity: &[],
                 follow_selection: false,
                 prompt: None,
             };
@@ -1878,6 +2015,7 @@ mod tests {
                 // Tests draw the editor as the pane being DRIVEN unless they say
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
+                activity: &[],
                 follow_selection: false,
                 prompt: None,
             };
@@ -2193,6 +2331,7 @@ mod tests {
                 // Tests draw the editor as the pane being DRIVEN unless they say
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
+                activity: &[],
                 follow_selection: false,
                 prompt: None,
             };
@@ -2508,6 +2647,7 @@ mod tests {
                 // Tests draw the editor as the pane being DRIVEN unless they say
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
+                activity: &[],
                 follow_selection: false,
                 prompt: None,
             };
@@ -2580,5 +2720,174 @@ mod tests {
         };
         picker.open_on("src9");
         let _ = draw_open(&sample(), &picker);
+    }
+
+    /// The SOURCE tab is two stacked sections: the query above, what the source
+    /// has been doing below. Both are on screen at once — that is the point.
+    #[test]
+    fn the_source_tab_shows_the_query_over_the_log() {
+        use super::super::activity::{Kind, Line as ALine};
+        use super::super::theme::Severity;
+        let config = serde_json::json!({
+            "source": "orders_by_desk",
+            "sql": "SELECT * FROM orders",
+        });
+        let act = vec![
+            ALine {
+                at: "14:03:02".into(),
+                severity: Severity::Error,
+                kind: Kind::Error,
+                text: "no such table: orders".into(),
+                times: 4,
+            },
+            ALine {
+                at: "14:03:07".into(),
+                severity: Severity::Ok,
+                kind: Kind::Rows,
+                text: "128 rows".into(),
+                times: 1,
+            },
+        ];
+        let frame = draw_with(Tab::Source, &config, &act, 72, 20);
+
+        assert!(
+            frame.contains("SELECT * FROM orders"),
+            "the query is still there: {frame}"
+        );
+        assert!(frame.contains("LOGS"), "the log section is titled: {frame}");
+        assert!(
+            frame.contains("no such table: orders  \u{d7}4"),
+            "a repeated error shows its count: {frame}"
+        );
+        assert!(
+            frame.contains("128 rows"),
+            "and what came back after it: {frame}"
+        );
+        // The query is ABOVE the log — the order is the whole layout.
+        let q = frame.find("SELECT").expect("query drawn");
+        let l = frame.find("LOGS").expect("rule drawn");
+        let e = frame.find("no such table").expect("log drawn");
+        assert!(q < l && l < e, "query, then the rule, then the log: {frame}");
+    }
+
+    /// A source that has reported nothing SAYS so. The blank rectangle is the
+    /// thing this pane exists to stop being: it reads identically to a source
+    /// that is broken.
+    #[test]
+    fn a_source_with_no_history_says_so_rather_than_drawing_a_blank_box() {
+        let config = serde_json::json!({"source": "orders", "sql": "SELECT 1"});
+        let frame = draw_with(Tab::Source, &config, &[], 72, 20);
+        assert!(
+            frame.contains("nothing yet"),
+            "an empty log explains itself: {frame}"
+        );
+    }
+
+    /// A log longer than its pane shows the NEWEST lines.
+    ///
+    /// The operator is reading this because something is wrong NOW; a pane that
+    /// showed the oldest lines that fit would be answering a different question
+    /// and would need scrolling to reach the one that matters.
+    #[test]
+    fn a_log_longer_than_its_pane_shows_the_newest_lines() {
+        use super::super::activity::{Kind, Line as ALine};
+        use super::super::theme::Severity;
+        let config = serde_json::json!({"source": "orders", "sql": "SELECT 1"});
+        // Distinct head and tail markers: a fixture whose tail contains its head
+        // asserts nothing.
+        let act: Vec<ALine> = (0..40)
+            .map(|i| ALine {
+                at: "14:03:01".into(),
+                severity: Severity::Ok,
+                kind: Kind::State,
+                text: match i {
+                    0 => "OLDEST-LINE".into(),
+                    39 => "NEWEST-LINE".into(),
+                    _ => format!("filler {i}"),
+                },
+                times: 1,
+            })
+            .collect();
+        let frame = draw_with(Tab::Source, &config, &act, 72, 20);
+        assert!(
+            frame.contains("NEWEST-LINE"),
+            "the newest line is on screen: {frame}"
+        );
+        assert!(
+            !frame.contains("OLDEST-LINE"),
+            "and the oldest has scrolled off, rather than the newest never arriving: {frame}"
+        );
+    }
+
+    /// **The query is never the section that gets dropped.**
+    ///
+    /// The body splits only when there is room for two sections and a rule
+    /// between them; below that the query keeps the whole thing, because a
+    /// two-row log under a two-row query is worse than either alone. Asserted
+    /// across every height rather than at a hard-coded boundary — the boundary
+    /// is arithmetic on the footer and the header rule, and a test that names a
+    /// number goes stale the next time either moves.
+    #[test]
+    fn shrinking_the_editor_drops_the_log_and_never_the_query() {
+        let config = serde_json::json!({"source": "orders", "sql": "SELECT 1"});
+        let mut split_seen = false;
+        let mut unsplit_seen = false;
+        for h in 8..=24u16 {
+            let frame = draw_with(Tab::Source, &config, &[], 72, h);
+            assert!(
+                frame.contains("SELECT 1"),
+                "the query draws at every height that draws at all (h={h}): {frame}"
+            );
+            if frame.contains("LOGS") {
+                split_seen = true;
+                let q = frame.find("SELECT").expect("query drawn");
+                let l = frame.find("LOGS").expect("rule drawn");
+                assert!(q < l, "the query stays above the log (h={h}): {frame}");
+            } else {
+                unsplit_seen = true;
+            }
+        }
+        assert!(split_seen, "some height splits");
+        assert!(unsplit_seen, "and some height is too short to");
+    }
+
+    /// Draw one tab into a `w`x`h` frame and return it as text.
+    fn draw_with(
+        tab: Tab,
+        config: &serde_json::Value,
+        activity: &[super::super::activity::Line],
+        w: u16,
+        h: u16,
+    ) -> String {
+        let theme = Theme::dark();
+        let picker = Picker::default();
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            let v = View {
+                title: "bots",
+                config,
+                picker: &picker,
+                actions: &[],
+                query: None,
+                scroll: 0,
+                selection: None,
+                side: Some(Side::Rail),
+                activity,
+                follow_selection: false,
+                prompt: None,
+            };
+            render(f, &theme, tab, &v, f.area());
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }

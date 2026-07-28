@@ -948,6 +948,10 @@ pub struct App {
     config_tab: super::config_modal::Tab,
     /// Which pane of the FOCUSED editor the arrows drive — the rail or the body.
     config_side: super::config_modal::Side,
+    /// What each data source has been DOING — the SOURCE tab's log pane reads
+    /// this. See [`super::activity`]: the supervisor's `State` is one value
+    /// that overwrites, so without this the transitions are not kept anywhere.
+    activity: super::activity::Log,
     /// The parked state of every editor that is open but NOT focused, keyed by
     /// leaf id. Dropped when a leaf stops editing, so it cannot outlive the
     /// tree.
@@ -1529,6 +1533,7 @@ impl App {
             form: None,
             config_tab: super::config_modal::Tab::default(),
             config_side: super::config_modal::Side::default(),
+            activity: super::activity::Log::default(),
             editors: std::collections::HashMap::new(),
             editor_focus: None,
             config_host: super::config_modal::Host::Inline,
@@ -5943,8 +5948,44 @@ impl App {
         // still borrowed.
         let mut reports: Vec<(String, Option<String>)> = Vec::new();
         let mut live: Vec<String> = Vec::new();
+        // The wall clock, taken ONCE for this sweep rather than per source, so
+        // everything recorded on one tick carries one time. Formatted here at
+        // the edge — `activity::Log` never calls `now()`, which is what lets a
+        // test hand it a literal and assert a frame.
+        let at = chrono::Local::now().format("%H:%M:%S").to_string();
+        let mut record: Vec<(String, Severity, super::activity::Kind, String)> = Vec::new();
         for (name, svc) in self.supervisor.services() {
             live.push(name.to_string());
+            // What this source has been DOING, for the SOURCE tab's log pane.
+            // `State` is one value that OVERWRITES — retry 3 replaces retry 2,
+            // and a recovery erases the failure entirely — so the transitions
+            // are kept here or they are not kept anywhere.
+            use super::source::State;
+            let (sev, kind, text) = match svc.state() {
+                State::Starting => (Severity::Info, super::activity::Kind::State, "starting".into()),
+                State::Running => (
+                    Severity::Ok,
+                    super::activity::Kind::Rows,
+                    format!("{} rows", svc.received()),
+                ),
+                State::Lagging { dropped } => (
+                    Severity::Warn,
+                    super::activity::Kind::State,
+                    format!("lagging — {dropped} rows dropped"),
+                ),
+                State::Retrying { error, attempt } => (
+                    Severity::Warn,
+                    super::activity::Kind::Error,
+                    format!("retry {attempt}: {error}"),
+                ),
+                State::Failed { error } => (
+                    Severity::Error,
+                    super::activity::Kind::Error,
+                    error.clone(),
+                ),
+                State::Stopped => (Severity::Info, super::activity::Kind::State, "stopped".into()),
+            };
+            record.push((name.to_string(), sev, kind, text));
             // A service announces itself from spawn until it is either working
             // or beaten. Starting a source is the one moment the console has
             // nothing to show for it — no rows yet, no error yet — and an empty
@@ -5987,6 +6028,13 @@ impl App {
                 done: true,
             });
         }
+        // Recorded after the `services()` borrow ends. `record` folds a repeat
+        // into the line above rather than pushing one per tick, so calling this
+        // every sweep costs a comparison and not a line.
+        for (name, sev, kind, text) in record {
+            self.activity.record(&name, &at, sev, kind, text);
+        }
+        self.activity.retain(&live);
         for (who, label) in reports {
             let done = label.is_none();
             self.dispatch_request(super::widget::Request::Progress {
@@ -6415,10 +6463,19 @@ impl App {
             // The MERGED action list, from the grid — which already knows its
             // own, the defaults, and which of them this pane has switched off.
             let actions = w.grid().map(super::grid::Grid::all_actions).unwrap_or_default();
+            // THIS pane's source, not the focused one's: several editors can be
+            // on screen and each shows its own log. Same two keys
+            // `focused_source` reads, so the log follows the dropdown above it.
+            let source = merged
+                .get("source")
+                .or_else(|| merged.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
             let view = super::config_modal::View {
                 title: &title,
                 config: &merged,
                 actions: &actions,
+                activity: self.activity.lines(source),
                 picker: if focused {
                     &self.config_picker
                 } else {

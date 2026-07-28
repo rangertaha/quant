@@ -39,8 +39,14 @@ Two binaries:
   what data it needs, renders semantic rows, and answers keys; it never draws.
 - **`grid.rs`** — the table engine seven widgets share (cursor, filters,
   highlights, alerts, column order, windowing).
-- **`config_modal.rs`** — the per-widget editor (DETAIL / SOURCE / FILTERS /
-  ALERTS / HELP).
+- **`config_modal.rs`** — the per-widget editor (SOURCE / FILTERS / ALERTS /
+  ACTIONS / KEYMAP). SOURCE is two stacked sections: the query, and the log of
+  what that query did.
+- **`activity.rs`** — a small per-source ring of timestamped lines. The
+  supervisor's `State` is ONE value that overwrites (retry 3 replaces retry 2, a
+  recovery erases the failure), so without this the transitions are kept
+  nowhere. Timestamps are formatted by the caller, as `chrome::Status` takes its
+  clock, so nothing here calls `now()` and tests hand it literals.
 - **`chrome.rs`** — status bar, `:` line, completion popup, which-key drawer.
 
 ## 2. The rules that hold it together
@@ -85,10 +91,10 @@ collapsed to one function, and the comment on it says what went wrong before:
 
 | One thing | Used by |
 |---|---|
-| `render::leaf_label` | the pane border, `:rename`, the DETAIL tab |
+| `render::leaf_label` | the pane border and `:rename` |
 | `render::danger` | the border tint and the declared-mode rule |
 | `config_modal::render_scrolled` | every tab body |
-| `config_modal::Picker` | the source dropdown and the mode dropdown |
+| `config_modal::Picker` | every list the editor drops down |
 | `WidgetMeta::grid()` | all seven grid-backed widgets |
 | `command::ALL` | `:` dispatch, `:commands`, and key bindings |
 | `Widget`'s grid defaults | every grid-backed widget's keys/mouse/config/mode |
@@ -104,14 +110,16 @@ the widget that tells the operator to "open the config and pick one" could not b
 configured at all. `notices` is the one deliberate opt-out (its rows are the
 alerts, so evaluating rules there is a feedback loop), and it says so.
 
-**Money-path signals only ever get louder.** A widget's DETAIL tab can declare
-`TRAIN`/`TEST`/`PAPER`/`LIVE`, and that declaration can *raise* the border's
-alarm but never lower it (`render::danger`). A config file must not be able to
-paint over what the broker state actually says.
+**Money-path signals only ever get louder.** A widget's stored config can declare
+`TRAIN`/`TEST`/`PAPER`/`LIVE` via its `mode` key, and that declaration can
+*raise* the border's alarm but never lower it (`render::danger`). The editor for
+it is gone — `data_mode`, which a widget derives from its own data, was always
+the authoritative half — but the signal a layout file carries still reads. A
+config file must not be able to paint over what the broker state actually says.
 
 **Input ownership is a VALUE, not an ordering.** `Owner::ALL` is the precedence
 list — `Help`, `Rename`, `Palette`, `CommandLine`, `Form`, `Relations`, `Picker`,
-`ActionMenu`, `Dropdown`, `DetailField`, `WidgetRaw` — `overlay_active` is the
+`ActionMenu`, `Dropdown`, `TextField`, `WidgetRaw` — `overlay_active` is the
 per-owner predicate, and `App::input_owner()` is the first active entry (or
 `Owner::None`). `handle_key` dispatches on it. **Every shortcut lives under
 `Owner::None`**, so it is structurally unable to fire while anything is typing.
@@ -124,7 +132,7 @@ the two disagreed in three places. An owner active but not drawn is a frozen
 console, and an owner drawn under something else is a keystroke going somewhere
 the operator cannot see; both have shipped. `Owner::layer` maps owners to what
 draws them, which is not one-to-one: the config editor draws its own dropdown and
-its DETAIL field, and a rename and a raw-capturing widget draw in place rather
+its query box, and a rename and a raw-capturing widget draw in place rather
 than as overlays.
 
 This used to be a chain of twenty `if … { return }` blocks whose correctness was
@@ -148,8 +156,8 @@ across every owner, rather than one bug at a time.
 **The pointer asks the same question.** `modal_open()` — which gates clicks and
 the wheel — is *derived* from `input_owner()` rather than listing the owners
 again. It used to be its own list of `is_some()` checks, and the two drifted the
-moment a buffer was added: the rename and DETAIL fields owned every key but no
-clicks, so a click moved focus out from under a half-typed description and the
+moment a buffer was added: the rename and query fields owned every key but no
+clicks, so a click moved focus out from under a half-typed query and the
 text committed to whichever widget was clicked. One question, three devices.
 
 ## 3. Configuration
@@ -202,7 +210,7 @@ Written down because they are real, not because they are urgent.
 ### 5a. `tiling.rs` is ~6,700 lines and holds every piece of UI state
 
 The App struct carries the tree, the store, and around thirty transient fields
-(`cmdline`, `find`, `form`, `picker`, `confirm`, `rename`, `detail_edit`,
+(`cmdline`, `find`, `form`, `picker`, `confirm`, `rename`, `query_edit`,
 `config_scroll`, …).
 
 **Half fixed.** Which of them *answers a key* is now decided in one place
@@ -217,8 +225,8 @@ job: ~30 fields move and the borrow checker objects to match arms holding
 
 ### 5b. ~~Editor state is global, but several editors can be open~~ — fixed
 
-All five parts — tab, scroll, dropdown, DETAIL cursor, DETAIL buffer — are now
-one `EditorState` per leaf. The FOCUSED editor's copy lives in the App's own
+All of it — tab, which PANE has the keyboard, scroll, dropdown, query buffer —
+is now one `EditorState` per leaf. The FOCUSED editor's copy lives in the App's own
 fields (it is the one taking keys, and a map lookup on every keystroke would be
 noise); every other editor's is parked in `editors: HashMap<u64, EditorState>`
 and swapped on focus by `sync_editor_focus`.
