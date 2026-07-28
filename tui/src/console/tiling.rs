@@ -6028,6 +6028,23 @@ impl App {
                 done: true,
             });
         }
+        // Whatever the DRIVERS said this tick — per-statement timings, a
+        // database's own error text — drained here because they are events and
+        // not state: read once, recorded once.
+        let said: Vec<(String, Severity, String)> = self
+            .supervisor
+            .services_mut()
+            .flat_map(|(name, svc)| {
+                let name = name.to_string();
+                svc.take_said()
+                    .into_iter()
+                    .map(move |(sev, text)| (name.clone(), sev, text))
+            })
+            .collect();
+        for (name, sev, text) in said {
+            self.activity
+                .record(&name, &at, sev, super::activity::Kind::Said, text);
+        }
         // Recorded after the `services()` borrow ends. `record` folds a repeat
         // into the line above rather than pushing one per tick, so calling this
         // every sweep costs a comparison and not a line.
@@ -8755,6 +8772,7 @@ mod tests {
             query: String::new(),
             token: String::new(),
             refresh: String::new(),
+            ..Default::default()
         };
         app.sources = vec![src("alpha", "http"), src("beta", "sse")];
         let _ = frame(&mut app, 110, 26);

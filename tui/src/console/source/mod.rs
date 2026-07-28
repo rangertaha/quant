@@ -45,6 +45,7 @@ use tokio::sync::{mpsc, watch};
 use super::grid::{Column, GridRow};
 
 pub mod http;
+pub mod surreal;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod sse;
@@ -197,6 +198,21 @@ pub(crate) enum Note {
     Failed { error: String },
     /// `run` returned `Ok` — the source is done and will not be restarted.
     Ended,
+    /// **Something the driver wants ON THE RECORD, without changing its state.**
+    ///
+    /// Every other note is a transition, and the supervisor folds it into the
+    /// one `State` a service has. That is the right model for "what is this
+    /// source doing now" and the wrong one for "what did it just say": a
+    /// database that answers three statements, two of them fine and one an
+    /// error, is one `State` and three things worth reading.
+    ///
+    /// These go to [`crate::console::activity`] — the SOURCE tab's log — and
+    /// nowhere near `State`, so a driver cannot talk its way into looking
+    /// healthy or broken. Saying is not being.
+    Said {
+        severity: crate::console::theme::Severity,
+        text: String,
+    },
 }
 
 /// The end of the bounded channel a driver writes rows to.
@@ -437,6 +453,17 @@ pub struct Config {
     pub token: String,
     /// How often a polling driver re-runs. Streaming drivers ignore it.
     pub every: Duration,
+    /// The SurrealDB namespace. Not a secret; plain config.
+    pub namespace: String,
+    /// The SurrealDB database. Not a secret; plain config.
+    pub database: String,
+    /// A username, for drivers that authenticate with a pair rather than a
+    /// token. A username is not a secret — [`Config::pass`] is, and goes
+    /// through [`Config::resolve`] like [`Config::token`].
+    pub user: String,
+    /// A password. Should NAME an environment variable (`"$SURREAL_PASS"`)
+    /// exactly as [`Config::token`] should; see [`Config::resolve`].
+    pub pass: String,
 }
 
 impl Config {
@@ -483,6 +510,7 @@ impl Config {
 pub fn build(cfg: &Config) -> Option<Box<dyn DataSource>> {
     match cfg.kind.as_str() {
         "http" => Some(Box::new(http::HttpSource::new(cfg))),
+        "surrealdb" => Some(Box::new(surreal::SurrealSource::new(cfg))),
         "sse" => Some(Box::new(sse::SseSource::new(cfg))),
         #[cfg(feature = "sqlite")]
         "sqlite" => Some(Box::new(sqlite::SqliteSource::new(cfg))),
@@ -498,6 +526,7 @@ pub fn build(cfg: &Config) -> Option<Box<dyn DataSource>> {
 pub fn kinds() -> &'static [&'static str] {
     &[
         "http",
+        "surrealdb",
         "sse",
         #[cfg(feature = "sqlite")]
         "sqlite",

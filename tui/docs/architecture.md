@@ -40,8 +40,14 @@ Two binaries:
 - **`grid.rs`** — the table engine seven widgets share (cursor, filters,
   highlights, alerts, column order, windowing).
 - **`config_modal.rs`** — the per-widget editor (SOURCE / FILTERS / ALERTS /
-  ACTIONS / KEYMAP). SOURCE is two stacked sections: the query, and the log of
-  what that query did.
+  ACTIONS / KEYMAP). SOURCE is two stacked sections: the query, and the RESPONSE
+  the source sent back — a status line over the payload itself. Pick a source,
+  write a query, read the answer.
+- **`source/surreal.rs`** — the `surrealdb` driver. Posts SurrealQL to the
+  server's HTTP `/sql` endpoint; a CLIENT, not an embedded engine, because an
+  embedded handle cannot be pointed at the database a running server already has
+  open and the `surrealdb` crate would undo this crate's whole dependency
+  argument. Sends the response back verbatim for the SOURCE tab to draw.
 - **`activity.rs`** — a small per-source ring of timestamped lines. The
   supervisor's `State` is ONE value that overwrites (retry 3 replaces retry 2, a
   recovery erases the failure), so without this the transitions are kept

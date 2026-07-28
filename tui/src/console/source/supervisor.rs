@@ -36,6 +36,11 @@ use crate::console::grid::{Column, GridRow};
 pub const MAX_ATTEMPTS: u32 = 8;
 
 /// First retry delay; doubles per attempt up to [`BACKOFF_CAP`].
+/// How many driver messages are queued for the activity log before the oldest
+/// are dropped. A driver saying something every poll must not grow without
+/// bound while the UI is slow to drain.
+const SAID_CAP: usize = 64;
+
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
 /// The ceiling. A source that fails at 3am must not hammer a venue until
 /// morning.
@@ -65,6 +70,9 @@ pub struct Service {
     dropped_seen: u64,
     last_row_at: Option<Instant>,
     started_at: Instant,
+    /// What the driver has SAID since the UI last drained it — see
+    /// [`Note::Said`]. Bounded at [`SAID_CAP`].
+    said: std::collections::VecDeque<(crate::console::theme::Severity, String)>,
     rx: mpsc::Receiver<Event>,
     /// Dropping this sets the watch channel's sender away, which
     /// [`Cancel::cancelled`] treats as a stop — so a service is cancelled by
@@ -77,6 +85,15 @@ impl Service {
     pub fn config(&self) -> &Config {
         &self.cfg
     }
+    /// Take what the driver has SAID since the last call — see `Note::Said`.
+    ///
+    /// Draining rather than borrowing, because these are events and not state:
+    /// read once, recorded once. Left readable, the UI would append the same
+    /// line to the log on every tick.
+    pub fn take_said(&mut self) -> Vec<(crate::console::theme::Severity, String)> {
+        self.said.drain(..).collect()
+    }
+
     pub fn state(&self) -> &State {
         &self.state
     }
@@ -141,6 +158,11 @@ impl Supervisor {
     /// Every service, in configured-name order.
     pub fn services(&self) -> impl Iterator<Item = (&str, &Service)> {
         self.services.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// The services, mutably — for [`Service::take_said`], which drains.
+    pub fn services_mut(&mut self) -> impl Iterator<Item = (&str, &mut Service)> {
+        self.services.iter_mut().map(|(k, v)| (k.as_str(), v))
     }
 
     pub fn get(&self, name: &str) -> Option<&Service> {
@@ -245,6 +267,7 @@ impl Supervisor {
             dropped: Arc::clone(&dropped),
             dropped_seen: 0,
             last_row_at: None,
+            said: std::collections::VecDeque::new(),
             started_at: Instant::now(),
             rx,
             cancel: cancel_tx,
@@ -398,12 +421,24 @@ fn apply(svc: &mut Service, ev: Event) {
                 svc.state = State::Running;
             }
         }
+        Event::Note(Note::Said { severity, text }) => {
+            // NOT a state change — see `Note::Said`. Queued for the activity
+            // log and bounded, because a driver saying something per poll would
+            // otherwise grow without limit whenever the UI is slow to drain.
+            svc.said.push_back((severity, text));
+            while svc.said.len() > SAID_CAP {
+                svc.said.pop_front();
+            }
+        }
         Event::Note(note) => {
             svc.state = match note {
                 Note::Starting => State::Starting,
                 Note::Retrying { error, attempt } => State::Retrying { error, attempt },
                 Note::Failed { error } => State::Failed { error },
                 Note::Ended => State::Stopped,
+                // Handled above; matched here so adding a variant is a compile
+                // error rather than a silent state reset.
+                Note::Said { .. } => return,
             };
         }
     }
@@ -499,7 +534,7 @@ impl Sink {
     /// for a full sink — losing "failed" leaves a dead source reading as
     /// healthy, which is the exact failure this module exists to prevent. So it
     /// falls back to a blocking send once the try fails.
-    fn offer_note(&self, note: Note) {
+    pub(crate) fn offer_note(&self, note: Note) {
         if self.try_note(note.clone()) {
             return;
         }
@@ -613,6 +648,7 @@ mod tests {
         sup.services.insert(
             name.to_string(),
             Service {
+                said: std::collections::VecDeque::new(),
                 cfg: cfg.clone(),
                 state: State::Starting,
                 table: crate::console::table::Table::new(info.columns, Vec::new()),

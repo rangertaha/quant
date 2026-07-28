@@ -1052,7 +1052,9 @@ fn render_source(
     // A titled rule, so the two sections read as two and the first log line is
     // not mistaken for the last line of the query.
     let rule_y = area.y + query_h;
-    let title = " LOGS ";
+    // RESPONSE, not LOGS: what this pane holds is what the source said back —
+    // a database's own answer, a row count, an error in its own words.
+    let title = " RESPONSE ";
     let dashes = (area.width as usize).saturating_sub(super::text::cols(title) + 1);
     f.render_widget(
         Paragraph::new(Line::from(vec![
@@ -1085,12 +1087,18 @@ const SPLIT_MIN: u16 = 7;
 /// the query is usually one statement and the log is where the reading happens.
 const LOG_SHARE: u16 = 60;
 
-/// The log pane: the newest lines, oldest first, each `time · severity · what`.
+/// The RESPONSE pane: what the source last said, newest at the bottom.
 ///
-/// Shows the TAIL and never scrolls. A log pane that had to be scrolled to
-/// reach what just happened would be answering the wrong question — the
-/// operator is here because something is wrong NOW. The full history is
-/// bounded at [`super::activity::KEEP`] anyway.
+/// Shows the TAIL and never scrolls. A pane that had to be scrolled to reach
+/// what just happened would be answering the wrong question — the operator is
+/// here because they just ran something. The history is bounded at
+/// [`super::activity::KEEP`] anyway.
+///
+/// **Entries may be many lines.** A `surrealdb` source sends its whole response
+/// back pretty-printed, because a query console whose job is "see what the
+/// database said" must not paraphrase it. So an entry is wrapped across as many
+/// rows as it needs and only the FIRST carries the timestamp — repeating the
+/// time down the left of a JSON body would read as forty separate events.
 fn render_log(f: &mut Frame, theme: &Theme, area: Rect, lines: &[super::activity::Line]) {
     if area.height == 0 {
         return;
@@ -1105,25 +1113,63 @@ fn render_log(f: &mut Frame, theme: &Theme, area: Rect, lines: &[super::activity
         );
         return;
     }
-    // The TAIL: the newest lines that fit.
-    let start = lines.len().saturating_sub(area.height as usize);
-    for (i, line) in lines[start..].iter().enumerate() {
-        let y = area.y + i as u16;
-        let text = super::text::truncate(
-            &line.text(),
-            (area.width as usize).saturating_sub(TIME_W + 2),
-        );
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(format!(" {} ", line.at), theme.muted()),
-                // The severity is the message's own colour rather than a
-                // separate column — a log line that has to be read twice, once
-                // for the word and once for the text, is a column wasted on a
-                // terminal that has colour.
-                Span::styled(text, theme.status(line.severity).bg(theme.panel)),
-            ])),
-            Rect::new(area.x, y, area.width, 1),
-        );
+    let text_w = (area.width as usize).saturating_sub(TIME_W + 2);
+    let height = area.height as usize;
+    // **Newest entry first, each read from its TOP.**
+    //
+    // Flattening everything and taking the last N rows looked right and was
+    // wrong: a response longer than the pane had its own head cut off, so what
+    // showed was the MIDDLE of a JSON body — no timestamp, no status, just
+    // whichever braces happened to land. The operator ran something and wants
+    // to read the answer from the beginning.
+    //
+    // So entries are taken newest-first until the pane is full, then drawn in
+    // order. The newest is always shown from its first row even when it alone
+    // overflows.
+    let mut chosen: Vec<&super::activity::Line> = Vec::new();
+    let mut used = 0usize;
+    for line in lines.iter().rev() {
+        let rows = line.text().split('\n').count();
+        if !chosen.is_empty() && used + rows > height {
+            break;
+        }
+        used += rows;
+        chosen.push(line);
+        if used >= height {
+            break;
+        }
+    }
+    chosen.reverse();
+
+    let mut y = area.y;
+    let end = area.y + area.height;
+    for line in chosen {
+        let tone = theme.status(line.severity).bg(theme.panel);
+        for (i, part) in line.text().split('\n').enumerate() {
+            if y >= end {
+                return;
+            }
+            let stamp = if i == 0 {
+                format!(" {} ", line.at)
+            } else {
+                // Aligned under the first row's text, not restamped: repeating
+                // the time down the left of a JSON body reads as forty separate
+                // events.
+                " ".repeat(TIME_W + 2)
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(stamp, theme.muted()),
+                    // The severity is the message's own colour rather than a
+                    // separate column — a line that has to be read twice, once
+                    // for the word and once for the text, is a column wasted on
+                    // a terminal that has colour.
+                    Span::styled(super::text::truncate(part, text_w), tone),
+                ])),
+                Rect::new(area.x, y, area.width, 1),
+            );
+            y += 1;
+        }
     }
 }
 
@@ -2754,7 +2800,10 @@ mod tests {
             frame.contains("SELECT * FROM orders"),
             "the query is still there: {frame}"
         );
-        assert!(frame.contains("LOGS"), "the log section is titled: {frame}");
+        assert!(
+            frame.contains("RESPONSE"),
+            "the response section is titled: {frame}"
+        );
         assert!(
             frame.contains("no such table: orders  \u{d7}4"),
             "a repeated error shows its count: {frame}"
@@ -2765,7 +2814,7 @@ mod tests {
         );
         // The query is ABOVE the log — the order is the whole layout.
         let q = frame.find("SELECT").expect("query drawn");
-        let l = frame.find("LOGS").expect("rule drawn");
+        let l = frame.find("RESPONSE").expect("rule drawn");
         let e = frame.find("no such table").expect("log drawn");
         assert!(q < l && l < e, "query, then the rule, then the log: {frame}");
     }
@@ -2838,10 +2887,10 @@ mod tests {
                 frame.contains("SELECT 1"),
                 "the query draws at every height that draws at all (h={h}): {frame}"
             );
-            if frame.contains("LOGS") {
+            if frame.contains("RESPONSE") {
                 split_seen = true;
                 let q = frame.find("SELECT").expect("query drawn");
-                let l = frame.find("LOGS").expect("rule drawn");
+                let l = frame.find("RESPONSE").expect("rule drawn");
                 assert!(q < l, "the query stays above the log (h={h}): {frame}");
             } else {
                 unsplit_seen = true;
@@ -2889,5 +2938,80 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+
+
+    /// The workflow: pick a source, write a query, read the answer. A response
+    /// longer than the pane is read from its TOP — status first — because the
+    /// operator just ran something and wants the verdict, not whichever braces
+    /// the bottom of a JSON body happened to land on.
+    #[test]
+    fn a_long_response_is_read_from_its_top_so_the_status_is_never_cut_off() {
+        use super::super::activity::{Kind, Line as ALine};
+        use super::super::theme::Severity;
+        let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT * FROM trade"});
+        let body: String = (0..80).map(|i| format!("  body line {i}\n")).collect();
+        let act = vec![ALine {
+            at: "14:03:11".into(),
+            severity: Severity::Ok,
+            kind: Kind::Said,
+            text: format!("OK \u{b7} 2 rows \u{b7} 1.2ms\n{body}"),
+            times: 1,
+        }];
+        let frame = draw_with(Tab::Source, &config, &act, 76, 24);
+        assert!(
+            frame.contains("OK \u{b7} 2 rows \u{b7} 1.2ms"),
+            "the status survives a body far taller than the pane: {frame}"
+        );
+        assert!(frame.contains("body line 0"), "read from the top: {frame}");
+        assert!(
+            !frame.contains("body line 79"),
+            "and the end is what falls off, not the beginning: {frame}"
+        );
+    }
+
+    /// An error response reads as one: the database's own words, in the
+    /// severity's colour, with the raw envelope under it.
+    #[test]
+    fn a_failed_query_shows_the_databases_own_message() {
+        use super::super::activity::{Kind, Line as ALine};
+        use super::super::theme::Severity;
+        let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT * FROMM trade"});
+        let act = vec![ALine {
+            at: "14:04:02".into(),
+            severity: Severity::Error,
+            kind: Kind::Said,
+            text: "ERR \u{b7} 1 of 1 failed \u{b7} Parse error\n[\n  {\n    \"status\": \"ERR\"\n  }\n]".into(),
+            times: 1,
+        }];
+        let frame = draw_with(Tab::Source, &config, &act, 76, 24);
+        assert!(frame.contains("ERR"), "{frame}");
+        assert!(frame.contains("Parse error"), "in its own words: {frame}");
+        assert!(
+            frame.contains("\"status\": \"ERR\""),
+            "with the raw envelope under it: {frame}"
+        );
+    }
+
+    /// A multi-line entry is stamped ONCE. Repeating the time down the left of
+    /// a JSON body would read as forty separate events.
+    #[test]
+    fn a_multi_line_response_carries_one_timestamp() {
+        use super::super::activity::{Kind, Line as ALine};
+        use super::super::theme::Severity;
+        let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT 1"});
+        let act = vec![ALine {
+            at: "14:03:11".into(),
+            severity: Severity::Ok,
+            kind: Kind::Said,
+            text: "OK\nline a\nline b\nline c".into(),
+            times: 1,
+        }];
+        let frame = draw_with(Tab::Source, &config, &act, 76, 24);
+        assert_eq!(frame.matches("14:03:11").count(), 1, "stamped once: {frame}");
+        for l in ["line a", "line b", "line c"] {
+            assert!(frame.contains(l), "{l} drawn: {frame}");
+        }
     }
 }

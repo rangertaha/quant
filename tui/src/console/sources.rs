@@ -28,7 +28,7 @@ use super::config_modal::{interval_of, interval_secs};
 use super::source;
 
 /// One configured data source.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     /// What the dropdown shows and what a widget's `source` names.
@@ -55,6 +55,22 @@ pub struct Source {
     /// widget's ⟳ field uses. Absent means the default interval.
     #[serde(default)]
     pub refresh: String,
+    /// The namespace, for `surrealdb`. Not a secret.
+    #[serde(default)]
+    pub namespace: String,
+    /// The database, for `surrealdb`. Not a secret.
+    #[serde(default)]
+    pub database: String,
+    /// A username, for drivers that authenticate with a pair. A username is not
+    /// a secret; the password beside it is, and must NAME an environment
+    /// variable exactly as `token` must.
+    #[serde(default)]
+    pub user: String,
+    /// A password. Should NAME an environment variable (`"$SURREAL_PASS"`) —
+    /// never hold one. An unresolved name fails visibly instead of
+    /// authenticating as nobody.
+    #[serde(default)]
+    pub pass: String,
 }
 
 impl Source {
@@ -86,6 +102,10 @@ impl Source {
         let spelled = interval_of(Some(refresh));
         let secs = interval_secs(spelled).unwrap_or(1).max(1);
         source::Config {
+            namespace: self.namespace.clone(),
+            database: self.database.clone(),
+            user: self.user.clone(),
+            pass: self.pass.clone(),
             name: self.name.clone(),
             kind: self.kind.clone(),
             dsn: self.dsn.clone(),
@@ -138,6 +158,20 @@ pub fn builtin() -> Vec<Source> {
             query: String::new(),
             token: String::new(),
             refresh: DEFAULT_REFRESH.into(),
+            ..Source::default()
+        },
+        Source {
+            name: "SurrealDB".into(),
+            kind: "surrealdb".into(),
+            // Empty by design, like Engine's: a default that guessed a port
+            // would fail confusingly on a machine where nothing is listening.
+            // The namespace and database have no sensible default either — a
+            // wrong one reads as an empty database rather than as a misconfig.
+            dsn: String::new(),
+            query: String::new(),
+            token: String::new(),
+            refresh: DEFAULT_REFRESH.into(),
+            ..Source::default()
         },
         Source {
             name: "Engine".into(),
@@ -149,6 +183,7 @@ pub fn builtin() -> Vec<Source> {
             query: String::new(),
             token: String::new(),
             refresh: DEFAULT_REFRESH.into(),
+            ..Source::default()
         },
     ]
 }
@@ -170,12 +205,19 @@ pub fn default_file() -> String {
         "# Data sources a grid widget can read from. Each is a NAME and how to reach it;
 # what it returns is the query written on the widget's SOURCE tab.
 #
-# kind:    sqlite | http | sse
-# dsn:     a file path for sqlite, a URL for http/sse
+# kind:    sqlite | http | surrealdb | sse
+# dsn:     a file path for sqlite, a URL for http/sse/surrealdb
 # query:   the default query; a widget may override it
 # refresh: how often a polling driver re-runs — 1s 5s 30s 1m 5m 1h
 # token:   NAMES an environment variable (\"$QUANT_INFLUX_TOKEN\"). Never put a
 #          secret here: this file sits at whatever mode your umask gave it.
+#
+# surrealdb also takes:
+#   namespace / database   which ones to run against; both required
+#   user                   a username (not a secret)
+#   pass                   NAMES an environment variable (\"$SURREAL_PASS\")
+# It posts SurrealQL to the server\'s HTTP /sql endpoint, so dsn is
+# \"http://127.0.0.1:8000\" — a ws:// RPC URL is refused by name.
 ",
     );
     for src in builtin() {
@@ -183,6 +225,12 @@ pub fn default_file() -> String {
             "\n[[sources]]\nname = \"{}\"\nkind = \"{}\"\ndsn = \"\"\nquery = \"\"\nrefresh = \"{}\"\n",
             src.name, src.kind, src.refresh
         ));
+        // A kind with required extra keys spells them out, blank. An operator
+        // who has to read the header to find out that `namespace` exists is an
+        // operator who selects the source and gets a config error.
+        if src.kind == "surrealdb" {
+            s.push_str("namespace = \"\"\ndatabase = \"\"\nuser = \"\"\npass = \"\"\n");
+        }
     }
     s
 }
@@ -258,9 +306,9 @@ mod tests {
         // list is feature-dependent — asserting it unconditionally is what made
         // this test FAIL on `--no-default-features` instead of guarding it.
         #[cfg(feature = "sqlite")]
-        assert_eq!(names, ["SQLite", "Engine"]);
+        assert_eq!(names, ["SQLite", "SurrealDB", "Engine"]);
         #[cfg(not(feature = "sqlite"))]
-        assert_eq!(names, ["Engine"], "no driver, no offer");
+        assert_eq!(names, ["SurrealDB", "Engine"], "no driver, no offer");
         // Whatever is offered, the engine is always there and every entry is
         // runnable — the property that matters in either build.
         assert!(names.contains(&"Engine"));
@@ -309,6 +357,7 @@ mod tests {
             query: "SELECT 1".into(),
             token: String::new(),
             refresh: "30s".into(),
+            ..Source::default()
         };
         // No override: the file's own values.
         let base = src.config(None, None);
@@ -347,6 +396,7 @@ mod tests {
             query: String::new(),
             token: String::new(),
             refresh: "banana".into(),
+            ..Source::default()
         };
         assert!(src.config(None, None).every >= Duration::from_secs(1));
         let zero = Source {

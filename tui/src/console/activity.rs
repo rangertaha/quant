@@ -43,6 +43,10 @@ pub enum Kind {
     State,
     /// A failure, with the driver's own message.
     Error,
+    /// Something the DRIVER said — a per-statement timing, a database's own
+    /// diagnostic. Never folds on kind alone: two statements that took
+    /// different times are two facts, not one changing.
+    Said,
 }
 
 /// One line: when, how bad, what about, and what it said.
