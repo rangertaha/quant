@@ -955,12 +955,13 @@ pub struct App {
     /// Where the RESPONSE pane was drawn, so the wheel over it scrolls IT and
     /// not the query box above.
     response_rect: Option<ratatui::layout::Rect>,
-    /// How many response lines had arrived when the pane last FOLLOWED.
+    /// The activity log's REVISION when the pane last followed.
     ///
     /// The pane jumps to the newest entry when one arrives and then leaves the
-    /// offset alone, so scrolling back through a long response is not undone by
-    /// the next poll. Comparing counts is what tells those apart.
-    response_seen: usize,
+    /// offset alone, so scrolling back is not undone by the next poll. This was
+    /// a line COUNT, which is pinned once the ring saturates — see
+    /// [`super::activity::Log::revision`].
+    response_seen: u64,
     /// What each data source has been DOING — the SOURCE tab's log pane reads
     /// this. See [`super::activity`]: the supervisor's `State` is one value
     /// that overwrites, so without this the transitions are not kept anywhere.
@@ -1301,19 +1302,47 @@ impl QueryEditor {
         self.state.lines.clone().into()
     }
 
-    /// Whether the editor is in vim's INSERT mode, which is what decides
-    /// whether `Esc` belongs to the editor (leave insert) or to the console
-    /// (close the box).
-    pub(crate) fn inserting(&self) -> bool {
-        self.state.mode == edtui::EditorMode::Insert
+    /// Whether the editor is in vim's NORMAL mode — the only mode in which
+    /// `Esc` is the CONSOLE's rather than the editor's.
+    ///
+    /// Asked this way round deliberately. The first version asked "is it
+    /// inserting", which handed Esc to the console in Visual and Search too —
+    /// and edtui binds Esc in both (Visual→Normal, Search→stop searching). So
+    /// starting a visual selection and pressing Esc to cancel it closed the
+    /// whole box and threw the uncommitted query away, because nothing commits
+    /// on close. Naming the ONE mode that yields is the shape that cannot rot
+    /// as edtui adds modes.
+    pub(crate) fn at_rest(&self) -> bool {
+        self.state.mode == edtui::EditorMode::Normal
     }
 
     pub(crate) fn key(&mut self, k: crossterm::event::KeyEvent) {
         self.events.on_key_event(k, &mut self.state);
     }
 
-    pub(crate) fn view(&mut self) -> edtui::EditorView<'_, '_> {
+    pub(crate) fn view(&mut self, theme: &super::theme::Theme) -> edtui::EditorView<'_, '_> {
+        // No status line: edtui's default theme puts one on the bottom row of
+        // whatever rect it is given, which here is the console's own query box
+        // — a second mode indicator, inside a pane, over our text. The console
+        // already says what is capturing keys, in the status bar, once.
+        //
+        // WRAPPED, because a query is prose-shaped: one long SELECT is
+        // ordinary, and a line running off the right edge is text the operator
+        // cannot read and, while typing, cannot see themselves write.
         edtui::EditorView::new(&mut self.state)
+            .theme(
+                edtui::EditorTheme::default()
+                    .hide_status_line()
+                    // OUR caret, not edtui's white-on-black default. There is
+                    // one answer in this console to "where does the next
+                    // character land" and it is `Theme::cursor` — a box that
+                    // used a different one would be the sixth caret spelling,
+                    // which is the class just retired.
+                    .cursor_style(theme.cursor())
+                    .base(ratatui::style::Style::default().fg(theme.text).bg(theme.bg))
+                    .selection_style(theme.selected()),
+            )
+            .wrap(true)
     }
 }
 
@@ -2646,6 +2675,15 @@ impl App {
         let orphaned = !self.config_modal_open()
             || self.config_tab() != super::config_modal::Tab::Source;
         if self.query_edit.is_some() && orphaned {
+            // COMMIT it, do not drop it. A click on the rail — the only way in,
+            // since the buffer owns every key — used to throw away everything
+            // typed: `set_config_tab(Filters)` orphans the box and this cleared
+            // it, while SAVE and RUN both commit first. Losing an operator's
+            // work to a stray click is the worst outcome available here, and
+            // committing costs nothing: the layout is not written until SAVE.
+            if let Some(sql) = self.query_edit.as_ref().map(QueryEditor::text) {
+                self.commit_query(&sql);
+            }
             self.query_edit = None;
         }
     }
@@ -2828,7 +2866,7 @@ impl App {
                     // vim's own rule, and taking it would leave INSERT mode
                     // unleavable. Once the editor is in NORMAL, Esc is the
                     // console's and closes the box.
-                    if k.code == crossterm::event::KeyCode::Esc && !ed.inserting() {
+                    if k.code == crossterm::event::KeyCode::Esc && ed.at_rest() {
                         self.query_edit = None;
                         self.dirty = true;
                         return;
@@ -5615,7 +5653,7 @@ impl App {
                     .saturating_add_signed(if up { -STEP } else { STEP });
                 // A deliberate scroll is not undone by the next poll: from here
                 // the pane stays where it was put until something NEW arrives.
-                self.response_seen = self.activity.lines(&self.focused_source()).len();
+                self.response_seen = self.activity.revision();
                 self.dirty = true;
                 return;
             }
@@ -6717,6 +6755,13 @@ impl App {
                 self.config_tab_hits.clear();
                 self.config_btn_hits.clear();
                 self.config_rect = None;
+                // The editor's INNER rects go with it. `response_rect` was
+                // written when an editor drew and never cleared, so after the
+                // editor closed the wheel over that part of the pane still
+                // scrolled the response of a box that was no longer there —
+                // dead for the rest of the session, and for a FLOATED editor
+                // the dead rectangle sat over unrelated panes.
+                self.response_rect = None;
                 // Forget the tab of anything that has stopped editing (or been closed),
                 // so a leaf id reused by a later pane cannot inherit it.
                 //
@@ -6810,8 +6855,7 @@ impl App {
                 // Jump to the newest entry when one has ARRIVED, and leave the
                 // offset alone otherwise — so reading back through a long
                 // response is not undone by the next poll.
-                follow_response: focused
-                    && self.activity.lines(source).len() != self.response_seen,
+                follow_response: focused && self.activity.revision() != self.response_seen,
                 picker: if focused {
                     &self.config_picker
                 } else {
@@ -6882,11 +6926,11 @@ impl App {
                 // which is the entire reason for using it: the box was an
                 // append-only String with no cursor at all before.
                 if let (Some(rect), Some(ed)) = (hits.query_rect, self.query_edit.as_mut()) {
-                    f.render_widget(ed.view(), rect);
+                    f.render_widget(ed.view(&self.theme), rect);
                 }
                 // Followed (or not) for this content; the next change is what
                 // moves it again.
-                self.response_seen = self.activity.lines(&self.focused_source()).len();
+                self.response_seen = self.activity.revision();
                 // And remember the selection this frame was drawn for, so the
                 // next one can tell "the cursor moved" from "the operator
                 // scrolled".
@@ -7808,11 +7852,14 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // so a problem written only there was invisible, which is the silence
         // this diagnostic was added to end. And a COUNT, because two mistyped
         // values reported only the last.
+        // ONE call, both lists. `set_health` replaces by key, so two calls
+        // under `config:sources` meant the second silently erased the first —
+        // a mistyped `refresh` and a shadowed placeholder cannot both be
+        // reported, and the parse diagnostics lost. That is exactly the silence
+        // the board exists to end.
+        let mut source_problems = source_problems;
+        source_problems.extend(shadow_problems);
         report_config_problems(&mut app, "config:sources", source_problems);
-        // A placeholder entry that was overridden — on the BOARD, because an
-        // operator whose file is quietly not being used has no other way to
-        // find out.
-        report_config_problems(&mut app, "config:sources", shadow_problems);
         // The row actions every grid offers.
         let (actions, action_problems) = super::action::load(&dir);
         app.default_actions = actions;
@@ -16159,7 +16206,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('e'), false));
         let ed = app.query_edit.as_ref().expect("the box is open");
         assert!(
-            ed.inserting(),
+            !ed.at_rest(),
             "and it opens READY TO TYPE — `e` then `i` to enter one character \
              is the complaint this editor was brought in to fix"
         );
@@ -16177,7 +16224,7 @@ mod tests {
         // Esc reaches vim NORMAL rather than closing — the motions are there.
         app.handle_key(key(KeyCode::Esc, false));
         let ed = app.query_edit.as_ref().expect("still open");
-        assert!(!ed.inserting(), "Esc left INSERT for NORMAL");
+        assert!(ed.at_rest(), "Esc left INSERT for NORMAL");
 
         // `dd` deletes the line under the cursor. A motion the old buffer had
         // no way to express at all.
@@ -16199,7 +16246,7 @@ mod tests {
         let parked = ed.clone();
         assert_eq!(parked.text(), "SELECT 1\nFROM t");
         assert!(
-            parked.inserting(),
+            !parked.at_rest(),
             "and comes back READY TO TYPE — you parked it mid-edit"
         );
     }
@@ -16359,5 +16406,190 @@ mod tests {
                  border glyphs is still standing"
             );
         }
+    }
+
+
+    /// The query box's caret is SEEN — and it is the CONSOLE's caret.
+    ///
+    /// Lives here rather than in `config_modal` because the live editor is
+    /// drawn by the app: the config renderer paints the well and steps aside,
+    /// and `edtui` paints the text and the cursor over it. Asserting in the
+    /// config module tested a path that no longer draws one.
+    ///
+    /// The style is ours, not edtui's white-on-black default. There is one
+    /// answer in this console to "where does my next character land", and a box
+    /// with its own would be the sixth caret spelling.
+    #[test]
+    fn the_query_box_caret_is_the_consoles_own_and_is_visible() {
+        let mut app = sample_app();
+        let _ = frame(&mut app, 80, 24);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        for c in "SELECT 1".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        app.sync_store();
+        app.update_selection();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+
+        let want = app.theme.cursor();
+        let carets: Vec<(u16, u16)> = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| buf[(x, y)].style().bg == want.bg)
+            .collect();
+        assert!(
+            !carets.is_empty(),
+            "a caret in the console's own colour is on screen"
+        );
+        // And nothing is painted as a filled glyph in the page ground — the
+        // shape that made a caret invisible once already.
+        let invisible = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .any(|(x, y)| {
+                buf[(x, y)].symbol() == "\u{2588}" && buf[(x, y)].style().fg == Some(app.theme.bg)
+            });
+        assert!(!invisible, "no block glyph painted in the page ground");
+    }
+
+    /// **Esc in a visual selection cancels the selection, not the query.**
+    ///
+    /// edtui binds Esc in three modes. Asking "is it inserting" handed Esc to
+    /// the console in Visual and Search too, so starting a selection and
+    /// pressing Esc to cancel it closed the box — and nothing commits on close,
+    /// so the whole query went with it.
+    #[test]
+    fn esc_out_of_a_visual_selection_does_not_close_the_query_box() {
+        let mut app = sample_app();
+        let _ = frame(&mut app, 90, 24);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        for c in "SELECT * FROM trade".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        app.handle_key(key(KeyCode::Esc, false)); // INSERT -> NORMAL
+        assert!(app.query_edit.as_ref().is_some_and(QueryEditor::at_rest));
+
+        app.handle_key(key(KeyCode::Char('v'), false)); // -> VISUAL
+        assert!(
+            app.query_edit.as_ref().is_some_and(|e| !e.at_rest()),
+            "the editor is in a non-normal mode"
+        );
+        app.handle_key(key(KeyCode::Esc, false)); // cancel the selection
+        let ed = app
+            .query_edit
+            .as_ref()
+            .expect("the box is still open — Esc cancelled the SELECTION");
+        assert_eq!(ed.text(), "SELECT * FROM trade", "and the query survived");
+    }
+
+    /// **A click that orphans the query box COMMITS it.**
+    ///
+    /// Clicking the rail is the only way to orphan it — the buffer owns every
+    /// key — and it used to throw away everything typed, while SAVE and RUN
+    /// both commit first. Losing an operator's work to a stray click is the
+    /// worst outcome available here.
+    #[test]
+    fn clicking_away_from_the_query_box_keeps_what_was_typed() {
+        let mut app = sample_app();
+        let _ = frame(&mut app, 100, 26);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        for c in "SELECT everything".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        let _ = frame(&mut app, 100, 26);
+
+        // Click FILTERS on the rail — which orphans the box.
+        let (x, _, y, _) = *app
+            .config_tab_hits
+            .iter()
+            .find(|(.., t)| *t == super::super::config_modal::Tab::Filters)
+            .expect("a FILTERS row");
+        app.handle_mouse(x, y);
+
+        assert!(app.query_edit.is_none(), "the box closed with the tab");
+        assert_eq!(
+            app.focused_sql(),
+            "SELECT everything",
+            "and what was typed was COMMITTED, not discarded"
+        );
+    }
+
+    /// **The RESPONSE pane still follows once the log is full.**
+    ///
+    /// The follow rule compared the line COUNT against what it last saw, and a
+    /// bounded ring's count stops changing the moment it saturates — so after
+    /// `activity::KEEP` entries the pane stopped following new answers for the
+    /// rest of the session, while drained entries shifted content up under a
+    /// frozen offset.
+    #[test]
+    fn the_response_pane_keeps_following_after_the_log_saturates() {
+        use super::super::activity::{Kind, KEEP};
+        let mut app = sample_app();
+        for i in 0..KEEP * 2 {
+            app.activity.record(
+                "s",
+                "14:03:01",
+                Severity::Ok,
+                Kind::State,
+                format!("entry {i}"),
+            );
+        }
+        assert_eq!(
+            app.activity.lines("s").len(),
+            KEEP,
+            "the ring is saturated — its length can no longer change"
+        );
+        app.response_seen = app.activity.revision();
+
+        // One more answer arrives.
+        app.activity
+            .record("s", "14:03:02", Severity::Ok, Kind::State, "newest".into());
+        assert_ne!(
+            app.activity.revision(),
+            app.response_seen,
+            "something NEW arrived, and the pane can tell — which a length \
+             pinned at KEEP cannot say"
+        );
+    }
+
+    /// **The editor's inner rects die with the editor.**
+    ///
+    /// `response_rect` was written when an editor drew and never cleared, so
+    /// after the editor closed the wheel over that part of the pane still
+    /// scrolled a response box that was no longer on screen — the grid under it
+    /// never saw the notch, for the rest of the session. With a FLOATED editor
+    /// the dead rectangle sat over unrelated panes.
+    #[test]
+    fn closing_the_editor_gives_the_wheel_back_to_the_pane() {
+        let mut app = sample_app();
+        let _ = frame(&mut app, 100, 26);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        let _ = frame(&mut app, 100, 26);
+        let resp = app.response_rect.expect("the response pane was drawn");
+
+        // Leave edit mode; the editor is gone.
+        app.handle_key(key(KeyCode::Esc, false));
+        let _ = frame(&mut app, 100, 26);
+        assert!(!app.config_modal_open(), "the editor closed");
+        assert!(
+            app.response_rect.is_none(),
+            "and its rects went with it — a hit box outliving what drew it is \
+             a click going somewhere invisible"
+        );
+
+        // The wheel over that same spot no longer moves the response.
+        let before = app.response_scroll;
+        app.handle_scroll(resp.x + resp.width / 2, resp.y + resp.height / 2, false);
+        assert_eq!(
+            app.response_scroll, before,
+            "the wheel belongs to the pane again"
+        );
     }
 }

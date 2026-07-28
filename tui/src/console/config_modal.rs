@@ -1288,6 +1288,20 @@ fn render_editor(
     // makes it read as inset, which is how every terminal form marks an input
     // well: the surface you type into is darker than the surface around it.
     super::ui::clear_to(f, area, Style::default().bg(theme.bg));
+    // **While the box is OPEN, the live editor owns these rows.** The app draws
+    // `edtui` over this exact rect afterwards, and edtui paints only its own
+    // spans — it does not blank the row first. So drawing the text here too
+    // left whatever the static pass had written in the columns edtui's shorter
+    // line did not reach: a leading space here versus none there put the last
+    // character of every line back one column to the right, and `SELECT 1` read
+    // as `SELECT 11`.
+    //
+    // The WELL is still painted above, because that is this function's — the
+    // recessed ground is what makes it look like a field, and edtui has no
+    // opinion about it.
+    if editing.is_some() {
+        return 0;
+    }
     let stored = config.get("sql").and_then(Value::as_str).unwrap_or("");
     // The BUFFER while it is being typed, the stored query otherwise.
     let sql = editing.unwrap_or(stored);
@@ -3282,68 +3296,6 @@ mod tests {
     }
 
 
-    /// The query box's caret is SEEN. It was drawn on every frame and was the
-    /// same colour as the paper: `\u{2588}` is a FILLED glyph, so the terminal
-    /// paints the whole cell in `Theme::cursor`'s foreground — the page ground
-    /// — and the accent background behind it is never visible.
-    #[test]
-    fn the_query_box_caret_is_visible_against_the_page() {
-        let theme = Theme::dark();
-        let picker = Picker::default();
-        let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT 1"});
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 18)).unwrap();
-        term.draw(|f| {
-            let v = View {
-                title: "bots",
-                config: &config,
-                picker: &picker,
-                actions: &[],
-                query: Some("SELECT 1"),
-                scroll: 0,
-                selection: None,
-                side: Some(Side::Body),
-                activity: &[],
-                response_scroll: 0,
-                follow_response: true,
-                follow_selection: false,
-                prompt: None,
-            };
-            render(f, &theme, Tab::Source, &v, f.area());
-        })
-        .unwrap();
-        let buf = term.backend().buffer().clone();
-
-        // A caret is drawn at all.
-        let found = (0..buf.area.height)
-            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
-            .find(|&(x, y)| {
-                buf[(x, y)].style().bg == Some(theme.accent) && buf[(x, y)].symbol() == " "
-            });
-        let (x, y) = found.expect("a caret is drawn");
-        assert_ne!(
-            buf[(x, y)].style().bg,
-            Some(theme.bg),
-            "it is not the colour of the paper it sits on"
-        );
-
-        // **The defect itself**, asserted directly: no cell anywhere is a
-        // FILLED glyph painted in the page ground.
-        //
-        // Checking only that "a caret exists" was not enough — the first
-        // version of this test did that, found the leading SPACE of the broken
-        // span, and passed against the very code it was written to catch.
-        let invisible: Vec<(u16, u16)> = (0..buf.area.height)
-            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
-            .filter(|&(x, y)| {
-                buf[(x, y)].symbol() == "\u{2588}" && buf[(x, y)].style().fg == Some(theme.bg)
-            })
-            .collect();
-        assert!(
-            invisible.is_empty(),
-            "block glyphs drawn in the page ground — invisible — at {invisible:?}"
-        );
-    }
 
 
     /// **The query area looks like a field.** Reported as "the text input does
@@ -3439,4 +3391,5 @@ mod tests {
         );
         assert!(idle.contains("SELECT 1"), "and still shows itself: {idle}");
     }
+
 }

@@ -91,6 +91,19 @@ pub struct Log {
     /// hands back is the whole log by construction rather than by remembering
     /// to re-contiguate.
     per: BTreeMap<String, Vec<Line>>,
+    /// How many times anything has been recorded, ever.
+    ///
+    /// A monotonic counter, because "has something new arrived" cannot be
+    /// answered by the LENGTH of a bounded ring. The RESPONSE pane followed on
+    /// `lines().len() != seen`, which is true until the log saturates at
+    /// [`KEEP`] and false for the rest of the session — so after fifty entries
+    /// the pane stopped following new responses entirely, and drained front
+    /// entries shifted content up under a frozen offset so the view drifted
+    /// backwards as answers arrived.
+    ///
+    /// Counts FOLDS too: a repeat updates the newest line in place, which is a
+    /// new answer even though nothing was pushed.
+    revision: u64,
 }
 
 impl Log {
@@ -107,6 +120,7 @@ impl Log {
     /// Either way the fold applies to the NEWEST line only. A row count after
     /// an error starts a fresh line, so the error stays visible above it.
     pub fn record(&mut self, source: &str, at: &str, severity: Severity, kind: Kind, text: String) {
+        self.revision = self.revision.wrapping_add(1);
         let lines = self.per.entry(source.to_string()).or_default();
         if let Some(last) = lines.last_mut() {
             let folds = last.kind == kind && (kind == Kind::Rows || last.text == text);
@@ -138,6 +152,12 @@ impl Log {
     /// honest answer either way.
     pub fn lines(&self, source: &str) -> &[Line] {
         self.per.get(source).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// How many times anything has been recorded — see [`Log::revision`]. The
+    /// answer to "is there something new to show", where a length is not.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Drop every source not in `live`.

@@ -128,9 +128,18 @@ impl DataSource for SurrealSource {
                 req = req.basic_auth(&user, Some(&pass));
             }
 
-            let resp = req.send().await.map_err(SourceError::transient)?;
+            // RACED against the cancel — see `Cancel::race`. A bare await here
+            // leaves the task parked on a stalled server for the full request
+            // timeout after the pane that wanted it is gone.
+            let Some(sent) = cancel.race(req.send()).await else {
+                return Ok(());
+            };
+            let resp = sent.map_err(SourceError::transient)?;
             let status = resp.status();
-            let body = resp.text().await.map_err(SourceError::transient)?;
+            let Some(got) = cancel.race(resp.text()).await else {
+                return Ok(());
+            };
+            let body = got.map_err(SourceError::transient)?;
             if !status.is_success() {
                 let detail: String = body.trim().chars().take(ERROR_CHARS).collect();
                 return Err(SourceError::Transient(if detail.is_empty() {

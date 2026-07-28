@@ -403,6 +403,35 @@ impl Cancel {
     /// Sleep for `d`, or return early if cancelled. The shape every polling
     /// driver needs between two queries; returns whether it slept the whole way
     /// (`true`) or was cut short (`false`).
+    /// **Run `work` to completion, or give up the moment stop is asked for.**
+    ///
+    /// `None` means cancelled — the driver should return `Ok(())` and let go of
+    /// whatever it is holding.
+    ///
+    /// Every driver awaits something it does not control: a socket, a query, a
+    /// file. A bare `.await` on any of them cannot see the cancel flag, so
+    /// closing a pane drops the `Service` while its task stays parked holding
+    /// the connection — open and close the pane N times inside one timeout and
+    /// the process holds N stuck tasks, each of which will still go on to run
+    /// its query when it wakes.
+    ///
+    /// `sse` hit that, documented it, and fixed it inline with a `select!`.
+    /// `http` and `surrealdb` were then written with the same bare await,
+    /// because a fix inside one driver is not a fix any other driver can
+    /// inherit. This is that `select!`, once, where a new driver gets it by
+    /// asking for it — and `no_driver_awaits_a_request_without_the_cancel`
+    /// fails the build when one does not.
+    pub async fn race<F, T>(&mut self, work: F) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => None,
+            v = work => Some(v),
+        }
+    }
+
     pub async fn sleep(&mut self, d: Duration) -> bool {
         tokio::select! {
             biased;
