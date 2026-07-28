@@ -420,6 +420,17 @@ pub struct Hits {
     /// stores this back, so an offset into a list that has since shrunk snaps to
     /// the end instead of showing an empty box.
     pub body_top: usize,
+    /// The offset the RESPONSE pane actually drew at — reported back for the
+    /// same reason `body_top` is, so the stored one cannot outlive the content
+    /// it pointed at.
+    pub response_top: usize,
+    /// Where the RESPONSE pane landed, so the wheel over it scrolls IT.
+    ///
+    /// A scrollbar the operator can see and cannot move is decoration — the
+    /// same note `render_editor` carries about the body's own. Without this the
+    /// wheel anywhere in the editor scrolled the query box, including directly
+    /// over the response's bar.
+    pub response_rect: Option<Rect>,
 }
 
 /// The header's buttons, left to right along the right edge. ONE definition,
@@ -509,6 +520,21 @@ pub struct View<'a> {
     /// Drawn, not merely tracked: a focus that moves invisibly is a focus the
     /// operator has to discover by pressing something and seeing what happens.
     pub side: Option<Side>,
+    /// Where the RESPONSE pane is scrolled to.
+    ///
+    /// Its own offset, separate from `scroll`: the two panes on the SOURCE tab
+    /// hold different things and a shared offset would move one when the
+    /// operator scrolled the other.
+    pub response_scroll: usize,
+    /// Whether the response should JUMP to the newest entry this frame.
+    ///
+    /// True when something new has arrived, false otherwise — the same rule
+    /// `follow_selection` follows, for the same reason. Following on every
+    /// frame makes the scroll keys inert: the renderer reports the window it
+    /// used back as the new offset, so a PageUp would be overwritten before the
+    /// next draw and the operator could never read back through a long
+    /// response.
+    pub follow_response: bool,
     /// What the pane's data source has been doing, oldest first.
     ///
     /// Drawn under the query on the SOURCE tab: you write a query above and
@@ -626,9 +652,13 @@ pub fn render(
     }
     // Every body scrolls the same way, and reports back the offset it actually
     // used so the caller's stored one cannot outlive the content it pointed at.
+    let mut response_top = 0usize;
+    let mut response_rect = None;
     let body_top = match tab {
         Tab::Source => {
-            let (top, rule) = render_source(f, theme, config, body, v.scroll, v.query, v.activity);
+            let (top, rule, rtop, rrect) = render_source(f, theme, v, body);
+            response_top = rtop;
+            response_rect = rrect;
             // Where the LOGS rule meets the rail's divider, exactly as the
             // header's rule does above it, so the body reads as one frame
             // rather than two lines that happen to touch.
@@ -723,6 +753,8 @@ pub fn render(
         dropdown,
         options,
         body_top,
+        response_top,
+        response_rect,
     }
 }
 
@@ -1057,14 +1089,22 @@ fn render_dropdown(f: &mut Frame, theme: &Theme, area: Rect, value: &str, open: 
 fn render_source(
     f: &mut Frame,
     theme: &Theme,
-    config: &Value,
+    v: &View,
     area: Rect,
-    top: usize,
-    editing: Option<&str>,
-    activity: &[super::activity::Line],
-) -> (usize, Option<u16>) {
+) -> (usize, Option<u16>, usize, Option<Rect>) {
+    // Everything this needs already travels together on the `View` — see its
+    // doc: one parameter instead of nine, and a caller cannot pass one widget's
+    // query beside another's response.
+    let (config, top, editing) = (v.config, v.scroll, v.query);
+    let (activity, response_scroll, follow_response) =
+        (v.activity, v.response_scroll, v.follow_response);
     if area.height < SPLIT_MIN {
-        return (render_editor(f, theme, config, area, top, editing), None);
+        return (
+            render_editor(f, theme, config, area, top, editing),
+            None,
+            0,
+            None,
+        );
     }
     // The log takes the larger share of what is left after the rule.
     let usable = area.height - 1;
@@ -1089,17 +1129,13 @@ fn render_source(
         Rect::new(area.x, rule_y, area.width, 1),
     );
 
-    render_log(
-        f,
-        theme,
-        Rect::new(area.x, rule_y + 1, area.width, logs_h),
-        activity,
-    );
+    let response = Rect::new(area.x, rule_y + 1, area.width, logs_h);
+    let response_top = render_log(f, theme, response, activity, response_scroll, follow_response);
     // The junction is the CALLER's to draw: it owns the rail and therefore
     // knows which column the divider is in. Deriving it here from `area.x - 1`
     // would be the same geometry computed twice, which is how the editor's
     // click map and its draw came to disagree by a row once already.
-    (body_top, Some(rule_y))
+    (body_top, Some(rule_y), response_top, Some(response))
 }
 
 /// How tall the SOURCE body must be before it is worth splitting in two.
@@ -1111,21 +1147,33 @@ const SPLIT_MIN: u16 = 7;
 /// the query is usually one statement and the log is where the reading happens.
 const LOG_SHARE: u16 = 60;
 
-/// The RESPONSE pane: what the source last said, newest at the bottom.
+/// The RESPONSE pane: what the source last said, as **scrollable rows**.
 ///
-/// Shows the TAIL and never scrolls. A pane that had to be scrolled to reach
-/// what just happened would be answering the wrong question — the operator is
-/// here because they just ran something. The history is bounded at
-/// [`super::activity::KEEP`] anyway.
+/// Every entry is flattened to one row per line and handed to
+/// [`render_scrolled`] — the same component every other tab body uses — so it
+/// gets the shared window rule and the one-column scrollbar rather than a
+/// second implementation of both. It was a fixed tail before: you could read
+/// what had just arrived and nothing above it, which is the wrong half of a
+/// response the moment one is longer than the pane.
 ///
 /// **Entries may be many lines.** A `surrealdb` source sends its whole response
 /// back pretty-printed, because a query console whose job is "see what the
-/// database said" must not paraphrase it. So an entry is wrapped across as many
-/// rows as it needs and only the FIRST carries the timestamp — repeating the
-/// time down the left of a JSON body would read as forty separate events.
-fn render_log(f: &mut Frame, theme: &Theme, area: Rect, lines: &[super::activity::Line]) {
+/// database said" must not paraphrase it. Only the FIRST row of an entry
+/// carries the timestamp — repeating the time down the left of a JSON body
+/// would read as forty separate events.
+///
+/// Returns the offset it drew at, so the caller's stored one cannot outlive the
+/// content it pointed at.
+fn render_log(
+    f: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    lines: &[super::activity::Line],
+    top: usize,
+    follow: bool,
+) -> usize {
     if area.height == 0 {
-        return;
+        return 0;
     }
     if lines.is_empty() {
         f.render_widget(
@@ -1135,66 +1183,40 @@ fn render_log(f: &mut Frame, theme: &Theme, area: Rect, lines: &[super::activity
             ))),
             Rect::new(area.x, area.y, area.width, 1),
         );
-        return;
+        return 0;
     }
-    let text_w = (area.width as usize).saturating_sub(TIME_W + 2);
-    let height = area.height as usize;
-    // **Newest entry first, each read from its TOP.**
-    //
-    // Flattening everything and taking the last N rows looked right and was
-    // wrong: a response longer than the pane had its own head cut off, so what
-    // showed was the MIDDLE of a JSON body — no timestamp, no status, just
-    // whichever braces happened to land. The operator ran something and wants
-    // to read the answer from the beginning.
-    //
-    // So entries are taken newest-first until the pane is full, then drawn in
-    // order. The newest is always shown from its first row even when it alone
-    // overflows.
-    let mut chosen: Vec<&super::activity::Line> = Vec::new();
-    let mut used = 0usize;
-    for line in lines.iter().rev() {
-        let rows = line.text().split('\n').count();
-        if !chosen.is_empty() && used + rows > height {
-            break;
-        }
-        used += rows;
-        chosen.push(line);
-        if used >= height {
-            break;
-        }
-    }
-    chosen.reverse();
-
-    let mut y = area.y;
-    let end = area.y + area.height;
-    for line in chosen {
+    // One column for the track, so a long response does not have its last
+    // character clipped by the bar the moment it starts scrolling.
+    let text_w = (area.width as usize).saturating_sub(TIME_W + 3);
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    // Where each entry STARTS, so "follow the newest" means the top of the last
+    // entry and not its final closing brace — a response is read from its head.
+    let mut heads: Vec<usize> = Vec::new();
+    for line in lines {
         let tone = theme.status(line.severity).bg(theme.panel);
+        heads.push(rows.len());
         for (i, part) in line.text().split('\n').enumerate() {
-            if y >= end {
-                return;
-            }
             let stamp = if i == 0 {
                 format!(" {} ", line.at)
             } else {
-                // Aligned under the first row's text, not restamped: repeating
-                // the time down the left of a JSON body reads as forty separate
-                // events.
                 " ".repeat(TIME_W + 2)
             };
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(stamp, theme.muted()),
-                    // The severity is the message's own colour rather than a
-                    // separate column — a line that has to be read twice, once
-                    // for the word and once for the text, is a column wasted on
-                    // a terminal that has colour.
-                    Span::styled(super::text::truncate(part, text_w), tone),
-                ])),
-                Rect::new(area.x, y, area.width, 1),
-            );
-            y += 1;
+            rows.push(Line::from(vec![
+                Span::styled(stamp, theme.muted()),
+                // The severity is the message's own colour rather than a
+                // separate column — a line that has to be read twice, once for
+                // the word and once for the text, is a column wasted on a
+                // terminal that has colour.
+                Span::styled(super::text::truncate(part, text_w), tone),
+            ]));
         }
     }
+    // FOLLOW only when something new arrived. Following every frame would make
+    // the scroll keys inert — the offset this returns is stored back, so it
+    // would overwrite a PageUp before the next draw. Same rule, same reason, as
+    // `follow_selection`.
+    let sel = follow.then(|| heads.last().copied().unwrap_or(0));
+    render_scrolled(f, theme, area, rows, top, sel)
 }
 
 /// Columns the timestamp occupies, plus its leading space: ` 14:03:11 `.
@@ -2001,6 +2023,8 @@ mod tests {
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
                 activity: &[],
+                response_scroll: 0,
+                follow_response: true,
                 follow_selection: true,
                 prompt: None,
             };
@@ -2050,6 +2074,8 @@ mod tests {
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
                 activity: &[],
+                response_scroll: 0,
+                follow_response: true,
                 follow_selection: false,
                 prompt: None,
             };
@@ -2085,6 +2111,8 @@ mod tests {
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
                 activity: &[],
+                response_scroll: 0,
+                follow_response: true,
                 follow_selection: false,
                 prompt: None,
             };
@@ -2122,6 +2150,8 @@ mod tests {
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
                 activity: &[],
+                response_scroll: 0,
+                follow_response: true,
                 follow_selection: false,
                 prompt: None,
             };
@@ -2438,6 +2468,8 @@ mod tests {
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
                 activity: &[],
+                response_scroll: 0,
+                follow_response: true,
                 follow_selection: false,
                 prompt: None,
             };
@@ -2754,6 +2786,8 @@ mod tests {
                 // otherwise — that is the state every assertion here is about.
                 side: Some(Side::Rail),
                 activity: &[],
+                response_scroll: 0,
+                follow_response: true,
                 follow_selection: false,
                 prompt: None,
             };
@@ -2983,6 +3017,10 @@ mod tests {
                 selection: None,
                 side: Some(Side::Rail),
                 activity,
+                response_scroll: 0,
+                // Tests draw a response as it arrives — the state every
+                // assertion here is about.
+                follow_response: true,
                 follow_selection: false,
                 prompt: None,
             };
@@ -3108,5 +3146,59 @@ mod tests {
         for tab in Tab::ALL {
             assert!(bar(tab).contains("SAVE"), "{tab:?} can still save: {}", bar(tab));
         }
+    }
+
+
+    /// A response taller than its pane grows a scrollbar and is read from the
+    /// TOP of the newest entry — the status line, which is the first thing an
+    /// operator wants and the first thing a fixed tail would have cut off.
+    #[test]
+    fn a_response_taller_than_its_pane_gets_a_scrollbar() {
+        use super::super::activity::{Kind, Line as ALine};
+        use super::super::theme::Severity;
+        let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT 1"});
+        let body: String = (0..60).map(|i| format!("  line {i}\n")).collect();
+        let act = vec![ALine {
+            at: "14:03:11".into(),
+            severity: Severity::Ok,
+            kind: Kind::Said,
+            text: format!("OK \u{b7} 8 rows\n{body}"),
+            times: 1,
+        }];
+        let frame = draw_with(Tab::Source, &config, &act, 76, 22);
+        assert!(
+            frame.contains("OK \u{b7} 8 rows"),
+            "read from the top of the newest entry: {frame}"
+        );
+        // The track is `render_track`'s thumb — the same bar every other body
+        // draws, not a second implementation.
+        assert!(
+            frame.contains('\u{2588}') || frame.contains('\u{2502}'),
+            "a scrollbar is drawn beside it: {frame}"
+        );
+    }
+
+    /// A response that FITS draws no bar. A permanent scrollbar over content
+    /// that cannot scroll is a control that lies about there being more.
+    #[test]
+    fn a_response_that_fits_draws_no_scrollbar() {
+        use super::super::activity::{Kind, Line as ALine};
+        use super::super::theme::Severity;
+        let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT 1"});
+        let act = vec![ALine {
+            at: "14:03:11".into(),
+            severity: Severity::Ok,
+            kind: Kind::Said,
+            text: "OK \u{b7} 1 row".into(),
+            times: 1,
+        }];
+        let frame = draw_with(Tab::Source, &config, &act, 76, 22);
+        // The thumb glyph, which only `render_track` draws in this pane.
+        let bar_rows = frame
+            .lines()
+            .filter(|l| l.contains("14:03:11") || l.contains("OK \u{b7} 1 row"))
+            .filter(|l| l.contains('\u{2588}'))
+            .count();
+        assert_eq!(bar_rows, 0, "nothing to scroll, so no bar: {frame}");
     }
 }

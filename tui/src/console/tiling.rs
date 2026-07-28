@@ -948,6 +948,19 @@ pub struct App {
     config_tab: super::config_modal::Tab,
     /// Which pane of the FOCUSED editor the arrows drive — the rail or the body.
     config_side: super::config_modal::Side,
+    /// Where the RESPONSE pane is scrolled to. Its own offset: the query box
+    /// above it holds something else entirely, and one offset for both would
+    /// move one pane when the operator scrolled the other.
+    response_scroll: usize,
+    /// Where the RESPONSE pane was drawn, so the wheel over it scrolls IT and
+    /// not the query box above.
+    response_rect: Option<ratatui::layout::Rect>,
+    /// How many response lines had arrived when the pane last FOLLOWED.
+    ///
+    /// The pane jumps to the newest entry when one arrives and then leaves the
+    /// offset alone, so scrolling back through a long response is not undone by
+    /// the next poll. Comparing counts is what tells those apart.
+    response_seen: usize,
     /// What each data source has been DOING — the SOURCE tab's log pane reads
     /// this. See [`super::activity`]: the supervisor's `State` is one value
     /// that overwrites, so without this the transitions are not kept anywhere.
@@ -1239,6 +1252,8 @@ struct EditorState {
     /// coming back to a pane finds the keyboard where it was left.
     side: super::config_modal::Side,
     scroll: usize,
+    /// The RESPONSE pane's offset, parked with the rest.
+    response_scroll: usize,
     picker: super::config_modal::Picker,
     /// A half-typed query, parked with its editor so switching panes and coming
     /// back finds it where it was left.
@@ -1533,6 +1548,9 @@ impl App {
             form: None,
             config_tab: super::config_modal::Tab::default(),
             config_side: super::config_modal::Side::default(),
+            response_scroll: 0,
+            response_rect: None,
+            response_seen: 0,
             activity: super::activity::Log::default(),
             editors: std::collections::HashMap::new(),
             editor_focus: None,
@@ -3034,6 +3052,7 @@ impl App {
                     tab: self.config_tab,
                     side: self.config_side,
                     scroll: self.config_scroll,
+                    response_scroll: self.response_scroll,
                     picker: std::mem::take(&mut self.config_picker),
                     // The query buffer parks with its editor, so switching panes
                     // and coming back finds what was half-typed.
@@ -3047,6 +3066,7 @@ impl App {
         self.config_tab = next.tab;
         self.config_side = next.side;
         self.config_scroll = next.scroll;
+        self.response_scroll = next.response_scroll;
         self.config_picker = next.picker;
         self.query_edit = next.query_edit;
         self.editor_focus = now;
@@ -5392,6 +5412,22 @@ impl App {
         // through to the widget underneath, so a body showing a scrollbar
         // answered the wheel by scrolling the grid it was covering — the one
         // control on screen the pointer was obviously aimed at did nothing.
+        // The RESPONSE pane first — it sits INSIDE the editor's rect, so
+        // testing the editor first would scroll the query box even with the
+        // pointer directly over the response's own scrollbar.
+        if let Some(r) = self.response_rect {
+            if rect_contains(r, col, row) {
+                const STEP: isize = 3;
+                self.response_scroll = self
+                    .response_scroll
+                    .saturating_add_signed(if up { -STEP } else { STEP });
+                // A deliberate scroll is not undone by the next poll: from here
+                // the pane stays where it was put until something NEW arrives.
+                self.response_seen = self.activity.lines(&self.focused_source()).len();
+                self.dirty = true;
+                return;
+            }
+        }
         if let Some(r) = self.config_rect {
             if rect_contains(r, col, row) {
                 self.scroll_config(if up { -3 } else { 3 });
@@ -6564,6 +6600,12 @@ impl App {
                 config: &merged,
                 actions: &actions,
                 activity: self.activity.lines(source),
+                response_scroll: if focused { self.response_scroll } else { 0 },
+                // Jump to the newest entry when one has ARRIVED, and leave the
+                // offset alone otherwise — so reading back through a long
+                // response is not undone by the next poll.
+                follow_response: focused
+                    && self.activity.lines(source).len() != self.response_seen,
                 picker: if focused {
                     &self.config_picker
                 } else {
@@ -6622,6 +6664,11 @@ impl App {
                 // Take back the offset the renderer actually used, so a stored
                 // one cannot point past the end of a body that got shorter.
                 self.config_scroll = hits.body_top;
+                self.response_scroll = hits.response_top;
+                self.response_rect = hits.response_rect;
+                // Followed (or not) for this content; the next change is what
+                // moves it again.
+                self.response_seen = self.activity.lines(&self.focused_source()).len();
                 // And remember the selection this frame was drawn for, so the
                 // next one can tell "the cursor moved" from "the operator
                 // scrolled".
@@ -9648,11 +9695,21 @@ mod tests {
         );
     }
 
+    /// The wheel scrolls the pane it is OVER, and the SOURCE tab has two.
+    ///
+    /// This used to aim at the editor's centre and expect the query to move.
+    /// That centre is inside the RESPONSE pane since the tab was split, so the
+    /// test had to learn the difference rather than keep asserting the old
+    /// geometry — and the difference is the point: a scrollbar the operator can
+    /// see and cannot move is decoration, and the response grew one.
     #[test]
-    fn the_wheel_scrolls_the_editor_it_is_over() {
+    fn the_wheel_scrolls_the_editor_pane_it_is_over() {
+        use super::super::activity::Kind;
         let long: String = (0..80).map(|i| format!("SELECT {i};\n")).collect();
         let mut spec = spec_from_pick("table:trader");
         spec.config.insert("sql".into(), serde_json::json!(long));
+        spec.config
+            .insert("source".into(), serde_json::json!("books"));
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![Tile::Leaf {
@@ -9662,15 +9719,38 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
+        // A response taller than its pane, or there is nothing to scroll.
+        for i in 0..60 {
+            app.activity.record(
+                "books",
+                "14:03:01",
+                Severity::Ok,
+                Kind::State,
+                format!("line {i}"),
+            );
+        }
         app.handle_key(key(KeyCode::Char('i'), false));
         let _ = frame(&mut app, 90, 26);
         let r = app.config_rect.expect("the editor was drawn");
+        let resp = app.response_rect.expect("the response pane was drawn");
 
-        app.handle_scroll(r.x + r.width / 2, r.y + r.height / 2, false);
-        assert!(app.config_scroll > 0, "the body moved");
+        // Over the QUERY — above the response — the query box moves.
+        let qy = r.y + 3;
+        assert!(qy < resp.y, "aiming above the response pane");
+        app.handle_scroll(r.x + r.width / 2, qy, false);
+        assert!(app.config_scroll > 0, "the query moved");
         let down = app.config_scroll;
-        app.handle_scroll(r.x + r.width / 2, r.y + r.height / 2, true);
+        app.handle_scroll(r.x + r.width / 2, qy, true);
         assert!(app.config_scroll < down, "and back up");
+
+        // Over the RESPONSE the response moves, and the query does NOT.
+        let before = app.config_scroll;
+        app.handle_scroll(resp.x + resp.width / 2, resp.y + resp.height / 2, false);
+        assert!(app.response_scroll > 0, "the response moved");
+        assert_eq!(
+            app.config_scroll, before,
+            "and the query stayed where it was — two panes, two offsets"
+        );
     }
 
     /// The config body must SHOW where the edit cursor is. `j`/`k` moved it and
