@@ -217,6 +217,25 @@ pub fn from_json(s: &str) -> Result<Tile, LoadError> {
 
 /// The tiling tree and the floating layer.
 pub fn from_json_with_floats(s: &str) -> Result<(Tile, Vec<SavedFloat>), LoadError> {
+    // The VERSION first, off a generic value — before the body has to decode.
+    //
+    // Decoding `TreeFile` first meant the version gate only ever saw files this
+    // build could already read. A future one whose SHAPE changed — floats keyed
+    // by name instead of an array, `fixed` retyped, `tree` renamed — failed
+    // `from_str`, came back as `Parse`, and was set aside as `.bad-N` and
+    // replaced on the next save. That is the exact opposite of what the gate is
+    // for: `TooNew` exists to boot read-only and leave the file alone, and it
+    // could only fire for changes that did not need it.
+    //
+    // A file with no version, or one that is not a number, falls through to the
+    // body — absent means version 0, which is older, not newer.
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+        if let Some(n) = v.get("version").and_then(serde_json::Value::as_u64) {
+            if n > u64::from(VERSION) {
+                return Err(LoadError::TooNew(u32::try_from(n).unwrap_or(u32::MAX)));
+            }
+        }
+    }
     let file: TreeFile = serde_json::from_str(s).map_err(|_| LoadError::Parse)?;
     if file.version > VERSION {
         return Err(LoadError::TooNew(file.version));
@@ -677,6 +696,53 @@ mod tests {
         let bad = std::fs::read(dir.path().join("tree.json.bad-1")).expect("set aside");
         assert_eq!(bad, [0x7b, 0xff, 0xfe, 0x22], "byte for byte");
         assert!(!p.exists(), "and it is out of the way of the next save");
+    }
+
+    /// A file from a NEWER build is protected even when its shape changed.
+    ///
+    /// The version gate ran after the whole body had to decode, so it only ever
+    /// saw files this build could already read. A future one whose SHAPE changed
+    /// — floats keyed by name instead of an array, `fixed` retyped, `tree`
+    /// renamed — failed to deserialize, came back as a parse error, and was set
+    /// aside as `.bad-N` and replaced on the next save. Exactly backwards:
+    /// `TooNew` exists to boot read-only and leave the file ALONE, and it could
+    /// only fire for changes that did not need it.
+    #[test]
+    fn a_newer_file_is_refused_even_when_its_shape_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("tree.json");
+        // Shapes this build cannot decode at all, each claiming a later version.
+        for body in [
+            r#"{"version":99,"tree":{"split":"tabbed"},"floating":{"win":{"x":1}}}"#,
+            r#"{"version":99,"trees":{"split":"tabbed"}}"#,
+            r#"{"version":99,"tree":{"split":"tabbed","fixed":"yes"}}"#,
+        ] {
+            std::fs::write(&p, body).expect("write");
+            let loaded = load(&p);
+            assert!(
+                loaded.read_only,
+                "a newer file boots READ-ONLY, whatever its shape: {body}"
+            );
+            assert!(
+                loaded.note.as_deref().is_some_and(|n| n.contains("version")),
+                "and says why: {:?}",
+                loaded.note
+            );
+            assert_eq!(
+                std::fs::read_to_string(&p).expect("still there"),
+                body,
+                "and is left exactly as it was"
+            );
+            assert!(
+                !dir.path().join("tree.json.bad-1").exists(),
+                "not set aside: {body}"
+            );
+        }
+
+        // A file with no version, or a version that is not a number, is not
+        // "newer" — absent means older, and it falls through to the body.
+        std::fs::write(&p, r#"{"tree":{"split":"tabbed"}}"#).expect("write");
+        assert!(!load(&p).read_only, "an unversioned file is not from the future");
     }
 
     #[test]
