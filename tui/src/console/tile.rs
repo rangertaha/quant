@@ -954,7 +954,22 @@ impl Tile {
                 // doc-comment promises.
                 let other_w = i32::from(weights[other]);
                 let headroom = (other_w - floor).max(0);
-                let want = (cur + i32::from(delta)).clamp(floor, cur + headroom);
+                // The low bound is `floor` OR `cur`, whichever is smaller.
+                //
+                // `Ord::clamp` PANICS when its min exceeds its max, and it did:
+                // `equal_weights(21)` gives every child 47, below `MIN_PPT`, so
+                // a neighbour with nothing to spare made the ceiling `cur` — 47
+                // — against a floor of 50, and one `alt-l` on a 21-pane split
+                // took the whole console down. A loaded layout with a skewed
+                // weight vector (`[990, 5, 5]`) did it with three panes.
+                //
+                // Taking the smaller also gets the SEMANTICS right for a pane
+                // that is already under the floor: it may still grow into what
+                // its neighbour can spare, but shrinking it further is refused
+                // rather than snapping it UP to 50, which is what clamping to a
+                // floor above `cur` would have done had it not panicked first.
+                let low = floor.min(cur);
+                let want = (cur + i32::from(delta)).clamp(low, cur + headroom);
                 let diff = want - cur;
                 weights[chosen] = want as u16;
                 weights[other] = (other_w - diff) as u16;
@@ -2147,6 +2162,55 @@ mod tests {
         }
         // vertical resize is a no-op in a Cols split.
         assert!(!t.resize_focused(Dir::Down, 100));
+    }
+
+    /// A resize never inverts its own bounds — `clamp` panics when it does.
+    ///
+    /// Regression: with more than `PPT / MIN_PPT` children, `equal_weights`
+    /// hands every one of them a weight BELOW the floor, so the ceiling (what
+    /// the one neighbour can spare, which is nothing) sat under the floor and
+    /// `Ord::clamp` asserted. One keypress on a busy workspace killed the
+    /// console.
+    #[test]
+    fn a_resize_below_the_floor_refuses_rather_than_panicking() {
+        for n in [3usize, 20, 21, 40] {
+            let kids: Vec<Tile> = (0..n).map(|i| Tile::leaf(format!("w{i}"))).collect();
+            let mut t = Tile::split(SplitLayout::Cols, kids);
+            for chosen in [0usize, n / 2, n - 1] {
+                for delta in [-40i16, -1, 1, 40] {
+                    for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+                        if let Tile::Split { focused, .. } = &mut t {
+                            *focused = chosen;
+                        }
+                        // The assertion is that this RETURNS.
+                        let _ = t.resize_focused(dir, delta);
+                        check(&t, 0); // and the weights still sum to PPT
+                        let _ = (n, chosen, delta);
+                    }
+                }
+            }
+        }
+
+        // And a hand-edited layout with a skewed vector does it with three.
+        let mut t = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("a"), Tile::leaf("b"), Tile::leaf("c")],
+        );
+        if let Tile::Split {
+            weights, focused, ..
+        } = &mut t
+        {
+            *weights = vec![990, 5, 5];
+            *focused = 1;
+        }
+        // Under the floor, a shrink is REFUSED rather than snapping the pane up
+        // to the floor — which is what clamping to a floor above `cur` would
+        // have done, had it not panicked first.
+        let _ = t.resize_focused(Dir::Left, -20);
+        if let Tile::Split { weights, .. } = &t {
+            assert_eq!(weights[1], 5, "not snapped up to MIN_PPT");
+            assert_eq!(weights[0], 990, "and nothing taken from the neighbour");
+        }
     }
 
     /// With three or more children the budget is what the ONE neighbour the
