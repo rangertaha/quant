@@ -2963,7 +2963,7 @@ impl App {
             Tab::Alerts => c == 'a' || c == 'h' || c == 'd',
             // `d` deletes the action under the cursor here too.
             Tab::Actions => c == 'c' || c == 'd',
-            Tab::Detail | Tab::Source | Tab::Help => false,
+            Tab::Detail | Tab::Source | Tab::Keymap => false,
         }
     }
 
@@ -8485,12 +8485,12 @@ mod tests {
         app.handle_key(key(KeyCode::Char('A'), false));
         assert_eq!(app.config_tab(), Tab::Alerts);
 
-        // Focus the second pane, edit it, and go to HELP.
+        // Focus the second pane, edit it, and go to KEYMAP.
         app.run_action(super::super::command::resolve("tab").expect("cmd"), &["1"]);
         app.handle_key(alt(KeyCode::Char('l')));
         app.handle_key(key(KeyCode::Char('i'), false));
-        app.handle_key(key(KeyCode::Char('H'), false));
-        assert_eq!(app.config_tab(), Tab::Help);
+        app.handle_key(key(KeyCode::Char('M'), false));
+        assert_eq!(app.config_tab(), Tab::Keymap);
         let f = frame(&mut app, 120, 24);
 
         // Both editors are drawn, each on its own tab.
@@ -8499,7 +8499,7 @@ mod tests {
             1,
             "one editor is parked; the focused one's state is live"
         );
-        assert!(f.contains("ALERTS") && f.contains("HELP"), "{f}");
+        assert!(f.contains("ALERTS") && f.contains("KEYMAP"), "{f}");
 
         // Going back to the first pane finds it where it was left.
         app.handle_key(alt(KeyCode::Char('h')));
@@ -9174,10 +9174,10 @@ mod tests {
         let (x0, _, y, _) = *app
             .config_tab_hits
             .iter()
-            .find(|(.., t)| *t == super::super::config_modal::Tab::Help)
-            .expect("a SCRIPTS tab");
+            .find(|(.., t)| *t == super::super::config_modal::Tab::Keymap)
+            .expect("a KEYMAP tab");
         app.handle_mouse(x0, y);
-        assert_eq!(app.config_tab(), super::super::config_modal::Tab::Help);
+        assert_eq!(app.config_tab(), super::super::config_modal::Tab::Keymap);
     }
 
     /// All four arrows walk the config rail — `↑`/`↓` along it as it is drawn,
@@ -11009,7 +11009,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('i'), false));
         let open = frame(&mut app, 90, 26);
         assert!(open.contains("config"), "opens with edit mode: {open}");
-        for t in ["SOURCE", "FILTERS", "ALERTS", "HELP"] {
+        for t in ["SOURCE", "FILTERS", "ALERTS", "KEYMAP"] {
             assert!(open.contains(t), "rail entry {t} shown: {open}");
         }
         assert!(open.contains("SAVE"), "the save button: {open}");

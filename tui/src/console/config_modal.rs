@@ -10,7 +10,7 @@
 //! │SOURCE   ├──────────────────────────────────────────────│
 //! │FILTERS  │ -- SAMPLE SQL SCRIPT                        ││
 //! │ALERTS   │ SELECT * FROM orders                        │█│
-//! │HELP     │                                             ││
+//! │KEYMAP   │                                             ││
 //! │         │                                             ││
 //! │         │                                             ││
 //! │         │                                        SAVE  │
@@ -42,7 +42,7 @@
 //! | SOURCE | the named data source and the SQL that defines its rows |
 //! | FILTERS | the row query — `field op value`, one per line |
 //! | ALERTS | alert rules with severity, plus *Visual Actions* (highlights) |
-//! | HELP | the keys that work in here |
+//! | KEYMAP | the keys that work in here |
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -66,7 +66,15 @@ pub enum Tab {
     Alerts,
     /// What `Enter` offers on this grid's rows — see [`super::action`].
     Actions,
-    Help,
+    /// The key bindings this editor answers to.
+    ///
+    /// KEYMAP, not HELP. Every other name for this in the console is already
+    /// some form of "keymap" — the field is `keymap: Keymap`, the module is
+    /// `trie`, the config file is `keybindings.toml`, and the command that opens
+    /// the overlay is `show_keys`. HELP was the one place the UI disagreed with
+    /// its own vocabulary, and it says what the tab IS rather than what it is
+    /// for, which is what an operator scanning a rail reads fastest.
+    Keymap,
 }
 
 impl Tab {
@@ -76,7 +84,7 @@ impl Tab {
         Tab::Filters,
         Tab::Alerts,
         Tab::Actions,
-        Tab::Help,
+        Tab::Keymap,
     ];
 
     /// The mnemonic per tab, in `ALL` order — what the rail lights and what
@@ -92,7 +100,7 @@ impl Tab {
             Tab::Filters => "FILTERS",
             Tab::Alerts => "ALERTS",
             Tab::Actions => "ACTIONS",
-            Tab::Help => "HELP",
+            Tab::Keymap => "KEYMAP",
         }
     }
 
@@ -106,7 +114,13 @@ impl Tab {
             // Not `A` — ALERTS has it. The rail lights whichever letter this
             // is, so `C` underlines the one in a`C`tions and reaches this tab.
             Tab::Actions => 'C',
-            Tab::Help => 'H',
+            // Not `K`: `k` moves the cursor in the body, and a mnemonic that
+            // jumped tabs out from under it would make the list tabs unusable.
+            // Not `E` either — that detaches the editor into a float. `M` is
+            // free, it is IN the label (`splits_at_mnemonic` lights the letter
+            // where it actually falls), and "map" is the half of the word that
+            // carries the meaning.
+            Tab::Keymap => 'M',
         }
     }
 
@@ -275,7 +289,7 @@ fn rail_span() -> u16 {
 pub type TabHit = (u16, u16, u16, Tab);
 
 /// An action, as a click target. Only SAVE is drawn: `Esc` closes the
-/// editor from any key layout and is spelled out on the HELP tab, so a button
+/// editor from any key layout and is spelled out on the KEYMAP tab, so a button
 /// for it spent a row of the menu restating a key everyone already presses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Btn {
@@ -576,7 +590,7 @@ pub fn render(
             v.scroll,
             marked_line(v.selection, super::grid::EditSection::Action).filter(|_| v.follow_selection),
         ),
-        Tab::Help => render_lines(f, theme, body, help_lines(theme), v.scroll),
+        Tab::Keymap => render_lines(f, theme, body, keymap_lines(theme), v.scroll),
     };
     // SAVE lives on the footer now, so its click targets join the header's.
     let mut buttons = buttons;
@@ -1256,7 +1270,7 @@ fn render_footer(
     // described keys — `f add a filter`, `Enter pick source` — one tab at a
     // time, which meant the row said something different every time the rail
     // moved and was wrong for whatever the operator was actually looking at.
-    // The keys are in HELP, which is a tab away and stays still.
+    // The keys are in KEYMAP, which is a tab away and stays still.
     let mut hits = Vec::new();
     let w = buttons_w();
     if area.width > w {
@@ -1276,11 +1290,14 @@ fn render_footer(
     hits
 }
 
-/// HELP: the keys that work in here. A tab rather than a legend crammed into the
+/// KEYMAP: the keys that work in here. A tab rather than a legend crammed into the
 /// footer, because there are more of them than a footer can hold.
-fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
+fn keymap_lines(theme: &Theme) -> Vec<Line<'static>> {
     [
-        ("D S F A H", "jump straight to a tab"),
+        // Every mnemonic, including `C` for ACTIONS, which this list used to
+        // omit — the only way to reach that tab by key, missing from the one
+        // place that documents the keys.
+        ("D S F A C M", "jump straight to a tab"),
         ("↑ ↓ ← →", "move along the rail"),
         ("j k", "move the cursor in the body"),
         ("Enter", "open the data-source list"),
@@ -1288,7 +1305,11 @@ fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
         ("PgUp PgDn", "scroll this box (also ^u / ^d)"),
         ("^E", "open the source SQL in $EDITOR"),
         ("E", "detach the editor into a float, and back"),
-        ("s", "save"),
+        // NOT `s`. Nothing binds it, and because no tab claims it the key falls
+        // through to the rail and jumps to SOURCE — so an operator following
+        // this list thought they had saved, got a tab change, and closed with
+        // Esc. Saving is the SAVE button and `:w`.
+        (":w", "save (or the SAVE button)"),
         ("Esc", "close without saving"),
     ]
     .iter()
@@ -1963,7 +1984,7 @@ mod tests {
     fn the_interval_appears_only_on_the_source_tab() {
         let cfg = json!({"source": "orders_by_desk", "refresh": "30s"});
         assert!(draw(Tab::Source, &cfg).contains("30s"), "on SOURCE");
-        for tab in [Tab::Detail, Tab::Filters, Tab::Alerts, Tab::Help] {
+        for tab in [Tab::Detail, Tab::Filters, Tab::Alerts, Tab::Keymap] {
             let f = draw(tab, &cfg);
             assert!(
                 !f.contains("⟳"),
@@ -2101,6 +2122,74 @@ mod tests {
         );
     }
 
+    /// Every tab's mnemonic is a letter IN its label, unique, and not one the
+    /// editor already uses for something else.
+    ///
+    /// The rail LIGHTS the mnemonic where it falls in the word
+    /// (`splits_at_mnemonic`), so a letter that is not there cannot be shown —
+    /// and one the body already uses jumps tabs out from under the operator.
+    /// Both constraints bit when HELP became KEYMAP: `K` is the body cursor and
+    /// `E` detaches the editor, which is why the rail lights the `M`.
+    #[test]
+    fn every_tab_mnemonic_is_in_its_label_and_free() {
+        // What the editor's own body keys mean — from `keymap_lines`, which is
+        // what the operator is told.
+        const TAKEN: [char; 3] = ['J', 'K', 'E'];
+        let mut seen: Vec<char> = Vec::new();
+        for tab in Tab::ALL {
+            let key = tab.key();
+            let label = tab.as_str();
+            assert!(
+                label.contains(key),
+                "{label}: the rail cannot light `{key}`, which is not in it"
+            );
+            assert!(
+                !TAKEN.contains(&key),
+                "{label}: `{key}` already moves the cursor or detaches the editor"
+            );
+            assert!(!seen.contains(&key), "{label}: `{key}` is taken by another tab");
+            seen.push(key);
+
+            // And it round-trips, in either case.
+            assert_eq!(Tab::from_key(key), Some(tab));
+            assert_eq!(Tab::from_key(key.to_ascii_lowercase()), Some(tab));
+
+            // The three parts reassemble into the label, with the mnemonic lit.
+            let (before, lit, after) = tab.splits_at_mnemonic();
+            assert_eq!(format!("{before}{lit}{after}"), label);
+            assert_eq!(lit.to_uppercase(), key.to_string(), "{label}");
+        }
+    }
+
+    /// The KEYMAP tab documents every mnemonic, and only keys that exist.
+    #[test]
+    fn the_keymap_tab_lists_every_mnemonic_and_no_invented_key() {
+        let theme = Theme::dark();
+        let text: String = keymap_lines(&theme)
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|sp| sp.content.to_string()))
+            .collect::<Vec<_>>()
+            .join("");
+
+        for tab in Tab::ALL {
+            assert!(
+                text.contains(tab.key()),
+                "{} is reachable by `{}` and the tab that documents the keys \
+                 does not say so",
+                tab.as_str(),
+                tab.key()
+            );
+        }
+        // `s` was advertised as save. Nothing binds it, and because no tab
+        // claims it the key falls through to the rail and jumps to SOURCE — so
+        // the operator thought they had saved and got a tab change.
+        assert!(
+            !text.contains(" s  "),
+            "a key that does not exist is worse than an undocumented one: {text}"
+        );
+        assert!(text.contains(":w"), "the real save is named: {text}");
+    }
+
     #[test]
     fn each_tab_renders_its_own_body() {
         let cfg = sample();
@@ -2124,7 +2213,7 @@ mod tests {
         assert!(alerts.contains("Visual Actions"), "the highlight section");
         assert!(alerts.contains("danger"), "a highlight rule");
 
-        let help = draw(Tab::Help, &cfg);
+        let help = draw(Tab::Keymap, &cfg);
         assert!(help.contains("$EDITOR"), "how to edit the SQL: {help}");
         assert!(help.contains("detach"), "{help}");
     }
