@@ -2,7 +2,7 @@
 //!
 //! Laid out per `docs/designs/data-grid-widget.png`: a mnemonic tab RAIL down
 //! the left, a data-source header across the top, the tab's body filling the
-//! rest, and a footer carrying SAVE.
+//! rest, and a footer for a rule being typed. SAVE ends the rail.
 //!
 //! ```text
 //! ┌ bots · config ──────────────────────────────────────────┐
@@ -10,10 +10,10 @@
 //! │SOURCE   ├──────────────────────────────────────────────│
 //! │FILTERS  │ -- SAMPLE SQL SCRIPT                        ││
 //! │ALERTS   │ SELECT * FROM orders                        │█│
+//! │ACTIONS  │                                             ││
 //! │KEYMAP   │                                             ││
 //! │         │                                             ││
-//! │         │                                             ││
-//! │         │                                        SAVE  │
+//! │SAVE     │                                              │
 //! └─────────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -22,7 +22,11 @@
 //! drawn on the others — a live control for something the tab has nothing to
 //! say about is worse than no control.
 //!
-//! SAVE is at the right of the footer, the last thing on the way out.
+//! SAVE is the LAST ENTRY OF THE RAIL, under the tabs. At the right of the
+//! footer it put the one control that COMMITS diagonally opposite the one that
+//! navigates; everything an operator clicks in here is now a single column read
+//! top to bottom — the tabs, then the way out. The footer row that carried it is
+//! left for the rule prompt, which is the only other thing that needs it.
 //!
 //! The rail replaced a top tab strip because the labels carry MNEMONICS: `S`
 //! jumps to SOURCE the way `F` jumps to FILTERS, which a horizontal strip has
@@ -389,13 +393,6 @@ pub struct Hits {
 /// label, which is what keeps the strip's arithmetic to one `chars().count()`.
 pub const BUTTONS: [(&str, Btn); 1] = [(" SAVE ", Btn::Save)];
 
-/// How many columns the header's button strip needs.
-fn buttons_w() -> u16 {
-    BUTTONS
-        .iter()
-        .map(|(l, _)| l.chars().count() as u16)
-        .sum::<u16>()
-}
 
 /// Draw the modal and return the on-screen position of each tab, so clicks can
 /// be routed to them. Returned rather than stored because the position is a
@@ -505,6 +502,7 @@ pub fn render(
     let rail_w = rail_width();
     let footer_top = inner.y + inner.height - FOOTER_H;
     let tabs = render_rail(f, theme, tab, inner, rail_w, footer_top);
+    let save_hits = render_save(f, theme, inner, rail_w);
 
     // Everything right of the rail: a header row, the body, and the footer.
     let right = Rect::new(
@@ -592,12 +590,15 @@ pub fn render(
         ),
         Tab::Keymap => render_lines(f, theme, body, keymap_lines(theme), v.scroll),
     };
-    // SAVE lives on the footer now, so its click targets join the header's.
+    // SAVE is at the bottom of the RAIL, so its click target joins the header's
+    // and the footer keeps clear of that column — a rule being typed spans the
+    // body's width, not the menu's.
     let mut buttons = buttons;
+    buttons.extend(save_hits);
     buttons.extend(render_footer(
         f,
         theme,
-        Rect::new(inner.x, footer_y, inner.width, FOOTER_H),
+        Rect::new(right.x, footer_y, right.width, FOOTER_H),
         v.prompt.as_ref(),
     ));
     // The dropped list goes LAST so it lies over the tab body — a list drawn
@@ -719,6 +720,39 @@ fn render_rail(
         .into_iter()
         .map(|(x0, x1, y, i)| (x0, x1, y, Tab::ALL[i]))
         .collect()
+}
+
+/// SAVE, at the BOTTOM of the rail — the end of the menu, under the tabs.
+///
+/// It used to sit at the right of the footer, which put the one thing that
+/// COMMITS diagonally opposite the menu that navigates. Everything an operator
+/// clicks in this editor is now in one column, read top to bottom: the tabs, then
+/// the way out.
+///
+/// Returned as a hit box like the tabs, and the click path already tests buttons
+/// before tabs precisely because they share this column — a click here would
+/// otherwise be matched against the tab rows above it.
+fn render_save(f: &mut Frame, theme: &Theme, inner: Rect, rail_w: u16) -> Vec<BtnHit> {
+    let y = inner.y + inner.height - 1;
+    let mut hits = Vec::new();
+    for (label, which) in BUTTONS {
+        // Padded to the rail's width so it reads as the last entry of the menu
+        // rather than a loose word under it.
+        let text = super::text::pad(label.trim(), rail_w as usize, false);
+        let w = super::text::cols(&text) as u16;
+        if inner.width < w {
+            break;
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                text,
+                theme.focus().bg(theme.border).add_modifier(Modifier::BOLD),
+            ))),
+            Rect::new(inner.x, y, w, 1),
+        );
+        hits.push((inner.x, inner.x + w - 1, y, which));
+    }
+    hits
 }
 
 /// The header: the source dropdown and the refresh interval, on the SOURCE tab.
@@ -1263,31 +1297,19 @@ fn render_footer(
         // over text the operator is mid-edit in.
         return Vec::new();
     }
-    // SAVE sits here, at the right of the footer, and the footer carries
-    // nothing else.
+    // Nothing. SAVE moved to the bottom of the RAIL — the end of the menu —
+    // because at the right of the footer it put the one control that COMMITS
+    // diagonally opposite the one that navigates. Everything clickable in this
+    // editor is now one column, read top to bottom.
     //
-    // The per-tab hint strings that used to fill this row are gone. They
+    // The per-tab hint strings that used to fill this row are gone too. They
     // described keys — `f add a filter`, `Enter pick source` — one tab at a
     // time, which meant the row said something different every time the rail
     // moved and was wrong for whatever the operator was actually looking at.
     // The keys are in KEYMAP, which is a tab away and stays still.
-    let mut hits = Vec::new();
-    let w = buttons_w();
-    if area.width > w {
-        let x = area.x + area.width - w;
-        for (label, which) in BUTTONS {
-            let bw = label.chars().count() as u16;
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    label,
-                    theme.focus().bg(theme.border).add_modifier(Modifier::BOLD),
-                ))),
-                Rect::new(x, area.y, bw, 1),
-            );
-            hits.push((x, x + bw - 1, area.y, which));
-        }
-    }
-    hits
+    //
+    // So this row exists for the rule prompt alone.
+    Vec::new()
 }
 
 /// KEYMAP: the keys that work in here. A tab rather than a legend crammed into the
@@ -2119,6 +2141,74 @@ mod tests {
             wrap("比特币以太坊", 5),
             vec!["比特", "币以", "太坊"],
             "a wide word breaks on the column budget, not the character count"
+        );
+    }
+
+    /// SAVE is the last entry of the RAIL — same column as the tabs, below them.
+    ///
+    /// It used to sit at the right of the footer, which put the one control that
+    /// COMMITS diagonally opposite the one that navigates. This asserts the
+    /// column, not just that a SAVE exists somewhere: the point of the move is
+    /// that everything clickable is one column read top to bottom.
+    #[test]
+    fn save_is_the_last_entry_of_the_rail() {
+        let theme = Theme::dark();
+        let cfg = serde_json::json!({});
+        let backend = ratatui::backend::TestBackend::new(70, 22);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let mut hits = Hits::default();
+        term.draw(|f| {
+            let r = ui::centered(f.area(), FLOAT_W, FLOAT_H);
+            let v = View {
+                title: "position",
+                config: &cfg,
+                picker: &Picker::default(),
+                detail: &Detail::default(),
+                scroll: 0,
+                selection: None,
+                follow_selection: false,
+                prompt: None,
+            };
+            hits = render(f, &theme, Tab::Source, &v, r);
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let lines: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect();
+
+        let save = hits
+            .buttons
+            .iter()
+            .find(|(.., b)| *b == Btn::Save)
+            .copied()
+            .expect("SAVE has a hit box");
+        let (x0, x1, y, _) = save;
+
+        // The RAIL's column: it starts where the tabs start.
+        let tab_x = hits.tabs.first().map(|(x, ..)| *x).expect("a tab is drawn");
+        assert_eq!(x0, tab_x, "same column as the tabs");
+        assert!(x1 < tab_x + rail_width(), "and no wider than the rail");
+
+        // BELOW every tab.
+        let lowest_tab = hits.tabs.iter().map(|(.., y, _)| *y).max().expect("a tab");
+        assert!(y > lowest_tab, "under the tabs: SAVE at {y}, last tab at {lowest_tab}");
+
+        // And it is on screen where the hit box says it is.
+        let row = &lines[y as usize];
+        assert!(
+            row.contains("SAVE"),
+            "the hit box points at the drawn button: row {y} is {row:?}"
+        );
+        // Not also left behind at the right of the footer.
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("SAVE")).count(),
+            1,
+            "drawn once"
         );
     }
 
