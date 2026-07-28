@@ -70,7 +70,11 @@ fn report_config_problems(app: &mut App, who: &str, problems: Vec<String>) {
     let Some(first) = problems.first() else {
         return;
     };
-    app.status = (
+    // A NOTE, not an answer: nobody pressed a key to get this. Startup runs
+    // seven of these in a row before the first draw, and the point is that the
+    // worst one is what the operator sees while the rest are on the board —
+    // rather than the last one written winning by accident of ordering.
+    app.note(
         if problems.len() == 1 {
             first.clone()
         } else {
@@ -852,7 +856,32 @@ pub struct App {
     pub pending: Pending,
     pub theme: Theme,
     pub snapshot: Snapshot,
-    pub status: (String, Severity),
+    /// The status line. PRIVATE — every write goes through [`App::say`].
+    ///
+    /// It is one slot, and it had about ninety writers, none of which asked
+    /// whether anything had already been said. Between two draws that is a
+    /// message DESTROYED, silently: the run loop reported a route failure and
+    /// then wrote `reconnecting…` over it in the same iteration, and the failure
+    /// is deduplicated inside the fetcher, so it was never said again. Startup
+    /// overwrote the slot seven times before the first draw.
+    ///
+    /// Named `line` rather than left as `status` so the compiler found all
+    /// ninety-five when the accessor went in — a private field is still
+    /// assignable from everywhere in this module, which is where every one of
+    /// them lives.
+    line: (String, Severity),
+    /// Whether [`line`](Self::line) has been written since the last draw.
+    ///
+    /// This is what makes "already said" mean something. Between draws, writes
+    /// compete; across draws they do not, because the operator has seen the
+    /// first one.
+    line_fresh: bool,
+    /// Messages that lost the slot before anyone could read them.
+    ///
+    /// Only `Warn` and above — an overwritten `Ok` is not a loss worth keeping.
+    /// Bounded, and surfaced on the health board, so "the console told me
+    /// nothing" has an answer instead of being true.
+    buried: Vec<(String, Severity)>,
     pub help: bool,
     pub dirty: bool,
     pub quit: bool,
@@ -1218,10 +1247,12 @@ impl App {
             // — before the ways to look things up. `Ctrl-R` leads because
             // reaching a pane is the most-used motion in a tiling console, and
             // a key with no hint is a key nobody finds.
-            status: (
+            line: (
                 "Ctrl-r find · Ctrl-w n add · : search · F1 help".into(),
                 Severity::Info,
             ),
+            line_fresh: false,
+            buried: Vec::new(),
             help: false,
             dirty: true,
             quit: false,
@@ -1353,10 +1384,7 @@ impl App {
         let mirror: Vec<serde_json::Value> = self.alert_log.iter().cloned().collect();
         self.snapshot
             .insert("/console/alerts", serde_json::json!({ "alerts": mirror }));
-        self.status = (
-            format!("⚑ {severity}: {source} — {message}"),
-            alert_severity(severity),
-        );
+        self.say(format!("⚑ {severity}: {source} — {message}"), alert_severity(severity));
         self.dirty = true;
     }
 
@@ -1498,6 +1526,37 @@ impl App {
         // the like. A component type with no running part to observe still has
         // a health, and it is usually the one nobody finds out about.
         reports.extend(self.startup_health.iter().cloned());
+
+        // Messages that lost the status line before anyone could read them.
+        //
+        // The line is one slot, so a burst — startup writes it seven times
+        // before the first draw — can only show its last. Without this the rest
+        // are simply gone, and "the console told me nothing" is TRUE. One row,
+        // not one per message, because the board is a summary and this is
+        // bounded either way.
+        if !self.buried.is_empty() {
+            let worst = self
+                .buried
+                .iter()
+                .map(|(_, s)| *s)
+                .max()
+                .unwrap_or(Severity::Warn);
+            let list: Vec<&str> = self.buried.iter().map(|(m, _)| m.as_str()).collect();
+            let what = format!(
+                "{} message{} you did not see: {}",
+                list.len(),
+                if list.len() == 1 { "" } else { "s" },
+                list.join(" · ")
+            );
+            reports.push((
+                "status:overwritten".to_string(),
+                if worst >= Severity::Error {
+                    super::widget::Health::Down(what)
+                } else {
+                    super::widget::Health::Degraded(what)
+                },
+            ));
+        }
 
         // The LAYOUT: a second console on the same profile runs read-only, so
         // every `:w` it does silently changes nothing. Announced once at
@@ -1976,7 +2035,7 @@ impl App {
         let matches = self.find_matches();
         let sel = self.find.as_ref().map(|f| f.sel).unwrap_or(0);
         let Some(item) = matches.get(sel).map(|h| h.item.clone()) else {
-            self.status = ("nothing matched".into(), Severity::Warn);
+            self.say("nothing matched", Severity::Warn);
             self.find = None;
             self.keys_since = None;
             return;
@@ -1986,7 +2045,7 @@ impl App {
         match item {
             FindItem::Pane { id, label, .. } => {
                 if self.tree.focus_leaf(id) {
-                    self.status = (format!("focused {label}"), Severity::Info);
+                    self.say(format!("focused {label}"), Severity::Info);
                 }
             }
             FindItem::Widget { kind } => {
@@ -2016,7 +2075,7 @@ impl App {
                 if let Some(id) = new_id {
                     self.tree.focus_leaf(id);
                 }
-                self.status = (format!("added {kind}"), Severity::Info);
+                self.say(format!("added {kind}"), Severity::Info);
             }
         }
     }
@@ -2142,10 +2201,7 @@ impl App {
                 Some(action) => format!("→ {action}"),
                 None => "(no binding)".to_string(),
             };
-            self.status = (
-                format!("key: {} {bound}   — `:keys` to stop", chord.display()),
-                Severity::Info,
-            );
+            self.say(format!("key: {} {bound}   — `:keys` to stop", chord.display()), Severity::Info);
         }
         // Ctrl-C quits, from ANY state — modal, text prompt, or normal.
         //
@@ -2753,11 +2809,11 @@ impl App {
             Field::Name => self.commit_rename(super::render::RenameTarget::Pane(id), value),
             Field::Mode => {
                 self.set_leaf_config(id, &serde_json::json!({ "mode": value }));
-                self.status = (format!("mode: {value}"), Severity::Ok);
+                self.say(format!("mode: {value}"), Severity::Ok);
             }
             Field::Description => {
                 self.set_leaf_config(id, &serde_json::json!({ "description": value }));
-                self.status = ("description saved".into(), Severity::Ok);
+                self.say("description saved", Severity::Ok);
             }
         }
     }
@@ -2826,7 +2882,7 @@ impl App {
         let current = self.focused_refresh();
         let next = super::config_modal::step_interval(&current, delta);
         self.set_leaf_config(id, &serde_json::json!({ "refresh": next }));
-        self.status = (format!("refresh: {next}"), Severity::Info);
+        self.say(format!("refresh: {next}"), Severity::Info);
     }
 
     /// The poll cadence: the FASTEST interval any visible widget asks for, and
@@ -2950,7 +3006,7 @@ impl App {
             return;
         };
         self.set_leaf_config(id, &serde_json::json!({ "source": name }));
-        self.status = (format!("source: {name}"), Severity::Ok);
+        self.say(format!("source: {name}"), Severity::Ok);
     }
 
     /// The focused pane's widget kind — the status bar's right-hand label, the
@@ -3107,10 +3163,7 @@ impl App {
         let Some(verb) = parts.next() else { return };
         let rest: Vec<&str> = parts.collect();
         let Some(c) = super::command::resolve(verb) else {
-            self.status = (
-                format!("unknown command: {verb} (`:commands` lists them)"),
-                Severity::Warn,
-            );
+            self.say(format!("unknown command: {verb} (`:commands` lists them)"), Severity::Warn);
             return;
         };
         self.run_action(c, &rest);
@@ -3134,13 +3187,13 @@ impl App {
                 Some(t) => self.dispatch_request(super::widget::Request::New {
                     type_name: (*t).to_string(),
                 }),
-                None => self.status = (format!("usage: {}", c.usage()), Severity::Warn),
+                None => self.say(format!("usage: {}", c.usage()), Severity::Warn),
             },
             "search" => self.cmd_search(rest),
             "find" => self.open_find(&rest.join(" ")),
             "move" => match rest.first().and_then(|a| a.parse::<usize>().ok()) {
                 Some(n) => self.move_to_workspace(n),
-                None => self.status = (format!("usage: {}", c.usage()), Severity::Warn),
+                None => self.say(format!("usage: {}", c.usage()), Severity::Warn),
             },
             "theme" => self.cmd_container_theme(rest, c),
             "fixed" => self.set_container_fixed(true),
@@ -3150,7 +3203,7 @@ impl App {
                 Some(&"reset") => {
                     self.perf.reset();
                     self.publish_perf();
-                    self.status = ("frame counters reset".into(), Severity::Ok);
+                    self.say("frame counters reset", Severity::Ok);
                     self.dirty = true;
                 }
                 _ => {
@@ -3160,7 +3213,8 @@ impl App {
             },
             "keys" => {
                 self.key_echo = !self.key_echo;
-                self.status = if self.key_echo {
+                {
+                    let (m, sv): (String, Severity) = if self.key_echo {
                     (
                         "key echo ON — press a key to see how it arrived".into(),
                         Severity::Ok,
@@ -3168,6 +3222,8 @@ impl App {
                 } else {
                     ("key echo off".into(), Severity::Info)
                 };
+                    self.say(m, sv);
+                }
             }
             "commands" => self.cmd_commands(),
             "help" => self.show_keys(),
@@ -3175,7 +3231,7 @@ impl App {
             // than ignored so a command added to one and not the other is
             // visible instead of silently doing nothing.
             other => {
-                self.status = (
+                self.say(
                     format!("command '{other}' is registered but not implemented"),
                     Severity::Warn,
                 )
@@ -3260,7 +3316,7 @@ impl App {
             // one of three floats should not throw the operator back down to
             // the tiling layer.
             self.float_focus = (!self.floats.is_empty()).then(|| self.floats.len() - 1);
-            self.status = ("float closed".into(), Severity::Info);
+            self.say("float closed", Severity::Info);
         }
         self.dirty = true;
     }
@@ -3303,7 +3359,7 @@ impl App {
                 // reappeared there would have to be hunted for.
                 self.tree.insert_beside_focus(tile);
                 self.tree.focus_leaf(id);
-                self.status = ("tiled".into(), Severity::Info);
+                self.say("tiled", Severity::Info);
             }
             Some(_) => {}
             // Tiled → floating.
@@ -3311,7 +3367,7 @@ impl App {
                 let Some(tile) = self.tree.take_focused() else {
                     // The root split IS the tiling layer; floating it would
                     // leave nothing to float over.
-                    self.status = ("nothing to float".into(), Severity::Warn);
+                    self.say("nothing to float", Severity::Warn);
                     return;
                 };
                 let mut place = super::tile::FloatRect::default();
@@ -3323,7 +3379,7 @@ impl App {
                 place.clamp();
                 self.floats.push(Float { tile, place });
                 self.float_focus = Some(self.floats.len() - 1);
-                self.status = ("floating".into(), Severity::Info);
+                self.say("floating", Severity::Info);
             }
         }
         self.dirty = true;
@@ -3341,7 +3397,7 @@ impl App {
     /// key reaches everything rather than needing a second for "which float".
     fn cycle_float_focus(&mut self) {
         if self.floats.is_empty() {
-            self.status = ("no floating panes".into(), Severity::Info);
+            self.say("no floating panes", Severity::Info);
             return;
         }
         self.float_focus = match self.float_focus {
@@ -3398,16 +3454,14 @@ impl App {
         // workspace strip into a split, which is not a thing `:dynamic` was
         // ever meant to be able to do.
         if !on && self.tree.focus_path().len() <= 1 {
-            self.status = (
-                "the workspace container is always fixed".into(),
-                Severity::Warn,
-            );
+            self.say("the workspace container is always fixed", Severity::Warn);
             self.dirty = true;
             return;
         }
         let sel = self.selected;
         let ok = self.focused_layer_mut().set_parent_fixed(sel, on);
-        self.status = if ok {
+        {
+            let (m, sv): (String, Severity) = if ok {
             (
                 if on {
                     "container fixed — layout changes refused".into()
@@ -3419,6 +3473,8 @@ impl App {
         } else {
             ("nothing to fix here".into(), Severity::Warn)
         };
+            self.say(m, sv);
+        }
         self.dirty = true;
     }
 
@@ -3440,17 +3496,20 @@ impl App {
                 let ok = self.focused_layer_mut().with_container_config(sel, |cfg| {
                     cfg.remove("theme");
                 });
-                self.status = match (ok, had) {
+                {
+                    let (m, sv): (String, Severity) = match (ok, had) {
                     (false, _) => ("no container here to theme".into(), Severity::Warn),
                     (true, false) => ("this container had no theme override".into(), Severity::Info),
                     (true, true) => ("theme override cleared".into(), Severity::Ok),
                 };
+                    self.say(m, sv);
+                }
             }
             [key, value @ ..] if !value.is_empty() => {
                 let raw = value.join(" ");
                 self.set_container_theme_key(key, &raw);
             }
-            _ => self.status = (format!("usage: {}", c.usage()), Severity::Warn),
+            _ => self.say(format!("usage: {}", c.usage()), Severity::Warn),
         }
         // NOT saved here. `save_layout_now` reports "layout saved", which would
         // land on top of the message this command just wrote — including the
@@ -3492,10 +3551,7 @@ impl App {
         let over = match serde_json::from_value::<super::theme::Overlay>(candidate.clone()) {
             Ok(o) => o,
             Err(_) => {
-                self.status = (
-                    format!("{key:?} is not a theme key — see console/theme.toml"),
-                    Severity::Warn,
-                );
+                self.say(format!("{key:?} is not a theme key — see console/theme.toml"), Severity::Warn);
                 return;
             }
         };
@@ -3504,7 +3560,7 @@ impl App {
         // same reason and with the same words.
         let (_, problems) = over.apply_reporting(self.theme);
         if let Some(first) = problems.first() {
-            self.status = (first.clone(), Severity::Warn);
+            self.say(first.clone(), Severity::Warn);
             return;
         }
 
@@ -3512,7 +3568,8 @@ impl App {
         let ok = self.focused_layer_mut().with_container_config(sel, |cfg| {
             cfg.insert("theme".into(), candidate);
         });
-        self.status = if ok {
+        {
+            let (m, sv): (String, Severity) = if ok {
             (
                 format!("theme.{key} = {raw} for this container"),
                 Severity::Ok,
@@ -3520,6 +3577,8 @@ impl App {
         } else {
             ("no container here to theme".into(), Severity::Warn)
         };
+            self.say(m, sv);
+        }
     }
 
     /// Report container theme overrides the renderer cannot use.
@@ -3561,7 +3620,8 @@ impl App {
         };
         // Say how many, not just the first — a count is the difference between
         // "one typo" and "this file is wrong throughout".
-        self.status = if problems.len() == 1 {
+        {
+            let (m, sv): (String, Severity) = if problems.len() == 1 {
             (first.clone(), Severity::Warn)
         } else {
             (
@@ -3569,6 +3629,8 @@ impl App {
                 Severity::Warn,
             )
         };
+            self.say(m, sv);
+        }
         self.health.insert(
             "config:theme".into(),
             (
@@ -3594,7 +3656,7 @@ impl App {
     /// not ask for and now has to close.
     fn goto_workspace(&mut self, n: usize) {
         let Tile::Split { children, .. } = &self.tree else {
-            self.status = ("no workspaces here".into(), Severity::Warn);
+            self.say("no workspaces here", Severity::Warn);
             return;
         };
         let have = children.len();
@@ -3602,7 +3664,7 @@ impl App {
             if let Tile::Split { focused, .. } = &mut self.tree {
                 *focused = n - 1;
             }
-            self.status = (format!("workspace {n}"), Severity::Info);
+            self.say(format!("workspace {n}"), Severity::Info);
             return;
         }
         if n == have + 1 && n <= MAX_WORKSPACES {
@@ -3621,13 +3683,10 @@ impl App {
                 *focused = children.len() - 1;
             }
             self.tree.normalize();
-            self.status = (format!("workspace {n} — new"), Severity::Ok);
+            self.say(format!("workspace {n} — new"), Severity::Ok);
             return;
         }
-        self.status = (
-            format!("workspace {n} does not exist — {} is next", have + 1),
-            Severity::Warn,
-        );
+        self.say(format!("workspace {n} does not exist — {} is next", have + 1), Severity::Warn);
     }
 
     /// `focus parent` — select the container ABOVE the current selection.
@@ -3645,7 +3704,7 @@ impl App {
         // its own root and has no strip, so it goes to `[]`.
         let floor = usize::from(self.float_focus.is_none());
         if here.len() <= floor || path.is_empty() {
-            self.status = ("already the outermost container".into(), Severity::Info);
+            self.say("already the outermost container", Severity::Info);
             return;
         }
         let up = &here[..here.len() - 1];
@@ -3663,7 +3722,7 @@ impl App {
     /// `focus child` — step the selection back down toward the focused pane.
     fn focus_child(&mut self) {
         let Some(_) = self.selected else {
-            self.status = ("no container selected".into(), Severity::Info);
+            self.say("no container selected", Severity::Info);
             return;
         };
         let layer = self.focused_layer();
@@ -3673,7 +3732,7 @@ impl App {
         // bottom: below that is the pane, which is not a container.
         if here.len() + 1 >= path.len() {
             self.selected = None;
-            self.status = ("selection cleared — commands act on this pane".into(), Severity::Info);
+            self.say("selection cleared — commands act on this pane", Severity::Info);
             self.dirty = true;
             return;
         }
@@ -3693,10 +3752,7 @@ impl App {
             Some(t @ Tile::Split { layout, .. }) => (layout.as_str(), t.pane_count()),
             _ => ("container", 0),
         };
-        self.status = (
-            format!("selected: {kind} container, {panes} pane(s)"),
-            Severity::Info,
-        );
+        self.say(format!("selected: {kind} container, {panes} pane(s)"), Severity::Info);
         self.dirty = true;
     }
 
@@ -3714,10 +3770,7 @@ impl App {
     fn add_data_grid(&mut self) {
         self.focused_layer_mut()
             .add_widget(super::tile::WidgetSpec::new("source"));
-        self.status = (
-            "data grid added — `i` then SOURCE to point it at its data".into(),
-            Severity::Ok,
-        );
+        self.say("data grid added — `i` then SOURCE to point it at its data", Severity::Ok);
         self.dirty = true;
     }
 
@@ -3777,37 +3830,86 @@ impl App {
             "at": chrono::Local::now().format("%H:%M:%S").to_string(),
         });
         self.publish_action_event(event);
-        self.status = (
-            format!("{} → {} on {what}", action.label(), action.event()),
-            Severity::Ok,
-        );
+        self.say(format!("{} → {} on {what}", action.label(), action.event()), Severity::Ok);
         self.dirty = true;
     }
 
-    /// Write the status line, but never over an ERROR already on it.
+    /// What is on the status line — its text and its severity.
+    pub fn status(&self) -> (&str, Severity) {
+        (&self.line.0, self.line.1)
+    }
+
+    /// Say something on the status line — the answer to what the operator just
+    /// did.
     ///
-    /// The status line is one slot with about ninety writers, none of which asks
-    /// whether anything was already said this frame. Between two draws that is a
-    /// message destroyed: the run loop reports a route failure as `Error` and
-    /// then, in the same iteration and before the next draw, writes
-    /// `reconnecting…` as `Warn` over it. The failure is deduplicated inside the
-    /// fetcher, so it is never said again until that route succeeds — the
-    /// operator gets a spinner and no reason for it.
+    /// **Every write goes through here or through [`note`](Self::note).** The
+    /// line is one slot and had ninety-five writers, none of which asked whether
+    /// it was already carrying something, so two messages between draws meant one
+    /// destroyed with no trace.
     ///
-    /// So: an ERROR is the only thing that cannot be stepped on. Not "never
-    /// lower the severity" — the `reconnected` note is quieter than the
-    /// `reconnecting…` it must clear, and a banner that outlives the condition
-    /// is its own bug. A diagnosis is the thing worth protecting; ordinary
-    /// progress replacing ordinary progress is what a status line is for.
+    /// This one always WINS, because the operator is waiting for it: they
+    /// pressed a key, and the response to that key is the thing to show. What
+    /// changes is that the message it displaces is no longer gone — if it had
+    /// not been drawn yet and was worth reading, it is
+    /// kept rather than dropped, and surfaced on the health board.
     ///
-    /// This is the rule for the writers that KNOW they may be stepping on
-    /// something. It is not a general solution — the other writers still assign
-    /// the field directly, and making all ninety arbitrate is a wider change
-    /// than a bug fix should smuggle in. The class is in the tracked list with
-    /// its evidence.
-    pub(crate) fn note(&mut self, msg: impl Into<String>, sev: Severity) {
-        if self.status.1 != Severity::Error {
-            self.status = (msg.into(), sev);
+    /// The other half of the rule is [`note`](Self::note), for messages nobody
+    /// asked for.
+    pub fn say(&mut self, msg: impl Into<String>, sev: Severity) {
+        // A message nobody repaints for is a message nobody reads — and it would
+        // leave `line_fresh` set, so the next frame's writes would arbitrate
+        // against something that was never on screen.
+        self.dirty = true;
+        let loser = std::mem::replace(&mut self.line, (msg.into(), sev));
+        if self.line_fresh {
+            self.bury(loser);
+        }
+        self.line_fresh = true;
+    }
+
+    /// Say something the operator did not ask for — background progress.
+    ///
+    /// Unlike [`say`](Self::say) this one YIELDS to a louder message that has
+    /// not been drawn yet. That asymmetry is the fix: the run loop reported a
+    /// route failure as `Error` and then wrote `reconnecting…` as `Warn` over it
+    /// in the same iteration, with no draw between, and the failure is
+    /// deduplicated inside the fetcher — so it was never said again until that
+    /// route succeeded. The operator got a spinner and no reason for it, which
+    /// is the exact silence the route-failure message exists to end.
+    ///
+    /// It yields only to something UNREAD. Once a message has been drawn the
+    /// contest is over, which is what lets the quiet `reconnected` clear the
+    /// louder `reconnecting…` banner it replaces — a banner that outlives its
+    /// condition is its own bug.
+    pub fn note(&mut self, msg: impl Into<String>, sev: Severity) {
+        self.dirty = true;
+        if self.line_fresh && sev < self.line.1 {
+            self.bury((msg.into(), sev));
+            return;
+        }
+        let loser = std::mem::replace(&mut self.line, (msg.into(), sev));
+        if self.line_fresh {
+            self.bury(loser);
+        }
+        self.line_fresh = true;
+    }
+
+    /// Keep a message nobody got to read, if it was worth reading.
+    ///
+    /// `Warn` and above only — an overwritten `Ok` is not a loss. Deduplicated,
+    /// because a loop reporting the same failure every tick would otherwise fill
+    /// the board with one sentence.
+    fn bury(&mut self, (msg, sev): (String, Severity)) {
+        /// Enough to explain a burst at startup; small enough that nothing here
+        /// grows without bound.
+        const KEEP: usize = 20;
+        if sev < Severity::Warn || self.buried.iter().any(|(m, _)| *m == msg) {
+            return;
+        }
+        self.buried.push((msg, sev));
+        let over = self.buried.len().saturating_sub(KEEP);
+        if over > 0 {
+            self.buried.drain(..over);
         }
     }
 
@@ -3855,7 +3957,7 @@ impl App {
     /// it went, since the operator cannot see it land.
     fn move_to_workspace(&mut self, n: usize) {
         if !(1..=MAX_WORKSPACES).contains(&n) {
-            self.status = (format!("workspaces are 1-{MAX_WORKSPACES}"), Severity::Warn);
+            self.say(format!("workspaces are 1-{MAX_WORKSPACES}"), Severity::Warn);
             return;
         }
         // Where we are NOW, by id — not by index. Taking the pane can empty the
@@ -3877,7 +3979,7 @@ impl App {
             None => self.tree.take_focused().map(|t| (t, None)),
         };
         let Some((node, place)) = node else {
-            self.status = ("nothing to move".into(), Severity::Warn);
+            self.say("nothing to move", Severity::Warn);
             return;
         };
         let moved = node.id();
@@ -3893,10 +3995,7 @@ impl App {
             // is what fills it, and the `empty` placeholder a switch adds would
             // have to be closed by hand afterwards.
             if n != have + 1 {
-                self.status = (
-                    format!("workspace {n} does not exist — {} is next", have + 1),
-                    Severity::Warn,
-                );
+                self.say(format!("workspace {n} does not exist — {} is next", have + 1), Severity::Warn);
                 // Put it back WHERE IT WAS. A float returned to the tiling
                 // tree is a float destroyed, and the message above says the
                 // move did not happen — so the layout must not have changed.
@@ -3937,7 +4036,7 @@ impl App {
                 self.tree.focus_leaf(moved);
             }
         }
-        self.status = (format!("moved to workspace {n}"), Severity::Ok);
+        self.say(format!("moved to workspace {n}"), Severity::Ok);
         self.dirty = true;
     }
 
@@ -3970,11 +4069,11 @@ impl App {
         match existing {
             Some(id) => {
                 self.tree.focus_leaf(id);
-                self.status = (format!("{what}: here"), Severity::Info);
+                self.say(format!("{what}: here"), Severity::Info);
             }
             None => {
                 self.tree.add_widget(spec_from_pick(kind));
-                self.status = (format!("{what}: opened"), Severity::Ok);
+                self.say(format!("{what}: opened"), Severity::Ok);
             }
         }
         // The board is assembled on a heartbeat; asking for it should not mean
@@ -3989,7 +4088,7 @@ impl App {
     fn cmd_search(&mut self, rest: &[&str]) {
         let term = rest.join(" ");
         let Some(id) = self.focused_pane().map(Tile::id) else {
-            self.status = ("nothing focused".into(), Severity::Warn);
+            self.say("nothing focused", Severity::Warn);
             return;
         };
         match self.store.get_mut(&id).and_then(|w| w.grid_mut()) {
@@ -3997,15 +4096,18 @@ impl App {
                 g.set_query(&term);
                 // Report what the GRID holds, not what was typed — if the two
                 // ever differ, the status line should show the truth.
-                self.status = if g.query().is_empty() {
+                {
+                    let (m, sv): (String, Severity) = if g.query().is_empty() {
                     ("search cleared".into(), Severity::Info)
                 } else {
                     (format!("search: {}", g.query()), Severity::Info)
                 };
+                    self.say(m, sv);
+                }
             }
             None => {
-                self.status = (
-                    "the focused widget has nothing to search".into(),
+                self.say(
+                    "the focused widget has nothing to search",
                     Severity::Warn,
                 )
             }
@@ -4020,7 +4122,7 @@ impl App {
             .map(|(usage, help)| format!("{usage} — {help}"))
             .collect::<Vec<_>>()
             .join(" · ");
-        self.status = (list, Severity::Info);
+        self.say(list, Severity::Info);
     }
 
     /// `:rename [tab|widget] [name]` — rename the focused tab or pane.
@@ -4092,7 +4194,7 @@ impl App {
                 Severity::Warn,
             ),
         };
-        self.status = (msg, sev);
+        self.say(msg, sev);
         self.dirty = true;
     }
 
@@ -4103,13 +4205,13 @@ impl App {
         };
         let target = if what == "tab" {
             let Some(id) = self.focused_root_tab() else {
-                self.status = ("no tab to rename".into(), Severity::Warn);
+                self.say("no tab to rename", Severity::Warn);
                 return;
             };
             super::render::RenameTarget::Tab(id)
         } else {
             let Some(id) = self.focused_pane().map(Tile::id) else {
-                self.status = ("nothing focused".into(), Severity::Warn);
+                self.say("nothing focused", Severity::Warn);
                 return;
             };
             super::render::RenameTarget::Pane(id)
@@ -4120,10 +4222,7 @@ impl App {
                 buf: self.current_name(target),
                 target,
             });
-            self.status = (
-                format!("rename — Enter saves, Esc cancels ({})", c.usage()),
-                Severity::Info,
-            );
+            self.say(format!("rename — Enter saves, Esc cancels ({})", c.usage()), Severity::Info);
         } else {
             self.commit_rename(target, name.trim());
         }
@@ -4211,13 +4310,16 @@ impl App {
             },
             super::render::RenameTarget::Pane(id) => walk(&mut self.tree, id, slot),
         };
-        self.status = if done {
+        {
+            let (m, sv): (String, Severity) = if done {
             self.dirty = true;
             let now = self.current_name(target);
             (format!("renamed: {now}"), Severity::Ok)
         } else {
             ("nothing to rename".into(), Severity::Warn)
         };
+            self.say(m, sv);
+        }
     }
 
     /// Keys while a rename is in progress. Returns whether it took the key.
@@ -4233,7 +4335,7 @@ impl App {
         match k.code {
             KeyCode::Esc => {
                 self.rename = None;
-                self.status = ("rename cancelled".into(), Severity::Info);
+                self.say("rename cancelled", Severity::Info);
             }
             KeyCode::Enter => {
                 let r = self.rename.take().expect("rename is some");
@@ -4254,7 +4356,7 @@ impl App {
     /// `:tab <n|name>` — focus a root tab by 1-based index or by leaf name.
     fn cmd_tab(&mut self, rest: &[&str]) {
         if rest.is_empty() {
-            self.status = ("usage: workspace <1-9|name>".into(), Severity::Warn);
+            self.say("usage: workspace <1-9|name>", Severity::Warn);
             return;
         }
         // The WHOLE remainder is the name: `:rename` accepts a name with spaces,
@@ -4270,10 +4372,7 @@ impl App {
             if (1..=MAX_WORKSPACES).contains(&n) {
                 self.goto_workspace(n);
             } else {
-                self.status = (
-                    format!("workspaces are 1-{MAX_WORKSPACES}"),
-                    Severity::Warn,
-                );
+                self.say(format!("workspaces are 1-{MAX_WORKSPACES}"), Severity::Warn);
             }
             self.dirty = true;
             return;
@@ -4309,14 +4408,14 @@ impl App {
                     *focused = i;
                 }
             }
-            None => self.status = (format!("no tab: {arg}"), Severity::Warn),
+            None => self.say(format!("no tab: {arg}"), Severity::Warn),
         }
     }
 
     /// Persist the layout now (`:w`), honoring read-only mode.
     fn save_layout_now(&mut self) {
         if self.read_only {
-            self.status = ("layout is read-only".into(), Severity::Warn);
+            self.say("layout is read-only", Severity::Warn);
             return;
         }
         // The floating layer goes with the tree. A float that vanished on
@@ -4331,8 +4430,8 @@ impl App {
             })
             .collect();
         match persist::save_with_floats(&self.layout_path, &self.tree, &floats) {
-            Ok(()) => self.status = ("layout saved".into(), Severity::Ok),
-            Err(e) => self.status = (e.to_string(), Severity::Error),
+            Ok(()) => self.say("layout saved", Severity::Ok),
+            Err(e) => self.say(e.to_string(), Severity::Error),
         }
     }
 
@@ -4912,10 +5011,7 @@ impl App {
                 self.dirty = true;
             }
             Request::Submit { source, keys } => {
-                self.status = (
-                    format!("submitted {} record(s) from {source}", keys.len()),
-                    Severity::Ok,
-                );
+                self.say(format!("submitted {} record(s) from {source}", keys.len()), Severity::Ok);
             }
             other => self.effects.push(other),
         }
@@ -5069,7 +5165,7 @@ impl App {
                 else {
                     // Nothing matched: say so rather than closing on a query
                     // the operator is still editing.
-                    self.status = ("nothing matched".into(), Severity::Warn);
+                    self.say("nothing matched", Severity::Warn);
                     return;
                 };
                 let place = picker.place;
@@ -5185,10 +5281,7 @@ impl App {
                 // Refused, and it SAYS so. A fixed container that silently
                 // ignored the key would read as a broken key rather than as a
                 // container the operator chose to pin.
-                self.status = (
-                    "this container is fixed — `:dynamic` to unpin it".into(),
-                    Severity::Warn,
-                );
+                self.say("this container is fixed — `:dynamic` to unpin it", Severity::Warn);
             }
             "layout-toggle-split" => {
                 let sel = self.selected;
@@ -5239,7 +5332,7 @@ impl App {
                 match super::command::resolve(verb) {
                     Some(c) => self.run_action(c, &rest),
                     None => {
-                        self.status = (
+                        self.say(
                             format!("binding '{other}' names no action or command"),
                             Severity::Warn,
                         )
@@ -5298,10 +5391,7 @@ impl App {
                 ),
             );
             if changed {
-                self.status = (
-                    format!("`{name}`: two panes want different settings — the first is running"),
-                    Severity::Warn,
-                );
+                self.say(format!("`{name}`: two panes want different settings — the first is running"), Severity::Warn);
             }
         }
 
@@ -5565,11 +5655,14 @@ impl App {
         // An alarm outranks whatever the console last said. A "saved" sitting
         // where "LIVE BROKER ARMED" should be is the one failure mode this
         // chrome exists to prevent.
-        let (msg, sev) = &self.status;
+        // Drawn NOW, so whatever is written next is not competing with this —
+        // the operator has read it. This is the one place `line_fresh` clears,
+        // because being seen is what ends the contest.
+        self.line_fresh = false;
+        let (msg, sev) = self.status();
         let (message, severity) = match alarm {
             Some(a) => (a, Severity::Error),
-            None if matches!(sev, Severity::Warn | Severity::Error) => (msg.as_str(), *sev),
-            None => (msg.as_str(), *sev),
+            None => (msg, sev),
         };
         let progress = self.progress_view();
         super::chrome::render_status(
@@ -6044,10 +6137,7 @@ impl App {
             return;
         };
         let Some(cmd) = row.command.clone() else {
-            self.status = (
-                format!("{} is a key, not a command", row.keys),
-                Severity::Info,
-            );
+            self.say(format!("{} is a key, not a command", row.keys), Severity::Info);
             return;
         };
         self.help = false;
@@ -6293,13 +6383,18 @@ impl App {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    // The message is said AFTER the borrow of `relations` ends —
+                    // `say` needs `&mut self`.
+                    let mut empty = false;
                     if let Some(rel) = &mut self.relations {
                         if options.is_empty() {
-                            self.status =
-                                (format!("no '{target}' records to link"), Severity::Warn);
+                            empty = true;
                         } else {
                             rel.picker = Some((options, 0));
                         }
+                    }
+                    if empty {
+                        self.say(format!("no '{target}' records to link"), Severity::Warn);
                     }
                 }
             }
@@ -6669,7 +6764,7 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // and wonders why their text is not there. Said once, where it can be
         // read: `eprintln!` here is written under the alternate screen.
         if let Some(first) = problems.first() {
-            app.status = (
+            app.note(
                 if problems.len() == 1 {
                     first.clone()
                 } else {
@@ -6753,7 +6848,7 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // files existed has just had them created, and where they are is the
         // useful half of that.
         let dir = crate::client::paths::config_dir().join("console");
-        app.status = (
+        app.note(
             format!(
                 "wrote {} default config file(s) to {}",
                 seeded.len(),
@@ -6767,12 +6862,9 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     // named rather than just not happening.
     app.check_container_themes();
     if let Some(note) = loaded.note {
-        app.status = (note, Severity::Warn);
+        app.note(note, Severity::Warn);
     } else if !have_write {
-        app.status = (
-            "layout read-only — another console owns it".into(),
-            Severity::Warn,
-        );
+        app.note("layout read-only — another console owns it", Severity::Warn);
     }
     let mut fetcher = Fetcher::new(client.clone());
 
@@ -6941,7 +7033,7 @@ fn event_loop(
         // widgets and no explanation at all. Deduplicated inside the fetcher,
         // so one dead route does not repaint the status line every poll.
         if let Some(err) = fetcher.take_error() {
-            app.status = (err, Severity::Error);
+            app.note(err, Severity::Error);
             app.dirty = true;
         }
         // Reconnect: while unreachable, periodically re-resolve the client so a
@@ -7099,11 +7191,11 @@ fn run_effect(
         }
         Request::Delete { id, .. } => match block_on(client.delete_record(&id)) {
             Ok(()) => {
-                app.status = (format!("deleted {id}"), Severity::Ok);
+                app.say(format!("deleted {id}"), Severity::Ok);
                 *last_refresh = Instant::now() - REFRESH;
                 fetcher.invalidate();
             }
-            Err(e) => app.status = (e.to_string(), Severity::Error),
+            Err(e) => app.say(e.to_string(), Severity::Error),
         },
         Request::Save {
             type_name,
@@ -7116,19 +7208,16 @@ fn run_effect(
             };
             match result {
                 Ok(_) => {
-                    app.status = (
-                        if record_id.is_some() {
+                    app.say(if record_id.is_some() {
                             "saved"
                         } else {
                             "created"
                         }
-                        .to_string(),
-                        Severity::Ok,
-                    );
+                        .to_string(), Severity::Ok);
                     *last_refresh = Instant::now() - REFRESH;
                     fetcher.invalidate();
                 }
-                Err(e) => app.status = (e.to_string(), Severity::Error),
+                Err(e) => app.say(e.to_string(), Severity::Error),
             }
         }
         Request::EditPlugin { name } => {
@@ -7156,11 +7245,11 @@ fn run_effect(
             let body = serde_json::json!({ "enabled": enabled, "config": config, "secrets": {} });
             match block_on(client.put_plugin_override(&name, &body)) {
                 Ok(_) => {
-                    app.status = (format!("saved plugin {name}"), Severity::Ok);
+                    app.say(format!("saved plugin {name}"), Severity::Ok);
                     *last_refresh = Instant::now() - REFRESH;
                     fetcher.invalidate();
                 }
-                Err(e) => app.status = (e.to_string(), Severity::Error),
+                Err(e) => app.say(e.to_string(), Severity::Error),
             }
         }
         Request::Relations { type_name, id } => {
@@ -7169,19 +7258,19 @@ fn run_effect(
         Request::Link { from, edge, to } => {
             match block_on(client.relate(&from, &edge, &to, true)) {
                 Ok(()) => {
-                    app.status = ("linked".into(), Severity::Ok);
+                    app.say("linked", Severity::Ok);
                     refresh_relations(app, client);
                 }
-                Err(e) => app.status = (e.to_string(), Severity::Error),
+                Err(e) => app.say(e.to_string(), Severity::Error),
             }
         }
         Request::Unlink { from, edge, to } => {
             match block_on(client.relate(&from, &edge, &to, false)) {
                 Ok(()) => {
-                    app.status = ("unlinked".into(), Severity::Ok);
+                    app.say("unlinked", Severity::Ok);
                     refresh_relations(app, client);
                 }
-                Err(e) => app.status = (e.to_string(), Severity::Error),
+                Err(e) => app.say(e.to_string(), Severity::Error),
             }
         }
     }
@@ -7335,10 +7424,7 @@ fn edit_source_sql(app: &mut App, terminal: &mut ratatui::DefaultTerminal) {
     // A `.sql` suffix is what makes the editor syntax-highlight it.
     let path = std::env::temp_dir().join(format!("quantui-source-{id}.sql"));
     if let Err(e) = std::fs::write(&path, &before) {
-        app.status = (
-            format!("cannot write {}: {e}", path.display()),
-            Severity::Error,
-        );
+        app.say(format!("cannot write {}: {e}", path.display()), Severity::Error);
         return;
     }
 
@@ -7367,19 +7453,19 @@ fn edit_source_sql(app: &mut App, terminal: &mut ratatui::DefaultTerminal) {
         Ok(st) if st.success() => match std::fs::read_to_string(&path) {
             Ok(after) if after != before => {
                 app.set_leaf_config(id, &serde_json::json!({ "sql": after }));
-                app.status = ("source query saved".into(), Severity::Ok);
+                app.say("source query saved", Severity::Ok);
             }
-            Ok(_) => app.status = ("source query unchanged".into(), Severity::Info),
-            Err(e) => app.status = (format!("cannot read it back: {e}"), Severity::Error),
+            Ok(_) => app.say("source query unchanged", Severity::Info),
+            Err(e) => app.say(format!("cannot read it back: {e}"), Severity::Error),
         },
         // A non-zero exit is the editor's way of saying "discard this".
         Ok(_) => {
-            app.status = (
-                "editor exited non-zero — nothing saved".into(),
+            app.say(
+                "editor exited non-zero — nothing saved",
                 Severity::Warn,
             )
         }
-        Err(e) => app.status = (format!("cannot run {editor}: {e}"), Severity::Error),
+        Err(e) => app.say(format!("cannot run {editor}: {e}"), Severity::Error),
     }
     let _ = std::fs::remove_file(&path);
 }
@@ -7582,7 +7668,7 @@ mod tests {
         assert!(f.contains("ORDER FLOW"), "spaces and all: {f}");
         // `:tab <name>` finds it under the new name.
         app.run_command("tab Order Flow");
-        assert!(!app.status.0.starts_with("no tab"), "{}", app.status.0);
+        assert!(!app.status().0.starts_with("no tab"), "{}", app.status().0);
 
         // An empty name clears it, putting the node back on its derived label
         // rather than leaving a blank nobody can name.
@@ -7705,16 +7791,16 @@ mod tests {
         assert_eq!(app.cmdline.as_deref(), Some("tab monitor"));
         app.handle_key(key(KeyCode::Enter, false));
         assert!(
-            !app.status.0.starts_with("no tab"),
+            !app.status().0.starts_with("no tab"),
             "the completed line resolved: {}",
-            app.status.0
+            app.status().0
         );
 
         // And the label as DRAWN resolves as well.
         app.run_command("tab MONITOR");
-        assert!(!app.status.0.starts_with("no tab"), "{}", app.status.0);
+        assert!(!app.status().0.starts_with("no tab"), "{}", app.status().0);
         app.run_command("tab nosuchtab");
-        assert!(app.status.0.starts_with("no tab"), "{}", app.status.0);
+        assert!(app.status().0.starts_with("no tab"), "{}", app.status().0);
     }
 
     /// Clicking another config tab while typing a DETAIL field does not wedge
@@ -8967,7 +9053,7 @@ mod tests {
                 .map(|g| g.query().to_string()),
             Some("RUNNING".to_string())
         );
-        assert!(app.status.0.contains("RUNNING"), "{}", app.status.0);
+        assert!(app.status().0.contains("RUNNING"), "{}", app.status().0);
 
         // No term clears it, rather than searching for the empty string.
         app.run_command("search");
@@ -9013,9 +9099,9 @@ mod tests {
             crossterm::event::KeyModifiers::CONTROL,
         ));
         assert!(
-            app.status.0.contains("search"),
+            app.status().0.contains("search"),
             "the binding ran the command: {}",
-            app.status.0
+            app.status().0
         );
 
         // A binding naming nothing is REPORTED — a silent no-op key would look
@@ -9027,19 +9113,19 @@ mod tests {
             KeyCode::Char('g'),
             crossterm::event::KeyModifiers::CONTROL,
         ));
-        assert!(app.status.0.contains("nonsense"), "{}", app.status.0);
+        assert!(app.status().0.contains("nonsense"), "{}", app.status().0);
     }
 
     #[test]
     fn an_unknown_command_points_at_the_listing() {
         let mut app = sample_app();
         app.run_command("frobnicate");
-        assert!(app.status.0.contains("unknown command"), "{}", app.status.0);
-        assert!(app.status.0.contains(":commands"), "{}", app.status.0);
+        assert!(app.status().0.contains("unknown command"), "{}", app.status().0);
+        assert!(app.status().0.contains(":commands"), "{}", app.status().0);
         // ...and the listing itself covers the whole registry.
         app.run_command("commands");
         for c in super::super::command::ALL {
-            assert!(app.status.0.contains(c.name), "{} listed", c.name);
+            assert!(app.status().0.contains(c.name), "{} listed", c.name);
         }
     }
 
@@ -9080,16 +9166,16 @@ mod tests {
             let mut app = sample_app();
             app.run_command(c.name);
             assert!(
-                !app.status.0.contains("not implemented"),
+                !app.status().0.contains("not implemented"),
                 "`{}` is in the registry with no dispatch arm: {}",
                 c.name,
-                app.status.0
+                app.status().0
             );
             assert!(
-                !app.status.0.contains("unknown command"),
+                !app.status().0.contains("unknown command"),
                 "`{}` does not resolve: {}",
                 c.name,
-                app.status.0
+                app.status().0
             );
             // And by every alias, which is the spelling an operator's muscle
             // memory reaches for.
@@ -9097,11 +9183,11 @@ mod tests {
                 let mut app = sample_app();
                 app.run_command(a);
                 assert!(
-                    !app.status.0.contains("not implemented")
-                        && !app.status.0.contains("unknown command"),
+                    !app.status().0.contains("not implemented")
+                        && !app.status().0.contains("unknown command"),
                     "alias `{a}` of `{}`: {}",
                     c.name,
-                    app.status.0
+                    app.status().0
                 );
             }
         }
@@ -9324,7 +9410,7 @@ mod tests {
         assert!(app.picker.as_ref().expect("open").matches().is_empty());
         app.handle_key(key(KeyCode::Enter, false));
         assert!(app.picker.is_some(), "still open, with the query intact");
-        assert!(app.status.0.contains("nothing matched"), "{}", app.status.0);
+        assert!(app.status().0.contains("nothing matched"), "{}", app.status().0);
         // Esc still gets out.
         app.handle_key(key(KeyCode::Esc, false));
         assert!(app.picker.is_none());
@@ -9802,7 +9888,7 @@ mod tests {
 
         assert_eq!(app.floats.len(), 1, "there is a float to save");
         app.run_command("write");
-        assert_eq!(app.status.0, "layout saved", "it saved: {}", app.status.0);
+        assert_eq!(app.status().0, "layout saved", "it saved: {}", app.status().0);
         let back = persist::load(&app.layout_path);
         assert_eq!(back.floats.len(), 1, "the float was written");
         assert_eq!(back.floats[0].place, place, "and where it sat");
@@ -9840,18 +9926,18 @@ mod tests {
 
         // A bound chord reports what it will do.
         app.handle_key(alt(KeyCode::Char('h')));
-        assert!(app.status.0.contains("A-h"), "{}", app.status.0);
-        assert!(app.status.0.contains("focus-left"), "{}", app.status.0);
+        assert!(app.status().0.contains("A-h"), "{}", app.status().0);
+        assert!(app.status().0.contains("focus-left"), "{}", app.status().0);
 
         // An unbound one says so, rather than looking like nothing happened —
         // which is exactly what a terminal swallowing the modifier looks like.
         app.handle_key(alt(KeyCode::Char('§')));
-        assert!(app.status.0.contains("no binding"), "{}", app.status.0);
+        assert!(app.status().0.contains("no binding"), "{}", app.status().0);
 
         // A bare `e` — what a split `Alt+e` actually delivers — is reported as
         // the bare key it is, so the split is visible.
         app.handle_key(key(KeyCode::Char('e'), false));
-        assert!(app.status.0.contains("key: e"), "{}", app.status.0);
+        assert!(app.status().0.contains("key: e"), "{}", app.status().0);
 
         app.run_command("keys");
         assert!(!app.key_echo, "and it toggles off");
@@ -10692,9 +10778,9 @@ mod tests {
             "named split tab selected by name"
         );
         assert!(
-            !matches!(app.status.1, Severity::Warn),
+            !matches!(app.status().1, Severity::Warn),
             "no 'no tab' warning: {:?}",
-            app.status.0
+            app.status().0
         );
     }
 
@@ -11290,7 +11376,7 @@ mod tests {
             app.tree.parent_layout(None),
             before,
             "the workspace toggled: {}",
-            app.status.0
+            app.status().0
         );
         assert!(
             matches!(&app.tree, Tile::Split { layout: SplitLayout::Tabbed, .. }),
@@ -11299,14 +11385,14 @@ mod tests {
 
         // `:fixed` pins the workspace; `:dynamic` releases it.
         app.run_command("fixed");
-        assert!(app.tree.parent_is_fixed(None), "{}", app.status.0);
+        assert!(app.tree.parent_is_fixed(None), "{}", app.status().0);
         let pinned = app.tree.parent_layout(None);
         app.handle_key(alt(KeyCode::Char('e')));
         assert_eq!(app.tree.parent_layout(None), pinned, "refused while pinned");
         assert!(
-            app.status.0.contains("fixed"),
+            app.status().0.contains("fixed"),
             "and says why rather than looking like a broken key: {}",
-            app.status.0
+            app.status().0
         );
         app.run_command("dynamic");
         app.handle_key(alt(KeyCode::Char('e')));
@@ -11354,7 +11440,7 @@ mod tests {
             .and_then(|c| c.get("theme"))
             .cloned()
             .expect("an override on the container");
-        assert_eq!(over["accent"], "#ff00ff", "{}", app.status.0);
+        assert_eq!(over["accent"], "#ff00ff", "{}", app.status().0);
 
         // A second key MERGES rather than replacing — otherwise every token
         // after the first would silently drop the one before it.
@@ -11371,9 +11457,9 @@ mod tests {
         // A misspelt token is refused NOW, with the override left as it was.
         app.run_command("theme acccent #00ff00");
         assert!(
-            app.status.0.contains("not a theme key"),
+            app.status().0.contains("not a theme key"),
             "said so: {}",
-            app.status.0
+            app.status().0
         );
         let over = app
             .tree
@@ -11386,9 +11472,9 @@ mod tests {
         // A real token with an unusable value is refused the same way.
         app.run_command("theme accent notacolour");
         assert!(
-            app.status.0.contains("not a color"),
+            app.status().0.contains("not a color"),
             "said so: {}",
-            app.status.0
+            app.status().0
         );
         assert_eq!(
             app.tree.acting_config(None).and_then(|c| c.get("theme")).unwrap()["accent"],
@@ -11402,7 +11488,7 @@ mod tests {
                 .acting_config(None)
                 .is_none_or(|c| !c.contains_key("theme")),
             "cleared: {}",
-            app.status.0
+            app.status().0
         );
     }
 
@@ -11418,9 +11504,9 @@ mod tests {
         app.run_command("dynamic");
         assert!(app.tree.is_fixed(), "still pinned");
         assert!(
-            app.status.0.contains("always fixed"),
+            app.status().0.contains("always fixed"),
             "and says so: {}",
-            app.status.0
+            app.status().0
         );
     }
 
@@ -11455,7 +11541,7 @@ mod tests {
             app.tree.parent_layout(app.selected),
             Some(SplitLayout::Cols),
             "and it is the Cols above: {}",
-            app.status.0
+            app.status().0
         );
 
         // A container command now acts on THAT one.
@@ -11465,7 +11551,7 @@ mod tests {
                 .acting_config(app.selected)
                 .is_some_and(|c| c.contains_key("theme")),
             "the selected container took the override: {}",
-            app.status.0
+            app.status().0
         );
         assert!(
             app.tree.acting_config(None).is_none_or(|c| !c.contains_key("theme")),
@@ -11478,10 +11564,10 @@ mod tests {
             app.tree.parent_container_id(app.selected),
             Some(rows),
             "back down to the pane's parent: {}",
-            app.status.0
+            app.status().0
         );
         app.handle_key(alt(KeyCode::Char('A')));
-        assert_eq!(app.selected, None, "and cleared: {}", app.status.0);
+        assert_eq!(app.selected, None, "and cleared: {}", app.status().0);
     }
 
     /// A rename shows its cursor in ONE strip, not in every tabbed container.
@@ -11591,9 +11677,9 @@ mod tests {
         let sel = app.tree.container_at(app.selected).expect("a container");
         assert_ne!(sel.id(), app.tree.id(), "never the workspace strip itself");
         assert!(
-            app.status.0.contains("outermost"),
+            app.status().0.contains("outermost"),
             "and it says it has gone as far as it goes: {}",
-            app.status.0
+            app.status().0
         );
     }
 
@@ -11615,12 +11701,12 @@ mod tests {
         // Alt+Shift+2 arrives as the SHIFTED GLYPH — the terminal writes
         // `ESC @`, there is no `2` left to see.
         app.handle_key(alt(KeyCode::Char('@')));
-        assert!(!ws(&app, 0), "gone from workspace 1: {}", app.status.0);
+        assert!(!ws(&app, 0), "gone from workspace 1: {}", app.status().0);
         assert!(ws(&app, 1), "and in workspace 2");
         assert!(
-            app.status.0.contains("workspace 2"),
+            app.status().0.contains("workspace 2"),
             "and it says where it went, since you cannot see it land: {}",
-            app.status.0
+            app.status().0
         );
         // Focus STAYED — moving something out of the way should not take you
         // with it. (Which container holds the focus necessarily changed: the
@@ -11655,8 +11741,8 @@ mod tests {
 
         // 5 does not exist and 4 is next — refused, and the pane stays put.
         app.handle_key(alt(KeyCode::Char('%')));
-        assert_eq!(count(&app), 3, "no gap conjured: {}", app.status.0);
-        assert!(app.status.0.contains("4 is next"), "{}", app.status.0);
+        assert_eq!(count(&app), 3, "no gap conjured: {}", app.status().0);
+        assert!(app.status().0.contains("4 is next"), "{}", app.status().0);
         assert_eq!(
             app.tree.focused_leaf().map(Tile::id),
             Some(moved),
@@ -11665,7 +11751,7 @@ mod tests {
 
         // 4 is next, so it is made.
         app.handle_key(alt(KeyCode::Char('$')));
-        assert_eq!(count(&app), 4, "workspace 4 made: {}", app.status.0);
+        assert_eq!(count(&app), 4, "workspace 4 made: {}", app.status().0);
         let Tile::Split { children, .. } = &app.tree else {
             panic!("a split")
         };
@@ -11684,7 +11770,7 @@ mod tests {
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 20);
         app.handle_key(alt(KeyCode::Char('f')));
-        assert_eq!(app.floats.len(), 1, "{}", app.status.0);
+        assert_eq!(app.floats.len(), 1, "{}", app.status().0);
         let floated = app.floats[0].tile.focused_leaf().map(Tile::id).expect("a pane");
         let place = app.floats[0].place;
         let mut tiled_before = Vec::new();
@@ -11692,8 +11778,8 @@ mod tests {
 
         // 7 does not exist and 4 is next.
         app.run_command("move 7");
-        assert!(app.status.0.contains("4 is next"), "{}", app.status.0);
-        assert_eq!(app.floats.len(), 1, "the float survived: {}", app.status.0);
+        assert!(app.status().0.contains("4 is next"), "{}", app.status().0);
+        assert_eq!(app.floats.len(), 1, "the float survived: {}", app.status().0);
         assert_eq!(
             app.floats[0].tile.focused_leaf().map(Tile::id),
             Some(floated),
@@ -11743,7 +11829,7 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('F')));
         assert_eq!(app.float_focus, Some(0));
         app.handle_key(alt(KeyCode::Char('f')));
-        assert!(app.floats.is_empty(), "tiled: {}", app.status.0);
+        assert!(app.floats.is_empty(), "tiled: {}", app.status().0);
         assert_eq!(
             app.tree.focused_leaf().map(Tile::id),
             Some(floated),
@@ -11895,7 +11981,7 @@ mod tests {
             .collect();
         let _ = frame(&mut app, 100, 24);
         app.handle_key(key(KeyCode::Enter, false));
-        assert!(app.action_menu.is_some(), "{}", app.status.0);
+        assert!(app.action_menu.is_some(), "{}", app.status().0);
 
         // Walk to the end, then back up several. The entries AFTER the
         // selection must be on screen — the whole point of moving the window
@@ -12002,7 +12088,7 @@ mod tests {
         // `:perf reset` forgets, so an operator can measure ONE operation
         // rather than a whole session.
         app.run_command("perf reset");
-        assert_eq!(app.perf.drawn, 0, "{}", app.status.0);
+        assert_eq!(app.perf.drawn, 0, "{}", app.status().0);
 
         // Reaching for it twice does not litter the layout with copies.
         let panes = |a: &App| {
@@ -12071,9 +12157,9 @@ mod tests {
         assert_eq!(published[0]["action"], "copy");
         assert_eq!(published[0]["rows"].as_array().map(Vec::len), Some(1));
         assert!(
-            app.status.0.contains("copy") && app.status.0.contains("1 row"),
+            app.status().0.contains("copy") && app.status().0.contains("1 row"),
             "and it says what it did: {}",
-            app.status.0
+            app.status().0
         );
     }
 
@@ -12128,7 +12214,7 @@ mod tests {
         app.slide_ms = 0;
         let _ = frame(&mut app, 110, 30);
         app.toggle_floating();
-        assert!(app.float_focus.is_some(), "floating: {}", app.status.0);
+        assert!(app.float_focus.is_some(), "floating: {}", app.status().0);
 
         // Every layer-mutating verb, in turn, each leaving a valid float.
         app.floats[0]
@@ -12184,40 +12270,169 @@ mod tests {
         }
     }
 
-    /// A routine progress note does not bury a diagnosis.
+    /// Nothing assigns the status field directly — every write goes through
+    /// `say` or `note`.
     ///
-    /// Regression: the run loop writes a route failure as `Error` and then, in
-    /// the same iteration and before the next draw, wrote `reconnecting…` as
-    /// `Warn` straight over it. The failure is deduplicated inside the fetcher,
-    /// so it was never said again until that route succeeded — the operator got
-    /// a spinner and no reason for it, which is the exact silence the
-    /// route-failure message exists to end.
+    /// A class test over the SOURCE, because Rust cannot help here: privacy is
+    /// per-module and all ninety-five writers live in this module, so a private
+    /// field is still assignable from every one of them. Renaming it to `line`
+    /// is what made the compiler find them once; this is what keeps them found.
     #[test]
-    fn a_progress_note_does_not_bury_an_error() {
-        let mut app = sample_app();
+    fn nothing_writes_the_status_line_except_say_and_note() {
+        let source = include_str!("tiling.rs");
+        // PRODUCTION code only — everything above `mod tests`. Scanning the
+        // whole file would match this test's own needles, and a class test that
+        // has to allow for itself is one nobody trusts the count of.
+        // Split on the TEST MODULE, not on the first `#[cfg(test)]` — there are
+        // several of those on helpers well inside production code, and cutting
+        // at the first one would silently stop scanning two thirds of the file.
+        let prod = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .map_or(source, |(before, _)| before);
+        assert!(
+            prod.len() < source.len() && prod.contains("fn say"),
+            "the split found the test module and kept the production code"
+        );
+        let offenders: Vec<(usize, &str)> = prod
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| {
+                let l = l.trim_start();
+                // `mem::replace` is `say`/`note` swapping the slot — that IS the
+                // funnel, not a bypass of it.
+                (l.starts_with("self.line = ") || l.starts_with("app.line = "))
+                    && !l.contains("mem::replace")
+            })
+            .map(|(i, l)| (i + 1, l.trim()))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "the status line is written outside `say`/`note`: {offenders:?}"
+        );
+    }
 
-        app.status = ("401 on /bots — check the token".into(), Severity::Error);
+    /// The startup burst leaves the WORST problem on the line and the rest on
+    /// the board.
+    ///
+    /// Regression: startup calls `report_config_problems` for seven files in
+    /// sequence, each overwriting the last, then writes the seeded-files note,
+    /// the layout note and the read-only warning over that — all before the
+    /// first draw. Whichever happened to be last is what the operator saw, and
+    /// the other six were gone.
+    #[test]
+    fn the_startup_burst_keeps_the_worst_problem_and_boards_the_rest() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // The shape of startup: several notes, no draw between any of them.
+        app.note("sources.toml: bad `every` on `prices`", Severity::Warn);
+        app.note("keybindings.toml: 'ctl-w q' is not a key sequence", Severity::Warn);
+        app.note("theme.toml: unreadable — defaults in use", Severity::Error);
+        app.note("wrote 3 default config file(s) to /etc/quant/console", Severity::Info);
+        app.note("layout read-only — another console owns it", Severity::Warn);
+
+        assert!(
+            app.status().0.contains("theme.toml"),
+            "the worst survives to the first draw, not the last written: {}",
+            app.status().0
+        );
+        app.heartbeat();
+        let board = app
+            .health
+            .get("status:overwritten")
+            .map(|(h, _)| format!("{h:?}"))
+            .unwrap_or_default();
+        for lost in ["sources.toml", "keybindings.toml", "read-only"] {
+            assert!(board.contains(lost), "{lost} is recoverable: {board}");
+        }
+        // The `Info` one is not a loss worth keeping.
+        assert!(!board.contains("wrote 3"), "{board}");
+    }
+
+    /// The status line is ONE slot, and a message that loses it is no longer
+    /// destroyed.
+    ///
+    /// Regression: about ninety-five writers assigned the field directly and
+    /// none asked whether anything had already been said. Two messages between
+    /// draws meant one gone with no trace — the run loop reported a route
+    /// failure as `Error` and then wrote `reconnecting…` as `Warn` over it in
+    /// the same iteration, and the failure is deduplicated inside the fetcher,
+    /// so it was never said again until that route succeeded. The operator got a
+    /// spinner and no reason for it. Startup overwrote the slot seven times
+    /// before the first draw.
+    #[test]
+    fn a_message_that_loses_the_status_line_is_buried_rather_than_destroyed() {
+        use super::super::widget::Health;
+        // Through the heartbeat, which is how the board is actually filled.
+        let board = |app: &mut App| -> Option<String> {
+            app.heartbeat();
+            app.health
+                .get("status:overwritten")
+                .map(|(h, _)| match h {
+                    Health::Ok => String::new(),
+                    Health::Degraded(m) | Health::Down(m) => m.clone(),
+                })
+        };
+
+        // BACKGROUND progress yields to a louder message nobody has read yet.
+        // This is the run loop's exact sequence.
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.say("401 on /bots — check the token", Severity::Error);
         app.note("reconnecting…", Severity::Warn);
         assert!(
-            app.status.0.contains("401"),
+            app.status().0.contains("401"),
             "the diagnosis survived: {}",
-            app.status.0
+            app.status().0
         );
-        assert!(app.status.1 == Severity::Error);
+        // And the note it displaced is still recoverable.
+        assert!(
+            board(&mut app).is_some_and(|m| m.contains("reconnecting")),
+            "the yielded note is on the board"
+        );
 
-        // But it is NOT "never lower the severity": the quieter `reconnected`
-        // has to be able to clear the louder banner it replaces, or the banner
-        // outlives the condition.
-        app.status = ("reconnecting…".into(), Severity::Warn);
+        // Once it has been DRAWN the contest is over, so the quiet
+        // `reconnected` can clear the louder banner it replaces — a banner that
+        // outlives its condition is its own bug.
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.note("reconnecting…", Severity::Warn);
+        let _ = frame(&mut app, 100, 20);
         app.note("reconnected", Severity::Ok);
-        assert_eq!(app.status.0, "reconnected");
-        assert!(app.status.1 == Severity::Ok);
+        assert_eq!(app.status().0, "reconnected");
 
-        // And an ERROR itself is written by assignment, so a new diagnosis
-        // still replaces an older one.
-        app.status = ("first".into(), Severity::Error);
-        app.status = ("second".into(), Severity::Error);
-        assert_eq!(app.status.0, "second");
+        // An ANSWER to the operator always wins — they pressed a key and are
+        // waiting for the response to it — but what it displaces is kept.
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.say("cannot write the layout", Severity::Error);
+        app.say("saved", Severity::Ok);
+        assert_eq!(app.status().0, "saved", "the latest answer shows");
+        assert!(
+            board(&mut app).is_some_and(|m| m.contains("cannot write the layout")),
+            "and the error it covered is on the board"
+        );
+
+        // A message the operator DID see is not buried when it is replaced.
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.say("cannot write the layout", Severity::Error);
+        let _ = frame(&mut app, 100, 20);
+        app.say("saved", Severity::Ok);
+        assert!(board(&mut app).is_none(), "nothing was lost, so nothing is kept");
+
+        // An overwritten `Ok` is not a loss worth keeping, and the list is
+        // bounded and deduplicated — a loop reporting the same failure every
+        // tick must not fill the board with one sentence.
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        for _ in 0..200 {
+            app.say("busy", Severity::Ok);
+            app.say("disk full", Severity::Error);
+        }
+        let said = board(&mut app).expect("something was buried");
+        assert!(!said.contains("busy"), "an Ok is not a loss: {said}");
+        assert_eq!(said.matches("disk full").count(), 1, "deduplicated: {said}");
+        assert!(app.buried.len() <= 20, "bounded: {}", app.buried.len());
     }
 
     /// The middleware stack is IN the publish path: an event chosen from the
@@ -12336,7 +12551,7 @@ mod tests {
         let _ = frame(&mut app, 100, 20);
         assert!(app.default_actions.is_empty());
         app.handle_key(key(KeyCode::Enter, false));
-        assert!(app.action_menu.is_none(), "no menu: {}", app.status.0);
+        assert!(app.action_menu.is_none(), "no menu: {}", app.status().0);
     }
 
     /// The menu acts on the selection it was RAISED on, not on whatever is
@@ -12415,7 +12630,7 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('d')));
         assert!(app.picker.is_some(), "the picker opens");
         app.handle_key(key(KeyCode::Enter, false));
-        assert_eq!(count(&app), before + 1, "a pane was added: {}", app.status.0);
+        assert_eq!(count(&app), before + 1, "a pane was added: {}", app.status().0);
     }
 
     /// A FIXED container refuses the new layout keys too, and says so.
@@ -12428,13 +12643,13 @@ mod tests {
         let pinned = app.tree.parent_layout(None);
         app.run_command("fixed");
         for c in ['s', 'v'] {
-            app.status = (String::new(), Severity::Info);
+            app.say(String::new(), Severity::Info);
             app.handle_key(alt(KeyCode::Char(c)));
             assert_eq!(app.tree.parent_layout(None), pinned, "A-{c} refused");
             assert!(
-                app.status.0.contains("fixed"),
+                app.status().0.contains("fixed"),
                 "A-{c} says why rather than looking broken: {}",
-                app.status.0
+                app.status().0
             );
         }
     }
@@ -12455,7 +12670,7 @@ mod tests {
         assert!(app.picker.is_none(), "no picker: the key names its kind");
         let mut after = Vec::new();
         app.tree.leaf_ids(&mut after);
-        assert_eq!(after.len(), before + 1, "a pane was added: {}", app.status.0);
+        assert_eq!(after.len(), before + 1, "a pane was added: {}", app.status().0);
 
         // It is a GRID — the whole grid contract, focused, ready to configure.
         // Read after a frame, because the live instances are mirrored from the
@@ -12474,9 +12689,9 @@ mod tests {
             "it tells the operator what it needs: {f}"
         );
         assert!(
-            app.status.0.contains("data grid"),
+            app.status().0.contains("data grid"),
             "and the status says what happened: {}",
-            app.status.0
+            app.status().0
         );
     }
 
@@ -12497,7 +12712,7 @@ mod tests {
             app.floats[0].tile.pane_count(),
             2,
             "it landed in the float: {}",
-            app.status.0
+            app.status().0
         );
         let mut tiled_after = Vec::new();
         app.tree.leaf_ids(&mut tiled_after);
@@ -12523,11 +12738,11 @@ mod tests {
             vec!["books: bad refresh".into(), "ticks: bad refresh".into()],
         );
         // The status line says the first AND that there are more.
-        assert!(app.status.0.contains("books"), "{}", app.status.0);
-        assert!(app.status.0.contains("+1 more"), "{}", app.status.0);
+        assert!(app.status().0.contains("books"), "{}", app.status().0);
+        assert!(app.status().0.contains("+1 more"), "{}", app.status().0);
 
         // Now let anything else overwrite the status, as startup does.
-        app.status = ("layout saved".into(), Severity::Ok);
+        app.say("layout saved", Severity::Ok);
 
         // The board still has it, with BOTH problems.
         app.heartbeat();
@@ -12621,16 +12836,16 @@ mod tests {
             format!("{:?}", app.tree),
             tiled_before,
             "no tiled container was given the override: {}",
-            app.status.0
+            app.status().0
         );
         // A single-pane float has no CONTAINER, so there is nothing to tint —
         // and saying so is the right answer. What matters is that it did not
         // quietly write to a workspace the operator cannot see, which is what
         // reading `self.tree` here did.
         assert!(
-            app.status.0.contains("no container"),
+            app.status().0.contains("no container"),
             "it says there is nothing to theme: {}",
-            app.status.0
+            app.status().0
         );
 
         // Leave the row search first — while it is open the float's widget owns
@@ -12652,7 +12867,7 @@ mod tests {
                 .acting_config(None)
                 .is_some_and(|c| c.contains_key("theme")),
             "the float's own container took it: {}",
-            app.status.0
+            app.status().0
         );
         assert_eq!(
             format!("{:?}", app.tree),
@@ -12694,13 +12909,13 @@ mod tests {
         app.tree.leaf_ids(&mut before);
 
         app.handle_key(alt(KeyCode::Char('f')));
-        assert_eq!(app.floats.len(), 1, "floated: {}", app.status.0);
+        assert_eq!(app.floats.len(), 1, "floated: {}", app.status().0);
         let mut tiled = Vec::new();
         app.tree.leaf_ids(&mut tiled);
         assert_eq!(tiled.len(), before.len() - 1, "the pane left the tree");
 
         app.handle_key(alt(KeyCode::Char('q')));
-        assert!(app.floats.is_empty(), "the float closed: {}", app.status.0);
+        assert!(app.floats.is_empty(), "the float closed: {}", app.status().0);
         assert_eq!(app.float_focus, None, "and focus fell back to the tiling layer");
         let mut after = Vec::new();
         app.tree.leaf_ids(&mut after);
@@ -12720,10 +12935,10 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('F'))); // back to the tree
         let _ = frame(&mut app, 100, 20);
         app.handle_key(alt(KeyCode::Char('f'))); // float a second pane
-        assert_eq!(app.floats.len(), 2, "{}", app.status.0);
+        assert_eq!(app.floats.len(), 2, "{}", app.status().0);
 
         app.handle_key(alt(KeyCode::Char('q')));
-        assert_eq!(app.floats.len(), 1, "one closed: {}", app.status.0);
+        assert_eq!(app.floats.len(), 1, "one closed: {}", app.status().0);
         assert_eq!(
             app.float_focus,
             Some(0),
@@ -12743,7 +12958,7 @@ mod tests {
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 24);
         app.handle_key(alt(KeyCode::Char('f')));
-        assert_eq!(app.float_focus, Some(0), "{}", app.status.0);
+        assert_eq!(app.float_focus, Some(0), "{}", app.status().0);
         let mut tiled_before = Vec::new();
         app.tree.leaf_ids(&mut tiled_before);
         assert_eq!(app.floats[0].tile.pane_count(), 1, "one pane in the float");
@@ -12757,7 +12972,7 @@ mod tests {
             app.floats[0].tile.pane_count(),
             2,
             "the pane landed in the float: {}",
-            app.status.0
+            app.status().0
         );
         let mut tiled_after = Vec::new();
         app.tree.leaf_ids(&mut tiled_after);
@@ -12843,9 +13058,9 @@ mod tests {
         app.handle_key(key(KeyCode::Enter, false));
         assert!(app.help, "the page stays put");
         assert!(
-            app.status.0.contains("not a command"),
+            app.status().0.contains("not a command"),
             "it says why: {}",
-            app.status.0
+            app.status().0
         );
     }
 
@@ -12894,7 +13109,7 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('2')));
         let two = frame(&mut app, 100, 20);
         assert!(two.contains("2 "), "workspace 2 exists now: {two}");
-        assert!(app.status.0.contains("new"), "and says so: {}", app.status.0);
+        assert!(app.status().0.contains("new"), "and says so: {}", app.status().0);
 
         let count = |app: &App| match &app.tree {
             Tile::Split { children, .. } => children.len(),
@@ -12902,7 +13117,7 @@ mod tests {
         };
         let before = count(&app);
         app.handle_key(alt(KeyCode::Char('1')));
-        assert_eq!(app.status.0, "workspace 1");
+        assert_eq!(app.status().0, "workspace 1");
         app.handle_key(alt(KeyCode::Char('2')));
         assert_eq!(before, count(&app), "revisiting does not create another");
 
@@ -12910,21 +13125,21 @@ mod tests {
         // four empty workspaces nobody asked for and now has to close.
         app.handle_key(alt(KeyCode::Char('7')));
         assert!(
-            app.status.0.contains("does not exist"),
+            app.status().0.contains("does not exist"),
             "it says what IS next: {}",
-            app.status.0
+            app.status().0
         );
-        assert!(app.status.0.contains('3'), "{}", app.status.0);
+        assert!(app.status().0.contains('3'), "{}", app.status().0);
 
         // `:workspace` reaches the same code, under every spelling.
         for cmd in ["workspace 1", "ws 1", "tab 1"] {
             app.run_command(cmd);
-            assert_eq!(app.status.0, "workspace 1", "`:{cmd}`");
+            assert_eq!(app.status().0, "workspace 1", "`:{cmd}`");
         }
         // Out of range is refused rather than clamped — a silent clamp would
         // send `:ws 0` somewhere the operator did not ask for.
         app.run_command("workspace 0");
-        assert!(app.status.0.contains("1-9"), "{}", app.status.0);
+        assert!(app.status().0.contains("1-9"), "{}", app.status().0);
     }
 
     #[test]
@@ -12960,8 +13175,8 @@ mod tests {
     fn command_quit_and_unknown() {
         let mut app = sample_app();
         app.run_command("nope");
-        assert!(matches!(app.status.1, Severity::Warn));
-        assert!(app.status.0.contains("unknown command"));
+        assert!(matches!(app.status().1, Severity::Warn));
+        assert!(app.status().0.contains("unknown command"));
         app.run_command("q");
         assert!(app.quit);
     }
@@ -13068,7 +13283,7 @@ mod tests {
         app.run_command("tab one");
         assert!(matches!(&app.tree, Tile::Split { focused: 0, .. }));
         app.run_command("tab nope");
-        assert!(app.status.0.contains("no tab"));
+        assert!(app.status().0.contains("no tab"));
     }
 
     #[test]
@@ -13140,9 +13355,9 @@ mod tests {
         app.handle_key(key(KeyCode::Char('j'), false));
         app.handle_key(key(KeyCode::Char('y'), false));
         assert!(
-            app.status.0.contains("submitted 2 record(s) from trader"),
+            app.status().0.contains("submitted 2 record(s) from trader"),
             "submit status: {}",
-            app.status.0
+            app.status().0
         );
     }
 
@@ -13348,8 +13563,8 @@ mod tests {
         }
         // The console log + status reflect it.
         assert_eq!(app.alert_log.len(), 1);
-        assert!(matches!(app.status.1, Severity::Error), "high → error tone");
-        assert!(app.status.0.contains("halt"));
+        assert!(matches!(app.status().1, Severity::Error), "high → error tone");
+        assert!(app.status().0.contains("halt"));
         // The Notices widget renders it from the mirrored /console/alerts.
         let mut notices = super::widget::build("notices", &Default::default()).unwrap();
         notices.on_area(60, 10);

@@ -444,8 +444,12 @@ fn parse_color(s: &str) -> Option<Color> {
     })
 }
 
-/// Status-line meaning — drives its color, nothing else does.
-#[derive(Clone, Copy, PartialEq)]
+/// Status-line meaning — its colour, and how loud it is.
+///
+/// ORDERED, quietest first. The status line is ONE slot, so two messages
+/// between draws means one of them is destroyed; deciding which needs a
+/// comparison, and a comparison needs an order. See [`super::tiling::App::say`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Severity {
     Info,
     Ok,
