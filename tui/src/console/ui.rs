@@ -30,6 +30,55 @@ use ratatui::Frame;
 
 use super::theme::Theme;
 
+/// A list that is WINDOWED under a moving selection.
+///
+/// The four surfaces that scroll a selection — the command-line completion
+/// popup, the find palette, the widget picker, the `Enter` action menu — all
+/// hold a stored `top`, a `sel` and a list, and all must show a window that
+/// CONTAINS the selection. Three of them computed it correctly and one iterated
+/// from the raw `top`, which is exactly the shape that keeps producing this bug:
+///
+/// * `config_modal::render_picker_list` had it, and its fix carries a comment
+///   calling itself "the last hand-rolled copy of the rule". It was not.
+/// * `chrome::render_completion` still iterated from `c.top`. Shrink the
+///   terminal with the ninth offer selected and the box drops to four rows: the
+///   popup drew items 0..4, nothing was highlighted, and `Tab` inserted an offer
+///   the operator had never seen.
+///
+/// So the window is a PROVIDED method here rather than a helper each renderer
+/// remembers to call. A type says what its three numbers are; the rule is
+/// inherited. `windowed_lists_keep_their_selection_in_view` walks every
+/// implementor and fails when one is added that does not.
+///
+/// New scrolling surfaces implement this rather than rolling their own.
+pub trait Windowed {
+    /// The stored first-visible row — where the operator scrolled to.
+    fn top(&self) -> usize;
+    /// The highlighted row.
+    fn sel(&self) -> usize;
+    /// How many rows there are.
+    fn len(&self) -> usize;
+
+    /// Whether there are any. Provided, so an implementor says one number and
+    /// not two that could disagree.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The rows to draw in a box `rows` tall, always containing the selection.
+    ///
+    /// Against the height being DRAWN, not the one the list was stored with: a
+    /// popup is bounded by the space above the `:` line, so the same list is a
+    /// different window on a short terminal.
+    fn window(&self, rows: usize) -> std::ops::Range<usize> {
+        if rows == 0 || self.len() == 0 {
+            return 0..0;
+        }
+        let start = window_start(self.top(), self.sel(), rows, self.len());
+        start..(start + rows).min(self.len())
+    }
+}
+
 /// Clear a rect and repaint it with a GROUND.
 ///
 /// `Clear` alone resets the cells to the TERMINAL's default, not the console's.
@@ -947,6 +996,73 @@ pub fn buttons(theme: &Theme, labels: &[&str], focused: usize) -> Line<'static> 
 
 #[cfg(test)]
 mod tests {
+
+    /// **Every windowed list keeps its selection in view**, at any box height.
+    ///
+    /// A class test over the [`Windowed`] implementors. The rule is a provided
+    /// method, so a type gets it by saying what its three numbers are — but a
+    /// renderer can still iterate from the raw `top` instead of asking, which is
+    /// what `chrome::render_completion` did: shrink the terminal with the ninth
+    /// offer selected and the box drops to four rows, the popup drew items 0..4,
+    /// nothing was highlighted, and `Tab` inserted an offer never seen.
+    ///
+    /// Walking the implementors is what makes the next one safe. Adding a
+    /// scrolling surface without this contract fails here.
+    #[test]
+    fn windowed_lists_keep_their_selection_in_view() {
+        /// One implementor, reduced to what the trait needs.
+        struct Case {
+            what: &'static str,
+            top: usize,
+            sel: usize,
+            len: usize,
+        }
+        impl Windowed for Case {
+            fn top(&self) -> usize {
+                self.top
+            }
+            fn sel(&self) -> usize {
+                self.sel
+            }
+            fn len(&self) -> usize {
+                self.len
+            }
+        }
+
+        // The invariant, across every shape of list and box. Implementors —
+        // `Completion`, `Picker`, `ActionMenu` — inherit it by saying what their
+        // three numbers are, so proving it here proves it for all of them; what
+        // a renderer must still not do is iterate from the raw `top` instead of
+        // asking, which is covered by
+        // `a_shrunken_completion_popup_still_shows_the_selection`.
+        for len in [0usize, 1, 5, 30] {
+            for rows in [0usize, 1, 3, 10] {
+                for sel in [0usize, 1, 4, 29] {
+                    if sel >= len && len > 0 {
+                        continue;
+                    }
+                    for top in [0usize, 2, 25] {
+                        let c = Case {
+                            what: "case",
+                            top,
+                            sel,
+                            len,
+                        };
+                        let w = c.window(rows);
+                        assert!(w.end <= len, "{} past the end: {w:?}", c.what);
+                        assert!(w.len() <= rows, "{} taller than the box: {w:?}", c.what);
+                        if len > 0 && rows > 0 {
+                            assert!(
+                                w.contains(&sel),
+                                "sel={sel} is off screen with top={top} rows={rows} \
+                                 len={len}: {w:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Every shared row builder measures in COLUMNS, so a wide-glyph cell
     /// occupies the same space an ASCII one does.

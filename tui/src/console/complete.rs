@@ -96,6 +96,18 @@ pub struct Completion {
     pub rows: Option<usize>,
 }
 
+impl super::ui::Windowed for Completion {
+    fn top(&self) -> usize {
+        self.top
+    }
+    fn sel(&self) -> usize {
+        self.sel
+    }
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
 impl Completion {
     /// Compute offers for `input` (the command line without its leading `:`).
     /// `None` when nothing matches — the popup is then not drawn at all.

@@ -318,6 +318,18 @@ pub(crate) struct ActionMenu {
     pub column: Option<String>,
 }
 
+impl super::ui::Windowed for ActionMenu {
+    fn top(&self) -> usize {
+        self.top
+    }
+    fn sel(&self) -> usize {
+        self.sel
+    }
+    fn len(&self) -> usize {
+        self.actions.len()
+    }
+}
+
 /// One floating pane: the tile that left the tree, and where it sits.
 pub(crate) struct Float {
     pub tile: Tile,
@@ -1156,6 +1168,13 @@ pub struct App {
     /// tab is being read rather than edited — the same normal/insert split the
     /// grid itself uses, so a stray keystroke cannot rewrite a description.
     detail_edit: Option<(super::config_modal::Field, String)>,
+    /// The query being typed into the SOURCE body.
+    ///
+    /// Beside `detail_edit` rather than folded into it: they are the same KIND
+    /// of state — text being entered into the config editor — and keeping them
+    /// together is what lets one routine clear both when the editor closes
+    /// underneath them, which is the shape that once left only Ctrl-C.
+    query_edit: Option<String>,
     /// The layout file this console reads/writes (per profile).
     layout_path: PathBuf,
     /// Clickable root-tab hitboxes from the last render: `(x0, x1, y, index)`.
@@ -1523,6 +1542,7 @@ impl App {
             action_log: Vec::new(),
             source_conflicts: Vec::new(),
             default_actions: Vec::new(),
+            query_edit: None,
             last_workspace: None,
             middleware: super::middleware::Stack::new(),
             selected: None,
@@ -2392,10 +2412,16 @@ impl App {
             // stale buffer, but it is a repair; this is the rule, and it is the
             // same rule the class test holds for every owner: what claims the
             // keyboard is what will actually be drawn.
+            // EITHER config-editor text buffer, each on the tab that draws it.
+            // One owner because they are one thing — text being entered into the
+            // editor — and two owners would be two precedence slots for one
+            // question.
             Owner::DetailField => {
-                self.detail_edit.is_some()
-                    && self.config_modal_open()
-                    && self.config_tab() == super::config_modal::Tab::Detail
+                self.config_modal_open()
+                    && ((self.detail_edit.is_some()
+                        && self.config_tab() == super::config_modal::Tab::Detail)
+                        || (self.query_edit.is_some()
+                            && self.config_tab() == super::config_modal::Tab::Source))
             }
             Owner::WidgetRaw => self.focused_wants_raw() && !pending,
             Owner::None => false,
@@ -2630,6 +2656,25 @@ impl App {
             // Both known routes into that state are closed above; this makes
             // the next one a fall-through instead of a lockup.
             Owner::DetailField => {
+                // The query box, first: it is a config-editor text buffer like
+                // the DETAIL fields, and it has to own its letters BEFORE the
+                // editor's own — `E` detaches the editor, so typing `SELECT`
+                // into a buffer that got its keys later lost both of them and
+                // committed `SLCT`.
+                if let Some(buf) = &mut self.query_edit {
+                    match k.code {
+                        crossterm::event::KeyCode::Esc => self.query_edit = None,
+                        crossterm::event::KeyCode::Enter => {
+                            let sql = self.query_edit.take().expect("editing");
+                            self.commit_query(&sql);
+                        }
+                        _ => {
+                            super::ui::edit_end(buf, Chord::from_event(&k));
+                        }
+                    }
+                    self.dirty = true;
+                    return;
+                }
                 if self.detail_key(&k) {
                     return;
                 }
@@ -2757,6 +2802,19 @@ impl App {
         // mode, and binding it here swallowed that: the column stayed visible
         // and nothing said why. Gating on the SOURCE tab keeps this clear of the
         // FILTERS/ALERTS tabs, where the grid's editor owns the keys.
+        // The query BOX. `e` opens it for typing, `^E` hands the whole thing to
+        // $EDITOR — the pair a `git commit` message offers, for the same reason:
+        // one line in place, anything real in the editor you already know.
+        if editing_keys
+            && self.config_tab() == super::config_modal::Tab::Source
+            && !self.focused_wants_raw()
+            && self.query_edit.is_none()
+            && k.code == crossterm::event::KeyCode::Char('e')
+        {
+            self.query_edit = Some(self.focused_sql());
+            self.dirty = true;
+            return;
+        }
         if editing_keys
             && self.config_tab() == super::config_modal::Tab::Source
             && !self.focused_wants_raw()
@@ -3337,6 +3395,42 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    /// The focused widget's stored query.
+    fn focused_sql(&self) -> String {
+        self.focused_layer()
+            .focused_leaf()
+            .and_then(|t| match t {
+                Tile::Leaf { widget, .. } => widget
+                    .config
+                    .get("sql")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                Tile::Split { .. } => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Write a typed query back to the focused widget.
+    ///
+    /// Trimmed, and an empty one CLEARS the key rather than storing `""` — a
+    /// source that needs no query and a source whose query was deleted are the
+    /// same state, and two spellings of it would drift.
+    fn commit_query(&mut self, sql: &str) {
+        let Some(id) = self.focused_pane().map(Tile::id) else {
+            return;
+        };
+        let sql = sql.trim();
+        self.set_leaf_config(id, &serde_json::json!({ "sql": sql }));
+        self.say(
+            if sql.is_empty() {
+                "query cleared".to_string()
+            } else {
+                format!("query set ({} chars)", sql.len())
+            },
+            Severity::Ok,
+        );
     }
 
     /// Point the focused widget at a source, and persist it.
@@ -6374,6 +6468,11 @@ impl App {
                         .unwrap_or(&shut_picker)
                 },
                 detail: &detail,
+                query: if focused {
+                    self.query_edit.as_deref()
+                } else {
+                    None
+                },
                 // Only the FOCUSED editor scrolls: the offset follows the keys,
                 // and the keys follow the focus.
                 scroll: if focused {
@@ -8545,6 +8644,84 @@ mod tests {
                 "column {back} back from the edge is part of the drawn grip"
             );
         }
+    }
+
+    /// **The SOURCE body is a query box you can type into**, and it says so when
+    /// it is empty.
+    ///
+    /// It drew nothing at all for an empty query, on the reasoning that "the
+    /// footer says how to write one" — true when the footer carried per-tab
+    /// hints, and false once those moved to the KEYMAP tab. What was left was a
+    /// blank main body with nothing anywhere saying a query goes in it, and no
+    /// way to write one except `^E`.
+    #[test]
+    fn the_source_body_is_a_query_box() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 26);
+        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+
+        // Empty: it says what it is and how to fill it.
+        let f = frame(&mut app, 100, 26);
+        assert!(f.contains("no query"), "the empty box says so:\n{f}");
+        assert!(f.contains("Enter"), "and names a way in:\n{f}");
+
+        // `e` opens it for typing, and what is typed appears.
+        app.handle_key(key(KeyCode::Char('e'), false));
+        assert!(app.query_edit.is_some(), "the box is open");
+        for c in "SELECT 1".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        let f = frame(&mut app, 100, 26);
+        assert!(f.contains("SELECT 1"), "what was typed is drawn:\n{f}");
+
+        // Enter commits it to the widget's config.
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(app.query_edit.is_none(), "the box closed");
+        assert_eq!(app.focused_sql(), "SELECT 1", "and it stuck");
+        let f = frame(&mut app, 100, 26);
+        assert!(f.contains("SELECT 1"), "and is shown:\n{f}");
+        assert!(!f.contains("no query"), "no longer empty:\n{f}");
+
+        // Esc puts back what was there rather than committing.
+        app.handle_key(key(KeyCode::Char('e'), false));
+        for c in "XYZ".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        app.handle_key(key(KeyCode::Esc, false));
+        assert_eq!(app.focused_sql(), "SELECT 1", "the edit was discarded");
+    }
+
+    /// While the query box is open it OWNS the keyboard, so a letter is text
+    /// rather than a command.
+    #[test]
+    fn the_query_box_owns_its_keys() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 26);
+        app.handle_key(key(KeyCode::Char('i'), false));
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        app.handle_key(key(KeyCode::Char('e'), false));
+
+        assert_eq!(
+            app.input_owner(),
+            Owner::DetailField,
+            "a config-editor text buffer owns input, whichever tab drew it"
+        );
+        // `d` is a delete on the rule tabs and a tab mnemonic elsewhere; here it
+        // is a letter.
+        app.handle_key(key(KeyCode::Char('d'), false));
+        assert_eq!(
+            app.query_edit.as_deref(),
+            Some("d"),
+            "it went into the buffer"
+        );
+        assert_eq!(
+            app.config_tab(),
+            super::super::config_modal::Tab::Source,
+            "and did not jump to the DETAIL tab"
+        );
     }
 
     /// **Every DETAIL field is reachable and VISIBLE**, at any height the editor

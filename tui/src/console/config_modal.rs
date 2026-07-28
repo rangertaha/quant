@@ -203,6 +203,18 @@ pub struct Picker {
     pub what: Pick,
 }
 
+impl super::ui::Windowed for Picker {
+    fn top(&self) -> usize {
+        self.top
+    }
+    fn sel(&self) -> usize {
+        self.sel
+    }
+    fn len(&self) -> usize {
+        self.options.len()
+    }
+}
+
 /// What an open dropdown is choosing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Pick {
@@ -463,6 +475,12 @@ pub struct View<'a> {
     pub picker: &'a Picker,
     /// The DETAIL tab's fields.
     pub detail: &'a Detail<'a>,
+    /// The query being typed into the SOURCE body, if it is being typed.
+    ///
+    /// `None` means "show what is stored". The buffer lives in the app beside
+    /// the DETAIL fields' — one place that owns text being entered, so a tab
+    /// change cannot leave two of them live.
+    pub query: Option<&'a str>,
     /// Every action this pane knows about, and whether it is switched on.
     ///
     /// The MERGED set — `actions.toml`, this widget's own config, and whatever a
@@ -571,7 +589,7 @@ pub fn render(
             mode_row = row;
             used
         }
-        Tab::Source => render_editor(f, theme, config, body, v.scroll),
+        Tab::Source => render_editor(f, theme, config, body, v.scroll, v.query),
         Tab::Filters => render_scrolled(
             f,
             theme,
@@ -1176,30 +1194,75 @@ fn tail(s: &str, width: usize) -> String {
 /// own `$EDITOR` (`^E`) — the mechanism `git commit` and `k9s` use, and the only
 /// honest way to offer "nvim, vim, vi" without embedding a terminal emulator
 /// inside a terminal emulator.
-fn render_editor(f: &mut Frame, theme: &Theme, config: &Value, area: Rect, top: usize) -> usize {
+fn render_editor(
+    f: &mut Frame,
+    theme: &Theme,
+    config: &Value,
+    area: Rect,
+    top: usize,
+    editing: Option<&str>,
+) -> usize {
     if area.height == 0 || area.width < 2 {
         return 0;
     }
-    let sql = config.get("sql").and_then(Value::as_str).unwrap_or("");
-    // No query, nothing drawn. The footer says how to write one; a placeholder
-    // in the editor area would be the one line of text that is not the query.
-    if sql.is_empty() {
-        return 0;
+    let stored = config.get("sql").and_then(Value::as_str).unwrap_or("");
+    // The BUFFER while it is being typed, the stored query otherwise.
+    let sql = editing.unwrap_or(stored);
+
+    // An EMPTY box still says it is a box.
+    //
+    // It used to draw nothing at all, on the reasoning that "the footer says how
+    // to write one" — which was true when the footer carried per-tab hints and
+    // stopped being true when those moved to the KEYMAP tab. So the main body of
+    // the SOURCE tab was a blank rectangle with nothing anywhere saying a query
+    // goes in it.
+    if sql.is_empty() && editing.is_none() {
+        let hint = vec![
+            Line::from(Span::styled(
+                " no query — Enter to write one, ^E for $EDITOR",
+                theme.muted(),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                " a source that needs no query leaves this empty",
+                theme.muted(),
+            )),
+        ];
+        return render_scrolled(f, theme, area, hint, 0, None);
     }
-    let lines: Vec<Line<'static>> = sql
+
+    let mut lines: Vec<Line<'static>> = sql
         .lines()
         .map(|line| {
             // A SQL comment is the file's own commentary; dimming it is the one
             // bit of highlighting worth the complexity here.
             let style = if line.trim_start().starts_with("--") {
                 theme.muted()
+            } else if editing.is_some() {
+                theme.cursor()
             } else {
                 theme.panel()
             };
             Line::from(Span::styled(format!(" {line}"), style))
         })
         .collect();
-    render_scrolled(f, theme, area, lines, top, None)
+    if editing.is_some() {
+        // The block cursor goes on the LAST line, where the next character
+        // lands. `lines()` drops a trailing newline, so a buffer ending in one
+        // needs a row of its own or the cursor would sit on the line above and
+        // Enter would look like it did nothing.
+        let at_end = sql.ends_with('\n') || sql.is_empty();
+        if at_end {
+            lines.push(Line::from(Span::styled(" \u{2588}", theme.cursor())));
+        } else if let Some(last) = lines.last_mut() {
+            last.spans
+                .push(Span::styled("\u{2588}", theme.cursor()));
+        }
+    }
+    // FOLLOW THE CURSOR while typing — the last line — so a query longer than
+    // the box does not go on past the bottom with the operator typing blind.
+    let sel = editing.map(|_| lines.len().saturating_sub(1));
+    render_scrolled(f, theme, area, lines, top, sel)
 }
 
 /// A one-column scrollbar: a dim track with a bright thumb over the visible
@@ -1416,6 +1479,7 @@ fn keymap_lines(theme: &Theme) -> Vec<Line<'static>> {
         ("Space", "switch a column or an action on/off"),
         ("+ -", "how often the source is re-read"),
         ("PgUp PgDn", "scroll this box (also ^u / ^d)"),
+        ("e", "write the query in place (SOURCE)"),
         ("^E", "open the source SQL in $EDITOR"),
         ("E", "detach the editor into a float, and back"),
         // NOT `s`. Nothing binds it, and because no tab claims it the key falls
@@ -1874,6 +1938,7 @@ mod tests {
                 picker,
                 detail: &detail,
                 actions: &actions_of(config),
+                query: None,
                 scroll: 0,
                 selection: None,
                 follow_selection: false,
@@ -1910,6 +1975,7 @@ mod tests {
                 picker: &picker,
                 detail: &detail,
                 actions: &actions_of(config),
+                query: None,
                 scroll: 0,
                 selection,
                 // The tests that pass a selection are asserting the window
@@ -1957,6 +2023,7 @@ mod tests {
                 picker,
                 detail: &Detail::default(),
                 actions: &actions_of(config),
+                query: None,
                 scroll: 0,
                 selection: None,
                 follow_selection: false,
@@ -1988,6 +2055,7 @@ mod tests {
                 picker: &Picker::default(),
                 detail: &Detail::default(),
                 actions: &actions_of(config),
+                query: None,
                 scroll: 0,
                 selection: None,
                 follow_selection: false,
@@ -2021,6 +2089,7 @@ mod tests {
                 picker: &Picker::default(),
                 detail: &Detail::default(),
                 actions: &actions_of(config),
+                query: None,
                 scroll,
                 selection: None,
                 follow_selection: false,
@@ -2363,6 +2432,7 @@ mod tests {
                 picker: &Picker::default(),
                 detail: &Detail::default(),
                 actions: &actions_of(&cfg),
+                query: None,
                 scroll: 0,
                 selection: None,
                 follow_selection: false,
@@ -2523,16 +2593,23 @@ mod tests {
         assert!(help.contains("detach"), "{help}");
     }
 
-    /// An unconfigured tab is EMPTY. Placeholder prose ("no filters", "no
-    /// alerts", "no query yet") was the only text in a box meant to hold the
-    /// operator's own, and it read as content rather than as its absence — the
-    /// footer already names the key that adds one.
+    /// An unconfigured LIST is EMPTY. Placeholder prose ("no filters", "no
+    /// alerts") was the only text in a box meant to hold the operator's own, and
+    /// it read as content rather than as its absence.
+    ///
+    /// SOURCE is deliberately NOT in this rule any more. Its body is a text
+    /// BOX, not a list: an empty list reads as "no items", while an empty
+    /// rectangle reads as nothing at all, with no affordance saying a query goes
+    /// in it. The original reasoning here — "the footer already names the key
+    /// that adds one" — stopped being true when the per-tab footer hints moved
+    /// to the KEYMAP tab, and what was left was a blank main body an operator
+    /// reported as a missing feature.
     #[test]
-    fn an_unconfigured_tab_draws_an_empty_box() {
+    fn an_unconfigured_list_draws_an_empty_box() {
         let cfg = json!({});
-        for tab in [Tab::Source, Tab::Filters, Tab::Alerts] {
+        for tab in [Tab::Filters, Tab::Alerts] {
             let f = draw(tab, &cfg);
-            for prose in ["no filters", "no alerts", "no query", "no highlight"] {
+            for prose in ["no filters", "no alerts", "no highlight"] {
                 assert!(!f.contains(prose), "{tab:?} still says {prose:?}: {f}");
             }
             // The chrome stays — it is the box that is empty, not the modal.
@@ -2622,6 +2699,7 @@ mod tests {
                 picker,
                 detail: &Detail::default(),
                 actions: &actions_of(config),
+                query: None,
                 scroll: 0,
                 selection: None,
                 follow_selection: false,

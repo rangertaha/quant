@@ -484,7 +484,13 @@ pub fn render_completion(f: &mut Frame, area: Rect, theme: &Theme, c: &Completio
     let rows = area.height as usize;
     let scrollbar = c.items.len() > rows;
 
-    for (row, idx) in (c.top..c.items.len()).take(rows).enumerate() {
+    // The window CONTAINS the selection — see `ui::Windowed`. Iterating from the
+    // stored `top` meant a terminal shrunk with a late offer selected drew rows
+    // 0..n with nothing highlighted, and `Tab` then inserted an offer the
+    // operator had never seen.
+    let win = super::ui::Windowed::window(c, rows);
+    let top = win.start;
+    for (row, idx) in win.enumerate() {
         let item = &c.items[idx];
         let selected = idx == c.sel;
         // The shared ranked-list row — one element behind this popup, the pane
@@ -500,7 +506,7 @@ pub fn render_completion(f: &mut Frame, area: Rect, theme: &Theme, c: &Completio
         );
         if scrollbar {
             // A one-column track with the thumb over the visible slice.
-            let thumb = thumb_rows(c.items.len(), rows, c.top);
+            let thumb = thumb_rows(c.items.len(), rows, top);
             let on = thumb.contains(&row);
             // The track keeps the panel ground, not the selected row's bar:
             // it belongs to the popup, not to whichever row it happens to be
