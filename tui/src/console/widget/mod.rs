@@ -498,7 +498,7 @@ pub trait Widget {
     fn grid_data(&self, _snap: &Snapshot) -> Option<(Vec<Column>, Vec<GridRow>)> {
         None
     }
-    /// This widget's rows as a [`Table`](super::table::Table) — what every
+    /// This widget's rows as a [`super::table::Table`] — what every
     /// consumer of `grid_data` should use.
     ///
     /// `Table` exists to hold two invariants its own doc says "the constructors

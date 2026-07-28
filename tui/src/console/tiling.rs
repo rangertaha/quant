@@ -50,6 +50,22 @@ fn layout_path(profile: Option<&str>) -> PathBuf {
 ///
 /// One reporter, so every config loader's problems surface the same way rather
 /// than each choosing.
+/// Record a component's health on the board, REPLACING any earlier entry for
+/// the same name.
+///
+/// An upsert, not a push. The board answers "what is the state of X now", and a
+/// component that reports more than once — a middleware layer whose disk comes
+/// and goes, a source that reconnects — used to add a row each time, so the
+/// board grew without bound and showed a stale row above the current one. The
+/// startup reporters each write a distinct name, so for them this is the same
+/// thing; it is the runtime ones that need it.
+fn set_health(app: &mut App, who: &str, health: super::widget::Health) {
+    match app.startup_health.iter_mut().find(|(n, _)| n == who) {
+        Some(slot) => slot.1 = health,
+        None => app.startup_health.push((who.to_string(), health)),
+    }
+}
+
 fn report_config_problems(app: &mut App, who: &str, problems: Vec<String>) {
     let Some(first) = problems.first() else {
         return;
@@ -62,14 +78,15 @@ fn report_config_problems(app: &mut App, who: &str, problems: Vec<String>) {
         },
         Severity::Warn,
     );
-    app.startup_health.push((
-        who.to_string(),
+    set_health(
+        app,
+        who,
         super::widget::Health::Degraded(if problems.len() == 1 {
             first.clone()
         } else {
             format!("{} problems: {}", problems.len(), problems.join("; "))
         }),
-    ));
+    );
 }
 
 /// The layout a fresh profile opens with — a sample workspace so a new console
@@ -964,6 +981,9 @@ pub struct App {
     /// Row actions offered on every grid, from `console/actions.toml`. A pane's
     /// own are merged over these at menu time — see [`super::action`].
     default_actions: Vec<super::action::Action>,
+    /// Layers in the path of every published action event — see
+    /// [`super::middleware`]. Empty unless `middleware.toml` configures one.
+    middleware: super::middleware::Stack,
     /// The container an operator SELECTED with `focus parent`, by id.
     ///
     /// By id, not by a level count, because the selection has to expire when
@@ -1231,6 +1251,7 @@ impl App {
             action_log: Vec::new(),
             source_conflicts: Vec::new(),
             default_actions: Vec::new(),
+            middleware: super::middleware::Stack::new(),
             selected: None,
             drag: None,
             key_echo: false,
@@ -3766,6 +3787,23 @@ impl App {
     /// list nobody is draining.
     fn publish_action_event(&mut self, event: serde_json::Value) {
         const KEEP: usize = 200;
+        // Through the layers FIRST. A layer may observe (the file sink records
+        // it) or swallow it, and a swallowed event reaches neither the log nor
+        // the snapshot — otherwise "swallowed" would mean "recorded anyway".
+        let Some(event) = self.middleware.event(event) else {
+            return;
+        };
+        // Whatever a layer needed to say lands on the health board, where a
+        // failing audit log is visible without being fatal.
+        let problems = self.middleware.problems();
+        if let Some(p) = problems.first() {
+            let health = super::widget::Health::Degraded(if problems.len() == 1 {
+                p.clone()
+            } else {
+                format!("{} problems: {}", problems.len(), problems.join("; "))
+            });
+            set_health(self, "middleware", health);
+        }
         self.action_log.push(event);
         let over = self.action_log.len().saturating_sub(KEEP);
         if over > 0 {
@@ -6586,6 +6624,10 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         let (actions, action_problems) = super::action::load(&dir);
         app.default_actions = actions;
         report_config_problems(&mut app, "config:actions", action_problems);
+        // And the layers that do something with the events those actions emit.
+        let (mw, mw_problems) = super::middleware::load(&dir);
+        app.middleware = super::middleware::build(&mw, &crate::client::paths::data_dir(None));
+        report_config_problems(&mut app, "config:middleware", mw_problems);
         // And the operator's own words for what each command does.
         let (descriptions, problems) = super::command::load(&dir);
         app.descriptions = descriptions;
@@ -6635,10 +6677,11 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
                 continue; // absent is not broken: absent means defaults
             };
             if let Err(e) = text.parse::<toml::Value>() {
-                app.startup_health.push((
-                    who.into(),
+                set_health(
+                    &mut app,
+                    who,
                     super::widget::Health::Down(format!("unreadable: {e} — defaults in use")),
-                ));
+                );
             }
         }
     }
@@ -11940,6 +11983,113 @@ mod tests {
             "and it says what it did: {}",
             app.status.0
         );
+    }
+
+    /// The middleware stack is IN the publish path: an event chosen from the
+    /// menu reaches the configured file sink, and a layer that swallows keeps it
+    /// out of the snapshot entirely.
+    #[test]
+    fn a_middleware_layer_sees_every_action_event_the_console_publishes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("actions.jsonl");
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.default_actions = vec![super::super::action::Action::parse(
+            &serde_json::json!({"id":"copy","event":"row.copy"}),
+        )
+        .expect("a")];
+        app.middleware
+            .push(Box::new(super::super::middleware::FileSink::new(&log)));
+        let _ = frame(&mut app, 110, 20);
+
+        app.handle_key(key(KeyCode::Enter, false));
+        app.handle_key(key(KeyCode::Enter, false));
+
+        let recorded: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .expect("the sink wrote a file")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("a JSON line"))
+            .collect();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0]["event"], "row.copy");
+        assert_eq!(recorded[0]["rows"].as_array().map(Vec::len), Some(1));
+        // And it still reached the snapshot: a sink OBSERVES.
+        assert!(app.snapshot.get("/console/actions").is_some());
+
+        // A layer that swallows keeps it out of the log and the snapshot both —
+        // otherwise "swallowed" would mean "recorded anyway".
+        struct Swallow;
+        impl super::super::middleware::Middleware for Swallow {
+            fn name(&self) -> &str {
+                "swallow"
+            }
+            fn event(&mut self, _: serde_json::Value) -> Option<serde_json::Value> {
+                None
+            }
+        }
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.default_actions = vec![super::super::action::Action::parse(
+            &serde_json::json!({"id":"copy"}),
+        )
+        .expect("a")];
+        app.middleware.push(Box::new(Swallow));
+        let _ = frame(&mut app, 110, 20);
+        app.handle_key(key(KeyCode::Enter, false));
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(
+            app.snapshot.get("/console/actions").is_none(),
+            "swallowed before the log and the snapshot"
+        );
+    }
+
+    /// A layer that keeps failing reports ONCE and its row is REPLACED, not
+    /// stacked — the board says what the state is now, and an operator hammering
+    /// `Enter` at a full disk must not grow it a row per keystroke.
+    #[test]
+    fn a_failing_middleware_layer_occupies_one_health_row() {
+        use super::super::widget::Health;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A path whose parent is a FILE, so every write fails.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").expect("write");
+
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.default_actions = vec![super::super::action::Action::parse(
+            &serde_json::json!({"id":"copy"}),
+        )
+        .expect("a")];
+        app.middleware
+            .push(Box::new(super::super::middleware::FileSink::new(
+                blocker.join("actions.jsonl"),
+            )));
+        let _ = frame(&mut app, 110, 20);
+
+        for _ in 0..6 {
+            app.handle_key(key(KeyCode::Enter, false));
+            app.handle_key(key(KeyCode::Enter, false));
+        }
+        let rows: Vec<&(String, Health)> = app
+            .startup_health
+            .iter()
+            .filter(|(n, _)| n == "middleware")
+            .collect();
+        assert_eq!(rows.len(), 1, "one row, whatever the keystroke count");
+        assert!(
+            matches!(&rows[0].1, Health::Degraded(m) if m.contains("not being recorded")),
+            "{:?}",
+            rows[0].1
+        );
+        // And the events still published — a failed audit write must not also
+        // delete the thing it failed to record.
+        let published = app
+            .snapshot
+            .get("/console/actions")
+            .and_then(|v| v.get("actions"))
+            .and_then(|v| v.as_array())
+            .map(Vec::len);
+        assert_eq!(published, Some(6));
     }
 
     /// With NO actions configured, `Enter` keeps whatever it already meant —

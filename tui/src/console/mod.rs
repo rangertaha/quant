@@ -27,6 +27,7 @@ pub mod data;
 pub mod fetch;
 pub mod grid;
 pub mod persist;
+pub mod middleware;
 pub mod perf;
 pub mod render;
 pub mod settings;
