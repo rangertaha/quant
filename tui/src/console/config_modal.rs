@@ -642,7 +642,19 @@ pub fn render(
         // operator told us it did not feel like.
         let head: Vec<Span> = if tab == Tab::Source {
             let title = " QUERY ";
-            let dashes = (right.width as usize).saturating_sub(super::text::cols(title) + 1);
+            // **The rule carries the way IN.** The console hides the terminal
+            // cursor and draws its own, only where something is being typed —
+            // so a box holding a stored query shows text and no caret, which
+            // reads as "not editable" rather than "not being edited". The empty
+            // box always said `press e`; a filled one said nothing at all, and
+            // was reported as the UI having no cursor.
+            let hint = if v.query.is_some() {
+                " typing "
+            } else {
+                " e to edit "
+            };
+            let dashes = (right.width as usize)
+                .saturating_sub(super::text::cols(title) + super::text::cols(hint) + 1);
             vec![
                 Span::styled("─", theme.border(false)),
                 // Lit while it is being typed into, so the pane says where the
@@ -656,6 +668,7 @@ pub fn render(
                     },
                 ),
                 Span::styled("─".repeat(dashes), theme.border(false)),
+                Span::styled(hint, theme.muted()),
             ]
         } else {
             vec![Span::styled(
@@ -3393,5 +3406,24 @@ mod tests {
             "and NOT in the panel the modal itself is painted in, which is what \
              made it read as prose rather than as a field"
         );
+    }
+
+
+    /// **A box that is not being typed into says how to start.**
+    ///
+    /// The console hides the terminal cursor and draws its own, only where
+    /// something is being typed. So a query box holding a stored query shows
+    /// text and no caret — which reads as "not editable" rather than "not being
+    /// edited", and was reported as the UI having no cursor at all. The EMPTY
+    /// box always said `press e`; a filled one said nothing.
+    #[test]
+    fn a_query_box_that_is_not_being_typed_into_says_how_to_start() {
+        let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT 1"});
+        let idle = draw_with(Tab::Source, &config, &[], 74, 14);
+        assert!(
+            idle.contains("e to edit"),
+            "a stored query offers the way in: {idle}"
+        );
+        assert!(idle.contains("SELECT 1"), "and still shows itself: {idle}");
     }
 }
