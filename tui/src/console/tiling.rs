@@ -5235,7 +5235,10 @@ impl App {
             self.snapshot.set_source(
                 name,
                 super::widget::SourceView {
-                    table: super::table::Table::new(svc.columns().to_vec(), svc.rows().to_vec()),
+                    // Cloned, not REBUILT. The service holds a normalised table,
+                    // so re-running `Table::new` here was a second pass over
+                    // every row on every frame for a guarantee that already held.
+                    table: svc.table().clone(),
                     state: svc.state().label().to_string(),
                     error: svc.state().error().map(str::to_string),
                     received: svc.received(),

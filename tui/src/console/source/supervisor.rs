@@ -45,8 +45,17 @@ const BACKOFF_CAP: Duration = Duration::from_secs(30);
 pub struct Service {
     cfg: Config,
     state: State,
-    columns: Vec<Column>,
-    rows: Vec<GridRow>,
+    /// The service's rows AS A TABLE, not as two fields that must be kept in
+    /// step.
+    ///
+    /// `Table` holds the invariants — one cell per column, unique row keys — and
+    /// its own doc says the constructors enforce them. Held as a separate
+    /// `columns` and `rows`, an `Event::Columns` replaced the header while the
+    /// rows still had the old shape, so between that event and the next batch the
+    /// pair described nothing. The consumer papered over it by rebuilding a
+    /// `Table` from clones of both on EVERY FRAME; normalising once per batch
+    /// instead is both correct at rest and less work.
+    table: super::super::table::Table,
     /// Rows delivered since the service started — the denominator behind a
     /// "running but empty" diagnosis.
     received: u64,
@@ -72,10 +81,15 @@ impl Service {
         &self.state
     }
     pub fn columns(&self) -> &[Column] {
-        &self.columns
+        &self.table.columns
     }
     pub fn rows(&self) -> &[GridRow] {
-        &self.rows
+        &self.table.rows
+    }
+    /// The whole table, for a consumer that wants it — already normalised, so it
+    /// need not rebuild one.
+    pub fn table(&self) -> &super::super::table::Table {
+        &self.table
     }
     /// Rows delivered since it started.
     pub fn received(&self) -> u64 {
@@ -226,8 +240,7 @@ impl Supervisor {
         let dropped = Arc::new(AtomicU64::new(0));
 
         let mut svc = Service {
-            columns: Vec::new(),
-            rows: Vec::new(),
+            table: super::super::table::Table::empty(),
             received: 0,
             dropped: Arc::clone(&dropped),
             dropped_seen: 0,
@@ -244,7 +257,10 @@ impl Supervisor {
                 // `describe` gives the header before a single row arrives, so an
                 // empty result still draws a correct, aligned table.
                 let info = driver.describe();
-                svc.columns = info.columns;
+                svc.table = super::super::table::Table::new(
+                    info.columns,
+                    std::mem::take(&mut svc.table.rows),
+                );
                 let sink = Sink::new(tx, dropped);
                 let cancel = Cancel::new(cancel_rx);
                 tokio::spawn(service_loop(driver, cfg, sink, cancel));
@@ -348,7 +364,11 @@ impl Supervisor {
 /// Apply one event to a service.
 fn apply(svc: &mut Service, ev: Event) {
     match ev {
-        Event::Columns(cols) => svc.columns = cols,
+        // Through the constructor, so the rows are reshaped to the new header
+        // rather than left describing the old one.
+        Event::Columns(cols) => {
+            svc.table = super::super::table::Table::new(cols, std::mem::take(&mut svc.table.rows));
+        }
         Event::Rows(batch) => {
             let n = batch.rows().len();
             svc.received += n as u64;
@@ -356,12 +376,16 @@ fn apply(svc: &mut Service, ev: Event) {
             match batch {
                 // A poll result IS the table: the previous one is stale, and a
                 // deleted row would otherwise live forever.
-                Batch::Replace(rows) => svc.rows = rows,
+                Batch::Replace(rows) => {
+                    svc.table = super::super::table::Table::new(svc.table.columns.clone(), rows);
+                }
                 Batch::Append(rows) => {
-                    svc.rows.extend(rows);
-                    if svc.rows.len() > WINDOW {
-                        svc.rows.drain(..svc.rows.len() - WINDOW);
+                    let mut all = std::mem::take(&mut svc.table.rows);
+                    all.extend(rows);
+                    if all.len() > WINDOW {
+                        all.drain(..all.len() - WINDOW);
                     }
+                    svc.table = super::super::table::Table::new(svc.table.columns.clone(), all);
                 }
             }
             // Rows arriving is what "running" means. It also clears a stale
@@ -588,8 +612,7 @@ mod tests {
             Service {
                 cfg: cfg.clone(),
                 state: State::Starting,
-                columns: info.columns,
-                rows: Vec::new(),
+                table: crate::console::table::Table::new(info.columns, Vec::new()),
                 received: 0,
                 dropped: Arc::clone(&dropped),
                 dropped_seen: 0,
@@ -956,6 +979,66 @@ mod tests {
         assert!(
             sup.sync(&[a.clone(), a.clone()]).is_empty(),
             "identical duplicates are fine"
+        );
+    }
+
+    /// A service's rows hold `Table`'s invariants AT REST, including across a
+    /// header change.
+    ///
+    /// Held as separate `columns` and `rows`, an `Event::Columns` replaced the
+    /// header while the rows still had the old shape — so between that event and
+    /// the next batch the pair described nothing, and a rule on a later column
+    /// read a cell that was not there. The consumer papered over it by rebuilding
+    /// a `Table` from clones on every frame.
+    #[tokio::test]
+    async fn a_service_holds_its_table_shape_through_a_header_change() {
+        let mut sup = Supervisor::new();
+        let cfg = Config::new("s", "scripted");
+        sup.start(cfg);
+        let svc = sup.services.get_mut("s").expect("started");
+
+        // Two columns, two rows.
+        apply(svc, Event::Columns(vec![col("a"), col("b")]));
+        apply(
+            svc,
+            Event::Rows(Batch::Replace(vec![
+                GridRow { key: "1".into(), cells: vec![GridCell::text("x"), GridCell::text("y")] },
+                GridRow { key: "2".into(), cells: vec![GridCell::text("p"), GridCell::text("q")] },
+            ])),
+        );
+        assert!(svc.rows().iter().all(|r| r.cells.len() == 2));
+
+        // The header GROWS. Every row is reshaped to it immediately — not on the
+        // next batch, and not by the consumer.
+        apply(svc, Event::Columns(vec![col("a"), col("b"), col("c")]));
+        assert_eq!(svc.columns().len(), 3);
+        assert!(
+            svc.rows().iter().all(|r| r.cells.len() == 3),
+            "rows follow the header at rest: {:?}",
+            svc.rows()
+        );
+
+        // And it SHRINKS.
+        apply(svc, Event::Columns(vec![col("a")]));
+        assert!(
+            svc.rows().iter().all(|r| r.cells.len() == 1),
+            "and back: {:?}",
+            svc.rows()
+        );
+
+        // Duplicate keys are still made unique — the other invariant, on the
+        // append path.
+        apply(
+            svc,
+            Event::Rows(Batch::Append(vec![GridRow {
+                key: "1".into(),
+                cells: vec![GridCell::text("dup")],
+            }])),
+        );
+        assert!(
+            !svc.table().has_duplicate_keys(),
+            "two rows the grid cannot tell apart: {:?}",
+            svc.rows()
         );
     }
 
