@@ -76,7 +76,7 @@ impl Widget for BotsWidget {
         system_mode(snap)
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         self.grid.render(&c, &r)
     }
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
@@ -162,7 +162,7 @@ impl Widget for RunsWidget {
         system_mode(snap)
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         self.grid.render(&c, &r)
     }
 
@@ -303,7 +303,7 @@ impl Widget for BrokersWidget {
         system_mode(snap)
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         self.grid.render(&c, &r)
     }
 
@@ -432,7 +432,7 @@ impl Widget for AlertsWidget {
         one_route("/alerts")
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         self.grid.render(&c, &r)
     }
 
@@ -527,7 +527,7 @@ impl Widget for HealthWidget {
         Vec::new()
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         self.grid.render(&c, &r)
     }
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
@@ -644,7 +644,7 @@ impl Widget for PerfWidget {
         Vec::new()
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         self.grid.render(&c, &r)
     }
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
@@ -724,7 +724,7 @@ impl Widget for NoticesWidget {
         Vec::new()
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         self.grid.render(&c, &r)
     }
 
@@ -861,7 +861,7 @@ impl Widget for RecordsWidget {
         vec![DataKey::Route(self.route())]
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         if r.is_empty() {
             return vec![Row {
                 key: "empty".into(),
@@ -871,7 +871,7 @@ impl Widget for RecordsWidget {
         self.grid.render(&c, &r)
     }
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        let (columns, rows) = self.data(snap);
+        let (columns, rows) = self.grid_rows(snap);
         // FIRST, before any CRUD key: if the grid owns this key, it gets it.
         // Checked ahead of `n` too — typing "nasdaq" into a search used to open
         // the create form on the first character. And `owns_keys` rather than
@@ -940,7 +940,7 @@ impl Widget for RecordsWidget {
         self.type_name.clone()
     }
     fn selection(&self, snap: &Snapshot) -> Option<Value> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         let key = self.grid.selected_key(&c, &r)?;
         entity_selection(snap, &self.route(), &self.type_name, &key)
     }
@@ -1156,11 +1156,11 @@ impl Widget for TableWidget {
         vec![DataKey::Route(self.route())]
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (columns, rows) = self.data(snap);
+        let (columns, rows) = self.grid_rows(snap);
         self.grid.render(&columns, &rows)
     }
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
-        let (columns, rows) = self.data(snap);
+        let (columns, rows) = self.grid_rows(snap);
         let source = self.type_name.clone();
         grid_key(&mut self.grid, key, &columns, &rows, &source)
     }
@@ -1177,7 +1177,7 @@ impl Widget for TableWidget {
         self.type_name.clone()
     }
     fn selection(&self, snap: &Snapshot) -> Option<Value> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         let key = self.grid.selected_key(&c, &r)?;
         entity_selection(snap, &self.route(), &self.type_name, &key)
     }
@@ -1245,7 +1245,7 @@ impl Widget for SourceWidget {
         }
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         self.grid.render(&c, &r)
     }
     fn grid(&self) -> Option<&crate::console::grid::Grid> {
@@ -1359,7 +1359,7 @@ impl Widget for SourcesWidget {
         Vec::new()
     }
     fn view(&self, snap: &Snapshot) -> Vec<Row> {
-        let (c, r) = self.data(snap);
+        let (c, r) = self.grid_rows(snap);
         self.grid.render(&c, &r)
     }
     fn grid(&self) -> Option<&crate::console::grid::Grid> {

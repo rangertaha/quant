@@ -2106,12 +2106,19 @@ impl Grid {
     }
 }
 
-/// A CHROME row — the header, the search line, a placeholder. Not data, so it
-/// gets a reserved identity rather than an empty one that could collide with a
-/// data row whose key is genuinely blank.
+/// The identity a CHROME row carries — the header, the search line, a
+/// placeholder.
+///
+/// A reserved value rather than an empty one, which could collide with a data
+/// row whose key is genuinely blank. Named rather than spelled out at each site,
+/// because anything asking "is this a data row?" has to agree with `row_of`
+/// exactly, and a magic string in three places is three chances not to.
+pub(crate) const CHROME_KEY: &str = "__chrome__";
+
+/// A CHROME row. Not data, so it gets [`CHROME_KEY`].
 fn row_of(cells: Vec<Cell>) -> Row {
     Row {
-        key: "__chrome__".into(),
+        key: CHROME_KEY.into(),
         cells,
     }
 }
@@ -2698,7 +2705,7 @@ mod tests {
         let mut g = Grid::from_config(&BTreeMap::new());
         g.set_area(20, 10);
         let out = g.render(&c, &r);
-        assert_eq!(out[0].key, "__chrome__", "the header is not a data row");
+        assert_eq!(out[0].key, CHROME_KEY, "the header is not a data row");
         assert_eq!(
             out.iter()
                 .skip(1)

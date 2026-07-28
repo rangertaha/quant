@@ -517,6 +517,26 @@ pub trait Widget {
     fn grid_table(&self, snap: &Snapshot) -> Option<super::table::Table> {
         self.grid_data(snap).map(super::table::Table::from)
     }
+    /// The same rows as [`grid_table`](Self::grid_table), as the pair `Grid`
+    /// wants — for an override that has to call the grid itself.
+    ///
+    /// This exists because "new consumers use `grid_table`" was not enough.
+    /// `RecordsWidget` and `TableWidget` override `view`, `on_key` and
+    /// `selection`, and all three reached for their own `data()` — the raw pair
+    /// these constructors were built to abolish. So the default `on_click`,
+    /// `on_scroll` and `poll` saw deduplicated rows while the keyboard saw the
+    /// raw ones, and mouse and keyboard were handed different row identities for
+    /// the same frame.
+    ///
+    /// Empty rather than `Option`: a caller that is about to hand rows to a grid
+    /// has nothing useful to do with `None`, and making it unwrap was the
+    /// friction that sent both widgets back to `data()`.
+    fn grid_rows(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
+        match self.grid_table(snap) {
+            Some(t) => (t.columns, t.rows),
+            None => (Vec::new(), Vec::new()),
+        }
+    }
     /// What this widget's alerts are attributed to (its name in a notice).
     fn grid_source(&self) -> String {
         String::new()
@@ -1185,6 +1205,30 @@ mod tests {
             // `grid_data` directly, or a `Table` constructor that stops
             // enforcing.
             let hostile = hostile_snapshot();
+            // Through the CALL SITES, not only through `grid_table`. The
+            // constructor was already asserted here and the invariant already
+            // held — while `RecordsWidget` and `TableWidget` overrode `view`,
+            // `on_key` and `selection` to read their own raw pair, so the thing
+            // the operator's cursor actually moves over had never been checked.
+            // A shared constructor that call sites can go around is not a
+            // retired class; this is what makes it one.
+            w.on_area(80, 24);
+            let drawn = w.view(&hostile);
+            let mut seen = std::collections::BTreeSet::new();
+            let dupes: Vec<&str> = drawn
+                .iter()
+                .map(|r| r.key.as_str())
+                // Chrome rows — the header, the search line, a placeholder —
+                // all share one reserved identity because none of them is data.
+                .filter(|k| *k != crate::console::grid::CHROME_KEY)
+                .filter(|k| !seen.insert(*k))
+                .collect();
+            assert!(
+                dupes.is_empty(),
+                "{kind}: `view` drew rows sharing a key ({dupes:?}) — the cursor, \
+                 the visual anchor and a delete cannot tell them apart, whatever \
+                 `grid_table` says"
+            );
             if let Some(t) = w.grid_table(&hostile) {
                 assert!(
                     !t.has_duplicate_keys(),
