@@ -463,6 +463,13 @@ pub struct View<'a> {
     pub picker: &'a Picker,
     /// The DETAIL tab's fields.
     pub detail: &'a Detail<'a>,
+    /// Every action this pane knows about, and whether it is switched on.
+    ///
+    /// The MERGED set — `actions.toml`, this widget's own config, and whatever a
+    /// running service registers — not just the widget's own key, which is all
+    /// the editor could see before. An operator cannot switch off what the
+    /// editor will not show them.
+    pub actions: &'a [(super::action::Action, bool)],
     /// First visible line of the tab's body — the scroll offset.
     pub scroll: usize,
     /// Where the grid's edit cursor is, so the row `j`/`k` moved to and `d`
@@ -595,7 +602,7 @@ pub fn render(
             body,
             mark_selected(
                 theme,
-                rule_lines(theme, config, "actions", action_line),
+                action_lines(theme, v.actions),
                 super::grid::EditSection::Action,
                 v.selection,
             ),
@@ -1404,6 +1411,9 @@ fn keymap_lines(theme: &Theme) -> Vec<Line<'static>> {
         ("↑ ↓ ← →", "move along the rail"),
         ("j k", "move the cursor in the body"),
         ("Enter", "open the data-source list"),
+        // The ACTIONS list is the second place space means "switch this", after
+        // the columns list — one gesture, two lists.
+        ("Space", "switch a column or an action on/off"),
         ("+ -", "how often the source is re-read"),
         ("PgUp PgDn", "scroll this box (also ^u / ^d)"),
         ("^E", "open the source SQL in $EDITOR"),
@@ -1493,21 +1503,42 @@ fn filter_line(theme: &Theme, r: &Value) -> Line<'static> {
 /// The same row component the filter and alert lists use, so the four editable
 /// lists in this modal line up and behave alike — a fourth hand-rolled row is
 /// how the columns come to disagree by a space.
-fn action_line(theme: &Theme, a: &Value) -> Line<'static> {
-    let id = a.get("id").and_then(Value::as_str).unwrap_or("?");
-    ui::rule_row(
-        theme,
-        &[
-            id,
-            // Both default to the id, and the list shows what the MENU will —
-            // an operator reading a blank column would have to know the rule.
-            a.get("label").and_then(Value::as_str).unwrap_or(id),
-            a.get("event").and_then(Value::as_str).unwrap_or(id),
-        ],
-        &ACTION_COLS,
-        false,
-        true,
-    )
+fn action_lines(
+    theme: &Theme,
+    actions: &[(super::action::Action, bool)],
+) -> Vec<Line<'static>> {
+    actions
+        .iter()
+        .map(|(a, on)| {
+            // The SWITCH first, as the columns list draws it — same gesture,
+            // same mark, so an operator who has hidden a column knows how to
+            // switch an action off without being told.
+            let mut spans = vec![Span::styled(
+                if *on { " ● " } else { " ○ " },
+                if *on { theme.focus() } else { theme.muted() },
+            )];
+            let row = ui::rule_row(
+                theme,
+                // Label and event both default to the id, and the list shows
+                // what the MENU will — a blank column would make the operator
+                // know the rule to read the row.
+                &[a.id.as_str(), a.label(), a.event()],
+                &ACTION_COLS,
+                false,
+                true,
+            );
+            // A switched-off action is still listed, muted: an action you cannot
+            // see is one you cannot switch back on.
+            spans.extend(row.spans.into_iter().map(|sp| {
+                if *on {
+                    sp
+                } else {
+                    Span::styled(sp.content, theme.muted())
+                }
+            }));
+            Line::from(spans)
+        })
+        .collect()
 }
 
 /// Column widths shared by the rule lists, so FILTERS and ALERTS line up.
@@ -1737,7 +1768,33 @@ mod tests {
         assert!(!out.contains('▸'), "and nothing here is marked: {out}");
     }
 
-    /// The ACTIONS tab lists the grid's actions in the same row shape the
+    /// The ACTIONS tab shows a SWITCH per row, and a defaults-only pane is not
+    /// an empty tab.
+    #[test]
+    fn the_actions_tab_shows_every_action_and_its_switch() {
+        let theme = Theme::dark();
+        let a = |id: &str| {
+            super::super::action::Action::parse(&serde_json::json!({"id": id}))
+                .expect("an action")
+        };
+        let listed = [(a("open"), true), (a("copy"), false)];
+        let text: String = action_lines(&theme, &listed)
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|sp| sp.content.to_string()))
+            .collect::<Vec<_>>()
+            .join("");
+
+        assert!(text.contains("open"), "{text}");
+        assert!(
+            text.contains("copy"),
+            "a switched-off action is still LISTED — one you cannot see is one \
+             you cannot switch back on: {text}"
+        );
+        assert!(text.contains('●'), "the one that is on: {text}");
+        assert!(text.contains('○'), "and the one that is off: {text}");
+    }
+
+    /// The ACTIONS tab lists the grid's actions in the same row shape the    /// The ACTIONS tab lists the grid's actions in the same row shape the
     /// other editable lists use, showing what the MENU will show.
     #[test]
     fn the_actions_tab_lists_what_the_menu_will_offer() {
@@ -1816,6 +1873,7 @@ mod tests {
                 config,
                 picker,
                 detail: &detail,
+                actions: &actions_of(config),
                 scroll: 0,
                 selection: None,
                 follow_selection: false,
@@ -1851,6 +1909,7 @@ mod tests {
                 config,
                 picker: &picker,
                 detail: &detail,
+                actions: &actions_of(config),
                 scroll: 0,
                 selection,
                 // The tests that pass a selection are asserting the window
@@ -1872,6 +1931,16 @@ mod tests {
         out
     }
 
+    /// The merged action list, derived the way the app derives it — through the
+    /// grid, so the tests exercise the real path rather than a hand-built list.
+    fn actions_of(config: &Value) -> Vec<(super::super::action::Action, bool)> {
+        let map: std::collections::BTreeMap<String, Value> = config
+            .as_object()
+            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        super::super::grid::Grid::from_config(&map).all_actions()
+    }
+
     fn draw(tab: Tab, config: &Value) -> String {
         draw_sized(tab, config, 70, 22)
     }
@@ -1887,6 +1956,7 @@ mod tests {
                 config,
                 picker,
                 detail: &Detail::default(),
+                actions: &actions_of(config),
                 scroll: 0,
                 selection: None,
                 follow_selection: false,
@@ -1917,6 +1987,7 @@ mod tests {
                 config,
                 picker: &Picker::default(),
                 detail: &Detail::default(),
+                actions: &actions_of(config),
                 scroll: 0,
                 selection: None,
                 follow_selection: false,
@@ -1949,6 +2020,7 @@ mod tests {
                 config,
                 picker: &Picker::default(),
                 detail: &Detail::default(),
+                actions: &actions_of(config),
                 scroll,
                 selection: None,
                 follow_selection: false,
@@ -2290,6 +2362,7 @@ mod tests {
                 config: &cfg,
                 picker: &Picker::default(),
                 detail: &Detail::default(),
+                actions: &actions_of(&cfg),
                 scroll: 0,
                 selection: None,
                 follow_selection: false,
@@ -2548,6 +2621,7 @@ mod tests {
                 config,
                 picker,
                 detail: &Detail::default(),
+                actions: &actions_of(config),
                 scroll: 0,
                 selection: None,
                 follow_selection: false,

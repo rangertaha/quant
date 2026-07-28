@@ -6358,9 +6358,13 @@ impl App {
             // scroll keys inert.
             let selection = w.grid().and_then(|g| g.edit_selection());
             let follow = focused && selection.is_some() && selection != self.config_sel_seen;
+            // The MERGED action list, from the grid — which already knows its
+            // own, the defaults, and which of them this pane has switched off.
+            let actions = w.grid().map(super::grid::Grid::all_actions).unwrap_or_default();
             let view = super::config_modal::View {
                 title: &title,
                 config: &merged,
+                actions: &actions,
                 picker: if focused {
                     &self.config_picker
                 } else {

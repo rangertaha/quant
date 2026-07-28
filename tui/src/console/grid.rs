@@ -711,6 +711,19 @@ pub struct Grid {
     /// Config (persisted in the widget's config): hidden columns, filters,
     /// highlight rules, and alert rules.
     hidden: BTreeSet<String>,
+    /// Action ids switched OFF for this pane.
+    ///
+    /// A pane's action list is merged from three places — `actions.toml`, this
+    /// widget's own config, and (when they exist) whatever a running service
+    /// registers. An operator could add to that and override by id, but not take
+    /// one away: the only way to stop offering a default was to stop shipping
+    /// it, which is the wrong pane's problem.
+    ///
+    /// A set of DISABLED ids rather than a list of enabled ones, exactly like
+    /// `hidden`: an action added to `actions.toml` later should appear on every
+    /// pane that has not said otherwise, and an enabled-list would silently
+    /// exclude it from all of them.
+    actions_off: BTreeSet<String>,
     filters: Vec<Filter>,
     highlights: Vec<Rule>,
     alerts: Vec<Alert>,
@@ -740,6 +753,15 @@ impl Grid {
     pub fn from_config(config: &std::collections::BTreeMap<String, Value>) -> Grid {
         let hidden = config
             .get("hidden")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let actions_off = config
+            .get("actions_off")
             .and_then(Value::as_array)
             .map(|a| {
                 a.iter()
@@ -788,6 +810,7 @@ impl Grid {
             .collect();
         Grid {
             actions,
+            actions_off,
             default_actions: Vec::new(),
             mode: Mode::Normal,
             cursor: 0,
@@ -1103,7 +1126,35 @@ impl Grid {
     /// Everything `Enter` will offer here: this pane's, then the defaults it
     /// did not name.
     pub fn menu_actions(&self) -> Vec<super::action::Action> {
+        let mut all = super::action::merge(&self.actions, &self.default_actions);
+        all.retain(|a| !self.actions_off.contains(&a.id));
+        all
+    }
+
+    /// Every action this pane KNOWS about, and whether it is switched on.
+    ///
+    /// What the ACTIONS tab lists — the merged set, not just this widget's own
+    /// `actions` key, which was all the editor could see. An operator cannot
+    /// turn off what the editor will not show them.
+    pub fn all_actions(&self) -> Vec<(super::action::Action, bool)> {
         super::action::merge(&self.actions, &self.default_actions)
+            .into_iter()
+            .map(|a| {
+                let on = !self.actions_off.contains(&a.id);
+                (a, on)
+            })
+            .collect()
+    }
+
+    /// Switch the action at `i` in [`all_actions`](Self::all_actions) on or off.
+    fn toggle_action(&mut self, i: usize) -> bool {
+        let Some((a, _)) = self.all_actions().into_iter().nth(i) else {
+            return false;
+        };
+        if !self.actions_off.remove(&a.id) {
+            self.actions_off.insert(a.id);
+        }
+        true
     }
 
     /// Whether the live search line is drawn at all.
@@ -1293,7 +1344,16 @@ impl Grid {
                     self.edit_cursor = (ec + 1).min(items.len().saturating_sub(1));
                 }
                 KeyCode::Char('k') | KeyCode::Up => self.edit_cursor = ec.saturating_sub(1),
+                // On the ACTIONS list, space switches one on or off for this
+                // pane — the same gesture that hides a column, because it is the
+                // same question asked of a different list.
                 KeyCode::Char(' ') => {
+                    if let Some(EditItem::Action(i)) = items.get(ec) {
+                        let i = *i;
+                        if self.toggle_action(i) {
+                            return self.config_changed();
+                        }
+                    }
                     if let Some(EditItem::Col(i)) = items.get(ec) {
                         let key = self.ordered_columns(columns).get(*i).map(|c| c.key.clone());
                         if let Some(key) = key {
@@ -1711,6 +1771,7 @@ impl Grid {
     pub(crate) fn config_json(&self) -> Value {
         serde_json::json!({
             "hidden": self.hidden.iter().cloned().collect::<Vec<String>>(),
+            "actions_off": self.actions_off.iter().cloned().collect::<Vec<String>>(),
             "columns": self.columns_cfg,
             "filters": self.with_unparsed("filters", self.filters.iter().map(filter_json)),
             "highlights": self.with_unparsed("highlights", self.highlights.iter().map(rule_json)),
@@ -1769,7 +1830,9 @@ impl Grid {
         v.extend((0..self.filters.len()).map(EditItem::Filter));
         v.extend((0..self.highlights.len()).map(EditItem::Highlight));
         v.extend((0..self.alerts.len()).map(EditItem::Alert));
-        v.extend((0..self.actions.len()).map(EditItem::Action));
+        // The MERGED list, so the cursor reaches a default the operator wants to
+        // switch off — not only the ones this widget declared.
+        v.extend((0..self.all_actions().len()).map(EditItem::Action));
         v
     }
 
@@ -3562,6 +3625,95 @@ mod tests {
         let notices = next.take_notices();
         assert_eq!(notices.len(), 1, "the new one is said: {notices:?}");
         assert!(notices[0].message.contains("alerts"), "{notices:?}");
+    }
+
+    /// **The ACTIONS list is everything the pane knows about**, and each entry
+    /// can be switched off for this pane alone.
+    ///
+    /// The editor could only see the widget's OWN `actions` key, so a default
+    /// from `actions.toml` was offered on the `Enter` menu and invisible in the
+    /// place you would go to change it. An operator could add and could override
+    /// by id, but not take one away — the only way to stop offering a default was
+    /// to stop shipping it, which is the wrong pane's problem.
+    #[test]
+    fn every_known_action_is_listed_and_can_be_switched_off() {
+        let cfg: BTreeMap<String, Value> = [(
+            "actions".to_string(),
+            serde_json::json!([{"id": "open", "label": "Open", "event": "row.open"}]),
+        )]
+        .into_iter()
+        .collect();
+        let mut g = Grid::from_config(&cfg);
+        g.set_default_actions(&[
+            super::super::action::Action::parse(&serde_json::json!({"id": "copy"}))
+                .expect("an action"),
+            super::super::action::Action::parse(&serde_json::json!({"id": "export"}))
+                .expect("an action"),
+        ]);
+
+        // Everything, own first then the defaults it did not name — and all on.
+        let listed: Vec<(String, bool)> = g
+            .all_actions()
+            .into_iter()
+            .map(|(a, on)| (a.id, on))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("open".to_string(), true),
+                ("copy".to_string(), true),
+                ("export".to_string(), true)
+            ]
+        );
+        assert_eq!(g.menu_actions().len(), 3, "and the menu offers all three");
+
+        // Switch the middle one off — a DEFAULT, which is the case that was
+        // impossible.
+        assert!(g.toggle_action(1));
+        assert_eq!(
+            g.all_actions()
+                .into_iter()
+                .map(|(a, on)| (a.id, on))
+                .collect::<Vec<_>>(),
+            vec![
+                ("open".to_string(), true),
+                ("copy".to_string(), false),
+                ("export".to_string(), true)
+            ],
+            "still LISTED, just off — an action you cannot see is one you cannot \
+             switch back on"
+        );
+        assert_eq!(
+            g.menu_actions()
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            vec!["open".to_string(), "export".to_string()],
+            "and the menu stops offering it"
+        );
+
+        // It persists with the PANE, and comes back.
+        let saved = g.config_json();
+        assert_eq!(saved["actions_off"], serde_json::json!(["copy"]));
+        let map: BTreeMap<String, Value> = saved
+            .as_object()
+            .expect("an object")
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut back = Grid::from_config(&map);
+        back.set_default_actions(&[super::super::action::Action::parse(
+            &serde_json::json!({"id": "copy"}),
+        )
+        .expect("an action")]);
+        assert!(
+            back.menu_actions().iter().all(|a| a.id != "copy"),
+            "still off after a reload"
+        );
+
+        // And toggling again puts it back — a switch, not a delete.
+        assert!(back.toggle_action(1));
+        assert!(back.menu_actions().iter().any(|a| a.id == "copy"));
     }
 
     /// An alert written without a severity used to be dropped by the very line
