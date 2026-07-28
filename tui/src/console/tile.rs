@@ -51,8 +51,8 @@ impl FloatRect {
     /// a box nobody can read, and one whose origin has been pushed past the far
     /// edge is a pane the operator can no longer reach to move back.
     pub fn clamp(&mut self) {
-        self.w = self.w.clamp(MIN_FLOAT_PPT, PPT);
-        self.h = self.h.clamp(MIN_FLOAT_PPT, PPT);
+        self.w = crate::clamped(self.w, MIN_FLOAT_PPT, PPT);
+        self.h = crate::clamped(self.h, MIN_FLOAT_PPT, PPT);
         self.x = self.x.min(PPT.saturating_sub(self.w));
         self.y = self.y.min(PPT.saturating_sub(self.h));
     }
@@ -1023,7 +1023,7 @@ impl Tile {
                 // rather than snapping it UP to 50, which is what clamping to a
                 // floor above `cur` would have done had it not panicked first.
                 let low = floor.min(cur);
-                let want = (cur + i32::from(delta)).clamp(low, cur + headroom);
+                let want = crate::clamped(cur + i32::from(delta), low, cur + headroom);
                 let diff = want - cur;
                 weights[chosen] = want as u16;
                 weights[other] = (other_w - diff) as u16;

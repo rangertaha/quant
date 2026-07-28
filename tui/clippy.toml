@@ -1,0 +1,10 @@
+# `Ord::clamp` panics when its `min` exceeds its `max`, and three shipped
+# crashes in this crate came from exactly that: a floor that is a literal
+# against a ceiling computed from the terminal or from the tree. Use
+# `quantui::clamped`, which orders the bounds — see its doc comment for the
+# three, and for why the ceiling wins.
+#
+# Float `clamp` is a different method and is not affected.
+disallowed-methods = [
+  { path = "core::cmp::Ord::clamp", reason = "panics on inverted bounds — use `quantui::clamped`" },
+]

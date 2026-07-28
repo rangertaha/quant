@@ -96,7 +96,7 @@ fn diverging_bar(frac: f64, rising: bool, half: usize) -> String {
     } else {
         // Whole cells, and at least one for any move at all.
         let cells = if frac.is_finite() && frac > 0.0 {
-            ((frac.clamp(0.0, 1.0) * half as f64).round() as usize).clamp(1, half)
+            crate::clamped((frac.clamp(0.0, 1.0) * half as f64).round() as usize, 1, half)
         } else {
             0
         };
@@ -190,7 +190,7 @@ impl BarsWidget {
     /// the two halves, within bounds — so a wide pane spends its room on
     /// resolution and a narrow one still draws a legible stub.
     fn bar_half(&self) -> usize {
-        ((self.width as usize).saturating_sub(30) / 2).clamp(BAR_MIN, BAR_MAX)
+        crate::clamped((self.width as usize).saturating_sub(30) / 2, BAR_MIN, BAR_MAX)
     }
 
     /// Columns + rows for the grid (pure).

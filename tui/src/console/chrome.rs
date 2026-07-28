@@ -345,7 +345,7 @@ pub fn popup_area(anchor: Rect, screen: Rect, c: &Completion) -> Option<Rect> {
     // raw mode with the message invisible. The cap wins: a popup can be smaller
     // than the preferred minimum, but it can never be wider than the screen.
     let cap = (screen.width / 2).max(1);
-    let width = want.clamp(12.min(cap), cap);
+    let width = crate::clamped(want, 12, cap);
     let y = anchor.y.checked_sub(rows)?;
     Some(Rect::new(anchor.x, y, width, rows))
 }
@@ -546,7 +546,7 @@ pub fn drawer_layout(entries: &[WhichKey], width: u16, max_rows: usize) -> Drawe
     // How many columns actually FIT. This is a hard bound: past it, labels are
     // truncated by the renderer, and a hint truncated to `h → ` is a key with
     // no meaning — worse than not listing it, because it looks answered.
-    let fits = ((usable + GUTTER) / (col_w + GUTTER)).clamp(1, n);
+    let fits = crate::clamped((usable + GUTTER) / (col_w + GUTTER), 1, n);
     let rows = n.div_ceil(fits).min(max_rows.max(1));
     // Widening past `fits` to avoid dropping an entry was the old rule, and it
     // traded a missing hint for a whole drawer of unreadable ones. It now stays

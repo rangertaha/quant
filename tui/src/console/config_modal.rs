@@ -320,7 +320,7 @@ pub fn interval_in(config: &Value) -> &str {
 pub fn step_interval(current: &str, delta: i32) -> &'static str {
     let i = INTERVALS.iter().position(|s| *s == current).unwrap_or(0) as i32;
     let last = INTERVALS.len() as i32 - 1;
-    INTERVALS[(i + delta).clamp(0, last) as usize]
+    INTERVALS[crate::clamped(i + delta, 0, last) as usize]
 }
 
 /// An interval as a [`Duration`](std::time::Duration): `30s`, `5m`, `1h`.
@@ -868,7 +868,7 @@ impl Field {
     pub fn step(self, delta: i32) -> Field {
         let i = Field::ALL.iter().position(|f| *f == self).unwrap_or(0) as i32;
         let last = Field::ALL.len() as i32 - 1;
-        Field::ALL[(i + delta).clamp(0, last) as usize]
+        Field::ALL[crate::clamped(i + delta, 0, last) as usize]
     }
 }
 

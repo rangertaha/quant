@@ -99,7 +99,7 @@ pub fn slide_reveal(height: u16, elapsed_ms: u128, slide_ms: u128) -> u16 {
         return height;
     }
     let frac = elapsed_ms as f64 / slide_ms as f64;
-    ((height as f64 * frac).round() as u16).clamp(1, height)
+    crate::clamped((height as f64 * frac).round() as u16, 1, height)
 }
 
 /// The rect for a panel of `height` sliding up from the bottom of `area`, with

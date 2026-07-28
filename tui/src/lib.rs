@@ -21,3 +21,67 @@
 pub mod client;
 pub mod console;
 pub mod term;
+
+/// `v` held between `lo` and `hi`, whichever way round they arrive.
+///
+/// **Use this instead of [`Ord::clamp`]**, which PANICS when its `min` exceeds
+/// its `max` — and `clippy.toml` refuses `Ord::clamp` so the choice is not left
+/// to memory.
+///
+/// Three shipped crashes came from the same shape: a floor that is a literal
+/// against a ceiling computed from the terminal or from the tree, with nothing
+/// enforcing the ordering between them.
+///
+/// * `tile::resize_focused` — floor `MIN_PPT` against what one neighbour can
+///   spare. Twenty-one panes in a split gives every one of them a weight below
+///   the floor, so one keypress took the console down (8da416a).
+/// * `chrome`'s completion popup — floor 12 against half the screen. A terminal
+///   under 24 columns panicked inside the draw closure (7cb6455).
+/// * `ui::slide_reveal` — `clamp(1, height)` with a height of zero.
+///
+/// Each was fixed by writing a guard and a comment at that one site, which
+/// leaves the defence against the fourth as somebody remembering. Ordering the
+/// bounds is what all three guards did; done here, once, it cannot be skipped.
+///
+/// Inverted bounds mean the range is empty, and `hi` wins: the ceiling is the
+/// real constraint (there is nothing more to give) while the floor is a
+/// preference. That is what each of the three hand-written guards chose.
+pub fn clamped<T: Ord + Copy>(v: T, lo: T, hi: T) -> T {
+    let lo = if lo < hi { lo } else { hi };
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+#[cfg(test)]
+mod clamped_tests {
+    use super::clamped;
+
+    /// The one place `Ord::clamp` is allowed: proving the replacement agrees
+    /// with it everywhere `clamp` itself is defined.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn clamped_matches_clamp_when_the_bounds_are_ordered() {
+        for lo in 0i32..6 {
+            for hi in lo..6 {
+                for v in -2i32..8 {
+                    assert_eq!(clamped(v, lo, hi), v.clamp(lo, hi), "v={v} {lo}..={hi}");
+                }
+            }
+        }
+    }
+
+    /// And where `clamp` would panic, it answers — with the ceiling, because an
+    /// empty range means there is nothing to give.
+    #[test]
+    fn inverted_bounds_yield_the_ceiling_rather_than_a_panic() {
+        assert_eq!(clamped(70, 50, 47), 47, "the neighbour had nothing to spare");
+        assert_eq!(clamped(0, 50, 47), 47);
+        assert_eq!(clamped(30u16, 12, 0), 0, "a terminal with no room");
+        assert_eq!(clamped(5usize, 1, 0), 0);
+    }
+}

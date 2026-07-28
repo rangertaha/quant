@@ -3373,7 +3373,7 @@ impl App {
             return false;
         };
         let step = |v: u16, d: i16| -> u16 {
-            (v as i32 + d as i32).clamp(0, super::tile::PPT as i32) as u16
+            crate::clamped(v as i32 + d as i32, 0, super::tile::PPT as i32) as u16
         };
         f.place.x = step(f.place.x, dx);
         f.place.y = step(f.place.y, dy);
@@ -5991,7 +5991,7 @@ impl App {
             return;
         }
         let last = rows.len() as isize - 1;
-        self.help_row = (self.help_row as isize + delta).clamp(0, last) as usize;
+        self.help_row = crate::clamped(self.help_row as isize + delta, 0, last) as usize;
         // The page shows a title line before the rows, so the cursor's line is
         // one below its index.
         let line = self.help_row + 1;
