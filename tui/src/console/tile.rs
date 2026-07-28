@@ -744,7 +744,6 @@ impl Tile {
         let keep_focus = self.focused_leaf().map(Tile::id);
         let strip = self.is_workspace_root();
         if let Tile::Split {
-            layout,
             children,
             weights,
             focused,
@@ -761,7 +760,7 @@ impl Tile {
             //
             // Any other root — a float — wants the ordinary invariants, so it
             // dissolves and does not wrap.
-            let normed: Vec<Tile> = normalize_children(*layout, taken, !strip)
+            let normed: Vec<Tile> = normalize_children(taken, !strip)
                 .into_iter()
                 .map(|c| if strip { as_workspace(c) } else { c })
                 .collect();
@@ -1476,7 +1475,7 @@ fn normalize_child(tile: Tile, dissolve: bool) -> Option<Tile> {
             focused,
         } => {
             let before = children.len();
-            let normed = normalize_children(layout, children, true);
+            let normed = normalize_children(children, true);
             match normed.len() {
                 0 => None, // invariant 2: empty split removed
                 1 if dissolve => {
@@ -1527,7 +1526,7 @@ fn normalize_child(tile: Tile, dissolve: bool) -> Option<Tile> {
 
 /// Normalize each child, drop the empties, and merge unnamed same-orientation
 /// splits into the parent (invariant 5).
-fn normalize_children(parent: SplitLayout, children: Vec<Tile>, dissolve: bool) -> Vec<Tile> {
+fn normalize_children(children: Vec<Tile>, dissolve: bool) -> Vec<Tile> {
     let mut out: Vec<Tile> = Vec::new();
     for child in children {
         let Some(child) = normalize_child(child, dissolve) else {
@@ -1548,23 +1547,22 @@ fn normalize_children(parent: SplitLayout, children: Vec<Tile>, dissolve: bool) 
             focused,
         } = child
         {
-            // `dissolve` covers BOTH ways a container disappears — flattened
-            // into its one child, or merged into its parent. They are one
-            // question at the workspace layer: may this level's children be
-            // dissolved into it? Guarding only the flatten left the merge to
-            // depend on the root happening to be `Tabbed`, which is true but is
-            // not the reason.
-            if dissolve && layout == parent && parent.orientation() != Orientation::Stack {
-                // Merged away — its config goes down to the children that were
-                // inheriting it, for the same reason the flatten arm passes it
-                // on: a container disappearing into its parent must not take a
-                // theme override with it.
-                out.extend(grandkids.into_iter().map(|mut g| {
-                    bequeath(&config, &mut g);
-                    g
-                }));
-                continue;
-            }
+            // A same-orientation split is NOT merged into its parent.
+            //
+            // It used to be, as a tidy-up: a nested `Cols` inside a `Cols` adds
+            // a level that changes nothing about how the panes are laid out. But
+            // it made `mod-s`/`mod-v` do something other than what they say.
+            // Setting a container's layout to match its parent's DESTROYED the
+            // container — `Cols[a Rows[b c]]` with the inner one set to columns
+            // became `Cols[a b c]`, so the container the operator was addressing
+            // was gone, along with its identity, its theme override, its `fixed`
+            // flag and its weights, and its two panes were redistributed across
+            // the whole row. A layout key that dissolves the thing it is aimed
+            // at is not a layout key.
+            //
+            // i3 does not merge either: a container is removed when it has one
+            // child or none, and that is what `normalize_child` still does. An
+            // extra level the operator built on purpose is theirs to keep.
             // Put it back together from the pieces the match moved out —
             // NOT with `Tile::split`, which builds a FRESH split: equal
             // weights, focus 0, a new id and no permission hint. The child
@@ -1706,7 +1704,6 @@ mod tests {
     /// 2 and below: both invariants in full.
     fn check(t: &Tile, depth: usize) {
         let Tile::Split {
-            layout,
             children,
             weights,
             focused,
@@ -1731,19 +1728,11 @@ mod tests {
                 "no single-child split below a workspace (inv 1)"
             );
         }
+        // Invariant 5 (no unmerged same-orientation split) is RETIRED: a
+        // container whose layout matches its parent's is kept, because merging
+        // it away made `mod-s`/`mod-v` dissolve the container they were aimed at
+        // rather than set its layout. i3 does not merge either.
         for c in children {
-            // Inv 5 does not reach the workspaces: they are never merged into
-            // the strip, whatever layout it happens to have.
-            if let Tile::Split {
-                layout: cl,
-                name: None,
-                ..
-            } = c
-            {
-                if depth >= 1 && layout.orientation() != Orientation::Stack {
-                    assert_ne!(*cl, *layout, "no unmerged same-orientation split (inv 5)");
-                }
-            }
             check(c, depth + 1);
         }
     }
@@ -2034,8 +2023,17 @@ mod tests {
     }
 
     #[test]
-    fn merge_same_orientation_unnamed() {
-        // Cols[ a, Cols[ b, c ], d ] → Cols[ a, b, c, d ]
+    /// A same-orientation container is KEPT, not merged into its parent.
+    ///
+    /// It used to be merged, as a tidy-up: `Cols[a Cols[b c] d]` collapsed to
+    /// `Cols[a b c d]`, which lays the panes out identically. But it made
+    /// `mod-s`/`mod-v` do something other than what they say — setting a
+    /// container's layout to match its parent's DESTROYED the container the
+    /// operator was addressing, along with its identity, its theme override, its
+    /// `fixed` flag and its weights, and redistributed its panes across the whole
+    /// row. i3 does not merge either; a container goes away when it has one child
+    /// or none, which `normalize_child` still does.
+    fn a_same_orientation_container_is_not_merged_away() {
         let t = split(
             SplitLayout::Cols,
             vec![
@@ -2047,9 +2045,11 @@ mod tests {
         let mut t = rooted(t);
         t.normalize();
         check(&t, 0);
-        if let Tile::Split { children, .. } = workspace_of(&t) {
-            assert_eq!(children.len(), 4);
-        }
+        let Tile::Split { children, .. } = workspace_of(&t) else {
+            panic!("a split")
+        };
+        assert_eq!(children.len(), 3, "a, the container, d: {children:?}");
+        assert!(!children[1].is_leaf(), "and it is still a container");
     }
 
     #[test]
@@ -2669,29 +2669,31 @@ mod tests {
             "the survivor carries what it was already rendering with"
         );
 
-        // MERGE: an unnamed Cols split inside a Cols parent is absorbed, and
-        // its children were inheriting its tint.
-        let mut absorbed = Tile::split(SplitLayout::Cols, vec![
+        // A container that is NOT dissolved keeps its own tint, and its
+        // children go on inheriting it. Merging same-orientation splits used to
+        // be the other way a container vanished; it is retired, so this is the
+        // shape that matters now.
+        let mut kept = Tile::split(SplitLayout::Cols, vec![
             Tile::split(SplitLayout::Rows, vec![Tile::leaf("a"), Tile::leaf("b")]),
             Tile::split(SplitLayout::Rows, vec![Tile::leaf("c"), Tile::leaf("d")]),
         ]);
-        if let Tile::Split { config, .. } = &mut absorbed {
+        if let Tile::Split { config, .. } = &mut kept {
             config.insert("theme".into(), tint());
         }
         let mut root = rooted(Tile::split(
             SplitLayout::Cols,
-            vec![absorbed, Tile::leaf("z")],
+            vec![kept, Tile::leaf("z")],
         ));
         root.normalize();
         let kids = match workspace_of(&root) {
             Tile::Split { children, .. } => children,
             other => panic!("a split: {other:?}"),
         };
-        let carried = kids
-            .iter()
-            .filter(|k| k.container_config().and_then(|c| c.get("theme")) == Some(&tint()))
-            .count();
-        assert_eq!(carried, 2, "both orphans kept the tint they were drawn with");
+        assert_eq!(
+            kids[0].container_config().and_then(|c| c.get("theme")),
+            Some(&tint()),
+            "the container is still there, still tinted: {kids:?}"
+        );
     }
 
     /// An heir's OWN config wins over the one it inherits — it was overriding
@@ -2772,20 +2774,23 @@ mod tests {
             }
             other => panic!("the nested split survives as a split: {other:?}"),
         }
-        // A same-orientation unnamed split still MERGES, as invariant 5 says.
-        let mut merged = rooted(Tile::split(
+        // And a SAME-orientation unnamed split is kept too. It used to be
+        // merged into its parent as a tidy-up, which is what made `mod-v` on a
+        // `Rows` inside a `Cols` destroy the container instead of setting its
+        // layout.
+        let mut same = rooted(Tile::split(
             SplitLayout::Cols,
             vec![
                 Tile::leaf("x"),
                 Tile::split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]),
             ],
         ));
-        merged.normalize();
-        let Tile::Split { children, .. } = workspace_of(&merged) else {
+        same.normalize();
+        let Tile::Split { children, .. } = workspace_of(&same) else {
             panic!("a split")
         };
-        assert_eq!(children.len(), 3, "flattened: {children:?}");
-        assert!(children.iter().all(Tile::is_leaf));
+        assert_eq!(children.len(), 2, "the container survives: {children:?}");
+        assert!(!children[1].is_leaf(), "as a split: {children:?}");
     }
 
     #[test]

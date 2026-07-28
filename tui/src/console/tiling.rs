@@ -8180,6 +8180,68 @@ mod tests {
         assert!(row.contains("401"), "{row}");
     }
 
+    /// **`mod-s` / `mod-v` change the container's LAYOUT and nothing else.**
+    ///
+    /// Regression: setting a container's layout to match its parent's used to
+    /// merge it away — `Cols[a Rows[b c]]` with the inner container set to
+    /// columns became `Cols[a b c]`. The container the operator was addressing
+    /// was gone, with its identity, its theme override, its `fixed` flag and its
+    /// weights, and its two panes were redistributed across the whole row. A
+    /// layout key that dissolves the thing it is aimed at is not a layout key.
+    #[test]
+    fn a_layout_key_changes_the_layout_and_nothing_else() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // A workspace holding a pane and a nested container of two.
+        app.tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![
+                    Tile::leaf("bots"),
+                    Tile::split(
+                        SplitLayout::Rows,
+                        vec![Tile::leaf("runs"), Tile::leaf("news")],
+                    ),
+                ],
+            )],
+        );
+        let _ = frame(&mut app, 120, 30);
+
+        // Focus a pane INSIDE the nested container, so it is what a layout key
+        // acts on.
+        let inner_leaf = {
+            let inner = app.tree.at_path(&[0, 1]).expect("the container");
+            let mut v = Vec::new();
+            inner.leaf_ids(&mut v);
+            v[0]
+        };
+        app.tree.focus_leaf(inner_leaf);
+        // Give it something to lose.
+        assert!(app.tree.with_container_config(None, |c| {
+            c.insert("theme".into(), serde_json::json!({"accent": "#ff0000"}));
+        }));
+        let inner_id = app.tree.at_path(&[0, 1]).expect("the container").id();
+
+        // Columns — the SAME orientation as its parent, which is the case that
+        // used to dissolve it.
+        app.handle_key(alt(KeyCode::Char('v')));
+
+        let inner = app.tree.at_path(&[0, 1]).expect("the container survives");
+        assert_eq!(inner.id(), inner_id, "the same container, not a rebuilt one");
+        let mut kinds = Vec::new();
+        inner.leaf_ids(&mut kinds);
+        assert_eq!(kinds.len(), 2, "still holding its own two panes");
+        assert!(
+            inner.container_config().is_some_and(|c| c.contains_key("theme")),
+            "and its theme override survived"
+        );
+        let Tile::Split { layout, .. } = inner else {
+            panic!("still a container")
+        };
+        assert_eq!(*layout, SplitLayout::Cols, "and the layout DID change");
+    }
+
     /// A click goes to the overlay that is ON TOP, not to whatever is under it.
     ///
     /// Regression from `Owner::ALL`: the paint order became derived, which moved
