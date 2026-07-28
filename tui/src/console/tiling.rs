@@ -7645,7 +7645,19 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     if let Some(note) = loaded.note {
         app.note(note, Severity::Warn);
     } else if !have_write {
-        app.note("layout read-only — another console owns it", Severity::Warn);
+        // NAME THE FILE. Without it this said only "another console owns it",
+        // which is unactionable when there is no other console — a lock left by
+        // a killed one, whose pid a live process has since inherited. Ownership
+        // now also checks the holder still looks like a console, so that case is
+        // reclaimed rather than reported; where it cannot be checked, the path is
+        // what turns a permanently unsaveable layout into a file to delete.
+        app.note(
+            format!(
+                "layout read-only — {} is held by another console (delete it if there is none)",
+                lock.display()
+            ),
+            Severity::Warn,
+        );
     }
     let mut fetcher = Fetcher::new(client.clone());
 

@@ -411,10 +411,17 @@ pub fn try_acquire(lock: &Path) -> bool {
         return true;
     }
     // It exists. Ours, or a dead console's? Anything else owns it.
+    //
+    // "Alive" is not enough on its own. A console that was killed leaves its
+    // pid behind, and after a reboot — or enough pid cycling — that number
+    // belongs to some unrelated process. Liveness alone then says the lock is
+    // held forever: every later start boots read-only, every layout change is
+    // discarded, and the message blames "another console" that does not exist.
+    // So the holder must ALSO still look like this program.
     let held_by_live = std::fs::read_to_string(lock)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .is_some_and(|pid| pid != std::process::id() && pid_alive(pid));
+        .is_some_and(|pid| pid != std::process::id() && pid_alive(pid) && is_console(pid));
     if held_by_live {
         return false;
     }
@@ -450,6 +457,39 @@ fn pid_alive(pid: u32) -> bool {
     #[cfg(not(unix))]
     {
         // No cheap liveness probe — assume alive so we don't steal a live lock.
+        let _ = pid;
+        true
+    }
+}
+
+/// Does `pid` look like another console, rather than whatever inherited its
+/// number?
+///
+/// The half of lock ownership that liveness cannot answer. A pid is reused, and
+/// a lock left behind by a killed console then reads as held by a live one for
+/// as long as the reuse lasts — permanently, from the operator's side, with the
+/// layout silently unsaveable and nothing naming the file to delete.
+///
+/// Linux only, because that is where the check is free and where it was
+/// reported. Elsewhere this answers `true` and the lock stays pid-only: stealing
+/// a lock that IS held is the worse failure, so the conservative answer is the
+/// right default when the question cannot be asked. The message names the file
+/// either way, which is what makes the remaining case recoverable in seconds.
+fn is_console(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(name) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            // No `/proc` entry: it is not running after all, whatever `kill(0)`
+            // said a moment ago.
+            return false;
+        };
+        // The console's binaries. `CARGO_BIN_NAME` is not set for a library
+        // build, so the names are listed — and both are, because the mock serves
+        // the same layout file when it is what the operator is running.
+        matches!(name.trim(), "quantui" | "quantui-mock")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
         let _ = pid;
         true
     }
@@ -814,16 +854,45 @@ mod tests {
         assert!(try_acquire(&lock));
     }
 
+    /// A live pid that is NOT a console does not hold the lock.
+    ///
+    /// This test used to assert the opposite, using pid 1 as "a live foreign
+    /// lock" — and that is exactly the case the reclaim was missing. A console
+    /// that is killed leaves its pid behind; after a reboot, or enough pid
+    /// cycling, that number belongs to something unrelated. Liveness alone then
+    /// said the lock was held forever: every later start booted read-only, every
+    /// layout change was silently discarded, and the message blamed "another
+    /// console" that did not exist.
+    ///
+    /// Ownership is liveness AND still looking like this program. Stealing a
+    /// lock that IS held is the worse failure, so the check is conservative
+    /// where it cannot be asked — see `is_console`.
     #[test]
-    fn a_live_foreign_lock_blocks_write() {
+    fn a_lock_held_by_something_that_is_not_a_console_is_reclaimed() {
         let dir = tempdir().unwrap();
         let lock = dir.path().join("tree.lock");
-        // pid 1 (init) is always alive and not ours → blocks.
+        // pid 1 is always alive and is not a console — an init system, or on a
+        // reboot whatever inherited the dead console's number.
         std::fs::write(&lock, "1").unwrap();
         assert!(
-            !try_acquire(&lock),
-            "a live foreign lock blocks write access"
+            try_acquire(&lock),
+            "a live pid that is not a console does not wedge the layout read-only"
         );
+        assert_eq!(
+            std::fs::read_to_string(&lock).unwrap().trim(),
+            std::process::id().to_string(),
+            "and the lock is ours now"
+        );
+    }
+
+    /// A DEAD pid's lock is still reclaimed — the case that already worked.
+    #[test]
+    fn a_stale_lock_is_reclaimed() {
+        let dir = tempdir().unwrap();
+        let lock = dir.path().join("tree.lock");
+        // A pid that cannot be running: above the system maximum.
+        std::fs::write(&lock, "4294967290").unwrap();
+        assert!(try_acquire(&lock));
     }
 
     #[test]
