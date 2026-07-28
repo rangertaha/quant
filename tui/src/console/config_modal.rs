@@ -424,6 +424,12 @@ pub struct Hits {
     /// same reason `body_top` is, so the stored one cannot outlive the content
     /// it pointed at.
     pub response_top: usize,
+    /// Where the QUERY box landed, so the live editor can be drawn over it.
+    ///
+    /// Returned rather than drawn here: the editor is `edtui`, whose view needs
+    /// `&mut` on its state, and this function takes a `&View`. Handing back the
+    /// rect keeps the dependency in the app and this module free of it.
+    pub query_rect: Option<Rect>,
     /// Where the RESPONSE pane landed, so the wheel over it scrolls IT.
     ///
     /// A scrollbar the operator can see and cannot move is decoration — the
@@ -649,7 +655,9 @@ pub fn render(
             // box always said `press e`; a filled one said nothing at all, and
             // was reported as the UI having no cursor.
             let hint = if v.query.is_some() {
-                " typing "
+                // The two-Esc rule, where it is needed. The box is a vim
+                // editor: Esc leaves INSERT, Esc again closes.
+                " esc esc to close "
             } else {
                 " e to edit "
             };
@@ -691,9 +699,11 @@ pub fn render(
     // used so the caller's stored one cannot outlive the content it pointed at.
     let mut response_top = 0usize;
     let mut response_rect = None;
+    let mut query_rect = None;
     let body_top = match tab {
         Tab::Source => {
-            let (top, rule, rtop, rrect) = render_source(f, theme, v, body);
+            let (top, rule, rtop, rrect, qrect) = render_source(f, theme, v, body);
+            query_rect = qrect;
             response_top = rtop;
             response_rect = rrect;
             // Where the LOGS rule meets the rail's divider, exactly as the
@@ -792,6 +802,7 @@ pub fn render(
         body_top,
         response_top,
         response_rect,
+        query_rect,
     }
 }
 
@@ -1128,7 +1139,7 @@ fn render_source(
     theme: &Theme,
     v: &View,
     area: Rect,
-) -> (usize, Option<u16>, usize, Option<Rect>) {
+) -> (usize, Option<u16>, usize, Option<Rect>, Option<Rect>) {
     // Everything this needs already travels together on the `View` — see its
     // doc: one parameter instead of nine, and a caller cannot pass one widget's
     // query beside another's response.
@@ -1141,6 +1152,7 @@ fn render_source(
             None,
             0,
             None,
+            Some(area),
         );
     }
     // The log takes the larger share of what is left after the rule.
@@ -1172,7 +1184,7 @@ fn render_source(
     // knows which column the divider is in. Deriving it here from `area.x - 1`
     // would be the same geometry computed twice, which is how the editor's
     // click map and its draw came to disagree by a row once already.
-    (body_top, Some(rule_y), response_top, Some(response))
+    (body_top, Some(rule_y), response_top, Some(response), Some(query))
 }
 
 /// How tall the SOURCE body must be before it is worth splitting in two.
@@ -1631,7 +1643,8 @@ fn keymap_lines(theme: &Theme) -> Vec<Line<'static>> {
         ("Space", "switch a column or an action on/off"),
         ("+ -", "how often the source is re-read"),
         ("PgUp PgDn", "scroll this box (also ^u / ^d)"),
-        ("e", "write the query in place (SOURCE)"),
+        ("e", "write the query in place (SOURCE) — a vim editor"),
+        ("Esc Esc", "leave insert, then close the query box"),
         // NOT `^R`. That is the fixed find-a-pane alias, and an editor claiming
         // it would swallow a navigation key whenever one happened to be open —
         // the same shape as `Ctrl-w h` meaning "HELP tab" and `E` eating a

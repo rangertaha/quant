@@ -1199,7 +1199,7 @@ pub struct App {
     /// of state — text being entered into the config editor — and keeping them
     /// together is what lets one routine clear both when the editor closes
     /// underneath them, which is the shape that once left only Ctrl-C.
-    query_edit: Option<String>,
+    query_edit: Option<QueryEditor>,
     /// The layout file this console reads/writes (per profile).
     layout_path: PathBuf,
     /// Clickable root-tab hitboxes from the last render: `(x0, x1, y, index)`.
@@ -1257,7 +1257,96 @@ struct EditorState {
     picker: super::config_modal::Picker,
     /// A half-typed query, parked with its editor so switching panes and coming
     /// back finds it where it was left.
-    query_edit: Option<String>,
+    query_edit: Option<QueryEditor>,
+}
+
+/// **The SOURCE tab's query editor** — `edtui`, so the box is a real editor.
+///
+/// It was an append-only `String` edited through `ui::edit_end`: no cursor
+/// movement, no line navigation, no selection. Fine for a one-line prompt and
+/// wrong for SQL, which is the multi-line language this box exists to write.
+///
+/// `edtui` is a ratatui widget with vim-style modal editing — chosen over
+/// `tui-textarea` because it brings the modes rather than an example of how to
+/// build them, and this console is already modal (the grid has Normal/Visual/
+/// Edit). Three dependencies with `--no-default-features`; the syntax
+/// highlighting in its defaults costs thirty more and is not wanted here.
+pub(crate) struct QueryEditor {
+    state: edtui::EditorState,
+    events: edtui::EditorEventHandler,
+}
+
+impl QueryEditor {
+    pub(crate) fn new(text: &str) -> QueryEditor {
+        let mut state = edtui::EditorState::new(edtui::Lines::from(text));
+        // **Opens in INSERT, not vim's NORMAL.**
+        //
+        // `e` means "edit this query", so the next keystroke has to be text.
+        // edtui starts in NORMAL, which would make `e` then `i` the way to type
+        // one character — and "I press keys and nothing happens" is the exact
+        // complaint this editor was brought in to fix.
+        //
+        // Esc still reaches NORMAL for the motions, and Esc again closes the
+        // box. So a vim user loses nothing and everyone else needs to know
+        // nothing.
+        state.mode = edtui::EditorMode::Insert;
+        QueryEditor {
+            state,
+            events: edtui::EditorEventHandler::default(),
+        }
+    }
+
+    /// The buffer as text — what gets committed and run.
+    pub(crate) fn text(&self) -> String {
+        self.state.lines.clone().into()
+    }
+
+    /// Whether the editor is in vim's INSERT mode, which is what decides
+    /// whether `Esc` belongs to the editor (leave insert) or to the console
+    /// (close the box).
+    pub(crate) fn inserting(&self) -> bool {
+        self.state.mode == edtui::EditorMode::Insert
+    }
+
+    pub(crate) fn key(&mut self, k: crossterm::event::KeyEvent) {
+        self.events.on_key_event(k, &mut self.state);
+    }
+
+    pub(crate) fn view(&mut self) -> edtui::EditorView<'_, '_> {
+        edtui::EditorView::new(&mut self.state)
+    }
+}
+
+impl Clone for QueryEditor {
+    /// Cloned by its TEXT — and comes back READY TO TYPE, like a freshly
+    /// opened one.
+    ///
+    /// The cursor position is not carried, because carrying it means carrying
+    /// edtui's whole state and the gain is a caret in the same column rather
+    /// than the first. The MODE is deliberately reset to insert: you park an
+    /// editor by moving to another pane mid-edit, and coming back unable to
+    /// type would be the surprise.
+    fn clone(&self) -> QueryEditor {
+        QueryEditor::new(&self.text())
+    }
+}
+
+impl std::fmt::Debug for QueryEditor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryEditor").field("text", &self.text()).finish()
+    }
+}
+
+impl From<&str> for QueryEditor {
+    fn from(s: &str) -> QueryEditor {
+        QueryEditor::new(s)
+    }
+}
+
+impl From<String> for QueryEditor {
+    fn from(s: String) -> QueryEditor {
+        QueryEditor::new(&s)
+    }
 }
 
 /// Who owns the keyboard right now.
@@ -2726,35 +2815,29 @@ impl App {
                 // editor's own — `E` detaches the editor, so typing `SELECT`
                 // into a buffer that got its keys later lost both of them and
                 // committed `SLCT`.
-                if let Some(buf) = &mut self.query_edit {
-                    match k.code {
-                        crossterm::event::KeyCode::Esc => self.query_edit = None,
-                        // F5 RUNS IT, mid-sentence. This is the workflow — type
-                        // a query, run it, read the response — and a run key
-                        // that needed the box CLOSED first would break it in
-                        // half. It is not a character, so the buffer loses
-                        // nothing by the box claiming it here.
-                        crossterm::event::KeyCode::F(5) => {
-                            self.run_query();
-                            self.dirty = true;
-                            return;
-                        }
-                        // Enter is a NEWLINE. SQL is a multi-line language and
-                        // this is the box you write it in; Enter used to commit
-                        // and close, so the query could only ever be one line
-                        // without leaving for $EDITOR.
-                        //
-                        // It could only mean "commit" while nothing else ran
-                        // the query. F5 and the RUN button do that now, and Esc
-                        // closes the box — so the key every text area spends on
-                        // a line break is free to be one.
-                        crossterm::event::KeyCode::Enter => {
-                            buf.push('\n');
-                        }
-                        _ => {
-                            super::ui::edit_end(buf, Chord::from_event(&k));
-                        }
+                if let Some(ed) = &mut self.query_edit {
+                    // F5 RUNS IT, mid-sentence. This is the workflow — write a
+                    // query, run it, read the response — and a run key that
+                    // needed the box CLOSED first would break it in half.
+                    if k.code == crossterm::event::KeyCode::F(5) {
+                        self.run_query();
+                        self.dirty = true;
+                        return;
                     }
+                    // Esc belongs to the EDITOR while it is inserting — that is
+                    // vim's own rule, and taking it would leave INSERT mode
+                    // unleavable. Once the editor is in NORMAL, Esc is the
+                    // console's and closes the box.
+                    if k.code == crossterm::event::KeyCode::Esc && !ed.inserting() {
+                        self.query_edit = None;
+                        self.dirty = true;
+                        return;
+                    }
+                    // Everything else is the editor's: motions, insert, delete,
+                    // visual selection, undo. See `QueryEditor` — this box used
+                    // to be an append-only String with no cursor at all, which
+                    // is the wrong shape for SQL.
+                    ed.key(k);
                     self.dirty = true;
                     return;
                 }
@@ -2917,7 +3000,7 @@ impl App {
             && self.query_edit.is_none()
             && k.code == crossterm::event::KeyCode::Char('e')
         {
-            self.query_edit = Some(self.focused_sql());
+            self.query_edit = Some(QueryEditor::new(&self.focused_sql()));
             self.dirty = true;
             return;
         }
@@ -3210,7 +3293,7 @@ impl App {
                 // is pressed — and saving the STORED query while an edited one
                 // is visible would persist something the operator can see is
                 // not what they wrote.
-                if let Some(sql) = self.query_edit.clone() {
+                if let Some(sql) = self.query_edit.as_ref().map(QueryEditor::text) {
                     self.commit_query(&sql);
                     self.query_edit = None;
                 }
@@ -3246,7 +3329,7 @@ impl App {
     /// one that makes you commit before you can check.
     fn run_query(&mut self) {
         // What is on screen wins over what is stored.
-        if let Some(sql) = self.query_edit.clone() {
+        if let Some(sql) = self.query_edit.as_ref().map(QueryEditor::text) {
             self.commit_query(&sql);
         }
         let source = self.focused_source();
@@ -6704,6 +6787,12 @@ impl App {
             // The MERGED action list, from the grid — which already knows its
             // own, the defaults, and which of them this pane has switched off.
             let actions = w.grid().map(super::grid::Grid::all_actions).unwrap_or_default();
+            // The editor's text, for the static draw. The LIVE editor is drawn
+            // by `edtui` over the query rect afterwards — see below — because
+            // its view needs `&mut` and `config_modal::render` takes a `&View`.
+            let query_text = focused
+                .then(|| self.query_edit.as_ref().map(QueryEditor::text))
+                .flatten();
             // THIS pane's source, not the focused one's: several editors can be
             // on screen and each shows its own log. Same two keys
             // `focused_source` reads, so the log follows the dropdown above it.
@@ -6732,7 +6821,7 @@ impl App {
                         .unwrap_or(&shut_picker)
                 },
                 query: if focused {
-                    self.query_edit.as_deref()
+                    query_text.as_deref()
                 } else {
                     None
                 },
@@ -6783,6 +6872,18 @@ impl App {
                 self.config_scroll = hits.body_top;
                 self.response_scroll = hits.response_top;
                 self.response_rect = hits.response_rect;
+                // **The LIVE editor, over the query rect.** Drawn here rather
+                // than inside `config_modal::render` because `edtui`'s view
+                // needs `&mut` on its state and that function takes a `&View` —
+                // so the dependency stays in the app and the editor module
+                // stays free of it.
+                //
+                // It paints its own cursor, its own selection and its own mode,
+                // which is the entire reason for using it: the box was an
+                // append-only String with no cursor at all before.
+                if let (Some(rect), Some(ed)) = (hits.query_rect, self.query_edit.as_mut()) {
+                    f.render_widget(ed.view(), rect);
+                }
                 // Followed (or not) for this content; the next change is what
                 // moves it again.
                 self.response_seen = self.activity.lines(&self.focused_source()).len();
@@ -9097,7 +9198,7 @@ mod tests {
             app.handle_key(key(KeyCode::Char(c), false));
         }
         assert_eq!(
-            app.query_edit.as_deref(),
+            app.query_edit.as_ref().map(QueryEditor::text).as_deref(),
             Some("SELECT 1\nFROM t"),
             "Enter broke the line instead of committing"
         );
@@ -9139,7 +9240,7 @@ mod tests {
         // is a letter.
         app.handle_key(key(KeyCode::Char('d'), false));
         assert_eq!(
-            app.query_edit.as_deref(),
+            app.query_edit.as_ref().map(QueryEditor::text).as_deref(),
             Some("d"),
             "it went into the buffer"
         );
@@ -14179,7 +14280,7 @@ mod tests {
         let _ = frame(&mut app, 120, 30);
 
         // A DETAIL buffer with no editor open at all.
-        app.query_edit = Some("Ada".into());
+        app.query_edit = Some(QueryEditor::new("Ada"));
         assert_ne!(
             app.input_owner(),
             Owner::TextField,
@@ -14191,12 +14292,12 @@ mod tests {
         // the click path reaches the config rail before the modal guard.
         app.handle_key(key(KeyCode::Char('e'), false));
         app.set_config_tab(super::super::config_modal::Tab::Filters);
-        app.query_edit = Some("Ada".into());
+        app.query_edit = Some(QueryEditor::new("Ada"));
         assert_ne!(app.input_owner(), Owner::TextField, "its tab is not showing");
 
         // On its own tab it owns input, as it should.
         app.set_config_tab(super::super::config_modal::Tab::Source);
-        app.query_edit = Some("Ada".into());
+        app.query_edit = Some(QueryEditor::new("Ada"));
         assert_eq!(app.input_owner(), Owner::TextField);
     }
 
@@ -14230,7 +14331,7 @@ mod tests {
             column: None,
         });
         set_up_owner(&mut app, Owner::Dropdown);
-        app.query_edit = Some(String::new());
+        app.query_edit = Some(QueryEditor::new(""));
         // Last: opening a picker or a palette dismisses the key overlay.
         app.help = true;
         let layers = app.overlay_layers();
@@ -14302,7 +14403,7 @@ mod tests {
                 // owner predicate now requires it, because a buffer whose tab is
                 // not showing is the orphan state that froze the console.
                 app.set_config_tab(super::super::config_modal::Tab::Source);
-                app.query_edit = Some(String::new());
+                app.query_edit = Some(QueryEditor::new(""));
             }
             Owner::WidgetRaw | Owner::None => {}
         }
@@ -15781,7 +15882,7 @@ mod tests {
 
         // A query typed but NOT committed — the state the operator is in when
         // they reach for the button.
-        app.query_edit = Some("SELECT * FROM trade".into());
+        app.query_edit = Some(QueryEditor::new("SELECT * FROM trade"));
         // READ-ONLY, which is how "did it save?" is observable: `save_layout_now`
         // refuses loudly here, so a RUN that saved would say so on the line.
         app.read_only = true;
@@ -15853,7 +15954,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('e'), false));
         app.set_config_tab(super::super::config_modal::Tab::Source);
         app.set_focused_source("books");
-        app.query_edit = Some("SELECT 1".into());
+        app.query_edit = Some(QueryEditor::new("SELECT 1"));
         app.handle_key(key(KeyCode::F(5), false));
         assert_eq!(app.focused_sql(), "SELECT 1", "F5 committed and ran it");
         assert!(
@@ -15868,6 +15969,11 @@ mod tests {
         // key while it is open — that is the console's input-ownership rule and
         // not something this binding changed — so leaving it open would test
         // the rule rather than the binding.
+        // TWO Escs. The first leaves the editor's INSERT mode — vim's own
+        // rule, and taking it would make INSERT unleavable — and the second is
+        // the console's, closing the box.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(app.query_edit.is_some(), "the first Esc is the editor's");
         app.handle_key(key(KeyCode::Esc, false));
         assert!(app.query_edit.is_none(), "the box is shut");
         assert!(app.config_modal_open(), "but the EDITOR is still open");
@@ -16015,7 +16121,7 @@ mod tests {
             Owner::TextField => {
                 app.handle_key(key(KeyCode::Char('e'), false));
                 app.set_config_tab(Tab::Source);
-                app.query_edit = Some(String::new());
+                app.query_edit = Some(QueryEditor::new(""));
             }
             Owner::Form => {
                 app.snapshot.insert("/entity/types", schema_snapshot());
@@ -16036,5 +16142,65 @@ mod tests {
             Owner::Picker => app.do_action("add", None),
             _ => {}
         }
+    }
+
+    /// **The query box is a real editor now.**
+    ///
+    /// It was an append-only `String`: no cursor movement, no line navigation,
+    /// no selection — you could type at the end and backspace, and that was
+    /// all. For SQL, which is the multi-line language this box exists to write,
+    /// that is the wrong shape.
+    #[test]
+    fn the_query_box_has_vim_motions_and_multi_line_editing() {
+        let mut app = sample_app();
+        let _ = frame(&mut app, 110, 26);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        app.handle_key(key(KeyCode::Char('e'), false));
+        let ed = app.query_edit.as_ref().expect("the box is open");
+        assert!(
+            ed.inserting(),
+            "and it opens READY TO TYPE — `e` then `i` to enter one character \
+             is the complaint this editor was brought in to fix"
+        );
+
+        for c in "SELECT 1".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        app.handle_key(key(KeyCode::Enter, false));
+        for c in "FROM t".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        let text = app.query_edit.as_ref().map(QueryEditor::text).unwrap();
+        assert_eq!(text, "SELECT 1\nFROM t", "multi-line: {text:?}");
+
+        // Esc reaches vim NORMAL rather than closing — the motions are there.
+        app.handle_key(key(KeyCode::Esc, false));
+        let ed = app.query_edit.as_ref().expect("still open");
+        assert!(!ed.inserting(), "Esc left INSERT for NORMAL");
+
+        // `dd` deletes the line under the cursor. A motion the old buffer had
+        // no way to express at all.
+        app.handle_key(key(KeyCode::Char('d'), false));
+        app.handle_key(key(KeyCode::Char('d'), false));
+        let text = app.query_edit.as_ref().map(QueryEditor::text).unwrap();
+        assert_eq!(text, "SELECT 1", "`dd` removed the second line: {text:?}");
+
+        // And Esc from NORMAL closes the box.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(app.query_edit.is_none(), "the second Esc closes it");
+    }
+
+    /// A parked editor comes back with its TEXT. The vim mode and cursor belong
+    /// to a live edit, not to a buffer sitting in a map.
+    #[test]
+    fn a_parked_query_editor_keeps_what_was_written_in_it() {
+        let ed = QueryEditor::new("SELECT 1\nFROM t");
+        let parked = ed.clone();
+        assert_eq!(parked.text(), "SELECT 1\nFROM t");
+        assert!(
+            parked.inserting(),
+            "and comes back READY TO TYPE — you parked it mid-edit"
+        );
     }
 }
