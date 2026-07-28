@@ -5784,10 +5784,11 @@ impl App {
         // because being seen is what ends the contest.
         self.line_fresh = false;
         let (msg, sev) = self.status();
-        let (message, severity) = match alarm {
-            Some(a) => (a, Severity::Error),
-            None => (msg, sev),
-        };
+        // The alarm travels as ITSELF, not in the message slot. Passed as the
+        // message it inherited the message's place in the bar's width budget,
+        // which is last — so on a narrow row it was truncated to nothing while
+        // the decorative widget-kind group kept its full width.
+        let (message, severity) = (msg, sev);
         let progress = self.progress_view();
         super::chrome::render_status(
             f,
@@ -5799,6 +5800,7 @@ impl App {
                 context: self.focused_context(),
                 message,
                 severity,
+                alarm,
                 widget: self.focused_kind(),
                 clock: chrono::Local::now().format("%H:%M").to_string(),
             },
@@ -11096,6 +11098,42 @@ mod tests {
         );
         let f = frame(&mut app, 100, 16);
         assert!(f.contains("KILL SWITCH TRIPPED"), "danger banner: {f}");
+    }
+
+    /// The alarm reaches the bar as the ALARM, on a row too narrow for anything
+    /// else — the app end of the same rule `chrome` holds.
+    ///
+    /// Regression: the app passed the alarm in the MESSAGE slot, which put it
+    /// last in the bar's width budget. At 40 columns with a renamed tab and a
+    /// grid in search mode the room left for it was zero and it was not drawn at
+    /// all, while the decorative widget-kind group kept eighteen columns. The
+    /// chrome tests could not catch it — they build `Status` by hand, so they
+    /// were asserting the renderer honours a field the app was not filling.
+    #[test]
+    fn a_narrow_console_still_shows_the_kill_switch() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // A long tab name and a long widget kind: the two that used to win.
+        app.tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![Tile::leaf("bots").named("brokers · SEARCH")],
+            )
+            .named("MONITORING")],
+        );
+        app.snapshot.insert(
+            "/account",
+            serde_json::json!({"equity": "10412.50", "kill_switch": true}),
+        );
+
+        for w in [30u16, 40, 60, 100] {
+            let f = frame(&mut app, w, 16);
+            assert!(
+                f.contains("⚠ KILL SWITCH TRIPPED"),
+                "w={w}: the whole alarm, not a truncation of it:\n{f}"
+            );
+        }
     }
 
     #[test]

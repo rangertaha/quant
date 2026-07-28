@@ -150,6 +150,19 @@ pub struct Status<'a> {
     /// The last thing the console said, and how loudly.
     pub message: &'a str,
     pub severity: Severity,
+    /// A SAFETY condition — kill switch tripped, live broker armed, server
+    /// unreachable, data stale. Un-dismissable, and it outranks everything on
+    /// the row except the mode block.
+    ///
+    /// Its own field, not smuggled in as `message`, which is how it came to be
+    /// the lowest-priority thing on the bar: the message is budgeted LAST, after
+    /// the mode block, the never-truncated context and the whole right group, so
+    /// on a 40-column terminal with a renamed tab the room left for it was zero
+    /// and `⚠ KILL SWITCH TRIPPED` was not drawn AT ALL — while `◇ brokers ·
+    /// SEARCH` kept its eighteen columns. A progress bar could do it at 66
+    /// columns, reducing the four alarms to `⚠ KILL …`, `⚠ LIVE …`, `⚠ SERVE…`
+    /// and `⚠ DATA …`, which are indistinguishable.
+    pub alarm: Option<&'a str>,
     /// The focused widget's kind, shown on the right like a file type.
     pub widget: String,
     /// Wall clock, `HH:MM`.
@@ -185,10 +198,27 @@ fn mode_style(theme: &Theme, mode: &str) -> Style {
 
 /// Draw the status bar across `area` (one line).
 ///
-/// Left to right: the mode block, the context, then the message; the widget kind
-/// and the clock are pushed to the right edge. When the line is too narrow for
-/// all of it the MESSAGE is what gets truncated — the mode and the clock are
-/// fixed-width and the message is the only part that can be long.
+/// Left to right: the mode block, the context, then the alarm or the message;
+/// the widget kind and the clock are pushed to the right edge.
+///
+/// # What gives way first
+///
+/// One order, and it is by what an operator cannot afford to lose:
+///
+/// 1. **The mode block** — three columns, fixed.
+/// 2. **The alarm** — never truncated, and never dropped. A safety signal that
+///    is present but unreadable is worse than one that is absent, because the
+///    row still looks like it is telling you something.
+/// 3. **The clock.**
+/// 4. **The widget kind** — decorative; dropped to make room for an alarm.
+/// 5. **Progress** — by definition temporary; dropped entirely.
+/// 6. **The context** — truncated.
+/// 7. **The message** — truncated, and there is no message while an alarm is up.
+///
+/// The alarm used to be passed in AS the message, which put it at the bottom of
+/// that list instead of near the top: it was budgeted after everything else and
+/// could be truncated to nothing while the decorative widget-kind group kept its
+/// full width.
 pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -199,10 +229,35 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
     );
 
     let mode = format!(" {} ", mode_initial(s.mode));
-    let right = if s.widget.is_empty() {
-        format!(" {} ", s.clock)
+    let clock_only = format!(" {} ", s.clock);
+    // The widget kind is DECORATIVE. With an alarm up it is dropped rather than
+    // competing with it for the row — it kept eighteen columns while
+    // `⚠ KILL SWITCH TRIPPED` was truncated to nothing.
+    // The width DRAWN, padding included — `format!(" {alarm} ")` below. Measured
+    // without it, every budget here was two columns optimistic, and the clock
+    // (drawn last, so it wins its cells) took the alarm's tail.
+    let alarm_w = s.alarm.map_or(0, |a| super::text::cols(a) + 2);
+    let mode_w = super::text::cols(&mode);
+    let full_right = if s.widget.is_empty() {
+        clock_only.clone()
     } else {
         format!(" ◇ {}  {} ", s.widget, s.clock)
+    };
+    // Three tiers, and an alarm walks down them: the full group, then the clock
+    // alone, then nothing. The alarm is never what gives way — a safety signal
+    // that is present but cut off is worse than one that is absent, because the
+    // row still looks like it is telling you something.
+    let right = if alarm_w == 0 {
+        full_right
+    } else {
+        let need = mode_w + alarm_w + 2;
+        if (area.width as usize) >= need + super::text::cols(&full_right) {
+            full_right
+        } else if (area.width as usize) >= need + super::text::cols(&clock_only) {
+            clock_only
+        } else {
+            String::new()
+        }
     };
     // COLUMNS, not characters. The widget kind can be an entity type the
     // operator named, and a wide-script one measured by character reserved half
@@ -214,9 +269,14 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
     // block, the alarm or the clock. Those are what an operator cannot afford to
     // lose; progress is by definition temporary.
     let (prog_spans, prog_w) = match s.progress {
+        // NEVER beside an alarm. The old rule gave the message a floor of eight
+        // columns, which is enough for `⚠ KILL …` and not enough to tell it from
+        // `⚠ LIVE …` — a temporary bar rendering a permanent safety signal
+        // ambiguous, which is the trade this rule exists to refuse.
+        Some(_) if alarm_w > 0 => (Vec::new(), 0),
         Some(p) => {
             let (spans, w) = p.spans(theme);
-            let used = super::text::cols(&mode) + super::text::cols(&s.context) + 2;
+            let used = mode_w + super::text::cols(&s.context) + 2;
             if (area.width as usize) > used + right_w as usize + w as usize + 8 {
                 (spans, w)
             } else {
@@ -226,15 +286,36 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
         None => (Vec::new(), 0),
     };
 
-    let mut left = vec![
-        Span::styled(mode.clone(), mode_style(theme, s.mode)),
-        Span::styled(format!(" {} ", s.context), theme.muted()),
-    ];
+    // The context gives way to the alarm too: it is where you are, which the
+    // panes already show, and the alarm is a condition that stops trading.
+    let context_room = (area.width as usize)
+        .saturating_sub(mode_w + alarm_w + right_w as usize + 2);
+    let context = if alarm_w > 0 {
+        truncate(&s.context, context_room)
+    } else {
+        s.context.clone()
+    };
+    let mut left = vec![Span::styled(mode.clone(), mode_style(theme, s.mode))];
+    if !context.is_empty() {
+        left.push(Span::styled(format!(" {context} "), theme.muted()));
+    }
     // Routine info stays quiet: a status bar that shouts "saved" in green for
     // every keystroke trains the operator to stop reading it, and then the one
     // that says "rejected" goes unread too.
-    if !s.message.is_empty() {
-        let used = super::text::cols(&mode) + super::text::cols(&s.context) + 2;
+    if let Some(alarm) = s.alarm {
+        // WHOLE, always. Everything above has already given way to make room,
+        // and if the terminal is still too narrow the alarm overruns the clock
+        // rather than being cut — an unreadable safety signal is worse than a
+        // missing clock.
+        left.push(Span::styled(
+            format!(" {alarm} "),
+            Style::default()
+                .fg(theme.danger)
+                .bg(theme.panel)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if !s.message.is_empty() {
+        let used = mode_w + super::text::cols(&context) + 2;
         let room = (area.width as usize)
             .saturating_sub(used + right_w as usize + prog_w as usize + 1);
         left.push(Span::styled(
@@ -261,8 +342,9 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) {
         );
     }
 
-    // The right group, drawn last so it wins the cells it needs.
-    if area.width > right_w {
+    // The right group, drawn last so it wins the cells it needs — unless it gave
+    // way to an alarm, in which case there is nothing to draw and `right_w` is 0.
+    if right_w > 0 && area.width > right_w {
         let x = area.x + area.width - right_w;
         let rect = Rect::new(x, area.y, right_w, 1);
         f.render_widget(
@@ -832,6 +914,7 @@ mod tests {
                     context: "monitor".into(),
                     message: "saved",
                     severity: Severity::Ok,
+                    alarm: None,
                     widget: "bots".into(),
                     clock: "14:03".into(),
                 },
@@ -862,6 +945,7 @@ mod tests {
                     context: "monitor".into(),
                     message: long,
                     severity: Severity::Error,
+                    alarm: None,
                     widget: "bots".into(),
                     clock: "14:03".into(),
                 },
@@ -876,6 +960,143 @@ mod tests {
     /// The same guarantee for a WIDE message. Truncation counted characters, so
     /// a CJK error cut to `max` still drew up to twice that and pushed the
     /// clock off the bar — the failure the test above exists to catch, reached
+    /// **The safety alarm is never truncated and never dropped**, at any width
+    /// and beside anything.
+    ///
+    /// Regression: the alarm was passed in AS the message, so it inherited the
+    /// message's place in the width budget — last, after the mode block, the
+    /// never-truncated context and the whole right group. At 40 columns with a
+    /// tab named `MONITOR` and a grid in search mode, the room left for it was
+    /// ZERO and `⚠ KILL SWITCH TRIPPED` was not drawn at all, while
+    /// `◇ brokers · SEARCH` kept its eighteen columns. A progress bar did it at
+    /// 66, cutting the four alarms to `⚠ KILL …`, `⚠ LIVE …`, `⚠ SERVE…` and
+    /// `⚠ DATA …` — which cannot be told apart.
+    #[test]
+    fn the_alarm_survives_every_width_and_everything_beside_it() {
+        const ALARMS: [&str; 4] = [
+            "⚠ KILL SWITCH TRIPPED",
+            "⚠ LIVE BROKER ARMED",
+            "⚠ SERVER UNREACHABLE",
+            "⚠ DATA STALE",
+        ];
+        let busy = Progress {
+            label: "loading books".into(),
+            frac: Some(0.4),
+            others: 0,
+            phase: 0,
+        };
+        for alarm in ALARMS {
+            for width in [30u16, 40, 50, 66, 80, 120] {
+                for progress in [None, Some(&busy)] {
+                    let lines = draw(width, 1, |f, area, theme| {
+                        render_status(
+                            f,
+                            area,
+                            theme,
+                            &Status {
+                                mode: "normal",
+                                progress,
+                                // The long context and the long widget kind are
+                                // what used to win the row.
+                                context: "MONITOR · brokers".into(),
+                                message: "",
+                                severity: Severity::Error,
+                                alarm: Some(alarm),
+                                widget: "brokers · SEARCH".into(),
+                                clock: "14:03".into(),
+                            },
+                        );
+                    });
+                    let bar = &lines[0];
+                    assert!(
+                        bar.contains(alarm),
+                        "w={width} progress={}: `{alarm}` is not on the row: {bar:?}",
+                        progress.is_some()
+                    );
+                }
+            }
+        }
+    }
+
+    /// With an alarm up, the DECORATIVE parts give way — that is what makes room.
+    #[test]
+    fn an_alarm_takes_the_row_from_the_widget_kind_and_the_progress_bar() {
+        let busy = Progress {
+            label: "loading books".into(),
+            frac: Some(0.4),
+            others: 0,
+            phase: 0,
+        };
+        let bar_with = |alarm: Option<&str>| -> String {
+            draw(66, 1, |f, area, theme| {
+                render_status(
+                    f,
+                    area,
+                    theme,
+                    &Status {
+                        mode: "normal",
+                        progress: Some(&busy),
+                        context: "MONITOR".into(),
+                        message: "saved",
+                        severity: Severity::Ok,
+                        alarm,
+                        widget: "bots".into(),
+                        clock: "14:03".into(),
+                    },
+                );
+            })[0]
+                .clone()
+        };
+
+        // Without an alarm, both are there — this is the behaviour being kept.
+        let quiet = bar_with(None);
+        assert!(quiet.contains("loading books"), "{quiet:?}");
+        assert!(quiet.contains("bots"), "{quiet:?}");
+
+        // With one, the temporary bar is gone — ALWAYS, whatever the width. Eight
+        // columns is enough for `⚠ KILL …` and not enough to tell it from
+        // `⚠ LIVE …`, so a bar for a job that is by definition temporary would be
+        // rendering a permanent safety signal ambiguous.
+        let loud = bar_with(Some("⚠ KILL SWITCH TRIPPED"));
+        assert!(loud.contains("⚠ KILL SWITCH TRIPPED"), "{loud:?}");
+        assert!(!loud.contains("loading books"), "progress yielded: {loud:?}");
+        // At 66 there is room for the decorative kind as well, so it stays —
+        // yielding is what it does when it is NEEDED, not a punishment.
+        assert!(loud.contains("bots"), "{loud:?}");
+        assert!(loud.contains("14:03"), "{loud:?}");
+
+        // Narrow enough that it IS needed: the kind goes, then the clock, and
+        // the alarm is whole throughout.
+        let at = |w: u16| -> String {
+            draw(w, 1, |f, area, theme| {
+                render_status(
+                    f,
+                    area,
+                    theme,
+                    &Status {
+                        mode: "normal",
+                        progress: None,
+                        context: "MONITOR".into(),
+                        message: "",
+                        severity: Severity::Error,
+                        alarm: Some("⚠ KILL SWITCH TRIPPED"),
+                        widget: "brokers · SEARCH".into(),
+                        clock: "14:03".into(),
+                    },
+                );
+            })[0]
+                .clone()
+        };
+        let narrow = at(40);
+        assert!(narrow.contains("⚠ KILL SWITCH TRIPPED"), "{narrow:?}");
+        assert!(!narrow.contains("brokers"), "the kind gave way: {narrow:?}");
+        assert!(narrow.contains("14:03"), "the clock had room: {narrow:?}");
+
+        let tiny = at(28);
+        assert!(tiny.contains("⚠ KILL SWITCH TRIPPED"), "{tiny:?}");
+        assert!(!tiny.contains("14:03"), "even the clock gave way: {tiny:?}");
+    }
+
     /// by a message the test above could not express.
     #[test]
     fn a_wide_character_error_does_not_push_the_clock_off_either() {
@@ -891,6 +1112,7 @@ mod tests {
                     context: "monitor".into(),
                     message: &long,
                     severity: Severity::Error,
+                    alarm: None,
                     widget: "bots".into(),
                     clock: "14:03".into(),
                 },
@@ -919,6 +1141,7 @@ mod tests {
                     context: "MONITOR".into(),
                     message: "saved",
                     severity: Severity::Info,
+                    alarm: None,
                     widget: "bots".into(),
                     clock: "14:03".into(),
                 },
@@ -1010,6 +1233,7 @@ mod tests {
                     mode: "normal", progress: Some(&p),
                     context: "MONITOR".into(), message: "saved",
                     severity: Severity::Info, widget: "bots".into(), clock: "14:03".into(),
+                    alarm: None,
                 });
             })[0]
                 .clone();
@@ -1044,6 +1268,7 @@ mod tests {
                     context: String::new(),
                     message: "",
                     severity: Severity::Info,
+                    alarm: None,
                     widget: String::new(),
                     clock: "09:00".into(),
                 },

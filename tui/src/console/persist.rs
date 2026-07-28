@@ -267,7 +267,17 @@ pub fn load(path: &Path) -> Loaded {
     let blank = || Tile::root();
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(_) => {
+        // ABSENT is the only read error that means "there is nothing here".
+        //
+        // Every other one used to land here too, and the consequences were the
+        // worst available: a file that exists but is not UTF-8 (a corrupted
+        // sector, or an editor that saved it as UTF-16) or that cannot be read
+        // (EACCES) booted blank, WRITABLE, and with no note — so nothing on
+        // screen said anything had happened, and the next clean exit replaced
+        // the operator's layout with an empty workspace strip. The whole
+        // set-aside machinery was bypassed because the failure happened one line
+        // before the parser.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Loaded {
                 tree: blank(),
                 floats: Vec::new(),
@@ -276,6 +286,7 @@ pub fn load(path: &Path) -> Loaded {
                 recovered: false,
             }
         }
+        Err(e) => return unreadable(path, &e.to_string()),
     };
     match from_json_with_floats(&text) {
         Ok((mut tree, mut floats)) => {
@@ -306,23 +317,31 @@ pub fn load(path: &Path) -> Loaded {
             )),
             recovered: false,
         },
-        Err(LoadError::Parse) => {
-            let bad = set_aside(path);
-            Loaded {
-                tree: blank(),
-                floats: Vec::new(),
-                // Only writable once the original is safely out of the way. If
-                // it could NOT be set aside (999 prior `.bad-N` files, a rename
-                // that failed), booting writable meant the next save overwrote
-                // the very file the set-aside existed to preserve.
-                read_only: bad.is_none(),
-                note: Some(match bad {
-                    Some(p) => format!("unreadable layout set aside as {}", p.display()),
-                    None => "layout file was unreadable — started blank".into(),
-                }),
-                recovered: true,
-            }
-        }
+        Err(LoadError::Parse) => unreadable(path, "not a layout file"),
+    }
+}
+
+/// A file that is THERE but cannot be used: set it aside and boot blank.
+///
+/// One routine for every way that happens — a parse failure, invalid UTF-8, a
+/// permission error — because the response is the same and the consequence of
+/// getting it wrong is the operator's layout being overwritten. The read errors
+/// used to take a different path that did none of this.
+fn unreadable(path: &Path, why: &str) -> Loaded {
+    let bad = set_aside(path);
+    Loaded {
+        tree: Tile::root(),
+        floats: Vec::new(),
+        // Only writable once the original is safely out of the way. If it could
+        // NOT be set aside (999 prior `.bad-N` files, a rename that failed, a
+        // read-only directory), booting writable meant the next save overwrote
+        // the very file the set-aside existed to preserve.
+        read_only: bad.is_none(),
+        note: Some(match bad {
+            Some(p) => format!("unreadable layout ({why}) set aside as {}", p.display()),
+            None => format!("layout file is unreadable ({why}) — started blank, read-only"),
+        }),
+        recovered: true,
     }
 }
 
@@ -547,6 +566,8 @@ mod tests {
     }
 
     /// A file that could not be set aside is never written over.
+    ///
+    /// Covers the READ-error path too, since both go through `unreadable` now.
     #[test]
     fn an_unreadable_file_that_cannot_be_moved_boots_read_only() {
         let dir = tempdir().expect("tempdir");
@@ -627,6 +648,35 @@ mod tests {
         // What it does NOT do is carry the key back out — the tree has nowhere
         // to hold it. Asserted so the module doc and the code agree.
         assert!(!to_json(&tree).contains("future_field"));
+    }
+
+    /// A file that EXISTS but cannot be read is not the same as a missing one.
+    ///
+    /// Regression, and the worst kind: every read error but "absent" fell into
+    /// the missing-file arm, which boots blank, WRITABLE and with no note. So a
+    /// layout that was corrupted into invalid UTF-8 — a bad sector, or an editor
+    /// that saved it as UTF-16 — drew an empty workspace strip, said nothing
+    /// about it, and the next clean exit replaced the operator's file with
+    /// `{"version":1,"tree":{...}}`. The set-aside machinery the module promises
+    /// was bypassed entirely, because the failure happened one line before the
+    /// parser ran.
+    #[test]
+    fn a_file_that_cannot_be_read_is_set_aside_not_treated_as_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("tree.json");
+        // Invalid UTF-8: the file is there, and `read_to_string` refuses it.
+        std::fs::write(&p, [0x7b, 0xff, 0xfe, 0x22]).expect("write");
+
+        let loaded = load(&p);
+        assert!(loaded.recovered, "it is a recovery, not a first run");
+        let note = loaded.note.expect("the operator is told");
+        assert!(note.contains("set aside"), "{note}");
+
+        // And the ORIGINAL bytes survive, under a `.bad-N` name — the whole
+        // point is that the operator can get their layout back.
+        let bad = std::fs::read(dir.path().join("tree.json.bad-1")).expect("set aside");
+        assert_eq!(bad, [0x7b, 0xff, 0xfe, 0x22], "byte for byte");
+        assert!(!p.exists(), "and it is out of the way of the next save");
     }
 
     #[test]
