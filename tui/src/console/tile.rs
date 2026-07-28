@@ -783,11 +783,26 @@ impl Tile {
 
     /// Add a widget beside the focused leaf (or as the root's first child on a
     /// blank start); focus the new leaf.
-    pub fn add_widget(&mut self, spec: WidgetSpec) {
+    pub fn add_widget(&mut self, selected: Option<u64>, spec: WidgetSpec) {
         let new = leaf_of(spec);
         let new_id = new.id();
-        let path = self.focus_path();
-        if path.is_empty() {
+        // Into the container the operator SELECTED, like every other container
+        // verb — `container_path` is the one resolver, and `add` was the verb
+        // that did not use it. `focus parent` then `add` put the new pane beside
+        // the focused one in ITS parent, not in the container that was selected,
+        // so selecting a container and setting its layout before adding did not
+        // do what it says: the layout that applied was the inner container's.
+        //
+        // With no selection this is the focused pane's parent, which is exactly
+        // what it did before — the fallback `container_path` already has.
+        let container = self.container_path(selected);
+        let focus = self.focus_path();
+        // Where the new pane goes INSIDE that container: after the child the
+        // focus is in, so it lands next to what the operator was looking at
+        // rather than at the end of a list they may not be able to see.
+        let at = focus.get(container.len()).copied();
+        let path = if container.is_empty() { Vec::new() } else { container };
+        if path.is_empty() && at.is_none() {
             // A LEAF root becomes a split holding both. The tiling tree's root
             // is always a split, but a FLOAT's root is the pane it was made
             // from — and a float that could never hold a second pane was a
@@ -811,8 +826,7 @@ impl Tile {
                 *focused = children.len() - 1;
             }
         } else {
-            let idx = *path.last().expect("non-empty path");
-            let parent = self.at_path_mut(&path[..path.len() - 1]);
+            let parent = self.at_path_mut(&path);
             if let Tile::Split {
                 children,
                 weights,
@@ -820,9 +834,13 @@ impl Tile {
                 ..
             } = parent
             {
-                children.insert(idx + 1, new);
+                let idx = match at {
+                    Some(i) => (i + 1).min(children.len()),
+                    None => children.len(),
+                };
+                children.insert(idx, new);
                 *weights = equal_weights(children.len());
-                *focused = idx + 1;
+                *focused = idx;
             }
         }
         self.normalize();
@@ -831,8 +849,16 @@ impl Tile {
 
     /// Wrap the focused leaf in a new split of `layout` = [focused, new];
     /// focus the new leaf. On a blank root this just adds the widget.
-    pub fn wrap_split(&mut self, layout: SplitLayout, spec: WidgetSpec) {
-        let path = self.focus_path();
+    pub fn wrap_split(&mut self, selected: Option<u64>, layout: SplitLayout, spec: WidgetSpec) {
+        // The node the operator is ADDRESSING: the selected container, or the
+        // focused pane when nothing is selected. `moving_path` already answers
+        // exactly that question for `move`, and a split asks the same one — this
+        // is i3's `focus parent` then `split`, which splits the parent.
+        //
+        // Not `container_path`, which falls back to the focused pane's PARENT.
+        // With nothing selected that would wrap the parent instead of the pane,
+        // which is not what splitting a window means.
+        let path = self.moving_path(selected);
         if path.is_empty() {
             // Same as `add_widget` at a leaf root, but honouring the layout the
             // operator asked for — splitting a one-pane float rows-wise should
@@ -845,7 +871,7 @@ impl Tile {
                 self.refocus_to_id(new_id);
                 return;
             }
-            self.add_widget(spec);
+            self.add_widget(None, spec);
             return;
         }
         // Never nest deeper than the layout file can be read back at. A tree
@@ -2169,10 +2195,10 @@ mod tests {
     #[test]
     fn add_widget_on_blank_root_then_beside() {
         let mut t = Tile::root(); // empty Tabbed
-        t.add_widget(WidgetSpec::new("bots"));
+        t.add_widget(None, WidgetSpec::new("bots"));
         check(&t, 0);
         assert_eq!(t.focused_leaf().map(focused_kind), Some("bots".to_string()));
-        t.add_widget(WidgetSpec::new("flow"));
+        t.add_widget(None, WidgetSpec::new("flow"));
         check(&t, 0);
         assert_eq!(kinds(&t), vec!["bots", "flow"]);
         assert_eq!(t.focused_leaf().map(focused_kind), Some("flow".to_string()));
@@ -2188,7 +2214,7 @@ mod tests {
     #[test]
     fn wrap_split_creates_a_split_and_focuses_new() {
         let mut t = split(SplitLayout::Tabbed, vec![Tile::leaf("bots")]);
-        t.wrap_split(SplitLayout::Cols, WidgetSpec::new("runs"));
+        t.wrap_split(None, SplitLayout::Cols, WidgetSpec::new("runs"));
         check(&t, 0);
         assert_eq!(t.focused_leaf().map(focused_kind), Some("runs".to_string()));
         // the tab now holds a Cols split of [bots, runs]
@@ -2615,7 +2641,7 @@ mod tests {
             } else {
                 SplitLayout::Rows
             };
-            t.wrap_split(layout, WidgetSpec::new("runs"));
+            t.wrap_split(None, layout, WidgetSpec::new("runs"));
         }
         let depth = t.focus_path().len();
         assert!(depth <= MAX_DEPTH, "nesting stopped at {depth}");

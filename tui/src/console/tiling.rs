@@ -2261,7 +2261,7 @@ impl App {
                         _ => None,
                     })
                     .collect();
-                self.tree.add_widget(spec_from_pick(&kind));
+                self.tree.add_widget(self.selected, spec_from_pick(&kind));
                 // Focus whichever pane is new — found by diffing, so it does
                 // not depend on where `add_widget` chose to put it.
                 let new_id = self
@@ -4024,7 +4024,7 @@ impl App {
     /// Into the focused LAYER, so it lands in a float when a float has focus.
     fn add_data_grid(&mut self) {
         self.focused_layer_mut()
-            .add_widget(super::tile::WidgetSpec::new("source"));
+            .add_widget(None, super::tile::WidgetSpec::new("source"));
         self.say("data grid added — `i` then SOURCE to point it at its data", Severity::Ok);
         self.dirty = true;
     }
@@ -4327,7 +4327,7 @@ impl App {
                 self.say(format!("{what}: here"), Severity::Info);
             }
             None => {
-                self.tree.add_widget(spec_from_pick(kind));
+                self.tree.add_widget(self.selected, spec_from_pick(kind));
                 self.say(format!("{what}: opened"), Severity::Ok);
             }
         }
@@ -5447,11 +5447,14 @@ impl App {
                 // tiling layer, where the operator was not looking — and a
                 // float holding one pane can hold two, which is what makes it
                 // worth splitting.
+                // Read before the mutable borrow: `add` acts on the SELECTED
+                // container, like every other container verb.
+                let sel = self.selected;
                 let layer = self.focused_layer_mut();
                 match place {
-                    Place::Add => layer.add_widget(spec),
-                    Place::SplitRows => layer.wrap_split(SplitLayout::Rows, spec),
-                    Place::SplitCols => layer.wrap_split(SplitLayout::Cols, spec),
+                    Place::Add => layer.add_widget(sel, spec),
+                    Place::SplitRows => layer.wrap_split(sel, SplitLayout::Rows, spec),
+                    Place::SplitCols => layer.wrap_split(sel, SplitLayout::Cols, spec),
                 }
             }
             // The shared line editor, so this search box answers `Ctrl-W` and
@@ -8240,6 +8243,103 @@ mod tests {
             panic!("still a container")
         };
         assert_eq!(*layout, SplitLayout::Cols, "and the layout DID change");
+    }
+
+    /// **Navigate to a container, set its layout, then add into it.**
+    ///
+    /// The workflow i3 gives you with `focus parent` — and `add` was the one
+    /// container verb that did not follow the selection. `container_path` is the
+    /// single resolver every other one uses; `add` inserted beside the focused
+    /// PANE in its own parent instead, so selecting a container and setting its
+    /// layout before adding did not do what it says: the layout that applied was
+    /// the inner container's.
+    #[test]
+    fn add_goes_into_the_container_that_was_selected() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // A workspace: a pane beside a container of two.
+        app.tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![
+                    Tile::leaf("bots"),
+                    Tile::split(
+                        SplitLayout::Rows,
+                        vec![Tile::leaf("runs"), Tile::leaf("news")],
+                    ),
+                ],
+            )],
+        );
+        let _ = frame(&mut app, 120, 30);
+        // Focus a pane inside the inner container.
+        let inner_leaf = {
+            let inner = app.tree.at_path(&[0, 1]).expect("the container");
+            let mut v = Vec::new();
+            inner.leaf_ids(&mut v);
+            v[0]
+        };
+        app.tree.focus_leaf(inner_leaf);
+
+        // With NOTHING selected, `add` lands beside the focused pane, inside the
+        // inner container — the behaviour that already existed.
+        app.tree
+            .add_widget(None, super::super::tile::WidgetSpec::new("alerts"));
+        let inner = app.tree.at_path(&[0, 1]).expect("the container");
+        let mut kinds = Vec::new();
+        inner.leaf_ids(&mut kinds);
+        assert_eq!(kinds.len(), 3, "into the pane's own container");
+
+        // Now SELECT the outer container — `focus parent`, twice, to step past
+        // the inner one — and add again.
+        app.tree.focus_leaf(inner_leaf);
+        app.run_action_for_test("focus-parent");
+        app.run_action_for_test("focus-parent");
+        let outer_id = app.tree.at_path(&[0]).expect("the workspace").id();
+        assert_eq!(app.selected, Some(outer_id), "the outer container is selected");
+
+        app.tree
+            .add_widget(app.selected, super::super::tile::WidgetSpec::new("flow"));
+
+        // It went into the SELECTED container, not the focused pane's.
+        let outer = app.tree.at_path(&[0]).expect("the workspace");
+        let Tile::Split { children, .. } = outer else {
+            panic!("a container")
+        };
+        assert_eq!(children.len(), 3, "bots, the inner container, and the new one");
+        let inner = app.tree.at_path(&[0, 1]).expect("the container");
+        let mut kinds = Vec::new();
+        inner.leaf_ids(&mut kinds);
+        assert_eq!(kinds.len(), 3, "and the inner one did not grow");
+    }
+
+    /// `mod-S` / `mod-V` make a NEW container around what is selected.
+    ///
+    /// i3's `split`. The verbs existed but had no key: unbinding them from
+    /// `mod-s`/`mod-v` was right — arranging what is there and putting something
+    /// new there are two acts — but it left the only verb that CREATES a
+    /// container reachable only as `:split-rows`.
+    #[test]
+    fn a_shifted_layout_key_makes_a_new_container() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+        let before = app.tree.pane_count();
+
+        // The picker opens — a new container needs something to put in it.
+        app.handle_key(alt(KeyCode::Char('V')));
+        assert!(app.picker.is_some(), "mod-V opens the picker to place into");
+        app.handle_key(key(KeyCode::Enter, false));
+
+        assert_eq!(app.tree.pane_count(), before + 1, "a pane was placed");
+        // The focused pane's parent is a NEW Cols container holding both.
+        let path = app.tree.focus_path();
+        let parent = app.tree.at_path(&path[..path.len() - 1]).expect("a parent");
+        let Tile::Split { layout, children, .. } = parent else {
+            panic!("a container")
+        };
+        assert_eq!(*layout, SplitLayout::Cols, "of the orientation asked for");
+        assert_eq!(children.len(), 2, "the old pane and the new one");
     }
 
     /// A click goes to the overlay that is ON TOP, not to whatever is under it.
@@ -12754,7 +12854,7 @@ mod tests {
         // Every layer-mutating verb, in turn, each leaving a valid float.
         app.floats[0]
             .tile
-            .add_widget(super::super::tile::WidgetSpec::new("news"));
+            .add_widget(None, super::super::tile::WidgetSpec::new("news"));
         no_wrappers(&app.floats[0].tile, "add");
         assert!(
             !app.floats[0].tile.is_workspace_root(),
@@ -12782,7 +12882,7 @@ mod tests {
         app.toggle_floating();
         app.floats[0]
             .tile
-            .add_widget(super::super::tile::WidgetSpec::new("news"));
+            .add_widget(None, super::super::tile::WidgetSpec::new("news"));
         let saved: Vec<super::super::persist::SavedFloat> = app
             .floats
             .iter()

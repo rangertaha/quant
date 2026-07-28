@@ -713,6 +713,17 @@ fn default_bindings() -> Vec<Binding> {
         // not what these keys do.
         b("normal", "alt-s", "layout-rows", "rows"),
         b("normal", "alt-v", "layout-cols", "cols"),
+        // SHIFTED: make a new container of that orientation and put something in
+        // it. Same letter as the layout key, because it is the same axis — and
+        // shifted, which already means "the bigger version of this" throughout
+        // the map (`alt-h` focuses left, `alt-H` MOVES left).
+        //
+        // These are i3's `split`, and they had no key at all: unbinding them
+        // from `alt-s`/`alt-v` was right — arranging what is there and putting
+        // something new there are two acts — but it left the only verb that
+        // CREATES a container unreachable except by `:split-rows`.
+        b("normal", "alt-S", "split-rows", "new rows container"),
+        b("normal", "alt-V", "split-cols", "new cols container"),
         b("normal", "alt-q", "close", "close"),
         b("normal", "alt-d", "add", "add widget"),
         // A DATA GRID with no questions asked. `alt-n` opens the picker to
