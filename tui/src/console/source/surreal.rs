@@ -591,6 +591,75 @@ mod live {
     use super::*;
     use crate::console::source::{Cancel, DataSource, Sink, SINK_CAPACITY};
 
+
+    /// **It RE-RUNS on the interval**, without anyone pressing anything.
+    ///
+    /// A poller is a claim about time, and the one way to check it is to change
+    /// the world underneath a running driver and wait. This inserts a row
+    /// between two polls and asserts the second batch sees it — so a driver
+    /// that fetched once and slept forever, or that cached, fails here and
+    /// nowhere else.
+    #[tokio::test]
+    #[ignore = "needs a SurrealDB on 127.0.0.1:8000"]
+    async fn the_driver_polls_again_on_its_interval_and_sees_new_rows() {
+        let sql = |q: &str| {
+            reqwest::Client::new()
+                .post("http://127.0.0.1:8000/sql")
+                .header("Accept", "application/json")
+                .header("surreal-ns", "quant")
+                .header("surreal-db", "poll")
+                .body(q.to_string())
+                .send()
+        };
+        // A table of this test's own, so it cannot be perturbed by another.
+        let _ = sql("REMOVE TABLE tick; CREATE tick:1 SET n=1;").await;
+
+        let mut cfg = Config::new("poll", "surrealdb");
+        cfg.dsn = "http://127.0.0.1:8000".into();
+        cfg.namespace = "quant".into();
+        cfg.database = "poll".into();
+        cfg.query = "SELECT n FROM tick;".into();
+        cfg.every = std::time::Duration::from_secs(1);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(super::super::SINK_CAPACITY);
+        let sink = Sink::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        let (stop, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut src = SurrealSource::new(&cfg);
+        let run = tokio::spawn(async move { src.run(sink, Cancel::new(cancel_rx)).await });
+
+        // Batch sizes, in order. Real time, not tokio's paused clock: the
+        // driver sleeps on a real timer and the server is a real process.
+        let mut seen: Vec<usize> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut added = false;
+        while std::time::Instant::now() < deadline && seen.len() < 2 {
+            let Ok(Some(ev)) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await
+            else {
+                break;
+            };
+            if let super::super::Event::Rows(b) = ev {
+                seen.push(b.rows().len());
+                if !added {
+                    // Change the world between polls.
+                    let _ = sql("CREATE tick:2 SET n=2;").await;
+                    added = true;
+                }
+            }
+        }
+        let _ = stop.send(true);
+        let _ = run.await;
+
+        assert!(
+            seen.len() >= 2,
+            "it polled more than once without being asked: {seen:?}"
+        );
+        assert!(
+            seen[1] > seen[0],
+            "and the second poll saw the row inserted after the first: {seen:?}"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "needs a SurrealDB on 127.0.0.1:8000"]
     async fn a_real_server_answers_and_the_rows_become_a_table() {

@@ -596,4 +596,54 @@ mod tests {
             "stale drain left the pending fresh fetch intact"
         );
     }
+
+    /// **The pane's ⟳ interval reaches the driver.**
+    ///
+    /// The widget stores `refresh` as a spelling (`30s`), the driver sleeps a
+    /// `Duration`, and four things sit between them: the need collector here,
+    /// `Source::config`, `interval_of` and `interval_secs`. A break anywhere
+    /// along that chain leaves a pane whose ⟳ field says one thing and whose
+    /// poller does another — visible only by watching a clock, which is why it
+    /// is asserted here instead.
+    #[test]
+    fn the_panes_refresh_interval_reaches_the_drivers_sleep() {
+        use crate::console::sources::Source;
+        use crate::console::tile::WidgetSpec;
+
+        let mut spec = WidgetSpec::new("data");
+        spec.config
+            .insert("source".into(), serde_json::json!("books"));
+        spec.config.insert("sql".into(), serde_json::json!("SELECT 1"));
+        spec.config.insert("refresh".into(), serde_json::json!("30s"));
+        let tree = Tile::Leaf {
+            id: 1,
+            name: None,
+            widget: spec,
+        };
+
+        let mut routes = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        collect(&tree, &mut routes, &mut sources);
+        let need = sources
+            .iter()
+            .find(|n| n.name == "books")
+            .expect("the pane asked for its source");
+        assert_eq!(need.refresh.as_deref(), Some("30s"), "the SPELLING survives");
+        assert_eq!(need.query.as_deref(), Some("SELECT 1"));
+
+        // And the spelling becomes the driver's sleep.
+        let src = Source {
+            name: "books".into(),
+            kind: "http".into(),
+            dsn: "http://x".into(),
+            ..Default::default()
+        };
+        let cfg = src.config(need.query.as_deref(), need.refresh.as_deref());
+        assert_eq!(
+            cfg.every,
+            std::time::Duration::from_secs(30),
+            "the driver sleeps what the ⟳ field says, not the default"
+        );
+        assert_eq!(cfg.query, "SELECT 1", "and runs the pane's own query");
+    }
 }
