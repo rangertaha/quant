@@ -407,6 +407,17 @@ pub type BtnHit = (u16, u16, u16, Btn);
 pub struct Hits {
     pub tabs: Vec<TabHit>,
     pub buttons: Vec<BtnHit>,
+    /// The CONTROL that opens a dropdown — the source field, or the MODE row.
+    ///
+    /// A caret that says "this opens" and does not open when clicked is a
+    /// control that lies. It was drawn with no hit box at all, so the dropdown
+    /// was reachable by `Enter` and by nothing else.
+    pub dropdown: Option<Rect>,
+    /// The rows of an OPEN dropdown: `(x0, x1, y, index)`.
+    ///
+    /// Clicking a choice is how a dropdown is used; without these the list
+    /// opened, drew, and could only be answered with the keyboard.
+    pub options: Vec<(u16, u16, u16, usize)>,
     /// The body's scroll offset as DRAWN — clamped to the content. The caller
     /// stores this back, so an offset into a list that has since shrunk snaps to
     /// the end instead of showing an empty box.
@@ -650,9 +661,17 @@ pub fn render(
     // switches tabs without closing it. So a MODE list left open and then a
     // click on SOURCE drew `TRAIN/TEST/PAPER/LIVE` over the SQL body, under a
     // caret drawn as shut, and `Enter` there wrote the MODE.
+    let mut options = Vec::new();
+    // The control that OPENS the list, per tab — so a click on the caret does
+    // what the caret says it does.
+    let dropdown = match tab {
+        Tab::Detail => mode_row,
+        Tab::Source => Some(field),
+        _ => None,
+    };
     if picker.open && tab == Tab::Detail && picker.what == Pick::Mode {
         if let Some(row) = mode_row {
-            render_picker_list(f, theme, picker, row, footer_y);
+            options = render_picker_list(f, theme, picker, row, footer_y);
         }
     }
     if picker.open && tab == Tab::Source && picker.what == Pick::Source {
@@ -660,22 +679,31 @@ pub fn render(
         // the query text showing beside it, which reads as corruption rather
         // than as a menu floating over content.
         let over = Rect::new(right.x, field.y, right.width, 1);
-        render_picker_list(f, theme, picker, over, footer_y);
+        options = render_picker_list(f, theme, picker, over, footer_y);
     }
     Hits {
         tabs,
         buttons,
+        dropdown,
+        options,
         body_top,
     }
 }
 
 /// The open dropdown: the choices, over the body, anchored under the field.
-fn render_picker_list(f: &mut Frame, theme: &Theme, picker: &Picker, field: Rect, footer_y: u16) {
+fn render_picker_list(
+    f: &mut Frame,
+    theme: &Theme,
+    picker: &Picker,
+    field: Rect,
+    footer_y: u16,
+) -> Vec<(u16, u16, u16, usize)> {
+    let mut hits = Vec::new();
     let rows = picker
         .rows()
         .min(footer_y.saturating_sub(field.y + 1) as usize);
     if rows == 0 || picker.options.is_empty() {
-        return;
+        return hits;
     }
     let area = Rect::new(field.x, field.y + 1, field.width, rows as u16);
     f.render_widget(ratatui::widgets::Clear, area);
@@ -750,11 +778,17 @@ fn render_picker_list(f: &mut Frame, theme: &Theme, picker: &Picker, field: Rect
                 base.fg(theme.accent),
             ));
         }
+        let y = area.y + row as u16;
         f.render_widget(
             Paragraph::new(Line::from(spans)),
-            Rect::new(area.x, area.y + row as u16, area.width, 1),
+            Rect::new(area.x, y, area.width, 1),
         );
+        // The row AS DRAWN, so a click lands on the choice the operator can see
+        // — the window here is derived, not the stored `top`, and a hit box
+        // built from the latter would be off by however far the two disagreed.
+        hits.push((area.x, area.x + area.width.saturating_sub(1), y, idx));
     }
+    hits
 }
 
 /// The tab rail down the left edge. Each label is its own clickable row, which

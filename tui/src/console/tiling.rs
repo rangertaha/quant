@@ -1168,6 +1168,10 @@ pub struct App {
     /// tab is being read rather than edited — the same normal/insert split the
     /// grid itself uses, so a stray keystroke cannot rewrite a description.
     detail_edit: Option<(super::config_modal::Field, String)>,
+    /// The control that opens a dropdown, from the last frame.
+    config_drop_hit: Option<ratatui::layout::Rect>,
+    /// The open dropdown's rows, from the last frame: `(x0, x1, y, index)`.
+    config_option_hits: Vec<(u16, u16, u16, usize)>,
     /// The query being typed into the SOURCE body.
     ///
     /// Beside `detail_edit` rather than folded into it: they are the same KIND
@@ -1542,6 +1546,8 @@ impl App {
             action_log: Vec::new(),
             source_conflicts: Vec::new(),
             default_actions: Vec::new(),
+            config_drop_hit: None,
+            config_option_hits: Vec::new(),
             query_edit: None,
             last_workspace: None,
             middleware: super::middleware::Stack::new(),
@@ -3302,21 +3308,12 @@ impl App {
     /// GOES is the list's own business, carried on the picker rather than
     /// inferred from which tab happens to be showing.
     fn source_picker_key(&mut self, code: crossterm::event::KeyCode) {
-        use super::config_modal::Pick;
         use crossterm::event::KeyCode;
         match code {
             KeyCode::Esc => self.config_picker.close(),
             KeyCode::Down | KeyCode::Char('j') => self.config_picker.step(1),
             KeyCode::Up | KeyCode::Char('k') => self.config_picker.step(-1),
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(name) = self.config_picker.chosen().map(str::to_string) {
-                    match self.config_picker.what {
-                        Pick::Source => self.set_focused_source(&name),
-                        Pick::Mode => self.commit_detail(super::config_modal::Field::Mode, &name),
-                    }
-                }
-                self.config_picker.close();
-            }
+            KeyCode::Enter | KeyCode::Char(' ') => self.choose_config_option(),
             _ => {}
         }
         self.dirty = true;
@@ -3395,6 +3392,53 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    /// Commit the dropdown's highlighted choice and close it.
+    ///
+    /// ONE routine for the key and the click. Written twice, the two would drift
+    /// the first time a third kind of dropdown appeared — and a click that set a
+    /// value without closing the list, or closed without setting it, is the
+    /// half-applied state this exists to prevent.
+    fn choose_config_option(&mut self) {
+        if let Some(name) = self.config_picker.chosen().map(str::to_string) {
+            match self.config_picker.what {
+                super::config_modal::Pick::Source => self.set_focused_source(&name),
+                super::config_modal::Pick::Mode => {
+                    self.commit_detail(super::config_modal::Field::Mode, &name);
+                }
+            }
+        }
+        self.config_picker.close();
+    }
+
+    /// Open the dropdown the current tab's control belongs to.
+    ///
+    /// Also one routine for the key and the click, for the same reason: the
+    /// options and the `what` have to be set together, and a list opened with
+    /// the previous tab's `what` writes the wrong setting on Enter.
+    fn open_config_dropdown(&mut self) {
+        match self.config_tab() {
+            super::config_modal::Tab::Source => {
+                let current = self.focused_source();
+                let options = self.source_options();
+                self.config_picker.details = self.source_details(&options);
+                self.config_picker.options = options;
+                self.config_picker.what = super::config_modal::Pick::Source;
+                self.config_picker.open_on(&current);
+            }
+            super::config_modal::Tab::Detail => {
+                let current = self.focused_mode();
+                self.config_picker.options = super::config_modal::MODES
+                    .iter()
+                    .map(|m| m.to_string())
+                    .collect();
+                self.config_picker.details = Vec::new();
+                self.config_picker.what = super::config_modal::Pick::Mode;
+                self.config_picker.open_on(&current);
+            }
+            _ => {}
+        }
     }
 
     /// The focused widget's stored query.
@@ -5175,6 +5219,36 @@ impl App {
             return;
         }
         if self.config_modal_open() {
+            // An OPEN dropdown first: it is drawn over the body, so its rows own
+            // their cells for as long as it is up. Tested before the tabs and
+            // buttons for the same reason the painter draws it last.
+            if self.config_picker.open {
+                if let Some(&(.., i)) = self
+                    .config_option_hits
+                    .iter()
+                    .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
+                {
+                    self.config_picker.sel = i;
+                    self.choose_config_option();
+                    self.dirty = true;
+                    return;
+                }
+            }
+            // The CONTROL that opens it. A caret that says "this opens" and does
+            // nothing when clicked is a control that lies — it was drawn with no
+            // hit box at all, so the list was reachable by `Enter` and by
+            // nothing else.
+            if let Some(r) = self.config_drop_hit {
+                if rect_contains(r, col, row) {
+                    if self.config_picker.open {
+                        self.config_picker.close();
+                    } else {
+                        self.open_config_dropdown();
+                    }
+                    self.dirty = true;
+                    return;
+                }
+            }
             // The footer buttons first: they sit in the rail column, so a click
             // there would otherwise be tested against the tab rows above them.
             if let Some(&(.., which)) = self
@@ -6508,6 +6582,8 @@ impl App {
             if focused {
                 self.config_tab_hits = hits.tabs;
                 self.config_btn_hits = hits.buttons;
+                self.config_drop_hit = hits.dropdown;
+                self.config_option_hits = hits.options;
                 self.config_rect = Some(rect);
                 // Take back the offset the renderer actually used, so a stored
                 // one cannot point past the end of a body that got shorter.
@@ -8644,6 +8720,56 @@ mod tests {
                 "column {back} back from the edge is part of the drawn grip"
             );
         }
+    }
+
+    /// **The source dropdown is clickable** — the caret opens it, and a row
+    /// picks.
+    ///
+    /// It had no hit box at all: a caret that says "this opens" did nothing when
+    /// clicked, and the list, once open by `Enter`, could only be answered with
+    /// the keyboard.
+    #[test]
+    fn the_source_dropdown_opens_and_picks_on_a_click() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let src = |name: &str, kind: &str| super::super::sources::Source {
+            name: name.into(),
+            kind: kind.into(),
+            dsn: String::new(),
+            query: String::new(),
+            token: String::new(),
+            refresh: String::new(),
+        };
+        app.sources = vec![src("alpha", "http"), src("beta", "sse")];
+        let _ = frame(&mut app, 110, 26);
+        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        let _ = frame(&mut app, 110, 26);
+
+        // The control has a hit box, and clicking it OPENS the list.
+        let r = app.config_drop_hit.expect("the caret is clickable");
+        app.handle_mouse(r.x + r.width / 2, r.y);
+        assert!(app.config_picker.open, "the click opened it");
+        let _ = frame(&mut app, 110, 26);
+
+        // A row is clickable, and picking one SETS the source and closes.
+        let (x, _, y, i) = *app
+            .config_option_hits
+            .iter()
+            .find(|(.., i)| app.config_picker.options.get(*i).is_some_and(|o| o == "beta"))
+            .expect("beta is on offer and drawn");
+        assert_eq!(app.config_picker.options[i], "beta");
+        app.handle_mouse(x + 2, y);
+        assert!(!app.config_picker.open, "picking closes the list");
+        assert_eq!(app.focused_source(), "beta", "and sets the source");
+
+        // And clicking the caret again toggles it shut.
+        let _ = frame(&mut app, 110, 26);
+        let r = app.config_drop_hit.expect("still clickable");
+        app.handle_mouse(r.x + r.width / 2, r.y);
+        assert!(app.config_picker.open);
+        app.handle_mouse(r.x + r.width / 2, r.y);
+        assert!(!app.config_picker.open, "a second click shuts it");
     }
 
     /// **The SOURCE body is a query box you can type into**, and it says so when
