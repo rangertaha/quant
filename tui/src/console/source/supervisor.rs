@@ -325,7 +325,14 @@ impl Supervisor {
         }
     }
 
-    /// Stop and start one source. The way out of [`State::Failed`].
+    /// Stop and start one source. The way out of [`State::Failed`], and what
+    /// the config editor's RUN button does.
+    ///
+    /// Unconditional, which is the point: `sync` restarts a service whose
+    /// CONFIG changed and skips one already running the same thing — right for
+    /// a diff on every tick, and exactly wrong for a button whose job is to
+    /// re-run the query in front of the operator. Pressing it twice runs it
+    /// twice.
     pub fn restart(&mut self, name: &str) -> bool {
         let Some(cfg) = self.services.get(name).map(|s| s.cfg.clone()) else {
             return false;

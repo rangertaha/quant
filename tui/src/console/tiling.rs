@@ -2663,6 +2663,16 @@ impl App {
                 if let Some(buf) = &mut self.query_edit {
                     match k.code {
                         crossterm::event::KeyCode::Esc => self.query_edit = None,
+                        // F5 RUNS IT, mid-sentence. This is the workflow — type
+                        // a query, run it, read the response — and a run key
+                        // that needed the box CLOSED first would break it in
+                        // half. It is not a character, so the buffer loses
+                        // nothing by the box claiming it here.
+                        crossterm::event::KeyCode::F(5) => {
+                            self.run_query();
+                            self.dirty = true;
+                            return;
+                        }
                         crossterm::event::KeyCode::Enter => {
                             let sql = self.query_edit.take().expect("editing");
                             self.commit_query(&sql);
@@ -2750,6 +2760,20 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        // F5 RUNS the query — the key every query tool runs on, and free here.
+        //
+        // Deliberately not `^R`: that is the fixed find-a-pane alias, and an
+        // editor claiming it would swallow a navigation key whenever one
+        // happened to be open. That is the shape of two bugs this console
+        // already fixed (`Ctrl-w h` reaching the HELP tab, `E` eating a rename),
+        // and the KEYMAP tab carries a note about a third.
+        if editing_keys
+            && self.config_tab() == super::config_modal::Tab::Source
+            && k.code == crossterm::event::KeyCode::F(5)
+        {
+            self.run_query();
+            return;
         }
         // `^E` hands the source SQL to the operator's own editor. Flagged
         // rather than done here: the terminal belongs to the event loop, and
@@ -3103,6 +3127,7 @@ impl App {
     fn press_config_button(&mut self, which: super::config_modal::Btn) {
         match which {
             super::config_modal::Btn::Interval => self.step_refresh(1),
+            super::config_modal::Btn::Run => self.run_query(),
             super::config_modal::Btn::Save => {
                 self.save_layout_now();
                 self.config_picker.close();
@@ -3113,6 +3138,52 @@ impl App {
                 };
                 let _ = self.route_to_widget(esc);
             }
+        }
+        self.dirty = true;
+    }
+
+    /// **Run the focused pane's query now.**
+    ///
+    /// Three steps, in this order, and the order is the whole behaviour:
+    ///
+    /// 1. Commit whatever is in the query box, so what RUNS is what the
+    ///    operator can SEE. A button that ran the stored query while an edited
+    ///    one was on screen would be lying about which.
+    /// 2. Push the new config to the supervisor, so the service is running this
+    ///    query and not the one before it.
+    /// 3. Restart it unconditionally. `sync` skips a service already running
+    ///    the same config — correct for a diff on every tick, and exactly wrong
+    ///    for a button whose job is to re-run what is in front of you. Pressing
+    ///    RUN twice runs it twice.
+    ///
+    /// Writes NOTHING to disk. SAVE persists the configuration; this executes
+    /// one query. A console where the only way to see a result is to save is
+    /// one that makes you commit before you can check.
+    fn run_query(&mut self) {
+        // What is on screen wins over what is stored.
+        if let Some(sql) = self.query_edit.clone() {
+            self.commit_query(&sql);
+        }
+        let source = self.focused_source();
+        if source.is_empty() {
+            self.say(
+                "no data source selected — press Enter to pick one".to_string(),
+                Severity::Warn,
+            );
+            return;
+        }
+        // So the service picks up the query just committed before it is
+        // restarted, rather than re-running the previous one.
+        self.sync_sources();
+        if self.supervisor.restart(&source) {
+            self.say(format!("running `{source}`"), Severity::Info);
+        } else {
+            // A name with no service is worth saying so about — a button that
+            // reports success and does nothing is worse than one that fails.
+            self.say(
+                format!("`{source}` is not running — check the SOURCE list"),
+                Severity::Warn,
+            );
         }
         self.dirty = true;
     }
@@ -15457,4 +15528,127 @@ mod tests {
         assert_eq!(left.0, 0, "the pane just left goes quiet");
         assert!(right.0 > 0, "and the one just entered lights up");
     }
+
+    /// **RUN executes what is ON SCREEN, and writes nothing to disk.**
+    ///
+    /// The two halves of the split the operator asked for: SAVE persists the
+    /// whole configuration, RUN runs one query. A button that executed the
+    /// STORED query while an edited one was visible would be lying about which
+    /// one ran; a button that saved would make you commit before you could
+    /// check.
+    #[test]
+    fn run_executes_the_query_on_screen_without_saving_it() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode → modal opens
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        app.set_focused_source("books");
+
+        // A query typed but NOT committed — the state the operator is in when
+        // they reach for the button.
+        app.query_edit = Some("SELECT * FROM trade".into());
+        // READ-ONLY, which is how "did it save?" is observable: `save_layout_now`
+        // refuses loudly here, so a RUN that saved would say so on the line.
+        app.read_only = true;
+        app.press_config_button(super::super::config_modal::Btn::Run);
+
+        assert_eq!(
+            app.focused_sql(),
+            "SELECT * FROM trade",
+            "what was on screen is what got run"
+        );
+        // Line AND buried: `run_query` says something of its own afterwards,
+        // and a Warn that loses the line is kept rather than destroyed — so
+        // checking only the line would let a RUN that saved slip past.
+        let said: Vec<String> = std::iter::once(app.status().0.to_string())
+            .chain(app.buried.iter().map(|(m, _)| m.clone()))
+            .collect();
+        assert!(
+            !said.iter().any(|m| m.contains("read-only")),
+            "RUN did not try to save — SAVE is the button that persists: {said:?}"
+        );
+
+        // And SAVE, on the same app, DOES try — so the test above is not
+        // passing because saving is impossible in this fixture.
+        app.press_config_button(super::super::config_modal::Btn::Save);
+        let said: Vec<String> = std::iter::once(app.status().0.to_string())
+            .chain(app.buried.iter().map(|(m, _)| m.clone()))
+            .collect();
+        assert!(
+            said.iter().any(|m| m.contains("read-only")),
+            "SAVE writes, and says so when it cannot: {said:?}"
+        );
+    }
+
+    /// RUN with no source selected says so rather than silently doing nothing.
+    #[test]
+    fn run_with_no_source_selected_says_what_to_do() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('i'), false));
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        app.set_focused_source("");
+        app.press_config_button(super::super::config_modal::Btn::Run);
+        let (msg, sev) = app.status();
+        assert!(msg.contains("no data source"), "it says which: {msg}");
+        assert_eq!(sev, Severity::Warn, "and it is a warning, not an Ok");
+    }
+
+    /// F5 runs it too, and is NOT `^R` — that is the fixed find-a-pane alias,
+    /// and an editor claiming it would swallow a navigation key whenever one
+    /// happened to be open. Two bugs of exactly that shape have shipped here.
+    #[test]
+    fn f5_runs_the_query_and_ctrl_r_still_finds_a_pane() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('i'), false));
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        app.set_focused_source("books");
+        app.query_edit = Some("SELECT 1".into());
+        app.handle_key(key(KeyCode::F(5), false));
+        assert_eq!(app.focused_sql(), "SELECT 1", "F5 committed and ran it");
+        assert!(
+            app.query_edit.is_some(),
+            "and LEFT the box open — run, read the response, tweak, run again"
+        );
+
+        // `^R` reaches the FINDER with the config editor open: it was never the
+        // editor's key to take, which is why RUN is on F5.
+        //
+        // The query box is shut first, deliberately. A text buffer owns every
+        // key while it is open — that is the console's input-ownership rule and
+        // not something this binding changed — so leaving it open would test
+        // the rule rather than the binding.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(app.query_edit.is_none(), "the box is shut");
+        assert!(app.config_modal_open(), "but the EDITOR is still open");
+        assert!(app.find.is_none());
+        app.handle_key(key(KeyCode::Char('r'), true));
+        assert!(
+            app.find.is_some(),
+            "ctrl-r still finds a pane while the config editor is open"
+        );
+    }
+
 }

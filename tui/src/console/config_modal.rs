@@ -314,6 +314,14 @@ pub type TabHit = (u16, u16, u16, Tab);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Btn {
     Save,
+    /// Run the query NOW, rather than waiting for the poll interval.
+    ///
+    /// Separate from [`Btn::Save`] on purpose: SAVE persists the whole
+    /// configuration — source, filters, alerts, actions, query — and RUN
+    /// executes one query without writing anything to disk. A query console
+    /// where the only way to see a result was to save is a console that makes
+    /// you commit before you can check.
+    Run,
     /// The refresh-interval field. Clicking it steps to the next interval, the
     /// same step `+` takes — a spinner, which is how a terminal spells a number
     /// field that has no room for a text cursor.
@@ -419,6 +427,22 @@ pub struct Hits {
 /// where SAVE is. Labels carry their own padding — the button's width IS its
 /// label, which is what keeps the strip's arithmetic to one `chars().count()`.
 pub const BUTTONS: [(&str, Btn); 1] = [(" SAVE ", Btn::Save)];
+
+/// The SOURCE tab's button, at the left of the editor's status bar.
+///
+/// In the status bar rather than the rail: the rail is the MENU — five tabs and
+/// SAVE, all of them navigation or commit — and RUN is neither. It belongs
+/// beside the keys that also act on the query, on the row that already reports
+/// what this tab is doing.
+///
+/// RUN, not SUBMIT: it is what every query tool calls this, and a console that
+/// invents its own word for something the operator already knows makes them
+/// learn it twice.
+///
+/// Only on SOURCE — it runs the QUERY, and there is no query on the other tabs.
+/// A button present everywhere that does nothing on four screens out of five is
+/// a button an operator stops trusting.
+pub const RUN: (&str, Btn) = (" RUN ", Btn::Run);
 
 
 /// Draw the modal and return the on-screen position of each tab, so clicks can
@@ -1458,17 +1482,48 @@ fn render_footer(
     // Every key named here is asserted to exist, by
     // `the_status_line_names_only_keys_that_work`.
     let hint = match tab {
-        Tab::Source => " e write the query · ^E $EDITOR · Enter pick a source",
+        // Terser than the other tabs' because the RUN button sits to its left
+        // and takes columns from it. The button carries the affordance; this
+        // carries the key, which a button cannot say.
+        Tab::Source => " F5 run · e write query · ^E $EDITOR · Enter source",
         Tab::Filters => " f add a filter · d delete · j k move",
         Tab::Alerts => " a add an alert · h add a highlight · d delete · j k move",
         Tab::Actions => " Space switch on/off · c add · d delete · j k move",
         Tab::Keymap => " every key this editor answers to",
     };
+    // RUN sits at the LEFT of the status bar, ahead of the hints, on SOURCE.
+    //
+    // Here rather than in the rail: the rail is the MENU — five tabs and SAVE,
+    // navigation and commit — and running a query is neither. This row already
+    // reports what the tab is doing and lists the keys that act on it, so the
+    // button that also acts on it belongs on it.
+    //
+    // SAVE stays where it is and keeps its meaning: it persists the WHOLE
+    // configuration. RUN executes one query and writes nothing to disk. A query
+    // console where the only way to see a result is to save is one that makes
+    // you commit before you can check.
+    let mut hits = Vec::new();
+    let mut x = area.x;
+    if tab == Tab::Source {
+        let (label, which) = RUN;
+        let w = super::text::cols(label) as u16;
+        if area.width > w {
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    label,
+                    theme.focus().bg(theme.border).add_modifier(Modifier::BOLD),
+                ))),
+                Rect::new(x, area.y, w, 1),
+            );
+            hits.push((x, x + w - 1, area.y, which));
+            x += w;
+        }
+    }
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(hint, theme.muted()))),
-        area,
+        Rect::new(x, area.y, area.width.saturating_sub(x - area.x), 1),
     );
-    Vec::new()
+    hits
 }
 
 /// KEYMAP: the keys that work in here. A tab rather than a legend crammed into the
@@ -1489,6 +1544,11 @@ fn keymap_lines(theme: &Theme) -> Vec<Line<'static>> {
         ("+ -", "how often the source is re-read"),
         ("PgUp PgDn", "scroll this box (also ^u / ^d)"),
         ("e", "write the query in place (SOURCE)"),
+        // NOT `^R`. That is the fixed find-a-pane alias, and an editor claiming
+        // it would swallow a navigation key whenever one happened to be open —
+        // the same shape as `Ctrl-w h` meaning "HELP tab" and `E` eating a
+        // rename. F5 is what every query tool runs on and nothing else uses it.
+        ("F5", "run the query now (SOURCE) — or the RUN button"),
         ("^E", "open the source SQL in $EDITOR"),
         ("E", "detach the editor into a float, and back"),
         // NOT `s`. Nothing binds it, and because no tab claims it the key falls
@@ -3012,6 +3072,41 @@ mod tests {
         assert_eq!(frame.matches("14:03:11").count(), 1, "stamped once: {frame}");
         for l in ["line a", "line b", "line c"] {
             assert!(frame.contains(l), "{l} drawn: {frame}");
+        }
+    }
+
+
+
+    /// RUN is in the config's status bar, on SOURCE and nowhere else — it runs
+    /// the QUERY, and there is no query on the other tabs. A button present
+    /// everywhere that does nothing on four screens out of five is one an
+    /// operator stops trusting.
+    #[test]
+    fn run_is_in_the_status_bar_of_the_source_tab_only() {
+        let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT 1"});
+        // THE STATUS BAR ROW, not the whole frame: the KEYMAP tab documents the
+        // RUN button in its body, which is correct and would make a frame-wide
+        // search pass for the wrong reason.
+        let bar = |tab: Tab| -> String {
+            let f = draw_with(tab, &config, &[], 76, 16);
+            f.lines()
+                .rev()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(bar(Tab::Source).contains("RUN"), "{}", bar(Tab::Source));
+        for tab in [Tab::Filters, Tab::Alerts, Tab::Actions, Tab::Keymap] {
+            assert!(
+                !bar(tab).contains("RUN"),
+                "{tab:?} has no query, so no RUN on its bar: {}",
+                bar(tab)
+            );
+        }
+        // And SAVE is on every tab's rail — it means something else entirely,
+        // and did not move.
+        for tab in Tab::ALL {
+            assert!(bar(tab).contains("SAVE"), "{tab:?} can still save: {}", bar(tab));
         }
     }
 }
