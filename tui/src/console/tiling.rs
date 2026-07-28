@@ -3784,6 +3784,33 @@ impl App {
         self.dirty = true;
     }
 
+    /// Write the status line, but never over an ERROR already on it.
+    ///
+    /// The status line is one slot with about ninety writers, none of which asks
+    /// whether anything was already said this frame. Between two draws that is a
+    /// message destroyed: the run loop reports a route failure as `Error` and
+    /// then, in the same iteration and before the next draw, writes
+    /// `reconnecting…` as `Warn` over it. The failure is deduplicated inside the
+    /// fetcher, so it is never said again until that route succeeds — the
+    /// operator gets a spinner and no reason for it.
+    ///
+    /// So: an ERROR is the only thing that cannot be stepped on. Not "never
+    /// lower the severity" — the `reconnected` note is quieter than the
+    /// `reconnecting…` it must clear, and a banner that outlives the condition
+    /// is its own bug. A diagnosis is the thing worth protecting; ordinary
+    /// progress replacing ordinary progress is what a status line is for.
+    ///
+    /// This is the rule for the writers that KNOW they may be stepping on
+    /// something. It is not a general solution — the other writers still assign
+    /// the field directly, and making all ninety arbitrate is a wider change
+    /// than a bug fix should smuggle in. The class is in the tracked list with
+    /// its evidence.
+    pub(crate) fn note(&mut self, msg: impl Into<String>, sev: Severity) {
+        if self.status.1 != Severity::Error {
+            self.status = (msg.into(), sev);
+        }
+    }
+
     /// Append to the console's action-event log and republish it.
     ///
     /// The log is the SEAM. Nothing in the console consumes these events; they
@@ -6896,9 +6923,7 @@ fn event_loop(
             // banner (it otherwise lingers after the server returns), but don't
             // bury an error the operator raised during the window.
             if reconnecting {
-                if app.status.1 != Severity::Error {
-                    app.status = ("reconnected".into(), Severity::Ok);
-                }
+                app.note("reconnected", Severity::Ok);
                 reconnecting = false;
             }
             // Fresh data: let widgets raise effects (grid alert rules). Route
@@ -6935,7 +6960,21 @@ fn event_loop(
             // slow first-ever connect isn't a reconnection. The client is still
             // re-resolved either way so an initially-down server is retried.
             if app.last_ok.is_some() {
-                app.status = ("reconnecting…".into(), Severity::Warn);
+                // Not over an ERROR raised earlier in this same iteration.
+                //
+                // The route-failure write above and this one happen with no
+                // draw between them — the draw is at the top of the loop — so a
+                // 401 was replaced by "reconnecting…" before it was ever on
+                // screen. And it is deduplicated inside the fetcher, so it was
+                // never said again until that route succeeded: the operator got
+                // a spinner and no reason for it, which is the exact silence the
+                // route-failure message was added to end.
+                //
+                // The mirror write below ("reconnected") already tests this. Two
+                // hand-written precedence checks among ninety raw assignments to
+                // one slot is not a rule — see the tracked note; this is the
+                // instance, not the class.
+                app.note("reconnecting…", Severity::Warn);
                 reconnecting = true;
             }
             connect_attempt = connect_attempt.saturating_add(1);
@@ -12143,6 +12182,42 @@ mod tests {
             assert!(!f.tile.is_workspace_root(), "and no float became one");
             no_wrappers(&f.tile, "load");
         }
+    }
+
+    /// A routine progress note does not bury a diagnosis.
+    ///
+    /// Regression: the run loop writes a route failure as `Error` and then, in
+    /// the same iteration and before the next draw, wrote `reconnecting…` as
+    /// `Warn` straight over it. The failure is deduplicated inside the fetcher,
+    /// so it was never said again until that route succeeded — the operator got
+    /// a spinner and no reason for it, which is the exact silence the
+    /// route-failure message exists to end.
+    #[test]
+    fn a_progress_note_does_not_bury_an_error() {
+        let mut app = sample_app();
+
+        app.status = ("401 on /bots — check the token".into(), Severity::Error);
+        app.note("reconnecting…", Severity::Warn);
+        assert!(
+            app.status.0.contains("401"),
+            "the diagnosis survived: {}",
+            app.status.0
+        );
+        assert!(app.status.1 == Severity::Error);
+
+        // But it is NOT "never lower the severity": the quieter `reconnected`
+        // has to be able to clear the louder banner it replaces, or the banner
+        // outlives the condition.
+        app.status = ("reconnecting…".into(), Severity::Warn);
+        app.note("reconnected", Severity::Ok);
+        assert_eq!(app.status.0, "reconnected");
+        assert!(app.status.1 == Severity::Ok);
+
+        // And an ERROR itself is written by assignment, so a new diagnosis
+        // still replaces an older one.
+        app.status = ("first".into(), Severity::Error);
+        app.status = ("second".into(), Severity::Error);
+        assert_eq!(app.status.0, "second");
     }
 
     /// The middleware stack is IN the publish path: an event chosen from the
