@@ -1168,6 +1168,14 @@ pub struct App {
     /// tab is being read rather than edited — the same normal/insert split the
     /// grid itself uses, so a stray keystroke cannot rewrite a description.
     detail_edit: Option<(super::config_modal::Field, String)>,
+    /// Show the focused pane ALONE, filling the body — i3's `fullscreen`.
+    ///
+    /// A flag rather than a pane id. Held by id it would go stale the moment
+    /// that pane closed, and every reader would need the "what if it is gone"
+    /// branch; as a flag it means "zoom whatever has focus", which is what an
+    /// operator presses it for, and moving focus while zoomed just zooms the
+    /// next pane rather than silently dropping out.
+    pub fullscreen: bool,
     /// The control that opens a dropdown, from the last frame.
     config_drop_hit: Option<ratatui::layout::Rect>,
     /// The open dropdown's rows, from the last frame: `(x0, x1, y, index)`.
@@ -1546,6 +1554,7 @@ impl App {
             action_log: Vec::new(),
             source_conflicts: Vec::new(),
             default_actions: Vec::new(),
+            fullscreen: false,
             config_drop_hit: None,
             config_option_hits: Vec::new(),
             query_edit: None,
@@ -5935,6 +5944,19 @@ impl App {
             // i3's `floating toggle` and `focus mode_toggle`.
             "focus-parent" => self.focus_parent(),
             "focus-child" => self.focus_child(),
+            // i3's `fullscreen toggle`.
+            "fullscreen" => {
+                self.fullscreen = !self.fullscreen;
+                self.say(
+                    if self.fullscreen {
+                        "fullscreen — A-f to come back"
+                    } else {
+                        "fullscreen off"
+                    },
+                    Severity::Info,
+                );
+                self.dirty = true;
+            }
             "float-toggle" => self.toggle_floating(),
             "float-focus" => self.cycle_float_focus(),
             "layout-tabbed" => {
@@ -6204,6 +6226,15 @@ impl App {
         // so every strip it draws is clickable, not only the root's.
         self.tab_hits.clear();
         self.leaf_hits.clear();
+        // Read BEFORE the render context takes `store` mutably. FULLSCREEN draws
+        // the focused pane alone, filling the body — no siblings, no workspace
+        // strip. The status bar is outside `body` and stays, which is what i3
+        // does with its own bar: the one row saying what is going on is never
+        // what a zoom takes away.
+        let zoomed = self
+            .fullscreen
+            .then(|| self.focused_layer().focused_leaf().map(Tile::id))
+            .flatten();
         // Read before the borrow: `container_path` walks the tree, and `Ctx`
         // takes it mutably.
         //
@@ -6234,7 +6265,15 @@ impl App {
         // order IS z-order, and `leaf_hits` is appended in the same order, so a
         // click resolved from the END finds the topmost float before the pane
         // it covers.
-        render_tree(f, body, &self.tree, self.float_focus.is_none(), &mut cx);
+        // FULLSCREEN draws the focused pane alone, filling the body — no
+        // siblings, no workspace strip. The status bar is outside `body` and
+        // stays, which is what i3 does with its own bar: the one row that says
+        // what is going on is never what a zoom takes away.
+        let zoom_id = zoomed;
+        match zoom_id.and_then(|id| self.tree.at_path(&self.tree.path_of(id)?)) {
+            Some(leaf) => render_tree(f, body, leaf, true, &mut cx),
+            None => render_tree(f, body, &self.tree, self.float_focus.is_none(), &mut cx),
+        }
         self.last_body = Some(body);
         self.float_rects.clear();
         for (i, fl) in self.floats.iter().enumerate() {
@@ -8722,6 +8761,51 @@ mod tests {
         }
     }
 
+    /// **`A-f` zooms the focused pane to fill the body** — i3's `fullscreen`.
+    ///
+    /// The one i3 verb the console had no answer for. A flag rather than a pane
+    /// id: held by id it would go stale the moment that pane closed, and moving
+    /// focus while zoomed would silently drop out instead of zooming the next.
+    #[test]
+    fn fullscreen_shows_the_focused_pane_alone() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![
+                    Tile::leaf("bots").named("ALPHA"),
+                    Tile::leaf("runs").named("BETA"),
+                ],
+            )],
+        );
+        // By what each widget DRAWS: an unfocused pane has no frame to carry a
+        // title, since the theme frames only the focused one.
+        let (alpha, beta) = ("INSTRUMENT", "RETURN");
+        let f = frame(&mut app, 100, 24);
+        assert!(f.contains(alpha) && f.contains(beta), "both panes:\n{f}");
+
+        app.handle_key(alt(KeyCode::Char('f')));
+        let f = frame(&mut app, 100, 24);
+        assert!(f.contains(alpha), "the focused pane fills the body:\n{f}");
+        assert!(!f.contains(beta), "and its sibling is gone:\n{f}");
+        // The status bar is outside the body and never taken away — the one row
+        // that says what is going on is not what a zoom hides.
+        assert!(f.contains("14:") || f.contains(':'), "the bar stays:\n{f}");
+
+        // Moving focus while zoomed zooms the NEXT pane rather than dropping out.
+        app.handle_key(alt(KeyCode::Char('l')));
+        let f = frame(&mut app, 100, 24);
+        assert!(f.contains(beta), "focus moved and took the zoom with it:\n{f}");
+        assert!(!f.contains(alpha), "{f}");
+
+        // And back.
+        app.handle_key(alt(KeyCode::Char('f')));
+        let f = frame(&mut app, 100, 24);
+        assert!(f.contains(alpha) && f.contains(beta), "both again:\n{f}");
+    }
+
     /// **The source dropdown is clickable** — the caret opens it, and a row
     /// picks.
     ///
@@ -8981,8 +9065,8 @@ mod tests {
             app.tree.leaf_ids(&mut before);
             before.sort_unstable();
 
-            app.handle_key(alt(KeyCode::Char('f')));
-            app.handle_key(alt(KeyCode::Char('f')));
+            app.handle_key(alt(KeyCode::Char(' ')));
+            app.handle_key(alt(KeyCode::Char(' ')));
 
             assert!(app.floats.is_empty(), "shape {i}: back in the tree");
             let mut after = Vec::new();
@@ -11247,7 +11331,7 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('v')));
         app.handle_key(key(KeyCode::Enter, false));
         let _ = frame(&mut app, 120, 30);
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         let _ = frame(&mut app, 120, 30);
         assert_eq!(app.float_rects.len(), 1, "one float, drawn");
         app
@@ -11267,7 +11351,7 @@ mod tests {
         let _ = frame(&mut app, 110, 24);
         let id = app.focused_pane().map(Tile::id).expect("a pane");
 
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         assert_eq!(app.floats.len(), 1, "it left the tree");
         assert_eq!(app.float_focus, Some(0), "and took the keyboard with it");
         assert_eq!(
@@ -11280,7 +11364,7 @@ mod tests {
         assert!(app.store.contains_key(&id), "the instance was not dropped");
 
         // Back again.
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         assert!(app.floats.is_empty(), "returned to the tree");
         assert_eq!(app.float_focus, None);
         assert_eq!(app.focused_pane().map(Tile::id), Some(id));
@@ -11297,7 +11381,7 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('v')));
         app.handle_key(key(KeyCode::Enter, false));
         let _ = frame(&mut app, 110, 24);
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         let floated = app.focused_pane().map(Tile::id).expect("floating");
         let _ = frame(&mut app, 110, 24);
 
@@ -11430,7 +11514,7 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('v')));
         app.handle_key(key(KeyCode::Enter, false));
         let _ = frame(&mut app, 110, 24);
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         // Move it somewhere distinctive, so "restored" means the PLACE too.
         app.handle_key(alt(KeyCode::Char('H'))); // move ←
         let place = app.floats[0].place;
@@ -12697,9 +12781,11 @@ mod tests {
         let mut app = sample_app();
         app.handle_key(key(KeyCode::Char(' '), false));
         assert!(app.drawer);
-        // Roomy: the root keymap is ~28 entries now that the window commands
-        // are single chords, and a cramped drawer is asserted in `chrome`.
-        let f = frame(&mut app, 170, 40);
+        // Roomy: the root keymap is ~30 entries now that the window commands are
+        // single chords and `A-f`/`A-space` are two of them, and a cramped
+        // drawer is asserted in `chrome`. The drawer is capped at a share of the
+        // HEIGHT, so this needs room rather than width.
+        let f = frame(&mut app, 170, 60);
         // The window commands are single Alt chords, so they are LEAVES at the
         // root and show their own help rather than a count.
         assert!(f.contains("A-h"), "the window keys are offered: {f}");
@@ -13354,7 +13440,7 @@ mod tests {
         let mut app = App::new(default_layout());
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 20);
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         assert_eq!(app.floats.len(), 1, "{}", app.status().0);
         let floated = app.floats[0].tile.focused_leaf().map(Tile::id).expect("a pane");
         let place = app.floats[0].place;
@@ -13401,7 +13487,7 @@ mod tests {
             .insert("/bots", serde_json::json!({"bots":[{"name":"b1"}]}));
         let _ = frame(&mut app, 100, 20);
 
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         let floated = app.floats[0]
             .tile
             .focused_leaf()
@@ -13432,7 +13518,7 @@ mod tests {
         // another pane — and send it back.
         app.handle_key(alt(KeyCode::Char('F')));
         assert_eq!(app.float_focus, Some(0));
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         assert!(app.floats.is_empty(), "tiled: {}", app.status().0);
         assert_eq!(
             app.tree.focused_leaf().map(Tile::id),
@@ -14649,7 +14735,7 @@ mod tests {
         let mut app = App::new(default_layout());
         app.slide_ms = 0;
         let _ = frame(&mut app, 110, 26);
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         let mut tiled_before = Vec::new();
         app.tree.leaf_ids(&mut tiled_before);
         assert_eq!(app.floats[0].tile.pane_count(), 1);
@@ -14727,7 +14813,7 @@ mod tests {
         // Float a GRID-backed pane — `account` is not one, and the raw-key
         // assertion below is about a grid's row search.
         app.handle_key(alt(KeyCode::Char('l')));
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         let floated = app.floats[0]
             .tile
             .focused_leaf()
@@ -14855,7 +14941,7 @@ mod tests {
         let mut before = Vec::new();
         app.tree.leaf_ids(&mut before);
 
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         assert_eq!(app.floats.len(), 1, "floated: {}", app.status().0);
         let mut tiled = Vec::new();
         app.tree.leaf_ids(&mut tiled);
@@ -14878,10 +14964,10 @@ mod tests {
         let mut app = App::new(default_layout());
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 20);
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         app.handle_key(alt(KeyCode::Char('F'))); // back to the tree
         let _ = frame(&mut app, 100, 20);
-        app.handle_key(alt(KeyCode::Char('f'))); // float a second pane
+        app.handle_key(alt(KeyCode::Char(' '))); // float a second pane
         assert_eq!(app.floats.len(), 2, "{}", app.status().0);
 
         app.handle_key(alt(KeyCode::Char('q')));
@@ -14904,7 +14990,7 @@ mod tests {
         let mut app = App::new(default_layout());
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 24);
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         assert_eq!(app.float_focus, Some(0), "{}", app.status().0);
         let mut tiled_before = Vec::new();
         app.tree.leaf_ids(&mut tiled_before);
@@ -14942,7 +15028,7 @@ mod tests {
         let mut app = App::new(default_layout());
         app.slide_ms = 0;
         let _ = frame(&mut app, 120, 30);
-        app.handle_key(alt(KeyCode::Char('f')));
+        app.handle_key(alt(KeyCode::Char(' ')));
         let floated = app.floats[0].tile.focused_leaf().map(Tile::id).expect("a pane");
         app.handle_key(alt(KeyCode::Char('F'))); // hand focus back to the tree
         assert_eq!(app.float_focus, None);

@@ -744,7 +744,11 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-e", "layout-toggle-split", "split ⇄"),
         // i3: `$mod+Shift+space` floats a window, `$mod+space` moves focus
         // between the layers. Same idea under the window leader.
-        b("normal", "alt-f", "float-toggle", "float ⇄ tile"),
+        // i3's `$mod+f`.
+        b("normal", "alt-f", "fullscreen", "fullscreen ⇄"),
+        // i3 puts floating toggle on `$mod+Shift+space`; space is the console's
+        // drawer key, so the modified one is the float.
+        b("normal", "alt-space", "float-toggle", "float ⇄ tile"),
         b("normal", "alt-F", "float-focus", "focus float"),
         // i3's `$mod+a` — focus the PARENT container, so the next command acts
         // on the column rather than the pane in it. `alt-A` steps back down.
@@ -903,8 +907,9 @@ mod tests {
     ///   and `b` is the usual answer.
     /// * `kill` stays on `alt-q`, not `alt-Q`: that is `quit`, and the console
     ///   exiting is worse than a pane closing.
-    /// * `$mod+f` is fullscreen in i3; there is no fullscreen here, so `alt-f`
-    ///   keeps float-toggle (i3's `$mod+Shift+space`).
+    /// * FLOATING is on `A-space`, where i3 has `$mod+Shift+space`. Bare space
+    ///   is the console's which-key drawer, which predates this and is pressed
+    ///   far more often, so the float takes the modified one.
     #[test]
     fn the_window_layer_matches_i3() {
         let by_chord = |chord: &str| -> Option<String> {
@@ -921,6 +926,7 @@ mod tests {
             ("A-w", "layout-tabbed", "$mod+w layout tabbed"),
             ("A-v", "split-rows", "$mod+v split v — the new pane goes below"),
             ("A-b", "split-cols", "$mod+h split h, moved off the focus key"),
+            ("A-f", "fullscreen", "$mod+f fullscreen toggle"),
         ] {
             assert_eq!(
                 by_chord(chord).as_deref(),
