@@ -1162,12 +1162,6 @@ pub struct App {
     /// has focus, reset whenever the tab changes, because a position in a SQL
     /// query means nothing in a list of alerts.
     config_scroll: usize,
-    /// Which DETAIL field the cursor is on.
-    detail_focus: super::config_modal::Field,
-    /// The DETAIL field being typed into, and the text so far. `None` means the
-    /// tab is being read rather than edited — the same normal/insert split the
-    /// grid itself uses, so a stray keystroke cannot rewrite a description.
-    detail_edit: Option<(super::config_modal::Field, String)>,
     /// Show the focused pane ALONE, filling the body — i3's `fullscreen`.
     ///
     /// A flag rather than a pane id. Held by id it would go stale the moment
@@ -1237,8 +1231,9 @@ struct EditorState {
     tab: super::config_modal::Tab,
     scroll: usize,
     picker: super::config_modal::Picker,
-    detail_focus: super::config_modal::Field,
-    detail_edit: Option<(super::config_modal::Field, String)>,
+    /// A half-typed query, parked with its editor so switching panes and coming
+    /// back finds it where it was left.
+    query_edit: Option<String>,
 }
 
 /// Who owns the keyboard right now.
@@ -1279,8 +1274,8 @@ enum Owner {
     ActionMenu,
     /// The config editor's dropdown, while it is dropped down.
     Dropdown,
-    /// A DETAIL field being typed into.
-    DetailField,
+    /// A text field in the config editor being typed into.
+    TextField,
     /// The focused widget is capturing raw text (grid search / rule prompt).
     WidgetRaw,
     /// Nobody. Only here do shortcuts, leaders and bindings run.
@@ -1464,7 +1459,7 @@ impl Owner {
         Owner::Picker,
         Owner::ActionMenu,
         Owner::Dropdown,
-        Owner::DetailField,
+        Owner::TextField,
         Owner::WidgetRaw,
     ];
 
@@ -1478,7 +1473,7 @@ impl Owner {
             Owner::Relations => Layer::Relations,
             Owner::Picker => Layer::Picker,
             Owner::ActionMenu => Layer::ActionMenu,
-            Owner::Dropdown | Owner::DetailField => Layer::ConfigEditors,
+            Owner::Dropdown | Owner::TextField => Layer::ConfigEditors,
             Owner::Rename | Owner::WidgetRaw | Owner::None => Layer::InPlace,
         }
     }
@@ -1579,8 +1574,6 @@ impl App {
             drawer: false,
             focus: FocusStack::default(),
             config_scroll: 0,
-            detail_focus: super::config_modal::Field::default(),
-            detail_edit: None,
             // The default workspace's file. Under test it is a scratch path
             // instead: `App::new` is called by forty-odd tests, `run` overwrites
             // this for the real thing, and a test that reached a save — `:write`,
@@ -2380,7 +2373,7 @@ impl App {
                 | Owner::Relations
                 | Owner::Picker
                 | Owner::ActionMenu
-                | Owner::DetailField
+                | Owner::TextField
         )
     }
 
@@ -2427,16 +2420,11 @@ impl App {
             // stale buffer, but it is a repair; this is the rule, and it is the
             // same rule the class test holds for every owner: what claims the
             // keyboard is what will actually be drawn.
-            // EITHER config-editor text buffer, each on the tab that draws it.
-            // One owner because they are one thing — text being entered into the
-            // editor — and two owners would be two precedence slots for one
-            // question.
-            Owner::DetailField => {
+            // The config editor's text buffer, on the tab that draws it.
+            Owner::TextField => {
                 self.config_modal_open()
-                    && ((self.detail_edit.is_some()
-                        && self.config_tab() == super::config_modal::Tab::Detail)
-                        || (self.query_edit.is_some()
-                            && self.config_tab() == super::config_modal::Tab::Source))
+                    && self.query_edit.is_some()
+                    && self.config_tab() == super::config_modal::Tab::Source
             }
             Owner::WidgetRaw => self.focused_wants_raw() && !pending,
             Owner::None => false,
@@ -2472,42 +2460,27 @@ impl App {
     ///
     /// One case, and it is the reason a layer is not simply "an owner is
     /// active": the config editors are drawn whenever any widget is in edit
-    /// mode, and its two owners — the dropdown and a DETAIL field — are only
-    /// sometimes among them. The pass also CLEARS the tab and button hit maps
-    /// and re-derives which editor is focused, so skipping it would leave click
-    /// targets pointing into an editor that has closed.
+    /// mode, and its owner — the query box — is only sometimes among them. The
+    /// pass also CLEARS the tab and button hit maps and re-derives which editor
+    /// is focused, so skipping it would leave click targets pointing into an
+    /// editor that has closed.
     fn layer_up(&self, l: Layer) -> bool {
         matches!(l, Layer::ConfigEditors)
     }
 
-    /// Whether the `:` line owns input — for tests asserting the console is
-    /// still responsive.
-    #[cfg(test)]
-    fn input_owner_is_command_line(&self) -> bool {
-        matches!(self.input_owner(), Owner::CommandLine)
-    }
-
-    /// Drop a DETAIL buffer that has outlived the editor it belongs to.
+    /// Drop a config-editor text buffer that has outlived what draws it.
     ///
-    /// `input_owner` claims `Owner::DetailField` whenever `detail_edit` is
-    /// `Some`, but `detail_key` refuses to serve unless the config editor is
-    /// open on the DETAIL tab. Nothing used to clear the buffer when the editor
-    /// closed, and `Some` with the editor shut is reachable — clicking SAVE
-    /// while typing a Name does it, because SAVE routes `Esc` to the widget,
-    /// which leaves edit mode and closes the editor underneath the buffer.
-    ///
-    /// In that state the owner swallowed every KEY and `modal_open()` swallowed
-    /// every CLICK, leaving only Ctrl-C: the console had to be killed. Rather
-    /// than teach the owner to tolerate the stale state, the state is not
-    /// allowed to persist.
-    /// The tab is the second way to orphan it, and it is one click away: the
-    /// click path reaches the config rail BEFORE the modal guard, so clicking
-    /// SOURCE mid-Name leaves a buffer whose tab is no longer showing.
+    /// A buffer left `Some` with the editor shut, or with its tab no longer
+    /// showing, used to swallow every KEY and every CLICK and leave only
+    /// Ctrl-C. Both routes are closed elsewhere now — the owner predicate
+    /// requires the editor AND the tab, and the click path meets the modal guard
+    /// first — so this is belt to their braces, and it also keeps a stale buffer
+    /// from reappearing when the editor is opened again.
     fn drop_orphaned_detail_edit(&mut self) {
         let orphaned = !self.config_modal_open()
-            || self.config_tab() != super::config_modal::Tab::Detail;
-        if self.detail_edit.is_some() && orphaned {
-            self.detail_edit = None;
+            || self.config_tab() != super::config_modal::Tab::Source;
+        if self.query_edit.is_some() && orphaned {
+            self.query_edit = None;
         }
     }
 
@@ -2670,7 +2643,7 @@ impl App {
             // keystroke — Esc and `:` included — until the console was killed.
             // Both known routes into that state are closed above; this makes
             // the next one a fall-through instead of a lockup.
-            Owner::DetailField => {
+            Owner::TextField => {
                 // The query box, first: it is a config-editor text buffer like
                 // the DETAIL fields, and it has to own its letters BEFORE the
                 // editor's own — `E` detaches the editor, so typing `SELECT`
@@ -2688,9 +2661,6 @@ impl App {
                         }
                     }
                     self.dirty = true;
-                    return;
-                }
-                if self.detail_key(&k) {
                     return;
                 }
             }
@@ -2786,11 +2756,6 @@ impl App {
                 self.scroll_config(delta);
                 return;
             }
-        }
-        // The DETAIL tab's own fields, before the rail's mnemonics: a name being
-        // typed must be able to contain an `s` without jumping to SOURCE.
-        if self.detail_key(&k) {
-            return;
         }
         // On the SOURCE tab, `+`/`-` step the refresh interval — the keyboard
         // half of the field beside the dropdown. A spinner rather than a text
@@ -3017,8 +2982,9 @@ impl App {
                     tab: self.config_tab,
                     scroll: self.config_scroll,
                     picker: std::mem::take(&mut self.config_picker),
-                    detail_focus: self.detail_focus,
-                    detail_edit: self.detail_edit.take(),
+                    // The query buffer parks with its editor, so switching panes
+                    // and coming back finds what was half-typed.
+                    query_edit: self.query_edit.take(),
                 },
             );
         }
@@ -3028,8 +2994,7 @@ impl App {
         self.config_tab = next.tab;
         self.config_scroll = next.scroll;
         self.config_picker = next.picker;
-        self.detail_focus = next.detail_focus;
-        self.detail_edit = next.detail_edit;
+        self.query_edit = next.query_edit;
         self.editor_focus = now;
     }
 
@@ -3069,12 +3034,14 @@ impl App {
         use super::config_modal::Tab;
         match self.config_tab() {
             // `d` deletes the rule under the cursor on both, so neither may let
-            // it mean DETAIL — the tab showing keeps its own letters.
+            // it reach the rail — the tab showing keeps its own letters.
             Tab::Filters => c == 'f' || c == 'd',
             Tab::Alerts => c == 'a' || c == 'h' || c == 'd',
             // `d` deletes the action under the cursor here too.
             Tab::Actions => c == 'c' || c == 'd',
-            Tab::Detail | Tab::Source | Tab::Keymap => false,
+            // `e` opens the query box, so SOURCE keeps it.
+            Tab::Source => c == 'e',
+            Tab::Keymap => false,
         }
     }
 
@@ -3101,144 +3068,12 @@ impl App {
         self.dirty = true;
     }
 
-    /// Keys on the DETAIL tab. Returns whether it took the key.
-    ///
-    /// Two states, like the grid it sits over: reading (`j`/`k` pick a field,
-    /// Enter starts typing) and typing (every key builds the text, Enter
-    /// commits, Esc puts it back). Without the split, moving the cursor and
-    /// writing a description would be the same keystrokes.
-    fn detail_key(&mut self, k: &KeyEvent) -> bool {
-        use super::config_modal::Field;
-        use crossterm::event::KeyCode;
-        if !self.config_modal_open()
-            || self.pending.is_active()
-            || self.config_tab() != super::config_modal::Tab::Detail
-        {
-            return false;
-        }
-        // Typing: the field owns every key, so a binding cannot fire out of a
-        // description.
-        if let Some((which, buf)) = &mut self.detail_edit {
-            match k.code {
-                KeyCode::Esc => self.detail_edit = None,
-                KeyCode::Enter => {
-                    let (which, buf) = self.detail_edit.take().expect("editing");
-                    self.commit_detail(which, buf.trim());
-                }
-                _ => {
-                    let _ = which;
-                    super::ui::edit_end(buf, Chord::from_event(k));
-                }
-            }
-            self.dirty = true;
-            return true;
-        }
-        // Reading.
-        match k.code {
-            KeyCode::Char('j') => self.detail_focus = self.detail_focus.step(1),
-            KeyCode::Char('k') => self.detail_focus = self.detail_focus.step(-1),
-            KeyCode::Enter => match self.detail_focus {
-                // MODE is a list, not a text field: Enter drops it down.
-                Field::Mode => {
-                    let current = self.focused_mode();
-                    self.config_picker.options = super::config_modal::MODES
-                        .iter()
-                        .map(|m| m.to_string())
-                        .collect();
-                    // MODE's four words say what they mean; a detail column
-                    // beside them would be filler.
-                    self.config_picker.details = Vec::new();
-                    self.config_picker.what = super::config_modal::Pick::Mode;
-                    self.config_picker.open_on(&current);
-                }
-                Field::Name => {
-                    let seed = self.focused_display_name();
-                    self.detail_edit = Some((Field::Name, seed));
-                }
-                Field::Description => {
-                    let seed = self.focused_description();
-                    self.detail_edit = Some((Field::Description, seed));
-                }
-            },
-            _ => return false,
-        }
-        self.dirty = true;
-        true
-    }
-
-    /// Write a DETAIL field. The NAME goes onto the tile (the same value the
-    /// border shows and `:rename` writes); the DESCRIPTION goes into the
-    /// widget's config, where the rest of its settings live.
-    fn commit_detail(&mut self, which: super::config_modal::Field, value: &str) {
-        use super::config_modal::Field;
-        let Some(id) = self.focused_pane().map(Tile::id) else {
-            return;
-        };
-        match which {
-            Field::Name => self.commit_rename(super::render::RenameTarget::Pane(id), value),
-            Field::Mode => {
-                self.set_leaf_config(id, &serde_json::json!({ "mode": value }));
-                self.say(format!("mode: {value}"), Severity::Ok);
-            }
-            Field::Description => {
-                self.set_leaf_config(id, &serde_json::json!({ "description": value }));
-                self.say("description saved", Severity::Ok);
-            }
-        }
-    }
-
     /// The focused pane's display name — what its border says.
     fn focused_display_name(&self) -> String {
         match self.focused_pane() {
             Some(Tile::Leaf { name, widget, .. }) => {
                 super::render::leaf_label(name.as_deref(), widget)
             }
-            _ => String::new(),
-        }
-    }
-
-    /// The mode to show for the focused pane: what the operator set, or — when
-    /// they have set nothing — what the system is actually doing.
-    ///
-    /// Never a stored default. A widget that shipped claiming "TEST" while a
-    /// live broker was armed would be the most dangerous kind of wrong label,
-    /// so an unset field reports the truth instead of a guess.
-    fn focused_mode(&self) -> String {
-        let declared = match self.focused_pane() {
-            Some(Tile::Leaf { widget, .. }) => {
-                super::config_modal::mode_of(widget.config.get("mode").and_then(|v| v.as_str()))
-                    .map(str::to_string)
-            }
-            _ => None,
-        };
-        declared.unwrap_or_else(|| Self::mode_name(self.system_mode()))
-    }
-
-    /// What the system reports, as one of [`MODES`](super::config_modal::MODES).
-    fn system_mode(&self) -> super::widget::DataMode {
-        super::widget::system_mode(&self.snapshot)
-    }
-
-    fn mode_name(m: super::widget::DataMode) -> String {
-        use super::widget::DataMode;
-        match m {
-            DataMode::Live => "LIVE",
-            DataMode::Paper => "PAPER",
-            DataMode::Testing => "TEST",
-            DataMode::Other => "TEST",
-        }
-        .to_string()
-    }
-
-    /// The focused pane's description, or empty.
-    fn focused_description(&self) -> String {
-        match self.focused_pane() {
-            Some(Tile::Leaf { widget, .. }) => widget
-                .config
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
             _ => String::new(),
         }
     }
@@ -3411,12 +3246,9 @@ impl App {
     /// half-applied state this exists to prevent.
     fn choose_config_option(&mut self) {
         if let Some(name) = self.config_picker.chosen().map(str::to_string) {
-            match self.config_picker.what {
-                super::config_modal::Pick::Source => self.set_focused_source(&name),
-                super::config_modal::Pick::Mode => {
-                    self.commit_detail(super::config_modal::Field::Mode, &name);
-                }
-            }
+            // One kind of dropdown today. `Pick` is still an enum so a second
+            // one has somewhere to go and this becomes a match again.
+            self.set_focused_source(&name);
         }
         self.config_picker.close();
     }
@@ -3427,6 +3259,10 @@ impl App {
     /// options and the `what` have to be set together, and a list opened with
     /// the previous tab's `what` writes the wrong setting on Enter.
     fn open_config_dropdown(&mut self) {
+        // Only SOURCE has a dropdown today. `Tab` is matched rather than compared
+        // so a second one is a compile error here rather than a control that
+        // draws a caret and does nothing.
+        #[allow(clippy::single_match)]
         match self.config_tab() {
             super::config_modal::Tab::Source => {
                 let current = self.focused_source();
@@ -3434,16 +3270,6 @@ impl App {
                 self.config_picker.details = self.source_details(&options);
                 self.config_picker.options = options;
                 self.config_picker.what = super::config_modal::Pick::Source;
-                self.config_picker.open_on(&current);
-            }
-            super::config_modal::Tab::Detail => {
-                let current = self.focused_mode();
-                self.config_picker.options = super::config_modal::MODES
-                    .iter()
-                    .map(|m| m.to_string())
-                    .collect();
-                self.config_picker.details = Vec::new();
-                self.config_picker.what = super::config_modal::Pick::Mode;
                 self.config_picker.open_on(&current);
             }
             _ => {}
@@ -6532,33 +6358,6 @@ impl App {
             // rides in the bar — so a float centred on it covered the one
             // signal nothing is allowed to obscure on a short terminal.
             let rect = super::config_modal::host_rect(host, body, pane);
-            // The DETAIL tab's name comes from the TILE, not the config — it is
-            // the same string the border draws. Only the FOCUSED editor is the
-            // one being typed into, so an unfocused one shows values, never a
-            // cursor.
-            let leaf_name = match self.layer_roots().find_map(|r| Self::leaf_by_id(r, id)) {
-                Some(Tile::Leaf { name, widget, .. }) => {
-                    super::render::leaf_label(name.as_deref(), widget)
-                }
-                _ => String::new(),
-            };
-            // What the MODE field shows: the operator's choice, or the system's
-            // own mode when they have made none.
-            let declared = super::config_modal::mode_in(&merged).map(str::to_string);
-            let shown_mode = declared
-                .unwrap_or_else(|| Self::mode_name(super::widget::system_mode(&self.snapshot)));
-            let detail = super::config_modal::Detail {
-                name: &leaf_name,
-                mode: &shown_mode,
-                mode_open: focused
-                    && self.config_picker.open
-                    && self.config_picker.what == super::config_modal::Pick::Mode,
-                focus: self.detail_focus,
-                editing: match (focused, &self.detail_edit) {
-                    (true, Some((which, buf))) => Some((*which, buf.as_str())),
-                    _ => None,
-                },
-            };
             // Follow the selection only when it MOVED. The renderer reports the
             // window it used back as the new offset, so following on every frame
             // overwrote the operator's PageUp before the next draw and left the
@@ -6580,7 +6379,6 @@ impl App {
                         .map(|e| &e.picker)
                         .unwrap_or(&shut_picker)
                 },
-                detail: &detail,
                 query: if focused {
                     self.query_edit.as_deref()
                 } else {
@@ -8933,7 +8731,7 @@ mod tests {
 
         assert_eq!(
             app.input_owner(),
-            Owner::DetailField,
+            Owner::TextField,
             "a config-editor text buffer owns input, whichever tab drew it"
         );
         // `d` is a delete on the rule tabs and a tab mnemonic elsewhere; here it
@@ -8951,85 +8749,7 @@ mod tests {
         );
     }
 
-    /// **Every DETAIL field is reachable and VISIBLE**, at any height the editor
-    /// hosts at.
-    ///
-    /// `render_detail` laid its three fields at fixed offsets and gave up on
-    /// anything past the bottom. On an ordinary inline pane — `MIN_INLINE_H` is
-    /// 10, and a third of an 80x24 terminal is 34x11 — DESCRIPTION was never
-    /// drawn: no label, no box, no cursor. `Field::step` still walked focus onto
-    /// it and `detail_key` still opened a buffer on it, so the operator typed a
-    /// description they could not see and committed it with Enter. And the arm
-    /// reported `0` for the offset it used, which reset `config_scroll` every
-    /// frame, so no key could scroll to it either.
-    #[test]
-    fn every_detail_field_is_visible_at_any_height() {
-        use super::super::config_modal::Field;
-        for h in [11u16, 12, 14, 20, 30] {
-            let mut app = sample_app();
-            app.slide_ms = 0;
-            let _ = frame(&mut app, 80, h);
-            app.handle_key(key(KeyCode::Char('i'), false)); // edit mode
-            app.set_config_tab(super::super::config_modal::Tab::Detail);
 
-            // Walk focus onto every field in turn; each must be ON SCREEN.
-            for (field, label) in [
-                (Field::Name, "NAME"),
-                (Field::Mode, "MODE"),
-                (Field::Description, "DESCRIPTION"),
-            ] {
-                app.detail_focus = field;
-                let f = frame(&mut app, 80, h);
-                assert!(
-                    f.contains(label),
-                    "h={h}: focus is on {label} and it is not drawn:\n{f}"
-                );
-            }
-        }
-    }
-
-    /// A field being typed into shows the TAIL — the cursor and what was just
-    /// typed — not the head.
-    ///
-    /// `truncate` keeps the head, which is right for a label and wrong for an
-    /// edit: past the field's width every further keystroke and the block cursor
-    /// itself were invisible, while `Enter` still committed the whole buffer.
-    #[test]
-    fn a_field_being_typed_shows_what_was_just_typed() {
-        let mut app = sample_app();
-        app.slide_ms = 0;
-        let _ = frame(&mut app, 60, 24);
-        app.handle_key(key(KeyCode::Char('i'), false));
-        app.set_config_tab(super::super::config_modal::Tab::Detail);
-        app.detail_focus = super::super::config_modal::Field::Name;
-        app.handle_key(key(KeyCode::Enter, false)); // start typing
-
-        // A DISTINCT head and tail, and long enough to overflow the field at any
-        // width the modal takes. Repeating one alphabet would put the head's
-        // letters in the tail too and assert nothing.
-        for c in "STARTSTART".chars() {
-            app.handle_key(key(KeyCode::Char(c), false));
-        }
-        for _ in 0..4 {
-            for c in "0123456789".chars() {
-                app.handle_key(key(KeyCode::Char(c), false));
-            }
-        }
-        for c in "FINISH".chars() {
-            app.handle_key(key(KeyCode::Char(c), false));
-        }
-
-        let f = frame(&mut app, 60, 24);
-        assert!(
-            f.contains("FINISH\u{2588}"),
-            "the END of what was typed is on screen, with the cursor:\n{f}"
-        );
-        assert!(f.contains('…'), "and the cut is marked:\n{f}");
-        assert!(
-            !f.contains("STARTSTART"),
-            "the head gave way, since it is the part already read:\n{f}"
-        );
-    }
 
     /// **A float always lands somewhere.** Whatever its home turns out to be.
     ///
@@ -9436,136 +9156,9 @@ mod tests {
         let _ = other;
     }
 
-    /// `input_owner` claims every key for the field while `detail_edit` is
-    /// `Some`, and `detail_key` refuses to serve unless the editor is on the
-    /// DETAIL tab — so with the tab changed underneath it, every keystroke was
-    /// swallowed by a handler that declined to handle it. Esc, Enter, `:`, all
-    /// dead; only Ctrl-C got out.
-    ///
-    /// The tab change is now REFUSED rather than repaired: a field that owns the
-    /// keyboard owns the pointer too, which is what the modal guard says and
-    /// what the painter agrees with. The click path used to reach the config rail
-    /// BEFORE that guard, which made the orphan state one click from a normal
-    /// edit — and was the same ordering that let a picker painted over an editor
-    /// have its clicks land on the editor's rail underneath.
-    #[test]
-    fn changing_the_config_tab_while_typing_a_field_does_not_eat_every_key() {
-        use super::super::config_modal::Tab;
-        let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode
-        app.handle_key(key(KeyCode::Char('D'), false)); // DETAIL
-        app.handle_key(key(KeyCode::Enter, false)); // start typing NAME
-        assert!(app.detail_edit.is_some(), "a field is open");
 
-        // Click another tab in the config rail: refused, because the field owns
-        // the pointer while it owns the keyboard.
-        let _ = frame(&mut app, 90, 24);
-        let (x, _, y, other) = *app
-            .config_tab_hits
-            .iter()
-            .find(|(.., t)| *t != Tab::Detail)
-            .expect("another tab is drawn");
-        app.handle_mouse(x, y);
-        assert_eq!(
-            app.config_tab(),
-            Tab::Detail,
-            "the tab cannot be pulled out from under a field being typed"
-        );
-        assert!(app.detail_edit.is_some(), "and the buffer is intact");
 
-        // The console still answers its keys — the point of the original bug.
-        app.handle_key(key(KeyCode::Esc, false));
-        app.handle_key(key(KeyCode::Char(':'), false));
-        assert!(
-            app.input_owner_is_command_line(),
-            "`:` still opens the command line"
-        );
 
-        // And with nothing typing, the same click DOES land — the guard is about
-        // who owns input, not about disabling the rail.
-        app.handle_key(key(KeyCode::Esc, false));
-        let _ = frame(&mut app, 90, 24);
-        app.handle_mouse(x, y);
-        assert_eq!(app.config_tab(), other, "the rail still works");
-    }
-
-    /// DETAIL is the operator's own labelling: what this widget is CALLED and
-    /// what it is for. The name it writes is the one the pane's border shows —
-    /// the same value `:rename` sets, not a second name that could disagree.
-    #[test]
-    fn the_detail_tab_names_and_describes_the_widget() {
-        use super::super::config_modal::{Field, Tab};
-        let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('i'), false));
-        app.handle_key(key(KeyCode::Char('D'), false));
-        assert_eq!(app.config_tab(), Tab::Detail, "D jumps to it");
-        let f = frame(&mut app, 70, 20);
-        assert!(
-            f.contains("NAME") && f.contains("DESCRIPTION"),
-            "both fields: {f}"
-        );
-        assert!(f.contains("monitor"), "seeded with the current name: {f}");
-
-        // Enter opens the field, typing builds it, Enter commits.
-        app.handle_key(key(KeyCode::Enter, false));
-        for _ in 0..8 {
-            app.handle_key(key(KeyCode::Backspace, false));
-        }
-        for c in "Order Book".chars() {
-            app.handle_key(key(KeyCode::Char(c), false));
-        }
-        app.handle_key(key(KeyCode::Enter, false));
-        let f = frame(&mut app, 70, 20);
-        assert!(f.contains("Order Book"), "the name took: {f}");
-
-        // `j` walks the fields: NAME → MODE → DESCRIPTION.
-        app.handle_key(key(KeyCode::Char('j'), false));
-        assert_eq!(app.detail_focus, Field::Mode);
-        app.handle_key(key(KeyCode::Char('j'), false));
-        assert_eq!(app.detail_focus, Field::Description);
-        app.handle_key(key(KeyCode::Enter, false));
-        for c in "depth we quote on".chars() {
-            app.handle_key(key(KeyCode::Char(c), false));
-        }
-        app.handle_key(key(KeyCode::Enter, false));
-        assert_eq!(app.focused_description(), "depth we quote on");
-        let f = frame(&mut app, 70, 20);
-        assert!(f.contains("depth we quote on"), "{f}");
-    }
-
-    /// A name being typed must not fire the rail's mnemonics: `s` belongs to the
-    /// word, not to SOURCE.
-    #[test]
-    fn typing_a_detail_field_does_not_jump_tabs() {
-        use super::super::config_modal::Tab;
-        let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('i'), false));
-        app.handle_key(key(KeyCode::Char('D'), false));
-        app.handle_key(key(KeyCode::Enter, false));
-        for c in "sofa".chars() {
-            app.handle_key(key(KeyCode::Char(c), false));
-        }
-        assert_eq!(app.config_tab(), Tab::Detail, "still on DETAIL");
-        // Esc abandons the edit and leaves the old name alone.
-        app.handle_key(key(KeyCode::Esc, false));
-        assert!(app.detail_edit.is_none());
-        assert_eq!(app.focused_display_name(), "monitor");
-    }
-
-    /// `d` deletes a rule on FILTERS/ALERTS — it must not become "go to DETAIL"
-    /// on the two tabs whose editor spends it.
-    #[test]
-    fn the_detail_mnemonic_yields_to_the_tab_that_uses_d() {
-        use super::super::config_modal::Tab;
-        let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('i'), false));
-        app.handle_key(key(KeyCode::Char('F'), false));
-        app.handle_key(key(KeyCode::Char('d'), false));
-        assert_eq!(app.config_tab(), Tab::Filters, "FILTERS keeps its `d`");
-        // Uppercase always navigates, from anywhere.
-        app.handle_key(key(KeyCode::Char('D'), false));
-        assert_eq!(app.config_tab(), Tab::Detail);
-    }
 
     /// SAVE writes the widget's config to the FILESYSTEM — the layout file is
     /// where a widget's source, rules and description live, so pressing it has
@@ -9577,12 +9170,11 @@ mod tests {
         let mut app = sample_app();
         app.layout_path = path.clone();
 
+        // Type a query into the SOURCE body — the editor's own text, which is
+        // what SAVE has to get to disk.
         app.handle_key(key(KeyCode::Char('i'), false));
-        app.handle_key(key(KeyCode::Char('D'), false));
-        app.handle_key(key(KeyCode::Char('j'), false));
-        app.handle_key(key(KeyCode::Char('j'), false));
-        app.handle_key(key(KeyCode::Enter, false));
-        for c in "what this pane is for".chars() {
+        app.handle_key(key(KeyCode::Char('e'), false));
+        for c in "SELECT what_this_pane_is_for".chars() {
             app.handle_key(key(KeyCode::Char(c), false));
         }
         app.handle_key(key(KeyCode::Enter, false));
@@ -9598,7 +9190,7 @@ mod tests {
 
         let on_disk = std::fs::read_to_string(&path).expect("SAVE wrote the layout");
         assert!(
-            on_disk.contains("what this pane is for"),
+            on_disk.contains("what_this_pane_is_for"),
             "the widget's config is in the file: {on_disk}"
         );
     }
@@ -9643,42 +9235,6 @@ mod tests {
         assert_eq!(app.config_scroll, 0, "the new body opens at its top");
     }
 
-    /// A shortcut handled BEFORE the text owners must not fire out of what is
-    /// being typed. `E` detaches the editor — and it also detached it in the
-    /// middle of renaming a pane "Exchange", eating the letter and moving the
-    /// form out from under the operator.
-    #[test]
-    fn a_shortcut_never_fires_out_of_a_text_buffer() {
-        use super::super::config_modal::Host;
-        let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode → editor open
-        assert_eq!(app.config_host, Host::Inline);
-
-        // Renaming: `E` is a letter.
-        app.run_command("rename widget");
-        app.handle_key(key(KeyCode::Char('E'), false));
-        assert_eq!(app.config_host, Host::Inline, "the editor did not detach");
-        app.handle_key(key(KeyCode::Enter, false));
-        assert!(
-            app.focused_display_name().ends_with('E'),
-            "the letter was typed into the name: {}",
-            app.focused_display_name()
-        );
-
-        // A DETAIL field: the same.
-        app.handle_key(key(KeyCode::Char('D'), false));
-        app.handle_key(key(KeyCode::Char('j'), false));
-        app.handle_key(key(KeyCode::Char('j'), false));
-        app.handle_key(key(KeyCode::Enter, false));
-        app.handle_key(key(KeyCode::Char('E'), false));
-        assert_eq!(app.config_host, Host::Inline, "still attached");
-        app.handle_key(key(KeyCode::Enter, false));
-        assert_eq!(app.focused_description(), "E");
-
-        // With nothing capturing, it still works.
-        app.handle_key(key(KeyCode::Char('E'), false));
-        assert_eq!(app.config_host, Host::Float);
-    }
 
     /// Two editors open at once each show their OWN tab. One shared tab meant
     /// the editor you were not looking at silently changed to whichever tab the
@@ -9817,52 +9373,6 @@ mod tests {
         assert_eq!(app.config_host, Host::Float, "the shortcut still works");
     }
 
-    /// A half-typed DETAIL field belongs to the widget it was opened on. The
-    /// mouse used to be able to move focus out from under it — `modal_open`,
-    /// which gates clicks, listed the input owners SEPARATELY from `handle_key`
-    /// and had never heard of the rename or DETAIL buffers — so a description
-    /// typed on one pane committed to whichever pane was clicked.
-    #[test]
-    fn a_half_typed_field_cannot_be_committed_to_another_widget() {
-        let tree = Tile::split(
-            SplitLayout::Cols,
-            vec![Tile::leaf("bots"), Tile::leaf("brokers")],
-        );
-        let mut app = App::new(workspace(tree));
-        let _ = frame(&mut app, 120, 24);
-
-        // Open a description on the FIRST pane and start typing.
-        app.handle_key(key(KeyCode::Char('i'), false));
-        app.handle_key(key(KeyCode::Char('D'), false));
-        app.handle_key(key(KeyCode::Char('j'), false));
-        app.handle_key(key(KeyCode::Char('j'), false));
-        app.handle_key(key(KeyCode::Enter, false));
-        for c in "belongs to bots".chars() {
-            app.handle_key(key(KeyCode::Char(c), false));
-        }
-        let first = app.tree.focused_leaf().map(Tile::id);
-
-        // Click the other pane, then finish the sentence.
-        let other = app
-            .leaf_hits
-            .iter()
-            .find(|h| Some(h.id) != first)
-            .map(|h| (h.inner.x, h.inner.y))
-            .expect("a second pane");
-        app.handle_mouse(other.0, other.1);
-        app.handle_key(key(KeyCode::Enter, false));
-
-        assert_eq!(
-            app.tree.focused_leaf().map(Tile::id),
-            first,
-            "the click did not steal focus mid-edit"
-        );
-        assert_eq!(
-            app.focused_description(),
-            "belongs to bots",
-            "and the text landed on the widget it was typed on"
-        );
-    }
 
     /// An editor on a background root tab keeps its tab. The bookkeeping used to
     /// ask what was just DRAWN, and a pane on another root tab is not drawn — so
@@ -10019,7 +9529,7 @@ mod tests {
     /// offset — showing state from a widget the operator had left.
     #[test]
     fn each_editor_keeps_its_own_scroll_and_fields() {
-        use super::super::config_modal::{Field, Tab};
+        use super::super::config_modal::Tab;
         let long: String = (0..80).map(|i| format!("SELECT {i};\n")).collect();
         let mut a = WidgetSpec::new("bots");
         a.config.insert("sql".into(), serde_json::json!(long));
@@ -10049,21 +9559,16 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('l')));
         app.handle_key(key(KeyCode::Char('i'), false));
         assert_eq!(app.config_scroll, 0, "B opens at ITS top, not A's offset");
-        app.handle_key(key(KeyCode::Char('D'), false));
-        app.handle_key(key(KeyCode::Char('j'), false));
-        assert_eq!(app.detail_focus, Field::Mode);
         let _ = frame(&mut app, 120, 24);
 
         // Back to A: its tab, its scroll, untouched by anything B did.
         app.handle_key(alt(KeyCode::Char('h')));
         assert_eq!(app.config_tab(), Tab::Source, "A's tab");
         assert_eq!(app.config_scroll, scrolled, "A's scroll");
-        assert_eq!(app.detail_focus, Field::default(), "A's own field cursor");
 
         // And B still has its own when we go back.
         app.handle_key(alt(KeyCode::Char('l')));
-        assert_eq!(app.config_tab(), Tab::Detail, "B's tab");
-        assert_eq!(app.detail_focus, Field::Mode, "B's field cursor");
+        assert_eq!(app.config_tab(), Tab::Source, "B's tab");
         assert_eq!(app.config_scroll, 0);
     }
 
@@ -10413,28 +9918,30 @@ mod tests {
         assert_eq!(app.config_tab(), Tab::Source);
 
         // Down walks the rail as it is drawn, all the way round.
-        for expect in Tab::ALL.iter().cycle().skip(2).take(Tab::ALL.len()) {
+        for expect in Tab::ALL.iter().cycle().skip(1).take(Tab::ALL.len()) {
             app.handle_key(key(KeyCode::Down, false));
             assert_eq!(app.config_tab(), *expect, "↓ steps down the rail");
         }
+        // A full cycle lands back on the first tab.
+        assert_eq!(app.config_tab(), Tab::ALL[0]);
         // Up walks back the same way, wrapping at the top.
-        app.handle_key(key(KeyCode::Up, false));
-        assert_eq!(app.config_tab(), Tab::Detail, "↑ wraps to the first tab");
-        app.handle_key(key(KeyCode::Up, false));
         let last = Tab::ALL[Tab::ALL.len() - 1];
-        assert_eq!(app.config_tab(), last, "and on to the last");
+        app.handle_key(key(KeyCode::Up, false));
+        assert_eq!(app.config_tab(), last, "↑ wraps to the last tab");
+        app.handle_key(key(KeyCode::Up, false));
+        assert_eq!(app.config_tab(), Tab::ALL[Tab::ALL.len() - 2], "and on up");
         // ←/→ are the same step, spelled horizontally.
         app.handle_key(key(KeyCode::Right, false));
-        assert_eq!(app.config_tab(), Tab::Detail);
-        app.handle_key(key(KeyCode::Left, false));
         assert_eq!(app.config_tab(), last);
+        app.handle_key(key(KeyCode::Left, false));
+        assert_eq!(app.config_tab(), Tab::ALL[Tab::ALL.len() - 2]);
 
         // `j`/`k` belong to the body — they must NOT move the rail.
         app.handle_key(key(KeyCode::Char('j'), false));
         app.handle_key(key(KeyCode::Char('k'), false));
         assert_eq!(
             app.config_tab(),
-            last,
+            Tab::ALL[Tab::ALL.len() - 2],
             "hjkl drives the content, not the menu"
         );
     }
@@ -10492,49 +9999,6 @@ mod tests {
         assert!(!frame(&mut app, 100, 30).contains("VISUAL"));
     }
 
-    /// Clicking SAVE while typing a DETAIL field used to LOCK THE CONSOLE.
-    ///
-    /// SAVE routes `Esc` to the widget, which leaves edit mode and closes the
-    /// editor. The half-typed buffer survived, so `input_owner` kept claiming
-    /// `Owner::DetailField` while `detail_key` refused to serve — every key
-    /// swallowed — and `modal_open()` swallowed every click too. Only Ctrl-C
-    /// escaped.
-    #[test]
-    fn saving_while_typing_a_detail_field_does_not_lock_the_console() {
-        use crossterm::event::KeyCode;
-        let mut app = sample_app();
-        let _ = frame(&mut app, 100, 30);
-        // Into the config editor, DETAIL tab, editing the Name.
-        app.handle_key(key(KeyCode::Char('i'), false));
-        app.handle_key(key(KeyCode::Char('D'), false));
-        app.handle_key(key(KeyCode::Enter, false));
-        app.handle_key(key(KeyCode::Char('x'), false));
-        assert!(app.detail_edit.is_some(), "a field is capturing");
-
-        // Close the editor out from under the buffer, the way SAVE does.
-        app.route_to_widget(Chord {
-            code: KeyCode::Esc,
-            ctrl: false,
-            alt: false,
-        });
-        app.sync_editor_focus();
-        app.drop_orphaned_detail_edit();
-        assert!(
-            !app.config_modal_open(),
-            "the editor closed, which is the whole setup"
-        );
-        assert!(
-            app.detail_edit.is_none(),
-            "a buffer that outlived its editor swallows every key and click"
-        );
-
-        // The console still responds: a quit binding reaches the app.
-        app.handle_key(key(KeyCode::Char(':'), false));
-        assert!(
-            app.input_owner_is_command_line(),
-            "keys reach the console again"
-        );
-    }
 
     /// A form field is a real text box: the caret moves, and an edit lands
     /// where the caret is.
@@ -11227,11 +10691,11 @@ mod tests {
             .map(|g| g.query().to_string());
 
         // A config change from OUTSIDE the widget forces the rebuild.
-        app.set_leaf_config(id, &serde_json::json!({"description": "changed"}));
+        app.set_leaf_config(id, &serde_json::json!({"sql": "SELECT 'changed'"}));
         let _ = frame(&mut app, 90, 26);
 
         // The instance was rebuilt for the new config...
-        assert_eq!(app.focused_description(), "changed");
+        assert_eq!(app.focused_sql(), "SELECT 'changed'");
         // ...and the interaction state came across rather than resetting.
         let after = app
             .store
@@ -14143,7 +13607,7 @@ mod tests {
                 Owner::Relations => Some("relations ·"),
                 Owner::Picker => Some("add widget ·"),
                 Owner::ActionMenu => Some("act on"),
-                Owner::Dropdown | Owner::DetailField => Some("SOURCE"),
+                Owner::Dropdown | Owner::TextField => Some("SOURCE"),
                 // Not overlays: a rename is drawn in place on the tab strip, and
                 // a widget capturing raw text draws inside its own pane.
                 Owner::Rename | Owner::WidgetRaw | Owner::None => None,
@@ -14189,10 +13653,10 @@ mod tests {
         let _ = frame(&mut app, 120, 30);
 
         // A DETAIL buffer with no editor open at all.
-        app.detail_edit = Some((super::super::config_modal::Field::Name, "Ada".into()));
+        app.query_edit = Some("Ada".into());
         assert_ne!(
             app.input_owner(),
-            Owner::DetailField,
+            Owner::TextField,
             "nothing is drawn for it, so it does not get the keys"
         );
         assert!(!app.modal_open(), "nor the clicks");
@@ -14200,14 +13664,14 @@ mod tests {
         // And with the editor open but on ANOTHER tab, which is one click away:
         // the click path reaches the config rail before the modal guard.
         app.handle_key(key(KeyCode::Char('i'), false));
-        app.set_config_tab(super::super::config_modal::Tab::Source);
-        app.detail_edit = Some((super::super::config_modal::Field::Name, "Ada".into()));
-        assert_ne!(app.input_owner(), Owner::DetailField, "its tab is not showing");
+        app.set_config_tab(super::super::config_modal::Tab::Filters);
+        app.query_edit = Some("Ada".into());
+        assert_ne!(app.input_owner(), Owner::TextField, "its tab is not showing");
 
         // On its own tab it owns input, as it should.
-        app.set_config_tab(super::super::config_modal::Tab::Detail);
-        app.detail_edit = Some((super::super::config_modal::Field::Name, "Ada".into()));
-        assert_eq!(app.input_owner(), Owner::DetailField);
+        app.set_config_tab(super::super::config_modal::Tab::Source);
+        app.query_edit = Some("Ada".into());
+        assert_eq!(app.input_owner(), Owner::TextField);
     }
 
     /// The paint order is DERIVED from the precedence order, so the two cannot
@@ -14240,7 +13704,7 @@ mod tests {
             column: None,
         });
         set_up_owner(&mut app, Owner::Dropdown);
-        app.detail_edit = Some((super::super::config_modal::Field::Name, String::new()));
+        app.query_edit = Some(String::new());
         // Last: opening a picker or a palette dismisses the key overlay.
         app.help = true;
         let layers = app.overlay_layers();
@@ -14306,13 +13770,13 @@ mod tests {
                 app.handle_key(key(KeyCode::Char('i'), false));
                 app.config_picker.open = true;
             }
-            Owner::DetailField => {
+            Owner::TextField => {
                 app.handle_key(key(KeyCode::Char('i'), false));
                 // On the DETAIL tab, which is where the field is drawn — the
                 // owner predicate now requires it, because a buffer whose tab is
                 // not showing is the orphan state that froze the console.
-                app.set_config_tab(super::super::config_modal::Tab::Detail);
-                app.detail_edit = Some((super::super::config_modal::Field::Name, String::new()));
+                app.set_config_tab(super::super::config_modal::Tab::Source);
+                app.query_edit = Some(String::new());
             }
             Owner::WidgetRaw | Owner::None => {}
         }

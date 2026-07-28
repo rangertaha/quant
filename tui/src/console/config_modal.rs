@@ -6,14 +6,13 @@
 //!
 //! ```text
 //! ┌ bots · config ──────────────────────────────────────────┐
-//! │DETAIL   │ orders_by_desk                        ▾  ⟳1s │
-//! │SOURCE   ├──────────────────────────────────────────────│
-//! │FILTERS  │ -- SAMPLE SQL SCRIPT                        ││
-//! │ALERTS   │ SELECT * FROM orders                        │█│
-//! │ACTIONS  │                                             ││
+//! │SOURCE   │ orders_by_desk                        ▾  ⟳1s │
+//! │FILTERS  ├──────────────────────────────────────────────│
+//! │ALERTS   │ -- SAMPLE SQL SCRIPT                        ││
+//! │ACTIONS  │ SELECT * FROM orders                        │█│
 //! │KEYMAP   │                                             ││
 //! │         │                                             ││
-//! │SAVE     │                                              │
+//! │SAVE     │ e write the query · ^E $EDITOR · M keys      │
 //! └─────────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -42,7 +41,6 @@
 //!
 //! | Tab | Shows |
 //! |---|---|
-//! | DETAIL | what this widget is called, and what it is for |
 //! | SOURCE | the named data source and the SQL that defines its rows |
 //! | FILTERS | the row query — `field op value`, one per line |
 //! | ALERTS | alert rules with severity, plus *Visual Actions* (highlights) |
@@ -61,9 +59,6 @@ use super::ui;
 /// Which tab of the config modal is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
-    /// What this widget is CALLED and what it is for — the operator's own
-    /// labelling, above the machinery.
-    Detail,
     #[default]
     Source,
     Filters,
@@ -82,8 +77,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
-        Tab::Detail,
+    pub const ALL: [Tab; 5] = [
         Tab::Source,
         Tab::Filters,
         Tab::Alerts,
@@ -99,7 +93,6 @@ impl Tab {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Tab::Detail => "DETAIL",
             Tab::Source => "SOURCE",
             Tab::Filters => "FILTERS",
             Tab::Alerts => "ALERTS",
@@ -111,7 +104,6 @@ impl Tab {
     /// The rail's mnemonic — the key that jumps straight here.
     pub fn key(self) -> char {
         match self {
-            Tab::Detail => 'D',
             Tab::Source => 'S',
             Tab::Filters => 'F',
             Tab::Alerts => 'A',
@@ -168,7 +160,7 @@ impl Tab {
 /// THE dropdown: shut, or open over a list of choices.
 ///
 /// One component, used by every list the editor drops down — the data source on
-/// SOURCE and the mode on DETAIL. A second dropdown written for the second list
+/// SOURCE. A second dropdown written for a second list
 /// is how the two end up scrolling differently.
 ///
 /// Held by the app rather than here because it survives a redraw and a tab
@@ -220,7 +212,6 @@ impl super::ui::Windowed for Picker {
 pub enum Pick {
     #[default]
     Source,
-    Mode,
 }
 
 /// The footer's height — the status line, one row. The buttons used to stack
@@ -272,28 +263,6 @@ impl Picker {
     pub fn rows(&self) -> usize {
         self.options.len().min(PICKER_ROWS)
     }
-}
-
-/// The modes a widget can be marked as belonging to, safest first.
-///
-/// Ordered deliberately: the list reads from the mode that risks nothing to the
-/// one that risks capital, so stepping DOWN it is always the direction that
-/// needs more thought. The frame's own danger ordering lives in
-/// [`super::render`], next to the border it tints.
-pub const MODES: [&str; 4] = ["TRAIN", "TEST", "PAPER", "LIVE"];
-
-/// The configured mode, if the operator set one. `None` means "whatever the
-/// system is actually doing" — the caller supplies that, because only it can
-/// see the broker state.
-///
-/// Takes the raw value for the same reason [`interval_of`] does.
-pub fn mode_of(raw: Option<&str>) -> Option<&str> {
-    raw.filter(|s| MODES.contains(s))
-}
-
-/// The `mode` value out of a config object.
-pub fn mode_in(config: &Value) -> Option<&str> {
-    mode_of(config.get("mode").and_then(Value::as_str))
 }
 
 /// How wide the rail's LABEL column is — the longest label, flush left against
@@ -484,12 +453,10 @@ pub struct View<'a> {
     pub config: &'a Value,
     /// The data-source dropdown's state.
     pub picker: &'a Picker,
-    /// The DETAIL tab's fields.
-    pub detail: &'a Detail<'a>,
     /// The query being typed into the SOURCE body, if it is being typed.
     ///
     /// `None` means "show what is stored". The buffer lives in the app beside
-    /// the DETAIL fields' — one place that owns text being entered, so a tab
+    /// the editor's other buffers — one place that owns text being entered, so a tab
     /// change cannot leave two of them live.
     pub query: Option<&'a str>,
     /// Every action this pane knows about, and whether it is switched on.
@@ -538,7 +505,6 @@ pub fn render(
         title,
         config,
         picker,
-        detail,
         ..
     } = v;
     let inner = ui::modal_frame(f, theme, rect, &format!("{title} · config"));
@@ -593,13 +559,7 @@ pub fn render(
     }
     // Every body scrolls the same way, and reports back the offset it actually
     // used so the caller's stored one cannot outlive the content it pointed at.
-    let mut mode_row = None;
     let body_top = match tab {
-        Tab::Detail => {
-            let (row, used) = render_detail(f, theme, config, detail, body, v.scroll);
-            mode_row = row;
-            used
-        }
         Tab::Source => render_editor(f, theme, config, body, v.scroll, v.query),
         Tab::Filters => render_scrolled(
             f,
@@ -649,6 +609,7 @@ pub fn render(
         f,
         theme,
         Rect::new(right.x, footer_y, right.width, FOOTER_H),
+        tab,
         v.prompt.as_ref(),
     ));
     // The dropped list goes LAST so it lies over the tab body — a list drawn
@@ -665,15 +626,9 @@ pub fn render(
     // The control that OPENS the list, per tab — so a click on the caret does
     // what the caret says it does.
     let dropdown = match tab {
-        Tab::Detail => mode_row,
         Tab::Source => Some(field),
         _ => None,
     };
-    if picker.open && tab == Tab::Detail && picker.what == Pick::Mode {
-        if let Some(row) = mode_row {
-            options = render_picker_list(f, theme, picker, row, footer_y);
-        }
-    }
     if picker.open && tab == Tab::Source && picker.what == Pick::Source {
         // Full body width, not the field's: a narrower list leaves the rule and
         // the query text showing beside it, which reads as corruption rather
@@ -875,7 +830,7 @@ fn render_header(
     // buttons would hide the one thing this row exists to display, and each of
     // them has a key that still works.
     // The interval belongs to the SOURCE tab for the same reason the dropdown
-    // does: it configures how often THAT source is re-read. On DETAIL or ALERTS
+    // does: it configures how often THAT source is re-read. On ALERTS
     // it was a live control for something the tab has nothing to say about —
     // `+`/`-` there stepped a value the operator could not see the effect of.
     let right_w = if tab == Tab::Source {
@@ -982,244 +937,6 @@ fn render_dropdown(f: &mut Frame, theme: &Theme, area: Rect, value: &str, open: 
     );
 }
 
-/// A field on the DETAIL tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Field {
-    /// What the widget is CALLED — the pane's border label and the name
-    /// `:tab`/`:rename` know it by. Held on the tile, not in the widget's
-    /// config, which is why the editor is handed it separately.
-    #[default]
-    Name,
-    /// Which world this widget belongs to — TRAIN / TEST / PAPER / LIVE. A
-    /// dropdown, not free text: the four are the only answers, and a typo in a
-    /// field that names the money path is not something to leave possible.
-    Mode,
-    /// What the widget is FOR, in the operator's own words.
-    Description,
-}
-
-impl Field {
-    pub const ALL: [Field; 3] = [Field::Name, Field::Mode, Field::Description];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Field::Name => "NAME",
-            Field::Mode => "MODE",
-            Field::Description => "DESCRIPTION",
-        }
-    }
-
-    /// Step the cursor between fields, clamped — a list of two that wrapped
-    /// would make `j` and `k` do the same thing.
-    pub fn step(self, delta: i32) -> Field {
-        let i = Field::ALL.iter().position(|f| *f == self).unwrap_or(0) as i32;
-        let last = Field::ALL.len() as i32 - 1;
-        Field::ALL[crate::clamped(i + delta, 0, last) as usize]
-    }
-}
-
-/// What the DETAIL tab draws: the current name, which field the cursor is on,
-/// and the text being typed if one is open.
-///
-/// The name comes in from outside because it lives on the TILE — the same value
-/// the pane's border shows and `:rename` writes. Reading it out of the widget's
-/// config instead would create a second name that could disagree with the one on
-/// screen.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Detail<'a> {
-    pub name: &'a str,
-    /// The mode to SHOW: what the operator set, or — when they have set nothing
-    /// — what the system is actually doing. Supplied from outside because only
-    /// the app can see the broker state, and a field that read "TEST" over live
-    /// data would be the most dangerous kind of wrong.
-    pub mode: &'a str,
-    pub focus: Field,
-    /// The field being typed into, and the text so far.
-    pub editing: Option<(Field, &'a str)>,
-    /// Whether the MODE list is dropped down.
-    pub mode_open: bool,
-}
-
-/// DETAIL: what this widget is called, and what it is for.
-///
-/// Two fields, drawn as fields — a lifted background the width of the box —
-/// because a terminal cannot draw an input's outline without spending rows on
-/// it. The one under the cursor is toned, and the one being typed into carries
-/// the same block cursor the `:` line uses, so an edit reads as an edit
-/// wherever it appears.
-fn render_detail(
-    f: &mut Frame,
-    theme: &Theme,
-    config: &Value,
-    d: &Detail,
-    area: Rect,
-    top: usize,
-) -> (Option<Rect>, usize) {
-    if area.height == 0 || area.width < 4 {
-        return (None, 0);
-    }
-    let described = config
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let value_of = |which: Field| -> String {
-        match d.editing {
-            Some((f, buf)) if f == which => format!("{buf}\u{2588}"),
-            _ => match which {
-                Field::Name => d.name.to_string(),
-                Field::Mode => d.mode.to_string(),
-                Field::Description => described.to_string(),
-            },
-        }
-    };
-    let style_of = |which: Field| {
-        if d.editing.map(|(f, _)| f) == Some(which) || d.focus == which {
-            theme.cursor()
-        } else {
-            theme.selected()
-        }
-    };
-
-    // The whole form as LINES, then scrolled — the same shape every other tab
-    // uses, and the reason this one had two bugs it did not need.
-    //
-    // It used to lay the three fields at FIXED offsets from `area.y` and give up
-    // on anything past the bottom, returning `0` for the offset it used. Two
-    // consequences, both reachable in an ordinary inline pane (`MIN_INLINE_H` is
-    // 10, and a third of an 80x24 terminal is 34x11):
-    //
-    // * DESCRIPTION was never drawn — no label, no box, no cursor — while
-    //   `Field::step` still walked focus onto it and `detail_key` still opened a
-    //   buffer on it. The operator typed a description they could not see and
-    //   committed it with Enter.
-    // * Reporting `0` made the app reset `config_scroll` every frame, so
-    //   PageUp/PageDown and `^u`/`^d` were inert on this tab — there was no way
-    //   to scroll to the field either.
-    //
-    // Composed and windowed, the form scrolls to whatever has focus and every
-    // field is reachable at any height.
-    let w = area.width as usize;
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    // Which line each field's VALUE landed on, so the window can follow focus
-    // and the MODE dropdown can anchor under the row it was drawn on.
-    let mut at: [usize; 3] = [0; 3];
-
-    let push_label = |lines: &mut Vec<Line<'static>>, which: Field| {
-        lines.push(Line::from(Span::styled(
-            format!(" {}", which.label()),
-            theme.muted(),
-        )));
-    };
-
-    // NAME — one line, because a name is one line.
-    push_label(&mut lines, Field::Name);
-    at[0] = lines.len();
-    {
-        let v = value_of(Field::Name);
-        // The TAIL when it is being typed: `truncate` keeps the head and drops
-        // the block cursor, so past the field's width every further keystroke
-        // and the cursor itself were invisible while `Enter` still committed the
-        // whole buffer.
-        let shown = if d.editing.map(|(f, _)| f) == Some(Field::Name) {
-            tail(&v, w.saturating_sub(2))
-        } else {
-            super::text::truncate(&v, w.saturating_sub(2))
-        };
-        lines.push(Line::from(Span::styled(
-            format!(" {shown:<pad$}", pad = w.saturating_sub(1)),
-            style_of(Field::Name),
-        )));
-    }
-    lines.push(Line::from(""));
-
-    // MODE — a dropdown, drawn like the source control at the top: the value,
-    // and a caret saying it opens. LIVE is toned as danger wherever it appears;
-    // the mode that spends real money should never look like the others.
-    push_label(&mut lines, Field::Mode);
-    at[1] = lines.len();
-    {
-        let v = value_of(Field::Mode);
-        let base = style_of(Field::Mode);
-        let style = if v.starts_with("LIVE") {
-            base.fg(theme.danger).add_modifier(Modifier::BOLD)
-        } else {
-            base
-        };
-        let room = w.saturating_sub(3);
-        let shown = super::text::truncate(&v, room);
-        let pad = room.saturating_sub(super::text::cols(&shown));
-        lines.push(Line::from(vec![
-            Span::styled(" ", style),
-            Span::styled(shown, style),
-            Span::styled(" ".repeat(pad), style),
-            Span::styled(
-                if d.mode_open { "▴ " } else { "▾ " },
-                theme.focus().bg(theme.border),
-            ),
-        ]));
-    }
-    lines.push(Line::from(""));
-
-    // DESCRIPTION — prose, wrapped, taking whatever is left.
-    push_label(&mut lines, Field::Description);
-    at[2] = lines.len();
-    {
-        let text = value_of(Field::Description);
-        let style = style_of(Field::Description);
-        // Indented one column, like the name field above it, so the two read as
-        // one form rather than a field and a paragraph that happen to be
-        // adjacent.
-        for l in wrap(&text, w.saturating_sub(3)) {
-            lines.push(Line::from(Span::styled(format!("  {l}"), style)));
-        }
-    }
-
-    // Follow the FIELD THAT HAS FOCUS — for DESCRIPTION, the line the cursor is
-    // on, which is the last one while typing. Without this the window clamped a
-    // stored offset and never moved, so past a few hundred characters the block
-    // cursor sat below the box and the visible text stopped changing.
-    let focus_line = match d.editing.map(|(f, _)| f).unwrap_or(d.focus) {
-        Field::Name => at[0],
-        Field::Mode => at[1],
-        Field::Description => {
-            if d.editing.map(|(f, _)| f) == Some(Field::Description) {
-                lines.len().saturating_sub(1)
-            } else {
-                at[2]
-            }
-        }
-    };
-    let used = render_scrolled(f, theme, area, lines, top, Some(focus_line));
-
-    // Where MODE's row LANDED, so an open dropdown anchors under it rather than
-    // under where it would have been unscrolled.
-    let mode_field = at[1]
-        .checked_sub(used)
-        .filter(|row| *row < area.height as usize)
-        .map(|row| Rect::new(area.x, area.y + row as u16, area.width, 1));
-    (mode_field, used)
-}
-
-/// The TAIL of `s`, in columns — what a field being typed into shows.
-///
-/// `truncate` keeps the head, which is right for a label and wrong for an edit:
-/// it drops the block cursor and everything the operator has just typed.
-fn tail(s: &str, width: usize) -> String {
-    if super::text::cols(s) <= width {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    let mut w = 0;
-    for ch in s.chars().rev() {
-        let cw = super::text::cols(ch.encode_utf8(&mut [0u8; 4]));
-        if w + cw > width.saturating_sub(1) {
-            break;
-        }
-        out.insert(0, ch);
-        w += cw;
-    }
-    format!("…{out}")
-}
 
 /// The SOURCE body: the SQL that defines the grid's rows, with a scrollbar when
 /// there is more of it than fits.
@@ -1267,7 +984,19 @@ fn render_editor(
 
     let mut lines: Vec<Line<'static>> = sql
         .lines()
+        // WRAPPED to the box. A query is prose-shaped — one long `SELECT` is
+        // ordinary — and a line running off the right edge is text the operator
+        // cannot read and, while typing, cannot see themselves write.
+        .flat_map(|line| {
+            let wrapped = wrap(line, area.width.saturating_sub(2) as usize);
+            if wrapped.is_empty() {
+                vec![String::new()]
+            } else {
+                wrapped
+            }
+        })
         .map(|line| {
+            let line = line.as_str();
             // A SQL comment is the file's own commentary; dimming it is the one
             // bit of highlighting worth the complexity here.
             let style = if line.trim_start().starts_with("--") {
@@ -1452,6 +1181,7 @@ fn render_footer(
     f: &mut Frame,
     theme: &Theme,
     area: Rect,
+    tab: Tab,
     prompt: Option<&super::grid::PromptView>,
 ) -> Vec<BtnHit> {
     // A rule being typed OWNS the footer: the hint it replaces is about how to
@@ -1482,18 +1212,31 @@ fn render_footer(
         // over text the operator is mid-edit in.
         return Vec::new();
     }
-    // Nothing. SAVE moved to the bottom of the RAIL — the end of the menu —
-    // because at the right of the footer it put the one control that COMMITS
-    // diagonally opposite the one that navigates. Everything clickable in this
-    // editor is now one column, read top to bottom.
+    // A STATUS LINE for the tab that is showing: what its body holds, and the
+    // two or three keys that act on it.
     //
-    // The per-tab hint strings that used to fill this row are gone too. They
-    // described keys — `f add a filter`, `Enter pick source` — one tab at a
-    // time, which meant the row said something different every time the rail
-    // moved and was wrong for whatever the operator was actually looking at.
-    // The keys are in KEYMAP, which is a tab away and stays still.
+    // Per-tab hints lived here once and were removed, on the grounds that the
+    // row said something different every time the rail moved. That was the
+    // wrong conclusion from a real problem: the hints were WRONG, listing keys
+    // that did not exist and omitting ones that did, which is a reason to fix
+    // them rather than to leave the row blank. Blank is what let the SOURCE body
+    // draw an empty rectangle with nothing anywhere saying a query goes in it —
+    // reported as a missing feature, because from the outside that is what it
+    // is.
     //
-    // So this row exists for the rule prompt alone.
+    // Every key named here is asserted to exist, by
+    // `the_status_line_names_only_keys_that_work`.
+    let hint = match tab {
+        Tab::Source => " e write the query · ^E $EDITOR · Enter pick a source",
+        Tab::Filters => " f add a filter · d delete · j k move",
+        Tab::Alerts => " a add an alert · h add a highlight · d delete · j k move",
+        Tab::Actions => " Space switch on/off · c add · d delete · j k move",
+        Tab::Keymap => " every key this editor answers to",
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(hint, theme.muted()))),
+        area,
+    );
     Vec::new()
 }
 
@@ -1753,35 +1496,6 @@ mod tests {
         assert_eq!(seen, all.to_vec());
     }
 
-    /// A dropped list is drawn only for the setting it is CHOOSING.
-    ///
-    /// Regression: the draw was gated on which tab was showing, and the tab can
-    /// change under an open picker — clicking the rail switches tabs without
-    /// closing it. A MODE list left open and then a click on SOURCE drew
-    /// `TRAIN/TEST/PAPER/LIVE` over the SQL body, beneath a caret drawn as shut,
-    /// and `Enter` there wrote the mode.
-    #[test]
-    fn a_dropped_list_is_not_drawn_over_another_tabs_control() {
-        let cfg = json!({"source": "books", "sql": "SELECT 1", "mode": "paper"});
-        let picker = Picker {
-            what: Pick::Mode,
-            options: vec!["TRAIN".into(), "TEST".into(), "PAPER".into(), "LIVE".into()],
-            open: true,
-            ..Default::default()
-        };
-
-        // On its own tab it IS drawn.
-        let detail = draw_open_on(Tab::Detail, &cfg, &picker);
-        assert!(detail.contains("TRAIN"), "the mode list is drawn: {detail}");
-
-        // On SOURCE it is not — the picker is choosing a mode, and this tab's
-        // control is the data source.
-        let source = draw_open_on(Tab::Source, &cfg, &picker);
-        assert!(
-            !source.contains("TRAIN"),
-            "a mode list must not float over the SQL body: {source}"
-        );
-    }
 
     /// A long rule list SCROLLS TO ITS SELECTION, so the marked row is on
     /// screen — and `d` therefore deletes a rule the operator can see selected.
@@ -1960,37 +1674,6 @@ mod tests {
         assert_eq!(Tab::from_key('z'), None);
     }
 
-    fn draw_open_on(tab: Tab, config: &Value, picker: &Picker) -> String {
-        let backend = ratatui::backend::TestBackend::new(70, 22);
-        let mut term = ratatui::Terminal::new(backend).unwrap();
-        let theme = Theme::dark();
-        let detail = Detail::default();
-        term.draw(|f| {
-            let v = View {
-                title: "bots",
-                config,
-                picker,
-                detail: &detail,
-                actions: &actions_of(config),
-                query: None,
-                scroll: 0,
-                selection: None,
-                follow_selection: false,
-                prompt: None,
-            };
-            render(f, &theme, tab, &v, f.area());
-        })
-        .unwrap();
-        let buf = term.backend().buffer().clone();
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    }
 
     fn draw_selected(
         tab: Tab,
@@ -2000,14 +1683,12 @@ mod tests {
         let backend = ratatui::backend::TestBackend::new(70, 12);
         let mut term = ratatui::Terminal::new(backend).unwrap();
         let theme = Theme::dark();
-        let detail = Detail::default();
         let picker = Picker::default();
         term.draw(|f| {
             let v = View {
                 title: "bots",
                 config,
                 picker: &picker,
-                detail: &detail,
                 actions: &actions_of(config),
                 query: None,
                 scroll: 0,
@@ -2055,7 +1736,6 @@ mod tests {
                 title: "position",
                 config,
                 picker,
-                detail: &Detail::default(),
                 actions: &actions_of(config),
                 query: None,
                 scroll: 0,
@@ -2087,7 +1767,6 @@ mod tests {
                 title: "position",
                 config,
                 picker: &Picker::default(),
-                detail: &Detail::default(),
                 actions: &actions_of(config),
                 query: None,
                 scroll: 0,
@@ -2121,7 +1800,6 @@ mod tests {
                 title: "position",
                 config,
                 picker: &Picker::default(),
-                detail: &Detail::default(),
                 actions: &actions_of(config),
                 query: None,
                 scroll,
@@ -2165,7 +1843,7 @@ mod tests {
                 f.contains("orders_by_desk"),
                 "{tab:?} names the source: {f}"
             );
-            // Scoped to the HEADER row: DETAIL's own MODE field is a dropdown
+            // Scoped to the HEADER row: another dropdown elsewhere is
             // too, and a frame-wide search cannot tell the two apart. Anchored
             // on the source NAME — SAVE moved to the footer and is no longer a
             // landmark for this row.
@@ -2187,36 +1865,6 @@ mod tests {
         assert!(!bare.contains("select data source"), "{bare}");
     }
 
-    /// SAVE sits at the right of the FOOTER — the last thing on the way out —
-    /// and never on the header row or in the rail.
-    #[test]
-    fn save_sits_at_the_right_of_the_footer() {
-        let f = draw(Tab::Source, &sample());
-        let lines: Vec<&str> = f.lines().collect();
-        let save_row = lines
-            .iter()
-            .position(|l| l.contains("SAVE"))
-            .expect("SAVE is drawn");
-        let header_row = lines
-            .iter()
-            .position(|l| l.contains('▾'))
-            .expect("the header row carries the dropdown's caret");
-        assert!(
-            save_row > header_row,
-            "SAVE is BELOW the header, not on it: {f}"
-        );
-        // Right-aligned: nothing sits to its right but the frame.
-        let row = lines[save_row];
-        let after = &row[row.find("SAVE").expect("found") + 4..];
-        assert!(
-            after.trim_matches(|c: char| c == ' ' || c == '│' || c == '┃').is_empty(),
-            "SAVE is at the right edge: {row:?}"
-        );
-        // The rail's rows are the tabs and nothing else.
-        for line in f.lines().filter(|l| l.contains("FILTERS")) {
-            assert!(!line.contains("SAVE"), "not in the rail: {line}");
-        }
-    }
 
     /// Giving SAVE its own row is what makes it survive a narrow modal. It used
     /// to share the header with the source field and was the first thing
@@ -2262,7 +1910,7 @@ mod tests {
     fn the_interval_appears_only_on_the_source_tab() {
         let cfg = json!({"source": "orders_by_desk", "refresh": "30s"});
         assert!(draw(Tab::Source, &cfg).contains("30s"), "on SOURCE");
-        for tab in [Tab::Detail, Tab::Filters, Tab::Alerts, Tab::Keymap] {
+        for tab in [Tab::Filters, Tab::Alerts, Tab::Actions, Tab::Keymap] {
             let f = draw(tab, &cfg);
             assert!(
                 !f.contains("⟳"),
@@ -2342,14 +1990,14 @@ mod tests {
             })).collect::<Vec<_>>(),
             "description": prose,
         });
-        for tab in [Tab::Source, Tab::Filters, Tab::Alerts, Tab::Detail] {
+        for tab in [Tab::Source, Tab::Filters, Tab::Alerts, Tab::Source] {
             let f = draw(tab, &cfg);
             assert!(f.contains('\u{2588}'), "{tab:?} draws a thumb: {f}");
         }
         // And a body that fits does NOT get one — a scrollbar over four lines
         // would be saying there is more when there is not.
         let small = json!({"source": "s", "sql": "SELECT 1;", "description": "short"});
-        for tab in [Tab::Source, Tab::Detail] {
+        for tab in [Tab::Source, Tab::Source] {
             assert!(!draw(tab, &small).contains('\u{2588}'), "{tab:?}");
         }
     }
@@ -2464,7 +2112,6 @@ mod tests {
                 title: "position",
                 config: &cfg,
                 picker: &Picker::default(),
-                detail: &Detail::default(),
                 actions: &actions_of(&cfg),
                 query: None,
                 scroll: 0,
@@ -2567,6 +2214,52 @@ mod tests {
             let (before, lit, after) = tab.splits_at_mnemonic();
             assert_eq!(format!("{before}{lit}{after}"), label);
             assert_eq!(lit.to_uppercase(), key.to_string(), "{label}");
+        }
+    }
+
+    /// The status line names ONLY keys that work.
+    ///
+    /// Per-tab hints lived in the footer once and were removed because the row
+    /// "said something different every time the rail moved". That was the wrong
+    /// conclusion from a real problem — the hints were WRONG, naming keys that
+    /// did not exist and omitting ones that did. Blank is what let the SOURCE
+    /// body draw an empty rectangle with nothing saying a query goes in it.
+    ///
+    /// So the row is back, and this is what keeps it true: every key it names is
+    /// one the editor answers to, and the KEYMAP tab lists it too.
+    #[test]
+    fn the_status_line_names_only_keys_that_work() {
+        let theme = Theme::dark();
+        let keymap: String = keymap_lines(&theme)
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|sp| sp.content.to_string()))
+            .collect::<Vec<_>>()
+            .join("");
+
+        for tab in Tab::ALL {
+            let f = draw(tab, &sample());
+            let row = f
+                .lines()
+                .rev()
+                .find(|l| l.contains('·') || l.contains("every key"))
+                .unwrap_or_else(|| panic!("{tab:?}: a status line is drawn:\n{f}"));
+
+            // Every key it names appears in KEYMAP too, so the two places that
+            // document this editor cannot disagree.
+            for key in ["e", "^E", "Enter", "f", "a", "h", "d", "c", "Space"] {
+                let named = row.contains(&format!(" {key} ")) || row.starts_with(&format!(" {key} "));
+                if named {
+                    assert!(
+                        keymap.contains(key),
+                        "{tab:?} offers `{key}` and KEYMAP does not list it: {row:?}"
+                    );
+                }
+            }
+            // And it never names the key that never existed.
+            assert!(
+                !row.contains(" s save"),
+                "{tab:?}: `s` is not a save — it falls through to the rail: {row:?}"
+            );
         }
     }
 
@@ -2731,7 +2424,6 @@ mod tests {
                 title: "position",
                 config,
                 picker,
-                detail: &Detail::default(),
                 actions: &actions_of(config),
                 query: None,
                 scroll: 0,
