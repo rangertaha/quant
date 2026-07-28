@@ -159,13 +159,34 @@ impl Theme {
         Style::default().fg(if focused { self.accent } else { self.border })
     }
 
+    /// **A filled block of `colour`, with the page ground punched out of it —
+    /// the strongest mark the theme has.**
+    ///
+    /// The console draws this in five places: the grid's cursor row, the clock
+    /// pill, the `:` line's block cursor, the which-key drawer's prefix chip,
+    /// and the mode block. Four of them wrote
+    /// `Style::default().bg(..).fg(self.bg).add_modifier(BOLD)` out by hand, so
+    /// retuning the cursor moved one of the five and left the other four where
+    /// they were.
+    ///
+    /// The colour is a parameter because the mode block is the one that is not
+    /// the accent — a non-normal mode is amber, deliberately, because the keys
+    /// no longer do what the operator's fingers expect. Everything else passes
+    /// [`Self::accent`]; [`Self::cursor`] is that call.
+    ///
+    /// A new full-bleed marker calls this rather than assembling the style, and
+    /// `nothing_hand_rolls_the_filled_block` fails the build if one does.
+    pub fn chip(&self, colour: Color) -> Style {
+        Style::default()
+            .bg(colour)
+            .fg(self.bg)
+            .add_modifier(Modifier::BOLD)
+    }
+
     /// The grid cursor row — a filled accent bar (reversed), the strongest
     /// selection signal.
     pub fn cursor(&self) -> Style {
-        Style::default()
-            .bg(self.accent)
-            .fg(self.bg)
-            .add_modifier(Modifier::BOLD)
+        self.chip(self.accent)
     }
 
     /// **THE cursor row, in a list that may or may not hold the keyboard.**
@@ -695,5 +716,56 @@ mod tests {
         // silently ignored — a typo'd key would otherwise look like it worked.
         write(dir.path(), "acent = \"#ff0000\"\n");
         assert_eq!(load(dir.path()).accent, Theme::dark().accent);
+    }
+
+    /// **Nothing outside this module assembles the filled block by hand.**
+    ///
+    /// A class test, because the mistake is invisible: writing
+    /// `Style::default().bg(x).fg(theme.bg).add_modifier(BOLD)` compiles, looks
+    /// right, and is a private copy of [`Theme::chip`] that stops tracking it.
+    /// There were four — the clock pill, the `:` line's block cursor, the
+    /// which-key prefix chip and the mode block — so retuning the cursor moved
+    /// one of five markers and left the other four behind.
+    ///
+    /// The signature of the mistake is punching the PAGE GROUND out as the
+    /// foreground: `.fg(theme.bg)` after a `.bg(..)`. That is only ever correct
+    /// inside `chip`, which is why this scans every drawing module except this
+    /// one.
+    #[test]
+    fn nothing_hand_rolls_the_filled_block() {
+        // Every module that draws. A new one is added here when it is written —
+        // and a module that draws without being listed is the gap this test
+        // cannot see, which is why the list is short and named rather than
+        // globbed.
+        let files: [(&str, &str); 6] = [
+            ("chrome.rs", include_str!("chrome.rs")),
+            ("config_modal.rs", include_str!("config_modal.rs")),
+            ("render.rs", include_str!("render.rs")),
+            ("tiling.rs", include_str!("tiling.rs")),
+            ("ui.rs", include_str!("ui.rs")),
+            ("table.rs", include_str!("table.rs")),
+        ];
+        let mut offenders: Vec<String> = Vec::new();
+        for (name, source) in files {
+            // PRODUCTION only: a test may legitimately build the style by hand
+            // to assert what `chip` returns.
+            let prod = source
+                .split_once("\n#[cfg(test)]\nmod tests {")
+                .map_or(source, |(before, _)| before);
+            // Flattened, so rustfmt's line breaks in the middle of a builder
+            // chain cannot hide the pattern from a line-at-a-time scan — which
+            // is exactly how all four copies were formatted.
+            let flat: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+            for (i, _) in flat.match_indices(".fg(theme.bg)") {
+                let lead = &flat[i.saturating_sub(48)..i];
+                if lead.contains(".bg(") {
+                    offenders.push(format!("{name}: …{lead}.fg(theme.bg)"));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "these build `Theme::chip` by hand instead of calling it: {offenders:#?}"
+        );
     }
 }

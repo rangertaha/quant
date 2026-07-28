@@ -192,15 +192,11 @@ fn mode_initial(mode: &str) -> String {
 /// operator's fingers expect — that IS a caution, so the palette's meaning rule
 /// is respected rather than bent.
 fn mode_style(theme: &Theme, mode: &str) -> Style {
-    let bg = if mode == "normal" {
+    theme.chip(if mode == "normal" {
         theme.accent
     } else {
         theme.warn
-    };
-    Style::default()
-        .bg(bg)
-        .fg(theme.bg)
-        .add_modifier(Modifier::BOLD)
+    })
 }
 
 /// Draw the status bar across `area` (one line).
@@ -391,10 +387,7 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
                 ),
                 Span::styled(
                     format!(" {} ", s.clock),
-                    Style::default()
-                        .bg(theme.accent)
-                        .fg(theme.bg)
-                        .add_modifier(Modifier::BOLD),
+                    theme.chip(theme.accent),
                 ),
             ])),
             rect,
@@ -431,10 +424,7 @@ pub fn render_cmdline(f: &mut Frame, area: Rect, theme: &Theme, input: &str) {
             Span::styled(format!(":{input}"), accent),
             Span::styled(
                 " ",
-                Style::default()
-                    .bg(theme.accent)
-                    .fg(theme.bg)
-                    .add_modifier(Modifier::BOLD),
+                theme.chip(theme.accent),
             ),
         ]))
         .style(Style::default().bg(theme.bg)),
@@ -788,10 +778,7 @@ pub fn render_drawer(
     if !prefix.is_empty() {
         footer.push(Span::styled(
             format!(" {prefix} "),
-            Style::default()
-                .bg(theme.accent)
-                .fg(theme.bg)
-                .add_modifier(Modifier::BOLD),
+            theme.chip(theme.accent),
         ));
         footer.push(Span::styled("  ", dim));
     }
