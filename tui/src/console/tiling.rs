@@ -2727,7 +2727,9 @@ impl App {
             && k.code == crossterm::event::KeyCode::Enter
         {
             let current = self.focused_source();
-            self.config_picker.options = self.source_options();
+            let options = self.source_options();
+            self.config_picker.details = self.source_details(&options);
+            self.config_picker.options = options;
             self.config_picker.what = super::config_modal::Pick::Source;
             self.config_picker.open_on(&current);
             self.dirty = true;
@@ -3034,6 +3036,9 @@ impl App {
                         .iter()
                         .map(|m| m.to_string())
                         .collect();
+                    // MODE's four words say what they mean; a detail column
+                    // beside them would be filler.
+                    self.config_picker.details = Vec::new();
                     self.config_picker.what = super::config_modal::Pick::Mode;
                     self.config_picker.open_on(&current);
                 }
@@ -3253,6 +3258,49 @@ impl App {
         }
         out.dedup();
         out
+    }
+
+    /// What each source in the dropdown IS, and what it is carrying.
+    ///
+    /// A list of bare names cannot answer the question the operator has while
+    /// looking at it — which of these has the data I want — so every row now
+    /// says its driver and, once the supervisor has it running, its state and
+    /// how many rows have arrived. A source that has never been started says
+    /// only what it is, which is the honest answer: nothing has been read yet.
+    ///
+    /// Read from the SNAPSHOT, the same place the `sources` widget reads, rather
+    /// than from a second count kept for this list.
+    fn source_details(&self, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .map(|name| {
+                let kind = self
+                    .sources
+                    .iter()
+                    .find(|s| &s.name == name)
+                    .map(|s| s.kind.clone())
+                    .unwrap_or_default();
+                match self.snapshot.source(name) {
+                    // Running and delivering: the row count is the thing worth
+                    // knowing, and the state only when it is not `running` —
+                    // a word repeated down every row carries nothing.
+                    Some(v) => {
+                        let rows = v.table.rows.len();
+                        let state = if v.state == "running" {
+                            String::new()
+                        } else {
+                            format!("{} · ", v.state)
+                        };
+                        if kind.is_empty() {
+                            format!("{state}{rows} rows")
+                        } else {
+                            format!("{kind} · {state}{rows} rows")
+                        }
+                    }
+                    None => kind,
+                }
+            })
+            .collect()
     }
 
     /// Point the focused widget at a source, and persist it.

@@ -49,6 +49,19 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 /// Pad to `width` columns, left- or right-aligned. Longer input is truncated,
 /// so a cell can never overrun the space the layout gave it.
+/// Centre `s` in `width` COLUMNS, cutting it if it does not fit.
+///
+/// The odd column goes to the RIGHT, so a label that cannot be centred exactly
+/// sits one column left of centre rather than one right — which keeps it lined
+/// up with left-aligned text above it, and every caller so far has such text
+/// above it.
+pub fn center(s: &str, width: usize) -> String {
+    let cut = truncate(s, width);
+    let slack = width.saturating_sub(cols(&cut));
+    let left = slack / 2;
+    format!("{}{}{}", " ".repeat(left), cut, " ".repeat(slack - left))
+}
+
 pub fn pad(s: &str, width: usize, right: bool) -> String {
     let cut = truncate(s, width);
     let pad = width.saturating_sub(cols(&cut));
@@ -61,6 +74,24 @@ pub fn pad(s: &str, width: usize, right: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Centring is in COLUMNS, and the odd column goes right.
+    #[test]
+    fn center_measures_in_columns_and_leans_left() {
+        assert_eq!(center("SAVE", 4), "SAVE");
+        assert_eq!(center("SAVE", 8), "  SAVE  ");
+        // Odd slack: one column left, two right — a label that cannot be
+        // centred exactly lines up with left-aligned text above it.
+        assert_eq!(center("SAVE", 7), " SAVE  ");
+        assert_eq!(center("", 3), "   ");
+        // Wide characters take two columns each, so this is already full.
+        assert_eq!(center("状態", 4), "状態");
+        assert_eq!(center("状態", 6), " 状態 ");
+        // And it never overruns: too long is cut, with the marker.
+        let cut = center("a very long label", 6);
+        assert_eq!(super::cols(&cut), 6, "{cut:?}");
+        assert!(cut.contains('…'), "{cut:?}");
+    }
     use super::*;
 
     #[test]

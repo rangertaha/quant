@@ -182,7 +182,21 @@ pub struct Picker {
     /// First visible row, so a long list scrolls under the highlight.
     pub top: usize,
     /// What can be chosen. Gathered by the app from what the server declares.
+    ///
+    /// The VALUE — what gets written when a row is picked.
     pub options: Vec<String>,
+    /// What each option IS, drawn right-aligned beside it: a source's driver and
+    /// what it is carrying, `sqlite · 1204 rows`.
+    ///
+    /// Parallel to `options` rather than folded into it, because the option is
+    /// the value that gets committed — a label with the detail baked in would be
+    /// written into the widget's config as its source name.
+    ///
+    /// A list of bare names cannot answer the question the operator actually has
+    /// while looking at it, which is "which of these has the data I want". Short
+    /// or absent for anything with nothing to say, so an empty column reads as
+    /// "nothing to report" rather than as a broken row.
+    pub details: Vec<String>,
     /// Which setting these choices are for, so the app knows where to write the
     /// one that is picked. The list alone cannot say: two settings can offer
     /// the same words.
@@ -675,8 +689,19 @@ fn render_picker_list(f: &mut Frame, theme: &Theme, picker: &Picker, field: Rect
         };
         // COLUMNS: an option is operator text (a source name, a record
         // label), so a wide one padded by characters overruns the list box.
-        let shown = super::text::truncate(name, text_w);
-        let pad = text_w.saturating_sub(super::text::cols(&shown));
+        // What this option IS, right-aligned — the driver and what it is
+        // carrying. It gives way to the name when the box is narrow: a truncated
+        // name is a row you cannot identify, and a missing detail is only a row
+        // you know less about.
+        let detail = picker.details.get(idx).map(String::as_str).unwrap_or("");
+        let detail_w = if detail.is_empty() || text_w < 24 {
+            0
+        } else {
+            (super::text::cols(detail) + 2).min(text_w / 2)
+        };
+        let name_w = text_w.saturating_sub(detail_w);
+        let shown = super::text::truncate(name, name_w);
+        let pad = name_w.saturating_sub(super::text::cols(&shown));
         let mut spans = vec![
             // A tick on the highlighted row: the list is a CHOICE, and the
             // highlight alone reads as a cursor rather than a selection.
@@ -684,6 +709,14 @@ fn render_picker_list(f: &mut Frame, theme: &Theme, picker: &Picker, field: Rect
             Span::styled(shown, base),
             Span::styled(" ".repeat(pad), base),
         ];
+        if detail_w > 0 {
+            spans.push(Span::styled(
+                super::text::pad(&super::text::truncate(detail, detail_w), detail_w, true),
+                // Muted even on the highlighted row: it is context for the
+                // choice, not part of what is being chosen.
+                if on { base } else { base.fg(theme.muted) },
+            ));
+        }
         if scroll {
             let thumb = (row * picker.options.len()) / rows;
             let here = thumb >= top && thumb < top + rows;
@@ -736,9 +769,11 @@ fn render_save(f: &mut Frame, theme: &Theme, inner: Rect, rail_w: u16) -> Vec<Bt
     let y = inner.y + inner.height - 1;
     let mut hits = Vec::new();
     for (label, which) in BUTTONS {
-        // Padded to the rail's width so it reads as the last entry of the menu
-        // rather than a loose word under it.
-        let text = super::text::pad(label.trim(), rail_w as usize, false);
+        // CENTRED in the rail's width. The tabs above it are left-aligned
+        // because they are a list to scan down; SAVE is a button, and a button
+        // is the width of its box — left-aligning it left a run of highlighted
+        // empty cells to its right that read as part of the label.
+        let text = super::text::center(label.trim(), rail_w as usize);
         let w = super::text::cols(&text) as u16;
         if inner.width < w {
             break;
@@ -2144,6 +2179,51 @@ mod tests {
         );
     }
 
+    /// The dropdown says what each option IS, not just its name.
+    ///
+    /// A list of bare source names cannot answer the question the operator has
+    /// while looking at it — which of these has the data I want.
+    #[test]
+    fn the_dropdown_shows_what_each_option_carries() {
+        let cfg = serde_json::json!({});
+        let picker = Picker {
+            open: true,
+            sel: 0,
+            top: 0,
+            options: vec!["prices".into(), "orders".into(), "cold".into()],
+            details: vec![
+                "sse · 1204 rows".into(),
+                "http · retrying · 0 rows".into(),
+                // Never started: it can only say what it is.
+                "sqlite".into(),
+            ],
+            what: Pick::Source,
+        };
+        let out = draw_open(&cfg, &picker);
+
+        for (name, detail) in [
+            ("prices", "1204 rows"),
+            ("orders", "retrying"),
+            ("cold", "sqlite"),
+        ] {
+            let row = out
+                .lines()
+                .find(|l| l.contains(name))
+                .unwrap_or_else(|| panic!("{name} is listed:\n{out}"));
+            assert!(
+                row.contains(detail),
+                "the row for {name} says what it carries: {row:?}"
+            );
+        }
+
+        // The detail is right-aligned, so the names stay a readable column.
+        let prices = out.lines().find(|l| l.contains("prices")).expect("a row");
+        assert!(
+            prices.find("prices") < prices.find("1204"),
+            "name first, detail after: {prices:?}"
+        );
+    }
+
     /// SAVE is the last entry of the RAIL — same column as the tabs, below them.
     ///
     /// It used to sit at the right of the footer, which put the one control that
@@ -2198,11 +2278,27 @@ mod tests {
         let lowest_tab = hits.tabs.iter().map(|(.., y, _)| *y).max().expect("a tab");
         assert!(y > lowest_tab, "under the tabs: SAVE at {y}, last tab at {lowest_tab}");
 
-        // And it is on screen where the hit box says it is.
+        // And it is on screen where the hit box says it is, CENTRED in the
+        // rail's width — the tabs are a list to scan down, SAVE is a button, and
+        // a run of highlighted empty cells beside a label reads as part of it.
         let row = &lines[y as usize];
         assert!(
             row.contains("SAVE"),
             "the hit box points at the drawn button: row {y} is {row:?}"
+        );
+        // By CHARACTER, not byte: a buffer dump is one char per cell and the
+        // frame is drawn with box-drawing characters, so byte indices land
+        // inside them.
+        let cell: String = row
+            .chars()
+            .skip(x0 as usize)
+            .take((x1 - x0 + 1) as usize)
+            .collect();
+        let lead = cell.chars().take_while(|c| *c == ' ').count();
+        let trail = cell.chars().rev().take_while(|c| *c == ' ').count();
+        assert!(
+            lead > 0 && trail >= lead && trail - lead <= 1,
+            "centred in its box, odd column to the right: {cell:?}"
         );
         // Not also left behind at the right of the footer.
         assert_eq!(
