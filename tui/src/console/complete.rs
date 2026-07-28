@@ -287,6 +287,23 @@ fn argument_pool(verb: &str, rest: &[&str], src: &Sources) -> Vec<(String, Kind)
 /// The scoring rewards, in order: matching at the very start, matching at a word
 /// boundary, and matching contiguously. A shorter candidate wins a tie, so
 /// `tab` ranks above `tabbed-something` for the query `tab`.
+/// Case-fold one character, 1:1.
+///
+/// `to_ascii_lowercase` was the whole fold, so a candidate that needs any other
+/// alphabet could never be offered although the doc says "case-insensitively" —
+/// `:new ü` matched nothing against an entity type named `Ürün`, and the popup
+/// did not appear at all.
+///
+/// The FIRST character of the full lowering, not the whole of it: a proper fold
+/// can change length (`İ` lowers to two characters), and `score` returns match
+/// positions into the haystack that the renderer highlights. A fold that shifted
+/// those indices would underline the wrong letters, which is a worse bug than
+/// the one being fixed. One-to-one is exact for Latin, Greek and Cyrillic, which
+/// is every alphabet a source name or an entity type here is written in.
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
 pub fn score(needle: &str, haystack: &str) -> Option<(i32, Vec<usize>)> {
     if needle.is_empty() {
         return Some((0, Vec::new()));
@@ -298,15 +315,19 @@ pub fn score(needle: &str, haystack: &str) -> Option<(i32, Vec<usize>)> {
     let mut last_match: Option<usize> = None;
 
     for nc in needle.chars() {
-        let nc = nc.to_ascii_lowercase();
+        let nc = fold(nc);
         let found = hay[hi..]
             .iter()
-            .position(|hc| hc.to_ascii_lowercase() == nc)
+            .position(|hc| fold(*hc) == nc)
             .map(|off| hi + off)?;
         if found == 0 {
             score += 15; // matched the first character
-        } else if !hay[found - 1].is_ascii_alphanumeric() {
-            score += 10; // matched at a word boundary (after `-`, `_`, space)
+        } else if !hay[found - 1].is_alphanumeric() {
+            // A word boundary — after `-`, `_`, a space. `is_alphanumeric`, not
+            // its ASCII cousin: `é` is a letter, and asking the ASCII question
+            // called every non-ASCII character a separator, so `Ürün` scored a
+            // boundary bonus in the middle of a word.
+            score += 10;
         }
         if last_match == Some(found.saturating_sub(1)) && found > 0 {
             score += 8; // contiguous with the previous match
@@ -324,6 +345,46 @@ pub fn score(needle: &str, haystack: &str) -> Option<(i32, Vec<usize>)> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Matching is case-insensitive in EVERY alphabet, not just ASCII.
+    ///
+    /// `to_ascii_lowercase` was the whole fold, so a candidate needing any other
+    /// alphabet could never be offered although the doc says "case-insensitively":
+    /// `ü` scored nothing against `Ürün`, `score` returned `None`, and the popup
+    /// did not appear at all.
+    #[test]
+    fn folding_is_not_ascii_only() {
+        for (needle, hay) in [
+            ("ü", "Ürün"),
+            ("Ü", "ürün"),
+            ("é", "Événement"),
+            ("ß", "ß"),
+            ("и", "Индекс"),
+            ("σ", "Σίγμα"),
+        ] {
+            assert!(
+                score(needle, hay).is_some(),
+                "{needle:?} should match {hay:?}"
+            );
+        }
+        // And the positions it reports are still indices into the haystack's
+        // CHARS, so the renderer underlines the letters that matched.
+        let (_, at) = score("rü", "Ürün").expect("a match");
+        let chars: Vec<char> = "Ürün".chars().collect();
+        assert_eq!(at.len(), 2);
+        assert_eq!(chars[at[0]], 'r');
+        assert_eq!(chars[at[1]], 'ü');
+
+        // A non-ASCII LETTER is not a word boundary. Asking the ASCII question
+        // scored a bonus in the middle of a word, which ranked it above a
+        // candidate that really did match at a boundary.
+        let mid = score("n", "Ürün").expect("a match").0;
+        let boundary = score("n", "Ür-n").expect("a match").0;
+        assert!(
+            boundary > mid,
+            "a real boundary outranks the middle of a word: {boundary} vs {mid}"
+        );
+    }
     use super::*;
 
     fn sources() -> Sources {
