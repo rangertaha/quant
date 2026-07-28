@@ -251,13 +251,26 @@ pub struct Rule {
     pub whole_row: bool,
 }
 
-fn parse_tone(s: &str) -> Tone {
+/// A tone name, or `None` if it is not one.
+///
+/// `Option`, not a `Tone::Text` fallback. It used to return the fallback and
+/// every caller had to REMEMBER to test for it: `parse_highlight_expr` did, and
+/// `parse_rule` — the reader for the same rules coming from a CONFIG FILE — did
+/// not. So `tone = "green"` parsed successfully, was never routed to `unparsed`,
+/// raised no notice, and highlighted the matching rows with `Tone::Text`, which
+/// STRIPS the tone the host had given them: the rule did the visible opposite of
+/// what it said. Then the next unrelated edit rewrote it to `tone = "text"` and
+/// the operator's word was gone from the file.
+///
+/// With an `Option` the mistake is not expressible — a caller must say what an
+/// unknown tone means, and both now say "not a rule".
+fn parse_tone(s: &str) -> Option<Tone> {
     match s.to_ascii_lowercase().as_str() {
-        "muted" => Tone::Muted,
-        "ok" | "good" => Tone::Ok,
-        "warn" | "caution" => Tone::Warn,
-        "danger" | "bad" | "error" => Tone::Danger,
-        _ => Tone::Text,
+        "muted" => Some(Tone::Muted),
+        "ok" | "good" => Some(Tone::Ok),
+        "warn" | "caution" => Some(Tone::Warn),
+        "danger" | "bad" | "error" => Some(Tone::Danger),
+        _ => None,
     }
 }
 
@@ -397,10 +410,7 @@ fn parse_highlight_expr(s: &str) -> Option<Rule> {
     if t.len() < 4 {
         return None;
     }
-    let tone = parse_tone(t[3]);
-    if tone == Tone::Text {
-        return None;
-    }
+    let tone = parse_tone(t[3])?;
     Some(Rule {
         col: t[0].to_string(),
         op: Op::parse(t[1])?,
@@ -688,6 +698,14 @@ pub struct Grid {
     /// Notices about this grid's own config (an unreadable rule, a widget that
     /// cannot run its rules), awaiting drain by the host.
     notices: Vec<FiredAlert>,
+    /// Notice messages already delivered to the host.
+    ///
+    /// `from_config` regenerates the notices from scratch, and the app rebuilds
+    /// the widget on EVERY config change — so one unreadable rule re-raised its
+    /// notice on every keystroke in the config editor, and each one is a
+    /// blocking notifier round trip. The same reason `fired` is carried across
+    /// a rebuild, applied to the same problem.
+    said: BTreeSet<String>,
     area_w: u16,
     area_h: u16,
     /// Config (persisted in the widget's config): hidden columns, filters,
@@ -789,6 +807,7 @@ impl Grid {
             tail_at_top: false,
             prompt: None,
             fired: BTreeSet::new(),
+            said: BTreeSet::new(),
             notices,
             area_w: 0,
             area_h: 0,
@@ -978,6 +997,15 @@ impl Grid {
         // A new query is a new list: the row that was under the cursor is not
         // the row that should be under it now.
         self.sel = None;
+        // And neither is the row the VISUAL anchor named. The interactive `/`
+        // prompt is guarded to Normal mode, but `:search` is reachable in Visual
+        // — a grid does not capture keys there, so `:` falls through to the
+        // command line. Leaving the anchor behind pointed the selection at rows
+        // the operator never highlighted: `resolve_cursor` clamps a stale anchor
+        // into the new list, so `y` handed the host three search results instead
+        // of the four rows that were marked.
+        self.anchor = None;
+        self.anchor_key = None;
     }
 
     /// The current search query, for reporting what a command did.
@@ -1631,6 +1659,11 @@ impl Grid {
         self.top = prev.top;
         self.prompt = prev.prompt.clone();
         self.fired = prev.fired.clone();
+        self.said = prev.said.clone();
+        // A notice the previous grid already delivered is not news. The list
+        // itself is rebuilt from the new config — it is which of them have been
+        // SAID that carries over.
+        self.notices.retain(|n| !self.said.contains(&n.message));
         self.area_w = prev.area_w;
         self.area_h = prev.area_h;
         // NOT carried, on purpose: `hidden`, `filters`, `highlights`, `alerts`,
@@ -1642,7 +1675,9 @@ impl Grid {
 
     /// Drain the config notices this grid has raised since the last call.
     pub fn take_notices(&mut self) -> Vec<FiredAlert> {
-        std::mem::take(&mut self.notices)
+        let out = std::mem::take(&mut self.notices);
+        self.said.extend(out.iter().map(|n| n.message.clone()));
+        out
     }
 
     /// How many alert rules this grid holds — for a host that does NOT evaluate
@@ -1652,7 +1687,13 @@ impl Grid {
     }
 
     /// Queue a notice from the host, drained with the grid's own.
+    ///
+    /// Said ONCE: a host that re-raises the same notice on every rebuild would
+    /// spend a notifier round trip per keystroke in the config editor.
     pub(crate) fn notice(&mut self, severity: &str, message: String) {
+        if self.said.contains(&message) {
+            return;
+        }
         self.notices.push(FiredAlert {
             severity: severity.to_string(),
             message,
@@ -2105,7 +2146,9 @@ fn parse_rule(v: &Value) -> Option<Rule> {
             other => other.to_string(),
         })
         .unwrap_or_default();
-    let tone = parse_tone(v.get("tone").and_then(Value::as_str).unwrap_or("warn"));
+    // An ABSENT tone defaults to `warn`; an unknown one is not a rule, and goes
+    // to `unparsed` where it is kept verbatim and reported.
+    let tone = parse_tone(v.get("tone").and_then(Value::as_str).unwrap_or("warn"))?;
     let whole_row = v
         .get("target")
         .and_then(Value::as_str)
@@ -2555,6 +2598,56 @@ mod tests {
             GridEvent::Submit(vec!["a".into(), "b".into(), "c".into()])
         );
         assert_eq!(g.mode_str(), "normal");
+    }
+
+    /// `:search` run during VISUAL mode drops the anchor with the cursor.
+    ///
+    /// Regression: `set_query` cleared `cursor`/`sel` — "a new query is a new
+    /// list" — and left `anchor`/`anchor_key` naming rows from the old one. The
+    /// interactive `/` prompt is guarded to Normal mode, but `:search` is not:
+    /// a grid does not capture keys in Visual, so `:` falls through to the
+    /// command line. `resolve_cursor` then CLAMPED the stale anchor into the new
+    /// list, so `y` handed the host a span of search results the operator had
+    /// never highlighted.
+    #[test]
+    fn a_search_during_visual_mode_does_not_repoint_the_selection() {
+        let c = cols(&["name", "state"]);
+        let r: Vec<GridRow> = (0..12)
+            .map(|i| GridRow {
+                key: format!("r{i}"),
+                cells: vec![
+                    GridCell::text(format!("n{i}")),
+                    GridCell::text(if i % 4 == 0 { "RUN" } else { "STOP" }),
+                ],
+            })
+            .collect();
+
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 20);
+        // Cursor to r6, then select down to r9.
+        for _ in 0..6 {
+            g.handle_key(chord('j'), &c, &r);
+        }
+        g.handle_key(chord('v'), &c, &r);
+        for _ in 0..3 {
+            g.handle_key(chord('j'), &c, &r);
+        }
+        assert_eq!(g.mode_str(), "visual");
+
+        // `:search RUN` — matching r0, r4, r8, none of them the marked rows.
+        g.set_query("RUN");
+        let ev = g.handle_key(chord('y'), &c, &r);
+        match ev {
+            // EMPTY. The rows the operator marked are not in this list, so
+            // there is nothing to yank — which is the honest answer. What must
+            // not happen is what did: a span of search results the operator
+            // never highlighted, handed to the host as their selection.
+            GridEvent::Submit(keys) => assert!(
+                keys.is_empty(),
+                "a stale anchor re-pointed the selection at {keys:?}"
+            ),
+            other => panic!("expected Submit, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3367,6 +3460,101 @@ mod tests {
         );
         let filters = cfg["filters"].as_array().expect("filters");
         assert_eq!(filters.len(), 1, "the unreadable filter survives too");
+    }
+
+    /// An UNKNOWN tone is not a rule — it is refused, kept verbatim, and said.
+    ///
+    /// Regression: `parse_tone` fell back to `Tone::Text` and each caller had to
+    /// remember to test for it. The `h` prompt did; the CONFIG reader for the
+    /// same rules did not. So `tone = "green"` parsed, was never routed to
+    /// `unparsed`, raised no notice, and toned its rows `Text` — which STRIPS the
+    /// tone the host gave them, so the rule did the visible opposite of what it
+    /// said. The next unrelated edit then rewrote it as `tone = "text"` and the
+    /// operator's word was gone from the file.
+    #[test]
+    fn an_unknown_tone_is_refused_rather_than_silently_becoming_none() {
+        let cfg: BTreeMap<String, Value> = [(
+            "highlights".to_string(),
+            serde_json::json!([
+                { "col": "state", "op": "eq", "value": "RUN", "tone": "green", "target": "row" },
+                { "col": "state", "op": "eq", "value": "STOP", "tone": "danger" },
+            ]),
+        )]
+        .into_iter()
+        .collect();
+        let mut g = Grid::from_config(&cfg);
+
+        // Said, once, naming the rule.
+        let notices = g.take_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].message.contains("green"), "{notices:?}");
+
+        // The readable one is active and the unreadable one is NOT — a rule
+        // that strips a host's tone is worse than one that does nothing.
+        let c = cols(&["name", "state"]);
+        let r = rows(&[("a", &["Ada", "RUN"]), ("b", &["Bo", "STOP"])]);
+        assert_eq!(
+            g.highlight_for(&c[1], &r[0], &c),
+            None,
+            "no tone from `green`"
+        );
+        assert_eq!(g.highlight_for(&c[1], &r[1], &c), Some(Tone::Danger));
+
+        // And it is kept VERBATIM: a rewrite must not delete or reword what the
+        // operator typed.
+        let cfg = g.config_json();
+        let hl = cfg["highlights"].as_array().expect("highlights");
+        assert_eq!(hl.len(), 2, "{hl:?}");
+        assert!(
+            hl.iter().any(|h| h["tone"] == "green"),
+            "the word survives: {hl:?}"
+        );
+
+        // The `h` prompt refuses the same word, so both readers agree.
+        assert!(parse_highlight_expr("state eq RUN green").is_none());
+        assert!(parse_highlight_expr("state eq RUN danger").is_some());
+    }
+
+    /// A notice is delivered ONCE, not once per rebuild.
+    ///
+    /// Regression: `from_config` regenerates the notices and the app rebuilds
+    /// the widget on every config change, while `adopt_interaction` deliberately
+    /// did not carry them. One unreadable rule therefore re-raised its notice on
+    /// every keystroke in the config editor — and each one is a blocking
+    /// notifier round trip on the event-loop thread.
+    #[test]
+    fn a_config_notice_is_delivered_once_across_a_rebuild() {
+        let cfg: BTreeMap<String, Value> = [(
+            "filters".to_string(),
+            serde_json::json!([{ "col": "state", "op": "nope", "value": "RUN" }]),
+        )]
+        .into_iter()
+        .collect();
+        let mut g = Grid::from_config(&cfg);
+        assert_eq!(g.take_notices().len(), 1, "said the first time");
+
+        // Five rebuilds, as five config edits would produce.
+        for i in 0..5 {
+            let mut next = Grid::from_config(&cfg);
+            next.adopt_interaction(&g);
+            g = next;
+            assert!(
+                g.take_notices().is_empty(),
+                "rebuild {i} re-raised a notice the operator has already read"
+            );
+        }
+
+        // A DIFFERENT problem is still news.
+        let mut worse = cfg.clone();
+        worse.insert(
+            "alerts".to_string(),
+            serde_json::json!([{ "col": "state", "op": "wat", "value": "STOP" }]),
+        );
+        let mut next = Grid::from_config(&worse);
+        next.adopt_interaction(&g);
+        let notices = next.take_notices();
+        assert_eq!(notices.len(), 1, "the new one is said: {notices:?}");
+        assert!(notices[0].message.contains("alerts"), "{notices:?}");
     }
 
     /// An alert written without a severity used to be dropped by the very line
