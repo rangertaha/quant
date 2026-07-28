@@ -48,6 +48,12 @@ Two binaries:
   embedded handle cannot be pointed at the database a running server already has
   open and the `surrealdb` crate would undo this crate's whole dependency
   argument. Sends the response back verbatim for the SOURCE tab to draw.
+  The console's OWN database is one switch — `[database] enabled` in
+  `settings.toml` — and is synthesised into the source list rather than written
+  out in `sources.toml`: its address is not a question the operator should have
+  to answer about the application's own store. An entry they write under the
+  same name wins. `sources.toml` remains the way to reach some OTHER SurrealDB,
+  and is the only one of the two that takes credentials.
 - **`activity.rs`** — a small per-source ring of timestamped lines. The
   supervisor's `State` is ONE value that overwrites (retry 3 replaces retry 2, a
   recovery erases the failure), so without this the transitions are kept

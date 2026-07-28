@@ -161,19 +161,6 @@ pub fn builtin() -> Vec<Source> {
             ..Source::default()
         },
         Source {
-            name: "SurrealDB".into(),
-            kind: "surrealdb".into(),
-            // Empty by design, like Engine's: a default that guessed a port
-            // would fail confusingly on a machine where nothing is listening.
-            // The namespace and database have no sensible default either — a
-            // wrong one reads as an empty database rather than as a misconfig.
-            dsn: String::new(),
-            query: String::new(),
-            token: String::new(),
-            refresh: DEFAULT_REFRESH.into(),
-            ..Source::default()
-        },
-        Source {
             name: "Engine".into(),
             kind: "http".into(),
             // The engine's own address, for a console pointed at a running
@@ -186,6 +173,60 @@ pub fn builtin() -> Vec<Source> {
             ..Source::default()
         },
     ]
+}
+
+/// What the console's own database is called in the dropdown.
+///
+/// A constant because three places have to agree on it: the source this module
+/// synthesises, the settings template that tells the operator what turning the
+/// switch on will give them, and the guard that lets a `sources.toml` entry of
+/// the same name win.
+pub const INTERNAL_DB: &str = "SurrealDB";
+
+/// The console's own database as a data source — or `None` when it is switched
+/// off.
+///
+/// **Synthesised from `settings.toml`, not read from `sources.toml`.** It is
+/// the application's own store, so making an operator write a URL, a namespace
+/// and a database name to reach it is asking a question the application already
+/// knows the answer to. The setting is one switch; see
+/// [`settings::Database`](super::settings::Database).
+///
+/// An operator who defines a source of this name themselves WINS — see
+/// [`with_internal`]. Their file is a setting, not a suggestion, and silently
+/// shadowing an entry they wrote would make it one.
+pub fn internal(db: &super::settings::Database) -> Option<Source> {
+    db.enabled.then(|| Source {
+        name: INTERNAL_DB.into(),
+        kind: "surrealdb".into(),
+        dsn: db.url.clone(),
+        namespace: db.namespace.clone(),
+        database: db.database.clone(),
+        query: String::new(),
+        // No credentials: the internal database is local, and a deployment that
+        // needs authentication is by definition not this case and belongs in
+        // `sources.toml`. See `settings::Database`.
+        token: String::new(),
+        refresh: DEFAULT_REFRESH.into(),
+        ..Source::default()
+    })
+}
+
+/// `configured` plus the internal database, when it is switched on and the
+/// operator has not defined a source of that name themselves.
+pub fn with_internal(
+    mut configured: Vec<Source>,
+    db: &super::settings::Database,
+) -> Vec<Source> {
+    let Some(internal) = internal(db) else {
+        return configured;
+    };
+    if configured.iter().any(|s| s.name == internal.name) {
+        // Theirs. A file that names a source means that source.
+        return configured;
+    }
+    configured.push(internal);
+    configured
 }
 
 /// The sources file's path under a config directory.
@@ -204,6 +245,9 @@ pub fn default_file() -> String {
     let mut s = String::from(
         "# Data sources a grid widget can read from. Each is a NAME and how to reach it;
 # what it returns is the query written on the widget's SOURCE tab.
+#
+# The console\'s OWN database is not listed here — it is one switch in
+# settings.toml ([database] enabled). This file is for everything else.
 #
 # kind:    sqlite | http | surrealdb | sse
 # dsn:     a file path for sqlite, a URL for http/sse/surrealdb
@@ -306,9 +350,9 @@ mod tests {
         // list is feature-dependent — asserting it unconditionally is what made
         // this test FAIL on `--no-default-features` instead of guarding it.
         #[cfg(feature = "sqlite")]
-        assert_eq!(names, ["SQLite", "SurrealDB", "Engine"]);
+        assert_eq!(names, ["SQLite", "Engine"]);
         #[cfg(not(feature = "sqlite"))]
-        assert_eq!(names, ["SurrealDB", "Engine"], "no driver, no offer");
+        assert_eq!(names, ["Engine"], "no driver, no offer");
         // Whatever is offered, the engine is always there and every entry is
         // runnable — the property that matters in either build.
         assert!(names.contains(&"Engine"));
@@ -515,5 +559,79 @@ mod tests {
 
         write(dir.path(), "[[sources]]\nname = = broken");
         assert_eq!(load(dir.path()), builtin(), "a bad file is not fatal");
+    }
+
+    /// **The switch is the whole configuration.** Off, the console's own
+    /// database is not offered at all; on, it arrives fully addressed — the
+    /// operator never writes a URL, a namespace or a database name for a store
+    /// the application already owns.
+    #[test]
+    fn the_internal_database_is_one_switch_and_needs_nothing_else() {
+        use crate::console::settings::Database;
+
+        let off = Database::default();
+        assert!(!off.enabled, "off by default: an unrunnable entry is worse than none");
+        assert!(internal(&off).is_none(), "not offered while switched off");
+
+        let on = Database {
+            enabled: true,
+            ..Database::default()
+        };
+        let src = internal(&on).expect("offered once switched on");
+        assert_eq!(src.name, INTERNAL_DB);
+        assert_eq!(src.kind, "surrealdb");
+        // Fully addressed, from the defaults — nothing left for the operator.
+        assert!(!src.dsn.is_empty(), "it knows its own address");
+        assert!(!src.namespace.is_empty(), "and its namespace");
+        assert!(!src.database.is_empty(), "and its database");
+        assert!(
+            src.is_runnable(),
+            "so selecting it cannot produce an unrunnable service"
+        );
+        // No credential is ever synthesised into a source — see
+        // `settings::Database`, which deliberately has no password field.
+        assert!(src.token.is_empty() && src.pass.is_empty());
+    }
+
+    /// A `sources.toml` entry of the same name WINS. An operator's file is a
+    /// setting, not a suggestion, and silently shadowing what they wrote would
+    /// make it one.
+    #[test]
+    fn an_operators_own_entry_of_the_same_name_is_not_shadowed() {
+        use crate::console::settings::Database;
+        let on = Database {
+            enabled: true,
+            ..Database::default()
+        };
+        let theirs = Source {
+            name: INTERNAL_DB.into(),
+            kind: "surrealdb".into(),
+            dsn: "http://elsewhere:9999".into(),
+            ..Source::default()
+        };
+        let got = with_internal(vec![theirs], &on);
+        assert_eq!(got.len(), 1, "not two entries with one name: {got:?}");
+        assert_eq!(got[0].dsn, "http://elsewhere:9999", "theirs, not ours");
+    }
+
+    /// Switched on beside other sources, it JOINS them rather than replacing
+    /// them — it is an addition to the file, not an override of it.
+    #[test]
+    fn switching_it_on_adds_to_the_configured_sources_rather_than_replacing_them() {
+        use crate::console::settings::Database;
+        let on = Database {
+            enabled: true,
+            ..Database::default()
+        };
+        let configured = vec![Source {
+            name: "Engine".into(),
+            kind: "http".into(),
+            ..Source::default()
+        }];
+        let got = with_internal(configured.clone(), &on);
+        let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Engine", INTERNAL_DB]);
+        // And switched off it changes nothing at all.
+        assert_eq!(with_internal(configured.clone(), &Database::default()), configured);
     }
 }

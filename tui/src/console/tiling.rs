@@ -7453,7 +7453,12 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         app.theme = super::theme::load(&dir);
         // The data sources a grid can read from — built-ins unless configured.
         let (sources, source_problems) = super::sources::load_reporting(&dir);
-        app.sources = sources;
+        // Plus the console's OWN database, when the operator has switched it on
+        // — synthesised from `settings.toml` rather than written out in
+        // `sources.toml`, because it is the application's own store and its
+        // address is not a question the operator should have to answer. An
+        // entry they wrote under the same name wins.
+        app.sources = super::sources::with_internal(sources, &s.database);
         // On the HEALTH BOARD, not only in the status line. The status line is a
         // single slot overwritten several times before the first draw — by the
         // seeded-config message, by the layout note, by the read-only warning —

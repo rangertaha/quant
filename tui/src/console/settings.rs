@@ -55,6 +55,53 @@ pub struct Settings {
     /// wondering why — a setting that silently no-ops is the failure this note
     /// exists to avoid.
     pub keys_height_pct: u16,
+    /// The console's own database — see [`Database`].
+    pub database: Database,
+}
+
+/// **The internal database**: one switch, and defaults for everything else.
+///
+/// SurrealDB is the console's own store, not an arbitrary server an operator
+/// chose to point at. Making them fill in a URL, a namespace and a database
+/// name to reach something the application already owns is asking a question
+/// whose answer the application knows — so the only key that normally matters
+/// is `enabled`.
+///
+/// The other three exist for the setup that differs (a non-default port, a
+/// shared instance) and are documented as such. They are NOT the way to reach
+/// an arbitrary SurrealDB: that is a `[[sources]]` entry of kind `surrealdb` in
+/// `sources.toml`, which takes credentials as well. This is the internal one.
+///
+/// **No credentials here, on purpose.** The internal database is local; a
+/// deployment that needs authentication is by definition not the internal-
+/// database case and belongs in `sources.toml`, where `pass` NAMES an
+/// environment variable. A password field in a preferences file is an
+/// invitation to write a secret into a file at whatever mode the umask gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Database {
+    /// Whether the console offers its own database as a data source.
+    ///
+    /// Off by default. A source that is offered but not running answers every
+    /// query with a connection error, and a dropdown entry that always fails is
+    /// worse than one that is not there — an operator turns this on when they
+    /// have the database, which they know and the console does not.
+    pub enabled: bool,
+    /// Where it listens. SurrealDB's own default.
+    pub url: String,
+    pub namespace: String,
+    pub database: String,
+}
+
+impl Default for Database {
+    fn default() -> Self {
+        Database {
+            enabled: false,
+            url: "http://127.0.0.1:8000".into(),
+            namespace: "quant".into(),
+            database: "console".into(),
+        }
+    }
 }
 
 /// Which modifier the window layer uses.
@@ -87,6 +134,7 @@ impl Default for Settings {
             mod_key: ModKey::Alt,
             slide_ms: super::ui::SLIDE_MS,
             keys_height_pct: 75,
+            database: Database::default(),
         }
     }
 }
@@ -128,9 +176,36 @@ mod_key = \"{}\"
 # 0 disables the animation — for a test, a screen reader, a slow terminal, or
 # simply not wanting motion.
 slide_ms = {}
+
+# THE CONSOLE\'S OWN DATABASE.
+#
+# One switch. `enabled = true` puts \"{}\" in the data-source dropdown, so a
+# grid can be pointed at it and queried from the SOURCE tab — write SurrealQL,
+# read the response underneath it.
+#
+# Off by default: a source that is offered but not running answers every query
+# with a connection error, and a dropdown entry that always fails is worse than
+# one that is not there. Turn it on when you have the database.
+[database]
+enabled = {}
+
+# The rest is only for a setup that differs — a non-default port, a shared
+# instance. Absent, these are the defaults shown.
+# url = \"{}\"
+# namespace = \"{}\"
+# database = \"{}\"
+#
+# This is the INTERNAL database. To reach some other SurrealDB, add a
+# [[sources]] entry of kind \"surrealdb\" to sources.toml — that form takes
+# credentials too, which deliberately have no home in this file.
 ",
         d.mod_key.token(),
-        d.slide_ms
+        d.slide_ms,
+        super::sources::INTERNAL_DB,
+        d.database.enabled,
+        d.database.url,
+        d.database.namespace,
+        d.database.database
     )
 }
 
