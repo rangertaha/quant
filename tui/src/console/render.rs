@@ -478,7 +478,7 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
                 if let Some(p) = cx.perf.as_deref_mut() {
                     p.widget(&widget.kind, started.elapsed());
                 }
-                render_rows(f, inner, &rows, &theme, top);
+                render_rows(f, inner, &rows, &theme, top, on_focus);
             }
         }
         None => f.render_widget(
@@ -492,14 +492,29 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
 }
 
 /// Map a semantic cell tone to a concrete style.
-fn tone_style(theme: &Theme, tone: Tone) -> Style {
+///
+/// `live` is whether this pane holds the keyboard, and it changes exactly one
+/// tone: [`Tone::Focus`], the cursor row. A widget emits tones and never a
+/// style, so this is the ONE place that knows what "the row you are on" looks
+/// like — and therefore the only place that can know it looks different in a
+/// pane you are not driving.
+///
+/// It did not, for a long time. Every pane painted its cursor at full accent,
+/// so a four-pane layout showed four cursor bars with nothing saying which one
+/// the arrows reached; the frame said it, quietly, in a border tint. See
+/// [`Theme::cursor_on`].
+///
+/// The other tones are MEANING — ok, warn, danger — and meaning does not dim
+/// because you are looking elsewhere. A breach is a breach in an unfocused
+/// pane.
+fn tone_style(theme: &Theme, tone: Tone, live: bool) -> Style {
     match tone {
         Tone::Text => Style::default(),
         Tone::Muted => theme.muted(),
         Tone::Ok => theme.status(Severity::Ok),
         Tone::Warn => theme.status(Severity::Warn),
         Tone::Danger => theme.status(Severity::Error),
-        Tone::Focus => theme.cursor(),
+        Tone::Focus => theme.cursor_on(live),
         Tone::Selected => theme.selected(),
     }
 }
@@ -525,7 +540,7 @@ fn bar_tone(cells: &[Cell]) -> Option<Tone> {
 /// row renderer, so every widget that has no grid of its own inherits scrolling
 /// by construction. Before this it clipped with `.take(area.height)` — a list of
 /// forty showed twelve and said nothing, which reads as a list of twelve.
-fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usize) {
+fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usize, live: bool) {
     if rows.is_empty() {
         f.render_widget(Paragraph::new(Line::styled("no data", theme.muted())), area);
         return;
@@ -566,7 +581,7 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usiz
     for row in rows.iter() {
         // A uniformly-toned row (cursor/selected) paints as one continuous bar.
         let bar = bar_tone(&row.cells);
-        let gutter = bar.map(|t| tone_style(theme, t)).unwrap_or_default();
+        let gutter = bar.map(|t| tone_style(theme, t, live)).unwrap_or_default();
         let mut spans = Vec::new();
         let mut used = 0usize;
         for (c, cell) in row.cells.iter().enumerate() {
@@ -580,13 +595,13 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usiz
             // column to the right of a CJK one shifted.
             let text = super::text::pad(&cell.text, w, cell.align == Align::Right);
             used += super::text::cols(&text);
-            spans.push(Span::styled(text, tone_style(theme, cell.tone)));
+            spans.push(Span::styled(text, tone_style(theme, cell.tone, live)));
         }
         // Extend the bar to the full width so it reads as one row.
         if let Some(t) = bar {
             let pad = (text_w as usize).saturating_sub(used);
             if pad > 0 {
-                spans.push(Span::styled(" ".repeat(pad), tone_style(theme, t)));
+                spans.push(Span::styled(" ".repeat(pad), tone_style(theme, t, live)));
             }
         }
         lines.push(Line::from(spans));
@@ -743,8 +758,13 @@ fn render_stacked(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
             .clone()
             .unwrap_or_else(|| tab_label(child, i));
         let style = match (editing.is_some(), active) {
+            // A rename in progress is a live text cursor wherever it is — the
+            // operator is typing into it, so this strip HAS the keyboard.
             (true, _) => cx.theme.cursor(),
-            (false, true) => cx.theme.focus(),
+            (false, true) if on_focus => cx.theme.focus(),
+            // The open title of a stack the operator is not driving. It still
+            // has to read as the open one; it must not read as the live one.
+            (false, true) => cx.theme.title(),
             (false, false) => cx.theme.muted(),
         };
         // Padded the full width so each title reads as a BAR rather than as a
@@ -784,8 +804,10 @@ fn render_tabbed(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
                 editing.clone().unwrap_or_else(|| tab_label(child, i))
             ),
             match (editing.is_some(), active) {
+                // See `render_stacked`: a rename is live wherever it is.
                 (true, _) => cx.theme.cursor(),
-                (false, true) => cx.theme.focus(),
+                (false, true) if on_focus => cx.theme.focus(),
+                (false, true) => cx.theme.title(),
                 (false, false) => cx.theme.muted(),
             },
         ));
@@ -896,7 +918,7 @@ mod tests {
         ];
         let theme = Theme::dark();
         let mut term = Terminal::new(TestBackend::new(20, 2)).unwrap();
-        term.draw(|f| render_rows(f, f.area(), &rows, &theme, 0))
+        term.draw(|f| render_rows(f, f.area(), &rows, &theme, 0, true))
             .unwrap();
         let buf = term.backend().buffer().clone();
         let column_of = |y: u16, want: &str| {
@@ -1096,7 +1118,7 @@ mod tests {
 
         let draw = |top: usize| {
             let mut term = Terminal::new(TestBackend::new(40, 6)).unwrap();
-            term.draw(|f| render_rows(f, f.area(), &rows, &theme, top))
+            term.draw(|f| render_rows(f, f.area(), &rows, &theme, top, true))
                 .unwrap();
             let buf = term.backend().buffer().clone();
             let mut out = String::new();

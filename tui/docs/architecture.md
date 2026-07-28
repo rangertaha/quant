@@ -65,7 +65,12 @@ Two binaries:
 
 **Widgets declare, the renderer draws.** A widget returns `Vec<Row>` of semantic
 cells with *tones* (`Focus`, `Danger`, `Muted`), never styles. One theme decides
-what a tone looks like. This is why a theme change needs no widget edits.
+what a tone looks like. This is why a theme change needs no widget edits — and
+why `Tone::Focus` can mean "the cursor row, in a pane that has the keyboard"
+without a single widget knowing whether its pane does. `render::tone_style`
+takes that flag and is the only place that resolves it (`Theme::cursor_on`).
+Meaning tones — ok, warn, danger — deliberately do NOT dim: a breach is a breach
+in a pane you are not looking at.
 
 **The cursor is a row, not a position.** The grid stores the row's key and
 resolves it to an index against the rows in hand — in `render`, in every key

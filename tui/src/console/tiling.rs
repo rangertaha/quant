@@ -15381,5 +15381,80 @@ mod tests {
             "picker: {items:?}"
         );
     }
-}
 
+    /// **Only the pane holding the keyboard draws a live cursor.**
+    ///
+    /// The last and biggest instance of the selection class: a widget emits
+    /// `Tone::Focus` for its cursor row and the renderer decided what that
+    /// looked like WITHOUT knowing whether the pane was being driven. So a
+    /// two-pane layout showed two full-accent cursor bars and nothing said
+    /// which one the arrows reached — the frame said it, quietly, in a border
+    /// tint a themed terminal can make nearly invisible.
+    ///
+    /// Asserted through the CALL SITE — a real app with real rows, rendered —
+    /// because the defect was never in `tone_style`; it was in what reached it.
+    #[test]
+    fn only_the_focused_panes_cursor_is_drawn_live() {
+        let tree = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("bots"), Tile::leaf("bots")],
+        );
+        let mut app = App::new(workspace(tree));
+        app.snapshot.insert(
+            "/bots",
+            serde_json::json!({"bots":[{"name":"band1","instrument":"BTC-USD","state":"RUNNING","position":"0.02"}]}),
+        );
+        let live = app.theme.cursor_on(true);
+        let quiet = app.theme.cursor_on(false);
+        assert_ne!(live, quiet, "the two states must be TELLABLE APART");
+
+        // The row each pane's cursor is on, by the background it was drawn in.
+        // Counted per COLUMN HALF, so the two panes are told apart.
+        let halves = |app: &mut App| -> [(usize, usize); 2] {
+            app.sync_store();
+            app.update_selection();
+            let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+            term.draw(|f| app.render(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let mut out = [(0usize, 0usize); 2];
+            // The status bar is the LAST row and carries a chip of its own —
+            // excluded, or every pane looks lit.
+            for y in 0..buf.area.height - 1 {
+                for x in 0..buf.area.width {
+                    let side = usize::from(x >= buf.area.width / 2);
+                    let bg = buf[(x, y)].style().bg;
+                    if bg == live.bg {
+                        out[side].0 += 1;
+                    } else if bg == quiet.bg {
+                        out[side].1 += 1;
+                    }
+                }
+            }
+            out
+        };
+
+        let [left, right] = halves(&mut app);
+        assert!(
+            left.0 > 0,
+            "the FOCUSED pane draws a live cursor — without this the test \
+             passes on a screen with no cursor at all: {left:?}"
+        );
+        assert_eq!(
+            right.0, 0,
+            "and the unfocused pane draws NONE — it had {} live cells, so both \
+             panes are claiming the keyboard",
+            right.0
+        );
+        assert!(
+            right.1 > 0,
+            "but it still MARKS its row, quietly — a cursor that vanishes when \
+             you look away loses the operator's place: {right:?}"
+        );
+
+        // And it follows the focus rather than being a property of position.
+        app.do_action("focus-right", None);
+        let [left, right] = halves(&mut app);
+        assert_eq!(left.0, 0, "the pane just left goes quiet");
+        assert!(right.0 > 0, "and the one just entered lights up");
+    }
+}
