@@ -6083,6 +6083,13 @@ impl App {
                 severity,
                 alarm,
                 widget: self.focused_kind(),
+                // The SELECTED container's, or the focused pane's parent when
+                // nothing is selected — `container_at`'s own rule, so the glyph
+                // names the container the layout keys will act on.
+                layout: self
+                    .focused_layer()
+                    .parent_layout(self.selected)
+                    .map(super::tile::SplitLayout::glyph),
                 clock: chrono::Local::now().format("%H:%M").to_string(),
             },
         );
@@ -8311,6 +8318,54 @@ mod tests {
             })
             .expect("the unread message was buried, not destroyed");
         assert!(row.contains("401"), "{row}");
+    }
+
+    /// The status bar shows how the SELECTED container divides, and it FOLLOWS
+    /// the layout keys.
+    ///
+    /// Without it the only way to know which way a container splits is to look
+    /// at the panes and infer it — which a container holding one pane makes
+    /// impossible, and that is exactly when an operator is about to press a
+    /// layout key and wants to know what it will do.
+    #[test]
+    fn the_status_bar_shows_the_selected_containers_layout() {
+        use super::super::tile::SplitLayout as L;
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![Tile::leaf("bots"), Tile::leaf("runs")],
+            )],
+        );
+
+        // It starts as the container really is.
+        let f = frame(&mut app, 120, 20);
+        assert!(f.contains(L::Cols.glyph()), "cols: {f}");
+
+        // And every layout key moves it — the glyph is what those keys change.
+        for (chord, want) in [
+            ('V', L::Rows),
+            ('B', L::Cols),
+            ('s', L::Stacked),
+            ('w', L::Tabbed),
+        ] {
+            app.handle_key(alt(KeyCode::Char(chord)));
+            let f = frame(&mut app, 120, 20);
+            assert!(
+                f.contains(want.glyph()),
+                "A-{chord} → {}: the bar shows {}:\n{f}",
+                want.as_str(),
+                want.glyph()
+            );
+        }
+
+        // The four glyphs are DISTINCT, or the indicator says nothing.
+        let mut seen = std::collections::BTreeSet::new();
+        for l in [L::Rows, L::Cols, L::Stacked, L::Tabbed] {
+            assert!(seen.insert(l.glyph()), "{} reuses a glyph", l.as_str());
+        }
     }
 
     /// A float is painted with the CONSOLE's ground, not the terminal's.

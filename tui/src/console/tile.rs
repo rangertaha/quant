@@ -135,6 +135,24 @@ impl SplitLayout {
         }
     }
 
+    /// One glyph for the status bar, showing how this container divides.
+    ///
+    /// The DIVIDERS, not the panes: `▥` has a vertical line through it and means
+    /// side-by-side, `▤` has a horizontal one and means stacked. Reading it as
+    /// "which way is the split" is the same question `A-e` toggles, and the same
+    /// one the operator is asking when they look.
+    ///
+    /// Tabbed and stacking get the two remaining fills of the same family, so
+    /// the four read as one set rather than three shapes and a letter.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            SplitLayout::Cols => "▥",
+            SplitLayout::Rows => "▤",
+            SplitLayout::Tabbed => "▦",
+            SplitLayout::Stacked => "▧",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<SplitLayout> {
         Some(match s {
             "rows" => SplitLayout::Rows,

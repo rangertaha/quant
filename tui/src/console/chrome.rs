@@ -165,6 +165,13 @@ pub struct Status<'a> {
     pub alarm: Option<&'a str>,
     /// The focused widget's kind, shown on the right like a file type.
     pub widget: String,
+    /// How the SELECTED container divides — one glyph, on the right.
+    ///
+    /// The container the layout keys act on, so the indicator says what `A-V`,
+    /// `A-B`, `A-s`, `A-w` and `A-e` are about to change. Without it the only
+    /// way to know which way a container splits is to look at the panes and
+    /// infer it, which a container holding one pane makes impossible.
+    pub layout: Option<&'a str>,
     /// Wall clock, `HH:MM`.
     pub clock: String,
     /// What a plugin or subsystem is working on, if anything.
@@ -245,10 +252,18 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
     // (drawn last, so it wins its cells) took the alarm's tail.
     let alarm_w = s.alarm.map_or(0, |a| super::text::cols(a) + 2);
     let mode_w = super::text::cols(&mode);
-    let full_right = if s.widget.is_empty() {
+    // The layout glyph sits with the widget kind: both describe WHERE you are
+    // rather than what the console just did, which is what the right group is.
+    let kind = match (s.layout, s.widget.is_empty()) {
+        (Some(l), false) => format!(" {l} ◇ {} ", s.widget),
+        (Some(l), true) => format!(" {l} "),
+        (None, false) => format!(" ◇ {} ", s.widget),
+        (None, true) => String::new(),
+    };
+    let full_right = if kind.is_empty() {
         clock_only.clone()
     } else {
-        format!(" ◇ {}  {} ", s.widget, s.clock)
+        format!("{kind} {} ", s.clock)
     };
     // Three tiers, and an alarm walks down them: the full group, then the clock
     // alone, then nothing. The alarm is never what gives way — a safety signal
@@ -938,6 +953,7 @@ mod tests {
                     severity: Severity::Ok,
                     alarm: None,
                     widget: "bots".into(),
+                    layout: None,
                     clock: "14:03".into(),
                 },
             );
@@ -969,6 +985,7 @@ mod tests {
                     severity: Severity::Error,
                     alarm: None,
                     widget: "bots".into(),
+                    layout: None,
                     clock: "14:03".into(),
                 },
             );
@@ -1025,6 +1042,7 @@ mod tests {
                                 severity: Severity::Error,
                                 alarm: Some(alarm),
                                 widget: "brokers · SEARCH".into(),
+                                layout: None,
                                 clock: "14:03".into(),
                             },
                         );
@@ -1063,6 +1081,7 @@ mod tests {
                         severity: Severity::Ok,
                         alarm,
                         widget: "bots".into(),
+                        layout: None,
                         clock: "14:03".into(),
                     },
                 );
@@ -1103,6 +1122,7 @@ mod tests {
                         severity: Severity::Error,
                         alarm: Some("⚠ KILL SWITCH TRIPPED"),
                         widget: "brokers · SEARCH".into(),
+                        layout: None,
                         clock: "14:03".into(),
                     },
                 );
@@ -1136,6 +1156,7 @@ mod tests {
                     severity: Severity::Error,
                     alarm: None,
                     widget: "bots".into(),
+                    layout: None,
                     clock: "14:03".into(),
                 },
             );
@@ -1165,6 +1186,7 @@ mod tests {
                     severity: Severity::Info,
                     alarm: None,
                     widget: "bots".into(),
+                    layout: None,
                     clock: "14:03".into(),
                 },
             );
@@ -1255,7 +1277,7 @@ mod tests {
                     mode: "normal", progress: Some(&p),
                     context: "MONITOR".into(), message: "saved",
                     severity: Severity::Info, widget: "bots".into(), clock: "14:03".into(),
-                    alarm: None,
+                    alarm: None, layout: None,
                 });
             })[0]
                 .clone();
@@ -1292,6 +1314,7 @@ mod tests {
                     severity: Severity::Info,
                     alarm: None,
                     widget: String::new(),
+                    layout: None,
                     clock: "09:00".into(),
                 },
             );
