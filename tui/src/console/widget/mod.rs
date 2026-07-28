@@ -555,10 +555,32 @@ pub trait Widget {
     /// default answers for the common case, which is a widget that is simply
     /// drawing what it was given.
     ///
-    /// Grid-backed widgets inherit an answer derived from their data source, so
-    /// a source that has failed shows as a failed WIDGET too rather than as an
-    /// empty grid the operator has to interpret.
-    fn health(&self, _snap: &Snapshot) -> Health {
+    /// A widget reading a SOURCE inherits that source's answer, so one whose
+    /// driver has died shows as a failed widget rather than as a grid the
+    /// operator has to interpret. That sentence was in this doc while the body
+    /// returned `Health::Ok` unconditionally and no widget overrode it, so the
+    /// board could read `widget:source → ok` beside `source:prices → down` and
+    /// contradict itself.
+    ///
+    /// Derived from `data_needs`, which a widget must already declare
+    /// correctly for its data to arrive at all — so there is no second thing to
+    /// remember, and a widget added later inherits it.
+    fn health(&self, snap: &Snapshot) -> Health {
+        for key in self.data_needs() {
+            let DataKey::Source(name) = key else { continue };
+            let Some(view) = snap.source(&name) else {
+                continue; // not running yet is not the same as broken
+            };
+            let why = view
+                .error
+                .clone()
+                .unwrap_or_else(|| format!("source `{name}` is {}", view.state));
+            match view.state.as_str() {
+                "failed" | "stopped" => return Health::Down(why),
+                "retrying" | "lagging" => return Health::Degraded(why),
+                _ => {}
+            }
+        }
         Health::Ok
     }
 
@@ -1152,6 +1174,75 @@ mod tests {
         snap.insert("/console/health", json!({"health": dup("component")}));
         snap.insert("/console/alerts", json!({"alerts": dup("id")}));
         snap
+    }
+
+    /// A widget reading a source that has DIED says so — on the pane and on the
+    /// health board.
+    ///
+    /// Regression: `SourceWidget::data` returned only `view.table`, dropping
+    /// `state` and `error`, and the trait's `health` returned `Ok`
+    /// unconditionally despite a doc three lines above saying it derives from
+    /// the data source. The supervisor keeps the last table when a driver dies,
+    /// so the pane kept drawing the same rows forever with nothing on it —
+    /// title, progress or board — saying otherwise.
+    #[test]
+    fn a_widget_whose_source_died_says_so_rather_than_drawing_stale_rows() {
+        use super::super::table::Table;
+        let cfg: BTreeMap<String, Value> = [("source".to_string(), json!("prices"))]
+            .into_iter()
+            .collect();
+        let live = SourceView {
+            table: Table::from_json(&json!([{"symbol": "BTC-USD", "px": 1}])),
+            state: "running".into(),
+            error: None,
+            received: 40,
+            quiet_for: None,
+            dropped: 0,
+        };
+
+        // Running: the rows, and nothing else.
+        let mut snap = Snapshot::default();
+        snap.set_source("prices", live.clone());
+        let mut w = build("source", &cfg).expect("builds");
+        w.on_area(80, 24);
+        assert_eq!(w.health(&snap), Health::Ok);
+        let before = w.view(&snap).len();
+
+        // Dead: the SAME table, because the supervisor keeps it.
+        let dead = SourceView {
+            state: "failed".into(),
+            error: Some("connection refused".into()),
+            ..live.clone()
+        };
+        let mut snap = Snapshot::default();
+        snap.set_source("prices", dead);
+        assert_eq!(
+            w.health(&snap),
+            Health::Down("connection refused".into()),
+            "the widget is as down as its source"
+        );
+        let drawn = w.view(&snap);
+        assert_eq!(drawn.len(), before + 1, "one more row than when it was live");
+        let said: String = drawn
+            .iter()
+            .flat_map(|r| r.cells.iter().map(|c| c.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(said.contains("failed"), "the pane names the state: {said}");
+        assert!(
+            said.contains("connection refused"),
+            "and the reason: {said}"
+        );
+
+        // Retrying is DEGRADED, not down — it is still serving the last rows.
+        let retrying = SourceView {
+            state: "retrying".into(),
+            error: Some("timed out".into()),
+            ..live
+        };
+        let mut snap = Snapshot::default();
+        snap.set_source("prices", retrying);
+        assert!(matches!(w.health(&snap), Health::Degraded(_)));
     }
 
     #[test]

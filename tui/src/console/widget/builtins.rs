@@ -1274,6 +1274,24 @@ impl Widget for TableWidget {
 
 /// A grid backed by a **data source** rather than a server route.
 ///
+/// What a source's state should SAY on the pane, or `None` when it is fine.
+///
+/// `stopped` counts: a stream the peer closed keeps its last rows and looks
+/// exactly like a live one that has gone quiet.
+fn state_note(view: &super::SourceView) -> Option<String> {
+    let bad = matches!(
+        view.state.as_str(),
+        "failed" | "retrying" | "lagging" | "stopped"
+    );
+    if !bad {
+        return None;
+    }
+    Some(match &view.error {
+        Some(e) => format!("⚠ {} — {e}", view.state),
+        None => format!("⚠ {} — the rows below are the last that arrived", view.state),
+    })
+}
+
 /// The widget an operator gets by picking a source on the SOURCE tab: it names
 /// a source, the supervisor runs the driver, and this draws whatever comes
 /// back. It knows nothing about SQL, sockets or retries — only that a source
@@ -1303,7 +1321,33 @@ impl SourceWidget {
 
     pub(crate) fn data(&self, snap: &Snapshot) -> (Vec<Column>, Vec<GridRow>) {
         match snap.source(&self.source) {
-            Some(view) => (view.table.columns.clone(), view.table.rows.clone()),
+            Some(view) => {
+                let mut rows = view.table.rows.clone();
+                // The STATE, drawn as a row — which is what this widget's doc
+                // says it does, and what it had stopped doing. The supervisor
+                // keeps the last table when a driver dies, so a failed source
+                // rendered the same forty rows forever: no title tint (the frame
+                // carries only LIVE and rename), no progress (`source_progress`
+                // returns None for Failed), and, until the trait's `health`
+                // learned to ask, an `ok` on the health board beside the
+                // source's own `down`. Nothing on the pane said anything was
+                // wrong.
+                if let Some(note) = state_note(view) {
+                    let n = view.table.columns.len().max(1);
+                    let mut cells = vec![GridCell::text(note).toned(Tone::Danger)];
+                    cells.resize(n, GridCell::text(""));
+                    rows.insert(
+                        0,
+                        GridRow {
+                            // Reserved, so it cannot collide with a data row —
+                            // the cursor and a delete are held by this.
+                            key: "__source_state__".into(),
+                            cells,
+                        },
+                    );
+                }
+                (view.table.columns.clone(), rows)
+            }
             // Not running yet, or no source configured. One column and a row
             // saying which, rather than a blank box the operator has to guess at.
             None => (
