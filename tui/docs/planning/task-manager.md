@@ -207,7 +207,8 @@ The pleasing part: **no new bus.** Both directions use mechanisms that shipped.
 
 ## Registration: commands and actions
 
-A task declares what it offers in its manifest. On load, the manager registers:
+A task declares what it offers in **its own file** — see the configuration
+section, which is where the shape lives. On load, the manager registers:
 
 - **Commands** into the command registry, namespaced by the task name, so
   `:backfill run 2026-01-01` reaches the task's own handler. Namespacing is not
@@ -240,28 +241,77 @@ custom actions use — the widget gets no privileged path.
 
 A second view, `task-log`, follows one task's stdout/stderr as rows.
 
-## Configuration
+## Configuration — a directory, one file per service
 
-`<config>/console/tasks.toml`, seeded commented-out like every other file in
-`config::all` — a task that ran because the console was started is not something
-an operator asked for.
+`<config>/services/`, **one TOML file per service**, rather than a list inside a
+single file. A service is a unit an operator adds, edits, copies between
+machines and deletes; a directory makes each of those one file operation, and it
+makes "which services do I have" an `ls`. It also removes the merge conflict a
+shared list creates the moment two things write it.
+
+The name is the FILE STEM, not a field. `services/ingest.toml` is `ingest`.
+Duplicate names are impossible because filenames are, and a service cannot be
+renamed in a way that leaves its file disagreeing with its identity.
 
 ```toml
-# [[task]]
-# name    = "ingest"
-# kind    = "service"
-# cmd     = ["python3", "ingest.py"]
-# cwd     = "~/strategies"
-# group   = "ingest"          # parallelism lane
-# on      = ["bar.close"]     # action events routed to its stdin
-# pipe_to = ["enrich"]        # Pipe edges
-# after   = []                # After edges
-# env     = { LOG_LEVEL = "info" }
+# <config>/services/ingest.toml
+
+kind    = "service"                 # or "task"
+cmd     = ["python3", "ingest.py"]
+cwd     = "~/strategies"
+group   = "ingest"                  # parallelism lane
+on      = ["bar.close"]             # action events routed to its stdin
+pipe_to = ["enrich"]                # Pipe edges, by file stem
+after   = []                        # After edges
+env     = { LOG_LEVEL = "info" }
+env_from = ["QUANT_API_KEY"]        # read from the environment, never stored
+
+# Custom ACTIONS this service offers. Each becomes a row action on the grids it
+# names and a `:` command, and choosing one writes a line to the service's STDIN.
+[[action]]
+id     = "backfill"
+label  = "Backfill from here"
+grids  = ["bars"]                   # where the row action appears
+command = "backfill"                # `:ingest backfill <args>`
 ```
 
-Secrets are named, never inlined: `env_from = ["QUANT_API_KEY"]` reads from the
-process environment. The console does not store credentials and this must not be
-the feature that changes that.
+This directory follows the same contract as `config::all`'s files — read if
+present, defaults if not, a malformed one warns rather than refusing to start —
+with one addition it needs and they do not: **a bad file names itself**. With a
+single list, a parse error is "tasks.toml line 40"; with a directory it is
+"services/ingest.toml", which is the thing to open.
+
+An empty or absent directory means no services, which is the default and needs
+no template. `config::ensure` seeds one commented-out `services/example.toml` so
+there is a file to copy rather than a shape to infer from documentation.
+
+### Custom actions go in on stdin
+
+An action declared in a service's file is the **same mechanism** as
+`actions.toml` and a widget's own `actions` key — merged by id, offered on the
+`Enter` menu, emitting a named event. What is new is where the event goes: for a
+service-declared action, the console writes it to **that service's stdin** as a
+JSONL line, rather than only publishing it.
+
+```json
+{"event":"backfill","action":"backfill","source":"bars","rows":["2026-01-04"],"at":"..."}
+```
+
+So a script declares what it can do, the console offers it on the rows it names,
+and choosing it arrives on the script's stdin in the format it already reads.
+Nothing else in the chain is new: `action::merge` does the merging,
+`middleware::Stack` does the routing, and the widget shows it because every grid
+already shows the merged action list.
+
+Two rules this needs:
+
+- **A service's actions exist only while it is running.** An action whose
+  process is gone is a menu entry that does nothing, which is the failure the
+  action seam's own doc calls out. They are withdrawn on stop and restored on
+  start.
+- **The id is namespaced by the service.** Two services offering `run` must not
+  collide, and an unqualified id from a third-party service must not shadow a
+  built-in.
 
 ## Build order
 
@@ -280,7 +330,8 @@ Each step ships something usable and leaves the suite green.
 5. **Groups and parallelism.** The lane limit, queue, stash/enqueue.
 6. **`After` edges.** Ordering, cycle refusal at load.
 7. **`Pipe` edges.** Streaming, fan-out/fan-in of pipes, backpressure.
-8. **Registration.** Custom commands, then custom row actions.
+8. **Registration.** Custom commands, then custom row actions — the actions
+   declared in each service's own file, delivered to that service's stdin.
 9. **`task-log` widget** and log-to-disk with rotation.
 
 Steps 1–4 are the useful minimum: a script in any language that reacts to console
