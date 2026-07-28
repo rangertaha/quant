@@ -7506,7 +7506,12 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     let seeded = super::config::ensure(&crate::client::paths::config_dir());
     {
         let dir = crate::client::paths::config_dir();
-        let s = super::settings::load(&dir);
+        let (s, settings_problems) = super::settings::load(&dir);
+        // On the BOARD, not only on stderr — see `settings::load`. A settings
+        // file that is being ignored is exactly the thing an operator needs to
+        // be able to look up later, and stderr before the alternate screen is
+        // the one place they cannot.
+        report_config_problems(&mut app, "config:settings", settings_problems);
         app.slide_ms = s.slide_ms;
         // The window layer's modifier is the operator's. Rebuilt from the
         // setting BEFORE the keybindings overlay, so their own bindings still

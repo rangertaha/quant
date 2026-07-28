@@ -139,33 +139,41 @@ pub fn path(config_dir: &Path) -> std::path::PathBuf {
     config_dir.join("console").join("settings.toml")
 }
 
-/// Load the settings, falling back to defaults for anything not set.
+/// Load the settings, falling back to defaults for anything not set, and say
+/// what could not be used.
 ///
-/// A parse failure warns on stderr and yields defaults rather than propagating:
-/// the console must still start. Silence would be worse — an operator whose
-/// settings are being ignored deserves to know why.
-pub fn load(config_dir: &Path) -> Settings {
+/// Problems are RETURNED, like every other config loader here — they go to the
+/// status line and the health board through `report_config_problems`. They used
+/// to go to `eprintln!` and nowhere else, which put them in the worst possible
+/// place: printed before the alternate screen opens, so an operator sees them
+/// for the instant before the console paints over them and can never get them
+/// back. The two cases that reached are exactly the two worth keeping — a whole
+/// settings file being ignored, and a setting that silently does nothing.
+///
+/// Defaults rather than propagating: the console must still start.
+pub fn load(config_dir: &Path) -> (Settings, Vec<String>) {
     // TOML if there is one, else the JSON an existing install already has —
     // see [`super::config::read`].
     let Some((p, text)) = super::config::read(config_dir, "settings") else {
-        return Settings::default();
+        return (Settings::default(), Vec::new());
     };
     match text.parse::<Settings>() {
         Ok(s) => {
+            let mut problems = Vec::new();
             if text.raw().contains("keys_height_pct") {
-                eprintln!(
-                    "⚠ {}: keys_height_pct no longer does anything — the find \
+                problems.push(format!(
+                    "{}: keys_height_pct no longer does anything — the find \
                      palette is a centred float now. The bottom drawer's share \
                      of the screen is theme.drawer_pct.",
                     p.display()
-                );
+                ));
             }
-            s
+            (s, problems)
         }
-        Err(e) => {
-            eprintln!("⚠ {}: {e} — console defaults used", p.display());
-            Settings::default()
-        }
+        Err(e) => (
+            Settings::default(),
+            vec![format!("{}: {e} — console defaults used", p.display())],
+        ),
     }
 }
 
@@ -179,10 +187,32 @@ mod tests {
         std::fs::write(p, body).unwrap();
     }
 
+    /// An OBSOLETE key is reported, so the operator can find out later why the
+    /// setting they wrote does nothing.
+    ///
+    /// It used to go to `eprintln!` and nowhere else — printed before the
+    /// alternate screen opens, so it showed for the instant before the console
+    /// painted over it and could never be got back. A setting that silently does
+    /// nothing is the thing this message exists for, and it was in the one place
+    /// the operator cannot look it up.
+    #[test]
+    fn an_obsolete_key_is_reported_rather_than_flashed() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "keys_height_pct = 75\n");
+        let (s, problems) = load(dir.path());
+        assert_eq!(s, Settings::default(), "it is ignored");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("keys_height_pct"), "{problems:?}");
+        assert!(
+            problems[0].contains("drawer_pct"),
+            "and names what replaced it: {problems:?}"
+        );
+    }
+
     #[test]
     fn an_absent_file_is_the_defaults_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load(dir.path()), Settings::default());
+        assert_eq!(load(dir.path()), (Settings::default(), Vec::new()));
         assert_eq!(Settings::default().slide_ms, super::super::ui::SLIDE_MS);
     }
 
@@ -190,7 +220,8 @@ mod tests {
     fn a_setting_overrides_its_default_and_the_rest_stand() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "slide_ms = 0\n");
-        let s = load(dir.path());
+        let (s, problems) = load(dir.path());
+        assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(s.slide_ms, 0, "animation configured off");
         assert_eq!(
             s.keys_height_pct,
@@ -198,7 +229,11 @@ mod tests {
             "an unset field keeps its default"
         );
         write(dir.path(), "");
-        assert_eq!(load(dir.path()), Settings::default(), "empty = defaults");
+        assert_eq!(
+            load(dir.path()),
+            (Settings::default(), Vec::new()),
+            "empty = defaults"
+        );
     }
 
     /// The mod key is configurable, and it is the FIRST thing in the file —
@@ -210,16 +245,18 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "mod_key = \"ctrl\"\n");
-        assert_eq!(load(dir.path()).mod_key, ModKey::Ctrl);
+        assert_eq!(load(dir.path()).0.mod_key, ModKey::Ctrl);
         write(dir.path(), "mod_key = \"alt\"\n");
-        assert_eq!(load(dir.path()).mod_key, ModKey::Alt);
+        assert_eq!(load(dir.path()).0.mod_key, ModKey::Alt);
 
         // An unknown modifier is refused rather than silently defaulted, so a
         // typo does not look like it worked. Super/Mod4 is deliberately not an
         // option: the window manager takes it before a terminal application
         // sees it, so offering it would be offering a setting that does nothing.
         write(dir.path(), "mod_key = \"super\"\n");
-        assert_eq!(load(dir.path()), Settings::default(), "refused, defaults");
+        let (s, problems) = load(dir.path());
+        assert_eq!(s, Settings::default(), "refused, defaults");
+        assert_eq!(problems.len(), 1, "and SAID so: {problems:?}");
 
         // FIRST in the seeded file, ahead of every other key.
         let seeded = default_file();
@@ -244,11 +281,11 @@ mod tests {
         let p = path(dir.path()).with_extension("json");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, r#"{ "slide_ms": 7 }"#).unwrap();
-        assert_eq!(load(dir.path()).slide_ms, 7, "the old file still counts");
+        assert_eq!(load(dir.path()).0.slide_ms, 7, "the old file still counts");
 
         // And TOML wins when both exist, so a migration is a rename away.
         write(dir.path(), "slide_ms = 9\n");
-        assert_eq!(load(dir.path()).slide_ms, 9);
+        assert_eq!(load(dir.path()).0.slide_ms, 9);
     }
 
     /// A typo must not stop the console starting — and must not pass silently
@@ -256,10 +293,17 @@ mod tests {
     #[test]
     fn a_malformed_file_falls_back_to_defaults() {
         let dir = tempfile::tempdir().unwrap();
+        // A file that cannot be used is REPORTED, not just replaced — the whole
+        // file is being ignored, which is the loudest thing this loader can
+        // have to say.
         write(dir.path(), "slide_ms = = 3");
-        assert_eq!(load(dir.path()), Settings::default());
+        let (s, problems) = load(dir.path());
+        assert_eq!(s, Settings::default());
+        assert_eq!(problems.len(), 1, "{problems:?}");
         // An unknown key is a typo, not a feature — refused, defaults used.
         write(dir.path(), "slyde_ms = 10\n");
-        assert_eq!(load(dir.path()), Settings::default());
+        let (s, problems) = load(dir.path());
+        assert_eq!(s, Settings::default());
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 }

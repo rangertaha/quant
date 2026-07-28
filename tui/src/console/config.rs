@@ -222,7 +222,7 @@ mod tests {
         ensure(dir.path());
 
         assert_eq!(
-            super::super::settings::load(dir.path()),
+            super::super::settings::load(dir.path()).0,
             super::super::settings::Settings::default()
         );
         assert_eq!(
@@ -378,7 +378,7 @@ mod tests {
             "no settings.toml was dropped beside the operator's settings.json"
         );
         assert_eq!(
-            super::super::settings::load(dir.path()).slide_ms,
+            super::super::settings::load(dir.path()).0.slide_ms,
             42,
             "and their file is still the one being read"
         );
