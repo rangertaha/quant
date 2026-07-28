@@ -7,7 +7,7 @@
 //! | Layer | Feel | Keys |
 //! |---|---|---|
 //! | Windows — navigate and arrange panes | **i3** | `Alt`-modified: `alt-hjkl` focus, `alt-HJKL` move, `alt-v`/`alt-s` split, `alt-e` toggle, `alt-f` float, `alt-1..9` workspaces |
-//! | Content — act inside the focused widget | **vi** | bare keys: `hjkl`, `i`, `v`, `/`, `y`, `dd`, `g t` |
+//! | Content — act inside the focused widget | **vi** | bare keys: `hjkl`, `e`, `v`, `/`, `y`, `dd`, `g t` |
 //! | Application — tell the console to do something | **vi** | the `:` line: `:w`, `:q`, `:events` |
 //!
 //! **Modified means window, bare means content, `:` means application.** That

@@ -892,7 +892,13 @@ impl Widget for RecordsWidget {
         let current = self.grid.selected_key(&columns, &rows);
         let armed = std::mem::take(&mut self.delete_armed);
         match key.code {
-            KeyCode::Enter | KeyCode::Char('e') => match current {
+            // `Enter` ALONE opens the record. `e` used to do it too, and `e`
+            // is now how every pane opens its own CONFIGURATION — so a records
+            // pane that kept it would be the one pane whose config was
+            // unreachable by key, because this arm runs before the grid ever
+            // sees the chord. `Enter` was always the primary gesture here and
+            // loses nothing by being the only one.
+            KeyCode::Enter => match current {
                 Some(id) => KeyOutcome::Effect(vec![Request::Edit {
                     type_name: self.type_name.clone(),
                     id,
@@ -1123,7 +1129,8 @@ impl Widget for PluginsWidget {
                 self.settle(&names);
                 KeyOutcome::Consumed
             }
-            KeyCode::Enter | KeyCode::Char('e') => KeyOutcome::Effect(vec![Request::EditPlugin {
+            // `Enter` alone — see `RecordsWidget`: `e` opens a pane's config.
+            KeyCode::Enter => KeyOutcome::Effect(vec![Request::EditPlugin {
                 name: names[cur].clone(),
             }]),
             _ => {
@@ -1548,7 +1555,7 @@ mod records_key_tests {
         let mut w = RecordsWidget::new(&cfg("trader"));
         let _ = w.view(&snap);
 
-        w.on_key(chord('i'), &snap); // enter the grid's edit mode
+        w.on_key(chord('e'), &snap); // enter the grid's edit mode
         assert_eq!(w.grid.mode_str(), "edit");
         assert!(w.grid.owns_keys());
 
@@ -1649,7 +1656,13 @@ mod records_key_tests {
         assert_eq!(ret(1).num, None, "and it is not comparable as zero");
     }
 
-    /// Sanity: in NORMAL mode the widget still owns its CRUD keys.
+    /// Sanity: in NORMAL mode the widget still owns its CRUD keys — and `e`
+    /// is NOT one of them any more.
+    ///
+    /// `e` opens a pane's CONFIGURATION now, everywhere. This arm runs before
+    /// the grid sees the chord, so a records pane that kept `e` would be the
+    /// one pane whose config was unreachable by key. `Enter` opens the record
+    /// and always did.
     #[test]
     fn crud_keys_still_work_in_normal_mode() {
         let snap = snap_with(&["entity:a"]);
@@ -1657,7 +1670,24 @@ mod records_key_tests {
         let _ = w.view(&snap);
         assert_eq!(w.grid.mode_str(), "normal");
         assert!(matches!(w.on_key(chord('n'), &snap), KeyOutcome::Effect(_)));
-        assert!(matches!(w.on_key(chord('e'), &snap), KeyOutcome::Effect(_)));
+        assert!(
+            matches!(
+                w.on_key(
+                    Chord {
+                        code: KeyCode::Enter,
+                        ctrl: false,
+                        alt: false
+                    },
+                    &snap
+                ),
+                KeyOutcome::Effect(_)
+            ),
+            "Enter opens the record"
+        );
+        // And `e` reaches the GRID, which takes it into edit mode — the pane's
+        // config — rather than being swallowed here.
+        let _ = w.on_key(chord('e'), &snap);
+        assert_eq!(w.grid.mode_str(), "edit", "`e` opens the pane's config");
         let _ = Mode::Normal; // the import documents what "owns_keys" excludes
     }
 

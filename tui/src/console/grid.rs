@@ -1448,17 +1448,21 @@ impl Grid {
                 self.highlight = Highlight::Row;
                 return GridEvent::Consumed;
             }
-            // `i` enters edit — from Normal OR directly from Visual (no need to
-            // Esc to Normal first). Leaving Visual clears the selection.
+            // `e` enters edit — from Normal OR directly from Visual (no need
+            // to Esc to Normal first). Leaving Visual clears the selection.
             //
-            // `i` ALONE. `e` used to do it too, and that made a stray `e` open
-            // the config editor over whatever the operator was looking at.
-            // Stray `e`s are not hypothetical: many terminals deliver `Alt+e`
-            // as ESC followed by `e`, so a window command becomes "escape, then
-            // edit" on exactly the terminals that do it — a failure that looks
-            // like the console misbehaving rather than the chord being split.
-            // One way in, and it is the one vim uses for insert.
-            (Mode::Normal, KeyCode::Char('i')) | (Mode::Visual, KeyCode::Char('i')) => {
+            // `e` for EDIT, chosen by the operator over the `i` this used to
+            // be. `i` is vim's insert and reads as "type into this row", which
+            // is not what happens: the pane opens its CONFIGURATION.
+            //
+            // The cost is real and was the reason `i` replaced `e` once
+            // already: many terminals deliver `Alt+e` as ESC followed by `e`,
+            // and `Alt-e` is the window layer's toggle-split — so on those
+            // terminals a split can arrive as "escape, then edit" and open this
+            // editor instead. That is a terminal splitting a chord, not the
+            // console misreading one, and Esc closes what it opens. Decided
+            // with the trade-off on the table.
+            (Mode::Normal, KeyCode::Char('e')) | (Mode::Visual, KeyCode::Char('e')) => {
                 self.mode = Mode::Edit;
                 self.edit_cursor = 0;
                 self.prompt = None;
@@ -2545,13 +2549,13 @@ mod tests {
         g.handle_key(chord('v'), &c, &r);
         assert_eq!(g.mode, Mode::Visual);
         // Visual → Edit directly (previously needed Esc → Normal → e).
-        g.handle_key(chord('i'), &c, &r);
+        g.handle_key(chord('e'), &c, &r);
         assert_eq!(g.mode, Mode::Edit);
         // Edit → Visual directly.
         g.handle_key(chord('v'), &c, &r);
         assert_eq!(g.mode, Mode::Visual);
-        // Visual → Edit via `i` too.
-        g.handle_key(chord('i'), &c, &r);
+        // Visual → Edit via `e` too.
+        g.handle_key(chord('e'), &c, &r);
         assert_eq!(g.mode, Mode::Edit);
         // Edit → Normal via Esc.
         g.handle_key(
@@ -2729,7 +2733,7 @@ mod tests {
         // `e` enters edit mode. The pane keeps rendering its DATA — the config
         // editor is the floating modal now, so the rows being configured stay
         // visible instead of being replaced by a sectioned editor.
-        assert_eq!(g.handle_key(chord('i'), &c, &r), GridEvent::Consumed);
+        assert_eq!(g.handle_key(chord('e'), &c, &r), GridEvent::Consumed);
         assert_eq!(g.mode_str(), "edit");
         let out = g.render(&c, &r);
         assert_eq!(out[0].cells[0].text, "NAME", "still the data header");
@@ -3300,7 +3304,7 @@ mod tests {
 
         let mut g = Grid::from_config(&BTreeMap::new());
         g.set_area(40, 10);
-        g.handle_key(chord('i'), &c, &r);
+        g.handle_key(chord('e'), &c, &r);
         g.handle_key(chord('f'), &c, &r);
         typ(&mut g, "return lt 0", &c, &r);
         g.handle_key(chord_key(KeyCode::Enter), &c, &r);
@@ -3313,7 +3317,7 @@ mod tests {
         // And the other direction, on the alert path — the one that pages.
         let mut g = Grid::from_config(&BTreeMap::new());
         g.set_area(40, 10);
-        g.handle_key(chord('i'), &c, &r);
+        g.handle_key(chord('e'), &c, &r);
         g.handle_key(chord('a'), &c, &r);
         typ(&mut g, "return lt 0 high drawdown", &c, &r);
         g.handle_key(chord_key(KeyCode::Enter), &c, &r);
@@ -3356,7 +3360,7 @@ mod tests {
         g.set_area(40, 10);
         let c = cols(&["name", "state"]);
         let r = rows(&[("a", &["Ada", "RUN"]), ("b", &["Bob", "STOP"])]);
-        g.handle_key(chord('i'), &c, &r); // edit mode
+        g.handle_key(chord('e'), &c, &r); // edit mode
         g.handle_key(chord('f'), &c, &r); // open filter prompt
         assert_eq!(g.mode_str(), "filter?");
         typ(&mut g, "state = RUN", &c, &r);
@@ -3386,7 +3390,7 @@ mod tests {
         g.set_area(40, 10);
         let c = cols(&["name", "state"]);
         let r = rows(&[("a", &["Ada", "RUN"]), ("b", &["Bob", "STOP"])]);
-        g.handle_key(chord('i'), &c, &r);
+        g.handle_key(chord('e'), &c, &r);
         // Highlight: STOP rows danger.
         g.handle_key(chord('h'), &c, &r);
         typ(&mut g, "state = STOP danger row", &c, &r);
@@ -3416,7 +3420,7 @@ mod tests {
         g.set_area(40, 10);
         let c = cols(&["name"]);
         let r = rows(&[("a", &["Ada"])]);
-        g.handle_key(chord('i'), &c, &r);
+        g.handle_key(chord('e'), &c, &r);
         g.handle_key(chord('f'), &c, &r);
         typ(&mut g, "garbage", &c, &r);
         // A non-parsing rule emits no config change, and the prompt STAYS —
@@ -3453,7 +3457,7 @@ mod tests {
         ] {
             let mut g = Grid::from_config(&BTreeMap::new());
             g.set_area(40, 10);
-            g.handle_key(chord('i'), &c, &r);
+            g.handle_key(chord('e'), &c, &r);
             g.handle_key(chord(open), &c, &r);
             typ(&mut g, text, &c, &r);
             let ev = g.handle_key(chord_key(KeyCode::Enter), &c, &r);
@@ -3474,7 +3478,7 @@ mod tests {
         // The same expression with the RIGHT column is taken.
         let mut g = Grid::from_config(&BTreeMap::new());
         g.set_area(40, 10);
-        g.handle_key(chord('i'), &c, &r);
+        g.handle_key(chord('e'), &c, &r);
         g.handle_key(chord('f'), &c, &r);
         typ(&mut g, "state = RUN", &c, &r);
         assert!(matches!(
@@ -3515,7 +3519,7 @@ mod tests {
         g.set_area(40, 10);
         let c = cols(&["name", "state"]);
         let r = rows(&[("a", &["Ada", "RUN"])]);
-        g.handle_key(chord('i'), &c, &r);
+        g.handle_key(chord('e'), &c, &r);
         let ev = g.handle_key(chord(' '), &c, &r);
         let cfg = match ev {
             GridEvent::ConfigChanged(cfg) => cfg,
@@ -3747,7 +3751,7 @@ mod tests {
         g.set_area(40, 10);
         let c = cols(&["name", "state", "pnl"]);
         let r = rows(&[("a", &["A", "RUN", "1"])]);
-        g.handle_key(chord('i'), &c, &r); // edit; cursor on the first column (name)
+        g.handle_key(chord('e'), &c, &r); // edit; cursor on the first column (name)
                                           // `]` moves `name` later (after `state`).
         match g.handle_key(chord_key(KeyCode::Char(']')), &c, &r) {
             GridEvent::ConfigChanged(cfg) => {
@@ -3778,7 +3782,7 @@ mod tests {
         g.set_area(40, 10);
         let c = cols(&["name", "state"]);
         let r = rows(&[("a", &["Ada", "RUN"]), ("b", &["Bob", "STOP"])]);
-        g.handle_key(chord('i'), &c, &r); // edit
+        g.handle_key(chord('e'), &c, &r); // edit
                                           // Items: Col(0), Col(1), Filter(0). Move to the filter (2 downs) and delete.
         g.handle_key(chord('j'), &c, &r);
         g.handle_key(chord('j'), &c, &r);

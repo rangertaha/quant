@@ -3749,7 +3749,7 @@ impl App {
     /// `store.get` — and all four read the TILING tree while the keys they were
     /// deciding about went to `focused_pane()`. With a float focused that meant:
     /// `/` opened the float's row search and the next `:` opened the command line
-    /// instead of typing into it; `i` drew the config editor over the float while
+    /// instead of typing into it; `e` drew the config editor over the float while
     /// `config_modal_open()` said false, so its rail and DETAIL field were inert;
     /// the published selection kept describing a tiled pane, so a `detail` pane
     /// showed another pane's record; and the status bar read one pane's kind with
@@ -4305,7 +4305,10 @@ impl App {
     fn add_data_grid(&mut self) {
         self.focused_layer_mut()
             .add_widget(None, super::tile::WidgetSpec::new("source"));
-        self.say("data grid added — `i` then SOURCE to point it at its data", Severity::Ok);
+        self.say(
+            "data grid added — `e` then SOURCE to point it at its data",
+            Severity::Ok,
+        );
         self.dirty = true;
     }
 
@@ -8899,7 +8902,7 @@ mod tests {
         };
         app.sources = vec![src("alpha", "http"), src("beta", "sse")];
         let _ = frame(&mut app, 110, 26);
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
         app.set_config_tab(super::super::config_modal::Tab::Source);
         let _ = frame(&mut app, 110, 26);
 
@@ -8942,7 +8945,7 @@ mod tests {
         let mut app = sample_app();
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 26);
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
         app.set_config_tab(super::super::config_modal::Tab::Source);
 
         // Empty: it says what it is and how to fill it.
@@ -8983,7 +8986,7 @@ mod tests {
         let mut app = sample_app();
         app.slide_ms = 0;
         let _ = frame(&mut app, 100, 26);
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.set_config_tab(super::super::config_modal::Tab::Source);
         app.handle_key(key(KeyCode::Char('e'), false));
 
@@ -9388,7 +9391,7 @@ mod tests {
         use super::super::config_modal::Tab;
         let mut app = sample_app();
         app.slide_ms = 0;
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode: editor open
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode: editor open
         let _ = frame(&mut app, 120, 30);
         app.set_config_tab(Tab::Filters);
         let _ = frame(&mut app, 120, 30);
@@ -9430,7 +9433,7 @@ mod tests {
 
         // Type a query into the SOURCE body — the editor's own text, which is
         // what SAVE has to get to disk.
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.handle_key(key(KeyCode::Char('e'), false));
         for c in "SELECT what_this_pane_is_for".chars() {
             app.handle_key(key(KeyCode::Char(c), false));
@@ -9470,7 +9473,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         let top = frame(&mut app, 90, 26);
         assert!(top.contains("SELECT 0;"), "starts at the top: {top}");
 
@@ -9508,14 +9511,14 @@ mod tests {
         let _ = frame(&mut app, 120, 24);
 
         // Put the first pane into edit mode on ALERTS.
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.handle_key(key(KeyCode::Char('A'), false));
         assert_eq!(app.config_tab(), Tab::Alerts);
 
         // Focus the second pane, edit it, and go to KEYMAP.
         app.run_action(super::super::command::resolve("tab").expect("cmd"), &["1"]);
         app.handle_key(alt(KeyCode::Char('l')));
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.handle_key(key(KeyCode::Char('M'), false));
         assert_eq!(app.config_tab(), Tab::Keymap);
         let f = frame(&mut app, 120, 24);
@@ -9555,7 +9558,7 @@ mod tests {
     #[test]
     fn a_floating_editor_never_covers_the_status_bar() {
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.handle_key(key(KeyCode::Char('E'), false)); // detach
         for (w, h) in [(80, 24), (60, 14), (46, 12), (40, 10)] {
             let f = frame(&mut app, w, h);
@@ -9603,7 +9606,7 @@ mod tests {
 
         for (what, enter_state) in cases {
             let mut app = sample_app();
-            app.handle_key(key(KeyCode::Char('i'), false)); // editor open
+            app.handle_key(key(KeyCode::Char('e'), false)); // editor open
             let _ = frame(&mut app, 80, 20);
             enter_state(&mut app);
             assert_ne!(app.input_owner(), Owner::None, "{what} owns the keyboard");
@@ -9625,7 +9628,7 @@ mod tests {
         // And with nobody owning it, those same keys DO act — the guarantee is
         // "not while typing", not "never".
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         assert_eq!(app.input_owner(), Owner::None);
         app.handle_key(key(KeyCode::Char('E'), false));
         assert_eq!(app.config_host, Host::Float, "the shortcut still works");
@@ -9648,7 +9651,7 @@ mod tests {
         let mut app = App::new(tree);
         let _ = frame(&mut app, 100, 20);
 
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.handle_key(key(KeyCode::Char('A'), false));
         assert_eq!(app.config_tab(), Tab::Alerts);
 
@@ -9680,7 +9683,7 @@ mod tests {
         );
         let mut app = App::new(tree);
         let focused = app.tree.focused_leaf().map(Tile::id);
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit
         app.handle_key(key(KeyCode::Char('E'), false)); // float it
         let _ = frame(&mut app, 100, 26);
         let r = app.config_rect.expect("the editor was drawn");
@@ -9729,7 +9732,7 @@ mod tests {
                 format!("line {i}"),
             );
         }
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         let _ = frame(&mut app, 90, 26);
         let r = app.config_rect.expect("the editor was drawn");
         let resp = app.response_rect.expect("the response pane was drawn");
@@ -9782,7 +9785,7 @@ mod tests {
             "/bots",
             serde_json::json!({"bots":[{"name":"b","instrument":"X","state":"one","position":"0"}]}),
         );
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
         app.handle_key(key(KeyCode::Char('F'), false)); // FILTERS
 
         // Walk down to the filters (the flat list runs columns first) and find
@@ -9839,7 +9842,7 @@ mod tests {
         let _ = frame(&mut app, 120, 24);
 
         // Editor A: SOURCE, scrolled down.
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.handle_key(key(KeyCode::Char('S'), false));
         app.handle_key(key(KeyCode::PageDown, false));
         let _ = frame(&mut app, 120, 24);
@@ -9848,7 +9851,7 @@ mod tests {
 
         // Editor B: opened fresh, on DETAIL, cursor moved to MODE.
         app.handle_key(alt(KeyCode::Char('l')));
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         assert_eq!(app.config_scroll, 0, "B opens at ITS top, not A's offset");
         let _ = frame(&mut app, 120, 24);
 
@@ -10120,7 +10123,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode → modal opens
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode → modal opens
 
         let source = frame(&mut app, 90, 26);
         assert!(
@@ -10159,7 +10162,7 @@ mod tests {
             "/entity/of/trader",
             serde_json::json!({"entities":[{"id":"entity:a1","props":{"state":"RUNNING"}}]}),
         );
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         let _ = frame(&mut app, 90, 26);
         assert_eq!(app.config_host, super::super::config_modal::Host::Inline);
         // Inline: the editor occupies the pane, so it starts at the pane's own
@@ -10205,7 +10208,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode → modal opens
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode → modal opens
         assert_eq!(app.config_tab(), Tab::Source);
         // It opens on the menu: the rail is where an operator starts.
         assert_eq!(app.config_side(), Side::Rail, "opens on the rail");
@@ -10280,7 +10283,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         assert_eq!(app.config_side(), Side::Rail);
 
         // The cell the open tab's mnemonic sits in, and the two tones it can
@@ -10337,7 +10340,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.handle_key(key(KeyCode::Enter, false)); // drop the list down
         assert!(app.config_picker.open, "the list is showing");
 
@@ -11036,7 +11039,7 @@ mod tests {
 
         for (what, act) in paths {
             let mut app = sample_app();
-            app.handle_key(key(KeyCode::Char('i'), false)); // open the editor
+            app.handle_key(key(KeyCode::Char('e'), false)); // open the editor
             assert!(app.config_modal_open(), "{what}: the editor opened");
             act(&mut app);
             // A REAL frame — the run loop re-syncs the widget instances from
@@ -11385,25 +11388,30 @@ mod tests {
         let _ = std::fs::remove_file(&app.layout_path);
     }
 
-    /// `i` is the ONLY way into a widget's edit mode.
+    /// `e` is the ONLY way into a widget's edit mode.
     ///
-    /// `e` used to work too, and a stray `e` then opened the config editor over
-    /// whatever the operator was looking at. Stray `e`s are not hypothetical:
-    /// many terminals deliver `Alt+e` as ESC followed by `e`, so a window
-    /// command becomes "escape, then edit" — which looks like the console
-    /// misbehaving rather than the chord being split.
+    /// ONE way in, whichever letter it is. Both used to work, and a widget with
+    /// two doors is a widget that opens by accident: the pane's CONFIGURATION
+    /// appearing over what the operator was reading is disorienting in a way
+    /// that a wrong cursor move is not.
+    ///
+    /// `e` was chosen over `i` deliberately — `i` is vim's insert and reads as
+    /// "type into this row", which is not what happens. The known cost: some
+    /// terminals deliver `Alt+e` as ESC then `e`, and `Alt-e` is the window
+    /// layer's toggle-split, so on those a split can arrive here instead. Esc
+    /// closes it.
     #[test]
-    fn only_i_opens_the_config_editor() {
+    fn only_e_opens_the_config_editor() {
         let mut app = sample_app();
         let _ = frame(&mut app, 100, 20);
 
-        app.handle_key(key(KeyCode::Char('e'), false));
-        let _ = frame(&mut app, 100, 20);
-        assert!(!app.config_modal_open(), "`e` does not open the editor");
-
         app.handle_key(key(KeyCode::Char('i'), false));
         let _ = frame(&mut app, 100, 20);
-        assert!(app.config_modal_open(), "`i` does");
+        assert!(!app.config_modal_open(), "`i` does not open the editor");
+
+        app.handle_key(key(KeyCode::Char('e'), false));
+        let _ = frame(&mut app, 100, 20);
+        assert!(app.config_modal_open(), "`e` does");
     }
 
     /// `:keys` answers the one question a keymap cannot answer for itself —
@@ -11909,7 +11917,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         let open = frame(&mut app, 90, 26);
         assert!(open.contains("config"), "editor opens: {open}");
 
@@ -11966,7 +11974,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         let _ = frame(&mut app, 90, 26); // draw once so the hit map exists
         assert!(!app.config_tab_hits.is_empty(), "tabs are hit-tested");
 
@@ -12011,7 +12019,7 @@ mod tests {
 
         // Inline (the default): the editor sits where the thing being
         // configured is, so it takes the pane over.
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         let inline = frame(&mut app, 90, 26);
         assert!(inline.contains("config"), "the editor is open: {inline}");
         assert!(inline.contains("FILTERS"), "{inline}");
@@ -12059,7 +12067,7 @@ mod tests {
 
         // `e` enters edit mode on the grid → the modal appears, centred, with
         // its tabs and both exits.
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         let open = frame(&mut app, 90, 26);
         assert!(open.contains("config"), "opens with edit mode: {open}");
         for t in ["SOURCE", "FILTERS", "ALERTS", "KEYMAP"] {
@@ -13582,7 +13590,7 @@ mod tests {
         let _ = frame(&mut app, 100, 24);
 
         // Open the editor on FILTERS and move the edit cursor well down.
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.handle_key(key(KeyCode::Char('F'), false));
         for _ in 0..30 {
             app.handle_key(key(KeyCode::Char('j'), false));
@@ -14041,7 +14049,7 @@ mod tests {
 
         // And with the editor open but on ANOTHER tab, which is one click away:
         // the click path reaches the config rail before the modal guard.
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.set_config_tab(super::super::config_modal::Tab::Filters);
         app.query_edit = Some("Ada".into());
         assert_ne!(app.input_owner(), Owner::TextField, "its tab is not showing");
@@ -14145,11 +14153,11 @@ mod tests {
                 app.handle_key(key(KeyCode::Enter, false));
             }
             Owner::Dropdown => {
-                app.handle_key(key(KeyCode::Char('i'), false));
+                app.handle_key(key(KeyCode::Char('e'), false));
                 app.config_picker.open = true;
             }
             Owner::TextField => {
-                app.handle_key(key(KeyCode::Char('i'), false));
+                app.handle_key(key(KeyCode::Char('e'), false));
                 // On the DETAIL tab, which is where the field is drawn — the
                 // owner predicate now requires it, because a buffer whose tab is
                 // not showing is the orphan state that froze the console.
@@ -15272,7 +15280,7 @@ mod tests {
             serde_json::json!({"entities":[{"id":"p1","props":{"pnl":-5}}]}),
         );
         app.sync_store();
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
                                                         // `a` opens ALERTS (where highlight rules live), then `h` on that tab
                                                         // adds one — the tab showing keeps its own letters.
         app.handle_key(key(KeyCode::Char('a'), false));
@@ -15320,7 +15328,7 @@ mod tests {
         );
         app.sync_store();
         // e (edit) → j (to 'state') → space (hide) writes the leaf config.
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.handle_key(key(KeyCode::Char('j'), false));
         app.handle_key(key(KeyCode::Char(' '), false));
         // The focused leaf's widget config now carries the hidden column.
@@ -15406,7 +15414,7 @@ mod tests {
             ]}),
         );
         app.sync_store();
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
         app.handle_key(key(KeyCode::Char('j'), false));
         app.handle_key(key(KeyCode::Char(' '), false)); // hide → SetConfig
         app.sync_store();
@@ -15627,7 +15635,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('i'), false)); // edit mode → modal opens
+        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode → modal opens
         app.set_config_tab(super::super::config_modal::Tab::Source);
         app.set_focused_source("books");
 
@@ -15679,7 +15687,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.set_config_tab(super::super::config_modal::Tab::Source);
         app.set_focused_source("");
         app.press_config_button(super::super::config_modal::Btn::Run);
@@ -15702,7 +15710,7 @@ mod tests {
             }],
         );
         let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('i'), false));
+        app.handle_key(key(KeyCode::Char('e'), false));
         app.set_config_tab(super::super::config_modal::Tab::Source);
         app.set_focused_source("books");
         app.query_edit = Some("SELECT 1".into());
