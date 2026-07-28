@@ -570,3 +570,84 @@ mod tests {
         assert!(err.to_string().contains("query"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod live {
+    //! Drives the real driver against a real SurrealDB, when one is listening.
+    //!
+    //! IGNORED by default — it needs a server, and a test that fails on a
+    //! machine without one teaches people to ignore failures. Run it with a
+    //! `surreal start --unauthenticated --bind 127.0.0.1:8000 memory` up:
+    //!
+    //! ```text
+    //! cargo test --lib surreal::live -- --ignored --nocapture
+    //! ```
+    //!
+    //! What it is FOR: every other test here parses a payload I wrote. This one
+    //! parses a payload SurrealDB wrote, which is the only way to find out that
+    //! its envelope carries `details`/`kind`/`type` fields alongside
+    //! `time`/`status`/`result` — `is_envelope` has to tolerate that, and would
+    //! not have been tested against it otherwise.
+    use super::*;
+    use crate::console::source::{Cancel, DataSource, Sink, SINK_CAPACITY};
+
+    #[tokio::test]
+    #[ignore = "needs a SurrealDB on 127.0.0.1:8000"]
+    async fn a_real_server_answers_and_the_rows_become_a_table() {
+        let mut cfg = Config::new("live", "surrealdb");
+        cfg.dsn = "http://127.0.0.1:8000".into();
+        cfg.namespace = "quant".into();
+        cfg.database = "console".into();
+        cfg.query = "SELECT sym, px, qty, side FROM trade ORDER BY px DESC;".into();
+        cfg.every = std::time::Duration::from_secs(3600);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(SINK_CAPACITY);
+        let sink = Sink::new(tx, std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        let (stop, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut src = SurrealSource::new(&cfg);
+        let run = tokio::spawn(async move { src.run(sink, Cancel::new(cancel_rx)).await });
+
+        let mut columns = Vec::new();
+        let mut rows = Vec::new();
+        let mut said = Vec::new();
+        // One poll's worth: the columns, the rows, and what the driver said.
+        for _ in 0..8 {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+                Ok(Some(crate::console::source::Event::Columns(c))) => columns = c,
+                Ok(Some(crate::console::source::Event::Rows(b))) => {
+                    rows = b.rows().to_vec();
+                }
+                Ok(Some(crate::console::source::Event::Note(Note::Said { text, .. }))) => {
+                    said.push(text);
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+            if !rows.is_empty() && !said.is_empty() {
+                break;
+            }
+        }
+        let _ = stop.send(true);
+        let _ = run.await;
+
+        let names: Vec<&str> = columns.iter().map(|c| c.key.as_str()).collect();
+        println!("columns: {names:?}");
+        println!("rows:    {}", rows.len());
+        for r in &rows {
+            let cells: Vec<&str> = r.cells.iter().map(|c| c.text.as_str()).collect();
+            println!("  {cells:?}");
+        }
+        println!("said:\n{}", said.join("\n"));
+
+        assert!(!rows.is_empty(), "the server's rows reached the table");
+        for want in ["sym", "px", "qty", "side"] {
+            assert!(names.contains(&want), "column {want} in {names:?}");
+        }
+        // The RESPONSE pane's content: a status line, then what the database
+        // actually sent — including the envelope fields this driver does not
+        // itself produce and therefore could not have invented.
+        let response = said.join("\n");
+        assert!(response.contains("OK \u{b7}"), "a status line: {response}");
+        assert!(response.contains("\"status\""), "and the raw envelope");
+    }
+}
