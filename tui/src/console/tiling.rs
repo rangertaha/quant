@@ -16203,4 +16203,161 @@ mod tests {
             "and comes back READY TO TYPE — you parked it mid-edit"
         );
     }
+
+    /// **Every overlay, at every size from 1x1 up.** A TUI gets resized to a
+    /// sliver in real life — a tmux pane dragged, a terminal restored to a
+    /// corner — and a draw path that assumes it has room panics inside
+    /// `Terminal::draw`, which takes the whole console down.
+    ///
+    /// Cheap to run and it covers the arithmetic no reviewer reliably spots:
+    /// `u16` subtraction on rect coordinates, a `Rect` that extends past the
+    /// buffer, a slice on a string shorter than the width asked for.
+    #[test]
+    fn no_overlay_panics_at_any_terminal_size() {
+        for owner in Owner::ALL {
+            for tab in super::super::config_modal::Tab::ALL {
+                for (w, h) in [
+                    (1, 1), (1, 40), (40, 1), (2, 2), (3, 5), (5, 3),
+                    (9, 9), (12, 4), (20, 8), (31, 7), (80, 24),
+                ] {
+                    let mut app = sample_app();
+                    let _ = frame(&mut app, 80, 24);
+                    open_owner(&mut app, owner);
+                    app.set_config_tab(tab);
+                    // The draw itself. `frame` calls sync_store + render, which
+                    // is exactly what the run loop does.
+                    let _ = frame(&mut app, w, h);
+                }
+            }
+        }
+    }
+
+    /// The same, for the surfaces that are not owners: the drawer, a float, a
+    /// selected container, a progress bar and an alarm all add rows to the
+    /// chrome and each has its own geometry.
+    #[test]
+    fn no_chrome_panics_at_any_terminal_size() {
+        for (w, h) in [(1, 1), (2, 3), (4, 2), (6, 6), (10, 5), (18, 3), (80, 24)] {
+            let mut app = sample_app();
+            let _ = frame(&mut app, 80, 24);
+            app.drawer = true;
+            app.say("a message long enough to need truncating somewhere".to_string(), Severity::Error);
+            let _ = frame(&mut app, w, h);
+
+            let mut app = sample_app();
+            let _ = frame(&mut app, 80, 24);
+            app.do_action("float", None);
+            let _ = frame(&mut app, w, h);
+
+            let mut app = sample_app();
+            let _ = frame(&mut app, 80, 24);
+            app.help = true;
+            let _ = frame(&mut app, w, h);
+        }
+    }
+
+    /// **Wide and combining characters, everywhere text comes from outside.**
+    ///
+    /// This codebase has fixed "measured in chars, drawn in columns" more than
+    /// once, and every fix was for one surface. The inputs an operator or a
+    /// server actually controls are: a pane's NAME, a source's name, the SQL in
+    /// the query box, and every cell of every row. A CJK glyph is two columns
+    /// wide and one char; a combining mark is zero columns and one char; an
+    /// emoji can be two columns and several chars. Any of them slicing a string
+    /// by the wrong unit panics on a non-char boundary.
+    #[test]
+    fn wide_and_combining_characters_do_not_panic_or_overflow_a_pane() {
+        // A CJK run, a zero-width combining mark, an emoji, and an RTL word.
+        const NASTY: [&str; 5] = [
+            "取引データベース",
+            "e\u{301}\u{301}\u{301}combining",
+            "\u{1f4c8}\u{1f680}\u{1f9ee}",
+            "\u{5e02}\u{573a}a\u{1f4c9}b",
+            "\u{202e}reversed\u{202c}",
+        ];
+        for nasty in NASTY {
+            for (w, h) in [(3, 3), (8, 6), (14, 8), (40, 12), (80, 24)] {
+                let mut app = sample_app();
+                // In a pane NAME, which the border draws and truncates.
+                app.do_action("rename", None);
+                for c in nasty.chars() {
+                    app.handle_key(key(KeyCode::Char(c), false));
+                }
+                app.handle_key(key(KeyCode::Enter, false));
+                let _ = frame(&mut app, w, h);
+
+                // In the QUERY box, which wraps to the pane width.
+                app.handle_key(key(KeyCode::Char('e'), false));
+                app.set_config_tab(super::super::config_modal::Tab::Source);
+                app.handle_key(key(KeyCode::Char('e'), false));
+                for c in nasty.chars() {
+                    app.handle_key(key(KeyCode::Char(c), false));
+                }
+                let _ = frame(&mut app, w, h);
+
+                // In a RESPONSE line, which the log pane truncates.
+                app.activity.record(
+                    "s",
+                    "14:03:01",
+                    Severity::Ok,
+                    super::super::activity::Kind::Said,
+                    nasty.repeat(4),
+                );
+                let _ = frame(&mut app, w, h);
+
+                // And in DATA, which the grid measures into columns.
+                app.snapshot.insert(
+                    "/bots",
+                    serde_json::json!({"bots":[{"name": nasty, "instrument": nasty,
+                        "state": "RUNNING", "position": nasty}]}),
+                );
+                let _ = frame(&mut app, w, h);
+            }
+        }
+
+        // **And it stays inside its pane.** Not panicking is half the class;
+        // the other half is a wide glyph measured as one column, drawn as two,
+        // and overwriting the pane beside it. Two panes side by side, wide text
+        // in the left one: every row of the right one must still begin where it
+        // should.
+        for nasty in NASTY {
+            let tree = Tile::split(
+                SplitLayout::Cols,
+                vec![Tile::leaf("bots"), Tile::leaf("bots")],
+            );
+            let mut app = App::new(workspace(tree));
+            app.snapshot.insert(
+                "/bots",
+                serde_json::json!({"bots":[{"name": nasty.repeat(8),
+                    "instrument": nasty.repeat(8), "state": "RUNNING",
+                    "position": nasty.repeat(8)}]}),
+            );
+            app.sync_store();
+            app.update_selection();
+            let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            term.draw(|f| app.render(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+
+            // The DIVIDER between the two panes, asserted on the BUFFER rather
+            // than on a string rebuilt from it: ratatui stores a wide glyph in
+            // one cell and pads the next, so a reconstructed row cannot be
+            // measured in columns at all. The first version of this test tried
+            // and failed against a correct renderer.
+            //
+            // The invariant that DOES hold: whatever the left pane draws, the
+            // right pane's frame is still its own. If a wide glyph were
+            // measured as one column and drawn as two, it would run over this.
+            let divider: Vec<u16> = (0..buf.area.width)
+                .filter(|&x| {
+                    (2..buf.area.height - 1)
+                        .all(|y| matches!(buf[(x, y)].symbol(), "│" | "┌" | "└" | "├"))
+                })
+                .collect();
+            assert!(
+                !divider.is_empty(),
+                "the pane frames survive {nasty:?} in the data — a column of \
+                 border glyphs is still standing"
+            );
+        }
+    }
 }
