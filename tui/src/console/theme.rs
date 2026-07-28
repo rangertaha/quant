@@ -76,11 +76,15 @@ pub struct Theme {
     /// A `char` and not a `String`, so the theme stays `Copy` — which the render
     /// walk depends on, since a container may override tokens for its subtree.
     ///
-    /// The default is `╱`: a diagonal is the resize idiom, it is the axis you
-    /// actually drag along from that corner, and it is Box Drawing — the one
-    /// block guaranteed present in any font already drawing the frame around it.
+    /// The default is `⤡` — a double-headed diagonal arrow, which says "drag
+    /// along this axis" more directly than a shape does.
+    ///
+    /// Its twin `⤢` runs NE↔SW, which is the axis this corner actually resizes
+    /// along; `⤡` runs NW↔SE. Both read as a resize handle, and this is the one
+    /// asked for. Either is a config line away.
+    ///
     /// It has been `◢` (a lower-right triangle on a TOP-right corner, pointing
-    /// away from the thing it grabs) and `◥`; it is a token now because which
+    /// away from the thing it grabs), `◥`, and `╱`; it is a token because which
     /// glyph reads as "grab here" is a matter of taste and of the font in front
     /// of the operator, and neither is settled from here.
     pub grip: char,
@@ -103,7 +107,7 @@ impl Theme {
             borders: Borders::ALL,
             border_focus_only: true,
             drawer_pct: 25,
-            grip: '╱',
+            grip: '⤡',
         }
     }
 
@@ -266,10 +270,11 @@ pub fn default_file() -> String {
 # drawer_pct = 25
 
 # The resize handle on a float's top-right corner. One character, one column.
-# A diagonal is the axis you drag along from that corner; the alternatives are
-# a matter of taste and of what your font actually has.
-#   \u{2571}  \u{25e5}  \u{25f9}  \u{2921}  \u{22f0}  +
-# grip = \"\u{2571}\"
+# A diagonal says which axis you drag along; the alternatives are a matter of taste
+# and of what your font actually has. \u{2922} is the NE-SW twin of the default,
+# which is the axis this corner really resizes along.
+#   \u{2921}  \u{2922}  \u{2571}  \u{25e5}  \u{25f9}  \u{22f0}  +
+# grip = \"\u{2921}\"
 
 # Colours, as #rrggbb or a named terminal colour.
 # accent = \"#56aaff\"
@@ -503,7 +508,12 @@ mod tests {
     #[test]
     fn the_grip_takes_one_column_or_is_refused() {
         let base = Theme::dark();
-        assert_eq!(base.grip, '\u{2571}', "a diagonal by default");
+        assert_eq!(base.grip, '\u{2921}', "a diagonal arrow by default");
+        assert_eq!(
+            super::super::text::cols(&base.grip.to_string()),
+            1,
+            "and one column, or it overruns the frame's corner"
+        );
 
         let set = |g: &str| -> (Theme, Vec<String>) {
             let overlay: Overlay =
