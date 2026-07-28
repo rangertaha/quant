@@ -27,7 +27,7 @@ use serde_json::Value;
 use super::grid::{Column, GridCell, GridRow};
 use super::widget::{Align, Tone};
 
-mod json;
+pub(crate) mod json;
 
 pub use json::rows_against;
 
@@ -129,6 +129,49 @@ impl Table {
             }
         }
         self.dedupe_keys();
+    }
+
+    /// Append streamed rows, keep the last `window`, and give each new row an
+    /// identity nothing already in the table holds.
+    ///
+    /// **Not `Table::new` over the accumulated window**, which is what the
+    /// supervisor did and which grew a key by a character per frame. The rows
+    /// already here have been through [`normalize`](Self::normalize), so their
+    /// keys are already disambiguated — re-running the dedup over them
+    /// re-disambiguates the disambiguation. On a stream whose records all carry
+    /// the same identity value (`{"symbol":"BTC-USD",...}`, every frame) that
+    /// compounds: with `WINDOW` at 5000 the newest key reached ~5 000
+    /// characters and the window held ~13 MB of key strings, all of it rehashed
+    /// on the UI thread on every frame. Appending only the new rows keeps the
+    /// longest key around a dozen characters.
+    ///
+    /// `seq` is how many rows this table has been given BEFORE these — the
+    /// supervisor's `received`. A collision is broken with that number rather
+    /// than with the row's position, because a position repeats once the window
+    /// starts dropping from the front, and a repeat is what forced the old code
+    /// to keep pushing characters. A count only goes up.
+    pub fn append(&mut self, rows: Vec<GridRow>, window: usize, seq: u64) {
+        let n = self.columns.len();
+        let mut keys: std::collections::HashSet<&str> =
+            self.rows.iter().map(|r| r.key.as_str()).collect();
+        let mut taken: Vec<GridRow> = Vec::with_capacity(rows.len());
+        for (i, mut row) in rows.into_iter().enumerate() {
+            row.cells.truncate(n);
+            while row.cells.len() < n {
+                row.cells.push(GridCell::text(""));
+            }
+            if keys.contains(row.key.as_str())
+                || taken.iter().any(|t: &GridRow| t.key == row.key)
+            {
+                row.key = format!("{}#{}", row.key, seq + i as u64);
+            }
+            taken.push(row);
+        }
+        keys.clear();
+        self.rows.extend(taken);
+        if self.rows.len() > window {
+            self.rows.drain(..self.rows.len() - window);
+        }
     }
 
     /// Suffix a repeated row key with its position, so no two rows share one

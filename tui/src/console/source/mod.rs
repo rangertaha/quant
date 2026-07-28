@@ -252,6 +252,28 @@ impl Sink {
         if last.as_ref() == Some(&columns) {
             return true;
         }
+        // A shape derived from REAL records is never replaced by the nameless
+        // placeholder a payload with no records shapes to.
+        //
+        // Here rather than in each driver: the sse driver learned this and
+        // carries a `!rows.is_empty()` guard with a paragraph explaining it,
+        // while the http poller — the one that hits it most, because
+        // `{"orders": []}` is what a flat account returns — did not. Its header
+        // collapsed to one blank column on every empty poll and came back on the
+        // next non-empty one, so the columns flickered with the data. The sink
+        // is the one place every driver goes through.
+        //
+        // `true`, because the question is "does the consumer have a shape" and
+        // it does — just not this one. The driver goes on to send the rows,
+        // which for an empty payload is an empty batch: the grid empties and
+        // keeps its header, which is what the placeholder was for.
+        if super::table::json::is_placeholder(&columns)
+            && last
+                .as_ref()
+                .is_some_and(|c| !super::table::json::is_placeholder(c))
+        {
+            return true;
+        }
         if self.offer(Event::Columns(columns.clone())) {
             *last = Some(columns);
             true
@@ -495,6 +517,52 @@ mod tests {
         // loss must be counted rather than swallowed.
         assert!(!sink.send(Batch::Replace(vec![])));
         assert_eq!(sink.dropped(), 1);
+    }
+
+    /// The nameless placeholder never replaces a shape derived from real
+    /// records — for EVERY driver, because the sink is where they all go.
+    ///
+    /// Regression: `Table::from_json` invents one nameless column for a payload
+    /// with no records, so an empty result still draws a header. The sse driver
+    /// learned not to adopt it and carries a `!rows.is_empty()` guard; the http
+    /// poller — which hits it most, since `{"orders": []}` is what a flat
+    /// account returns — did not. Its header collapsed to one blank column on
+    /// every empty poll and came back on the next non-empty one, so the columns
+    /// flickered with the data. A widget whose config names real column keys
+    /// rendered nothing at all while it was collapsed.
+    #[tokio::test]
+    async fn an_empty_payload_does_not_collapse_a_shape_the_source_already_has() {
+        let real = super::super::table::Table::from_json(&serde_json::json!([
+            {"symbol": "BTC-USD", "px": 1}
+        ]))
+        .columns;
+        let placeholder = super::super::table::Table::from_json(&serde_json::json!([])).columns;
+        assert!(
+            super::super::table::json::is_placeholder(&placeholder),
+            "the shape an empty payload makes: {placeholder:?}"
+        );
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let sink = Sink::new(tx, Arc::new(AtomicU64::new(0)));
+
+        assert!(sink.declare(real.clone()), "the real shape lands");
+        assert!(sink.declare(placeholder.clone()), "and the empty poll is fine");
+        // …but it did not go out, so the consumer keeps the header it has.
+        assert_eq!(rx.recv().await, Some(Event::Columns(real.clone())));
+        assert!(
+            rx.try_recv().is_err(),
+            "the placeholder was not sent over the top of it"
+        );
+        // The real shape is still what is in force, so it is not resent either.
+        assert!(sink.declare(real));
+        assert!(rx.try_recv().is_err(), "and no needless re-declaration");
+
+        // With NO shape yet, the placeholder IS adopted — that is what draws a
+        // header over an empty first result instead of a bare box.
+        let (tx, mut rx) = mpsc::channel(8);
+        let sink = Sink::new(tx, Arc::new(AtomicU64::new(0)));
+        assert!(sink.declare(placeholder.clone()));
+        assert_eq!(rx.recv().await, Some(Event::Columns(placeholder)));
     }
 
     /// A dropped column declaration is offered again; an accepted one is not.

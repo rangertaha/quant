@@ -379,13 +379,16 @@ fn apply(svc: &mut Service, ev: Event) {
                 Batch::Replace(rows) => {
                     svc.table = super::super::table::Table::new(svc.table.columns.clone(), rows);
                 }
+                // `Table::append`, NOT `Table::new` over the accumulated
+                // window: the rows already here are normalized, and re-running
+                // the dedup over them re-disambiguates the disambiguation. See
+                // the method — it cost 13 MB of key strings and rehashed all of
+                // them on the UI thread every frame.
+                //
+                // `received` was just advanced by `n`, so the count BEFORE this
+                // batch is what numbers its first row.
                 Batch::Append(rows) => {
-                    let mut all = std::mem::take(&mut svc.table.rows);
-                    all.extend(rows);
-                    if all.len() > WINDOW {
-                        all.drain(..all.len() - WINDOW);
-                    }
-                    svc.table = super::super::table::Table::new(svc.table.columns.clone(), all);
+                    svc.table.append(rows, WINDOW, svc.received - n as u64);
                 }
             }
             // Rows arriving is what "running" means. It also clears a stale
@@ -1162,6 +1165,52 @@ mod tests {
             "the OLDEST rows are dropped, not the newest"
         );
         assert_eq!(svc.received(), (WINDOW + 100) as u64, "the count is honest");
+    }
+
+    /// A stream whose records all carry the SAME identity value does not grow
+    /// its keys without bound.
+    ///
+    /// Regression: `Batch::Append` rebuilt the table with `Table::new` over the
+    /// accumulated window, so `dedupe_keys` ran again over keys it had already
+    /// disambiguated and pushed another character onto each. On a ticker feed
+    /// where every frame is `{"symbol":"BTC-USD",...}` the newest key reached
+    /// about `WINDOW` characters and the window held megabytes of key strings —
+    /// all of it rehashed inside `drain()`, on the UI thread, every frame.
+    #[tokio::test]
+    async fn a_stream_with_one_identity_does_not_grow_its_keys() {
+        let mut sup = Supervisor::new();
+        // One row per BATCH, the same identity every time — what an sse ticker
+        // sends. Separate batches, because it is the per-append rebuild that
+        // compounded.
+        //
+        // The growth only starts once the window is FULL — that is when the
+        // drain from the front makes a position repeat, and a repeated position
+        // is what sent the old code into its `push('#')` loop. So: one batch that
+        // fills the window, then a batch per frame after it. One character per
+        // BATCH, and the sink holds `SINK_CAPACITY` of them, so this is the most
+        // growth a single test can provoke — which is the point, since the real
+        // feed provokes it all day.
+        const AFTER: usize = 55;
+        let mut frames = vec![Batch::Append(vec![row("BTC-USD"); WINDOW])];
+        frames.extend((0..AFTER).map(|_| Batch::Append(vec![row("BTC-USD")])));
+        scripted(&mut sup, "s", vec![Step::Send(frames)]);
+        drain_until(&mut sup, "s", |s| {
+            s.received() >= (WINDOW + AFTER) as u64
+        })
+        .await;
+        let svc = sup.get("s").expect("svc");
+        let longest = svc.rows().iter().map(|r| r.key.len()).max().unwrap_or(0);
+        assert!(
+            longest < 20,
+            "a key grew to {longest} characters — the dedup is re-running over \
+             keys it already disambiguated"
+        );
+        // And the invariant they exist for still holds: no two rows share one.
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(
+            svc.rows().iter().all(|r| seen.insert(r.key.clone())),
+            "every row is still tellable from every other"
+        );
     }
 
     #[tokio::test]

@@ -139,7 +139,9 @@ fn columns(records: &[Value]) -> Vec<Column> {
     }
     if keys.is_empty() {
         // All scalars, or no records at all. One column either way, so an empty
-        // result still draws a header instead of a bare box.
+        // result still draws a header instead of a bare box. The no-records case
+        // is NAMELESS, and [`is_placeholder`] is how a consumer tells that shape
+        // from a real one.
         keys.push(if scalar { "value" } else { "" }.to_string());
     }
     keys.into_iter()
@@ -242,6 +244,19 @@ fn cell_text(v: Option<&Value>) -> String {
         // blank cell where there is data is a lie about the payload.
         Some(other) => other.to_string(),
     }
+}
+
+/// Is this the shape [`table`] invents for a payload with NO records?
+///
+/// One nameless column. It exists so an empty result still draws a header
+/// rather than a bare box — but it must never REPLACE a shape that was derived
+/// from real records, which is what [`super::super::source::Sink::declare`]
+/// uses this for. Defined next to the code that creates the placeholder so the
+/// two cannot drift: an sse driver learned this lesson and an http driver
+/// polling `{"orders": []}` had not, so its header collapsed and came back on
+/// every transition between flat and not.
+pub(crate) fn is_placeholder(columns: &[super::Column]) -> bool {
+    matches!(columns, [only] if only.key.is_empty())
 }
 
 #[cfg(test)]

@@ -6666,11 +6666,14 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // alternate screen by the time anyone could read it. So the operator's
         // symptom is a setting that silently does nothing. Re-checked here, on
         // the health board, where it survives.
-        for (who, stem) in [
-            ("config:settings", "settings"),
-            ("config:theme", "theme"),
-            ("config:sources", "sources"),
-        ] {
+        // Every file in the REGISTRY, not three of them by hand. The list was
+        // copied here and into two class tests, and each copy stopped at the
+        // files that existed when it was written.
+        for (who, stem) in super::config::all(&dir)
+            .into_iter()
+            .map(|f| (format!("config:{}", f.stem), f.stem))
+        {
+            let who = who.as_str();
             // Through `config::read`, which knows from the EXTENSION which parser
             // a file gets. This used to call `serde_json::from_str` on all three
             // regardless — and all three are TOML, seeded by `config::ensure` —

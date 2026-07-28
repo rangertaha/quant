@@ -86,10 +86,28 @@ impl Text {
     }
 }
 
-/// One config file: where it goes, and the text to write when it is absent.
+/// One config file: where it goes, the text to write when it is absent, and
+/// enough about it that a consumer never has to re-type the list.
+///
+/// `stem` and `template` are here because the list was being hand-copied. Three
+/// places had to enumerate "all the config files" — the parser class test, the
+/// empty-on-purpose class test, and the startup health re-check — and each kept
+/// its own array, so `commands`, `actions` and `middleware` were seeded and read
+/// while being checked by none of them. The registry now carries what its
+/// consumers need, and they iterate it.
 pub struct File {
     pub path: PathBuf,
     pub default: String,
+    /// The file name without its extension — what [`read`] takes.
+    pub stem: &'static str,
+    /// EMPTY ON PURPOSE: shipped entirely commented out, so it is a starting
+    /// point to uncomment rather than a set of values it pins.
+    ///
+    /// An active line pins the value: a later change to the built-in default
+    /// would never reach an operator who had started the console once, and they
+    /// would have no way to know why. `theme.toml` shipped
+    /// `border_type = "plain"` uncommented and did exactly that.
+    pub template: bool,
 }
 
 /// Every console config file, in the order they are reported.
@@ -98,30 +116,48 @@ pub fn all(config_dir: &Path) -> Vec<File> {
         File {
             path: super::settings::path(config_dir),
             default: super::settings::default_file(),
+            stem: "settings",
+            template: false,
         },
         File {
             path: super::theme::path(config_dir),
             default: super::theme::default_file(),
+            stem: "theme",
+            template: true,
         },
+        // Not a template: it ships the built-in sources as REAL entries, so
+        // there is something to pick on the SOURCE tab of a fresh install.
         File {
             path: super::sources::path(config_dir),
             default: super::sources::default_file(),
+            stem: "sources",
+            template: false,
         },
+        // Nor this one — it is asserted elsewhere to bind nothing, which is a
+        // stronger statement than being commented out.
         File {
             path: super::trie::path(config_dir),
             default: super::trie::default_file(),
+            stem: "keybindings",
+            template: false,
         },
         File {
             path: super::command::path(config_dir),
             default: super::command::default_file(),
+            stem: "commands",
+            template: true,
         },
         File {
             path: super::action::path(config_dir),
             default: super::action::default_file(),
+            stem: "actions",
+            template: true,
         },
         File {
             path: super::middleware::path(config_dir),
             default: super::middleware::default_file(),
+            stem: "middleware",
+            template: true,
         },
     ]
 }
@@ -223,7 +259,10 @@ mod tests {
     fn a_seeded_toml_file_is_readable_by_the_parser_its_name_implies() {
         let dir = tempfile::tempdir().expect("tempdir");
         ensure(dir.path());
-        for stem in ["settings", "theme", "sources", "keybindings", "commands", "actions"] {
+        // From the REGISTRY, not a hand-typed list. The list was copied into
+        // three places and every one of them was missing the files added most
+        // recently — which are exactly the ones least likely to have been tried.
+        for stem in all(dir.path()).into_iter().map(|f| f.stem) {
             let (path, text) = read(dir.path(), stem)
                 .unwrap_or_else(|| panic!("{stem} was seeded"));
             assert!(
@@ -261,12 +300,14 @@ mod tests {
     /// asserted to bind nothing by the test above.
     #[test]
     fn the_empty_on_purpose_templates_have_no_active_setting() {
-        let templates: [(&str, String); 3] = [
-            ("theme", super::super::theme::default_file()),
-            ("commands", super::super::command::default_file()),
-            ("actions", super::super::action::default_file()),
-        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let templates = all(dir.path())
+            .into_iter()
+            .filter(|f| f.template)
+            .map(|f| (f.stem, f.default));
+        let mut checked = 0;
         for (name, text) in templates {
+            checked += 1;
             for (n, line) in text.lines().enumerate() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -283,6 +324,7 @@ mod tests {
                 );
             }
         }
+        assert!(checked >= 4, "the registry lost its templates");
     }
 
     /// Every seeded file parses — an operator opening one should find a starting
