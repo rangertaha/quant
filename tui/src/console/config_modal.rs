@@ -157,6 +157,27 @@ impl Tab {
     }
 }
 
+/// Which half of the editor the keyboard is driving.
+///
+/// The editor is two panes side by side — a menu on the left, the tab's content
+/// on the right — and until this existed the arrows drove only the menu. All
+/// four cycled the rail, and the body's cursor was reachable solely through
+/// `j`/`k`, which an operator who had just clicked a tab with the mouse has no
+/// reason to guess.
+///
+/// `←`/`→` now move BETWEEN the panes and `↑`/`↓` move WITHIN whichever holds
+/// the keyboard — the motion every two-pane interface uses, from a file manager
+/// to a settings dialog. `j`/`k` still reach the body from either side, so the
+/// keyboard-only path that existed before is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Side {
+    /// The tab rail down the left edge.
+    #[default]
+    Rail,
+    /// The tab's content, right of the divider.
+    Body,
+}
+
 /// THE dropdown: shut, or open over a list of choices.
 ///
 /// One component, used by every list the editor drops down — the data source on
@@ -453,6 +474,17 @@ pub struct View<'a> {
     pub config: &'a Value,
     /// The data-source dropdown's state.
     pub picker: &'a Picker,
+    /// Which of the editor's two panes has the keyboard — see [`Side`].
+    ///
+    /// `None` when this editor is not the focused one, and so has no keyboard to
+    /// hand to either pane. Several editors can be on screen at once (every
+    /// pane in edit mode draws one) and only one of them is being driven; a lit
+    /// cursor in each is several cursors with nothing saying which the keys
+    /// reach.
+    ///
+    /// Drawn, not merely tracked: a focus that moves invisibly is a focus the
+    /// operator has to discover by pressing something and seeing what happens.
+    pub side: Option<Side>,
     /// The query being typed into the SOURCE body, if it is being typed.
     ///
     /// `None` means "show what is stored". The buffer lives in the app beside
@@ -517,7 +549,12 @@ pub fn render(
 
     let rail_w = rail_width();
     let footer_top = inner.y + inner.height - FOOTER_H;
-    let tabs = render_rail(f, theme, tab, inner, rail_w, footer_top);
+    // Which pane is LIVE — has the keyboard. `None` (an editor that is not the
+    // focused pane) makes neither live, so an unfocused editor marks its tab
+    // without competing with the one being driven.
+    let rail_live = v.side == Some(Side::Rail);
+    let body_live = v.side == Some(Side::Body);
+    let tabs = render_rail(f, theme, tab, rail_live, inner, rail_w, footer_top);
     let save_hits = render_save(f, theme, inner, rail_w);
 
     // Everything right of the rail: a header row, the body, and the footer.
@@ -570,12 +607,13 @@ pub fn render(
                 rule_lines(theme, config, "filters", filter_line),
                 super::grid::EditSection::Filter,
                 v.selection,
+                body_live,
             ),
             v.scroll,
             marked_line(v.selection, super::grid::EditSection::Filter).filter(|_| v.follow_selection),
         ),
         Tab::Alerts => {
-            let (lines, marked) = alert_lines(theme, config, v.selection);
+            let (lines, marked) = alert_lines(theme, config, v.selection, body_live);
             render_scrolled(
                 f,
                 theme,
@@ -594,6 +632,7 @@ pub fn render(
                 action_lines(theme, v.actions),
                 super::grid::EditSection::Action,
                 v.selection,
+                body_live,
             ),
             v.scroll,
             marked_line(v.selection, super::grid::EditSection::Action).filter(|_| v.follow_selection),
@@ -753,6 +792,7 @@ fn render_rail(
     f: &mut Frame,
     theme: &Theme,
     tab: Tab,
+    live: bool,
     inner: Rect,
     _rail_w: u16,
     footer_top: u16,
@@ -763,7 +803,18 @@ fn render_rail(
     // on whichever was touched last.
     let labels: Vec<&str> = Tab::ALL.iter().map(|t| t.as_str()).collect();
     let active = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
-    super::ui::rail(f, theme, &labels, &Tab::keys(), active, inner, footer_top)
+    super::ui::rail(
+        f,
+        theme,
+        &super::ui::Rail {
+            labels: &labels,
+            keys: &Tab::keys(),
+            active,
+            live,
+        },
+        inner,
+        footer_top,
+    )
         .into_iter()
         .map(|(x0, x1, y, i)| (x0, x1, y, Tab::ALL[i]))
         .collect()
@@ -1248,8 +1299,9 @@ fn keymap_lines(theme: &Theme) -> Vec<Line<'static>> {
         // omit — the only way to reach that tab by key, missing from the one
         // place that documents the keys.
         ("D S F A C M", "jump straight to a tab"),
-        ("↑ ↓ ← →", "move along the rail"),
-        ("j k", "move the cursor in the body"),
+        ("← →", "move between the menu and the body"),
+        ("↑ ↓", "move within whichever has the keyboard"),
+        ("j k", "move the cursor in the body, from either side"),
         ("Enter", "open the data-source list"),
         // The ACTIONS list is the second place space means "switch this", after
         // the columns list — one gesture, two lists.
@@ -1286,6 +1338,7 @@ fn mark_selected(
     mut lines: Vec<Line<'static>>,
     section: super::grid::EditSection,
     selection: Option<(super::grid::EditSection, usize)>,
+    live: bool,
 ) -> Vec<Line<'static>> {
     if let Some((sel_section, i)) = selection {
         if sel_section == section {
@@ -1293,12 +1346,18 @@ fn mark_selected(
                 // A leading marker AND the cursor tone: the tone alone is easy
                 // to miss on a themed terminal, and the marker alone reads as
                 // decoration.
-                let mut spans = vec![Span::styled("▸", theme.cursor())];
+                //
+                // `live` is whether the BODY has the keyboard. A dim band when
+                // it does not — the row is still the one `j`/`k` and `d` act on,
+                // so it must stay marked, but two full-accent cursors on screen
+                // at once say nothing about which one the arrows reach.
+                let tone = theme.cursor_on(live);
+                let mut spans = vec![Span::styled("▸", tone)];
                 spans.extend(
                     line.spans
                         .iter()
                         .cloned()
-                        .map(|sp| Span::styled(sp.content, sp.style.patch(theme.cursor()))),
+                        .map(|sp| Span::styled(sp.content, sp.style.patch(tone))),
                 );
                 *line = Line::from(spans);
             }
@@ -1401,6 +1460,7 @@ fn alert_lines(
     theme: &Theme,
     config: &Value,
     selection: Option<(super::grid::EditSection, usize)>,
+    live: bool,
 ) -> (Vec<Line<'static>>, Option<usize>) {
     let rows = |key: &str, fallback: &str| -> Vec<Line<'static>> {
         config
@@ -1438,12 +1498,14 @@ fn alert_lines(
         rows("alerts", "low"),
         super::grid::EditSection::Alert,
         selection,
+        live,
     );
     let highlights = mark_selected(
         theme,
         rows("highlights", "text"),
         super::grid::EditSection::Highlight,
         selection,
+        live,
     );
     // An ALERT selection is already a line index — the alerts are the first
     // thing drawn.
@@ -1695,6 +1757,9 @@ mod tests {
                 selection,
                 // The tests that pass a selection are asserting the window
                 // FOLLOWS it, which is the state right after the cursor moved.
+                // Tests draw the editor as the pane being DRIVEN unless they say
+                // otherwise — that is the state every assertion here is about.
+                side: Some(Side::Rail),
                 follow_selection: true,
                 prompt: None,
             };
@@ -1740,6 +1805,9 @@ mod tests {
                 query: None,
                 scroll: 0,
                 selection: None,
+                // Tests draw the editor as the pane being DRIVEN unless they say
+                // otherwise — that is the state every assertion here is about.
+                side: Some(Side::Rail),
                 follow_selection: false,
                 prompt: None,
             };
@@ -1771,6 +1839,9 @@ mod tests {
                 query: None,
                 scroll: 0,
                 selection: None,
+                // Tests draw the editor as the pane being DRIVEN unless they say
+                // otherwise — that is the state every assertion here is about.
+                side: Some(Side::Rail),
                 follow_selection: false,
                 prompt: None,
             };
@@ -1804,6 +1875,9 @@ mod tests {
                 query: None,
                 scroll,
                 selection: None,
+                // Tests draw the editor as the pane being DRIVEN unless they say
+                // otherwise — that is the state every assertion here is about.
+                side: Some(Side::Rail),
                 follow_selection: false,
                 prompt: None,
             };
@@ -2116,6 +2190,9 @@ mod tests {
                 query: None,
                 scroll: 0,
                 selection: None,
+                // Tests draw the editor as the pane being DRIVEN unless they say
+                // otherwise — that is the state every assertion here is about.
+                side: Some(Side::Rail),
                 follow_selection: false,
                 prompt: None,
             };
@@ -2428,6 +2505,9 @@ mod tests {
                 query: None,
                 scroll: 0,
                 selection: None,
+                // Tests draw the editor as the pane being DRIVEN unless they say
+                // otherwise — that is the state every assertion here is about.
+                side: Some(Side::Rail),
                 follow_selection: false,
                 prompt: None,
             };

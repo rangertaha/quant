@@ -215,6 +215,24 @@ pub fn hints(theme: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
+/// What a [`rail`] is showing: its labels, their mnemonics, which one is open,
+/// and whether the rail itself has the keyboard.
+pub struct Rail<'a> {
+    /// The menu entries, top to bottom.
+    pub labels: &'a [&'a str],
+    /// The key that jumps to each, in `labels` order — the letter the rail lights.
+    pub keys: &'a [char],
+    /// Which entry is open.
+    pub active: usize,
+    /// Whether the RAIL has the keyboard.
+    ///
+    /// A rail that is merely SHOWING which entry is open — because the operator
+    /// is driving the body beside it, or a different pane entirely — marks its
+    /// row without claiming the accent. See [`Theme::cursor_on`]: two lit
+    /// cursors on one screen say nothing about which the arrows reach.
+    pub live: bool,
+}
+
 /// A **mnemonic rail** — a vertical menu of labels with each first letter lit.
 ///
 /// The config editor had this and the help page wanted the same thing, which is
@@ -229,15 +247,24 @@ pub fn hints(theme: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
 /// Returns where each label landed, as `(x0, x1, y, index)`, so clicks route to
 /// the same rows that were drawn — derived from the draw rather than computed
 /// again, which is how a strip comes to look right and click one row off.
+///
+/// Takes its four descriptive pieces as one [`Rail`] rather than four
+/// parameters, for the reason `config_modal::View` gives: they describe the same
+/// menu and travel together, so a caller cannot pass one rail's labels beside
+/// another's mnemonics.
 pub fn rail(
     f: &mut Frame,
     theme: &Theme,
-    labels: &[&str],
-    keys: &[char],
-    active: usize,
+    r: &Rail,
     area: Rect,
     stop_at: u16,
 ) -> Vec<(u16, u16, u16, usize)> {
+    let Rail {
+        labels,
+        keys,
+        active,
+        live,
+    } = *r;
     let w = rail_width(labels);
     let mut hits = Vec::new();
     for (i, label) in labels.iter().enumerate() {
@@ -259,11 +286,11 @@ pub fn rail(
         };
         let pad = (w as usize).saturating_sub(super::text::cols(label));
         let (key_style, rest_style) = if on {
-            (theme.cursor(), theme.cursor())
+            (theme.cursor_on(live), theme.cursor_on(live))
         } else {
             (theme.focus(), theme.muted())
         };
-        let fill = if on { theme.cursor() } else { theme.muted() };
+        let fill = if on { theme.cursor_on(live) } else { theme.muted() };
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(head.to_string(), rest_style),

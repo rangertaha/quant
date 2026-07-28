@@ -168,6 +168,35 @@ impl Theme {
             .add_modifier(Modifier::BOLD)
     }
 
+    /// **THE cursor row, in a list that may or may not hold the keyboard.**
+    ///
+    /// Every list in the console has two of these states and they are not the
+    /// same picture: the row the keys are about to act on, and the row a list
+    /// is *remembering* while the operator drives something else. Drawing both
+    /// at full accent puts three or four cursors on screen — the config rail,
+    /// the config body, the grid under it — with nothing saying which one the
+    /// arrows reach.
+    ///
+    /// It went wrong in exactly that shape: the editor's rail drew its active
+    /// tab at [`Self::cursor`] whether or not that editor was the focused pane,
+    /// so a screen with two panes in edit mode showed two lit rails.
+    ///
+    /// New lists route through here rather than picking a tone. Passing the
+    /// answer is the point of the argument — a call site that cannot say
+    /// whether it has the keyboard is a call site that has not been told, which
+    /// is the bug.
+    ///
+    /// Deliberately the same band as [`Self::selected`]: "selected but not
+    /// live" and "selected by a visual-mode drag" are one idea to the eye, and
+    /// two tones for it would be a distinction the operator has to learn.
+    pub fn cursor_on(&self, focused: bool) -> Style {
+        if focused {
+            self.cursor()
+        } else {
+            self.selected()
+        }
+    }
+
     /// A visual-mode selected row — a lifted band, distinct from the cursor.
     pub fn selected(&self) -> Style {
         Style::default().bg(self.border).fg(self.text)

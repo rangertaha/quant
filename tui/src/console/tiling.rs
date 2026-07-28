@@ -946,6 +946,8 @@ pub struct App {
     /// The tab the FOCUSED editor is showing. Every other editor's is parked in
     /// `editors`.
     config_tab: super::config_modal::Tab,
+    /// Which pane of the FOCUSED editor the arrows drive — the rail or the body.
+    config_side: super::config_modal::Side,
     /// The parked state of every editor that is open but NOT focused, keyed by
     /// leaf id. Dropped when a leaf stops editing, so it cannot outlive the
     /// tree.
@@ -1229,6 +1231,9 @@ const ALERT_LOG_CAP: usize = 200;
 #[derive(Debug, Default, Clone)]
 struct EditorState {
     tab: super::config_modal::Tab,
+    /// Which pane of the editor the arrows drive — parked with the rest, so
+    /// coming back to a pane finds the keyboard where it was left.
+    side: super::config_modal::Side,
     scroll: usize,
     picker: super::config_modal::Picker,
     /// A half-typed query, parked with its editor so switching panes and coming
@@ -1523,6 +1528,7 @@ impl App {
             picker: None,
             form: None,
             config_tab: super::config_modal::Tab::default(),
+            config_side: super::config_modal::Side::default(),
             editors: std::collections::HashMap::new(),
             editor_focus: None,
             config_host: super::config_modal::Host::Inline,
@@ -2700,27 +2706,44 @@ impl App {
         // `Ctrl-w h` and `Ctrl-w l` all silently changed tabs instead.
         let editing_keys = self.config_modal_open() && !self.pending.is_active();
         // While the config modal is open (the focused widget is in edit mode),
-        // ALL FOUR arrows move the rail: ↑/↓ along it as it is drawn, ←/→ as a
-        // horizontal spelling of the same step. The rail is a vertical menu, so
-        // ↑/↓ is the motion the operator reaches for first; ←/→ predate it and
-        // stay because the tabs are also "a strip you cycle".
+        // the arrows drive the editor as the TWO PANES it is: `←`/`→` move
+        // between the rail and the body, `↑`/`↓` move within whichever holds
+        // the keyboard.
         //
-        // The body keeps `j`/`k` — the grid's edit cursor runs down
-        // columns/filters/highlights/alerts and needs its own vertical motion.
-        // Arrows drive the chrome, hjkl drives the content.
+        // All four used to cycle the rail — `←`/`→` as "a horizontal spelling of
+        // the same step". That left the body reachable only by `j`/`k`, which an
+        // operator who reached the tab by clicking it has no reason to guess,
+        // and it spent two keys saying what one already said.
+        //
+        // `j`/`k` still reach the body from EITHER side, unchanged: they fall
+        // through this whole chain to the widget, whose edit cursor runs down
+        // columns/filters/alerts/actions. So the keyboard path that existed
+        // before still works, and `←`/`→` add the one that did not.
         //
         // Not while the grid is capturing text: a rule prompt is mid-sentence,
-        // and moving the tab out from under it would strand what was typed.
+        // and moving the tab or the pane out from under it would strand what was
+        // typed.
         if editing_keys && !self.focused_wants_raw() {
             use crossterm::event::KeyCode;
-            let dir = match k.code {
-                KeyCode::Right | KeyCode::Down => Some(1),
-                KeyCode::Left | KeyCode::Up => Some(-1),
-                _ => None,
-            };
-            if let Some(dir) = dir {
-                self.set_config_tab(self.config_tab().cycle(dir));
-                return;
+            use super::config_modal::Side;
+            match k.code {
+                KeyCode::Left => {
+                    self.set_config_side(Side::Rail);
+                    return;
+                }
+                KeyCode::Right => {
+                    self.set_config_side(Side::Body);
+                    return;
+                }
+                // On the rail, up and down walk it. On the body they are the
+                // body's own motion and fall through to the widget, which reads
+                // them exactly as it reads `j`/`k`.
+                KeyCode::Up | KeyCode::Down if self.config_side() == Side::Rail => {
+                    let dir = if k.code == KeyCode::Down { 1 } else { -1 };
+                    self.set_config_tab(self.config_tab().cycle(dir));
+                    return;
+                }
+                _ => {}
             }
         }
         // `^E` hands the source SQL to the operator's own editor. Flagged
@@ -2980,6 +3003,7 @@ impl App {
                 prev,
                 EditorState {
                     tab: self.config_tab,
+                    side: self.config_side,
                     scroll: self.config_scroll,
                     picker: std::mem::take(&mut self.config_picker),
                     // The query buffer parks with its editor, so switching panes
@@ -2992,10 +3016,30 @@ impl App {
             .and_then(|id| self.editors.remove(&id))
             .unwrap_or_default();
         self.config_tab = next.tab;
+        self.config_side = next.side;
         self.config_scroll = next.scroll;
         self.config_picker = next.picker;
         self.query_edit = next.query_edit;
         self.editor_focus = now;
+    }
+
+    /// Which pane of the FOCUSED editor the arrows are driving.
+    fn config_side(&self) -> super::config_modal::Side {
+        self.config_side
+    }
+
+    /// Move the keyboard between the editor's two panes.
+    ///
+    /// Deliberately NOT called from [`Self::set_config_tab`]: a mnemonic pressed
+    /// while the body has the keyboard picks a tab without taking the keyboard
+    /// back, which is what makes press-to-go-then-press-to-act still read as one
+    /// gesture. A CLICK on the rail does move it, because the pointer said which
+    /// pane it meant.
+    fn set_config_side(&mut self, side: super::config_modal::Side) {
+        if self.config_side != side {
+            self.config_side = side;
+            self.dirty = true;
+        }
     }
 
     /// Show a config tab, from a key or a click.
@@ -5099,6 +5143,10 @@ impl App {
                 .iter()
                 .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
             {
+                // Clicking a rail row moves the keyboard there too: the pointer
+                // named the pane, so the arrows should walk the menu that was
+                // just touched rather than whatever was last driven.
+                self.set_config_side(super::config_modal::Side::Rail);
                 if self.config_tab() != tab {
                     self.set_config_tab(tab);
                     self.dirty = true;
@@ -6384,6 +6432,10 @@ impl App {
                 } else {
                     None
                 },
+                // An unfocused editor is drawn on the rail: it is not driving
+                // anything, and showing its body lit would put two cursors on
+                // screen with no way to tell which the keys reach.
+                side: focused.then_some(self.config_side),
                 // Only the FOCUSED editor scrolls: the offset follows the keys,
                 // and the keys follow the focus.
                 scroll: if focused {
@@ -6799,11 +6851,19 @@ impl App {
         super::ui::rail(
             f,
             &self.theme,
-            &labels,
-            // The help rail's tabs all start with distinct letters, so their
-            // mnemonics are their initials.
-            &labels.iter().filter_map(|l| l.chars().next()).collect::<Vec<char>>(),
-            self.help_tab,
+            &super::ui::Rail {
+                labels: &labels,
+                // The help rail's tabs all start with distinct letters, so
+                // their mnemonics are their initials.
+                keys: &labels
+                    .iter()
+                    .filter_map(|l| l.chars().next())
+                    .collect::<Vec<char>>(),
+                active: self.help_tab,
+                // The help page is one pane: its rail always has the keyboard,
+                // because there is nothing else on the page to give it to.
+                live: true,
+            },
             inner,
             inner.y + inner.height,
         );
@@ -9898,13 +9958,13 @@ mod tests {
         assert_eq!(app.config_tab(), super::super::config_modal::Tab::Keymap);
     }
 
-    /// All four arrows walk the config rail — `↑`/`↓` along it as it is drawn,
-    /// `←`/`→` as the horizontal spelling of the same step. `j`/`k` stay with
-    /// the body's cursor, so the menu and the tab's contents never fight over
-    /// one motion.
+    /// The editor is two panes and the arrows treat it as two: `←`/`→` move
+    /// BETWEEN the rail and the body, `↑`/`↓` move WITHIN whichever has the
+    /// keyboard. `j`/`k` still reach the body from either side, so the path that
+    /// worked before this existed still works.
     #[test]
-    fn arrows_walk_the_config_rail_and_leave_jk_to_the_body() {
-        use super::super::config_modal::Tab;
+    fn arrows_move_between_the_config_panes_and_within_the_one_that_has_focus() {
+        use super::super::config_modal::{Side, Tab};
         let tree = Tile::split(
             SplitLayout::Tabbed,
             vec![Tile::Leaf {
@@ -9916,6 +9976,8 @@ mod tests {
         let mut app = App::new(tree);
         app.handle_key(key(KeyCode::Char('i'), false)); // edit mode → modal opens
         assert_eq!(app.config_tab(), Tab::Source);
+        // It opens on the menu: the rail is where an operator starts.
+        assert_eq!(app.config_side(), Side::Rail, "opens on the rail");
 
         // Down walks the rail as it is drawn, all the way round.
         for expect in Tab::ALL.iter().cycle().skip(1).take(Tab::ALL.len()) {
@@ -9929,21 +9991,104 @@ mod tests {
         app.handle_key(key(KeyCode::Up, false));
         assert_eq!(app.config_tab(), last, "↑ wraps to the last tab");
         app.handle_key(key(KeyCode::Up, false));
-        assert_eq!(app.config_tab(), Tab::ALL[Tab::ALL.len() - 2], "and on up");
-        // ←/→ are the same step, spelled horizontally.
-        app.handle_key(key(KeyCode::Right, false));
-        assert_eq!(app.config_tab(), last);
-        app.handle_key(key(KeyCode::Left, false));
-        assert_eq!(app.config_tab(), Tab::ALL[Tab::ALL.len() - 2]);
+        let parked = Tab::ALL[Tab::ALL.len() - 2];
+        assert_eq!(app.config_tab(), parked, "and on up");
 
-        // `j`/`k` belong to the body — they must NOT move the rail.
+        // → crosses to the body, and leaves the tab alone getting there.
+        app.handle_key(key(KeyCode::Right, false));
+        assert_eq!(app.config_side(), Side::Body, "→ moves to the body");
+        assert_eq!(app.config_tab(), parked, "→ does not also change the tab");
+
+        // With the body holding the keyboard, ↑/↓ are the BODY's motion — the
+        // rail must not move under them. This is the whole point of the change:
+        // before it, ↓ here would have stepped the menu.
+        app.handle_key(key(KeyCode::Down, false));
+        app.handle_key(key(KeyCode::Down, false));
+        app.handle_key(key(KeyCode::Up, false));
+        assert_eq!(
+            app.config_tab(),
+            parked,
+            "↑/↓ drive the body once the body has focus"
+        );
+        assert_eq!(app.config_side(), Side::Body, "and the side is unchanged");
+
+        // ← crosses back, and the rail answers to ↑/↓ again.
+        app.handle_key(key(KeyCode::Left, false));
+        assert_eq!(app.config_side(), Side::Rail, "← moves to the rail");
+        app.handle_key(key(KeyCode::Down, false));
+        assert_eq!(app.config_tab(), last, "the rail moves again");
+
+        // `j`/`k` belong to the body from EITHER side — they must never move
+        // the rail, even while the rail is the one holding the keyboard.
+        assert_eq!(app.config_side(), Side::Rail);
         app.handle_key(key(KeyCode::Char('j'), false));
         app.handle_key(key(KeyCode::Char('k'), false));
         assert_eq!(
             app.config_tab(),
-            Tab::ALL[Tab::ALL.len() - 2],
+            last,
             "hjkl drives the content, not the menu"
         );
+    }
+
+    /// The pane holding the keyboard is VISIBLY the one holding it.
+    ///
+    /// A focus that moves invisibly is a focus the operator discovers by
+    /// pressing something and seeing what happens. The rail's open tab is drawn
+    /// as the live cursor while the rail has the keyboard and as a quiet band
+    /// once the body takes it — [`Theme::cursor_on`], the one answer to
+    /// "selected, but is this list live?".
+    #[test]
+    fn the_config_pane_with_the_keyboard_is_the_one_drawn_live() {
+        use super::super::config_modal::Side;
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::Leaf {
+                id: Tile::leaf("x").id(),
+                name: None,
+                widget: spec_from_pick("table:trader"),
+            }],
+        );
+        let mut app = App::new(tree);
+        app.handle_key(key(KeyCode::Char('i'), false));
+        assert_eq!(app.config_side(), Side::Rail);
+
+        // The cell the open tab's mnemonic sits in, and the two tones it can
+        // take. Read from the buffer rather than asserted as a colour literal,
+        // so retuning the theme does not break the test.
+        let live = app.theme.cursor_on(true);
+        let quiet = app.theme.cursor_on(false);
+        assert_ne!(live, quiet, "the two states must be TELLABLE APART");
+
+        let tone_of_open_tab = |app: &mut App| -> ratatui::style::Style {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 26)).unwrap();
+            term.draw(|f| app.render(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            // SOURCE is the open tab and the first rail row; find its `S`.
+            let (x, y) = (0..buf.area.height)
+                .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+                .find(|&(x, y)| {
+                    buf[(x, y)].symbol() == "S"
+                        && (0..6).all(|i| {
+                            buf.area.width > x + i
+                                && buf[(x + i, y)].symbol() == &"SOURCE"[i as usize..=i as usize]
+                        })
+                })
+                .expect("the SOURCE rail row is on screen");
+            buf[(x, y)].style()
+        };
+
+        let on_rail = tone_of_open_tab(&mut app);
+        app.handle_key(key(KeyCode::Right, false));
+        assert_eq!(app.config_side(), Side::Body);
+        let on_body = tone_of_open_tab(&mut app);
+
+        assert_ne!(
+            on_rail, on_body,
+            "the rail must LOOK different once the body has the keyboard"
+        );
+        assert_eq!(on_rail.bg, live.bg, "rail focused: the live cursor");
+        assert_eq!(on_body.bg, quiet.bg, "body focused: the rail goes quiet");
     }
 
     /// An open dropdown owns the arrows: `↑`/`↓` move its highlight. Binding the
@@ -11691,10 +11836,12 @@ mod tests {
         }
         assert!(open.contains("SAVE"), "the save button: {open}");
 
-        // → switches tab (presentation only — it must not touch the config).
-        app.handle_key(key(KeyCode::Right, false));
+        // ↓ walks the rail (presentation only — it must not touch the config).
+        // NOT `→`: that moves the keyboard to the body now, and leaves the tab
+        // where it was.
+        app.handle_key(key(KeyCode::Down, false));
         let filters = frame(&mut app, 90, 26);
-        assert!(filters.contains("state"), "the FILTERS tab shows the query");
+        assert!(filters.contains("state"), "the FILTERS tab shows its rules");
 
         // Esc leaves edit mode → the modal closes.
         app.handle_key(key(KeyCode::Esc, false));
