@@ -1,0 +1,332 @@
+# A task and service manager for the console
+
+A subsystem that runs **scripts and long-lived services**, in any language,
+wired to each other and to the console by events. Tasks read events on stdin and
+write events on stdout; the manager fans them out, fans them in, and chains them
+into a DAG. It has its own widget, and a task can register commands and row
+actions of its own.
+
+Written to be built incrementally — every step below leaves the crate green.
+
+## Why this is not "port pueue"
+
+[pueue](https://github.com/nukesor/pueue) is the right thing to read first. Its
+task state machine, its group/parallelism model, and its log handling are all
+solved problems we should not re-solve badly. But it is worth being precise
+about what it is, because copying its *shape* would import a boundary we do not
+need:
+
+| pueue | this |
+|---|---|
+| A **daemon** plus a **client**, talking over a unix socket | An in-process subsystem of a TUI that is already running |
+| Tasks are shell commands, queued and run to completion | Tasks are that AND long-lived services that stream |
+| Dependencies are ordering (`--after`) | Ordering **and** streaming — stdout of one is stdin of the next |
+| Output is captured to a log file and read back | Output is **events**, framed and put on the bus as they arrive |
+| Its own CLI is the interface | A widget, plus commands the tasks themselves register |
+
+So: take the **design**, not the process architecture. Specifically worth
+lifting, in descending order of value:
+
+1. **The task state machine.** `Queued / Stashed / Running / Paused / Done{ok,
+   failed, killed}` with explicit transitions. Ours needs `Restarting` too, for
+   services — see below.
+2. **Groups with a parallelism limit.** A group is a named lane with "at most N
+   running". This is the right primitive for "don't run six backfills at once"
+   and we would otherwise invent something worse.
+3. **Stash / enqueue as distinct from pause / resume.** pueue separates "not
+   eligible to start" from "started and suspended", and conflating them is a
+   known trap.
+4. **Log capture to disk, streamed to the client.** Even with events on a bus,
+   a task's raw stdout/stderr has to land somewhere an operator can `less`.
+
+> **Licence check before any code is copied.** Taking source rather than design
+> has licensing consequences for this repository, and I have not verified
+> pueue's licence — do that first, and record the finding here. The plan below
+> assumes we take the design and write the code, which needs no such check; if
+> we do vendor code, it needs an entry in a `THIRD-PARTY` file and the licence
+> text carried with it.
+
+## What the console already has
+
+Most of the hard parts exist. This is the strongest argument for building here
+rather than importing a daemon.
+
+- **`console::source::Supervisor`** — spawn, drain, back off, stop, report.
+  It already owns a state machine (`Starting / Running / Lagging / Retrying /
+  Failed / Stopped`), consecutive-failure counting that resets on success,
+  exponential backoff with a cap, cancellation via a `watch` channel, and a
+  bounded sink that counts drops rather than blocking. Its own header states the
+  rule the task manager needs verbatim: *"the supervisor stays a mirror — it
+  drains events and updates rows and state, it never awaits."*
+- **`console::middleware`** — a `Stack` folded over every published action
+  event, where a layer may observe or swallow. This is the fan-out seam,
+  already built and already carrying one layer (the JSONL `FileSink`).
+- **`console::action`** — row actions merged from `actions.toml` and a widget's
+  own config, each emitting a named event. This is where a task's custom actions
+  plug in with no new mechanism.
+- **`console::table::Table`** — one cell per column, unique row keys, enforced by
+  constructors. A task's event stream becomes rows through the same type every
+  source uses.
+- **`console::command`** — a static table with descriptions in `commands.toml`.
+  A task's custom commands register here.
+
+**The task manager is a generalisation of the source supervisor**: from "a
+driver that produces rows" to "a process that produces events". That framing is
+the plan's spine, and it is why this is weeks of work rather than months.
+
+## The invariants any design must keep
+
+1. **Zero dependency on `quant`.** The console's whole point. A task manager
+   that reached into the engine would break the property that lets the mock
+   stand in for it.
+2. **No task reaches the money path.** The plugin framework's ceiling applies
+   unchanged: a task may notify, compute, and reshape its own view. It may not
+   place an order, arm a broker, or mint a reserved type. A task that wants to
+   is refused at the gate, loudly, not silently ignored.
+3. **The manager never awaits on the render thread.** Same rule as the
+   supervisor. It drains and mirrors; the work happens in spawned tasks.
+4. **Failure is loud.** A task that will not start, a DAG that will not resolve,
+   a script whose output is unparseable — all say so on the status line and on
+   the health board. Silence is how a dead service looks healthy.
+5. **A task's language is its own business.** The contract is a process, a pipe,
+   and a line format. Nothing else.
+6. **Bounded everywhere.** Queues, logs, retained events, and the per-task row
+   window all have limits, and the limits are stated. An unbounded log in a
+   process that runs for weeks is a disk-full waiting for a slow week — this
+   codebase has found that class four times.
+
+## The model
+
+Two kinds of node, one supervisor, because the difference is real:
+
+```rust
+enum Kind {
+    /// Runs to completion. Has an exit status. Can be depended on.
+    Task,
+    /// Runs until stopped. Restarted on failure with backoff. Never "done".
+    Service,
+}
+```
+
+A **Task** is pueue's unit: queued, run, finished, with an exit code that means
+something. A **Service** is what `source::Supervisor` already runs: no natural
+end, and "it exited" is a fault to retry rather than a result. Conflating them
+is why a service manager that only understands tasks reports every restart as a
+failure, and why a task runner that only understands services never tells you a
+backfill finished.
+
+### The DAG
+
+Nodes are tasks or services. Edges are one of two kinds, and the distinction is
+the feature:
+
+```rust
+enum Edge {
+    /// A runs to completion, THEN B may start. pueue's `--after`.
+    After,
+    /// A's stdout is B's stdin, both running at once. A pipeline.
+    Pipe,
+}
+```
+
+`After` is ordering. `Pipe` is streaming — both processes live at the same time
+and events flow through. A chain like
+
+```
+   ingest.py ──Pipe──▶ enrich.rs ──Pipe──▶ score.jl ──After──▶ report.sh
+```
+
+runs the first three concurrently as a pipeline and the fourth once scoring has
+finished. Different languages throughout; the manager neither knows nor cares.
+
+**Cycles are refused at load**, by name, with the cycle printed. A DAG that is
+checked only when it runs is one that fails at 3am.
+
+**Fan-out and fan-in are the same edge kind.** Two `Pipe` edges out of one node
+means its stdout is copied to both; two into one means both streams are
+interleaved into that stdin, each line whole. Line-atomicity is what makes
+interleaving safe, and is the reason for the framing below.
+
+## The wire: JSON Lines on stdin and stdout
+
+One event per line, UTF-8, `\n`-terminated:
+
+```json
+{"event":"bar.close","at":"2026-07-28T12:00:00Z","source":"ingest","data":{...}}
+```
+
+Chosen because it is already this codebase's answer: the middleware `FileSink`
+writes JSONL, and a partial line at the tail of a killed process costs one
+record rather than the file. It is also the format every language can emit in
+three lines and parse in one.
+
+Rules, each with a reason:
+
+- **stdout is events. stderr is diagnostics.** A task that logs to stdout
+  corrupts the stream; one that logs to stderr gets its lines onto the health
+  board attributed to it. This is the single most important thing to document
+  for task authors.
+- **A line that is not JSON is not fatal.** It is counted, the first few are
+  reported, and the task keeps running. A script that prints a banner on start
+  should not take down a pipeline. The count is visible in the widget, because
+  a silently-discarded majority is how "it works" and "it does nothing" look
+  the same.
+- **Unknown fields are preserved.** A task in the middle of a pipe must be able
+  to pass through what it does not understand.
+- **Backpressure is real.** The manager writes to a task's stdin through a
+  bounded channel. When it fills, the *producer* is slowed, not dropped —
+  unlike the data-source sink, which drops and counts, because there the newest
+  rows matter most and here every event may be work.
+
+## How it joins the bus
+
+The console's event seam already exists and this attaches at both ends:
+
+```
+  plugins / widgets ──▶ action event ──▶ middleware::Stack
+                                              │
+                                    ┌─────────┴──────────┐
+                                    ▼                    ▼
+                              FileSink (today)     TaskManager  ── fan-OUT
+                                                         │
+                                                   [ stdin ] tasks
+                                                         │
+                                                   [ stdout ]
+                                                         │
+                              Snapshot ◀── fan-IN ───────┘
+```
+
+- **Fan-out** is a `Middleware` layer. It observes every published action event
+  and routes it to the tasks that subscribed to that event name. It does not
+  swallow: a task consuming an event must not stop a widget seeing it.
+- **Fan-in** is a `DataSource`-shaped service. Events arriving from tasks are
+  published into the `Snapshot` under `/tasks/<name>` — so any widget reads a
+  task's output exactly the way it reads a data source's, through `Table`.
+
+The pleasing part: **no new bus.** Both directions use mechanisms that shipped.
+
+## Registration: commands and actions
+
+A task declares what it offers in its manifest. On load, the manager registers:
+
+- **Commands** into the command registry, namespaced by the task name, so
+  `:backfill run 2026-01-01` reaches the task's own handler. Namespacing is not
+  optional — an unqualified name from a third-party task could shadow `:quit`.
+- **Row actions** into the same list `actions.toml` feeds, so a task's action
+  appears on the `Enter` menu of the grids it declares an interest in.
+
+Both are refused with a message if the name collides or the task is not running,
+and both disappear when the task is unloaded. A command that outlives its task
+is a key that does nothing.
+
+## The widget
+
+`tasks` — a grid, so it inherits the whole contract for free (search, filters,
+highlights, alerts, row actions, the config editor).
+
+| Column | |
+|---|---|
+| NAME | the task or service |
+| KIND | task / service |
+| STATE | queued, running, done, failed, restarting… |
+| GROUP | the parallelism lane |
+| UP / RAN | uptime for a service, duration for a task |
+| IN / OUT | events consumed and produced |
+| BAD | unparseable lines — the number that tells "working" from "silent" |
+
+Row actions: start, stop, restart, pause, stash, enqueue, kill, follow-log. All
+of them go through the action seam, so they are the same mechanism a task's own
+custom actions use — the widget gets no privileged path.
+
+A second view, `task-log`, follows one task's stdout/stderr as rows.
+
+## Configuration
+
+`<config>/console/tasks.toml`, seeded commented-out like every other file in
+`config::all` — a task that ran because the console was started is not something
+an operator asked for.
+
+```toml
+# [[task]]
+# name    = "ingest"
+# kind    = "service"
+# cmd     = ["python3", "ingest.py"]
+# cwd     = "~/strategies"
+# group   = "ingest"          # parallelism lane
+# on      = ["bar.close"]     # action events routed to its stdin
+# pipe_to = ["enrich"]        # Pipe edges
+# after   = []                # After edges
+# env     = { LOG_LEVEL = "info" }
+```
+
+Secrets are named, never inlined: `env_from = ["QUANT_API_KEY"]` reads from the
+process environment. The console does not store credentials and this must not be
+the feature that changes that.
+
+## Build order
+
+Each step ships something usable and leaves the suite green.
+
+1. **`Proc`: one supervised process.** Spawn, capture stdout/stderr, feed stdin,
+   cancel, exit status. No DAG, no events — just the process half, tested with
+   `sh -c`. This is where pueue's state machine gets adapted.
+2. **JSONL framing.** stdout → `Event`, with the not-JSON counting rule and its
+   test. Now a task can *produce*.
+3. **Fan-in.** Publish into `Snapshot` under `/tasks/<name>`; add the `tasks`
+   widget as a plain grid. Visible progress, and the widget is the debugging
+   surface for everything after.
+4. **Fan-out.** The `Middleware` layer routing action events to stdin. Now a
+   task can *consume*, and round-trip is testable end to end.
+5. **Groups and parallelism.** The lane limit, queue, stash/enqueue.
+6. **`After` edges.** Ordering, cycle refusal at load.
+7. **`Pipe` edges.** Streaming, fan-out/fan-in of pipes, backpressure.
+8. **Registration.** Custom commands, then custom row actions.
+9. **`task-log` widget** and log-to-disk with rotation.
+
+Steps 1–4 are the useful minimum: a script in any language that reacts to console
+events and whose output is a grid.
+
+## Where the code lives
+
+**Recommendation: a new crate, `quant-tasks`, with the widget in `tui/`.**
+
+The core — process supervision, framing, the DAG — has no business knowing about
+ratatui, and the engine may want it later. The console depends on it; the widget
+and config live in `tui/` where every other widget does. This keeps `tui`'s
+dependency count honest (its 219-vs-594 advantage over `quant` is a stated
+property worth protecting) since the new crate needs only `tokio` and `serde`,
+both already present.
+
+The alternative — a module inside `tui/console/` — is less work now and harder
+to reuse later. Worth taking only if we are confident the engine will never want
+it.
+
+## What this does not do
+
+- **No remote execution.** Tasks run on this host, as this user. A scheduler
+  that reaches other machines is a different product with a different threat
+  model.
+- **No shell.** `cmd` is an argv array, not a string. Nothing here builds a
+  command line out of operator input.
+- **No money path**, per invariant 2. A task can compute a signal; it cannot
+  place an order.
+- **Not a cron.** Time-triggered runs are an obvious follow-on, deliberately out
+  of scope until the event-triggered path is solid.
+- **No dynamic loading.** Tasks are processes, not `dlopen`. This is the same
+  boundary the plugin framework draws, for the same reason.
+
+## Open questions
+
+1. **Licence for any vendored pueue code** — must be settled before step 1 if we
+   copy rather than write.
+2. **Does the engine want this too?** It decides crate-vs-module above, and it is
+   the one question worth asking before writing code rather than after.
+3. **What happens to a running DAG when the console exits?** Options: kill
+   everything (simple, surprising), detach services (needs re-attach on start),
+   or refuse to exit with tasks running (annoying). pueue's answer is a daemon,
+   which we have ruled out. I would start with "kill, after saying so" and
+   revisit.
+4. **Event schema.** `{event, at, source, data}` is a guess. If the engine's
+   dataflow events already have a shape, this should match it rather than invent
+   a second one — that is exactly the "one truth in two places" shape this
+   codebase keeps paying for.
