@@ -8543,6 +8543,86 @@ mod tests {
         }
     }
 
+    /// **Every DETAIL field is reachable and VISIBLE**, at any height the editor
+    /// hosts at.
+    ///
+    /// `render_detail` laid its three fields at fixed offsets and gave up on
+    /// anything past the bottom. On an ordinary inline pane — `MIN_INLINE_H` is
+    /// 10, and a third of an 80x24 terminal is 34x11 — DESCRIPTION was never
+    /// drawn: no label, no box, no cursor. `Field::step` still walked focus onto
+    /// it and `detail_key` still opened a buffer on it, so the operator typed a
+    /// description they could not see and committed it with Enter. And the arm
+    /// reported `0` for the offset it used, which reset `config_scroll` every
+    /// frame, so no key could scroll to it either.
+    #[test]
+    fn every_detail_field_is_visible_at_any_height() {
+        use super::super::config_modal::Field;
+        for h in [11u16, 12, 14, 20, 30] {
+            let mut app = sample_app();
+            app.slide_ms = 0;
+            let _ = frame(&mut app, 80, h);
+            app.handle_key(key(KeyCode::Char('i'), false)); // edit mode
+            app.set_config_tab(super::super::config_modal::Tab::Detail);
+
+            // Walk focus onto every field in turn; each must be ON SCREEN.
+            for (field, label) in [
+                (Field::Name, "NAME"),
+                (Field::Mode, "MODE"),
+                (Field::Description, "DESCRIPTION"),
+            ] {
+                app.detail_focus = field;
+                let f = frame(&mut app, 80, h);
+                assert!(
+                    f.contains(label),
+                    "h={h}: focus is on {label} and it is not drawn:\n{f}"
+                );
+            }
+        }
+    }
+
+    /// A field being typed into shows the TAIL — the cursor and what was just
+    /// typed — not the head.
+    ///
+    /// `truncate` keeps the head, which is right for a label and wrong for an
+    /// edit: past the field's width every further keystroke and the block cursor
+    /// itself were invisible, while `Enter` still committed the whole buffer.
+    #[test]
+    fn a_field_being_typed_shows_what_was_just_typed() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 60, 24);
+        app.handle_key(key(KeyCode::Char('i'), false));
+        app.set_config_tab(super::super::config_modal::Tab::Detail);
+        app.detail_focus = super::super::config_modal::Field::Name;
+        app.handle_key(key(KeyCode::Enter, false)); // start typing
+
+        // A DISTINCT head and tail, and long enough to overflow the field at any
+        // width the modal takes. Repeating one alphabet would put the head's
+        // letters in the tail too and assert nothing.
+        for c in "STARTSTART".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        for _ in 0..4 {
+            for c in "0123456789".chars() {
+                app.handle_key(key(KeyCode::Char(c), false));
+            }
+        }
+        for c in "FINISH".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+
+        let f = frame(&mut app, 60, 24);
+        assert!(
+            f.contains("FINISH\u{2588}"),
+            "the END of what was typed is on screen, with the cursor:\n{f}"
+        );
+        assert!(f.contains('…'), "and the cut is marked:\n{f}");
+        assert!(
+            !f.contains("STARTSTART"),
+            "the head gave way, since it is the part already read:\n{f}"
+        );
+    }
+
     /// **A float always lands somewhere.** Whatever its home turns out to be.
     ///
     /// A class test, because the placing path tries three anchors in turn — the

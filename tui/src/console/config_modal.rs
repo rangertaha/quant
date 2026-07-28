@@ -1021,44 +1021,64 @@ fn render_detail(
         }
     };
 
+    // The whole form as LINES, then scrolled — the same shape every other tab
+    // uses, and the reason this one had two bugs it did not need.
+    //
+    // It used to lay the three fields at FIXED offsets from `area.y` and give up
+    // on anything past the bottom, returning `0` for the offset it used. Two
+    // consequences, both reachable in an ordinary inline pane (`MIN_INLINE_H` is
+    // 10, and a third of an 80x24 terminal is 34x11):
+    //
+    // * DESCRIPTION was never drawn — no label, no box, no cursor — while
+    //   `Field::step` still walked focus onto it and `detail_key` still opened a
+    //   buffer on it. The operator typed a description they could not see and
+    //   committed it with Enter.
+    // * Reporting `0` made the app reset `config_scroll` every frame, so
+    //   PageUp/PageDown and `^u`/`^d` were inert on this tab — there was no way
+    //   to scroll to the field either.
+    //
+    // Composed and windowed, the form scrolls to whatever has focus and every
+    // field is reachable at any height.
     let w = area.width as usize;
-    let mut y = area.y;
-    let label = |f: &mut Frame, y: u16, which: Field| {
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!(" {}", which.label()),
-                theme.muted(),
-            ))),
-            Rect::new(area.x, y, area.width, 1),
-        );
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    // Which line each field's VALUE landed on, so the window can follow focus
+    // and the MODE dropdown can anchor under the row it was drawn on.
+    let mut at: [usize; 3] = [0; 3];
+
+    let push_label = |lines: &mut Vec<Line<'static>>, which: Field| {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", which.label()),
+            theme.muted(),
+        )));
     };
 
     // NAME — one line, because a name is one line.
-    label(f, y, Field::Name);
-    y += 1;
-    if y < area.y + area.height {
+    push_label(&mut lines, Field::Name);
+    at[0] = lines.len();
+    {
         let v = value_of(Field::Name);
-        let shown = super::text::truncate(&v, w.saturating_sub(2));
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!(" {shown:<pad$}", pad = w.saturating_sub(1)),
-                style_of(Field::Name),
-            ))),
-            Rect::new(area.x, y, area.width, 1),
-        );
+        // The TAIL when it is being typed: `truncate` keeps the head and drops
+        // the block cursor, so past the field's width every further keystroke
+        // and the cursor itself were invisible while `Enter` still committed the
+        // whole buffer.
+        let shown = if d.editing.map(|(f, _)| f) == Some(Field::Name) {
+            tail(&v, w.saturating_sub(2))
+        } else {
+            super::text::truncate(&v, w.saturating_sub(2))
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {shown:<pad$}", pad = w.saturating_sub(1)),
+            style_of(Field::Name),
+        )));
     }
-    y += 2;
-    if y >= area.y + area.height {
-        return (None, 0);
-    }
+    lines.push(Line::from(""));
 
     // MODE — a dropdown, drawn like the source control at the top: the value,
     // and a caret saying it opens. LIVE is toned as danger wherever it appears;
     // the mode that spends real money should never look like the others.
-    label(f, y, Field::Mode);
-    y += 1;
-    let mut mode_field = None;
-    if y < area.y + area.height {
+    push_label(&mut lines, Field::Mode);
+    at[1] = lines.len();
+    {
         let v = value_of(Field::Mode);
         let base = style_of(Field::Mode);
         let style = if v.starts_with("LIVE") {
@@ -1069,51 +1089,77 @@ fn render_detail(
         let room = w.saturating_sub(3);
         let shown = super::text::truncate(&v, room);
         let pad = room.saturating_sub(super::text::cols(&shown));
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" ", style),
-                Span::styled(shown, style),
-                Span::styled(" ".repeat(pad), style),
-                Span::styled(
-                    if d.mode_open { "▴ " } else { "▾ " },
-                    theme.focus().bg(theme.border),
-                ),
-            ])),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        mode_field = Some(Rect::new(area.x, y, area.width, 1));
+        lines.push(Line::from(vec![
+            Span::styled(" ", style),
+            Span::styled(shown, style),
+            Span::styled(" ".repeat(pad), style),
+            Span::styled(
+                if d.mode_open { "▴ " } else { "▾ " },
+                theme.focus().bg(theme.border),
+            ),
+        ]));
     }
-    y += 2;
-    if y >= area.y + area.height {
-        return (mode_field, 0);
+    lines.push(Line::from(""));
+
+    // DESCRIPTION — prose, wrapped, taking whatever is left.
+    push_label(&mut lines, Field::Description);
+    at[2] = lines.len();
+    {
+        let text = value_of(Field::Description);
+        let style = style_of(Field::Description);
+        // Indented one column, like the name field above it, so the two read as
+        // one form rather than a field and a paragraph that happen to be
+        // adjacent.
+        for l in wrap(&text, w.saturating_sub(3)) {
+            lines.push(Line::from(Span::styled(format!("  {l}"), style)));
+        }
     }
 
-    // DESCRIPTION — the rest of the box, wrapped. Prose, so it takes the room
-    // that is left rather than a fixed number of rows.
-    label(f, y, Field::Description);
-    y += 1;
-    let rows = (area.y + area.height).saturating_sub(y);
-    if rows == 0 {
-        return (mode_field, 0);
-    }
-    let text = value_of(Field::Description);
-    // Indented one column, like the name field above it, so the two read as one
-    // form rather than as a field and a paragraph that happen to be adjacent.
-    let body = Rect::new(area.x + 1, y, area.width.saturating_sub(1), rows);
-    // Wrapped HERE rather than by the paragraph, so a description longer than
-    // the box gets the same scrollbar every other body has — text that runs off
-    // the bottom with nothing to say so is the whole bug.
-    let style = style_of(Field::Description);
-    let wrapped: Vec<Line<'static>> = wrap(&text, body.width.saturating_sub(1) as usize)
-        .into_iter()
-        .map(|l| Line::from(Span::styled(l, style)))
-        .collect();
-    // The clamped top goes BACK to the caller, like every other body's. The
-    // DETAIL arm used to report the raw stored offset, so paging past the end
-    // grew a number the renderer then clamped on every frame — one PageUp
-    // appeared to do nothing and the next jumped a whole page.
-    let used = render_scrolled(f, theme, body, wrapped, top, None);
+    // Follow the FIELD THAT HAS FOCUS — for DESCRIPTION, the line the cursor is
+    // on, which is the last one while typing. Without this the window clamped a
+    // stored offset and never moved, so past a few hundred characters the block
+    // cursor sat below the box and the visible text stopped changing.
+    let focus_line = match d.editing.map(|(f, _)| f).unwrap_or(d.focus) {
+        Field::Name => at[0],
+        Field::Mode => at[1],
+        Field::Description => {
+            if d.editing.map(|(f, _)| f) == Some(Field::Description) {
+                lines.len().saturating_sub(1)
+            } else {
+                at[2]
+            }
+        }
+    };
+    let used = render_scrolled(f, theme, area, lines, top, Some(focus_line));
+
+    // Where MODE's row LANDED, so an open dropdown anchors under it rather than
+    // under where it would have been unscrolled.
+    let mode_field = at[1]
+        .checked_sub(used)
+        .filter(|row| *row < area.height as usize)
+        .map(|row| Rect::new(area.x, area.y + row as u16, area.width, 1));
     (mode_field, used)
+}
+
+/// The TAIL of `s`, in columns — what a field being typed into shows.
+///
+/// `truncate` keeps the head, which is right for a label and wrong for an edit:
+/// it drops the block cursor and everything the operator has just typed.
+fn tail(s: &str, width: usize) -> String {
+    if super::text::cols(s) <= width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for ch in s.chars().rev() {
+        let cw = super::text::cols(ch.encode_utf8(&mut [0u8; 4]));
+        if w + cw > width.saturating_sub(1) {
+            break;
+        }
+        out.insert(0, ch);
+        w += cw;
+    }
+    format!("…{out}")
 }
 
 /// The SOURCE body: the SQL that defines the grid's rows, with a scrollbar when
