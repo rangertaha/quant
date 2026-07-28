@@ -290,6 +290,30 @@ swallow, and add — it may **not** rewrite a message into a different one.
 Swallowing is visible (a key did nothing); silent substitution is a debugger's
 nightmare, and it would make `Trace` replay a lie.
 
+### What exists today: the event-side half
+
+`console::middleware` is this trait, built early against the surface that was
+already there — the **action-event seam**, where `Enter` on a grid publishes what
+the operator did with a selection. Same shape, same rule, one method instead of
+two:
+
+```rust
+pub trait Middleware {
+    fn name(&self) -> &str;
+    fn event(&mut self, event: Value) -> Option<Value>;   // None SWALLOWS
+    fn problems(&mut self) -> Vec<String> { Vec::new() }  // said, not fatal
+}
+```
+
+`Stack` folds them outermost-first, exactly as `step` does above. The first layer
+is `FileSink` — the `Trace` row of the table, narrowed to events: rotating JSON
+Lines, off unless `console/middleware.toml` turns it on, and never fatal.
+
+It was worth building before the loop because the seam it wraps already existed
+and had no consumer, so the layer is useful now rather than after the migration.
+When `update` lands, `before`/`after` wrap it and this trait keeps wrapping the
+seam — the two are the same idea at two points in the same path, not a fork.
+
 ### A feature, end to end
 
 "Easy to plug in a feature" has to mean something checkable, so: a feature is

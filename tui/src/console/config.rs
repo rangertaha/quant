@@ -1,7 +1,7 @@
 //! The console's **config files** — where they live, and what they say when
 //! nobody has said otherwise.
 //!
-//! Four files under `<config>/console/`, all optional and all following the same
+//! Seven files under `<config>/console/`, all optional and all following the same
 //! contract: read if present, defaults if not, and a malformed one warns rather
 //! than refusing to start.
 //!
@@ -11,6 +11,9 @@
 //! | `theme.toml` | colours and the frame | [`super::theme`] |
 //! | `sources.toml` | the data sources a grid can read | [`super::sources`] |
 //! | `keybindings.toml` | key → action overlay | [`super::trie`] |
+//! | `commands.toml` | the operator's words for what a command does | [`super::command`] |
+//! | `actions.toml` | what `Enter` offers on a grid's selection | [`super::action`] |
+//! | `middleware.toml` | layers in the path of every action event | [`super::middleware`] |
 //!
 //! **They are SEEDED on first run.** A console whose defaults live only in the
 //! binary offers nothing to open: the operator's first move is to invent a file
@@ -20,8 +23,9 @@
 //! here is the value it would have used anyway, which is the invariant the tests
 //! below hold.
 //!
-//! One table, not one seeding routine per module: four copies of "write it if it
-//! is missing" is four places for the rule to drift.
+//! One table, not one seeding routine per module: a copy of "write it if it is
+//! missing" per file is that many places for the rule to drift. [`all`] is the
+//! table; a new config file is one entry there and nothing else.
 
 use std::path::{Path, PathBuf};
 
@@ -37,7 +41,7 @@ use std::path::{Path, PathBuf};
 ///
 /// TOML rather than something else: already a dependency, already what the
 /// ENGINE's config uses, and already familiar from Cargo. Its weak spot is deep
-/// nesting and all four of these files are shallow, so it never bites.
+/// nesting and every one of these files is shallow, so it never bites.
 ///
 /// No flag day. An operator with a working `settings.toml` keeps it working:
 /// `.toml` wins if present, `.json` is read if not, and nothing here ever
@@ -339,6 +343,43 @@ mod tests {
     }
 
     /// A config directory that cannot be written is not fatal.
+    /// The table in this module's header lists EVERY file [`all`] seeds.
+    ///
+    /// A class test, because the drift already happened: the header said "four
+    /// files" and named four while `all` had grown to six. A table that is wrong
+    /// about what the console reads is worse than no table — it is the first
+    /// place someone looks for the name of a file to create, and it sent them to
+    /// a file that does not exist while omitting two that do.
+    #[test]
+    fn the_header_table_names_every_file_that_is_seeded() {
+        let source = include_str!("config.rs");
+        let header: String = source
+            .lines()
+            .take_while(|l| l.starts_with("//!"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let dir = std::path::Path::new("/tmp");
+        let files = all(dir);
+        for f in &files {
+            let name = f.path.file_name().expect("a file name").to_string_lossy();
+            assert!(
+                header.contains(&format!("`{name}`")),
+                "`{name}` is seeded but not in the header table"
+            );
+        }
+        // And the count in the prose matches, so the sentence and the table
+        // cannot disagree either.
+        let n = files.len();
+        let word = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight"]
+            .get(n)
+            .copied()
+            .unwrap_or("");
+        assert!(
+            !word.is_empty() && header.contains(&format!("{word} files under")),
+            "the header should open with \"{word} files under\" for {n} files"
+        );
+    }
+
     #[test]
     fn an_unwritable_directory_is_survivable() {
         assert!(ensure(Path::new("/proc/nonexistent-quant-console")).is_empty());
