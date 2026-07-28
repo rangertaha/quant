@@ -1110,7 +1110,7 @@ pub struct App {
     /// [`Focus`]. The rest still have their own fields above and below: `help`,
     /// `find`, `cmdline`, `form`, `picker`, `action_menu`, `config_picker` and
     /// `detail_edit`.
-    focus: Focus,
+    focus: FocusStack,
     /// First visible line of the config body — one offset for the editor that
     /// has focus, reset whenever the tab changes, because a position in a SQL
     /// query means nothing in a list of alerts.
@@ -1221,29 +1221,24 @@ enum Owner {
     None,
 }
 
-/// **What is open, and its state, as ONE value.**
+/// One open overlay, and its state.
 ///
 /// [`Owner`] says who owns the keyboard; `Focus` is where that owner's payload
-/// lives. Today the payloads are eleven separate `Option` fields, so ownership
-/// is *derived* — illegal states are unreachable but still representable, and
-/// the console has shipped bugs from exactly that gap: a DETAIL buffer that
-/// outlived its editor owned every key and every click and left only Ctrl-C.
-/// Holding the payload inside the variant makes "renaming while typing a
-/// command" not a thing that can be written down.
+/// lives, and [`FocusStack`] is what holds them. Today most payloads are still
+/// separate `Option` fields, so ownership is *derived* — illegal states are
+/// unreachable but still representable, and the console has shipped bugs from
+/// exactly that gap: a DETAIL buffer that outlived its editor owned every key
+/// and every click and left only Ctrl-C.
 ///
-/// **Migrated one owner at a time**, because the eleven fields have about two
-/// hundred and twenty references between them and a single sweep of that size is
-/// how a refactor ships three regressions — this one already has. Each owner
-/// that moves here strictly reduces what can be represented; the ones still in
-/// their own fields are listed on [`App`]. `Owner`/`overlay_active` stay the one
-/// precedence rule throughout, so nothing else has to know which have moved.
+/// **Migrated one owner at a time**, because the fields have about two hundred
+/// references between them and a single sweep of that size is how a refactor
+/// ships three regressions — this one already has. `Owner`/`overlay_active` stay
+/// the one precedence rule throughout, so nothing else has to know which have
+/// moved.
 ///
-/// See `docs/planning/architecture-elm.md` §Migration step 1.
-#[derive(Default)]
+/// See `docs/planning/architecture-elm.md` §Migration step 1, including the
+/// correction: the plan's flat one-slot `Focus` is the wrong shape.
 enum Focus {
-    /// Nobody — the payload-less case, and the only one shortcuts run under.
-    #[default]
-    None,
     /// A rename being typed, in place on the tab strip or a pane's border.
     Rename(super::render::Rename),
     /// The relations browser.
@@ -1251,43 +1246,110 @@ enum Focus {
 }
 
 impl Focus {
-    /// The rename buffer, if that is what is open.
-    fn rename(&self) -> Option<&super::render::Rename> {
+    /// Which owner this payload belongs to — the stack's identity for it, so
+    /// "close the rename" needs no second enum to say which one that is.
+    fn owner(&self) -> Owner {
         match self {
-            Focus::Rename(r) => Some(r),
+            Focus::Rename(_) => Owner::Rename,
+            Focus::Relations(_) => Owner::Relations,
+        }
+    }
+}
+
+/// **What is open, and what is underneath it.**
+///
+/// A STACK, not a single slot. Overlays nest: help over a half-filled entity
+/// form keeps the form, and closing help returns to it. The Elm plan sketched
+/// one mutually exclusive value, which would have destroyed that form the moment
+/// the operator pressed a key to dismiss the help they opened to check one
+/// binding — see `an_overlay_over_another_does_not_destroy_it`.
+///
+/// Two questions, kept apart:
+///
+/// * **Who has the keyboard?** [`Owner::ALL`], a static precedence, read by the
+///   keyboard, the painter and the pointer alike. Not this type.
+/// * **What is open, and in what order?** This. Closing the top returns to what
+///   was beneath, rather than to whatever else happened to still be `Some` —
+///   which is how the console used to arrive in states nobody opened.
+///
+/// **At most one of each owner.** Opening a rename while one is open replaces
+/// it; it does not stack a second, so there is no way to close one and find
+/// another underneath that the operator never asked for.
+#[derive(Default)]
+struct FocusStack {
+    /// Oldest first: the last opened is on top.
+    open: Vec<Focus>,
+}
+
+impl FocusStack {
+    /// Open an overlay, replacing any earlier one of the same owner.
+    fn open(&mut self, f: Focus) {
+        let owner = f.owner();
+        self.open.retain(|x| x.owner() != owner);
+        self.open.push(f);
+    }
+
+    /// Close this owner's overlay, wherever it is in the stack.
+    ///
+    /// By owner rather than "the top", because the thing being closed is not
+    /// always what has the keyboard — `Esc` reaches the owner that asked for it.
+    fn close(&mut self, owner: Owner) {
+        self.open.retain(|x| x.owner() != owner);
+    }
+
+    /// Is this owner's overlay open — at any depth?
+    ///
+    /// At any depth, because that is what the `Option` fields it replaces meant:
+    /// a rename under a help overlay is still a rename, and `Owner::ALL` is what
+    /// decides which of the open ones has the keyboard.
+    fn has(&self, owner: Owner) -> bool {
+        self.open.iter().any(|x| x.owner() == owner)
+    }
+
+    fn find(&self, owner: Owner) -> Option<&Focus> {
+        self.open.iter().find(|x| x.owner() == owner)
+    }
+
+    fn find_mut(&mut self, owner: Owner) -> Option<&mut Focus> {
+        self.open.iter_mut().find(|x| x.owner() == owner)
+    }
+
+    /// Take this owner's overlay out of the stack, payload and all.
+    fn take(&mut self, owner: Owner) -> Option<Focus> {
+        let i = self.open.iter().position(|x| x.owner() == owner)?;
+        Some(self.open.remove(i))
+    }
+
+    fn rename(&self) -> Option<&super::render::Rename> {
+        match self.find(Owner::Rename) {
+            Some(Focus::Rename(r)) => Some(r),
             _ => None,
         }
     }
 
     fn rename_mut(&mut self) -> Option<&mut super::render::Rename> {
-        match self {
-            Focus::Rename(r) => Some(r),
+        match self.find_mut(Owner::Rename) {
+            Some(Focus::Rename(r)) => Some(r),
             _ => None,
         }
     }
 
-    /// The relations browser, if that is what is open.
     fn relations(&self) -> Option<&RelationsView> {
-        match self {
-            Focus::Relations(r) => Some(r),
+        match self.find(Owner::Relations) {
+            Some(Focus::Relations(r)) => Some(r),
             _ => None,
         }
     }
 
     fn relations_mut(&mut self) -> Option<&mut RelationsView> {
-        match self {
-            Focus::Relations(r) => Some(r),
+        match self.find_mut(Owner::Relations) {
+            Some(Focus::Relations(r)) => Some(r),
             _ => None,
         }
     }
-
-    /// Close whatever is open. `None` is already closed.
-    fn clear(&mut self) {
-        *self = Focus::None;
-    }
 }
 
-/// Where an owner is DRAWN.
+/// Where an owner is DRAWN./// Where an owner is DRAWN.
 ///
 /// Not one per owner: the config editor draws its own dropdown and its DETAIL
 /// field, so three owners share that layer. Two are not overlays at all — a
@@ -1444,7 +1506,7 @@ impl App {
             progress_seq: 0,
             panel: None,
             drawer: false,
-            focus: Focus::default(),
+            focus: FocusStack::default(),
             config_scroll: 0,
             detail_focus: super::config_modal::Field::default(),
             detail_edit: None,
@@ -2274,11 +2336,11 @@ impl App {
         let pending = self.pending.is_active();
         match o {
             Owner::Help => self.help,
-            Owner::Rename => matches!(self.focus, Focus::Rename(_)),
+            Owner::Rename => self.focus.has(Owner::Rename),
             Owner::Palette => self.find.is_some(),
             Owner::CommandLine => self.cmdline.is_some(),
             Owner::Form => self.form.is_some(),
-            Owner::Relations => matches!(self.focus, Focus::Relations(_)),
+            Owner::Relations => self.focus.has(Owner::Relations),
             Owner::Picker => self.picker.is_some(),
             Owner::ActionMenu => self.action_menu.is_some(),
             Owner::Dropdown => self.config_modal_open() && self.config_picker.open && !pending,
@@ -4411,10 +4473,10 @@ impl App {
         };
         if name.trim().is_empty() {
             // No name given: edit in place, starting from what it is called now.
-            self.focus = Focus::Rename(super::render::Rename {
+            self.focus.open(Focus::Rename(super::render::Rename {
                 buf: self.current_name(target),
                 target,
-            });
+            }));
             self.say(format!("rename — Enter saves, Esc cancels ({})", c.usage()), Severity::Info);
         } else {
             self.commit_rename(target, name.trim());
@@ -4527,11 +4589,13 @@ impl App {
         };
         match k.code {
             KeyCode::Esc => {
-                self.focus.clear();
+                self.focus.close(Owner::Rename);
                 self.say("rename cancelled", Severity::Info);
             }
             KeyCode::Enter => {
-                let Focus::Rename(r) = std::mem::take(&mut self.focus) else {
+                // Taken OUT of the stack, so committing cannot leave the buffer
+                // behind it — the shape that orphaned a DETAIL field.
+                let Some(Focus::Rename(r)) = self.focus.take(Owner::Rename) else {
                     unreachable!("rename is open")
                 };
                 self.commit_rename(r.target, &r.buf);
@@ -6587,7 +6651,7 @@ impl App {
             return;
         }
         match code {
-            KeyCode::Esc => self.focus.clear(),
+            KeyCode::Esc => self.focus.close(Owner::Relations),
             KeyCode::Char('j') | KeyCode::Down => {
                 rel.edge_sel = (rel.edge_sel + 1).min(rel.edges.len().saturating_sub(1));
                 rel.rel_sel = 0;
@@ -7506,7 +7570,8 @@ fn run_effect(
             }
         }
         Request::Relations { type_name, id } => {
-            app.focus = Focus::Relations(build_relations(app, client, &type_name, &id));
+            let view = build_relations(app, client, &type_name, &id);
+            app.focus.open(Focus::Relations(view));
         }
         Request::Link { from, edge, to } => {
             match block_on(client.relate(&from, &edge, &to, true)) {
@@ -12715,35 +12780,51 @@ mod tests {
         assert_eq!(app.input_owner(), Owner::Form);
     }
 
-    /// The owners that have moved into [`Focus`] are MUTUALLY EXCLUSIVE by
-    /// construction — not by anything remembering to close the other one.
+    /// The stack keeps what is underneath, closes by OWNER, and holds at most
+    /// one of each.
     ///
-    /// This is what the migration buys, one owner at a time. While each lived in
-    /// its own `Option`, "renaming a pane while the relations browser is open"
-    /// was a state you could write down; the precedence chain made it
-    /// unreachable, and a bug that reached it anyway — a DETAIL buffer outliving
-    /// its editor — owned every key and every click and left only Ctrl-C. A
-    /// single value cannot hold two things.
+    /// These are the three properties that make it better than eleven
+    /// independent `Option`s, and none of them is "only one can be open" — that
+    /// was the Elm plan's shape, and it would destroy a form the moment help was
+    /// opened over it. What a stack gives instead is that closing the top
+    /// returns to what was BENEATH, deterministically, rather than falling
+    /// through to whatever else happens to still be `Some`, which is how the
+    /// console used to arrive in states nobody opened.
     #[test]
-    fn the_migrated_owners_cannot_both_be_open() {
+    fn the_focus_stack_returns_to_what_was_underneath() {
         let mut app = sample_app();
         app.slide_ms = 0;
         let _ = frame(&mut app, 120, 30);
 
-        set_up_owner(&mut app, Owner::Rename);
-        assert_eq!(app.input_owner(), Owner::Rename);
-
-        // Opening the other one CLOSES the first. There is no path that leaves
-        // both, because there is one slot.
         set_up_owner(&mut app, Owner::Relations);
-        assert!(app.focus.rename().is_none(), "the rename is gone");
         assert_eq!(app.input_owner(), Owner::Relations);
 
-        // And closing returns to nobody, rather than to whatever else happened
-        // to still be `Some`.
-        app.focus.clear();
-        assert!(app.focus.relations().is_none());
+        // A rename on top. Both are open; `Owner::ALL` picks the winner, and it
+        // outranks Relations.
+        set_up_owner(&mut app, Owner::Rename);
+        assert!(app.focus.relations().is_some(), "the browser is still there");
+        assert_eq!(app.input_owner(), Owner::Rename);
+
+        // Closing the rename returns to the browser — NOT to nobody, and not to
+        // some other field that happened to be set.
+        app.focus.close(Owner::Rename);
+        assert!(app.focus.rename().is_none());
+        assert_eq!(app.input_owner(), Owner::Relations);
+
+        app.focus.close(Owner::Relations);
         assert_eq!(app.input_owner(), Owner::None);
+
+        // AT MOST ONE of each. Opening a rename twice REPLACES it — asserted on
+        // the depth, because asserting it through `close` only proves `close`
+        // removes every copy, which is a different property and passes either
+        // way.
+        set_up_owner(&mut app, Owner::Rename);
+        set_up_owner(&mut app, Owner::Rename);
+        assert_eq!(
+            app.focus.open.len(),
+            1,
+            "a second rename stacked under the first instead of replacing it"
+        );
     }
 
     /// Every owner still in its own field is NAMED on `App::focus`, so the
@@ -12943,10 +13024,10 @@ mod tests {
             Owner::Help => app.help = true,
             Owner::Rename => {
                 let id = app.focused_pane().map(Tile::id).expect("a pane");
-                app.focus = Focus::Rename(super::super::render::Rename {
+                app.focus.open(Focus::Rename(super::super::render::Rename {
                     target: super::super::render::RenameTarget::Pane(id),
                     buf: "x".into(),
-                });
+                }));
             }
             Owner::Palette => app.open_find(""),
             Owner::CommandLine => app.handle_key(key(KeyCode::Char(':'), false)),
@@ -12960,14 +13041,14 @@ mod tests {
                 ));
             }
             Owner::Relations => {
-                app.focus = Focus::Relations(RelationsView {
+                app.focus.open(Focus::Relations(RelationsView {
                     record_id: "r1".into(),
                     record_label: "Ada".into(),
                     edges: Vec::new(),
                     edge_sel: 0,
                     rel_sel: 0,
                     picker: None,
-                });
+                }));
             }
             Owner::Picker => app.open_picker(Place::Add),
             Owner::ActionMenu => {
