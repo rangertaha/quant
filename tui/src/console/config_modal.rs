@@ -636,11 +636,35 @@ pub fn render(
 
     let (field, buttons) = render_header(f, theme, tab, config, picker, header);
     if rule_y < footer_y {
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
+        // TITLED on SOURCE — `─ QUERY ─` over the box, matching `─ RESPONSE ─`
+        // under it. An unlabelled rule with text below it reads as a separator;
+        // a labelled one says the rows beneath it are a FIELD, which is what an
+        // operator told us it did not feel like.
+        let head: Vec<Span> = if tab == Tab::Source {
+            let title = " QUERY ";
+            let dashes = (right.width as usize).saturating_sub(super::text::cols(title) + 1);
+            vec![
+                Span::styled("─", theme.border(false)),
+                // Lit while it is being typed into, so the pane says where the
+                // keys are going.
+                Span::styled(
+                    title,
+                    if v.query.is_some() {
+                        theme.focus()
+                    } else {
+                        theme.muted()
+                    },
+                ),
+                Span::styled("─".repeat(dashes), theme.border(false)),
+            ]
+        } else {
+            vec![Span::styled(
                 "─".repeat(right.width as usize),
                 theme.border(false),
-            ))),
+            )]
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(head)),
             Rect::new(right.x, rule_y, right.width, 1),
         );
         // Where the rule meets the rail's divider, so the two read as one frame
@@ -1233,6 +1257,12 @@ fn render_editor(
     if area.height == 0 || area.width < 2 {
         return 0;
     }
+    // **A RECESSED GROUND.** The box was text on the modal's own panel colour,
+    // so nothing but a caret said it was a field — reported as "the text input
+    // does not feel like an input box". Painting it in the PAGE ground instead
+    // makes it read as inset, which is how every terminal form marks an input
+    // well: the surface you type into is darker than the surface around it.
+    super::ui::clear_to(f, area, Style::default().bg(theme.bg));
     let stored = config.get("sql").and_then(Value::as_str).unwrap_or("");
     // The BUFFER while it is being typed, the stored query otherwise.
     let sql = editing.unwrap_or(stored);
@@ -1293,12 +1323,19 @@ fn render_editor(
             let line = line.as_str();
             // A SQL comment is the file's own commentary; dimming it is the one
             // bit of highlighting worth the complexity here.
+            // Every row carries the WELL's ground, not the panel's — a span
+            // drawn without it repaints its own cells and the inset disappears
+            // one line at a time.
             let style = if line.trim_start().starts_with("--") {
-                theme.muted()
+                theme.muted().bg(theme.bg)
             } else if editing.is_some() {
-                theme.cursor()
+                // Being typed into: the text is the operator's, in the ordinary
+                // text colour. It used to take `theme.cursor()` — a full accent
+                // BAR across every line of the query — which is the style for
+                // one selected row, not for a page of text you are writing.
+                theme.title().bg(theme.bg)
             } else {
-                theme.panel()
+                Style::default().fg(theme.text).bg(theme.bg)
             };
             Line::from(Span::styled(format!(" {line}"), style))
         })
@@ -3279,6 +3316,82 @@ mod tests {
         assert!(
             invisible.is_empty(),
             "block glyphs drawn in the page ground — invisible — at {invisible:?}"
+        );
+    }
+
+
+    /// **The query area looks like a field.** Reported as "the text input does
+    /// not feel like an input box": it was text on the modal's own panel
+    /// colour, with nothing but a caret to say it was one.
+    ///
+    /// Two affordances, both asserted here: a RECESSED ground — the surface you
+    /// type into is darker than the surface around it, which is how every
+    /// terminal form marks an input well — and a titled `QUERY` rule over it,
+    /// matching `RESPONSE` below.
+    #[test]
+    fn the_query_area_reads_as_an_input_well() {
+        let theme = Theme::dark();
+        let picker = Picker::default();
+        let config = serde_json::json!({"source": "SurrealDB", "sql": "SELECT 1"});
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(74, 18)).unwrap();
+        term.draw(|f| {
+            let v = View {
+                title: "bots",
+                config: &config,
+                picker: &picker,
+                actions: &[],
+                query: None,
+                scroll: 0,
+                selection: None,
+                side: Some(Side::Rail),
+                activity: &[],
+                response_scroll: 0,
+                follow_response: true,
+                follow_selection: false,
+                prompt: None,
+            };
+            render(f, &theme, Tab::Source, &v, f.area());
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("QUERY"), "the rule names the field: {text}");
+        assert!(
+            text.contains("RESPONSE"),
+            "and still names the one below it: {text}"
+        );
+
+        // The row the query is drawn on is the WELL, and the well is not the
+        // panel the modal is painted in.
+        // The `S` of `SELECT 1`, not the first `S` on the row — that one is in
+        // the rail's `ALERTS`, which is panel-coloured and made the first
+        // version of this test fail against correct code.
+        let (x, y) = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width.saturating_sub(8)).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                "SELECT 1"
+                    .char_indices()
+                    .all(|(i, c)| buf[(x + i as u16, y)].symbol() == c.to_string())
+            })
+            .expect("the query row is on screen");
+        assert_eq!(
+            buf[(x, y)].style().bg,
+            Some(theme.bg),
+            "the text sits in the page ground — recessed"
+        );
+        assert_ne!(
+            buf[(x, y)].style().bg,
+            Some(theme.panel),
+            "and NOT in the panel the modal itself is painted in, which is what \
+             made it read as prose rather than as a field"
         );
     }
 }

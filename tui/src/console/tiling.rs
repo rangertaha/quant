@@ -2402,8 +2402,18 @@ impl App {
                 | Owner::Relations
                 | Owner::Picker
                 | Owner::ActionMenu
-                | Owner::TextField
         )
+        // NOT `Owner::TextField`. The query box is INSIDE the config editor,
+        // not an overlay above it, so the editor's own controls have to stay
+        // clickable while it is open — and since Enter became a newline the box
+        // is normally still open when SAVE or RUN is pressed. Listing it here
+        // made every click a no-op: the button was drawn, had a hit box, and
+        // did nothing.
+        //
+        // The editor's click handler already scopes what it claims, and
+        // `drop_orphaned_detail_edit` already handles a click that closes the
+        // editor out from under a live buffer — the machinery for the
+        // consequences was in place before this was the rule.
     }
 
     /// Decide who owns the keyboard. The ORDER of this function is the console's
@@ -2691,9 +2701,17 @@ impl App {
                             self.dirty = true;
                             return;
                         }
+                        // Enter is a NEWLINE. SQL is a multi-line language and
+                        // this is the box you write it in; Enter used to commit
+                        // and close, so the query could only ever be one line
+                        // without leaving for $EDITOR.
+                        //
+                        // It could only mean "commit" while nothing else ran
+                        // the query. F5 and the RUN button do that now, and Esc
+                        // closes the box — so the key every text area spends on
+                        // a line break is free to be one.
                         crossterm::event::KeyCode::Enter => {
-                            let sql = self.query_edit.take().expect("editing");
-                            self.commit_query(&sql);
+                            buf.push('\n');
                         }
                         _ => {
                             super::ui::edit_end(buf, Chord::from_event(&k));
@@ -3149,6 +3167,15 @@ impl App {
             super::config_modal::Btn::Interval => self.step_refresh(1),
             super::config_modal::Btn::Run => self.run_query(),
             super::config_modal::Btn::Save => {
+                // COMMIT WHAT IS ON SCREEN FIRST. Enter is a newline in the
+                // query box now, so the buffer is normally still open when SAVE
+                // is pressed — and saving the STORED query while an edited one
+                // is visible would persist something the operator can see is
+                // not what they wrote.
+                if let Some(sql) = self.query_edit.clone() {
+                    self.commit_query(&sql);
+                    self.query_edit = None;
+                }
                 self.save_layout_now();
                 self.config_picker.close();
                 let esc = Chord {
@@ -3198,14 +3225,55 @@ impl App {
         if self.supervisor.restart(&source) {
             self.say(format!("running `{source}`"), Severity::Info);
         } else {
-            // A name with no service is worth saying so about — a button that
-            // reports success and does nothing is worse than one that fails.
-            self.say(
-                format!("`{source}` is not running — check the SOURCE list"),
-                Severity::Warn,
-            );
+            // NAME THE ACTUAL CAUSE.
+            //
+            // This said "`X` is not running — check the SOURCE list" for three
+            // completely different problems, and sent the operator to the one
+            // place that could not show them any of the three. "Not running" is
+            // the SYMPTOM; there are exactly three reasons for it and the
+            // console knows which.
+            let why = self.why_not_running(&source);
+            self.say(why, Severity::Warn);
         }
         self.dirty = true;
+    }
+
+    /// Why pressing RUN found no service — in the operator's terms, not the
+    /// supervisor's.
+    ///
+    /// Three distinct causes, and telling them apart is the whole point:
+    ///
+    /// 1. **The pane cannot read a source at all.** Only the `data` widget
+    ///    consumes one; every other grid reads a server ROUTE. The SOURCE tab
+    ///    is drawn for all of them, so an operator can pick a source on a
+    ///    `bots` pane, watch the dropdown accept it, and get nothing — the
+    ///    setting is stored and no code ever reads it.
+    /// 2. **No source by that name exists.** The console's own database is off
+    ///    by default, so a layout naming `SurrealDB` after a fresh install
+    ///    refers to something that is not in the list.
+    /// 3. **It exists and is not up yet** — the ordinary case, and the only one
+    ///    the old message described.
+    fn why_not_running(&self, source: &str) -> String {
+        let reads_a_source = self
+            .focused_pane()
+            .map(Tile::id)
+            .and_then(|id| self.store.get(&id))
+            .is_some_and(|w| {
+                w.data_needs()
+                    .iter()
+                    .any(|k| matches!(k, super::widget::DataKey::Source(_)))
+            });
+        if !reads_a_source {
+            return format!(
+                "this pane reads a server route, not a data source —                  add a `data` pane to query `{source}`"
+            );
+        }
+        if !self.sources.iter().any(|s| s.name == source) {
+            return format!(
+                "no source named `{source}` — switch the console's database on                  with `[database] enabled = true` in settings.toml, or add it                  to sources.toml"
+            );
+        }
+        format!("`{source}` has not started yet — see `:sources`")
     }
 
     /// The focused pane's display name — what its border says.
@@ -8951,7 +9019,10 @@ mod tests {
         // Empty: it says what it is and how to fill it.
         let f = frame(&mut app, 100, 26);
         assert!(f.contains("no query"), "the empty box says so:\n{f}");
-        assert!(f.contains("Enter"), "and names a way in:\n{f}");
+        // `e`, not Enter — Enter opens the SOURCE LIST, and the hint used to
+        // name it. An operator following that line got a dropdown over the box
+        // they were trying to type in.
+        assert!(f.contains("press e"), "and names the way in:\n{f}");
 
         // `e` opens it for typing, and what is typed appears.
         app.handle_key(key(KeyCode::Char('e'), false));
@@ -8962,21 +9033,33 @@ mod tests {
         let f = frame(&mut app, 100, 26);
         assert!(f.contains("SELECT 1"), "what was typed is drawn:\n{f}");
 
-        // Enter commits it to the widget's config.
+        // Enter is a NEWLINE — SQL is multi-line and this is where you write
+        // it. The box stays open; F5 runs it and Esc closes it.
         app.handle_key(key(KeyCode::Enter, false));
-        assert!(app.query_edit.is_none(), "the box closed");
-        assert_eq!(app.focused_sql(), "SELECT 1", "and it stuck");
+        for c in "FROM t".chars() {
+            app.handle_key(key(KeyCode::Char(c), false));
+        }
+        assert_eq!(
+            app.query_edit.as_deref(),
+            Some("SELECT 1\nFROM t"),
+            "Enter broke the line instead of committing"
+        );
+
+        // RUN commits it to the widget's config, and leaves the box open.
+        app.press_config_button(super::super::config_modal::Btn::Run);
+        assert_eq!(app.focused_sql(), "SELECT 1\nFROM t", "and it stuck");
         let f = frame(&mut app, 100, 26);
         assert!(f.contains("SELECT 1"), "and is shown:\n{f}");
         assert!(!f.contains("no query"), "no longer empty:\n{f}");
 
         // Esc puts back what was there rather than committing.
+        app.handle_key(key(KeyCode::Esc, false));
         app.handle_key(key(KeyCode::Char('e'), false));
         for c in "XYZ".chars() {
             app.handle_key(key(KeyCode::Char(c), false));
         }
         app.handle_key(key(KeyCode::Esc, false));
-        assert_eq!(app.focused_sql(), "SELECT 1", "the edit was discarded");
+        assert_eq!(app.focused_sql(), "SELECT 1\nFROM t", "the edit was discarded");
     }
 
     /// While the query box is open it OWNS the keyboard, so a letter is text
@@ -15739,4 +15822,68 @@ mod tests {
         );
     }
 
+
+    /// **"Not running" is the symptom; RUN names the CAUSE.**
+    ///
+    /// One message covered three unrelated problems and sent the operator to a
+    /// list that could not show them any of the three. The console knows which
+    /// one it is in every case.
+    /// A tokio test: pressing RUN syncs the supervisor, which SPAWNS, and a
+    /// spawn with no reactor panics. The button does real work.
+    #[tokio::test]
+    async fn run_says_why_there_is_no_service_rather_than_only_that_there_is_none() {
+        // 1. A pane that cannot read a source AT ALL. `bots` reads a server
+        //    route, but the SOURCE tab is drawn for it and will happily store a
+        //    source nothing ever reads.
+        let mut app = App::new(workspace(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::leaf("bots")],
+        )));
+        let _ = frame(&mut app, 100, 24);
+        app.set_focused_source("SurrealDB");
+        // Through the BUTTON, not the helper. The first version of this test
+        // called `why_not_running` directly and passed against a RUN that still
+        // said the old catch-all — a call-site defect asserted anywhere but the
+        // call site.
+        app.press_config_button(super::super::config_modal::Btn::Run);
+        let why = app.status().0.to_string();
+        assert!(
+            why.contains("server route") && why.contains("`data`"),
+            "it says the pane is the wrong kind, and what to use: {why}"
+        );
+
+        // 2. A pane that CAN, naming a source that does not exist — the state a
+        //    fresh install is in, because the console's own database is off by
+        //    default.
+        let mut app = App::new(workspace(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::leaf("data")],
+        )));
+        let _ = frame(&mut app, 100, 24);
+        app.set_focused_source("SurrealDB");
+        app.sources = Vec::new();
+        let _ = frame(&mut app, 100, 24);
+        app.press_config_button(super::super::config_modal::Btn::Run);
+        let why = app.status().0.to_string();
+        assert!(
+            why.contains("settings.toml") && why.contains("enabled"),
+            "it names the SWITCH, which is the actual fix: {why}"
+        );
+
+        // 3. THE HAPPY PATH: a pane that reads a source, naming one that
+        //    exists. RUN starts it and says so — the case the two above are
+        //    only interesting in contrast to.
+        app.sources = vec![super::super::sources::Source {
+            name: "SurrealDB".into(),
+            kind: "surrealdb".into(),
+            ..Default::default()
+        }];
+        app.press_config_button(super::super::config_modal::Btn::Run);
+        let said = app.status().0.to_string();
+        assert!(said.contains("running"), "it ran: {said}");
+        assert!(
+            !said.contains("check the SOURCE list"),
+            "the message that explained nothing is gone: {said}"
+        );
+    }
 }
