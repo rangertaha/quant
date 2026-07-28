@@ -896,7 +896,7 @@ pub struct App {
     /// The modal create/edit form, when open.
     form: Option<Form>,
     /// The modal relations view, when open.
-    relations: Option<RelationsView>,
+
     /// Which tab the widget config modal shows. Kept on the App (not the grid)
     /// because it is pure presentation — switching tabs must never touch what
     /// would be saved.
@@ -1106,7 +1106,11 @@ pub struct App {
     /// A rename in progress. Edited IN PLACE — on the tab strip or the pane's
     /// own border — so the operator types the new name where the old one is,
     /// rather than reading it back off a prompt at the bottom of the screen.
-    rename: Option<super::render::Rename>,
+    /// What is open, for the owners that have moved to one value — see
+    /// [`Focus`]. The rest still have their own fields above and below: `help`,
+    /// `find`, `cmdline`, `form`, `picker`, `action_menu`, `config_picker` and
+    /// `detail_edit`.
+    focus: Focus,
     /// First visible line of the config body — one offset for the editor that
     /// has focus, reset whenever the tab changes, because a position in a SQL
     /// query means nothing in a list of alerts.
@@ -1215,6 +1219,72 @@ enum Owner {
     WidgetRaw,
     /// Nobody. Only here do shortcuts, leaders and bindings run.
     None,
+}
+
+/// **What is open, and its state, as ONE value.**
+///
+/// [`Owner`] says who owns the keyboard; `Focus` is where that owner's payload
+/// lives. Today the payloads are eleven separate `Option` fields, so ownership
+/// is *derived* — illegal states are unreachable but still representable, and
+/// the console has shipped bugs from exactly that gap: a DETAIL buffer that
+/// outlived its editor owned every key and every click and left only Ctrl-C.
+/// Holding the payload inside the variant makes "renaming while typing a
+/// command" not a thing that can be written down.
+///
+/// **Migrated one owner at a time**, because the eleven fields have about two
+/// hundred and twenty references between them and a single sweep of that size is
+/// how a refactor ships three regressions — this one already has. Each owner
+/// that moves here strictly reduces what can be represented; the ones still in
+/// their own fields are listed on [`App`]. `Owner`/`overlay_active` stay the one
+/// precedence rule throughout, so nothing else has to know which have moved.
+///
+/// See `docs/planning/architecture-elm.md` §Migration step 1.
+#[derive(Default)]
+enum Focus {
+    /// Nobody — the payload-less case, and the only one shortcuts run under.
+    #[default]
+    None,
+    /// A rename being typed, in place on the tab strip or a pane's border.
+    Rename(super::render::Rename),
+    /// The relations browser.
+    Relations(RelationsView),
+}
+
+impl Focus {
+    /// The rename buffer, if that is what is open.
+    fn rename(&self) -> Option<&super::render::Rename> {
+        match self {
+            Focus::Rename(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn rename_mut(&mut self) -> Option<&mut super::render::Rename> {
+        match self {
+            Focus::Rename(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// The relations browser, if that is what is open.
+    fn relations(&self) -> Option<&RelationsView> {
+        match self {
+            Focus::Relations(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn relations_mut(&mut self) -> Option<&mut RelationsView> {
+        match self {
+            Focus::Relations(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Close whatever is open. `None` is already closed.
+    fn clear(&mut self) {
+        *self = Focus::None;
+    }
 }
 
 /// Where an owner is DRAWN.
@@ -1329,7 +1399,6 @@ impl App {
             mode: "normal".into(),
             picker: None,
             form: None,
-            relations: None,
             config_tab: super::config_modal::Tab::default(),
             editors: std::collections::HashMap::new(),
             editor_focus: None,
@@ -1375,7 +1444,7 @@ impl App {
             progress_seq: 0,
             panel: None,
             drawer: false,
-            rename: None,
+            focus: Focus::default(),
             config_scroll: 0,
             detail_focus: super::config_modal::Field::default(),
             detail_edit: None,
@@ -2205,11 +2274,11 @@ impl App {
         let pending = self.pending.is_active();
         match o {
             Owner::Help => self.help,
-            Owner::Rename => self.rename.is_some(),
+            Owner::Rename => matches!(self.focus, Focus::Rename(_)),
             Owner::Palette => self.find.is_some(),
             Owner::CommandLine => self.cmdline.is_some(),
             Owner::Form => self.form.is_some(),
-            Owner::Relations => self.relations.is_some(),
+            Owner::Relations => matches!(self.focus, Focus::Relations(_)),
             Owner::Picker => self.picker.is_some(),
             Owner::ActionMenu => self.action_menu.is_some(),
             Owner::Dropdown => self.config_modal_open() && self.config_picker.open && !pending,
@@ -4342,7 +4411,7 @@ impl App {
         };
         if name.trim().is_empty() {
             // No name given: edit in place, starting from what it is called now.
-            self.rename = Some(super::render::Rename {
+            self.focus = Focus::Rename(super::render::Rename {
                 buf: self.current_name(target),
                 target,
             });
@@ -4453,16 +4522,18 @@ impl App {
     /// the wrong thing — or split the window mid-word.
     fn rename_key(&mut self, k: &KeyEvent) -> bool {
         use crossterm::event::KeyCode;
-        let Some(r) = &mut self.rename else {
+        let Some(r) = self.focus.rename_mut() else {
             return false;
         };
         match k.code {
             KeyCode::Esc => {
-                self.rename = None;
+                self.focus.clear();
                 self.say("rename cancelled", Severity::Info);
             }
             KeyCode::Enter => {
-                let r = self.rename.take().expect("rename is some");
+                let Focus::Rename(r) = std::mem::take(&mut self.focus) else {
+                    unreachable!("rename is open")
+                };
                 self.commit_rename(r.target, &r.buf);
             }
             // The shared line editor: a rename is a text prompt like any other,
@@ -5715,7 +5786,7 @@ impl App {
             &mut self.store,
             &mut self.leaf_hits,
         )
-        .renaming(self.rename.as_ref())
+        .renaming(self.focus.rename())
         .scrolled(&self.pane_scroll)
         .selecting(selected)
         .measuring(&mut self.perf)
@@ -5877,7 +5948,7 @@ impl App {
                 }
             }
             Layer::Relations => {
-                if let Some(rel) = &self.relations {
+                if let Some(rel) = self.focus.relations() {
                     self.render_relations(f, rel);
                 }
             }
@@ -6487,7 +6558,7 @@ impl App {
     /// consumes navigation + Enter to link.
     fn relations_key(&mut self, code: crossterm::event::KeyCode) {
         use crossterm::event::KeyCode;
-        let Some(rel) = &mut self.relations else {
+        let Some(rel) = self.focus.relations_mut() else {
             return;
         };
         self.dirty = true;
@@ -6516,7 +6587,7 @@ impl App {
             return;
         }
         match code {
-            KeyCode::Esc => self.relations = None,
+            KeyCode::Esc => self.focus.clear(),
             KeyCode::Char('j') | KeyCode::Down => {
                 rel.edge_sel = (rel.edge_sel + 1).min(rel.edges.len().saturating_sub(1));
                 rel.rel_sel = 0;
@@ -6568,7 +6639,7 @@ impl App {
                     // The message is said AFTER the borrow of `relations` ends —
                     // `say` needs `&mut self`.
                     let mut empty = false;
-                    if let Some(rel) = &mut self.relations {
+                    if let Some(rel) = self.focus.relations_mut() {
                         if options.is_empty() {
                             empty = true;
                         } else {
@@ -7435,7 +7506,7 @@ fn run_effect(
             }
         }
         Request::Relations { type_name, id } => {
-            app.relations = Some(build_relations(app, client, &type_name, &id));
+            app.focus = Focus::Relations(build_relations(app, client, &type_name, &id));
         }
         Request::Link { from, edge, to } => {
             match block_on(client.relate(&from, &edge, &to, true)) {
@@ -7461,7 +7532,7 @@ fn run_effect(
 /// Re-fetch the related records for the open relations view (after a
 /// link/unlink), preserving the cursor.
 fn refresh_relations(app: &mut App, client: &Client) {
-    let Some(rel) = &app.relations else { return };
+    let Some(rel) = app.focus.relations() else { return };
     let id = rel.record_id.clone();
     let meta: Vec<(String, String)> = rel
         .edges
@@ -7493,7 +7564,7 @@ fn refresh_relations(app: &mut App, client: &Client) {
             }
         })
         .collect();
-    if let Some(rel) = &mut app.relations {
+    if let Some(rel) = app.focus.relations_mut() {
         let n = rel
             .edges
             .get(rel.edge_sel)
@@ -7815,7 +7886,7 @@ mod tests {
         let f = frame(&mut app, 80, 12);
         assert!(f.contains("MONITOR"), "unchanged: {f}");
         assert!(!f.contains("MONITORZ"), "{f}");
-        assert!(app.rename.is_none());
+        assert!(app.focus.rename().is_none());
     }
 
     /// A rename owns every key while it is open. Typing `v` into a name must not
@@ -7845,7 +7916,7 @@ mod tests {
     fn rename_with_a_name_is_immediate_and_reversible() {
         let mut app = sample_app();
         app.run_command("rename tab Order Flow");
-        assert!(app.rename.is_none(), "nothing left open");
+        assert!(app.focus.rename().is_none(), "nothing left open");
         let f = frame(&mut app, 80, 12);
         assert!(f.contains("ORDER FLOW"), "spaces and all: {f}");
         // `:tab <name>` finds it under the new name.
@@ -7870,18 +7941,18 @@ mod tests {
         let mut app = sample_app();
         app.handle_key(alt(KeyCode::Char(',')));
         assert!(
-            matches!(app.rename, Some(ref r) if matches!(r.target, super::super::render::RenameTarget::Pane(_))),
+            matches!(app.focus.rename(), Some(r) if matches!(r.target, super::super::render::RenameTarget::Pane(_))),
             "ctrl-w , renames the PANE: {:?}",
-            app.rename
+            app.focus.rename().map(|r| &r.target)
         );
         app.handle_key(key(KeyCode::Esc, false));
 
         app.handle_key(key(KeyCode::Char('g'), false));
         app.handle_key(key(KeyCode::Char(','), false));
         assert!(
-            matches!(app.rename, Some(ref r) if matches!(r.target, super::super::render::RenameTarget::Tab(_))),
+            matches!(app.focus.rename(), Some(r) if matches!(r.target, super::super::render::RenameTarget::Tab(_))),
             "g , renames the TAB: {:?}",
-            app.rename
+            app.focus.rename().map(|r| &r.target)
         );
     }
 
@@ -12607,6 +12678,83 @@ mod tests {
         }
     }
 
+    /// The owners that have moved into [`Focus`] are MUTUALLY EXCLUSIVE by
+    /// construction — not by anything remembering to close the other one.
+    ///
+    /// This is what the migration buys, one owner at a time. While each lived in
+    /// its own `Option`, "renaming a pane while the relations browser is open"
+    /// was a state you could write down; the precedence chain made it
+    /// unreachable, and a bug that reached it anyway — a DETAIL buffer outliving
+    /// its editor — owned every key and every click and left only Ctrl-C. A
+    /// single value cannot hold two things.
+    #[test]
+    fn the_migrated_owners_cannot_both_be_open() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+
+        set_up_owner(&mut app, Owner::Rename);
+        assert_eq!(app.input_owner(), Owner::Rename);
+
+        // Opening the other one CLOSES the first. There is no path that leaves
+        // both, because there is one slot.
+        set_up_owner(&mut app, Owner::Relations);
+        assert!(app.focus.rename().is_none(), "the rename is gone");
+        assert_eq!(app.input_owner(), Owner::Relations);
+
+        // And closing returns to nobody, rather than to whatever else happened
+        // to still be `Some`.
+        app.focus.clear();
+        assert!(app.focus.relations().is_none());
+        assert_eq!(app.input_owner(), Owner::None);
+    }
+
+    /// Every owner still in its own field is NAMED on `App::focus`, so the
+    /// migration's remaining work is written where the next person will look.
+    ///
+    /// A staged refactor whose progress lives only in a commit message is one
+    /// nobody can pick up. This fails when an owner moves into `Focus` and the
+    /// list is not updated — which is the moment the note goes stale.
+    #[test]
+    fn the_focus_doc_lists_the_owners_that_have_not_moved_yet() {
+        let source = include_str!("tiling.rs");
+        let prod = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .map_or(source, |(before, _)| before);
+        let doc: String = prod
+            .lines()
+            .skip_while(|l| !l.contains("What is open, for the owners that have moved"))
+            .take_while(|l| l.trim_start().starts_with("///"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!doc.is_empty(), "the note is still on the field");
+
+        // An owner has moved when `Focus` has a variant for it.
+        let moved = |name: &str| prod.contains(&format!("Focus::{name}("));
+        for (owner, field) in [
+            ("Help", "help"),
+            ("Palette", "find"),
+            ("CommandLine", "cmdline"),
+            ("Form", "form"),
+            ("Picker", "picker"),
+            ("ActionMenu", "action_menu"),
+            ("Dropdown", "config_picker"),
+            ("DetailField", "detail_edit"),
+        ] {
+            if moved(owner) {
+                assert!(
+                    !doc.contains(&format!("`{field}`")),
+                    "{owner} has moved into Focus but the note still lists `{field}`"
+                );
+            } else {
+                assert!(
+                    doc.contains(&format!("`{field}`")),
+                    "{owner} is still its own field `{field}` and the note does not say so"
+                );
+            }
+        }
+    }
+
     /// **An owner that has the keyboard is on screen.**
     ///
     /// The class test for the whole overlay stack. `input_owner` was one
@@ -12758,7 +12906,7 @@ mod tests {
             Owner::Help => app.help = true,
             Owner::Rename => {
                 let id = app.focused_pane().map(Tile::id).expect("a pane");
-                app.rename = Some(super::super::render::Rename {
+                app.focus = Focus::Rename(super::super::render::Rename {
                     target: super::super::render::RenameTarget::Pane(id),
                     buf: "x".into(),
                 });
@@ -12775,7 +12923,7 @@ mod tests {
                 ));
             }
             Owner::Relations => {
-                app.relations = Some(RelationsView {
+                app.focus = Focus::Relations(RelationsView {
                     record_id: "r1".into(),
                     record_label: "Ada".into(),
                     edges: Vec::new(),
