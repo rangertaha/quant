@@ -71,6 +71,19 @@ pub struct Theme {
     /// Still a cap: the drawer is only ever as tall as its keys need, and this
     /// is where it refuses to grow further, widening into more columns instead.
     pub drawer_pct: u16,
+    /// The float's resize handle, drawn at its top-right corner.
+    ///
+    /// A `char` and not a `String`, so the theme stays `Copy` — which the render
+    /// walk depends on, since a container may override tokens for its subtree.
+    ///
+    /// The default is `╱`: a diagonal is the resize idiom, it is the axis you
+    /// actually drag along from that corner, and it is Box Drawing — the one
+    /// block guaranteed present in any font already drawing the frame around it.
+    /// It has been `◢` (a lower-right triangle on a TOP-right corner, pointing
+    /// away from the thing it grabs) and `◥`; it is a token now because which
+    /// glyph reads as "grab here" is a matter of taste and of the font in front
+    /// of the operator, and neither is settled from here.
+    pub grip: char,
 }
 
 impl Theme {
@@ -90,6 +103,7 @@ impl Theme {
             borders: Borders::ALL,
             border_focus_only: true,
             drawer_pct: 25,
+            grip: '╱',
         }
     }
 
@@ -204,6 +218,10 @@ pub struct Overlay {
     /// How much of the screen the which-key drawer may take, as a percentage.
     /// Default 25.
     drawer_pct: Option<u16>,
+    /// The float's resize handle. One character; anything longer is refused
+    /// rather than silently cut, because a two-cell glyph would push the frame's
+    /// corner off the row.
+    grip: Option<String>,
 }
 
 /// The defaults, as a file — see [`super::config`], which writes it on first
@@ -246,6 +264,12 @@ pub fn default_file() -> String {
 
 # How much of the screen the which-key drawer may take, as a percentage.
 # drawer_pct = 25
+
+# The resize handle on a float's top-right corner. One character, one column.
+# A diagonal is the axis you drag along from that corner; the alternatives are
+# a matter of taste and of what your font actually has.
+#   \u{2571}  \u{25e5}  \u{25f9}  \u{2921}  \u{22f0}  +
+# grip = \"\u{2571}\"
 
 # Colours, as #rrggbb or a named terminal colour.
 # accent = \"#56aaff\"
@@ -349,6 +373,17 @@ impl Overlay {
         }
         if let Some(only) = self.border_focus_only {
             base.border_focus_only = only;
+        }
+        if let Some(g) = &self.grip {
+            let mut chars = g.chars();
+            match (chars.next(), chars.next()) {
+                // Exactly one character, and one COLUMN of it: a wide glyph
+                // drawn in the grip's cell overruns into the frame's corner.
+                (Some(c), None) if super::text::cols(g) == 1 => base.grip = c,
+                _ => problems.push(format!(
+                    "grip: {g:?} is not a single one-column character — ignored"
+                )),
+            }
         }
         if let Some(n) = self.drawer_pct {
             // Zero would make the drawer un-openable with no clue why; past 100
@@ -459,6 +494,38 @@ pub enum Severity {
 
 #[cfg(test)]
 mod tests {
+
+    /// The grip is a token an operator can set, and a bad one is REFUSED rather
+    /// than drawn.
+    ///
+    /// One character and one COLUMN: a wide glyph in the grip's cell overruns
+    /// into the frame's corner, and a whole word would eat the header.
+    #[test]
+    fn the_grip_takes_one_column_or_is_refused() {
+        let base = Theme::dark();
+        assert_eq!(base.grip, '\u{2571}', "a diagonal by default");
+
+        let set = |g: &str| -> (Theme, Vec<String>) {
+            let overlay: Overlay =
+                toml::from_str(&format!("grip = {g:?}")).expect("parses");
+            overlay.apply_reporting(Theme::dark())
+        };
+
+        let (t, problems) = set("+");
+        assert_eq!(t.grip, '+', "{problems:?}");
+        assert!(problems.is_empty());
+
+        for bad in [
+            "",       // nothing to draw
+            "><",     // two characters
+            "\u{72c0}", // one character, TWO columns — it would overrun the corner
+        ] {
+            let (t, problems) = set(bad);
+            assert_eq!(t.grip, base.grip, "{bad:?} left the default in place");
+            assert_eq!(problems.len(), 1, "and said so: {problems:?}");
+            assert!(problems[0].contains("grip"), "{problems:?}");
+        }
+    }
     use super::*;
 
     fn write(dir: &Path, body: &str) {

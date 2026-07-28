@@ -6090,19 +6090,22 @@ impl App {
             // behaves differently from the rest of the header for no reason the
             // operator can see.
             if rect.width > GRIP_W + 2 {
-                // `◥`, not `◢`: the grip is at the TOP-right corner and the
-                // filled corner of the glyph should be the corner it is in. A
-                // lower-right triangle sitting on the top edge pointed away from
-                // the thing it grabs.
+                // The glyph is a THEME TOKEN — see `Theme::grip`. Which mark
+                // reads as "grab here" depends on the font in front of the
+                // operator, and it has been wrong twice from here.
                 //
-                // And drawn across the whole GRIP_W the hit test claims, so the
+                // Drawn across the whole GRIP_W the hit test claims, so the
                 // handle you can see is the handle you can grab — the last
                 // column was drawn while the last TWO were hittable, which is a
                 // target half of which was invisible.
                 let x = rect.x + rect.width - GRIP_W;
                 f.render_widget(
                     Paragraph::new(Line::from(ratatui::text::Span::styled(
-                        super::text::pad("◥", GRIP_W as usize, true),
+                        super::text::pad(
+                            &self.theme.grip.to_string(),
+                            GRIP_W as usize,
+                            true,
+                        ),
                         if self.float_focus == Some(i) {
                             self.theme.focus()
                         } else {
@@ -8523,10 +8526,9 @@ mod tests {
             .map(|x| buf[(x, rect.y)].symbol().to_string())
             .collect();
         assert!(
-            row.contains('◥'),
-            "the grip points at the corner it is in: {row:?}"
+            row.contains(app.theme.grip),
+            "the grip is the theme's glyph: {row:?}"
         );
-        assert!(!row.contains('◢'), "not away from it: {row:?}");
 
         // Every column the hit test treats as the grip is styled as the grip,
         // so the affordance and the target are the same width.
