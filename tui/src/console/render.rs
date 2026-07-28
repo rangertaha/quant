@@ -130,6 +130,14 @@ pub(crate) struct Ctx<'a> {
     hits: &'a mut Vec<LeafHit>,
     /// A rename in progress, drawn in place of the name it is replacing.
     rename: Option<&'a Rename>,
+    /// Where every tab strip's titles sit, pushed as they are DRAWN.
+    ///
+    /// Collected on the walk rather than recomputed by the app afterwards. The
+    /// app used to call `tab_hit_boxes` itself on the root's children — one
+    /// geometry computed in two places, kept in step by a comment — and because
+    /// it only ever asked about the ROOT, a nested `Tabbed` container's titles
+    /// were drawn and were not clickable at all.
+    tabs: Option<&'a mut Vec<(u16, u16, u16, u64)>>,
     /// Frame/widget timings. Always collecting — see [`super::perf`].
     ///
     /// Here rather than measured around the whole draw, so a slow frame can
@@ -166,7 +174,14 @@ impl<'a> Ctx<'a> {
             scroll: None,
             selected: None,
             perf: None,
+            tabs: None,
         }
+    }
+
+    /// Collect tab hit boxes into `into` as the strips are drawn.
+    pub(crate) fn tabbing(mut self, into: &'a mut Vec<(u16, u16, u16, u64)>) -> Ctx<'a> {
+        self.tabs = Some(into);
+        self
     }
 
     /// Collect per-widget timings into `p`. A builder because the render tests
@@ -701,6 +716,9 @@ fn render_stacked(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
     let rows = stacked_rows(children.len(), area.height);
     let [strip, body] =
         Layout::vertical([Constraint::Length(rows as u16), Constraint::Fill(1)]).areas(area);
+    if let Some(hits) = cx.tabs.as_deref_mut() {
+        hits.extend(tab_hit_boxes(children, strip, true));
+    }
 
     for (i, child) in children.iter().enumerate().take(rows) {
         let active = i == focused;
@@ -734,6 +752,11 @@ fn render_stacked(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
 fn render_tabbed(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
     let (children, focused, on_focus) = (t.children, t.focused, t.on_focus);
     let [strip, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    // The hit boxes for the strip about to be drawn, from the same function the
+    // spans below are measured with.
+    if let Some(hits) = cx.tabs.as_deref_mut() {
+        hits.extend(tab_hit_boxes(children, strip, false));
+    }
 
     let mut spans: Vec<Span> = Vec::new();
     for (i, child) in children.iter().enumerate() {

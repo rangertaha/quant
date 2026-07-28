@@ -4480,24 +4480,28 @@ impl App {
             return;
         }
         // 1. The root tab strip.
+        // From the END: strips are pushed in draw order and a nested one is drawn
+        // after the strip that contains it, so the last match is the innermost.
         if let Some(&(.., id)) = self
             .tab_hits
             .iter()
+            .rev()
             .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
         {
-            // By ID: find the child and focus its position. An index would be
-            // read against whichever container the app happens to look in, which
-            // is the state `RenameTarget::Tab` was in when it drew a rename
-            // cursor on two strips at once.
-            if let Tile::Split {
-                children, focused, ..
-            } = &mut self.tree
-            {
-                if let Some(i) = children.iter().position(|c| c.id() == id) {
-                    if *focused != i {
-                        *focused = i;
-                        self.dirty = true;
-                    }
+            // By ID, anywhere in any layer — a nested strip's titles are drawn
+            // and must therefore be clickable. Resolving against the root's
+            // children alone was correct only while the root's was the only
+            // strip the app knew about.
+            for i in 0..=self.floats.len() {
+                let layer = if i == 0 {
+                    &mut self.tree
+                } else {
+                    &mut self.floats[i - 1].tile
+                };
+                if layer.focus_container(id) {
+                    self.float_focus = (i > 0).then(|| i - 1);
+                    self.dirty = true;
+                    break;
                 }
             }
             return;
@@ -4588,12 +4592,28 @@ impl App {
         if self.modal_open() {
             return;
         }
-        if self
+        if let Some(&(.., id)) = self
             .tab_hits
             .iter()
-            .any(|&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
+            .rev()
+            .find(|&&(x0, x1, y, _)| row == y && col >= x0 && col <= x1)
         {
-            self.cycle_root_tab(if up { -1 } else { 1 });
+            // Cycle the strip the pointer is OVER. Cycling the root regardless
+            // was right only while the root's was the sole clickable strip; with
+            // nested ones collected it would have scrolled a strip somewhere
+            // else on screen.
+            let delta = if up { -1 } else { 1 };
+            for i in 0..=self.floats.len() {
+                let layer = if i == 0 {
+                    &mut self.tree
+                } else {
+                    &mut self.floats[i - 1].tile
+                };
+                if layer.cycle_container_of(id, delta) {
+                    self.float_focus = (i > 0).then(|| i - 1);
+                    break;
+                }
+            }
             self.dirty = true;
             return;
         }
@@ -5374,27 +5394,9 @@ impl App {
         ])
         .areas(f.area());
 
-        // Record the root tab strip's clickable hitboxes.
+        // Tab hit boxes are collected BY THE WALK now — see `Ctx::tabbing` —
+        // so every strip it draws is clickable, not only the root's.
         self.tab_hits.clear();
-        if let Tile::Split {
-            layout: layout @ (SplitLayout::Tabbed | SplitLayout::Stacked),
-            children,
-            ..
-        } = &self.tree
-        {
-            // The renderer's own geometry, not a second copy of it. Computed
-            // here independently, the click map measured labels in CHARACTERS
-            // while the strip drew them in COLUMNS — so a tab named in any wide
-            // script put every hit box after it out of step with the screen —
-            // and it had no idea a Stacked split draws its titles down the side
-            // rather than across the top, so those were unclickable entirely.
-            self.tab_hits = super::render::tab_hit_boxes(
-                children,
-                body,
-                *layout == SplitLayout::Stacked,
-            );
-        }
-
         self.leaf_hits.clear();
         // Read before the borrow: `container_path` walks the tree, and `Ctx`
         // takes it mutably.
@@ -5420,7 +5422,8 @@ impl App {
         .renaming(self.rename.as_ref())
         .scrolled(&self.pane_scroll)
         .selecting(selected)
-        .measuring(&mut self.perf);
+        .measuring(&mut self.perf)
+        .tabbing(&mut self.tab_hits);
         // The tiling layer first, then the floating one ON TOP of it. Drawing
         // order IS z-order, and `leaf_hits` is appended in the same order, so a
         // click resolved from the END finds the topmost float before the pane
@@ -11615,6 +11618,69 @@ mod tests {
             app.tree.parent_container_id(None),
             Some(host),
             "and it landed in the container that was active, not the one it left"
+        );
+    }
+
+    /// A NESTED tab strip is clickable, and the wheel over it cycles THAT strip.
+    ///
+    /// The strips were drawn at any depth but the app only ever asked
+    /// `tab_hit_boxes` about the ROOT's children, so a nested container's titles
+    /// were decoration. The hit boxes are collected by the WALK now, from the
+    /// same function that measures the spans — one geometry, and every strip it
+    /// draws is reachable.
+    #[test]
+    fn a_nested_tab_strip_is_clickable() {
+        let nested = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::leaf("bots").named("inner"),
+                Tile::leaf("runs").named("other"),
+            ],
+        );
+        let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![nested]));
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 100, 20);
+
+        let inner_ids: Vec<u64> = match &app.tree {
+            Tile::Split { children, .. } => match &children[0] {
+                Tile::Split { children, .. } => children.iter().map(Tile::id).collect(),
+                other => panic!("a nested split: {other:?}"),
+            },
+            _ => panic!("a split"),
+        };
+        for id in &inner_ids {
+            assert!(
+                app.tab_hits.iter().any(|&(.., h)| h == *id),
+                "the nested strip's titles are clickable: {:?}",
+                app.tab_hits
+            );
+        }
+
+        // Clicking the nested SECOND tab selects it, leaving the workspace strip.
+        let hit = *app
+            .tab_hits
+            .iter()
+            .find(|&&(.., h)| h == inner_ids[1])
+            .expect("drawn");
+        app.handle_mouse(hit.0, hit.2);
+        let inner_focus = |a: &App| match &a.tree {
+            Tile::Split { children, focused, .. } => {
+                assert_eq!(*focused, 0, "the workspace strip did not move");
+                match &children[0] {
+                    Tile::Split { children, focused, .. } => children[*focused].id(),
+                    other => panic!("a nested split: {other:?}"),
+                }
+            }
+            _ => panic!("a split"),
+        };
+        assert_eq!(inner_focus(&app), inner_ids[1], "the nested tab was selected");
+
+        // The wheel over that strip cycles IT, from where the selection is.
+        app.handle_scroll(hit.0, hit.2, false);
+        assert_eq!(
+            inner_focus(&app),
+            inner_ids[0],
+            "wrapped to the first nested tab"
         );
     }
 

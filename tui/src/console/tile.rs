@@ -543,6 +543,47 @@ impl Tile {
         }
     }
 
+    /// Step the container that HOLDS `id` to its next/previous child, and focus
+    /// it. False when no container holds it.
+    ///
+    /// By id, so a wheel over a strip cycles THAT strip. Cycling the root
+    /// regardless was right only while the root's was the sole clickable strip.
+    pub fn cycle_container_of(&mut self, id: u64, delta: i32) -> bool {
+        fn walk(t: &mut Tile, id: u64, delta: i32) -> Option<u64> {
+            if let Tile::Split {
+                children, focused, ..
+            } = t
+            {
+                if children.iter().any(|c| c.id() == id) {
+                    let n = children.len() as i32;
+                    if n > 0 {
+                        // From the container's CURRENT selection, not from the
+                        // child that identified it. The id says which strip the
+                        // pointer is over; scrolling a strip advances the
+                        // selection from where it is, the way every tab bar does
+                        // — cycling from the hovered tab made a wheel-up after a
+                        // wheel-down land somewhere else entirely.
+                        *focused = ((*focused as i32 + delta).rem_euclid(n)) as usize;
+                        return children.get(*focused).map(Tile::id);
+                    }
+                }
+                for c in children.iter_mut() {
+                    if let Some(next) = walk(c, id, delta) {
+                        return Some(next);
+                    }
+                }
+            }
+            None
+        }
+        match walk(self, id, delta) {
+            Some(next) => {
+                self.focus_container(next);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Does this subtree hold the pane `id`?
     ///
     /// Which LAYER a click landed in: the tiling tree and each float are
