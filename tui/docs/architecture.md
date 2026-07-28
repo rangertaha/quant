@@ -109,11 +109,23 @@ alerts, so evaluating rules there is a feedback loop), and it says so.
 alarm but never lower it (`render::danger`). A config file must not be able to
 paint over what the broker state actually says.
 
-**Input ownership is a VALUE, not an ordering.** `App::input_owner()` decides
-who owns the keyboard — `Help`, `Rename`, `Palette`, `CommandLine`, `Form`,
-`Relations`, `Picker`, `Confirm`, `Dropdown`, `DetailField`, `WidgetRaw`, or
-`None` — and `handle_key` dispatches on it. **Every shortcut lives under
+**Input ownership is a VALUE, not an ordering.** `Owner::ALL` is the precedence
+list — `Help`, `Rename`, `Palette`, `CommandLine`, `Form`, `Relations`, `Picker`,
+`ActionMenu`, `Dropdown`, `DetailField`, `WidgetRaw` — `overlay_active` is the
+per-owner predicate, and `App::input_owner()` is the first active entry (or
+`Owner::None`). `handle_key` dispatches on it. **Every shortcut lives under
 `Owner::None`**, so it is structurally unable to fire while anything is typing.
+
+**And the PAINTER reads the same list.** `overlay_layers()` is `Owner::ALL`
+reversed, so whoever holds the keyboard is painted last and nothing covers them.
+Drawing used to be a separate hand-ordered sequence of `if …is_some()` calls
+whose order *was* the z-order, with nothing tying it to the precedence list — and
+the two disagreed in three places. An owner active but not drawn is a frozen
+console, and an owner drawn under something else is a keystroke going somewhere
+the operator cannot see; both have shipped. `Owner::layer` maps owners to what
+draws them, which is not one-to-one: the config editor draws its own dropdown and
+its DETAIL field, and a rename and a raw-capturing widget draw in place rather
+than as overlays.
 
 This used to be a chain of twenty `if … { return }` blocks whose correctness was
 the order they happened to sit in, with nothing anywhere stating what the order
@@ -142,23 +154,37 @@ text committed to whichever widget was clicked. One question, three devices.
 
 ## 3. Configuration
 
-Four optional files under `<config>/console/`, `--config DIR` overriding where
+Seven optional files under `<config>/console/`, `--config DIR` overriding where
 that is. All follow one contract — read if present, defaults if not, a malformed
 one warns rather than refusing to start — and all are **seeded on first run** by
-`config::ensure`.
+`config::ensure`, from the one table in `config::all` that every consumer reads.
 
 | File | Holds |
 |---|---|
-| `settings.json` | console behaviour (`slide_ms`, `keys_height_pct`) |
-| `theme.json` | colours, border type, which edges are drawn |
-| `sources.json` | the data sources a grid can be pointed at |
-| `keybindings.json` | an overlay on the built-in bindings |
+| `settings.toml` | console behaviour (`slide_ms`, `keys_height_pct`) |
+| `theme.toml` | colours, border type, which edges are drawn |
+| `sources.toml` | the data sources a grid can be pointed at |
+| `keybindings.toml` | an overlay on the built-in bindings |
+| `commands.toml` | the operator's own words for what a command does |
+| `actions.toml` | what `Enter` offers on a grid's selection |
+| `middleware.toml` | layers in the path of every action event |
+
+**TOML, because these are HAND-EDITED and JSON cannot carry a comment.** Nobody
+ever chose JSON — `serde_json` was already a dependency for the wire format, so
+config cost nothing — and the tell was `theme::default_file` carrying a comment
+in the *source* apologising that it could not put one in the file. No flag day:
+`.toml` wins if present, `.json` is read if not, nothing rewrites either, and
+only `.toml` is ever seeded.
 
 Seeding never changes behaviour: what is written is what would have been used,
 held by a test that loads each seeded file back and compares it to the built-in
-defaults. `theme.json` and `keybindings.json` are seeded *near-empty* on purpose
-— they are overlays, and a template that restated every default would freeze
-today's values into the operator's file forever.
+defaults. `theme.toml`, `commands.toml`, `actions.toml` and `middleware.toml` are
+seeded **entirely commented out** on purpose, and `keybindings.toml` binds
+nothing — they are overlays, and an active line PINS the value: a later change to
+a built-in default would never reach an operator who had started the console
+once, and they would have no way to know why. `theme.toml` shipped
+`border_type = "plain"` uncommented and did exactly that. A class test walks
+`config::all` and refuses an active setting in any file marked as a template.
 
 ## 4. Persistence
 

@@ -422,6 +422,50 @@ mod tests {
         );
     }
 
+    /// The ARCHITECTURE doc's config table names every file too.
+    ///
+    /// Same class as the module-header test above, one level out. That table is
+    /// where someone reads what the console configures before they open any
+    /// code, and it had drifted two files and a whole file format behind: it
+    /// said "Four optional files" and listed four `.json` names while `all`
+    /// returned seven `.toml` ones.
+    #[test]
+    fn the_architecture_doc_names_every_file_that_is_seeded() {
+        let doc = include_str!("../../docs/architecture.md");
+        // The TABLE, not the whole document. Prose elsewhere mentions several of
+        // these files, so a whole-document search passed while the table itself
+        // was two rows short — which is the thing an operator actually reads.
+        let table: String = doc
+            .lines()
+            .skip_while(|l| !l.starts_with("| File | Holds |"))
+            .take_while(|l| l.starts_with('|'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!table.is_empty(), "the config table is still in the doc");
+        let dir = std::path::Path::new("/tmp");
+        for f in all(dir) {
+            let name = f.path.file_name().expect("a file name").to_string_lossy();
+            assert!(
+                table.contains(&format!("`{name}`")),
+                "`{name}` is seeded but is not a row in the doc's config table"
+            );
+        }
+        // And no reference to the format they were migrated OFF, which is what
+        // made the stale table actively misleading rather than merely short.
+        for stale in [
+            "`settings.json`",
+            "`theme.json`",
+            "`sources.json`",
+            "`keybindings.json`",
+        ] {
+            assert!(
+                !doc.contains(stale),
+                "{stale} is the pre-TOML spelling — the doc sends the operator to \
+                 a file the console only reads as a fallback"
+            );
+        }
+    }
+
     #[test]
     fn an_unwritable_directory_is_survivable() {
         assert!(ensure(Path::new("/proc/nonexistent-quant-console")).is_empty());
