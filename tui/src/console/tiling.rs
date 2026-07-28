@@ -11141,6 +11141,50 @@ mod tests {
     ///
     /// Account, flow, detail and plugins have no grid, so the wheel did nothing
     /// over them — and `render_rows` clipped their content to the pane height
+    /// The keyboard cursor on a grid-less list stays ON SCREEN.
+    ///
+    /// Regression: `PluginsWidget` has no `Grid`, and its `view` emitted a row
+    /// per plugin with no windowing — the app's own per-pane offset is only ever
+    /// moved by the WHEEL, so nothing followed the selection. With thirty
+    /// plugins in a ten-row pane, `j` moved the `▸` onto a row that was never
+    /// drawn: the key looked dead after the tenth press, and `Enter` then opened
+    /// the config form for a plugin the operator could not see and had not
+    /// knowingly chosen.
+    #[test]
+    fn the_keyboard_cursor_on_a_grid_less_list_stays_on_screen() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.tree = Tile::split(SplitLayout::Cols, vec![Tile::leaf("plugins")]);
+        app.snapshot.insert(
+            "/plugins",
+            serde_json::json!({
+                "plugins": (0..30)
+                    .map(|i| serde_json::json!({"name": format!("plug{i:02}"), "enabled": true}))
+                    .collect::<Vec<_>>()
+            }),
+        );
+        let f = frame(&mut app, 60, 14);
+        assert!(f.contains("plug00"), "starts at the top: {f}");
+
+        // Twenty presses of `j`, well past what the pane can draw at once.
+        for _ in 0..20 {
+            app.handle_key(key(KeyCode::Char('j'), false));
+        }
+        let f = frame(&mut app, 60, 14);
+        assert!(
+            f.contains("▸ plug20"),
+            "the marker is on a row that is DRAWN: {f}"
+        );
+        assert!(!f.contains("plug00"), "and the window moved with it: {f}");
+
+        // And back up, the same way.
+        for _ in 0..20 {
+            app.handle_key(key(KeyCode::Char('k'), false));
+        }
+        let f = frame(&mut app, 60, 14);
+        assert!(f.contains("▸ plug00"), "home again: {f}");
+    }
+
     /// with no scrollbar, so a long list read as a short one.
     #[test]
     fn the_wheel_scrolls_a_widget_that_has_no_grid() {

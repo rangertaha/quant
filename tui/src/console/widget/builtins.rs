@@ -949,11 +949,35 @@ impl Widget for RecordsWidget {
 /// Browse the plugins with an identity cursor; Enter opens the config form.
 pub struct PluginsWidget {
     sel: Option<String>,
+    /// Rows the pane can show, and where the window starts.
+    ///
+    /// This widget has no `Grid`, so nothing was windowing it: `view` emitted a
+    /// row per plugin and the app's own offset is only ever moved by the WHEEL.
+    /// With thirty plugins in a ten-row pane, `j` moved the `▸` onto a row that
+    /// was never drawn — the key looked dead after the tenth press, and `Enter`
+    /// then opened the config form for a plugin the operator could not see.
+    height: usize,
+    top: usize,
 }
 
 impl PluginsWidget {
     pub(crate) fn new() -> PluginsWidget {
-        PluginsWidget { sel: None }
+        PluginsWidget {
+            sel: None,
+            height: 0,
+            top: 0,
+        }
+    }
+
+    /// Keep the window over the selection — [`super::super::ui::window_start`],
+    /// the one scroll rule, rather than a fourth implementation of it.
+    fn settle(&mut self, names: &[String]) {
+        let sel = self
+            .sel
+            .as_deref()
+            .and_then(|s| names.iter().position(|n| n == s))
+            .unwrap_or(0);
+        self.top = super::super::ui::window_start(self.top, sel, self.height, names.len());
     }
     fn names(&self, snap: &Snapshot) -> Vec<String> {
         snap.get("/plugins")
@@ -986,7 +1010,28 @@ impl Widget for PluginsWidget {
         else {
             return Vec::new();
         };
+        // The window this pane can actually draw. Without it the marker walks
+        // off the bottom and `Enter` acts on a row nobody can see.
+        //
+        // Recomputed here rather than trusted from `self.top`, so a list that
+        // shrank under a stored offset corrects itself on the next paint instead
+        // of drawing a blank pane.
+        let height = if self.height == 0 { ps.len() } else { self.height };
+        // Follow the SELECTION when there is one; otherwise just stay inside
+        // the list. Defaulting a missing selection to row 0 would drag the
+        // window home on the next paint after every wheel — the same
+        // selection-follow-beats-scrolling trap the grid already has a name for.
+        let top = match self
+            .sel
+            .as_deref()
+            .and_then(|s| ps.iter().position(|p| sstr(p, "name") == s))
+        {
+            Some(sel) => super::super::ui::window_start(self.top, sel, height, ps.len()),
+            None => self.top.min(ps.len().saturating_sub(height)),
+        };
         ps.iter()
+            .skip(top)
+            .take(height)
             .map(|p| {
                 let name = sstr(p, "name");
                 let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(false);
@@ -1015,6 +1060,48 @@ impl Widget for PluginsWidget {
             })
             .collect()
     }
+    fn on_area(&mut self, _w: u16, h: u16) {
+        self.height = h as usize;
+    }
+    /// The wheel moves THIS widget's window.
+    ///
+    /// Taken rather than left to the app's per-pane offset: with the widget
+    /// windowing itself for the keyboard, a second offset applied on top of it
+    /// would be two scroll positions for one list, and the app's — which only
+    /// the wheel ever moves — would fight the selection.
+    fn on_scroll(&mut self, up: bool, snap: &Snapshot) -> KeyOutcome {
+        const STEP: usize = 3;
+        let len = self.names(snap).len();
+        let max = len.saturating_sub(self.height);
+        let next = if up {
+            self.top.saturating_sub(STEP)
+        } else {
+            (self.top + STEP).min(max)
+        };
+        if next == self.top {
+            return KeyOutcome::Ignored;
+        }
+        self.top = next;
+        // Carry the selection with the window, the way a grid's cursor moves
+        // when it is scrolled off. Left behind, it would drag the window
+        // straight back on the next paint and the wheel would look broken.
+        if self.height > 0 {
+            let names = self.names(snap);
+            if let Some(i) = self
+                .sel
+                .as_deref()
+                .and_then(|s| names.iter().position(|n| n == s))
+            {
+                let last = next + self.height - 1;
+                if i < next {
+                    self.sel = names.get(next).cloned();
+                } else if i > last {
+                    self.sel = names.get(last).cloned();
+                }
+            }
+        }
+        KeyOutcome::Consumed
+    }
     fn on_key(&mut self, key: Chord, snap: &Snapshot) -> KeyOutcome {
         let names = self.names(snap);
         if names.is_empty() {
@@ -1028,10 +1115,12 @@ impl Widget for PluginsWidget {
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
                 self.sel = Some(names[(cur + 1).min(names.len() - 1)].clone());
+                self.settle(&names);
                 KeyOutcome::Consumed
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.sel = Some(names[cur.saturating_sub(1)].clone());
+                self.settle(&names);
                 KeyOutcome::Consumed
             }
             KeyCode::Enter | KeyCode::Char('e') => KeyOutcome::Effect(vec![Request::EditPlugin {
