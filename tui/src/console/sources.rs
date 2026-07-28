@@ -120,6 +120,30 @@ impl Source {
     pub fn is_runnable(&self) -> bool {
         source::kinds().contains(&self.kind.as_str())
     }
+
+    /// Whether this entry has what its KIND actually needs to connect.
+    ///
+    /// Distinct from [`is_runnable`](Self::is_runnable), which asks only whether
+    /// a driver exists for the kind. An entry can name a real driver and still
+    /// be a placeholder — `{"name": "SurrealDB", "kind": "surrealdb", "dsn":
+    /// ""}` is exactly that, and an earlier build seeded it into people's
+    /// config. It looks like a configured source to every check that only asks
+    /// about the kind, and it cannot connect to anything.
+    ///
+    /// This is what [`with_internal`] uses to decide whether an operator's
+    /// entry really is a choice it should defer to.
+    pub fn is_configured(&self) -> bool {
+        let set = |v: &str| !v.trim().is_empty();
+        match self.kind.as_str() {
+            // Needs all three: a server, and which namespace/database on it.
+            "surrealdb" => set(&self.dsn) && set(&self.namespace) && set(&self.database),
+            // A URL or a file path.
+            "http" | "sse" | "sqlite" => set(&self.dsn),
+            // An unknown kind cannot be judged, and guessing would refuse
+            // something that works.
+            _ => true,
+        }
+    }
 }
 
 /// The cadence a seeded source polls at. Named once so [`builtin`] and
@@ -217,16 +241,34 @@ pub fn internal(db: &super::settings::Database) -> Option<Source> {
 pub fn with_internal(
     mut configured: Vec<Source>,
     db: &super::settings::Database,
-) -> Vec<Source> {
+) -> (Vec<Source>, Vec<String>) {
+    let mut problems = Vec::new();
     let Some(internal) = internal(db) else {
-        return configured;
+        return (configured, problems);
     };
-    if configured.iter().any(|s| s.name == internal.name) {
-        // Theirs. A file that names a source means that source.
-        return configured;
+    if let Some(theirs) = configured.iter_mut().find(|s| s.name == internal.name) {
+        if theirs.is_configured() {
+            // Theirs. A file that names a source means that source.
+            return (configured, problems);
+        }
+        // An entry that CANNOT CONNECT is not a choice, it is a leftover — and
+        // an earlier build seeded exactly this one, `dsn = ""`, into people's
+        // config. Deferring to it meant the switch in settings.toml was
+        // silently overridden by a placeholder the console itself had written,
+        // and the operator got "no server configured" from a source they never
+        // configured.
+        //
+        // Replaced, and SAID so: a file quietly not being used is the thing
+        // that makes configuration feel arbitrary.
+        problems.push(format!(
+            "sources: `{}` is defined with nothing to connect to — using the              console's own database instead. Delete that entry, or fill in its              dsn/namespace/database.",
+            theirs.name
+        ));
+        *theirs = internal;
+        return (configured, problems);
     }
     configured.push(internal);
-    configured
+    (configured, problems)
 }
 
 /// The sources file's path under a config directory.
@@ -603,15 +645,61 @@ mod tests {
             enabled: true,
             ..Database::default()
         };
+        // CONFIGURED — all three of the things a surrealdb source needs. An
+        // entry missing any of them is a placeholder, not a choice; see below.
         let theirs = Source {
             name: INTERNAL_DB.into(),
             kind: "surrealdb".into(),
             dsn: "http://elsewhere:9999".into(),
+            namespace: "theirs".into(),
+            database: "theirs".into(),
             ..Source::default()
         };
-        let got = with_internal(vec![theirs], &on);
+        let (got, problems) = with_internal(vec![theirs], &on);
         assert_eq!(got.len(), 1, "not two entries with one name: {got:?}");
         assert_eq!(got[0].dsn, "http://elsewhere:9999", "theirs, not ours");
+        assert!(problems.is_empty(), "and nothing to report: {problems:?}");
+    }
+
+    /// **A placeholder does not shadow the working one.**
+    ///
+    /// An earlier build seeded `{"name": "SurrealDB", "kind": "surrealdb",
+    /// "dsn": ""}` into people's config. It names a real driver, so every check
+    /// that asks only about the KIND treats it as configured — and it cannot
+    /// connect to anything. Deferring to it meant the switch in settings.toml
+    /// was silently overridden by a placeholder the console itself had written,
+    /// and the operator got "no server configured" from a source they never
+    /// configured.
+    #[test]
+    fn an_entry_with_nothing_to_connect_to_does_not_shadow_the_internal_one() {
+        use crate::console::settings::Database;
+        let on = Database {
+            enabled: true,
+            ..Database::default()
+        };
+        let placeholder = Source {
+            name: INTERNAL_DB.into(),
+            kind: "surrealdb".into(),
+            dsn: String::new(),
+            ..Source::default()
+        };
+        assert!(
+            placeholder.is_runnable(),
+            "the KIND is real — which is why kind alone is not enough to judge it"
+        );
+        assert!(!placeholder.is_configured(), "but it connects to nothing");
+
+        let (got, problems) = with_internal(vec![placeholder], &on);
+        assert_eq!(got.len(), 1, "still one entry: {got:?}");
+        assert!(
+            got[0].is_configured(),
+            "and it is the one that can actually connect: {:?}",
+            got[0]
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("nothing to connect to")),
+            "and the operator is TOLD their entry was not used: {problems:?}"
+        );
     }
 
     /// Switched on beside other sources, it JOINS them rather than replacing
@@ -628,10 +716,13 @@ mod tests {
             kind: "http".into(),
             ..Source::default()
         }];
-        let got = with_internal(configured.clone(), &on);
+        let (got, _) = with_internal(configured.clone(), &on);
         let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Engine", INTERNAL_DB]);
         // And switched off it changes nothing at all.
-        assert_eq!(with_internal(configured.clone(), &Database::default()), configured);
+        assert_eq!(
+            with_internal(configured.clone(), &Database::default()).0,
+            configured
+        );
     }
 }

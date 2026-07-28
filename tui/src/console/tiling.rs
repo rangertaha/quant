@@ -7647,7 +7647,8 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // `sources.toml`, because it is the application's own store and its
         // address is not a question the operator should have to answer. An
         // entry they wrote under the same name wins.
-        app.sources = super::sources::with_internal(sources, &s.database);
+        let (sources, shadow_problems) = super::sources::with_internal(sources, &s.database);
+        app.sources = sources;
         // On the HEALTH BOARD, not only in the status line. The status line is a
         // single slot overwritten several times before the first draw — by the
         // seeded-config message, by the layout note, by the read-only warning —
@@ -7655,6 +7656,10 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // this diagnostic was added to end. And a COUNT, because two mistyped
         // values reported only the last.
         report_config_problems(&mut app, "config:sources", source_problems);
+        // A placeholder entry that was overridden — on the BOARD, because an
+        // operator whose file is quietly not being used has no other way to
+        // find out.
+        report_config_problems(&mut app, "config:sources", shadow_problems);
         // The row actions every grid offers.
         let (actions, action_problems) = super::action::load(&dir);
         app.default_actions = actions;

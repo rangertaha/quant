@@ -79,7 +79,7 @@ impl DataSource for SurrealSource {
     }
 
     async fn run(&mut self, sink: Sink, mut cancel: Cancel) -> Result<(), SourceError> {
-        let url = endpoint(&Config::resolve(&self.cfg.dsn)?)?;
+        let url = endpoint(&Config::resolve(&self.cfg.dsn)?, &self.cfg.name)?;
         let query = self.cfg.query.trim().to_string();
         if query.is_empty() {
             return Err(SourceError::config(
@@ -331,12 +331,16 @@ fn is_envelope(v: &Value) -> bool {
 /// Accepts the base (`http://127.0.0.1:8000`) and the full path
 /// (`…/sql`) alike, because both are things an operator reasonably writes and
 /// silently posting to `…/sql/sql` would 404 with nothing saying why.
-fn endpoint(dsn: &str) -> Result<String, SourceError> {
+fn endpoint(dsn: &str, name: &str) -> Result<String, SourceError> {
     let dsn = dsn.trim().trim_end_matches('/');
     if dsn.is_empty() {
-        return Err(SourceError::config(
-            "no server configured (set `dsn`, e.g. http://127.0.0.1:8000)",
-        ));
+        // NAME THE FILE AND BOTH WAYS OUT. "set `dsn`" is true and useless: it
+        // does not say where, and the commonest cause is a placeholder entry an
+        // EARLIER BUILD of this console seeded — so an operator reads it as
+        // being told to fix something they never wrote.
+        return Err(SourceError::config(format!(
+            "`{name}`: no server to connect to. Either set `dsn` (and              `namespace`/`database`) for it in console/sources.toml, or delete              that entry and switch the console's own database on with              `[database] enabled = true` in settings.toml"
+        )));
     }
     if !dsn.starts_with("http://") && !dsn.starts_with("https://") {
         // A `ws://` DSN is the RPC endpoint, which this driver does not speak.
@@ -508,15 +512,15 @@ mod tests {
     #[test]
     fn the_endpoint_is_derived_once_and_never_doubled() {
         assert_eq!(
-            endpoint("http://127.0.0.1:8000").unwrap(),
+            endpoint("http://127.0.0.1:8000", "s").unwrap(),
             "http://127.0.0.1:8000/sql"
         );
         assert_eq!(
-            endpoint("http://127.0.0.1:8000/").unwrap(),
+            endpoint("http://127.0.0.1:8000/", "s").unwrap(),
             "http://127.0.0.1:8000/sql"
         );
         assert_eq!(
-            endpoint("https://db.example.com/sql").unwrap(),
+            endpoint("https://db.example.com/sql", "s").unwrap(),
             "https://db.example.com/sql",
             "an operator who wrote the full path does not get /sql/sql"
         );
@@ -526,16 +530,23 @@ mod tests {
     /// beats a connection error that reads like the server is down.
     #[test]
     fn a_websocket_dsn_is_refused_by_name() {
-        let e = endpoint("ws://127.0.0.1:8000/rpc").unwrap_err();
+        let e = endpoint("ws://127.0.0.1:8000/rpc", "s").unwrap_err();
         assert!(!e.retryable(), "a wrong URL is not fixed by retrying");
         assert!(e.to_string().contains("HTTP API"), "{e}");
     }
 
+    /// An empty `dsn` names the SOURCE, the FILE, and both ways out. "set
+    /// `dsn`" alone does not say where — and the commonest cause is a
+    /// placeholder an earlier build of this console seeded, so an operator
+    /// reads the bare version as being told to fix something they never wrote.
     #[test]
-    fn an_empty_dsn_says_what_to_set() {
-        let e = endpoint("   ").unwrap_err();
-        assert!(e.to_string().contains("dsn"), "{e}");
-        assert!(!e.retryable());
+    fn an_empty_dsn_says_where_to_set_it_and_what_the_alternative_is() {
+        let e = endpoint("   ", "SurrealDB").unwrap_err();
+        let m = e.to_string();
+        assert!(m.contains("SurrealDB"), "which source: {m}");
+        assert!(m.contains("sources.toml"), "which file: {m}");
+        assert!(m.contains("settings.toml"), "and the other way out: {m}");
+        assert!(!e.retryable(), "retrying cannot supply a URL");
     }
 
     /// A source with no namespace, no database or no query fails as a CONFIG
