@@ -1487,6 +1487,44 @@ impl Owner {
         Owner::WidgetRaw,
     ];
 
+    /// **What the status bar calls this owner while it holds the keyboard.**
+    ///
+    /// `None` for the owners that are not a text buffer — `Help` is a page you
+    /// read, `ActionMenu` and `Picker` are lists you pick from, and a mode block
+    /// that changed for those would be noise rather than signal.
+    ///
+    /// Derived from the SAME list the keyboard, the painter and the pointer
+    /// read, so the bar cannot claim a buffer is capturing while `handle_key`
+    /// disagrees. The operator's complaint that led to this was exactly that:
+    /// "half the time when I'm typing I don't see any indicator that I'm doing
+    /// something" — the console knew perfectly well, in `input_owner`, and drew
+    /// nothing anywhere with the answer.
+    pub(crate) fn typing(self) -> Option<&'static str> {
+        match self {
+            Owner::CommandLine => Some("CMD"),
+            Owner::Palette => Some("FIND"),
+            Owner::Rename => Some("RENAME"),
+            Owner::TextField => Some("QUERY"),
+            Owner::Form => Some("FORM"),
+            // A widget capturing raw keys IS typing — a grid's `/` search and
+            // its rule prompts both land here, and they were the surfaces with
+            // the least to show for themselves.
+            Owner::WidgetRaw => Some("TYPING"),
+            // The HELP page and the widget PICKER both eat every letter into a
+            // query while they are up — they were the two surfaces that
+            // captured keys and said nothing anywhere.
+            Owner::Help => Some("SEARCH"),
+            Owner::Picker => Some("ADD"),
+            // `Relations` is a LIST of edges, not a buffer — it holds
+            // `edge_sel`/`rel_sel` and no text. Naming it here lit the bar as
+            // if something were capturing when nothing was, which is the same
+            // lie as saying nothing while something is.
+            Owner::Relations | Owner::ActionMenu | Owner::Dropdown => None,
+            // Nobody is typing; the bar shows the editing mode instead.
+            Owner::None => None,
+        }
+    }
+
     /// The layer this owner is drawn on.
     fn layer(self) -> Layer {
         match self {
@@ -6485,6 +6523,10 @@ impl App {
         // the decorative widget-kind group kept its full width.
         let (message, severity) = (msg, sev);
         let progress = self.progress_view();
+        // Asked of the ONE precedence list, not re-derived: `input_owner` is
+        // already the answer to "who has the keyboard", and a second opinion
+        // here is how the bar comes to disagree with `handle_key`.
+        let typing_label = self.input_owner().typing().map(str::to_string);
         // Cleared only if the message was actually DRAWN — being SEEN is what ends
         // the contest, and `render_status` is the only thing that knows whether
         // there was room. Clearing it unconditionally made the whole arbitration
@@ -6498,6 +6540,10 @@ impl App {
             &super::chrome::Status {
                 progress: progress.as_ref(),
                 mode: &self.mode,
+                // WHAT HAS THE KEYBOARD, when something does — beside the mode
+                // block, in full. The one place an operator already looks to
+                // find out what their keys will do.
+                typing: typing_label.as_deref(),
                 context: self.focused_context(),
                 message,
                 severity,
@@ -6849,7 +6895,7 @@ impl App {
     /// drawer also capped the list at a quarter of the screen, so a layout of
     /// twenty panes showed four of them.
     fn render_find(&mut self, f: &mut Frame, area: ratatui::layout::Rect) {
-        use ratatui::text::{Line, Span};
+        use ratatui::text::Line;
         use ratatui::widgets::{Clear, Paragraph};
         let Some(find) = &self.find else { return };
         let matches = self.find_matches();
@@ -6875,11 +6921,12 @@ impl App {
         }
 
         let mut lines: Vec<Line> = Vec::new();
-        lines.push(Line::from(vec![
-            Span::styled("/ ", self.theme.title()),
-            Span::raw(find.query.clone()),
-            Span::styled("▏", self.theme.focus()),
-        ]));
+        lines.push(super::ui::input(
+            &self.theme,
+            "find",
+            &find.query,
+            inner.width as usize,
+        ));
         // Window the list so the selection is always on screen — a selection
         // scrolled out of view is indistinguishable from no selection at all.
         let rows = inner.height.saturating_sub(1) as usize;
@@ -7139,19 +7186,24 @@ impl App {
 
         let hits: usize = rows.len();
         f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("/ ", self.theme.title()),
-                Span::raw(self.help_query.clone()),
-                Span::styled("▏", self.theme.focus()),
-                Span::styled(
+            Paragraph::new(Line::from({
+                let mut spans = super::ui::input(
+                    &self.theme,
+                    "search",
+                    &self.help_query,
+                    inner.width as usize / 2,
+                )
+                .spans;
+                spans.push(Span::styled(
                     if self.help_query.trim().is_empty() {
                         String::new()
                     } else {
                         format!("   {hits} match(es)")
                     },
                     self.theme.muted(),
-                ),
-            ])),
+                ));
+                spans
+            })),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
         let list = Rect::new(
@@ -7486,7 +7538,6 @@ impl App {
         let Some(picker) = self.picker.as_ref() else {
             return;
         };
-        use ratatui::text::Span;
         use ratatui::widgets::Clear;
         let area = f.area();
         let matches = picker.matches();
@@ -7510,11 +7561,12 @@ impl App {
             return;
         }
 
-        let mut lines: Vec<Line> = vec![Line::from(vec![
-            Span::styled("/ ", self.theme.title()),
-            Span::raw(picker.query.clone()),
-            Span::styled("▏", self.theme.focus()),
-        ])];
+        let mut lines: Vec<Line> = vec![super::ui::input(
+            &self.theme,
+            "add",
+            &picker.query,
+            inner.width as usize,
+        )];
         // Window the list so the selection is always on screen — a selection
         // scrolled out of view is indistinguishable from no selection at all.
         // The query line and the hint row are chrome, so neither is a row the
@@ -15892,4 +15944,97 @@ mod tests {
         );
     }
 
+
+    /// **Every surface that captures keys draws a caret, and says so.**
+    ///
+    /// The class this retires, in the operator's words: "half the time when I'm
+    /// typing I don't see any cursor or any kind of indicator that I'm doing
+    /// something". They were right, and the cause was that each typing surface
+    /// drew its own buffer its own way — five caret spellings across the app,
+    /// two of them nearly invisible against a themed background, so whether you
+    /// could see what you were typing depended on WHICH box you were in.
+    ///
+    /// Walks `Owner::ALL`, opens each owner that is a text buffer, renders, and
+    /// asserts two things: a caret cell is on screen, and the status bar names
+    /// what has the keyboard. An owner added without either fails here.
+    #[test]
+    fn every_typing_surface_shows_a_caret_and_names_itself() {
+        for owner in Owner::ALL {
+            let Some(label) = owner.typing() else { continue };
+            let mut app = sample_app();
+            let _ = frame(&mut app, 110, 26);
+            open_owner(&mut app, owner);
+            let _ = frame(&mut app, 110, 26);
+            assert_eq!(
+                app.input_owner(),
+                owner,
+                "{owner:?}: the fixture actually put it in charge"
+            );
+
+            let mut term = Terminal::new(TestBackend::new(110, 26)).unwrap();
+            term.draw(|f| app.render(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+
+            // A CARET: a cell painted in the accent, which is what `ui::caret`
+            // draws and what the eye finds.
+            let caret = (0..buf.area.height)
+                .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+                .any(|(x, y)| {
+                    buf[(x, y)].style().bg == Some(app.theme.accent)
+                        && buf[(x, y)].symbol() == " "
+                });
+            assert!(caret, "{owner:?} ({label}): nothing on screen says where the next character lands");
+
+            // And the status bar NAMES it, so the indicator survives even when
+            // the caret is off the visible part of a long line. Searched over
+            // the whole frame rather than the last ROW: the `:` line takes the
+            // bottom row when it is open, which pushed the bar up one and made
+            // the first version of this fail on a correct console.
+            let text: String = (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains(label),
+                "{owner:?}: nothing says `{label}` while it captures:\n{text}"
+            );
+        }
+    }
+
+    /// Put `owner` in charge, the way an operator would.
+    fn open_owner(app: &mut App, owner: Owner) {
+        use super::super::config_modal::Tab;
+        match owner {
+            Owner::CommandLine => app.handle_key(key(KeyCode::Char(':'), false)),
+            Owner::Palette => app.open_find(""),
+            Owner::Rename => app.do_action("rename", None),
+            Owner::TextField => {
+                app.handle_key(key(KeyCode::Char('e'), false));
+                app.set_config_tab(Tab::Source);
+                app.query_edit = Some(String::new());
+            }
+            Owner::Form => {
+                app.snapshot.insert("/entity/types", schema_snapshot());
+                app.dispatch_request(super::super::widget::Request::New {
+                    type_name: "trader".into(),
+                });
+            }
+            Owner::WidgetRaw => {
+                // A grid's `/` search — the surface with the least to show for
+                // itself before this.
+                let _ = app.route_to_widget(Chord {
+                    code: KeyCode::Char('/'),
+                    ctrl: false,
+                    alt: false,
+                });
+            }
+            Owner::Help => app.help = true,
+            Owner::Picker => app.do_action("add", None),
+            _ => {}
+        }
+    }
 }

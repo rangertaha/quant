@@ -220,6 +220,60 @@ pub fn caret(theme: &Theme) -> Span<'static> {
     Span::styled(" ", theme.chip(theme.accent))
 }
 
+/// **THE text INPUT row** — a label, the buffer, a caret, on a recessed ground.
+///
+/// Sits beside the two things this module already had and did not join up:
+/// [`field`] is a label+value DISPLAY row, and [`TextInput`] is the buffer plus
+/// the readline edits — state, no drawing. Neither of them draws an editable
+/// line, so every surface that needed one drew its own.
+///
+/// One line, styled so it reads as somewhere you TYPE rather than as text that
+/// happens to be on screen. Reported by an operator twice, in these words:
+/// "the text input does not feel like an input box", and "half the time when
+/// I'm typing I don't see any cursor or any kind of indicator that I'm doing
+/// something".
+///
+/// Both complaints have the same cause: every typing surface drew its own
+/// buffer its own way. The `:` line drew a space-on-accent caret, the finder a
+/// thin `▏`, a rename a `█` glyph, a grid's search another `█` inside an
+/// inverted cell, and a rule prompt a `▌`. Five spellings, of which two are
+/// nearly invisible against a themed background — so whether you could see what
+/// you were typing depended on WHICH box you were typing in.
+///
+/// The three things a field needs, in one place:
+///
+/// * a **recessed ground**, so the surface you type into is darker than the
+///   surface around it — the standard way a terminal marks an input well;
+/// * the **label**, lit, so the row says what it is collecting;
+/// * a **caret** at the end of the buffer, from [`caret`], so there is exactly
+///   one answer to "where does my next character land".
+///
+/// New typing surfaces use this rather than assembling a line. `every_typing_surface_draws_a_caret`
+/// fails the build when one does not.
+pub fn input(theme: &Theme, label: &str, buf: &str, width: usize) -> Line<'static> {
+    let ground = Style::default().bg(theme.bg);
+    let mut spans = Vec::new();
+    if !label.is_empty() {
+        spans.push(Span::styled(
+            format!(" {label} "),
+            theme.focus().bg(theme.bg),
+        ));
+    }
+    spans.push(Span::styled(
+        format!(" {buf}"),
+        Style::default().fg(theme.text).bg(theme.bg),
+    ));
+    spans.push(caret(theme));
+    // Padded to the full width so the WELL is a rectangle rather than ending
+    // wherever the text happens to. A field that is only as wide as its content
+    // reads as a sentence, which is the thing being fixed.
+    let used: usize = spans.iter().map(|s| super::text::cols(&s.content)).sum();
+    if used < width {
+        spans.push(Span::styled(" ".repeat(width - used), ground));
+    }
+    Line::from(spans)
+}
+
 /// A row of key hints — `s save    esc cancel` — for a modal footer.
 pub fn hints(theme: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::new();

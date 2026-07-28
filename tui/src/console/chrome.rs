@@ -176,6 +176,16 @@ pub struct Status<'a> {
     pub clock: String,
     /// What a plugin or subsystem is working on, if anything.
     pub progress: Option<&'a Progress>,
+    /// **What is capturing keystrokes**, if anything — `CMD`, `FIND`, `QUERY`.
+    ///
+    /// Separate from `mode`, and shown in FULL beside it. A mode is one letter
+    /// by convention (vim, lualine) and that is right for a mode; it is far too
+    /// quiet for "your keys are going into a box right now", which is the thing
+    /// an operator said they could not tell half the time. A caret answers
+    /// *where* the next character lands; this answers *whether* anything is
+    /// listening, and stays legible when the caret is off the visible part of a
+    /// long line.
+    pub typing: Option<&'a str>,
 }
 
 /// One letter for the mode block. `normal` is `N`, `resize` is `R` — the
@@ -314,6 +324,11 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
         s.context.clone()
     };
     let mut left = vec![Span::styled(mode.clone(), mode_style(theme, s.mode))];
+    // Immediately after the mode block, so the two read as one group: what the
+    // keys mean, then where they are going.
+    if let Some(t) = s.typing {
+        left.push(Span::styled(format!(" {t} "), theme.chip(theme.ok)));
+    }
     if !context.is_empty() {
         left.push(Span::styled(format!(" {context} "), theme.muted()));
     }
@@ -938,6 +953,7 @@ mod tests {
                 &Status {
                     mode: "normal",
                     progress: None,
+                typing: None,
                     context: "monitor".into(),
                     message: "saved",
                     severity: Severity::Ok,
@@ -970,6 +986,7 @@ mod tests {
                 &Status {
                     mode: "normal",
                     progress: None,
+                typing: None,
                     context: "monitor".into(),
                     message: long,
                     severity: Severity::Error,
@@ -1034,7 +1051,8 @@ mod tests {
                                 widget: "brokers · SEARCH".into(),
                                 layout: None,
                                 clock: "14:03".into(),
-                            },
+                    typing: None,
+                },
                         );
                     });
                     let bar = &lines[0];
@@ -1073,7 +1091,8 @@ mod tests {
                         widget: "bots".into(),
                         layout: None,
                         clock: "14:03".into(),
-                    },
+                    typing: None,
+                },
                 );
             })[0]
                 .clone()
@@ -1107,6 +1126,7 @@ mod tests {
                     &Status {
                         mode: "normal",
                         progress: None,
+                typing: None,
                         context: "MONITOR".into(),
                         message: "",
                         severity: Severity::Error,
@@ -1141,6 +1161,7 @@ mod tests {
                 &Status {
                     mode: "normal",
                     progress: None,
+                typing: None,
                     context: "monitor".into(),
                     message: &long,
                     severity: Severity::Error,
@@ -1178,6 +1199,7 @@ mod tests {
                     widget: "bots".into(),
                     layout: None,
                     clock: "14:03".into(),
+                    typing: None,
                 },
             );
         })[0]
@@ -1268,6 +1290,7 @@ mod tests {
                     context: "MONITOR".into(), message: "saved",
                     severity: Severity::Info, widget: "bots".into(), clock: "14:03".into(),
                     alarm: None, layout: None,
+                    typing: None,
                 });
             })[0]
                 .clone();
@@ -1299,6 +1322,7 @@ mod tests {
                 &Status {
                     mode: "resize",
                     progress: None,
+                typing: None,
                     context: String::new(),
                     message: "",
                     severity: Severity::Info,
