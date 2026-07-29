@@ -437,15 +437,36 @@ fn truncate(s: &str, max: usize) -> String {
 /// The cursor is drawn rather than placed with `Frame::set_cursor_position`
 /// because the console runs with the terminal cursor hidden; a reversed cell is
 /// the same signal and it survives a redraw that does not move the real cursor.
+///
+/// A line longer than the screen SCROLLS, for the reason
+/// [`ui::input`](super::super::paint::ui::input) does: this `Paragraph` has no
+/// `.wrap()`, so it clips at `area`, and the caret is the LAST span — the
+/// moment `:` plus what was typed reached the terminal's width the caret was
+/// the first thing lost, and typing past the edge changed nothing the operator
+/// could see. This is the same surface, drawn separately because it lives in
+/// the frame rather than in a modal; it is held to the same rule.
+///
+/// The `:` stays put while the text scrolls under it. It is what says this row
+/// is a command line rather than a message, and a prompt that scrolls away
+/// leaves the row unidentifiable.
 pub fn render_cmdline(f: &mut Frame, area: Rect, theme: &Theme, input: &str) {
     if area.height == 0 {
         return;
     }
     let accent = Style::default().fg(theme.accent).bg(theme.bg);
+    // The caret has the first claim on the width, then the prompt, then what
+    // was typed — cut at the FRONT, so the end of the line and the caret after
+    // it are what survives.
+    let mark = super::super::paint::ui::caret(theme);
+    let mut room =
+        (area.width as usize).saturating_sub(super::super::paint::text::cols(&mark.content));
+    let prompt = if room > 0 { ":" } else { "" };
+    room -= super::super::paint::text::cols(prompt);
+    let shown = super::super::paint::text::truncate_front(input, room);
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(format!(":{input}"), accent),
-            super::super::paint::ui::caret(theme),
+            Span::styled(format!("{prompt}{shown}"), accent),
+            mark,
         ]))
         .style(Style::default().bg(theme.bg)),
         area,
@@ -1395,6 +1416,47 @@ mod tests {
             render_cmdline(f, area, theme, "wid");
         });
         assert!(lines[0].starts_with(":wid"), "{:?}", lines[0]);
+    }
+
+    /// A command longer than the screen scrolls, and the caret stays on it.
+    ///
+    /// The same defect `ui::input` had: the row was assembled at whatever
+    /// length the buffer happened to be, the `Paragraph` clipped it at the
+    /// terminal's edge, and the caret — the last span — went first. Typing past
+    /// the width then changed nothing visible.
+    #[test]
+    fn a_command_longer_than_the_screen_keeps_its_caret() {
+        let width = 20u16;
+        let typed: String = ('a'..='z').cycle().take(60).collect();
+        let mut term = Terminal::new(TestBackend::new(width, 1)).expect("test terminal");
+        let theme = Theme::dark();
+        term.draw(|f| {
+            let area = f.area();
+            render_cmdline(f, area, &theme, &typed);
+        })
+        .expect("draw");
+        let cells = term.backend().buffer().clone();
+        let row: String = (0..width)
+            .map(|x| cells[(x, 0)].symbol().to_string())
+            .collect();
+        // The caret is a SPACE on the accent — see `ui::caret`. Anything past
+        // the edge was clipped by the draw, so finding one here means it is on
+        // screen.
+        let seen = (0..width).any(|x| {
+            cells[(x, 0)].style().bg == Some(theme.accent) && cells[(x, 0)].symbol() == " "
+        });
+        assert!(seen, "nothing says where the next character lands: {row:?}");
+        // It scrolled rather than cut: the prompt is still there, the END of
+        // what was typed is what is shown, and the front is marked as elided.
+        assert!(row.starts_with(':'), "{row:?}");
+        assert!(
+            row.contains('…'),
+            "nothing says the line is scrolled: {row:?}"
+        );
+        assert!(
+            row.contains(&typed[typed.len() - 8..]),
+            "the last characters typed are off the row: {row:?}"
+        );
     }
 
     #[test]
