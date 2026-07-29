@@ -98,7 +98,11 @@ fn is_false(b: &bool) -> bool {
 /// runtime identity, minted fresh on load.
 fn to_dto(t: &Tile) -> NodeDto {
     match t {
-        Tile::Leaf { id: _, name, widget } => NodeDto {
+        Tile::Leaf {
+            id: _,
+            name,
+            widget,
+        } => NodeDto {
             widget: Some(widget.kind.clone()),
             name: name.clone(),
             config: widget.config.clone().into_iter().collect(),
@@ -763,7 +767,10 @@ mod tests {
                 "a newer file boots READ-ONLY, whatever its shape: {body}"
             );
             assert!(
-                loaded.note.as_deref().is_some_and(|n| n.contains("version")),
+                loaded
+                    .note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("version")),
                 "and says why: {:?}",
                 loaded.note
             );
@@ -781,7 +788,10 @@ mod tests {
         // A file with no version, or a version that is not a number, is not
         // "newer" — absent means older, and it falls through to the body.
         std::fs::write(&p, r#"{"tree":{"split":"tabbed"}}"#).expect("write");
-        assert!(!load(&p).read_only, "an unversioned file is not from the future");
+        assert!(
+            !load(&p).read_only,
+            "an unversioned file is not from the future"
+        );
     }
 
     #[test]
@@ -974,7 +984,10 @@ mod tests {
         let (_, floats) = from_json_with_floats(&json).expect("parses");
         assert_eq!(floats.len(), 1, "kept");
         let p = floats[0].place;
-        assert!(p.w >= super::super::tile::MIN_FLOAT_PPT, "big enough to see");
+        assert!(
+            p.w >= super::super::tile::MIN_FLOAT_PPT,
+            "big enough to see"
+        );
         assert!(p.h >= super::super::tile::MIN_FLOAT_PPT);
         assert!(p.x + p.w <= super::super::tile::PPT, "and on screen");
         assert!(p.y + p.h <= super::super::tile::PPT);

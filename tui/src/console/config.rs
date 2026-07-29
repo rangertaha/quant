@@ -203,7 +203,11 @@ mod tests {
     fn a_fresh_config_directory_is_scaffolded_once() {
         let dir = tempfile::tempdir().expect("tempdir");
         let made = ensure(dir.path());
-        assert_eq!(made.len(), all(dir.path()).len(), "every file in the registry written");
+        assert_eq!(
+            made.len(),
+            all(dir.path()).len(),
+            "every file in the registry written"
+        );
         for f in all(dir.path()) {
             assert!(f.path.exists(), "{} exists", f.path.display());
         }
@@ -259,8 +263,8 @@ mod tests {
         // three places and every one of them was missing the files added most
         // recently — which are exactly the ones least likely to have been tried.
         for stem in all(dir.path()).into_iter().map(|f| f.stem) {
-            let (path, text) = read(dir.path(), stem)
-                .unwrap_or_else(|| panic!("{stem} was seeded"));
+            let (path, text) =
+                read(dir.path(), stem).unwrap_or_else(|| panic!("{stem} was seeded"));
             assert!(
                 matches!(text, Text::Toml(_)),
                 "{stem} is TOML, so it must not be read as JSON: {path:?}"
@@ -409,10 +413,12 @@ mod tests {
         // And the count in the prose matches, so the sentence and the table
         // cannot disagree either.
         let n = files.len();
-        let word = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight"]
-            .get(n)
-            .copied()
-            .unwrap_or("");
+        let word = [
+            "", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight",
+        ]
+        .get(n)
+        .copied()
+        .unwrap_or("");
         assert!(
             !word.is_empty() && header.contains(&format!("{word} files under")),
             "the header should open with \"{word} files under\" for {n} files"
@@ -496,9 +502,8 @@ mod tests {
                     [b.action, first]
                 })
                 .collect();
-        let is_action = |name: &str| {
-            super::super::command::resolve(name).is_some() || verbs.contains(name)
-        };
+        let is_action =
+            |name: &str| super::super::command::resolve(name).is_some() || verbs.contains(name);
         // `key = "value"`, with any trailing comment ignored — the templates
         // show their examples as commented-out config, which is exactly the
         // form that goes stale unnoticed.
@@ -514,7 +519,12 @@ mod tests {
         let dir = std::path::Path::new("/tmp");
         let mut checked = 0usize;
         for f in all(dir) {
-            let file = f.path.file_name().expect("a file name").to_string_lossy().to_string();
+            let file = f
+                .path
+                .file_name()
+                .expect("a file name")
+                .to_string_lossy()
+                .to_string();
             let mut in_descriptions = false;
             for (n, line) in f.default.lines().enumerate() {
                 let at = format!("{file} line {}", n + 1);
@@ -552,7 +562,8 @@ mod tests {
                     if let Some((k, _)) = bare.split_once('=') {
                         let k = k.trim();
                         let is_name = !k.is_empty()
-                            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '!');
+                            && k.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '!');
                         if is_name {
                             checked += 1;
                             assert!(

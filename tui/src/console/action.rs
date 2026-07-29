@@ -199,7 +199,10 @@ mod tests {
         let b = Action::parse(&json!({"id": "o", "label": "Open", "event": "row.open"}))
             .expect("an action");
         assert_eq!((b.label(), b.event()), ("Open", "row.open"));
-        assert_eq!(b.to_value(), json!({"id": "o", "label": "Open", "event": "row.open"}));
+        assert_eq!(
+            b.to_value(),
+            json!({"id": "o", "label": "Open", "event": "row.open"})
+        );
     }
 
     /// A misspelt key inside an action is REPORTED, not swallowed.
@@ -210,11 +213,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let p = path(dir.path());
         std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
-        std::fs::write(
-            &p,
-            "[[action]]\nid = \"open\"\nevnet = \"row.open\"\n",
-        )
-        .expect("write");
+        std::fs::write(&p, "[[action]]\nid = \"open\"\nevnet = \"row.open\"\n").expect("write");
         let (actions, problems) = load(dir.path());
         assert!(actions.is_empty(), "not loaded as a valid action");
         assert_eq!(problems.len(), 1, "{problems:?}");
@@ -231,7 +230,10 @@ mod tests {
     #[test]
     fn an_entry_with_no_id_is_not_an_action() {
         assert!(Action::parse(&json!({"label": "Open"})).is_none());
-        assert!(Action::parse(&json!({"id": "  "})).is_none(), "nor a blank one");
+        assert!(
+            Action::parse(&json!({"id": "  "})).is_none(),
+            "nor a blank one"
+        );
         assert!(Action::parse(&json!("open")).is_none(), "nor a bare string");
     }
 
@@ -244,8 +246,8 @@ mod tests {
             Action::parse(&json!({"id": "open", "label": "Open"})).expect("a"),
             Action::parse(&json!({"id": "copy", "label": "Copy"})).expect("a"),
         ];
-        let own = vec![Action::parse(&json!({"id": "open", "label": "Open in browser"}))
-            .expect("a")];
+        let own =
+            vec![Action::parse(&json!({"id": "open", "label": "Open in browser"})).expect("a")];
 
         let merged = merge(&own, &defaults);
         assert_eq!(merged.len(), 2, "not three — the id replaced, not appended");
@@ -268,8 +270,14 @@ mod tests {
 
         // Uncommented, it loads.
         let live = default_file()
-            .replace("# [[action]]\n# id    = \"open\"", "[[action]]\nid    = \"open\"")
-            .replace("# label = \"Open\"\n# event = \"row.open\"", "label = \"Open\"\nevent = \"row.open\"");
+            .replace(
+                "# [[action]]\n# id    = \"open\"",
+                "[[action]]\nid    = \"open\"",
+            )
+            .replace(
+                "# label = \"Open\"\n# event = \"row.open\"",
+                "label = \"Open\"\nevent = \"row.open\"",
+            );
         std::fs::write(&p, live).expect("write");
         let (actions, problems) = load(dir.path());
         assert!(problems.is_empty(), "{problems:?}");

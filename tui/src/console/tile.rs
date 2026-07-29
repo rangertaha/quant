@@ -371,7 +371,13 @@ impl Tile {
 
     /// Whether this node's children are workspaces — see the field.
     pub fn is_workspace_root(&self) -> bool {
-        matches!(self, Tile::Split { workspaces: true, .. })
+        matches!(
+            self,
+            Tile::Split {
+                workspaces: true,
+                ..
+            }
+        )
     }
 
     /// Mark (or unmark) this node as the workspace strip.
@@ -578,7 +584,9 @@ impl Tile {
         fn first_leaf(t: &Tile) -> Option<u64> {
             match t {
                 Tile::Leaf { id, .. } => Some(*id),
-                Tile::Split { children, focused, .. } => children
+                Tile::Split {
+                    children, focused, ..
+                } => children
                     .get(*focused)
                     .or_else(|| children.first())
                     .and_then(first_leaf),
@@ -823,7 +831,11 @@ impl Tile {
         // focus is in, so it lands next to what the operator was looking at
         // rather than at the end of a list they may not be able to see.
         let at = focus.get(container.len()).copied();
-        let path = if container.is_empty() { Vec::new() } else { container };
+        let path = if container.is_empty() {
+            Vec::new()
+        } else {
+            container
+        };
         if path.is_empty() && at.is_none() {
             // A LEAF root becomes a split holding both. The tiling tree's root
             // is always a split, but a FLOAT's root is the pane it was made
@@ -2526,7 +2538,11 @@ mod tests {
         assert_eq!(t.parent_layout(None), Some(SplitLayout::Cols));
 
         assert!(t.toggle_parent_split(None));
-        assert_eq!(t.parent_layout(None), Some(SplitLayout::Rows), "cols → rows");
+        assert_eq!(
+            t.parent_layout(None),
+            Some(SplitLayout::Rows),
+            "cols → rows"
+        );
         assert!(t.toggle_parent_split(None));
         assert_eq!(t.parent_layout(None), Some(SplitLayout::Cols), "and back");
 
@@ -2537,7 +2553,11 @@ mod tests {
             let mut t = rooted(split(from, vec![Tile::leaf("a"), Tile::leaf("b")]));
             t.normalize();
             assert!(t.toggle_parent_split(None), "{from:?} toggles");
-            assert_eq!(t.parent_layout(None), Some(SplitLayout::Cols), "from {from:?}");
+            assert_eq!(
+                t.parent_layout(None),
+                Some(SplitLayout::Cols),
+                "from {from:?}"
+            );
         }
 
         // The children are untouched — this changes how they are ARRANGED, not
@@ -2583,7 +2603,13 @@ mod tests {
         // Up, in a Cols with nothing vertical above it, RE-ORIENTS rather than
         // doing nothing — see `a_move_with_no_matching_ancestor_reorients`.
         assert!(t.move_focused(None, Dir::Up));
-        assert!(matches!(&t, Tile::Split { layout: SplitLayout::Rows, .. }));
+        assert!(matches!(
+            &t,
+            Tile::Split {
+                layout: SplitLayout::Rows,
+                ..
+            }
+        ));
     }
 
     /// When no ancestor has the direction's orientation, the move RE-ORIENTS
@@ -2821,10 +2847,13 @@ mod tests {
         let tint = || serde_json::json!({"accent": "#ff00ff"});
 
         // FLATTEN: an inner container with one child is replaced by that child.
-        let mut inner = Tile::split(SplitLayout::Rows, vec![Tile::split(
-            SplitLayout::Cols,
-            vec![Tile::leaf("a"), Tile::leaf("b")],
-        )]);
+        let mut inner = Tile::split(
+            SplitLayout::Rows,
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![Tile::leaf("a"), Tile::leaf("b")],
+            )],
+        );
         if let Tile::Split { config, .. } = &mut inner {
             config.insert("theme".into(), tint());
         }
@@ -2847,17 +2876,17 @@ mod tests {
         // children go on inheriting it. Merging same-orientation splits used to
         // be the other way a container vanished; it is retired, so this is the
         // shape that matters now.
-        let mut kept = Tile::split(SplitLayout::Cols, vec![
-            Tile::split(SplitLayout::Rows, vec![Tile::leaf("a"), Tile::leaf("b")]),
-            Tile::split(SplitLayout::Rows, vec![Tile::leaf("c"), Tile::leaf("d")]),
-        ]);
+        let mut kept = Tile::split(
+            SplitLayout::Cols,
+            vec![
+                Tile::split(SplitLayout::Rows, vec![Tile::leaf("a"), Tile::leaf("b")]),
+                Tile::split(SplitLayout::Rows, vec![Tile::leaf("c"), Tile::leaf("d")]),
+            ],
+        );
         if let Tile::Split { config, .. } = &mut kept {
             config.insert("theme".into(), tint());
         }
-        let mut root = rooted(Tile::split(
-            SplitLayout::Cols,
-            vec![kept, Tile::leaf("z")],
-        ));
+        let mut root = rooted(Tile::split(SplitLayout::Cols, vec![kept, Tile::leaf("z")]));
         root.normalize();
         let kids = match workspace_of(&root) {
             Tile::Split { children, .. } => children,
@@ -2874,10 +2903,7 @@ mod tests {
     /// its parent a moment ago, and the parent going away is not a promotion.
     #[test]
     fn an_heir_keeps_its_own_keys() {
-        let mut child = Tile::split(
-            SplitLayout::Cols,
-            vec![Tile::leaf("a"), Tile::leaf("b")],
-        );
+        let mut child = Tile::split(SplitLayout::Cols, vec![Tile::leaf("a"), Tile::leaf("b")]);
         if let Tile::Split { config, .. } = &mut child {
             config.insert("theme".into(), serde_json::json!({"accent": "#00ff00"}));
         }
@@ -2925,10 +2951,7 @@ mod tests {
             _ => unreachable!(),
         };
         // Cols over [leaf, Rows[..]] — different orientation, so no merge.
-        let mut root = rooted(Tile::split(
-            SplitLayout::Cols,
-            vec![Tile::leaf("x"), inner],
-        ));
+        let mut root = rooted(Tile::split(SplitLayout::Cols, vec![Tile::leaf("x"), inner]));
         root.focus_leaf(inner_leaf);
         root.normalize();
 
@@ -2997,4 +3020,3 @@ mod tests {
         }
     }
 }
-

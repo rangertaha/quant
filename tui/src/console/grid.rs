@@ -13,8 +13,8 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use super::trie::Chord;
 use super::row::{Align, Cell, Row, Tone};
+use super::trie::Chord;
 use crossterm::event::KeyCode;
 
 /// A grid column: a data key plus how to present it.
@@ -2836,7 +2836,11 @@ mod tests {
             committed.text, "/a",
             "no block cursor once the keys go elsewhere"
         );
-        assert_eq!(committed.tone, Tone::Muted, "it reads as a filter, not a prompt");
+        assert_eq!(
+            committed.tone,
+            Tone::Muted,
+            "it reads as a filter, not a prompt"
+        );
     }
 
     /// A click on the SEARCH PROMPT must not move the cursor.
@@ -2872,7 +2876,13 @@ mod tests {
         g.set_area(40, 10);
         // Start a visual selection at the live edge — one row.
         g.handle_key(chord('v'), &c, &before);
-        assert_eq!(g.render(&c, &before).iter().filter(|r| r.cells.iter().any(|x| x.tone == Tone::Selected)).count(), 0);
+        assert_eq!(
+            g.render(&c, &before)
+                .iter()
+                .filter(|r| r.cells.iter().any(|x| x.tone == Tone::Selected))
+                .count(),
+            0
+        );
 
         // A row streams in. The operator has pressed nothing.
         let after = rows(&[("r3", &["c"]), ("r2", &["b"]), ("r1", &["a"])]);
@@ -2917,7 +2927,9 @@ mod tests {
         assert_eq!(last.cells[0].tone, Tone::Focus);
         // And nowhere else — least of all above the header.
         assert_eq!(
-            out.iter().filter(|r| r.cells[0].text.starts_with('/')).count(),
+            out.iter()
+                .filter(|r| r.cells[0].text.starts_with('/'))
+                .count(),
             1
         );
         assert!(
@@ -2981,7 +2993,12 @@ mod tests {
         g.handle_key(chord('k'), &c, &before);
         assert_eq!(g.selected_key(&c, &before).as_deref(), Some("r2"));
 
-        let after = rows(&[("r4", &["d"]), ("r3", &["c"]), ("r2", &["b"]), ("r1", &["a"])]);
+        let after = rows(&[
+            ("r4", &["d"]),
+            ("r3", &["c"]),
+            ("r2", &["b"]),
+            ("r1", &["a"]),
+        ]);
         assert_eq!(
             g.selected_key(&c, &after).as_deref(),
             Some("r4"),
@@ -2994,7 +3011,10 @@ mod tests {
             .filter(|r| r.cells.iter().any(|c| c.tone == Tone::Focus))
             .flat_map(|r| r.cells.iter().map(|c| c.text.as_str()))
             .collect();
-        assert!(bar.contains(&"d"), "the cursor bar is on the newest row: {bar:?}");
+        assert!(
+            bar.contains(&"d"),
+            "the cursor bar is on the newest row: {bar:?}"
+        );
     }
 
     /// Visual mode on a STREAMING grid: what is drawn and what is yanked are
@@ -3868,7 +3888,10 @@ mod tests {
             .commit_rule(RuleKind::Action, "open row.open Open in browser", &c)
             .is_ok());
         let a = &g.actions()[1];
-        assert_eq!((a.id.as_str(), a.event(), a.label()), ("open", "row.open", "Open in browser"));
+        assert_eq!(
+            (a.id.as_str(), a.event(), a.label()),
+            ("open", "row.open", "Open in browser")
+        );
 
         // A second `open` would put two entries in the menu the operator
         // cannot tell apart.
@@ -3879,8 +3902,13 @@ mod tests {
         assert_eq!(g.actions().len(), 2, "and nothing was added");
 
         // Nothing at all is not an action, and the refusal shows the grammar.
-        let err = g.commit_rule(RuleKind::Action, "   ", &c).expect_err("refused");
-        assert!(err.contains("id"), "the grammar, not just a rejection: {err}");
+        let err = g
+            .commit_rule(RuleKind::Action, "   ", &c)
+            .expect_err("refused");
+        assert!(
+            err.contains("id"),
+            "the grammar, not just a rejection: {err}"
+        );
     }
 
     /// An action survives the round trip through the grid's config, and the
@@ -3894,9 +3922,16 @@ mod tests {
             .expect("ok");
 
         let cfg = g.config_json();
-        let arr = cfg.get("actions").and_then(Value::as_array).expect("actions");
+        let arr = cfg
+            .get("actions")
+            .and_then(Value::as_array)
+            .expect("actions");
         assert_eq!(arr.len(), 2);
-        assert_eq!(arr[0], serde_json::json!({"id": "export"}), "short stays short");
+        assert_eq!(
+            arr[0],
+            serde_json::json!({"id": "export"}),
+            "short stays short"
+        );
 
         let back = Grid::from_config(&BTreeMap::from([(
             "actions".to_string(),
@@ -3964,7 +3999,10 @@ mod tests {
         // with no declared value is never widened into a number.
         let word = GridCell::text("RUNNING");
         assert!(Op::Eq.test(&word, "RUNNING"));
-        assert!(!Op::Eq.test(&word, "running"), "eq is exact; contains is not");
+        assert!(
+            !Op::Eq.test(&word, "running"),
+            "eq is exact; contains is not"
+        );
         assert!(Op::Contains.test(&word, "runn"));
 
         // An identifier is not widened either: parsing the cell's TEXT would
@@ -4013,7 +4051,10 @@ mod tests {
             summary.message.contains("more rows matched"),
             "the cap is never silent: {summary:?}"
         );
-        assert!(summary.row.is_empty(), "it is about the rules, not a record");
+        assert!(
+            summary.row.is_empty(),
+            "it is about the rules, not a record"
+        );
         // The loudest severity among what was held back, so a single critical
         // cannot be lost inside a flood of low ones.
         assert_eq!(summary.severity, "critical", "{summary:?}");

@@ -479,11 +479,7 @@ impl Keymap {
         let mut seq = pending.chords.clone();
         seq.push(chord);
         // An exact match fires; a prefix is still waiting.
-        if let Some(b) = self
-            .all()
-            .iter()
-            .find(|b| b.mode == mode && b.seq == seq)
-        {
+        if let Some(b) = self.all().iter().find(|b| b.mode == mode && b.seq == seq) {
             return Some(b.action.clone());
         }
         if self
@@ -924,8 +920,16 @@ mod tests {
             ("A-e", "layout-toggle-split", "$mod+e layout toggle split"),
             ("A-s", "layout-stacked", "$mod+s layout stacking"),
             ("A-w", "layout-tabbed", "$mod+w layout tabbed"),
-            ("A-v", "split-rows", "$mod+v split v — the new pane goes below"),
-            ("A-b", "split-cols", "$mod+h split h, moved off the focus key"),
+            (
+                "A-v",
+                "split-rows",
+                "$mod+v split v — the new pane goes below",
+            ),
+            (
+                "A-b",
+                "split-cols",
+                "$mod+h split h, moved off the focus key",
+            ),
             ("A-f", "fullscreen", "$mod+f fullscreen toggle"),
         ] {
             assert_eq!(
@@ -1029,7 +1033,11 @@ mod tests {
         };
         assert!(focus(&alt).alt && !focus(&alt).ctrl, "{:?}", focus(&alt));
         assert!(focus(&ctrl).ctrl && !focus(&ctrl).alt, "{:?}", focus(&ctrl));
-        assert_eq!(focus(&alt).code, focus(&ctrl).code, "the LETTER is the same");
+        assert_eq!(
+            focus(&alt).code,
+            focus(&ctrl).code,
+            "the LETTER is the same"
+        );
 
         // `g t` is vi's, and stays bare under either mod key: a content binding
         // that acquired a modifier would have moved layers.
@@ -1049,7 +1057,11 @@ mod tests {
             ctrl.resolve(
                 "normal",
                 &mut p,
-                Chord { code: KeyCode::Char('h'), ctrl: true, alt: false }
+                Chord {
+                    code: KeyCode::Char('h'),
+                    ctrl: true,
+                    alt: false
+                }
             ),
             Resolve::Action {
                 name: "focus-left".into(),
@@ -1099,7 +1111,11 @@ mod tests {
             km.resolve(
                 "normal",
                 &mut p,
-                Chord { code: KeyCode::Char('3'), ctrl: false, alt: true }
+                Chord {
+                    code: KeyCode::Char('3'),
+                    ctrl: false,
+                    alt: true
+                }
             ),
             Resolve::Action {
                 name: "workspace 3".into(),
@@ -1120,7 +1136,15 @@ mod tests {
         let km = Keymap::default();
         let mut p = Pending::default();
         assert_eq!(
-            km.resolve("normal", &mut p, Chord { code: KeyCode::Char('h'), ctrl: false, alt: true }),
+            km.resolve(
+                "normal",
+                &mut p,
+                Chord {
+                    code: KeyCode::Char('h'),
+                    ctrl: false,
+                    alt: true
+                }
+            ),
             Resolve::Action {
                 name: "focus-left".into(),
                 count: None
@@ -1133,13 +1157,28 @@ mod tests {
         // `expect`, so it would have panicked the console on startup.
         assert_eq!(
             Chord::parse("alt--"),
-            Some(Chord { code: KeyCode::Char('-'), ctrl: false, alt: true })
+            Some(Chord {
+                code: KeyCode::Char('-'),
+                ctrl: false,
+                alt: true
+            })
         );
         assert_eq!(
             Chord::parse("ctrl--"),
-            Some(Chord { code: KeyCode::Char('-'), ctrl: true, alt: false })
+            Some(Chord {
+                code: KeyCode::Char('-'),
+                ctrl: true,
+                alt: false
+            })
         );
-        assert_eq!(Chord::parse("-"), Some(Chord { code: KeyCode::Char('-'), ctrl: false, alt: false }));
+        assert_eq!(
+            Chord::parse("-"),
+            Some(Chord {
+                code: KeyCode::Char('-'),
+                ctrl: false,
+                alt: false
+            })
+        );
     }
 
     #[test]
@@ -1272,7 +1311,9 @@ mod tests {
         assert_eq!(b.len(), 1, "the readable one still binds");
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(
-            problems.iter().any(|p| p.contains("ctl-w q") && p.contains("not a key sequence")),
+            problems
+                .iter()
+                .any(|p| p.contains("ctl-w q") && p.contains("not a key sequence")),
             "the typo is named with its reason: {problems:?}"
         );
         assert!(
@@ -1323,11 +1364,21 @@ mod tests {
         let on = |action: &str| -> Vec<String> {
             ctrl.iter()
                 .filter(|b| b.action == action)
-                .map(|b| b.seq.iter().map(Chord::display).collect::<Vec<_>>().join(" "))
+                .map(|b| {
+                    b.seq
+                        .iter()
+                        .map(Chord::display)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
                 .collect()
         };
         // `alt-r` → `ctrl-r`, which the find alias had. Resize keeps it.
-        assert_eq!(on("mode:resize"), vec!["C-r".to_string()], "resize has its key");
+        assert_eq!(
+            on("mode:resize"),
+            vec!["C-r".to_string()],
+            "resize has its key"
+        );
         // And `find` is still reachable — on the window layer's own key, which is
         // why the alias is the one that can afford to yield.
         let find = on("find");
@@ -1342,11 +1393,20 @@ mod tests {
         let alt_on = |action: &str| -> Vec<String> {
             alt.iter()
                 .filter(|b| b.action == action)
-                .map(|b| b.seq.iter().map(Chord::display).collect::<Vec<_>>().join(" "))
+                .map(|b| {
+                    b.seq
+                        .iter()
+                        .map(Chord::display)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
                 .collect()
         };
         assert_eq!(alt_on("mode:resize"), vec!["A-r".to_string()]);
-        assert!(alt_on("find").contains(&"C-r".to_string()), "the alias survives");
+        assert!(
+            alt_on("find").contains(&"C-r".to_string()),
+            "the alias survives"
+        );
     }
 
     /// EVERY supported mod key yields a map with no two bindings on one chord.
@@ -1380,8 +1440,14 @@ mod tests {
                 // And no binding is a strict prefix of another, in every map —
                 // the existing test only checked `alt`.
                 for b in &bindings {
-                    if a.mode == b.mode && a.seq.len() < b.seq.len() && b.seq[..a.seq.len()] == a.seq[..] {
-                        panic!("mod_key = {token:?}: '{}' is a prefix of '{}'", a.action, b.action);
+                    if a.mode == b.mode
+                        && a.seq.len() < b.seq.len()
+                        && b.seq[..a.seq.len()] == a.seq[..]
+                    {
+                        panic!(
+                            "mod_key = {token:?}: '{}' is a prefix of '{}'",
+                            a.action, b.action
+                        );
                     }
                 }
             }

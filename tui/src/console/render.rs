@@ -14,9 +14,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::Frame;
 
+use super::row::{Align, Cell, DataMode, Row, Tone};
 use super::theme::{Severity, Theme};
 use super::tile::{SplitLayout, Tile, PPT};
-use super::row::{Align, Cell, DataMode, Row, Tone};
 
 /// Below this the content can't render usefully — show a marker instead.
 const MIN_W: u16 = 8;
@@ -190,10 +190,7 @@ impl<'a> Ctx<'a> {
 
     /// Hand in the per-pane scroll offsets. A builder for the same reason
     /// `renaming` is one: most callers have none.
-    pub(crate) fn scrolled(
-        mut self,
-        s: &'a std::collections::BTreeMap<u64, usize>,
-    ) -> Ctx<'a> {
+    pub(crate) fn scrolled(mut self, s: &'a std::collections::BTreeMap<u64, usize>) -> Ctx<'a> {
         self.scroll = Some(s);
         self
     }
@@ -743,9 +740,7 @@ fn render_stacked(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
         // A rename in progress replaces this title, in place — the same rule
         // the strip follows, because it is the same name.
         let editing = Rename::label_for(cx.rename, RenameTarget::Tab(child.id()));
-        let label = editing
-            .clone()
-            .unwrap_or_else(|| tab_label(child, i));
+        let label = editing.clone().unwrap_or_else(|| tab_label(child, i));
         let style = match (editing.is_some(), active) {
             // A rename in progress is a live text cursor wherever it is — the
             // operator is typing into it, so this strip HAS the keyboard.
@@ -1368,7 +1363,10 @@ mod tests {
         // A money-path widget with an empty snapshot: no broker, so Testing.
         let t = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health")]);
         let (frame, _) = draw_hits(&t, &Theme::dark(), 60, 10);
-        assert!(!frame.contains("TEST"), "no tag for the calm state: {frame}");
+        assert!(
+            !frame.contains("TEST"),
+            "no tag for the calm state: {frame}"
+        );
 
         // The amber tint is what remains of it, and it costs no header.
         let mut declared = crate::console::tile::WidgetSpec::new("health");
@@ -1483,7 +1481,8 @@ mod tests {
                 let mut leaf = Vec::new();
                 {
                     let mut cx = Ctx::new(theme, &mut leaf).tabbing(&mut hits);
-                    term.draw(|f| render_tree(f, f.area(), &t, true, &mut cx)).unwrap();
+                    term.draw(|f| render_tree(f, f.area(), &t, true, &mut cx))
+                        .unwrap();
                 }
                 let got: Vec<u64> = hits.iter().map(|&(.., id)| id).collect();
                 assert_eq!(got, ids, "every one of the {n} titles is clickable");
@@ -1536,8 +1535,9 @@ mod tests {
         let down = tab_hit_boxes(&kids, area, true);
         assert_eq!(down.len(), 2);
         assert_eq!(down[0].2 + 1, down[1].2, "one row apart: {down:?}");
-        assert!(down.iter().all(|(x0, x1, _, _)| *x0 == area.x
-            && *x1 == area.x + area.width - 1));
+        assert!(down
+            .iter()
+            .all(|(x0, x1, _, _)| *x0 == area.x && *x1 == area.x + area.width - 1));
 
         // Measured in COLUMNS: a wide-script name is twice as many cells as it
         // is characters, and a hit map counting characters puts every box after
@@ -1556,7 +1556,9 @@ mod tests {
         assert!(boxes[1].0 > boxes[0].1, "and the next starts after it");
 
         // A stack never takes the whole pane: the focused child needs a body.
-        let many: Vec<Tile> = (0..9).map(|i| Tile::leaf("health").named(format!("p{i}"))).collect();
+        let many: Vec<Tile> = (0..9)
+            .map(|i| Tile::leaf("health").named(format!("p{i}")))
+            .collect();
         let cramped = tab_hit_boxes(&many, Rect::new(0, 0, 60, 4), true);
         assert_eq!(cramped.len(), 3, "titles never fill the pane: {cramped:?}");
     }

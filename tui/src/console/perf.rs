@@ -179,11 +179,8 @@ impl Perf {
     /// Read live by `App::publish_perf`, and empty until something calls
     /// [`Perf::widget`] again.
     pub fn by_widget(&self) -> Vec<(String, Stat)> {
-        let mut v: Vec<(String, Stat)> = self
-            .widgets
-            .iter()
-            .map(|(k, s)| (k.clone(), *s))
-            .collect();
+        let mut v: Vec<(String, Stat)> =
+            self.widgets.iter().map(|(k, s)| (k.clone(), *s)).collect();
         v.sort_by(|a, b| b.1.mean().cmp(&a.1.mean()).then_with(|| a.0.cmp(&b.0)));
         v
     }

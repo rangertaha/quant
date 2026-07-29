@@ -322,8 +322,8 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
 
     // The context gives way to the alarm too: it is where you are, which the
     // panes already show, and the alarm is a condition that stops trading.
-    let context_room = (area.width as usize)
-        .saturating_sub(mode_w + alarm_w + right_w as usize + 2);
+    let context_room =
+        (area.width as usize).saturating_sub(mode_w + alarm_w + right_w as usize + 2);
     let context = if alarm_w > 0 {
         truncate(&s.context, context_room)
     } else {
@@ -364,8 +364,8 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
     let mut said = false;
     if !s.message.is_empty() {
         let used = mode_w + super::text::cols(&context) + alarm_w + 2;
-        let room = (area.width as usize)
-            .saturating_sub(used + right_w as usize + prog_w as usize + 1);
+        let room =
+            (area.width as usize).saturating_sub(used + right_w as usize + prog_w as usize + 1);
         // Below this there is no room for a message plus its cut marker, and half
         // a word is not a message. Reported, so the caller knows it was not said.
         if room >= 4 {
@@ -406,10 +406,7 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
                     right[..right.len() - s.clock.len() - 2].to_string(),
                     theme.muted(),
                 ),
-                Span::styled(
-                    format!(" {} ", s.clock),
-                    theme.chip(theme.accent),
-                ),
+                Span::styled(format!(" {} ", s.clock), theme.chip(theme.accent)),
             ])),
             rect,
         );
@@ -463,7 +460,12 @@ pub fn popup_area(anchor: Rect, screen: Rect, c: &Completion) -> Option<Rect> {
     // DISPLAY COLUMNS, not chars: an offer containing a wide glyph occupies two
     // cells each, and sizing the box by character count draws a popup narrower
     // than the text it holds.
-    let widest = c.items.iter().map(|i| super::text::cols(&i.text)).max().unwrap_or(0);
+    let widest = c
+        .items
+        .iter()
+        .map(|i| super::text::cols(&i.text))
+        .max()
+        .unwrap_or(0);
     // glyph + space + text + a padding column each side, plus the scrollbar.
     let want = widest as u16 + 6;
     // The floor must not exceed the cap. On a screen narrower than 24 columns
@@ -670,7 +672,11 @@ pub fn drawer_layout(entries: &[WhichKey], width: u16, max_rows: usize) -> Drawe
     // last hint mid-label, and `drawer_overflow` reported nothing hidden. A
     // hint truncated to `h → ` is a key with no meaning, which is what the
     // `fits` bound below exists to prevent.
-    let key_w = entries.iter().map(|e| super::text::cols(&e.key)).max().unwrap_or(1);
+    let key_w = entries
+        .iter()
+        .map(|e| super::text::cols(&e.key))
+        .max()
+        .unwrap_or(1);
     let label_w = entries
         .iter()
         .map(|e| super::text::cols(&e.display()))
@@ -837,7 +843,9 @@ mod tests {
             group: 0,
         };
         let ascii: Vec<WhichKey> = (0..3).map(|i| hint(&format!("{i}"), "abcde")).collect();
-        let wide: Vec<WhichKey> = (0..3).map(|i| hint(&format!("{i}"), "比特币买入")).collect();
+        let wide: Vec<WhichKey> = (0..3)
+            .map(|i| hint(&format!("{i}"), "比特币买入"))
+            .collect();
         let a = drawer_layout(&ascii, 40, 8);
         let w = drawer_layout(&wide, 40, 8);
         assert!(
@@ -966,7 +974,7 @@ mod tests {
                 &Status {
                     mode: "normal",
                     progress: None,
-                typing: None,
+                    typing: None,
                     context: "monitor".into(),
                     message: "saved",
                     severity: Severity::Ok,
@@ -999,7 +1007,7 @@ mod tests {
                 &Status {
                     mode: "normal",
                     progress: None,
-                typing: None,
+                    typing: None,
                     context: "monitor".into(),
                     message: long,
                     severity: Severity::Error,
@@ -1064,8 +1072,8 @@ mod tests {
                                 widget: "brokers · SEARCH".into(),
                                 layout: None,
                                 clock: "14:03".into(),
-                    typing: None,
-                },
+                                typing: None,
+                            },
                         );
                     });
                     let bar = &lines[0];
@@ -1104,8 +1112,8 @@ mod tests {
                         widget: "bots".into(),
                         layout: None,
                         clock: "14:03".into(),
-                    typing: None,
-                },
+                        typing: None,
+                    },
                 );
             })[0]
                 .clone()
@@ -1122,7 +1130,10 @@ mod tests {
         // rendering a permanent safety signal ambiguous.
         let loud = bar_with(Some("⚠ KILL SWITCH TRIPPED"));
         assert!(loud.contains("⚠ KILL SWITCH TRIPPED"), "{loud:?}");
-        assert!(!loud.contains("loading books"), "progress yielded: {loud:?}");
+        assert!(
+            !loud.contains("loading books"),
+            "progress yielded: {loud:?}"
+        );
         // At 66 there is room for the decorative kind as well, so it stays —
         // yielding is what it does when it is NEEDED, not a punishment.
         assert!(loud.contains("bots"), "{loud:?}");
@@ -1139,7 +1150,7 @@ mod tests {
                     &Status {
                         mode: "normal",
                         progress: None,
-                typing: None,
+                        typing: None,
                         context: "MONITOR".into(),
                         message: "",
                         severity: Severity::Error,
@@ -1174,7 +1185,7 @@ mod tests {
                 &Status {
                     mode: "normal",
                     progress: None,
-                typing: None,
+                    typing: None,
                     context: "monitor".into(),
                     message: &long,
                     severity: Severity::Error,
@@ -1238,7 +1249,10 @@ mod tests {
         assert!(part.contains('░'), "the track is drawn: {part:?}");
         // The label is there, and so is everything the bar must never displace.
         assert!(part.contains("loading books"), "{part:?}");
-        assert!(part.contains("14:03") && part.starts_with(" N "), "{part:?}");
+        assert!(
+            part.contains("14:03") && part.starts_with(" N "),
+            "{part:?}"
+        );
     }
 
     /// Work with no knowable total is a spinner, not a bar stuck at zero — one
@@ -1247,7 +1261,10 @@ mod tests {
     fn indeterminate_progress_spins_instead_of_showing_zero_percent() {
         let s = bar_at(None, 0, 80);
         assert!(!s.contains('%'), "no percentage it cannot know: {s:?}");
-        assert!(s.contains("loading books"), "the label gets the room: {s:?}");
+        assert!(
+            s.contains("loading books"),
+            "the label gets the room: {s:?}"
+        );
         assert!(
             SPINNER.iter().any(|g| s.contains(g)),
             "a spinner frame is drawn: {s:?}"
@@ -1296,15 +1313,30 @@ mod tests {
             ("loading books", Some(0.42)),
             ("connecting to 127.0.0.1:7878", None),
         ] {
-            let p = Progress { label: label.into(), frac, others: 0, phase: 1 };
+            let p = Progress {
+                label: label.into(),
+                frac,
+                others: 0,
+                phase: 1,
+            };
             let bar = draw(90, 1, |f, area, theme| {
-                render_status(f, area, theme, &Status {
-                    mode: "normal", progress: Some(&p),
-                    context: "MONITOR".into(), message: "saved",
-                    severity: Severity::Info, widget: "bots".into(), clock: "14:03".into(),
-                    alarm: None, layout: None,
-                    typing: None,
-                });
+                render_status(
+                    f,
+                    area,
+                    theme,
+                    &Status {
+                        mode: "normal",
+                        progress: Some(&p),
+                        context: "MONITOR".into(),
+                        message: "saved",
+                        severity: Severity::Info,
+                        widget: "bots".into(),
+                        clock: "14:03".into(),
+                        alarm: None,
+                        layout: None,
+                        typing: None,
+                    },
+                );
             })[0]
                 .clone();
 
@@ -1314,7 +1346,10 @@ mod tests {
             // right-hand block.
             let tail = &bar[..widget_at];
             let gap = tail.len() - tail.trim_end().len();
-            assert!(gap <= 1, "progress is flush against the widget name: {bar:?}");
+            assert!(
+                gap <= 1,
+                "progress is flush against the widget name: {bar:?}"
+            );
             // And it is on the RIGHT: the message is far to its left.
             let msg_at = bar.find("saved").expect("the message");
             assert!(msg_at < widget_at, "{bar:?}");
@@ -1335,7 +1370,7 @@ mod tests {
                 &Status {
                     mode: "resize",
                     progress: None,
-                typing: None,
+                    typing: None,
                     context: String::new(),
                     message: "",
                     severity: Severity::Info,

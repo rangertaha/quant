@@ -197,7 +197,9 @@ impl Descriptions {
     /// A typo'd name would otherwise be a line in a config file that does
     /// nothing, with the operator looking at the command it was meant to
     /// describe and wondering why their text is not there.
-    pub fn from_map(map: std::collections::BTreeMap<String, String>) -> (Descriptions, Vec<String>) {
+    pub fn from_map(
+        map: std::collections::BTreeMap<String, String>,
+    ) -> (Descriptions, Vec<String>) {
         let mut problems = Vec::new();
         let mut kept = std::collections::BTreeMap::new();
         for (name, help) in map {
@@ -290,7 +292,11 @@ mod tests {
         let quit = resolve("quit").expect("a command");
         assert_eq!(d.help_for(quit), "leave", "resolved through the alias");
         let write = resolve("write").expect("a command");
-        assert_eq!(d.help_for(write), write.help, "untouched keeps the built-in");
+        assert_eq!(
+            d.help_for(write),
+            write.help,
+            "untouched keeps the built-in"
+        );
 
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("clsoe"), "{problems:?}");
@@ -299,7 +305,9 @@ mod tests {
         // And the listing — the only place help is shown — carries it.
         let shown = listing(&d);
         assert!(
-            shown.iter().any(|(u, h)| u == "close" && h == "shut this pane"),
+            shown
+                .iter()
+                .any(|(u, h)| u == "close" && h == "shut this pane"),
             "{shown:?}"
         );
     }
@@ -322,7 +330,11 @@ mod tests {
         let (d, problems) = load(dir.path());
         assert!(problems.is_empty(), "{problems:?}");
         let close = resolve("close").expect("a command");
-        assert_eq!(d.help_for(close), close.help, "the built-in text, now explicit");
+        assert_eq!(
+            d.help_for(close),
+            close.help,
+            "the built-in text, now explicit"
+        );
         assert!(!d.is_empty(), "and it is an override");
     }
 
@@ -342,7 +354,10 @@ mod tests {
         // wording into the operator's file, and a later improvement to the
         // built-in text would never reach anyone who had started the console.
         let (parsed, problems) = load(std::path::Path::new("/nonexistent"));
-        assert!(parsed.is_empty() && problems.is_empty(), "absent file is fine");
+        assert!(
+            parsed.is_empty() && problems.is_empty(),
+            "absent file is fine"
+        );
     }
 
     #[test]

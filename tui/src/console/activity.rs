@@ -178,13 +178,7 @@ mod tests {
     fn a_row_count_updates_in_place_rather_than_pushing_a_line_per_poll() {
         let mut log = Log::default();
         for (at, n) in [("14:03:01", 12), ("14:03:02", 24), ("14:03:03", 36)] {
-            log.record(
-                "orders",
-                at,
-                Severity::Ok,
-                Kind::Rows,
-                format!("{n} rows"),
-            );
+            log.record("orders", at, Severity::Ok, Kind::Rows, format!("{n} rows"));
         }
         let lines = log.lines("orders");
         assert_eq!(lines.len(), 1, "three polls are one fact: {lines:?}");
@@ -216,7 +210,13 @@ mod tests {
     #[test]
     fn rows_after_an_error_start_a_new_line_and_leave_the_error_standing() {
         let mut log = Log::default();
-        log.record("orders", "14:03:01", Severity::Ok, Kind::Rows, "12 rows".into());
+        log.record(
+            "orders",
+            "14:03:01",
+            Severity::Ok,
+            Kind::Rows,
+            "12 rows".into(),
+        );
         log.record(
             "orders",
             "14:03:02",
@@ -224,7 +224,13 @@ mod tests {
             Kind::Error,
             "connection reset".into(),
         );
-        log.record("orders", "14:03:03", Severity::Ok, Kind::Rows, "12 rows".into());
+        log.record(
+            "orders",
+            "14:03:03",
+            Severity::Ok,
+            Kind::Rows,
+            "12 rows".into(),
+        );
 
         let lines = log.lines("orders");
         assert_eq!(lines.len(), 3, "the error is still there: {lines:?}");
@@ -257,8 +263,20 @@ mod tests {
     #[test]
     fn a_source_that_stops_being_configured_stops_costing_memory() {
         let mut log = Log::default();
-        log.record("orders", "14:03:01", Severity::Ok, Kind::Rows, "1 row".into());
-        log.record("fills", "14:03:01", Severity::Ok, Kind::Rows, "1 row".into());
+        log.record(
+            "orders",
+            "14:03:01",
+            Severity::Ok,
+            Kind::Rows,
+            "1 row".into(),
+        );
+        log.record(
+            "fills",
+            "14:03:01",
+            Severity::Ok,
+            Kind::Rows,
+            "1 row".into(),
+        );
         log.retain(&["orders".to_string()]);
         assert_eq!(log.lines("orders").len(), 1);
         assert!(log.lines("fills").is_empty(), "dropped with its source");

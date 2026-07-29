@@ -324,8 +324,10 @@ impl Middleware for FileSink {
             Ok(()) => self.quiet = false,
             Err(e) => {
                 if !self.quiet {
-                    self.problems
-                        .push(format!("{}: {e} — actions are not being recorded", self.path.display()));
+                    self.problems.push(format!(
+                        "{}: {e} — actions are not being recorded",
+                        self.path.display()
+                    ));
                     self.quiet = true;
                 }
             }
@@ -406,7 +408,11 @@ mod tests {
             .map(|i| dir.path().join(format!("actions.jsonl.{i}")))
             .filter(|q| q.exists())
             .collect();
-        assert_eq!(rotated.len(), 2, "keep = 2 beside the live one: {rotated:?}");
+        assert_eq!(
+            rotated.len(),
+            2,
+            "keep = 2 beside the live one: {rotated:?}"
+        );
 
         // And the ones kept are the RECENT ones — a rotation that kept the
         // oldest would answer "what did I just do" with last week's file. Said
@@ -546,7 +552,10 @@ mod tests {
         let (cfg, problems) = load(dir.path());
         assert!(problems.is_empty(), "{problems:?}");
         assert!(!cfg.log.enabled, "recording is not a default");
-        assert!(build(&cfg, dir.path()).is_empty(), "and no layers are built");
+        assert!(
+            build(&cfg, dir.path()).is_empty(),
+            "and no layers are built"
+        );
 
         // Uncommented, it builds the sink.
         let live = default_file().replace("# [log]\n# enabled   = true", "[log]\nenabled = true");

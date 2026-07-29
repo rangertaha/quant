@@ -78,7 +78,11 @@ mod clamped_tests {
     /// empty range means there is nothing to give.
     #[test]
     fn inverted_bounds_yield_the_ceiling_rather_than_a_panic() {
-        assert_eq!(clamped(70, 50, 47), 47, "the neighbour had nothing to spare");
+        assert_eq!(
+            clamped(70, 50, 47),
+            47,
+            "the neighbour had nothing to spare"
+        );
         assert_eq!(clamped(0, 50, 47), 47);
         assert_eq!(clamped(30u16, 12, 0), 0, "a terminal with no room");
         assert_eq!(clamped(5usize, 1, 0), 0);

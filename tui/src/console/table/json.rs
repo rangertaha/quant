@@ -497,7 +497,10 @@ mod tests {
             "columns": ["ts", "price"],
             "rows": [{"ts": 1, "price": 61234.5}, {"ts": 2, "price": 61240.0}],
         });
-        let Table { columns: cols, rows } = table(&v);
+        let Table {
+            columns: cols,
+            rows,
+        } = table(&v);
         assert_eq!(titles(&cols), ["price", "ts"], "the records won: {cols:?}");
         assert_eq!(rows.len(), 2, "every data row was being discarded");
         assert_eq!(texts(&rows[0]), ["61234.5", "1"]);

@@ -43,7 +43,6 @@
 // were the deleted config editor's FILTERS/ALERTS panel rows, and `rule`/`field`
 // were one-line display helpers for detail panes that no longer exist.
 
-
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -161,8 +160,6 @@ pub fn modal_frame(f: &mut Frame, theme: &Theme, rect: Rect, title: &str) -> Rec
     f.render_widget(block, rect);
     inner
 }
-
-
 
 /// How long a panel takes to slide fully into view, unless configured
 /// otherwise. Zero disables the animation entirely — which is what a test, a
@@ -387,7 +384,11 @@ pub fn rail(
         } else {
             (theme.focus(), theme.muted())
         };
-        let fill = if on { theme.cursor_on(live) } else { theme.muted() };
+        let fill = if on {
+            theme.cursor_on(live)
+        } else {
+            theme.muted()
+        };
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(head.to_string(), rest_style),
@@ -447,11 +448,9 @@ pub fn mnemonic_at(label: &str, key: Option<char>) -> usize {
 
 /// The index a label's FIRST letter selects, case-insensitively.
 pub fn rail_mnemonic(labels: &[&str], c: char) -> Option<usize> {
-    labels.iter().position(|l| {
-        l.chars()
-            .next()
-            .is_some_and(|f| f.eq_ignore_ascii_case(&c))
-    })
+    labels
+        .iter()
+        .position(|l| l.chars().next().is_some_and(|f| f.eq_ignore_ascii_case(&c)))
 }
 
 /// The first visible index of a window that KEEPS `sel` in view: `top`, moved
@@ -1077,7 +1076,9 @@ pub(crate) mod tests {
     /// `widget/*.rs`, were in none of them.
     pub(crate) fn every_source_file() -> Vec<(String, String)> {
         fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
-            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_dir() {
@@ -1197,7 +1198,14 @@ pub(crate) mod tests {
 
         // And an over-long value is cut to its budget rather than overrunning it
         // — 20 ideographs are 40 columns, and a 20-column row must stay 20.
-        let long = Line::from(result_spans(&theme, " 1 ", &"比".repeat(20), &[], false, 20));
+        let long = Line::from(result_spans(
+            &theme,
+            " 1 ",
+            &"比".repeat(20),
+            &[],
+            false,
+            20,
+        ));
         assert_eq!(
             long.width(),
             a.width(),
@@ -1596,7 +1604,8 @@ pub(crate) mod tests {
                 // meters are the legitimate use and say so by name.
                 let block = line.contains('\u{2588}') || line.contains("\\u{2588}");
                 let meter = name == "ui.rs" || name.ends_with("bars.rs") || name == "render.rs";
-                if block && !meter && (line.contains("Span::styled") || line.contains("Cell::text")) {
+                if block && !meter && (line.contains("Span::styled") || line.contains("Cell::text"))
+                {
                     offenders.push(format!("{name}:{}: {}", i + 1, line.trim()));
                 }
             }

@@ -381,17 +381,15 @@ impl Overlay {
     /// `eprintln!` on a render walk writes over the console it is drawing.
     pub fn apply_reporting(self, mut base: Theme) -> (Theme, Vec<String>) {
         let mut problems: Vec<String> = Vec::new();
-        let set = |slot: &mut Color,
-                   spec: Option<String>,
-                   name: &str,
-                   problems: &mut Vec<String>| {
-            if let Some(s) = spec {
-                match parse_color(&s) {
-                    Some(c) => *slot = c,
-                    None => problems.push(format!("{name}: {s:?} is not a color — ignored")),
+        let set =
+            |slot: &mut Color, spec: Option<String>, name: &str, problems: &mut Vec<String>| {
+                if let Some(s) = spec {
+                    match parse_color(&s) {
+                        Some(c) => *slot = c,
+                        None => problems.push(format!("{name}: {s:?} is not a color — ignored")),
+                    }
                 }
-            }
-        };
+            };
         set(&mut base.bg, self.bg, "bg", &mut problems);
         set(&mut base.panel, self.panel, "panel", &mut problems);
         set(&mut base.text, self.text, "text", &mut problems);
@@ -566,8 +564,7 @@ mod tests {
         );
 
         let set = |g: &str| -> (Theme, Vec<String>) {
-            let overlay: Overlay =
-                toml::from_str(&format!("grip = {g:?}")).expect("parses");
+            let overlay: Overlay = toml::from_str(&format!("grip = {g:?}")).expect("parses");
             overlay.apply_reporting(Theme::dark())
         };
 
@@ -576,8 +573,8 @@ mod tests {
         assert!(problems.is_empty());
 
         for bad in [
-            "",       // nothing to draw
-            "><",     // two characters
+            "",         // nothing to draw
+            "><",       // two characters
             "\u{72c0}", // one character, TWO columns — it would overrun the corner
         ] {
             let (t, problems) = set(bad);
@@ -701,10 +698,7 @@ mod tests {
     #[test]
     fn bad_input_degrades_to_defaults_rather_than_failing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        write(
-            dir.path(),
-            "accent = \"chartreuse\"\nok = \"#00ff00\"\n",
-        );
+        write(dir.path(), "accent = \"chartreuse\"\nok = \"#00ff00\"\n");
         let t = load(dir.path());
         assert_eq!(t.accent, Theme::dark().accent, "the bad token fell back");
         assert_eq!(t.ok, Color::Rgb(0, 0xff, 0), "the good one still applied");

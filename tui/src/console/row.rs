@@ -141,7 +141,14 @@ mod tests {
     fn health_ranks_worst_last_and_carries_its_reason() {
         assert!(Health::Down("gone".into()).rank() > Health::Degraded("slow".into()).rank());
         assert!(Health::Degraded("slow".into()).rank() > Health::Ok.rank());
-        assert_eq!(Health::Degraded("quiet for 4m".into()).why(), "quiet for 4m");
-        assert_eq!(Health::Ok.why(), "", "no reason to give when nothing is wrong");
+        assert_eq!(
+            Health::Degraded("quiet for 4m".into()).why(),
+            "quiet for 4m"
+        );
+        assert_eq!(
+            Health::Ok.why(),
+            "",
+            "no reason to give when nothing is wrong"
+        );
     }
 }

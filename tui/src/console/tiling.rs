@@ -41,8 +41,6 @@ fn layout_path(profile: Option<&str>) -> PathBuf {
     }
 }
 
-
-
 /// The layout a fresh profile opens with — a sample workspace so a new console
 /// (or `--profile <new>`) has something to look at and test against instead of a
 /// blank screen. Three workspaces of built-in monitors.
@@ -140,12 +138,10 @@ fn sanitize_profile(name: &str) -> String {
     }
 }
 
-
 /// Does the rect contain the cell at `(col, row)`?
 fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
     col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
 }
-
 
 fn spec_from_pick(pick: &str) -> WidgetSpec {
     for kind in ["table", "records"] {
@@ -163,8 +159,6 @@ fn spec_from_pick(pick: &str) -> WidgetSpec {
 const POLL: Duration = Duration::from_millis(200);
 /// Two clicks on the same row within this window count as a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-
-
 
 /// A float being dragged by its header.
 #[derive(Debug, Clone, Copy)]
@@ -192,8 +186,6 @@ const GRIP_W: u16 = 2;
 pub(crate) const MAX_WORKSPACES: usize = 9;
 
 pub(crate) const HELP_TABS: [&str; 4] = ["NAV", "TABS", "WIDGETS", "COMMANDS"];
-
-
 
 pub(crate) struct Float {
     pub tile: Tile,
@@ -231,7 +223,6 @@ pub(crate) struct Home {
     pub index: usize,
 }
 
-
 /// How often every component is asked how it is doing.
 ///
 /// Frequent enough that a component going quiet is noticed while it still
@@ -239,13 +230,10 @@ pub(crate) struct Home {
 /// and reads state the console already holds.
 const HEARTBEAT: Duration = Duration::from_secs(5);
 
-
 /// How long a component may go unheard from before its last word stops being
 /// believed. Three heartbeats: one missed beat is a slow frame, three is a
 /// component that has stopped answering.
 const HEALTH_STALE: Duration = Duration::from_secs(15);
-
-
 
 /// What a pending pick will do once a widget kind is chosen.
 #[derive(Clone, Copy)]
@@ -338,7 +326,11 @@ impl Picker {
     fn matches(&self) -> Vec<(&str, Vec<usize>)> {
         let q = self.query.trim();
         if q.is_empty() {
-            return self.items.iter().map(|i| (i.as_str(), Vec::new())).collect();
+            return self
+                .items
+                .iter()
+                .map(|i| (i.as_str(), Vec::new()))
+                .collect();
         }
         let mut scored: Vec<(i32, usize, &str, Vec<usize>)> = self
             .items
@@ -358,13 +350,6 @@ impl Picker {
             .collect()
     }
 }
-
-
-
-
-
-
-
 
 /// The console application state.
 pub struct App {
@@ -449,14 +434,6 @@ const SPACE: Chord = Chord {
     ctrl: false,
     alt: false,
 };
-
-
-
-
-
-
-
-
 
 /// Who owns the keyboard right now.
 ///
@@ -593,8 +570,6 @@ impl FocusStack {
             _ => None,
         }
     }
-
-
 }
 
 /// Where an owner is DRAWN./// Where an owner is DRAWN.
@@ -769,9 +744,6 @@ impl App {
         }
     }
 
-
-
-
     // REMOVED: `push_alert`, which prepended a fired alert to a bounded log,
     // mirrored it into the snapshot for the Notices widget and flashed the
     // status line. Both ends of that path are gone — its producer
@@ -785,11 +757,6 @@ impl App {
     // dies. And `poll_alerts` must NOT be pointed at a pane whose rows ARE the
     // alerts — a rule firing appends a row with a fresh key, which the next
     // poll reads as a new crossing: an unbounded loop.
-
-
-
-
-
 
     /// The frame counters as one line, for the status bar.
     ///
@@ -862,7 +829,8 @@ impl App {
             } else {
                 super::row::Health::Degraded(what)
             };
-            self.health.insert("status:overwritten".to_string(), (health, now));
+            self.health
+                .insert("status:overwritten".to_string(), (health, now));
         }
 
         // The LAYOUT: a second console on the same profile runs read-only, so
@@ -925,7 +893,6 @@ impl App {
             .collect()
     }
 
-
     /// What the status bar draws for progress: the most recently updated
     /// reporter, and how many others are live.
     ///
@@ -933,10 +900,7 @@ impl App {
     /// reporter name and the alphabet has nothing to do with what the operator
     /// is waiting on.
     fn progress_view(&self) -> Option<super::chrome::Progress> {
-        let (who, (label, frac, _)) = self
-            .progress
-            .iter()
-            .max_by_key(|(_, (_, _, seq))| *seq)?;
+        let (who, (label, frac, _)) = self.progress.iter().max_by_key(|(_, (_, _, seq))| *seq)?;
         let _ = who;
         Some(super::chrome::Progress {
             label: label.clone(),
@@ -954,9 +918,6 @@ impl App {
     fn progress_animating(&self) -> bool {
         self.progress.values().any(|(_, frac, _)| frac.is_none())
     }
-
-
-
 
     pub(crate) fn show_keys(&mut self) {
         self.help = true;
@@ -1133,8 +1094,8 @@ impl App {
         let f = self.find.as_mut().expect("open");
         // `Ctrl-N`/`Ctrl-P` browse, as they do on the `:` line — plain `j`/`k`
         // cannot, being letters the operator is typing.
-        let down = matches!(chord.code, KeyCode::Down)
-            || (chord.ctrl && chord.code == KeyCode::Char('n'));
+        let down =
+            matches!(chord.code, KeyCode::Down) || (chord.ctrl && chord.code == KeyCode::Char('n'));
         let up =
             matches!(chord.code, KeyCode::Up) || (chord.ctrl && chord.code == KeyCode::Char('p'));
         if down {
@@ -1209,7 +1170,6 @@ impl App {
         }
     }
 
-
     /// Whether something owns the pointer, the way [`Owner`] says who owns the
     /// keyboard.
     ///
@@ -1227,10 +1187,7 @@ impl App {
     fn modal_open(&self) -> bool {
         matches!(
             self.input_owner(),
-            Owner::Rename
-                | Owner::Palette
-                | Owner::CommandLine
-                | Owner::Picker
+            Owner::Rename | Owner::Palette | Owner::CommandLine | Owner::Picker
         )
         // NOT `Owner::TextField`. The query box is INSIDE the config editor,
         // not an overlay above it, so the editor's own controls have to stay
@@ -1314,7 +1271,6 @@ impl App {
         false
     }
 
-
     pub fn handle_key(&mut self, k: KeyEvent) {
         self.dirty = true;
         self.handle_key_inner(k);
@@ -1325,11 +1281,17 @@ impl App {
         // reported is what actually arrived rather than what survived routing.
         if self.key_echo {
             let chord = Chord::from_event(&k);
-            let bound = match self.keymap.resolve_preview(&self.mode, &self.pending, chord) {
+            let bound = match self
+                .keymap
+                .resolve_preview(&self.mode, &self.pending, chord)
+            {
                 Some(action) => format!("→ {action}"),
                 None => "(no binding)".to_string(),
             };
-            self.say(format!("key: {} {bound}   — `:keys` to stop", chord.display()), Severity::Info);
+            self.say(
+                format!("key: {} {bound}   — `:keys` to stop", chord.display()),
+                Severity::Info,
+            );
         }
         // Ctrl-C quits, from ANY state — modal, text prompt, or normal.
         //
@@ -1385,8 +1347,7 @@ impl App {
                         self.help_scroll = 0;
                     }
                     K::Left => {
-                        self.help_tab =
-                            (self.help_tab + HELP_TABS.len() - 1) % HELP_TABS.len();
+                        self.help_tab = (self.help_tab + HELP_TABS.len() - 1) % HELP_TABS.len();
                         self.help_row = 0;
                         self.help_scroll = 0;
                     }
@@ -1406,8 +1367,8 @@ impl App {
                         if c.is_ascii_uppercase()
                             && super::ui::rail_mnemonic(&HELP_TABS, c).is_some() =>
                     {
-                        self.help_tab = super::ui::rail_mnemonic(&HELP_TABS, c)
-                            .expect("just matched");
+                        self.help_tab =
+                            super::ui::rail_mnemonic(&HELP_TABS, c).expect("just matched");
                         self.help_scroll = 0;
                     }
                     // Everything else is the search box — the shared line
@@ -1585,30 +1546,6 @@ impl App {
         self.dirty = true;
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     /// The focused pane's widget kind — the status bar's right-hand label, the
     /// same role a file type plays in an editor's.
     /// The focused widget's kind, plus its INTERACTION MODE when it is in one.
@@ -1657,7 +1594,6 @@ impl App {
             None => None,
         };
     }
-
 
     /// Keys while the which-key drawer is open. The drawer does not have its own
     /// key handling so much as it SHOWS the pending key sequence: every key
@@ -1709,7 +1645,10 @@ impl App {
         let Some(verb) = parts.next() else { return };
         let rest: Vec<&str> = parts.collect();
         let Some(c) = super::command::resolve(verb) else {
-            self.say(format!("unknown command: {verb} (`:commands` lists them)"), Severity::Warn);
+            self.say(
+                format!("unknown command: {verb} (`:commands` lists them)"),
+                Severity::Warn,
+            );
             return;
         };
         self.run_action(c, &rest);
@@ -1797,7 +1736,6 @@ impl App {
         }
     }
 
-
     /// The focused pane, whichever LAYER has it.
     ///
     /// ONE accessor, because there are fourteen places that ask and a floating
@@ -1824,7 +1762,6 @@ impl App {
             _ => &mut self.tree,
         }
     }
-
 
     /// Every layer's root — the tiling tree, then each float's.
     ///
@@ -1918,7 +1855,6 @@ impl App {
         std::iter::once(&self.tree).chain(self.floats.iter().map(|f| &f.tile))
     }
 
-
     /// Move the focused pane between the tiling layer and the floating one —
     /// i3's `floating toggle`.
     ///
@@ -1986,7 +1922,11 @@ impl App {
                 }
                 self.tree.focus_leaf(focus_on);
                 self.say(
-                    if landed { "tiled" } else { "tiled — its container is gone" },
+                    if landed {
+                        "tiled"
+                    } else {
+                        "tiled — its container is gone"
+                    },
                     Severity::Info,
                 );
             }
@@ -2097,17 +2037,17 @@ impl App {
         let ok = self.focused_layer_mut().set_parent_fixed(sel, on);
         {
             let (m, sv): (String, Severity) = if ok {
-            (
-                if on {
-                    "container fixed — layout changes refused".into()
-                } else {
-                    "container dynamic — layout changes allowed".into()
-                },
-                Severity::Ok,
-            )
-        } else {
-            ("nothing to fix here".into(), Severity::Warn)
-        };
+                (
+                    if on {
+                        "container fixed — layout changes refused".into()
+                    } else {
+                        "container dynamic — layout changes allowed".into()
+                    },
+                    Severity::Ok,
+                )
+            } else {
+                ("nothing to fix here".into(), Severity::Warn)
+            };
             self.say(m, sv);
         }
         self.dirty = true;
@@ -2133,10 +2073,13 @@ impl App {
                 });
                 {
                     let (m, sv): (String, Severity) = match (ok, had) {
-                    (false, _) => ("no container here to theme".into(), Severity::Warn),
-                    (true, false) => ("this container had no theme override".into(), Severity::Info),
-                    (true, true) => ("theme override cleared".into(), Severity::Ok),
-                };
+                        (false, _) => ("no container here to theme".into(), Severity::Warn),
+                        (true, false) => (
+                            "this container had no theme override".into(),
+                            Severity::Info,
+                        ),
+                        (true, true) => ("theme override cleared".into(), Severity::Ok),
+                    };
                     self.say(m, sv);
                 }
             }
@@ -2186,7 +2129,10 @@ impl App {
         let over = match serde_json::from_value::<super::theme::Overlay>(candidate.clone()) {
             Ok(o) => o,
             Err(_) => {
-                self.say(format!("{key:?} is not a theme key — see console/theme.toml"), Severity::Warn);
+                self.say(
+                    format!("{key:?} is not a theme key — see console/theme.toml"),
+                    Severity::Warn,
+                );
                 return;
             }
         };
@@ -2205,13 +2151,13 @@ impl App {
         });
         {
             let (m, sv): (String, Severity) = if ok {
-            (
-                format!("theme.{key} = {raw} for this container"),
-                Severity::Ok,
-            )
-        } else {
-            ("no container here to theme".into(), Severity::Warn)
-        };
+                (
+                    format!("theme.{key} = {raw} for this container"),
+                    Severity::Ok,
+                )
+            } else {
+                ("no container here to theme".into(), Severity::Warn)
+            };
             self.say(m, sv);
         }
     }
@@ -2257,13 +2203,13 @@ impl App {
         // "one typo" and "this file is wrong throughout".
         {
             let (m, sv): (String, Severity) = if problems.len() == 1 {
-            (first.clone(), Severity::Warn)
-        } else {
-            (
-                format!("{first} (+{} more)", problems.len() - 1),
-                Severity::Warn,
-            )
-        };
+                (first.clone(), Severity::Warn)
+            } else {
+                (
+                    format!("{first} (+{} more)", problems.len() - 1),
+                    Severity::Warn,
+                )
+            };
             self.say(m, sv);
         }
         self.health.insert(
@@ -2289,7 +2235,10 @@ impl App {
     /// 7 from 2 would otherwise conjure four empty workspaces the operator did
     /// not ask for and now has to close.
     fn goto_workspace(&mut self, n: usize) {
-        let Tile::Split { children, focused, .. } = &self.tree else {
+        let Tile::Split {
+            children, focused, ..
+        } = &self.tree
+        else {
             self.say("no workspaces here", Severity::Warn);
             return;
         };
@@ -2327,7 +2276,10 @@ impl App {
             self.say(format!("workspace {n} — new"), Severity::Ok);
             return;
         }
-        self.say(format!("workspace {n} does not exist — {} is next", have + 1), Severity::Warn);
+        self.say(
+            format!("workspace {n} does not exist — {} is next", have + 1),
+            Severity::Warn,
+        );
     }
 
     /// `focus parent` — select the container ABOVE the current selection.
@@ -2373,7 +2325,10 @@ impl App {
         // bottom: below that is the pane, which is not a container.
         if here.len() + 1 >= path.len() {
             self.selected = None;
-            self.say("selection cleared — commands act on this pane", Severity::Info);
+            self.say(
+                "selection cleared — commands act on this pane",
+                Severity::Info,
+            );
             self.dirty = true;
             return;
         }
@@ -2393,7 +2348,10 @@ impl App {
             Some(t @ Tile::Split { layout, .. }) => (layout.as_str(), t.pane_count()),
             _ => ("container", 0),
         };
-        self.say(format!("selected: {kind} container, {panes} pane(s)"), Severity::Info);
+        self.say(
+            format!("selected: {kind} container, {panes} pane(s)"),
+            Severity::Info,
+        );
         self.dirty = true;
     }
 
@@ -2417,8 +2375,6 @@ impl App {
         );
         self.dirty = true;
     }
-
-
 
     /// What is on the status line — its text and its severity.
     pub fn status(&self) -> (&str, Severity) {
@@ -2499,7 +2455,6 @@ impl App {
         }
     }
 
-
     /// `:move <n>` — i3's `move container to workspace n`.
     ///
     /// The pane LEAVES and focus STAYS, which is what i3 does: moving something
@@ -2551,7 +2506,10 @@ impl App {
             // is what fills it, and the `empty` placeholder a switch adds would
             // have to be closed by hand afterwards.
             if n != have + 1 {
-                self.say(format!("workspace {n} does not exist — {} is next", have + 1), Severity::Warn);
+                self.say(
+                    format!("workspace {n} does not exist — {} is next", have + 1),
+                    Severity::Warn,
+                );
                 // Put it back WHERE IT WAS. A float returned to the tiling
                 // tree is a float destroyed, and the message above says the
                 // move did not happen — so the layout must not have changed.
@@ -2690,7 +2648,6 @@ impl App {
         self.say(list, Severity::Info);
     }
 
-
     fn cmd_rename(&mut self, rest: &[&str], c: &'static super::command::Command) {
         let (what, name) = match rest.first().copied() {
             Some("tab") | Some("widget") | Some("pane") => (rest[0], rest[1..].join(" ")),
@@ -2715,7 +2672,10 @@ impl App {
                 buf: self.current_name(target),
                 target,
             }));
-            self.say(format!("rename — Enter saves, Esc cancels ({})", c.usage()), Severity::Info);
+            self.say(
+                format!("rename — Enter saves, Esc cancels ({})", c.usage()),
+                Severity::Info,
+            );
         } else {
             self.commit_rename(target, name.trim());
         }
@@ -2756,12 +2716,14 @@ impl App {
                     .unwrap_or_default(),
                 _ => String::new(),
             },
-            super::render::RenameTarget::Pane(id) => match self.layer_roots().find_map(|r| Self::leaf_by_id(r, id)) {
-                Some(Tile::Leaf { name, widget, .. }) => {
-                    super::render::leaf_label(name.as_deref(), widget)
+            super::render::RenameTarget::Pane(id) => {
+                match self.layer_roots().find_map(|r| Self::leaf_by_id(r, id)) {
+                    Some(Tile::Leaf { name, widget, .. }) => {
+                        super::render::leaf_label(name.as_deref(), widget)
+                    }
+                    _ => String::new(),
                 }
-                _ => String::new(),
-            },
+            }
         }
     }
 
@@ -2790,27 +2752,25 @@ impl App {
         let slot = (!name.is_empty()).then(|| name.to_string());
         let done = match target {
             super::render::RenameTarget::Tab(id) => match &mut self.tree {
-                Tile::Split { children, .. } => {
-                    match children.iter_mut().find(|c| c.id() == id) {
-                        Some(child) => {
-                            set(child, slot);
-                            true
-                        }
-                        None => false,
+                Tile::Split { children, .. } => match children.iter_mut().find(|c| c.id() == id) {
+                    Some(child) => {
+                        set(child, slot);
+                        true
                     }
-                }
+                    None => false,
+                },
                 _ => false,
             },
             super::render::RenameTarget::Pane(id) => walk(&mut self.tree, id, slot),
         };
         {
             let (m, sv): (String, Severity) = if done {
-            self.dirty = true;
-            let now = self.current_name(target);
-            (format!("renamed: {now}"), Severity::Ok)
-        } else {
-            ("nothing to rename".into(), Severity::Warn)
-        };
+                self.dirty = true;
+                let now = self.current_name(target);
+                (format!("renamed: {now}"), Severity::Ok)
+            } else {
+                ("nothing to rename".into(), Severity::Warn)
+            };
             self.say(m, sv);
         }
     }
@@ -2915,9 +2875,9 @@ impl App {
                     .iter()
                     .position(|c| named(c).as_deref() == Some(arg))
                     .or_else(|| {
-                        children.iter().position(|c| {
-                            named(c).is_some_and(|nm| nm.eq_ignore_ascii_case(arg))
-                        })
+                        children
+                            .iter()
+                            .position(|c| named(c).is_some_and(|nm| nm.eq_ignore_ascii_case(arg)))
                     })
             }
         } else {
@@ -3303,9 +3263,6 @@ impl App {
         0
     }
 
-
-
-
     /// Merge `config`'s keys into the leaf's widget config and persist the tree.
     /// The live widget instance already reflects the change (it mutated itself);
     /// this writes it through so it survives a reload.
@@ -3317,9 +3274,6 @@ impl App {
             Tile::Leaf { .. } => None,
         }
     }
-
-
-
 
     /// Open the widget picker for a pending placement.
     ///
@@ -3435,11 +3389,15 @@ impl App {
             // A float is not laid out by a parent, so the tree's resize verbs
             // have nothing to act on. Same keys, same mode; the LAYER with
             // focus decides what they mean.
-            "grow-width" if self.float_focus.is_some() => { let _ = self.move_float(0, 0, n * 20, 0); }
+            "grow-width" if self.float_focus.is_some() => {
+                let _ = self.move_float(0, 0, n * 20, 0);
+            }
             "shrink-width" if self.float_focus.is_some() => {
                 let _ = self.move_float(0, 0, -(n * 20), 0);
             }
-            "grow-height" if self.float_focus.is_some() => { let _ = self.move_float(0, 0, 0, n * 20); }
+            "grow-height" if self.float_focus.is_some() => {
+                let _ = self.move_float(0, 0, 0, n * 20);
+            }
             "shrink-height" if self.float_focus.is_some() => {
                 let _ = self.move_float(0, 0, 0, -(n * 20));
             }
@@ -3451,10 +3409,18 @@ impl App {
             "focus-right" => drop(self.focused_layer_mut().focus_dir(Dir::Right)),
             "focus-up" => drop(self.focused_layer_mut().focus_dir(Dir::Up)),
             "focus-down" => drop(self.focused_layer_mut().focus_dir(Dir::Down)),
-            "move-left" if self.float_focus.is_some() => { let _ = self.move_float(-(n * 20), 0, 0, 0); }
-            "move-right" if self.float_focus.is_some() => { let _ = self.move_float(n * 20, 0, 0, 0); }
-            "move-up" if self.float_focus.is_some() => { let _ = self.move_float(0, -(n * 20), 0, 0); }
-            "move-down" if self.float_focus.is_some() => { let _ = self.move_float(0, n * 20, 0, 0); }
+            "move-left" if self.float_focus.is_some() => {
+                let _ = self.move_float(-(n * 20), 0, 0, 0);
+            }
+            "move-right" if self.float_focus.is_some() => {
+                let _ = self.move_float(n * 20, 0, 0, 0);
+            }
+            "move-up" if self.float_focus.is_some() => {
+                let _ = self.move_float(0, -(n * 20), 0, 0);
+            }
+            "move-down" if self.float_focus.is_some() => {
+                let _ = self.move_float(0, n * 20, 0, 0);
+            }
             "move-left" => {
                 let sel = self.selected;
                 let _ = self.focused_layer_mut().move_focused(sel, Dir::Left);
@@ -3490,14 +3456,20 @@ impl App {
             "resize-grow" => drop(self.tree.resize_focused(Dir::Right, step)),
             "resize-shrink" => drop(self.tree.resize_focused(Dir::Right, -step)),
             // i3's `layout toggle split`: swap the container's orientation.
-            "layout-toggle-split" | "layout-tabbed" | "layout-stacked" | "layout-rows"
+            "layout-toggle-split"
+            | "layout-tabbed"
+            | "layout-stacked"
+            | "layout-rows"
             | "layout-cols"
                 if self.focused_layer().parent_is_fixed(self.selected) =>
             {
                 // Refused, and it SAYS so. A fixed container that silently
                 // ignored the key would read as a broken key rather than as a
                 // container the operator chose to pin.
-                self.say("this container is fixed — `:dynamic` to unpin it", Severity::Warn);
+                self.say(
+                    "this container is fixed — `:dynamic` to unpin it",
+                    Severity::Warn,
+                );
             }
             "layout-toggle-split" => {
                 let sel = self.selected;
@@ -3523,11 +3495,15 @@ impl App {
             "float-focus" => self.cycle_float_focus(),
             "layout-tabbed" => {
                 let sel = self.selected;
-                let _ = self.focused_layer_mut().set_parent_layout(sel, SplitLayout::Tabbed);
+                let _ = self
+                    .focused_layer_mut()
+                    .set_parent_layout(sel, SplitLayout::Tabbed);
             }
             "layout-stacked" => {
                 let sel = self.selected;
-                let _ = self.focused_layer_mut().set_parent_layout(sel, SplitLayout::Stacked);
+                let _ = self
+                    .focused_layer_mut()
+                    .set_parent_layout(sel, SplitLayout::Stacked);
             }
             // Set the container's orientation OUTRIGHT, rather than toggling it
             // (`layout-toggle-split`) or adding a pane while doing it
@@ -3536,11 +3512,15 @@ impl App {
             // one key should not be both.
             "layout-rows" => {
                 let sel = self.selected;
-                let _ = self.focused_layer_mut().set_parent_layout(sel, SplitLayout::Rows);
+                let _ = self
+                    .focused_layer_mut()
+                    .set_parent_layout(sel, SplitLayout::Rows);
             }
             "layout-cols" => {
                 let sel = self.selected;
-                let _ = self.focused_layer_mut().set_parent_layout(sel, SplitLayout::Cols);
+                let _ = self
+                    .focused_layer_mut()
+                    .set_parent_layout(sel, SplitLayout::Cols);
             }
             "tab-next" => self.cycle_root_tab(1),
             "tab-prev" => self.cycle_root_tab(-1),
@@ -3567,19 +3547,14 @@ impl App {
                     // PANE. Both halves of "one behaviour, two ways to reach
                     // it" have to hand over the same `rest`.
                     Some(c) => self.run_action(c, &rest),
-                    None => {
-                        self.say(
-                            format!("binding '{other}' names no action or command"),
-                            Severity::Warn,
-                        )
-                    }
+                    None => self.say(
+                        format!("binding '{other}' names no action or command"),
+                        Severity::Warn,
+                    ),
                 }
             }
         }
     }
-
-
-
 
     /// Cycle the root Tabbed container's active tab (gt / gT).
     fn cycle_root_tab(&mut self, delta: i32) {
@@ -3646,15 +3621,12 @@ impl App {
             .container_at(self.selected)
             .map(Tile::id)
             .filter(|id| Some(*id) == self.selected);
-        let mut cx = super::render::Ctx::new(
-            self.theme,
-            &mut self.leaf_hits,
-        )
-        .renaming(self.focus.rename())
-        .scrolled(&self.pane_scroll)
-        .selecting(selected)
-        .measuring(&mut self.perf)
-        .tabbing(&mut self.tab_hits);
+        let mut cx = super::render::Ctx::new(self.theme, &mut self.leaf_hits)
+            .renaming(self.focus.rename())
+            .scrolled(&self.pane_scroll)
+            .selecting(selected)
+            .measuring(&mut self.perf)
+            .tabbing(&mut self.tab_hits);
         // The tiling layer first, then the floating one ON TOP of it. Drawing
         // order IS z-order, and `leaf_hits` is appended in the same order, so a
         // click resolved from the END finds the topmost float before the pane
@@ -3702,11 +3674,7 @@ impl App {
                 let x = rect.x + rect.width - GRIP_W;
                 f.render_widget(
                     Paragraph::new(Line::from(ratatui::text::Span::styled(
-                        super::text::pad(
-                            &self.theme.grip.to_string(),
-                            GRIP_W as usize,
-                            true,
-                        ),
+                        super::text::pad(&self.theme.grip.to_string(), GRIP_W as usize, true),
                         if self.float_focus == Some(i) {
                             self.theme.focus()
                         } else {
@@ -3843,8 +3811,8 @@ impl App {
                             c.rows = Some(area.height as usize);
                             super::chrome::render_completion(f, area, &self.theme, c);
                         }
-            }
-        }
+                    }
+                }
             }
             Layer::Picker => {
                 if self.picker.is_some() {
@@ -3867,7 +3835,6 @@ impl App {
             }
         }
     }
-
 
     /// The find palette: a **centred float**, over the layout it searches.
     ///
@@ -3932,11 +3899,7 @@ impl App {
             } else {
                 let room = text_w.saturating_sub(super::text::cols(hit.item.label()) + 3);
                 if room > 3 {
-                    format!(
-                        "{}   {}",
-                        hit.item.label(),
-                        super::text::truncate(d, room)
-                    )
+                    format!("{}   {}", hit.item.label(), super::text::truncate(d, room))
                 } else {
                     hit.item.label().to_string()
                 }
@@ -4052,7 +4015,10 @@ impl App {
             return;
         };
         let Some(cmd) = row.command.clone() else {
-            self.say(format!("{} is a key, not a command", row.keys), Severity::Info);
+            self.say(
+                format!("{} is a key, not a command", row.keys),
+                Severity::Info,
+            );
             return;
         };
         self.help = false;
@@ -4100,7 +4066,9 @@ impl App {
             .max(6);
         let mut lines: Vec<Line> = vec![Line::from(Span::styled(
             title.to_string(),
-            self.theme.focus().add_modifier(ratatui::style::Modifier::BOLD),
+            self.theme
+                .focus()
+                .add_modifier(ratatui::style::Modifier::BOLD),
         ))];
         if rows.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -4119,11 +4087,7 @@ impl App {
         let width = inner.width.saturating_sub(1) as usize;
         for (i, r) in rows.iter().enumerate() {
             let on = i == self.help_row.min(rows.len().saturating_sub(1));
-            let text = format!(
-                "{}  {}",
-                super::text::pad(&r.keys, key_w, false),
-                r.help
-            );
+            let text = format!("{}  {}", super::text::pad(&r.keys, key_w, false), r.help);
             lines.push(Line::from(super::ui::result_spans(
                 &self.theme,
                 if on { "▸" } else { " " },
@@ -4161,12 +4125,7 @@ impl App {
             inner,
             inner.y + inner.height,
         );
-        let inner = Rect::new(
-            inner.x + span,
-            inner.y,
-            inner.width - span,
-            inner.height,
-        );
+        let inner = Rect::new(inner.x + span, inner.y, inner.width - span, inner.height);
 
         let hits: usize = rows.len();
         f.render_widget(
@@ -4227,9 +4186,6 @@ impl App {
             ),
         );
     }
-
-
-
 
     /// The add-widget picker: a search box over the kinds that can be placed.
     ///
@@ -4662,7 +4618,6 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
     }
 }
 
-
 #[cfg(test)]
 mod tests {
 
@@ -4723,10 +4678,11 @@ mod tests {
         // tab, themes one, or pins one has something to act on.
         let tree = Tile::split(
             SplitLayout::Tabbed,
-            vec![
-                Tile::split(SplitLayout::Cols, vec![Tile::leaf("health").named("monitor")])
-                    .named("monitor"),
-            ],
+            vec![Tile::split(
+                SplitLayout::Cols,
+                vec![Tile::leaf("health").named("monitor")],
+            )
+            .named("monitor")],
         );
         let mut app = App::new(tree);
         // `health` is grid-backed and feeds itself from what the console
@@ -4994,8 +4950,6 @@ mod tests {
         );
     }
 
-
-
     /// The status bar shows how the SELECTED container divides, and it FOLLOWS
     /// the layout keys.
     ///
@@ -5158,7 +5112,10 @@ mod tests {
         // Moving focus while zoomed zooms the NEXT pane rather than dropping out.
         app.handle_key(alt(KeyCode::Char('l')));
         let f = frame(&mut app, 100, 24);
-        assert!(f.contains(beta), "focus moved and took the zoom with it:\n{f}");
+        assert!(
+            f.contains(beta),
+            "focus moved and took the zoom with it:\n{f}"
+        );
         assert!(!f.contains(alpha), "{f}");
 
         // And back.
@@ -5166,11 +5123,6 @@ mod tests {
         let f = frame(&mut app, 100, 24);
         assert!(f.contains(alpha) && f.contains(beta), "both again:\n{f}");
     }
-
-
-
-
-
 
     /// **A float always lands somewhere.** Whatever its home turns out to be.
     ///
@@ -5288,7 +5240,10 @@ mod tests {
             f.tile.leaf_ids(&mut v);
             v
         };
-        assert_eq!(floated, want, "the whole container went, not a pane out of it");
+        assert_eq!(
+            floated, want,
+            "the whole container went, not a pane out of it"
+        );
 
         // And back: every pane returns, together, still one container.
         app.run_action_for_test("float-toggle");
@@ -5423,12 +5378,18 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('B')));
 
         let inner = app.tree.at_path(&[0, 1]).expect("the container survives");
-        assert_eq!(inner.id(), inner_id, "the same container, not a rebuilt one");
+        assert_eq!(
+            inner.id(),
+            inner_id,
+            "the same container, not a rebuilt one"
+        );
         let mut kinds = Vec::new();
         inner.leaf_ids(&mut kinds);
         assert_eq!(kinds.len(), 2, "still holding its own two panes");
         assert!(
-            inner.container_config().is_some_and(|c| c.contains_key("theme")),
+            inner
+                .container_config()
+                .is_some_and(|c| c.contains_key("theme")),
             "and its theme override survived"
         );
         let Tile::Split { layout, .. } = inner else {
@@ -5488,7 +5449,11 @@ mod tests {
         app.run_action_for_test("focus-parent");
         app.run_action_for_test("focus-parent");
         let outer_id = app.tree.at_path(&[0]).expect("the workspace").id();
-        assert_eq!(app.selected, Some(outer_id), "the outer container is selected");
+        assert_eq!(
+            app.selected,
+            Some(outer_id),
+            "the outer container is selected"
+        );
 
         app.tree
             .add_widget(app.selected, super::super::tile::WidgetSpec::new("health"));
@@ -5498,7 +5463,11 @@ mod tests {
         let Tile::Split { children, .. } = outer else {
             panic!("a container")
         };
-        assert_eq!(children.len(), 3, "bots, the inner container, and the new one");
+        assert_eq!(
+            children.len(),
+            3,
+            "bots, the inner container, and the new one"
+        );
         let inner = app.tree.at_path(&[0, 1]).expect("the container");
         let mut kinds = Vec::new();
         inner.leaf_ids(&mut kinds);
@@ -5527,21 +5496,15 @@ mod tests {
         // The focused pane's parent is a NEW Cols container holding both.
         let path = app.tree.focus_path();
         let parent = app.tree.at_path(&path[..path.len() - 1]).expect("a parent");
-        let Tile::Split { layout, children, .. } = parent else {
+        let Tile::Split {
+            layout, children, ..
+        } = parent
+        else {
             panic!("a container")
         };
         assert_eq!(*layout, SplitLayout::Cols, "of the orientation asked for");
         assert_eq!(children.len(), 2, "the old pane and the new one");
     }
-
-
-
-
-
-
-
-
-
 
     /// The detached editor must never cover the status bar. The bar carries the
     /// danger banner — a forced safety signal — and the float used to be centred
@@ -5607,7 +5570,10 @@ mod tests {
             app.handle_key(alt(KeyCode::Char('f')));
             let _ = frame(&mut app, 80, 20);
             assert_eq!(app.leaf_hits.len(), panes, "{owner:?}: no split");
-            assert!(!app.fullscreen, "{owner:?}: `alt-f` was swallowed, not acted on");
+            assert!(
+                !app.fullscreen,
+                "{owner:?}: `alt-f` was swallowed, not acted on"
+            );
             assert!(!app.quit, "{owner:?}: nothing quit");
             checked += 1;
         }
@@ -5627,10 +5593,6 @@ mod tests {
         assert!(app.fullscreen, "with nobody typing, `alt-f` zooms");
     }
 
-
-
-
-
     // REMOVED WITH THE CONFIG EDITOR: `the_config_body_shows_the_row_the_
     // _cursor_is_on`, which opened the editor on a widget's FILTERS tab, walked
     // the cursor down with `j` and asserted the marked row was the one `d`
@@ -5643,8 +5605,6 @@ mod tests {
     // §5) inherits the hazard the moment its item list mixes manifest-derived
     // rows with pane-derived ones — the cursor and the delete must index the
     // same list. Re-test it there.
-
-
 
     #[test]
     fn renders_tab_strip_and_pane_body() {
@@ -5660,9 +5620,6 @@ mod tests {
             "the pane drew a body: {f}"
         );
     }
-
-
-
 
     #[test]
     fn resize_mode_enters_resizes_and_esc_exits() {
@@ -5752,7 +5709,6 @@ mod tests {
         assert!(matches!(&app.tree, Tile::Split { focused: 0, .. }));
     }
 
- 
     #[test]
     fn clicking_a_pane_focuses_it() {
         // A cols split of two leaves; click the second pane → focus moves to it.
@@ -5779,11 +5735,6 @@ mod tests {
             "focus moved to the clicked pane"
         );
     }
-
-
-
-
-
 
     // REMOVED WITH THE WIDGET LAYER: `a_widgets_interaction_mode_is_visible_in_
     // _the_status_bar`, which pressed `v` and asserted `VISUAL` appeared on the
@@ -5883,7 +5834,6 @@ mod tests {
         assert!(!after.contains("┌ help"), "{after}");
     }
 
-
     /// Commands and bindings share one namespace: a binding whose action names
     /// a command runs that command.
     #[test]
@@ -5918,7 +5868,11 @@ mod tests {
     fn an_unknown_command_points_at_the_listing() {
         let mut app = sample_app();
         app.run_command("frobnicate");
-        assert!(app.status().0.contains("unknown command"), "{}", app.status().0);
+        assert!(
+            app.status().0.contains("unknown command"),
+            "{}",
+            app.status().0
+        );
         assert!(app.status().0.contains(":commands"), "{}", app.status().0);
         // ...and the listing itself covers the whole registry.
         app.run_command("commands");
@@ -6004,7 +5958,8 @@ mod tests {
             "open panes are findable"
         );
         assert!(
-            all.iter().any(|h| matches!(h.item, FindItem::Widget { .. })),
+            all.iter()
+                .any(|h| matches!(h.item, FindItem::Widget { .. })),
             "placeable widgets are findable"
         );
 
@@ -6073,7 +6028,10 @@ mod tests {
             super::super::kind::catalog().len(),
             "the whole catalogue to start: {all}"
         );
-        assert!(all > 1, "a one-entry picker cannot narrow, so this proves nothing");
+        assert!(
+            all > 1,
+            "a one-entry picker cannot narrow, so this proves nothing"
+        );
 
         // A SCATTERED query, not a prefix — the same matcher the `:` line and
         // the finder use, so `hlt` reaches `health` wherever it is typed.
@@ -6213,18 +6171,15 @@ mod tests {
         assert!(app.picker.as_ref().expect("open").matches().is_empty());
         app.handle_key(key(KeyCode::Enter, false));
         assert!(app.picker.is_some(), "still open, with the query intact");
-        assert!(app.status().0.contains("nothing matched"), "{}", app.status().0);
+        assert!(
+            app.status().0.contains("nothing matched"),
+            "{}",
+            app.status().0
+        );
         // Esc still gets out.
         app.handle_key(key(KeyCode::Esc, false));
         assert!(app.picker.is_none());
     }
-
-
-
-
-
-
-
 
     /// An app with one floated pane, drawn once so its rect is known.
     fn float_app() -> App {
@@ -6238,7 +6193,6 @@ mod tests {
         assert_eq!(app.float_rects.len(), 1, "one float, drawn");
         app
     }
-
 
     /// A float is drawn OVER the tiling layer, and a click on it reaches the
     /// float rather than the pane it covers.
@@ -6280,14 +6234,20 @@ mod tests {
 
         // Grab the middle of the header, not the grip at its right end.
         let grab_x = before.x + before.width / 2;
-        assert!(app.press_float_header(grab_x, before.y), "the header took it");
+        assert!(
+            app.press_float_header(grab_x, before.y),
+            "the header took it"
+        );
         assert!(app.drag.is_some(), "a drag is live");
 
         // Move down-right by a few cells; the float follows by the same.
         app.drag_float(grab_x + 6, before.y + 3, body);
         let _ = frame(&mut app, 120, 30);
         let after = app.float_rects[0];
-        assert!(after.x > before.x && after.y > before.y, "{before:?} → {after:?}");
+        assert!(
+            after.x > before.x && after.y > before.y,
+            "{before:?} → {after:?}"
+        );
         assert_eq!(after.width, before.width, "moving does not resize");
         assert_eq!(after.height, before.height);
 
@@ -6305,7 +6265,10 @@ mod tests {
     fn dragging_only_starts_from_the_header() {
         let mut app = float_app();
         let r = app.float_rects[0];
-        assert!(!app.press_float_header(r.x + 2, r.y + 2), "the body is not a handle");
+        assert!(
+            !app.press_float_header(r.x + 2, r.y + 2),
+            "the body is not a handle"
+        );
         assert!(app.drag.is_none());
         // Nor is the row below it, nor one above.
         assert!(!app.press_float_header(r.x + 2, r.y + r.height - 1));
@@ -6332,8 +6295,14 @@ mod tests {
         app.drag_float(grip_x - 10, before.y + 4, body);
         let _ = frame(&mut app, 120, 30);
         let after = app.float_rects[0];
-        assert!(after.width < before.width, "narrower: {before:?} → {after:?}");
-        assert!(after.height < before.height, "shorter: {before:?} → {after:?}");
+        assert!(
+            after.width < before.width,
+            "narrower: {before:?} → {after:?}"
+        );
+        assert!(
+            after.height < before.height,
+            "shorter: {before:?} → {after:?}"
+        );
 
         // The BOTTOM-LEFT corner is anchored — that is what makes the gesture
         // read as dragging one corner rather than sliding the whole pane.
@@ -6359,7 +6328,10 @@ mod tests {
         app.end_drag();
         let _ = frame(&mut app, 120, 30);
         let small = app.float_rects[0];
-        assert!(small.width >= 2 && small.height >= 2, "{small:?} is still visible");
+        assert!(
+            small.width >= 2 && small.height >= 2,
+            "{small:?} is still visible"
+        );
 
         // Drag it as far off-screen as the gesture allows.
         app.press_float_header(small.x + 1, small.y);
@@ -6389,13 +6361,17 @@ mod tests {
 
         assert_eq!(app.floats.len(), 1, "there is a float to save");
         app.run_command("write");
-        assert_eq!(app.status().0, "layout saved", "it saved: {}", app.status().0);
+        assert_eq!(
+            app.status().0,
+            "layout saved",
+            "it saved: {}",
+            app.status().0
+        );
         let back = persist::load(&app.layout_path);
         assert_eq!(back.floats.len(), 1, "the float was written");
         assert_eq!(back.floats[0].place, place, "and where it sat");
         let _ = std::fs::remove_file(&app.layout_path);
     }
-
 
     /// `:keys` answers the one question a keymap cannot answer for itself —
     /// whether a chord arrived at all.
@@ -6490,12 +6466,6 @@ mod tests {
         assert_eq!(panes(&app), 1);
     }
 
-
-
-
-
-
-
     /// `Ctrl-R` opens the finder — the reverse-search reflex, on its own key
     /// rather than under the window leader, because reaching a pane is the
     /// most-used motion there is.
@@ -6514,9 +6484,14 @@ mod tests {
             .iter()
             .position(|l| l.contains("find ·"))
             .expect("the finder is drawn");
-        assert!(top > 1, "it floats over the layout, not off the bottom: {top}");
         assert!(
-            rows[..top].iter().any(|l| l.contains(&placeholder("health"))),
+            top > 1,
+            "it floats over the layout, not off the bottom: {top}"
+        );
+        assert!(
+            rows[..top]
+                .iter()
+                .any(|l| l.contains(&placeholder("health"))),
             "the layout is still drawn above it: {shown}"
         );
     }
@@ -6553,7 +6528,11 @@ mod tests {
             ranked[0].item.label(),
             "order flow",
             "the prefix match leads: {:?}",
-            ranked.iter().take(3).map(|h| h.item.label()).collect::<Vec<_>>()
+            ranked
+                .iter()
+                .take(3)
+                .map(|h| h.item.label())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -6567,7 +6546,10 @@ mod tests {
         let mut app = sample_app();
         // Give the focused pane a description, the way the DETAIL tab does.
         let id = app.tree.focused_leaf().map(Tile::id).expect("a pane");
-        app.set_leaf_config(id, &serde_json::json!({"description": "the desk open orders"}));
+        app.set_leaf_config(
+            id,
+            &serde_json::json!({"description": "the desk open orders"}),
+        );
 
         app.open_find("desk");
         let hits = app.find_matches();
@@ -6577,7 +6559,10 @@ mod tests {
         assert!(
             found.is_some(),
             "found by its description: {:?}",
-            hits.iter().take(5).map(|h| h.item.label()).collect::<Vec<_>>()
+            hits.iter()
+                .take(5)
+                .map(|h| h.item.label())
+                .collect::<Vec<_>>()
         );
         // No label characters are claimed as matched — the query never touched
         // them, and lighting them would be a lie about where the hit came from.
@@ -6634,7 +6619,12 @@ mod tests {
         for c in "order flow".chars() {
             app.handle_key(key(KeyCode::Char(c), false));
         }
-        let q = |app: &App| app.find.as_ref().map(|f| f.query.clone()).unwrap_or_default();
+        let q = |app: &App| {
+            app.find
+                .as_ref()
+                .map(|f| f.query.clone())
+                .unwrap_or_default()
+        };
         assert_eq!(q(&app), "order flow");
 
         app.handle_key(key(KeyCode::Char('w'), true));
@@ -6706,17 +6696,12 @@ mod tests {
     // declared fields rather than typed — and answers the second with the
     // node's error `path` marking the offending form field. Re-test both there.
 
-
-
-
-
- 
     /// The notices widget must never evaluate alert rules: its rows ARE the
     /// alerts, so a rule firing appends a row with a fresh key, which the next
     /// poll reads as a new crossing — an unbounded loop with a blocking POST
     /// behind each turn. It says so once instead, and keeps draining its own
     /// config notices.
- 
+
     #[test]
     fn ctrl_c_quits_from_every_state() {
         // Normal mode.
@@ -6741,7 +6726,6 @@ mod tests {
         app.handle_key(key(KeyCode::Char('c'), false));
         assert!(!app.quit, "a bare 'c' is not a quit");
     }
-
 
     #[test]
     fn tab_command_selects_a_named_split() {
@@ -6820,7 +6804,9 @@ mod tests {
         assert_eq!(*layout, SplitLayout::Tabbed);
         assert_eq!(children.len(), 3, "three workspaces");
         assert!(
-            children.iter().all(|c| matches!(c, Tile::Split { name: None, .. })),
+            children
+                .iter()
+                .all(|c| matches!(c, Tile::Split { name: None, .. })),
             "each a container, none of them named — a workspace's title is its number"
         );
         // It renders widgets, not the splash.
@@ -6874,16 +6860,6 @@ mod tests {
         assert_eq!(sanitize_profile("///"), "default");
     }
 
-
-
-
-
-
-
-
- 
- 
-
     #[test]
     fn picker_esc_cancels() {
         let mut app = sample_app();
@@ -6925,7 +6901,10 @@ mod tests {
         // The nine workspace keys read as ONE entry with a range, not nine
         // rows that push everything else off the bottom.
         assert!(f.contains("A-1…A-9"), "the family is folded: {f}");
-        assert!(!f.contains("workspace 5"), "not spelled out one per row: {f}");
+        assert!(
+            !f.contains("workspace 5"),
+            "not spelled out one per row: {f}"
+        );
 
         // Esc closes it, and the console is back to normal.
         app.handle_key(key(KeyCode::Esc, false));
@@ -7084,7 +7063,13 @@ mod tests {
             app.status().0
         );
         assert!(
-            matches!(&app.tree, Tile::Split { layout: SplitLayout::Tabbed, .. }),
+            matches!(
+                &app.tree,
+                Tile::Split {
+                    layout: SplitLayout::Tabbed,
+                    ..
+                }
+            ),
             "and the strip did not"
         );
 
@@ -7121,7 +7106,10 @@ mod tests {
         let f = frame(&mut app, 90, 14);
         assert!(f.contains(" 1 "), "the number is the title: {f}");
         assert!(!f.contains("TAB 1"), "and not a made-up name: {f}");
-        assert!(!f.contains("BOTS "), "nor the name of what happens to be in it: {f}");
+        assert!(
+            !f.contains("BOTS "),
+            "nor the name of what happens to be in it: {f}"
+        );
 
         // A NAMED one keeps its number in front — an operator who named a
         // workspace still has to be able to reach it by digit.
@@ -7157,7 +7145,10 @@ mod tests {
             .cloned()
             .expect("still there");
         assert_eq!(over["accent"], "#ff00ff", "first key kept");
-        assert_eq!(over["drawer_pct"], 40, "and typed as a number, not a string");
+        assert_eq!(
+            over["drawer_pct"], 40,
+            "and typed as a number, not a string"
+        );
 
         // A misspelt token is refused NOW, with the override left as it was.
         app.run_command("theme acccent #00ff00");
@@ -7182,7 +7173,10 @@ mod tests {
             app.status().0
         );
         assert_eq!(
-            app.tree.acting_config(None).and_then(|c| c.get("theme")).unwrap()["accent"],
+            app.tree
+                .acting_config(None)
+                .and_then(|c| c.get("theme"))
+                .unwrap()["accent"],
             "#ff00ff",
             "and the good value survived"
         );
@@ -7225,7 +7219,10 @@ mod tests {
     fn focus_parent_retargets_the_container_commands() {
         // ws[ Cols[ a, Rows[ b, c ] ] ] — focus lands on `b`, whose parent is
         // the Rows; the Cols above it is what `focus parent` reaches.
-        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("health"), Tile::leaf("perf")]);
+        let inner = Tile::split(
+            SplitLayout::Rows,
+            vec![Tile::leaf("health"), Tile::leaf("perf")],
+        );
         let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health"), inner]);
         let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![outer]));
         app.slide_ms = 0;
@@ -7240,7 +7237,10 @@ mod tests {
         );
 
         app.handle_key(alt(KeyCode::Char('a')));
-        let cols = app.tree.parent_container_id(app.selected).expect("a container");
+        let cols = app
+            .tree
+            .parent_container_id(app.selected)
+            .expect("a container");
         assert_ne!(cols, rows, "the selection moved up");
         assert_eq!(
             app.tree.parent_layout(app.selected),
@@ -7259,7 +7259,9 @@ mod tests {
             app.status().0
         );
         assert!(
-            app.tree.acting_config(None).is_none_or(|c| !c.contains_key("theme")),
+            app.tree
+                .acting_config(None)
+                .is_none_or(|c| !c.contains_key("theme")),
             "and the pane's own parent did not"
         );
 
@@ -7306,7 +7308,10 @@ mod tests {
             "one edit cursor, not two: {f}"
         );
         // And the nested container's own title is untouched.
-        assert!(f.contains("INNER"), "the nested tab still reads normally: {f}");
+        assert!(
+            f.contains("INNER"),
+            "the nested tab still reads normally: {f}"
+        );
     }
 
     /// An EXPIRED selection is not drawn.
@@ -7318,7 +7323,10 @@ mod tests {
     /// would write.
     #[test]
     fn a_stale_selection_is_not_drawn_around_the_fallback_container() {
-        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("health"), Tile::leaf("perf")]);
+        let inner = Tile::split(
+            SplitLayout::Rows,
+            vec![Tile::leaf("health"), Tile::leaf("perf")],
+        );
         let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health"), inner]);
         let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![outer]));
         app.slide_ms = 0;
@@ -7326,9 +7334,12 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('l'))); // into the Rows
         app.handle_key(alt(KeyCode::Char('a'))); // select the Cols
         app.handle_key(alt(KeyCode::Char('A'))); // down to the Rows
-        // The frame is drawn while the selection is live.
+                                                 // The frame is drawn while the selection is live.
         let live = frame(&mut app, 100, 20);
-        assert!(live.contains('╔') || live.contains('║'), "a double frame: {live}");
+        assert!(
+            live.contains('╔') || live.contains('║'),
+            "a double frame: {live}"
+        );
 
         // Leave the Rows entirely — `account` is outside it, so the stored id is
         // no longer an ancestor of the focused pane.
@@ -7344,7 +7355,10 @@ mod tests {
     /// The selection EXPIRES when focus leaves it — no reset call to forget.
     #[test]
     fn moving_focus_out_of_a_selection_drops_it() {
-        let inner = Tile::split(SplitLayout::Rows, vec![Tile::leaf("health"), Tile::leaf("perf")]);
+        let inner = Tile::split(
+            SplitLayout::Rows,
+            vec![Tile::leaf("health"), Tile::leaf("perf")],
+        );
         let outer = Tile::split(SplitLayout::Cols, vec![Tile::leaf("health"), inner]);
         let mut app = App::new(Tile::split(SplitLayout::Tabbed, vec![outer]));
         app.slide_ms = 0;
@@ -7352,7 +7366,10 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('l'))); // into the Rows
         app.handle_key(alt(KeyCode::Char('a'))); // select the Cols
         app.handle_key(alt(KeyCode::Char('A'))); // down to the Rows
-        let rows = app.tree.parent_container_id(app.selected).expect("a container");
+        let rows = app
+            .tree
+            .parent_container_id(app.selected)
+            .expect("a container");
 
         // Leave the Rows entirely. The id is no longer on the focus path, so
         // the answer falls back to the pane's own parent — the selection is
@@ -7476,7 +7493,11 @@ mod tests {
         let _ = frame(&mut app, 100, 20);
         app.handle_key(alt(KeyCode::Char(' ')));
         assert_eq!(app.floats.len(), 1, "{}", app.status().0);
-        let floated = app.floats[0].tile.focused_leaf().map(Tile::id).expect("a pane");
+        let floated = app.floats[0]
+            .tile
+            .focused_leaf()
+            .map(Tile::id)
+            .expect("a pane");
         let place = app.floats[0].place;
         let mut tiled_before = Vec::new();
         app.tree.leaf_ids(&mut tiled_before);
@@ -7484,7 +7505,12 @@ mod tests {
         // 7 does not exist and 4 is next.
         app.run_command("move 7");
         assert!(app.status().0.contains("4 is next"), "{}", app.status().0);
-        assert_eq!(app.floats.len(), 1, "the float survived: {}", app.status().0);
+        assert_eq!(
+            app.floats.len(),
+            1,
+            "the float survived: {}",
+            app.status().0
+        );
         assert_eq!(
             app.floats[0].tile.focused_leaf().map(Tile::id),
             Some(floated),
@@ -7617,16 +7643,24 @@ mod tests {
             .expect("drawn");
         app.handle_mouse(hit.0, hit.2);
         let inner_focus = |a: &App| match &a.tree {
-            Tile::Split { children, focused, .. } => {
+            Tile::Split {
+                children, focused, ..
+            } => {
                 assert_eq!(*focused, 0, "the workspace strip did not move");
                 match &children[0] {
-                    Tile::Split { children, focused, .. } => children[*focused].id(),
+                    Tile::Split {
+                        children, focused, ..
+                    } => children[*focused].id(),
                     other => panic!("a nested split: {other:?}"),
                 }
             }
             _ => panic!("a split"),
         };
-        assert_eq!(inner_focus(&app), inner_ids[1], "the nested tab was selected");
+        assert_eq!(
+            inner_focus(&app),
+            inner_ids[1],
+            "the nested tab was selected"
+        );
 
         // The wheel over that strip cycles IT, from where the selection is.
         app.handle_scroll(hit.0, hit.2, false);
@@ -7689,10 +7723,6 @@ mod tests {
         );
     }
 
-
-
-
-
     /// A FLOAT is not the workspace strip, so it gets the ordinary invariants:
     /// no single-child wrappers, and its panes can actually be reordered.
     ///
@@ -7716,7 +7746,11 @@ mod tests {
         fn no_wrappers(t: &Tile, what: &str) {
             fn below(t: &Tile, what: &str) {
                 if let Tile::Split { children, .. } = t {
-                    assert_ne!(children.len(), 1, "single-child wrapper after {what}: {t:?}");
+                    assert_ne!(
+                        children.len(),
+                        1,
+                        "single-child wrapper after {what}: {t:?}"
+                    );
                     for c in children {
                         below(c, what);
                     }
@@ -7802,8 +7836,6 @@ mod tests {
             no_wrappers(&f.tile, "load");
         }
     }
-
-
 
     /// Every owner still in its own field is NAMED on `App::focus`, so the
     /// migration's remaining work is written where the next person will look.
@@ -7922,8 +7954,6 @@ mod tests {
         assert_eq!(checked, expected, "an owner with a marker went unexercised");
     }
 
-
-
     /// Put the console into the state that gives `owner` the keyboard.
     fn set_up_owner(app: &mut App, owner: Owner) {
         match owner {
@@ -7998,9 +8028,15 @@ mod tests {
         app.slide_ms = 0;
         // The shape of startup: several notes, no draw between any of them.
         app.note("sources.toml: bad `every` on `prices`", Severity::Warn);
-        app.note("keybindings.toml: 'ctl-w q' is not a key sequence", Severity::Warn);
+        app.note(
+            "keybindings.toml: 'ctl-w q' is not a key sequence",
+            Severity::Warn,
+        );
         app.note("theme.toml: unreadable — defaults in use", Severity::Error);
-        app.note("wrote 3 default config file(s) to /etc/quant/console", Severity::Info);
+        app.note(
+            "wrote 3 default config file(s) to /etc/quant/console",
+            Severity::Info,
+        );
         app.note("layout read-only — another console owns it", Severity::Warn);
 
         assert!(
@@ -8038,12 +8074,10 @@ mod tests {
         // Through the heartbeat, which is how the board is actually filled.
         let board = |app: &mut App| -> Option<String> {
             app.heartbeat();
-            app.health
-                .get("status:overwritten")
-                .map(|(h, _)| match h {
-                    Health::Ok => String::new(),
-                    Health::Degraded(m) | Health::Down(m) => m.clone(),
-                })
+            app.health.get("status:overwritten").map(|(h, _)| match h {
+                Health::Ok => String::new(),
+                Health::Degraded(m) | Health::Down(m) => m.clone(),
+            })
         };
 
         // BACKGROUND progress yields to a louder message nobody has read yet.
@@ -8091,7 +8125,10 @@ mod tests {
         app.say("cannot write the layout", Severity::Error);
         let _ = frame(&mut app, 100, 20);
         app.say("saved", Severity::Ok);
-        assert!(board(&mut app).is_none(), "nothing was lost, so nothing is kept");
+        assert!(
+            board(&mut app).is_none(),
+            "nothing was lost, so nothing is kept"
+        );
 
         // An overwritten `Ok` is not a loss worth keeping, and the list is
         // bounded and deduplicated — a loop reporting the same failure every
@@ -8107,10 +8144,6 @@ mod tests {
         assert_eq!(said.matches("disk full").count(), 1, "deduplicated: {said}");
         assert!(app.buried.len() <= 20, "bounded: {}", app.buried.len());
     }
-
-
-
-
 
     /// `A-s`/`A-v` set the container's LAYOUT and add nothing; `A-d` adds.
     ///
@@ -8158,7 +8191,12 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('d')));
         assert!(app.picker.is_some(), "the picker opens");
         app.handle_key(key(KeyCode::Enter, false));
-        assert_eq!(count(&app), before + 1, "a pane was added: {}", app.status().0);
+        assert_eq!(
+            count(&app),
+            before + 1,
+            "a pane was added: {}",
+            app.status().0
+        );
     }
 
     /// A FIXED container refuses every layout key, and says so.
@@ -8242,9 +8280,11 @@ mod tests {
             .find(|(who, _)| who == "config:sources")
             .expect("on the board: {board:?}");
         assert!(entry.1.contains("books"), "{entry:?}");
-        assert!(entry.1.contains("ticks"), "both, not just the last: {entry:?}");
+        assert!(
+            entry.1.contains("ticks"),
+            "both, not just the last: {entry:?}"
+        );
     }
-
 
     /// Window verbs act on the layer that has FOCUS.
     ///
@@ -8268,8 +8308,15 @@ mod tests {
         assert_eq!(tiled.len(), before.len() - 1, "the pane left the tree");
 
         app.handle_key(alt(KeyCode::Char('q')));
-        assert!(app.floats.is_empty(), "the float closed: {}", app.status().0);
-        assert_eq!(app.float_focus, None, "and focus fell back to the tiling layer");
+        assert!(
+            app.floats.is_empty(),
+            "the float closed: {}",
+            app.status().0
+        );
+        assert_eq!(
+            app.float_focus, None,
+            "and focus fell back to the tiling layer"
+        );
         let mut after = Vec::new();
         app.tree.leaf_ids(&mut after);
         assert_eq!(
@@ -8349,7 +8396,11 @@ mod tests {
         app.slide_ms = 0;
         let _ = frame(&mut app, 120, 30);
         app.handle_key(alt(KeyCode::Char(' ')));
-        let floated = app.floats[0].tile.focused_leaf().map(Tile::id).expect("a pane");
+        let floated = app.floats[0]
+            .tile
+            .focused_leaf()
+            .map(Tile::id)
+            .expect("a pane");
         app.handle_key(alt(KeyCode::Char('F'))); // hand focus back to the tree
         assert_eq!(app.float_focus, None);
         let _ = frame(&mut app, 120, 30);
@@ -8462,7 +8513,11 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('2')));
         let two = frame(&mut app, 100, 20);
         assert!(two.contains("2 "), "workspace 2 exists now: {two}");
-        assert!(app.status().0.contains("new"), "and says so: {}", app.status().0);
+        assert!(
+            app.status().0.contains("new"),
+            "and says so: {}",
+            app.status().0
+        );
 
         let count = |app: &App| match &app.tree {
             Tile::Split { children, .. } => children.len(),
@@ -8534,9 +8589,6 @@ mod tests {
         assert!(app.quit);
     }
 
- 
-
-
     #[test]
     fn command_tab_focuses_by_index_and_name() {
         // Named WORKSPACES — `:tab <name>` reaches a workspace, and a workspace
@@ -8557,14 +8609,6 @@ mod tests {
         assert!(app.status().0.contains("no tab"));
     }
 
-
-
-
-
-
- 
- 
-
     // REMOVED WITH THE WIDGET LAYER: `only_the_focused_panes_cursor_is_drawn_
     // _live`. It rendered two panes side by side and counted, per column half,
     // the cells drawn in `cursor_on(true)` versus `cursor_on(false)`, proving
@@ -8582,15 +8626,12 @@ mod tests {
     // so re-test it through the call site — a real app, real rows, rendered —
     // rather than as a unit test of the theme.
 
-
-
-
-
-
     #[test]
     fn every_typing_surface_shows_a_caret_and_names_itself() {
         for owner in Owner::ALL {
-            let Some(label) = owner.typing() else { continue };
+            let Some(label) = owner.typing() else {
+                continue;
+            };
             let mut app = sample_app();
             let _ = frame(&mut app, 110, 26);
             open_owner(&mut app, owner);
@@ -8610,10 +8651,12 @@ mod tests {
             let caret = (0..buf.area.height)
                 .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
                 .any(|(x, y)| {
-                    buf[(x, y)].style().bg == Some(app.theme.accent)
-                        && buf[(x, y)].symbol() == " "
+                    buf[(x, y)].style().bg == Some(app.theme.accent) && buf[(x, y)].symbol() == " "
                 });
-            assert!(caret, "{owner:?} ({label}): nothing on screen says where the next character lands");
+            assert!(
+                caret,
+                "{owner:?} ({label}): nothing on screen says where the next character lands"
+            );
 
             // And the status bar NAMES it, so the indicator survives even when
             // the caret is off the visible part of a long line. Searched over
@@ -8647,8 +8690,6 @@ mod tests {
         }
     }
 
-
-
     /// **Every overlay, at every size from 1x1 up.** A TUI gets resized to a
     /// sliver in real life — a tmux pane dragged, a terminal restored to a
     /// corner — and a draw path that assumes it has room panics inside
@@ -8664,8 +8705,17 @@ mod tests {
         // sizes are the axes that remain.
         for owner in Owner::ALL {
             for (w, h) in [
-                (1, 1), (1, 40), (40, 1), (2, 2), (3, 5), (5, 3),
-                (9, 9), (12, 4), (20, 8), (31, 7), (80, 24),
+                (1, 1),
+                (1, 40),
+                (40, 1),
+                (2, 2),
+                (3, 5),
+                (5, 3),
+                (9, 9),
+                (12, 4),
+                (20, 8),
+                (31, 7),
+                (80, 24),
             ] {
                 let mut app = sample_app();
                 let _ = frame(&mut app, 80, 24);
@@ -8685,7 +8735,10 @@ mod tests {
             let mut app = sample_app();
             let _ = frame(&mut app, 80, 24);
             app.drawer = true;
-            app.say("a message long enough to need truncating somewhere".to_string(), Severity::Error);
+            app.say(
+                "a message long enough to need truncating somewhere".to_string(),
+                Severity::Error,
+            );
             let _ = frame(&mut app, w, h);
 
             let mut app = sample_app();
@@ -8787,11 +8840,4 @@ mod tests {
             );
         }
     }
-
-
-
-
-
-
-
 }

@@ -22,17 +22,17 @@ pub(crate) fn oops(e: impl std::fmt::Display) -> Error {
     Error::Other(anyhow::anyhow!("console: {e}"))
 }
 
-pub mod activity;
 pub mod action;
+pub mod activity;
 pub mod chrome;
 pub mod command;
 pub mod complete;
 pub mod config;
 pub mod grid;
 pub mod kind;
-pub mod persist;
 pub mod middleware;
 pub mod perf;
+pub mod persist;
 pub mod render;
 pub mod row;
 pub mod settings;

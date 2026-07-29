@@ -160,9 +160,7 @@ impl Table {
             while row.cells.len() < n {
                 row.cells.push(GridCell::text(""));
             }
-            if keys.contains(row.key.as_str())
-                || taken.iter().any(|t: &GridRow| t.key == row.key)
-            {
+            if keys.contains(row.key.as_str()) || taken.iter().any(|t: &GridRow| t.key == row.key) {
                 row.key = format!("{}#{}", row.key, seq + i as u64);
             }
             taken.push(row);
@@ -318,7 +316,10 @@ mod tests {
         // The shared parser, on both wire shapes and the things that are not
         // numbers.
         assert_eq!(number_of(Some(&serde_json::json!(70000.0))), Some(70000.0));
-        assert_eq!(number_of(Some(&serde_json::json!("70000.00"))), Some(70000.0));
+        assert_eq!(
+            number_of(Some(&serde_json::json!("70000.00"))),
+            Some(70000.0)
+        );
         assert_eq!(number_of(Some(&serde_json::json!(" +2.10 "))), Some(2.10));
         assert_eq!(number_of(Some(&serde_json::json!("n/a"))), None);
         assert_eq!(number_of(Some(&serde_json::json!(null))), None);
@@ -327,7 +328,11 @@ mod tests {
         // An IDENTIFIER that happens to be digits is NOT widened into a number.
         // `grid`'s own test says `007` must not equal `7`; it passed while the
         // production path broke the rule, because it built its cell by hand.
-        assert_eq!(number_of(Some(&serde_json::json!("007"))), None, "padded id");
+        assert_eq!(
+            number_of(Some(&serde_json::json!("007"))),
+            None,
+            "padded id"
+        );
         assert_eq!(number_of(Some(&serde_json::json!("0042"))), None);
         assert_eq!(number_of(Some(&serde_json::json!("00.5"))), None);
         // But a plain zero and a fraction below one still are figures.
@@ -345,7 +350,11 @@ mod tests {
                 "{not_a_figure:?} is not a figure"
             );
         }
-        assert_eq!(number_of(Some(&serde_json::json!(f64::NAN))), None, "nor a NaN number");
+        assert_eq!(
+            number_of(Some(&serde_json::json!(f64::NAN))),
+            None,
+            "nor a NaN number"
+        );
 
         // And an id column from a REAL payload keeps `eq` exact.
         let t = Table::from_json(&serde_json::json!([
@@ -367,9 +376,14 @@ mod tests {
             Some(70000.0),
             "a string-encoded figure carries its quantity"
         );
-        assert_eq!(row.cells[col("qty")].num, Some(3.0), "so does a plain number");
         assert_eq!(
-            row.cells[col("symbol")].num, None,
+            row.cells[col("qty")].num,
+            Some(3.0),
+            "so does a plain number"
+        );
+        assert_eq!(
+            row.cells[col("symbol")].num,
+            None,
             "and a symbol is not a number"
         );
         // The rendering is untouched — this is about the value, not the text.
