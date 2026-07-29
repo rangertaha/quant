@@ -465,6 +465,19 @@ pub struct App {
     layout_path: PathBuf,
     tab_hits: Vec<(u16, u16, u16, u64)>,
     leaf_hits: Vec<super::render::LeafHit>,
+    /// Where each config editor's controls landed this frame, by pane id.
+    ///
+    /// Kept beside `tab_hits`/`leaf_hits` and cleared with them, for the reason
+    /// [`super::super::widget::config::Hits`] gives: the positions are a
+    /// property of the frame just drawn, so a copy that outlives the frame is
+    /// wrong the moment the terminal is resized.
+    ///
+    /// `config::render` has always RETURNED this and the call site read only
+    /// `body_top`, which left every control in the editor mouse-dead: a tab, a
+    /// SAVE, the source caret and a row of an open dropdown all drew a target
+    /// and answered nothing. Appended in draw order, so it is searched from the
+    /// end like the other two.
+    config_hits: Vec<(u64, super::super::widget::config::Hits)>,
     last_click: Option<(u64, u16, Instant)>,
 }
 
@@ -881,6 +894,7 @@ impl App {
             },
             tab_hits: Vec::new(),
             leaf_hits: Vec::new(),
+            config_hits: Vec::new(),
             last_click: None,
         }
     }
@@ -1530,11 +1544,8 @@ impl App {
                     K::Down if n > 0 => c.picker.sel = (c.picker.sel + 1) % n,
                     K::Up if n > 0 => c.picker.sel = (c.picker.sel + n - 1) % n,
                     K::Enter => {
-                        let picked = c.picker.options.get(c.picker.sel).cloned();
-                        c.picker.open = false;
-                        if let Some(v) = picked {
-                            self.set_config_key("node", serde_json::Value::String(v));
-                        }
+                        let sel = c.picker.sel;
+                        self.config_pick_option(sel);
                     }
                     _ => {}
                 }
@@ -2443,44 +2454,156 @@ impl App {
             // that it answers keys it does not answer, and would have let this
             // table publish any capital letter at all.
             K::Char(ch) if ch.is_ascii_uppercase() && Tab::from_key(ch).is_some() => {
-                c.tab = Tab::from_key(ch).expect("just matched");
-                // A different tab is a different list, so a row
-                // index into the old one means nothing.
-                c.scroll = 0;
-                c.row = 0;
-                c.follow = true;
+                self.config_set_tab(Tab::from_key(ch).expect("just matched"));
+                true
+            }
+            // The refresh interval, as a spinner — which is how a terminal
+            // spells a number field with no room for a text cursor. The
+            // interval field's own doc has always said `+`/`-` step it and
+            // nothing did: it was drawn as a live control, answered no key,
+            // and the click that was supposed to be its other half was never
+            // routed either.
+            K::Char('+') => {
+                self.config_step_interval(1);
+                true
+            }
+            K::Char('-') => {
+                self.config_step_interval(-1);
                 true
             }
             // Enter on the SOURCE tab drops the node list down.
             K::Enter if c.tab == Tab::Source => {
-                c.picker.options = Vec::new();
-                c.picker.details = Vec::new();
-                for (name, entry) in super::super::super::node::registry::all() {
-                    if let Ok(e) = entry {
-                        c.picker.details.push(format!(
-                            "{} · {}",
-                            e.kind,
-                            if e.enabled { "enabled" } else { "disabled" }
-                        ));
-                        c.picker.options.push(name);
-                    }
-                }
-                if c.picker.options.is_empty() {
-                    self.say(
-                        "no nodes registered — `quantui service add <script>`",
-                        Severity::Warn,
-                    );
-                } else {
-                    c.picker.open = true;
-                    c.picker.sel = 0;
-                    c.picker.top = 0;
-                }
+                self.config_open_source_picker();
                 true
             }
             _ => false,
         };
         self.dirty = true;
         consumed
+    }
+
+    /// Show `tab` in the focused config editor.
+    ///
+    /// **The verb behind both the uppercase mnemonic and a click on the rail.**
+    /// One body, so the two cannot drift — which is the failure this crate keeps
+    /// producing, and the reason the mnemonic once matched a label's first
+    /// letter while the rail underlined something else.
+    fn config_set_tab(&mut self, tab: super::super::widget::config::Tab) {
+        let Some(c) = self.focused_config_mut() else {
+            return;
+        };
+        c.tab = tab;
+        // A different tab is a different list, so a row index into the old one
+        // means nothing.
+        c.scroll = 0;
+        c.row = 0;
+        c.follow = true;
+        self.dirty = true;
+    }
+
+    /// Drop the SOURCE tab's node list down.
+    ///
+    /// The verb behind `Enter` on SOURCE and behind a click on the caret. A
+    /// caret that says "this opens" and does not open when clicked is a control
+    /// that lies — which is verbatim what `Hits::dropdown` exists to prevent,
+    /// and what it could not prevent while nothing read it.
+    fn config_open_source_picker(&mut self) {
+        let mut options = Vec::new();
+        let mut details = Vec::new();
+        for (name, entry) in super::super::super::node::registry::all() {
+            if let Ok(e) = entry {
+                details.push(format!(
+                    "{} · {}",
+                    e.kind,
+                    if e.enabled { "enabled" } else { "disabled" }
+                ));
+                options.push(name);
+            }
+        }
+        let empty = options.is_empty();
+        if let Some(c) = self.focused_config_mut() {
+            c.picker.options = options;
+            c.picker.details = details;
+            if !empty {
+                c.picker.open = true;
+                c.picker.sel = 0;
+                c.picker.top = 0;
+            }
+        }
+        if empty {
+            self.say(
+                "no nodes registered — `quantui service add <script>`",
+                Severity::Warn,
+            );
+        }
+        self.dirty = true;
+    }
+
+    /// Commit choice `i` from the open source dropdown and shut the list.
+    ///
+    /// The verb behind `Enter` in the list and behind a click on one of its
+    /// rows. Clicking a choice is how a dropdown is used; without a caller for
+    /// `Hits::options` the list opened, drew, and could only be answered with
+    /// the keyboard.
+    ///
+    /// An index past the end shuts the list and writes nothing, rather than
+    /// panicking on a stale hit map — the options can change between the frame
+    /// a click was aimed at and the frame it arrives in.
+    fn config_pick_option(&mut self, i: usize) {
+        let Some(c) = self.focused_config_mut() else {
+            return;
+        };
+        let picked = c.picker.options.get(i).cloned();
+        c.picker.open = false;
+        if let Some(v) = picked {
+            self.set_config_key("node", serde_json::Value::String(v));
+        }
+        self.dirty = true;
+    }
+
+    /// Step the target's refresh interval one rung, up or down.
+    ///
+    /// The verb behind `+`/`-` and behind a click on the interval field. The
+    /// field is drawn as a live control and documents both halves; neither
+    /// existed, so it was a number nothing could change.
+    ///
+    /// Through [`super::super::widget::config::step_interval`], which clamps at
+    /// the ends rather than wrapping — a spinner that ran from `1h` back to `1s`
+    /// would turn one press too many into the fastest possible poll.
+    fn config_step_interval(&mut self, delta: i32) {
+        use super::super::widget::config;
+        let Some(id) = self.config_target() else {
+            return;
+        };
+        let (_, cfg) = self.pane_config(id);
+        let next = config::step_interval(config::interval_in(&cfg), delta);
+        self.set_config_key("refresh", serde_json::Value::String(next.to_string()));
+    }
+
+    /// Act on one of the config editor's buttons.
+    ///
+    /// SAVE goes through [`Self::save_layout_now`] — the very same verb `:write`
+    /// runs, so the button honours read-only mode and reports through the status
+    /// bar exactly as the command does, rather than being a second way to write
+    /// the layout that could disagree with the first.
+    fn config_button(&mut self, which: super::super::widget::config::Btn) {
+        use super::super::widget::config::Btn;
+        match which {
+            Btn::Save => self.save_layout_now(),
+            Btn::Interval => self.config_step_interval(1),
+            // **There is nothing to run.** `node/mod.rs` says the node layer is
+            // deliberately inert — nothing there spawns a process — and this
+            // pane's `View` is built with `query: None` and `activity: &[]`
+            // hardcoded, so no query reaches an executor and no response comes
+            // back. Saying so is the point: a button that silently does nothing
+            // is the same lie as a caret that will not open, and the operator
+            // has no other way to find out which of the two this is.
+            Btn::Run => self.say(
+                "no query runtime yet — the node layer does not execute",
+                Severity::Warn,
+            ),
+        }
+        self.dirty = true;
     }
 
     /// Move the config editor's cursor, or scroll a tab that has no rows.
@@ -3748,6 +3871,102 @@ impl App {
         }
     }
 
+    /// Give the keyboard to pane `id`, **in its own layer**.
+    ///
+    /// The layer half is the point. Only the tree was searched once, so clicking
+    /// a float moved the frame and left the keyboard on the tiling layer — the
+    /// next keystroke went somewhere the operator was not looking. Shared so the
+    /// config editor's controls cannot grow a second, thinner answer: every verb
+    /// there resolves through `focused_config`, so a click that acted without
+    /// focusing first would act on a DIFFERENT editor than the one clicked.
+    fn focus_pane(&mut self, id: u64) {
+        let layer = self.floats.iter().position(|f| f.tile.has_leaf(id));
+        if self.float_focus != layer {
+            self.float_focus = layer;
+            self.dirty = true;
+        }
+        if self.focused_layer_mut().focus_leaf(id) {
+            self.dirty = true;
+        }
+    }
+
+    /// Route a click to a config editor's controls; `true` if one took it.
+    ///
+    /// **The mouse calls the keyboard's verbs, it does not re-implement them.**
+    /// That is the drift this crate keeps producing — the tab mnemonic that
+    /// matched a label's first letter while the rail underlined another — and a
+    /// click path with its own copy of "switch tab" would be the same bug with a
+    /// pointer.
+    fn config_click(&mut self, col: u16, row: u16) -> bool {
+        use super::super::widget::config::{Btn, Tab};
+        enum Hit {
+            Option(usize),
+            Tab(Tab),
+            Button(Btn),
+            Dropdown,
+        }
+        let in_span = |x0: u16, x1: u16, y: u16| row == y && col >= x0 && col <= x1;
+        // From the END: appended in draw order, and draw order is z-order — the
+        // same rule `leaf_hits` follows, and for the same reason.
+        //
+        // Within ONE editor the open dropdown is drawn last and lies over the
+        // body, so its rows are tested first: a click on a choice must not reach
+        // whatever it is covering.
+        let found = self.config_hits.iter().rev().find_map(|(pane, h)| {
+            let what = h
+                .options
+                .iter()
+                .find(|&&(x0, x1, y, _)| in_span(x0, x1, y))
+                .map(|&(.., i)| Hit::Option(i))
+                .or_else(|| {
+                    h.tabs
+                        .iter()
+                        .find(|&&(x0, x1, y, _)| in_span(x0, x1, y))
+                        .map(|&(.., t)| Hit::Tab(t))
+                })
+                .or_else(|| {
+                    h.buttons
+                        .iter()
+                        .find(|&&(x0, x1, y, _)| in_span(x0, x1, y))
+                        .map(|&(.., b)| Hit::Button(b))
+                })
+                .or_else(|| {
+                    h.dropdown
+                        .filter(|r| rect_contains(*r, col, row))
+                        .map(|_| Hit::Dropdown)
+                })?;
+            Some((*pane, what))
+        });
+        let Some((pane, what)) = found else {
+            return false;
+        };
+        // BEFORE the verb. Every config verb resolves through the FOCUSED
+        // editor, so acting first would edit whichever pane happened to hold
+        // the keyboard rather than the one under the pointer.
+        self.focus_pane(pane);
+        match what {
+            Hit::Option(i) => self.config_pick_option(i),
+            Hit::Tab(t) => self.config_set_tab(t),
+            Hit::Button(b) => self.config_button(b),
+            // A TOGGLE, which is what the drawn caret promises: `▾` says the
+            // list will come down and `▴` says it will go up, and a control
+            // that only ever opened would leave the pointer no way to change
+            // its mind.
+            Hit::Dropdown => {
+                let open = self.focused_config().is_some_and(|c| c.picker.open);
+                if open {
+                    if let Some(c) = self.focused_config_mut() {
+                        c.picker.open = false;
+                    }
+                    self.dirty = true;
+                } else {
+                    self.config_open_source_picker();
+                }
+            }
+        }
+        true
+    }
+
     /// A left-click at `(col, row)`: a root tab selects it; a click on a leaf
     /// focuses that pane and, inside its content, moves the widget's cursor.
     pub fn handle_mouse(&mut self, col: u16, row: u16) {
@@ -3891,10 +4110,6 @@ impl App {
         if self.help {
             return;
         }
-        // The widget config modal is floating: its tab strip is clickable, so a
-        // tab is reachable with the mouse alone. Checked BEFORE the modal guard
-        // because the config modal is derived from the widget's edit mode and
-        // is deliberately not one of the input-owning overlays.
         // A modal overlay owns all input — the tree behind it is inert (mirrors
         // `handle_key`'s modal guard), so a stray click can't drive it.
         //
@@ -3909,6 +4124,15 @@ impl App {
         // ordering is how clicking SOURCE while typing a Name orphaned the DETAIL
         // buffer, which needed its own repair.
         if self.modal_open() {
+            return;
+        }
+        // The config editor's own controls: the tab rail, SAVE, RUN, the
+        // interval field, the source caret and the rows of an open list. Before
+        // the pane hit test below, because they are drawn OVER the pane they
+        // belong to — reached the other way round, every one of them would be
+        // swallowed by "focus this leaf" and the editor would stay mouse-dead,
+        // which is exactly how it shipped.
+        if self.config_click(col, row) {
             return;
         }
         // 1. The root tab strip.
@@ -3956,17 +4180,8 @@ impl App {
         // Was this pane already focused? (focus_leaf returns true whenever it
         // *finds* the leaf, not only when focus changes — so compare explicitly.)
         let was_focused = self.focused_pane().map(Tile::id) == Some(hit.id);
-        // And focus it in ITS OWN layer. Only the tree was searched, so clicking
-        // a float left the keyboard on the tiling layer: the click moved the
-        // frame but the next keystroke went somewhere else.
-        let layer = self.floats.iter().position(|f| f.tile.has_leaf(hit.id));
-        if self.float_focus != layer {
-            self.float_focus = layer;
-            self.dirty = true;
-        }
-        if self.focused_layer_mut().focus_leaf(hit.id) {
-            self.dirty = true;
-        }
+        // And focus it in ITS OWN layer.
+        self.focus_pane(hit.id);
         if !was_focused {
             // Focus moved to this pane — a click here is a fresh first click,
             // not the tail of a double-click begun on the previously-focused one.
@@ -4530,6 +4745,7 @@ impl App {
         // so every strip it draws is clickable, not only the root's.
         self.tab_hits.clear();
         self.leaf_hits.clear();
+        self.config_hits.clear();
         // Read BEFORE the render context takes `store` mutably. FULLSCREEN draws
         // the focused pane alone, filling the body — no siblings, no workspace
         // strip. The status bar is outside `body` and stays, which is what i3
@@ -4803,8 +5019,15 @@ impl App {
             // offset rather than an offset of zero, and writing that back threw
             // the operator's position away: shrinking a pane past the minimum
             // and growing it again used to return the editor to the top.
-            if let (Some(hits), Some(c)) = (hits, self.configs.get_mut(&pane)) {
-                c.scroll = hits.body_top;
+            if let Some(hits) = hits {
+                if let Some(c) = self.configs.get_mut(&pane) {
+                    c.scroll = hits.body_top;
+                }
+                // The whole map, not one field of it. Kept per PANE because
+                // several config editors can be on screen at once and a click
+                // has to reach the one under the pointer — the same rule the
+                // keyboard follows through `focused_config`.
+                self.config_hits.push((pane, hits));
             }
         }
 
@@ -9253,6 +9476,201 @@ mod tests {
         );
     }
 
+    /// **Every control the config editor draws answers the mouse.**
+    ///
+    /// `config::render` returns a whole `Hits` — the tab rail, SAVE and RUN, the
+    /// interval field, the source caret and the rows of an open list — and the
+    /// one call site read `body_top` and threw the rest away. `01311aa` wrote
+    /// `let _ = config::render(…)`, `81528d2` rescued `body_top` alone, and
+    /// nothing outside `widget/config.rs` so much as named `Btn` or `TabHit`, so
+    /// this never worked once: clicking a tab, SAVE, the caret, or a choice in
+    /// an open list did nothing whatsoever. Every one of those fields carries a
+    /// doc comment saying it exists precisely to stop that — "a caret that says
+    /// 'this opens' and does not open when clicked is a control that lies".
+    ///
+    /// Driven FROM the hit map the renderer produced, rather than from
+    /// hand-written coordinates, so the test clicks where each control actually
+    /// is and a control that moves stays covered.
+    ///
+    /// The verbs are the KEYBOARD's — `config_set_tab`, `config_pick_option`,
+    /// `config_step_interval`, `save_layout_now`. A click path with its own copy
+    /// of them is the drift this crate keeps producing.
+    #[test]
+    fn every_control_the_config_editor_draws_answers_the_mouse() {
+        use super::super::super::widget::config::{Btn, Tab};
+        use serde_json::Value;
+
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.do_action("config", None);
+        let pane = app.focused_pane().map(Tile::id).expect("the editor's pane");
+        // NOT the same pane. `config` opens an editor on the pane that had the
+        // focus, so the editor's own state lives under `pane` while every edit
+        // it makes lands on `target` — which is exactly the distinction a click
+        // path with its own copy of the verbs would be free to get wrong.
+        let target = app
+            .config_target()
+            .expect("an editor knows the pane it is configuring");
+
+        // ---- the tab rail ----
+        let _ = frame(&mut app, 120, 30);
+        let (tx, ty, want) = {
+            let (_, h) = app
+                .config_hits
+                .iter()
+                .find(|(p, _)| *p == pane)
+                .expect("the editor drew and reported where its controls landed");
+            let &(x0, _, y, t) = h
+                .tabs
+                .iter()
+                .find(|&&(.., t)| t != Tab::Source)
+                .expect("the rail draws every tab, not only the open one");
+            (x0, y, t)
+        };
+        app.handle_mouse(tx, ty);
+        assert_eq!(
+            app.configs.get(&pane).map(|c| c.tab),
+            Some(want),
+            "clicking {want:?} on the rail did not switch to it"
+        );
+
+        // ---- the interval field, on the tab that draws it ----
+        app.config_set_tab(Tab::Source);
+        let _ = frame(&mut app, 120, 30);
+        let before = super::super::super::widget::config::interval_in(&app.pane_config(target).1)
+            .to_string();
+        let (ix, iy) = {
+            let (_, h) = app
+                .config_hits
+                .iter()
+                .find(|(p, _)| *p == pane)
+                .expect("the editor drew");
+            let &(x0, _, y, _) = h
+                .buttons
+                .iter()
+                .find(|&&(.., b)| b == Btn::Interval)
+                .expect("SOURCE draws the interval field");
+            (x0, y)
+        };
+        app.handle_mouse(ix, iy);
+        let after = super::super::super::widget::config::interval_in(&app.pane_config(target).1)
+            .to_string();
+        assert_ne!(
+            before, after,
+            "the interval field is drawn as a live control and the click did not step it"
+        );
+
+        // ---- a dropped list: a row is choosable, and the caret shuts it again
+        //
+        // Seeded rather than opened through the registry, so the assertion does
+        // not depend on which nodes happen to be installed where the test runs.
+        {
+            let c = app.configs.get_mut(&pane).expect("the editor's own state");
+            c.picker.options = vec!["alpha".into(), "beta".into()];
+            c.picker.details = vec![String::new(), String::new()];
+            c.picker.open = true;
+            c.picker.sel = 0;
+        }
+        let _ = frame(&mut app, 120, 30);
+        let (ox, oy) = {
+            let (_, h) = app
+                .config_hits
+                .iter()
+                .find(|(p, _)| *p == pane)
+                .expect("the editor drew");
+            let &(x0, _, y, _) = h
+                .options
+                .iter()
+                .find(|&&(.., i)| i == 1)
+                .expect("an open list reports a hit box per row");
+            (x0, y)
+        };
+        app.handle_mouse(ox, oy);
+        assert_eq!(
+            app.pane_config(target)
+                .1
+                .get("node")
+                .and_then(Value::as_str),
+            Some("beta"),
+            "clicking a choice did not commit it — the row the operator aimed at, \
+             not the one the highlight was on"
+        );
+        assert!(
+            !app.configs[&pane].picker.open,
+            "choosing leaves the list down"
+        );
+
+        {
+            let c = app.configs.get_mut(&pane).expect("the editor's own state");
+            c.picker.options = vec!["alpha".into()];
+            c.picker.details = vec![String::new()];
+            c.picker.open = true;
+        }
+        let _ = frame(&mut app, 120, 30);
+        let (dx, dy) = {
+            let (_, h) = app
+                .config_hits
+                .iter()
+                .find(|(p, _)| *p == pane)
+                .expect("the editor drew");
+            let r = h.dropdown.expect("SOURCE draws the control that opens it");
+            (r.x, r.y)
+        };
+        app.handle_mouse(dx, dy);
+        assert!(
+            !app.configs[&pane].picker.open,
+            "`▴` says the list will go up; clicking it left the list down"
+        );
+
+        // ---- SAVE and RUN ----
+        //
+        // READ-ONLY, so the click provably reaches the one layout writer without
+        // this test writing a file. `save_layout_now` is `:write`'s own body:
+        // the button honours read-only mode because it IS that verb, not a
+        // second copy of it that would have to remember to.
+        app.read_only = true;
+        let _ = frame(&mut app, 120, 30);
+        let (sx, sy) = {
+            let (_, h) = app
+                .config_hits
+                .iter()
+                .find(|(p, _)| *p == pane)
+                .expect("the editor drew");
+            let &(x0, _, y, _) = h
+                .buttons
+                .iter()
+                .find(|&&(.., b)| b == Btn::Save)
+                .expect("the rail draws SAVE");
+            (x0, y)
+        };
+        app.handle_mouse(sx, sy);
+        let f = frame(&mut app, 120, 30);
+        assert!(
+            f.contains("read-only"),
+            "SAVE did not reach the layout writer:\n{f}"
+        );
+
+        let (rx, ry) = {
+            let (_, h) = app
+                .config_hits
+                .iter()
+                .find(|(p, _)| *p == pane)
+                .expect("the editor drew");
+            let &(x0, _, y, _) = h
+                .buttons
+                .iter()
+                .find(|&&(.., b)| b == Btn::Run)
+                .expect("SOURCE draws RUN");
+            (x0, y)
+        };
+        app.handle_mouse(rx, ry);
+        let f = frame(&mut app, 120, 30);
+        assert!(
+            f.contains("no query runtime"),
+            "RUN answered with silence, which is indistinguishable from a dead button:\n{f}"
+        );
+    }
+
     /// **A pane too small to draw the editor reports no scroll offset, and the
     /// operator's position survives.**
     ///
@@ -10870,11 +11288,20 @@ mod tests {
                 "{owner:?} ({label}): nothing on screen says where the next character lands"
             );
 
-            // And the status bar NAMES it, so the indicator survives even when
-            // the caret is off the visible part of a long line. Searched over
-            // the whole frame rather than the last ROW: the `:` line takes the
-            // bottom row when it is open, which pushed the bar up one and made
-            // the first version of this fail on a correct console.
+            // And the status bar NAMES it. The caret above says WHERE the next
+            // character lands; only the label says WHICH surface is taking it,
+            // and with several overlays able to hold the keyboard a blinking
+            // cell alone leaves the operator to guess.
+            //
+            // The reason this used to give — "so the indicator survives when the
+            // caret is off the visible part of a long line" — no longer holds:
+            // `4e87657` made the input scroll its own caret into view, so a
+            // caret that is off screen is not a state the console has. The
+            // assertion is still right; its justification was not.
+            //
+            // Searched over the whole frame rather than the last ROW: the `:`
+            // line takes the bottom row when it is open, which pushed the bar up
+            // one and made the first version of this fail on a correct console.
             let text: String = (0..buf.area.height)
                 .map(|y| {
                     (0..buf.area.width)

@@ -430,18 +430,27 @@ pub struct Hits {
     /// same reason `body_top` is, so the stored one cannot outlive the content
     /// it pointed at.
     pub response_top: usize,
-    /// Where the QUERY box landed, so the live editor can be drawn over it.
+    /// Where the QUERY box landed, so a live editor could be drawn over it.
     ///
-    /// Returned rather than drawn here: the editor is `edtui`, whose view needs
-    /// `&mut` on its state, and this function takes a `&View`. Handing back the
-    /// rect keeps the dependency in the app and this module free of it.
+    /// Returned rather than drawn here because a text editor's view wants `&mut`
+    /// on its state and this function takes a `&View`; handing back the rect
+    /// keeps that state in the app and this module free of it.
+    ///
+    /// **Nobody draws it today.** The editor these comments were written around
+    /// was the `edtui` crate, which no manifest in this workspace has listed
+    /// since it was pruned from the lockfile — so what goes over this rect is an
+    /// open question, not a dependency you will find by grepping for it.
     pub query_rect: Option<Rect>,
-    /// Where the RESPONSE pane landed, so the wheel over it scrolls IT.
+    /// Where the RESPONSE pane landed, so the wheel over it could scroll IT.
     ///
     /// A scrollbar the operator can see and cannot move is decoration — the
-    /// same note `render_editor` carries about the body's own. Without this the
-    /// wheel anywhere in the editor scrolled the query box, including directly
-    /// over the response's bar.
+    /// same note `render_editor` carries about the body's own.
+    ///
+    /// **Also unread today, and honestly so.** The pane's `View` is built with
+    /// `activity: &[]` and `response_scroll: 0` hardcoded at the one call site,
+    /// so the response has no content and there is nothing for a wheel to reach.
+    /// Wiring the wheel to it before that changes would be machinery that
+    /// scrolls an empty box.
     pub response_rect: Option<Rect>,
 }
 
@@ -1296,16 +1305,21 @@ fn render_editor(
     // well: the surface you type into is darker than the surface around it.
     super::super::paint::ui::clear_to(f, area, Style::default().bg(theme.bg));
     // **While the box is OPEN, the live editor owns these rows.** The app draws
-    // `edtui` over this exact rect afterwards, and edtui paints only its own
-    // spans — it does not blank the row first. So drawing the text here too
-    // left whatever the static pass had written in the columns edtui's shorter
-    // line did not reach: a leading space here versus none there put the last
+    // over this exact rect afterwards, and that editor paints only its own spans
+    // — it does not blank the row first. So drawing the text here too left
+    // whatever the static pass had written in the columns the shorter live line
+    // did not reach: a leading space here versus none there put the last
     // character of every line back one column to the right, and `SELECT 1` read
     // as `SELECT 11`.
     //
+    // The editor in question was the `edtui` crate, which this workspace no
+    // longer depends on — see `Hits::query_rect`, which nothing reads today. The
+    // rule survives the crate: it is about who blanks the row, and it binds
+    // whatever is drawn over this rect next.
+    //
     // The WELL is still painted above, because that is this function's — the
-    // recessed ground is what makes it look like a field, and edtui has no
-    // opinion about it.
+    // recessed ground is what makes it look like a field, and the editor over it
+    // has no opinion about that.
     if editing.is_some() {
         return 0;
     }
@@ -1673,6 +1687,10 @@ pub const KEYMAP: KeyTable = &[
     // the columns list — one gesture, two lists.
     ("Space", "switch a column or an action on/off"),
     ("d", "delete the row the cursor is on"),
+    // The other half of the interval field. It is drawn as a live control —
+    // lifted background, `⟳`, a bold value — and answered no key at all, so
+    // the one thing on the header that looks adjustable was not.
+    ("+ -", "step how often the source is re-read"),
     ("PgUp PgDn", "a page of rows at a time"),
     // NOT `s`. Nothing binds it, and because no tab claims it the key falls
     // through to the rail and jumps to SOURCE — so an operator following
