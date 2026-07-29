@@ -410,6 +410,27 @@ impl Keymap {
 
     /// Feed one key into `pending`. Leading digits become a vim count; then the
     /// chord extends the sequence and we resolve exact → prefix → none.
+    /// **The bindings that apply in `mode`** — the only way to ask.
+    ///
+    /// Every site that needs "which bindings are live here" goes through this,
+    /// and none writes its own `b.mode == mode`. That is not tidiness: the mode
+    /// rule has FIVE readers — resolution, its preview, the which-key drawer,
+    /// and two help listings — and it has now been got wrong twice by teaching
+    /// some of them and not the others.
+    ///
+    /// First `resolve` learned that a level inherits `normal` while
+    /// `resolve_preview` and the help listings did not, so `$mod-h` reported
+    /// "(no binding)" in the key echo. Then the drawer was still comparing
+    /// modes directly, so pressing `g` in `resize` left a sequence genuinely
+    /// mid-build with an EMPTY drawer under it.
+    ///
+    /// `bindings_resolve_modes_through_one_helper` fails the build if a sixth
+    /// reader hand-rolls the comparison, because the next one will otherwise be
+    /// written in good faith exactly like the last two.
+    fn for_mode<'a>(&'a self, mode: &'a str) -> impl Iterator<Item = &'a Binding> + 'a {
+        self.bindings.iter().filter(move |b| self.in_mode(b, mode))
+    }
+
     /// Does this binding apply in `mode`?
     ///
     /// **`normal` is the fallback every mode inherits.** The console resolves
@@ -469,11 +490,7 @@ impl Keymap {
         pending.chords.push(chord);
         let seq = &pending.chords;
 
-        if let Some(b) = self
-            .bindings
-            .iter()
-            .find(|b| self.in_mode(b, mode) && b.seq == *seq)
-        {
+        if let Some(b) = self.for_mode(mode).find(|b| b.seq == *seq) {
             let out = Resolve::Action {
                 name: b.action.clone(),
                 count: pending.count,
@@ -482,9 +499,9 @@ impl Keymap {
             return out;
         }
 
-        let is_prefix = self.bindings.iter().any(|b| {
-            self.in_mode(b, mode) && b.seq.len() > seq.len() && b.seq[..seq.len()] == seq[..]
-        });
+        let is_prefix = self
+            .for_mode(mode)
+            .any(|b| b.seq.len() > seq.len() && b.seq[..seq.len()] == seq[..]);
         if is_prefix {
             return Resolve::Pending;
         }
@@ -509,17 +526,13 @@ impl Keymap {
         let mut seq = pending.chords.clone();
         seq.push(chord);
         // An exact match fires; a prefix is still waiting.
-        if let Some(b) = self
-            .all()
-            .iter()
-            .find(|b| self.in_mode(b, mode) && b.seq == seq)
-        {
+        if let Some(b) = self.for_mode(mode).find(|b| b.seq == seq) {
             return Some(b.action.clone());
         }
         if self
             .all()
             .iter()
-            .any(|b| self.in_mode(b, mode) && b.seq.len() > seq.len() && b.seq.starts_with(&seq))
+            .any(|b| b.seq.len() > seq.len() && b.seq.starts_with(&seq))
         {
             return Some("(prefix — waiting)".into());
         }
@@ -529,8 +542,8 @@ impl Keymap {
     pub fn which_key_entries(&self, mode: &str, pending: &Pending) -> Vec<WhichKey> {
         let pre = &pending.chords;
         let mut out: Vec<WhichKey> = Vec::new();
-        for b in &self.bindings {
-            if b.mode != mode || b.seq.len() <= pre.len() || b.seq[..pre.len()] != pre[..] {
+        for b in self.for_mode(mode) {
+            if b.seq.len() <= pre.len() || b.seq[..pre.len()] != pre[..] {
                 continue;
             }
             let key = b.seq[pre.len()].display();
@@ -575,7 +588,7 @@ impl Keymap {
     pub fn help_sections(&self, mode: &str) -> Vec<(&'static str, Vec<HelpRow>)> {
         let mut windows = Vec::new();
         let mut content = Vec::new();
-        for b in self.bindings.iter().filter(|b| self.in_mode(b, mode)) {
+        for b in self.for_mode(mode) {
             let keys = b
                 .seq
                 .iter()
@@ -617,9 +630,7 @@ impl Keymap {
 
     pub fn help(&self, mode: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self
-            .bindings
-            .iter()
-            .filter(|b| self.in_mode(b, mode))
+            .for_mode(mode)
             .map(|b| {
                 let keys = b
                     .seq
@@ -966,6 +977,47 @@ fn fold_families(entries: Vec<WhichKey>) -> Vec<WhichKey> {
 
 #[cfg(test)]
 mod tests {
+    /// **Every reader of the mode rule goes through one helper.**
+    ///
+    /// A source guard, because Rust cannot express this: `Binding::mode` is a
+    /// field of a type in the same module, so any function here can compare it
+    /// directly and nothing complains.
+    ///
+    /// The rule has been got wrong twice, both times the same way — taught to
+    /// some readers and not the others. First `resolve` learned that a level
+    /// inherits `normal` while `resolve_preview` and the help listings did not,
+    /// so a global chord read as unbound in the key echo. Then the which-key
+    /// drawer was still comparing modes directly, so a sequence mid-build in
+    /// `resize` drew an empty drawer.
+    ///
+    /// So the comparison is allowed in exactly one place. A seventh reader that
+    /// hand-rolls it fails here rather than shipping a listing that quietly
+    /// omits half its rows.
+    #[test]
+    fn bindings_resolve_modes_through_one_helper() {
+        let src = include_str!("trie.rs");
+        let prod = src
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .map_or(src, |(before, _)| before);
+        let offenders: Vec<(usize, &str)> = prod
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| {
+                let l = l.trim();
+                !l.starts_with("//") && (l.contains(".mode == mode") || l.contains(".mode != mode"))
+            })
+            .map(|(i, l)| (i + 1, l.trim()))
+            .collect();
+        // TWO: `in_mode` itself, and the `shadowed` check it calls to decide
+        // whether a level binding overrides the inherited `normal` one. Those
+        // two ARE the rule; everything else consumes it.
+        assert_eq!(
+            offenders.len(),
+            2,
+            "the mode comparison belongs to `in_mode` and `shadowed` alone — \
+             every other reader goes through `for_mode`. Found: {offenders:#?}"
+        );
+    }
 
     /// **The window layer is i3's, key for key.**
     ///

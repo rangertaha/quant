@@ -1948,7 +1948,12 @@ impl App {
                     self.drawer = false;
                 }
             }
-            _ => match self.keymap.resolve(&self.mode, &mut self.pending, chord) {
+            // `level()`, not `self.mode` — the drawer is documented as showing
+            // the keymap rather than having its own, and resolving at the raw
+            // mode made that false: every bare level key (`o`, `i`, `hjkl`, the
+            // layout verbs) is bound in `pane`/`container` and in no other mode,
+            // so pressing one with the drawer up closed it and did nothing.
+            _ => match self.keymap.resolve(&self.level(), &mut self.pending, chord) {
                 Resolve::Action { name, count } => {
                     self.drawer = false;
                     self.do_action(&name, count);
@@ -4307,7 +4312,9 @@ impl App {
         // and three quarters in another.
         let cap = super::chrome::drawer_cap(body.height, self.theme.drawer_pct);
         if self.drawer || self.pending.is_active() {
-            let entries = self.keymap.which_key_entries(&self.mode, &self.pending);
+            // The LEVEL, so the drawer lists the bare keys that actually fire
+            // here. At the raw mode it showed none of the vi half of the hybrid.
+            let entries = self.keymap.which_key_entries(&self.level(), &self.pending);
             let want = super::chrome::drawer_height(&entries, body.width, cap);
             let area = super::chrome::drawer_rect(body, bar.y, want);
             if area.height > 0 {
@@ -4667,7 +4674,9 @@ impl App {
     /// row" comes to run the row above it once a filter is on.
     fn help_rows(&self) -> (&'static str, Vec<super::super::input::trie::HelpRow>) {
         use super::super::input::trie::HelpRow;
-        let keymap_sections = self.keymap.help_sections(&self.mode);
+        // The LEVEL: F1 promises "the keybindings active in the current mode",
+        // and at the raw mode it omitted every bare level key.
+        let keymap_sections = self.keymap.help_sections(&self.level());
         let by_layer = |modified: bool| -> Vec<HelpRow> {
             keymap_sections
                 .iter()

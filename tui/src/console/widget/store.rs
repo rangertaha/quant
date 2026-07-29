@@ -79,12 +79,25 @@ impl Store {
     /// compiled-in list used to offer, so nothing disappears the day the seam
     /// moves.
     fn seed(&self) -> rusqlite::Result<()> {
-        let n: i64 = self
+        // Seeding is a ONE-TIME EVENT, recorded as one.
+        //
+        // It used to be inferred from the data — "the table is empty, so this
+        // must be a fresh install". Those are not the same statement, and the
+        // gap between them is reachable: an operator who removes every widget
+        // has an empty table, and the next open resurrected all four built-ins.
+        // The doc above promises exactly that will not happen, and the test
+        // that was meant to prove it removed ONE row while three remained, so
+        // it never reached the case the promise is about.
+        //
+        // `user_version` is SQLite's own slot for this, costs no table, and is
+        // where a schema migration would key off later.
+        let seeded: i64 = self
             .conn
-            .query_row("SELECT count(*) FROM widget", [], |r| r.get(0))?;
-        if n > 0 {
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if seeded > 0 {
             return Ok(());
         }
+        self.conn.pragma_update(None, "user_version", 1)?;
         for k in super::kind::catalog() {
             self.save(&Widget {
                 name: k.name.to_string(),
@@ -333,20 +346,34 @@ mod tests {
         );
 
         // A second open does NOT reseed — it reads what the first wrote, and a
-        // widget removed stays removed.
-        assert!(s.remove("empty").expect("removed"));
-        s.save(&w("positions", true)).expect("saved");
+        // widget removed stays removed. Removing EVERY row is the case that
+        // matters: an empty table is what a fresh install also looks like, so
+        // inferring "seed me" from the row count resurrected all four built-ins
+        // for an operator who had deliberately cleared them out.
+        for row in s.all().expect("list") {
+            assert!(s.remove(&row.name).expect("removed"));
+        }
+        assert!(s.all().expect("list").is_empty(), "cleared out");
         drop(s);
+
+        // Reopen with the table EMPTY and nothing else saved. That is the whole
+        // case: an emptied store and a fresh install look identical in the data,
+        // so seeding must key off "have I seeded" rather than "is this empty".
+        //
+        // Saving a row before reopening — which this test used to do — puts a
+        // row back and stops the store ever being empty at open, so it passed
+        // against the broken version. A regression test that passes against the
+        // defect is a comment with a runner.
         let again = Store::open(&dir).expect("reopened");
-        let rows = again.all().expect("list");
         assert!(
-            rows.iter().any(|r| r.name == "positions"),
-            "the saved row survived: {rows:?}"
+            again.all().expect("list").is_empty(),
+            "an emptied store stays emptied — nothing was resurrected: {:?}",
+            again.all().expect("list")
         );
-        assert!(
-            !rows.iter().any(|r| r.name == "empty"),
-            "and the removed one was not resurrected: {rows:?}"
-        );
+
+        // And it still WORKS after that — an emptied store is usable, not inert.
+        again.save(&w("positions", true)).expect("saved");
+        assert_eq!(again.all().expect("list").len(), 1, "still writable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
