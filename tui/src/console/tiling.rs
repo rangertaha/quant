@@ -146,15 +146,6 @@ fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
     col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
 }
 
-/// Map an alert severity (`low`/`mid`/`high`/`critical`) to a status tone.
-fn alert_severity(sev: &str) -> Severity {
-    match sev.to_ascii_lowercase().as_str() {
-        "low" => Severity::Info,
-        "mid" => Severity::Warn,
-        "high" | "critical" => Severity::Error,
-        _ => Severity::Info,
-    }
-}
 
 fn spec_from_pick(pick: &str) -> WidgetSpec {
     for kind in ["table", "records"] {
@@ -172,24 +163,7 @@ fn spec_from_pick(pick: &str) -> WidgetSpec {
 const POLL: Duration = Duration::from_millis(200);
 /// Two clicks on the same row within this window count as a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-/// How often visible widgets are re-fetched, when no widget asks for faster.
-/// See [`App::refresh_every`] — a widget's own interval can only speed this up.
-const REFRESH: Duration = Duration::from_secs(3);
-/// No successful fetch within this long → the truth is stale (server not
-/// responding). Safety truth going quiet must be visible.
-const STALE: Duration = Duration::from_secs(9);
-/// While unreachable, how often to re-resolve the client (a restarted server
-/// republishes a fresh session token) and re-fetch.
-const RECONNECT: Duration = Duration::from_secs(5);
-/// Startup grace before "no data yet" reads as unreachable rather than
-/// connecting.
-const GRACE: Duration = Duration::from_secs(4);
 
-/// The reporter name the connection uses on the status bar's progress surface.
-/// Named once so the announce, the retry and the retirement cannot disagree
-/// about which reporter they are talking about — a mismatch would leave a
-/// spinner turning forever with nothing able to clear it.
-const CONNECT: &str = "server";
 
 
 /// A float being dragged by its header.
@@ -257,11 +231,6 @@ pub(crate) struct Home {
     pub index: usize,
 }
 
-/// Prefix for a data source's progress reporter, so the console can tell its
-/// own reporters from a plugin's and retire a service's when the service goes.
-/// One definition: the announce and the retirement deriving the key separately
-/// is how a spinner comes to turn forever with nothing able to clear it.
-const SOURCE_PROGRESS: &str = "source:";
 
 /// How often every component is asked how it is doing.
 ///
@@ -270,23 +239,11 @@ const SOURCE_PROGRESS: &str = "source:";
 /// and reads state the console already holds.
 const HEARTBEAT: Duration = Duration::from_secs(5);
 
-/// How long the connection spinner keeps spinning before it goes quiet.
-///
-/// A progress bar earns its place by being temporary. One that turns for the
-/// whole time a server is down stops being information and becomes a moving
-/// object the eye learns to filter — taking the surface with it, so the next
-/// thing to report progress is filtered too. After this the connection is
-/// steady-state bad, which is what the health board and the status message are
-/// for; retries continue either way.
-const CONNECT_QUIET: Duration = Duration::from_secs(20);
 
 /// How long a component may go unheard from before its last word stops being
 /// believed. Three heartbeats: one missed beat is a slow frame, three is a
 /// component that has stopped answering.
 const HEALTH_STALE: Duration = Duration::from_secs(15);
-/// Safety data is fetched ALWAYS, regardless of which widgets are placed
-/// (tiling.md §10 — safety visibility is not optional).
-const SAFETY_ROUTES: [&str; 3] = ["/account", "/brokers", "/entity/types"];
 
 
 
@@ -426,7 +383,6 @@ pub struct App {
     pub read_only: bool,
     mode: String,
     picker: Option<Picker>,
-    activity: super::activity::Log,
     keys_since: Option<Instant>,
     find: Option<Find>,
     slide_ms: u128,
@@ -439,7 +395,6 @@ pub struct App {
     float_rects: Vec<Rect>,
     descriptions: super::command::Descriptions,
     perf: super::perf::Perf,
-    action_log: Vec<serde_json::Value>,
     default_actions: Vec<super::action::Action>,
     last_workspace: Option<usize>,
     middleware: super::middleware::Stack,
@@ -457,7 +412,6 @@ pub struct App {
     health: std::collections::BTreeMap<String, (super::row::Health, Instant)>,
     last_heartbeat: Instant,
     progress: std::collections::BTreeMap<String, (String, Option<f64>, u64)>,
-    progress_seq: u64,
     panel: Option<super::chrome::Panel>,
     drawer: bool,
     /// What is open, for the owners that have moved onto the focus stack.
@@ -486,8 +440,6 @@ pub struct App {
     tab_hits: Vec<(u16, u16, u16, u64)>,
     leaf_hits: Vec<super::render::LeafHit>,
     last_click: Option<(u64, u16, Instant)>,
-    alert_log: std::collections::VecDeque<serde_json::Value>,
-    alert_seq: u64,
 }
 
 /// The which-key leader. Named rather than spelled out at the use site, so the
@@ -498,8 +450,6 @@ const SPACE: Chord = Chord {
     alt: false,
 };
 
-/// Cap on the console's fired-alert log (bounds memory; newest are kept).
-const ALERT_LOG_CAP: usize = 200;
 
 
 
@@ -756,7 +706,6 @@ impl App {
             read_only: false,
             mode: "normal".into(),
             picker: None,
-            activity: super::activity::Log::default(),
             keys_since: None,
             find: None,
             slide_ms: super::ui::SLIDE_MS,
@@ -769,7 +718,6 @@ impl App {
             float_rects: Vec::new(),
             descriptions: super::command::Descriptions::builtin(),
             perf: super::perf::Perf::new(),
-            action_log: Vec::new(),
             default_actions: Vec::new(),
             fullscreen: false,
             last_workspace: None,
@@ -788,7 +736,6 @@ impl App {
             health: std::collections::BTreeMap::new(),
             last_heartbeat: Instant::now(),
             progress: std::collections::BTreeMap::new(),
-            progress_seq: 0,
             panel: None,
             drawer: false,
             focus: FocusStack::default(),
@@ -819,37 +766,26 @@ impl App {
             tab_hits: Vec::new(),
             leaf_hits: Vec::new(),
             last_click: None,
-            alert_log: std::collections::VecDeque::new(),
-            alert_seq: 0,
         }
     }
 
-    /// Poll every widget for self-raised effects (grid alert rules). Disjoint
-    /// borrows: the store (mut) and the snapshot (read).
-    /// The shortest cadence any VISIBLE widget asked for, or `None` when none
-    /// animates — in which case the loop does no extra work at all.
-    fn tick_due(&self) -> Option<std::time::Duration> {
-        None
-    }
 
 
 
-    /// Record a fired alert: prepend to the log (bounded), mirror it into the
-    /// snapshot for the Notices widget, and flash the status line.
-    fn push_alert(&mut self, source: &str, severity: &str, message: &str) {
-        self.alert_seq += 1;
-        self.alert_log.push_front(serde_json::json!({
-            "seq": self.alert_seq.to_string(),
-            "severity": severity,
-            "source": source,
-            "message": message,
-        }));
-        while self.alert_log.len() > ALERT_LOG_CAP {
-            self.alert_log.pop_back();
-        }
-        self.say(format!("⚑ {severity}: {source} — {message}"), alert_severity(severity));
-        self.dirty = true;
-    }
+    // REMOVED: `push_alert`, which prepended a fired alert to a bounded log,
+    // mirrored it into the snapshot for the Notices widget and flashed the
+    // status line. Both ends of that path are gone — its producer
+    // (`Grid::poll_alerts`, still live in `grid.rs`) has no caller, and its
+    // consumer (the Notices widget) was deleted — so the log was written and
+    // never read. `alert_log`/`alert_seq`/`ALERT_LOG_CAP`/`alert_severity` went
+    // with it.
+    //
+    // When alerts return, the bound matters: a console left running for days
+    // with a noisy rule is how an unbounded log becomes the reason the console
+    // dies. And `poll_alerts` must NOT be pointed at a pane whose rows ARE the
+    // alerts — a rule firing appends a row with a fresh key, which the next
+    // poll reads as a new crossing: an unbounded loop.
+
 
 
 
@@ -1525,14 +1461,15 @@ impl App {
         // Uppercase always navigates, and neither fires while the grid is
         // capturing text — typing a rule's value must never move the tab out
         // from under it.
-        // A MODIFIED key is never a mnemonic. The rail claims bare letters, and
-        // with the window leader moved to a single Alt chord, `Alt-h` is
+        // A MODIFIED key is never a mnemonic. The rail claimed bare letters,
+        // and with the window leader moved to a single Alt chord, `Alt-h` is
         // "focus left" — reading it as HELP meant the editor swallowed a
         // navigation key whenever it happened to be open, which is most of the
         // time an operator is configuring something.
-        let bare = !k.modifiers.intersects(
-            crossterm::event::KeyModifiers::ALT | crossterm::event::KeyModifiers::CONTROL,
-        );
+        //
+        // The test of it went with the config editor's rail. Whatever draws the
+        // next rail — the generated form's tab strip is the obvious candidate —
+        // must apply the same rule: claim BARE letters only.
         // In a non-normal mode, Esc returns to normal (i3/vim convention),
         // unless a key sequence is mid-build (then it cancels the sequence).
         if self.mode != "normal"
@@ -1659,84 +1596,18 @@ impl App {
 
 
 
-    /// The focused pane's display name — what its border says.
-    fn focused_display_name(&self) -> String {
-        match self.focused_pane() {
-            Some(Tile::Leaf { name, widget, .. }) => {
-                super::render::leaf_label(name.as_deref(), widget)
-            }
-            _ => String::new(),
-        }
-    }
 
 
 
 
 
-    /// The source the focused widget currently reads.
-    fn focused_source(&self) -> String {
-        self.tree
-            .focused_leaf()
-            .and_then(|t| match t {
-                Tile::Leaf { widget, .. } => widget
-                    .config
-                    .get("source")
-                    .or_else(|| widget.config.get("type"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
 
 
 
 
 
-    /// The focused widget's stored query.
-    fn focused_sql(&self) -> String {
-        self.focused_layer()
-            .focused_leaf()
-            .and_then(|t| match t {
-                Tile::Leaf { widget, .. } => widget
-                    .config
-                    .get("sql")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                Tile::Split { .. } => None,
-            })
-            .unwrap_or_default()
-    }
 
-    /// Write a typed query back to the focused widget.
-    ///
-    /// Trimmed, and an empty one CLEARS the key rather than storing `""` — a
-    /// source that needs no query and a source whose query was deleted are the
-    /// same state, and two spellings of it would drift.
-    fn commit_query(&mut self, sql: &str) {
-        let Some(id) = self.focused_pane().map(Tile::id) else {
-            return;
-        };
-        let sql = sql.trim();
-        self.set_leaf_config(id, &serde_json::json!({ "sql": sql }));
-        self.say(
-            if sql.is_empty() {
-                "query cleared".to_string()
-            } else {
-                format!("query set ({} chars)", sql.len())
-            },
-            Severity::Ok,
-        );
-    }
 
-    /// Point the focused widget at a source, and persist it.
-    fn set_focused_source(&mut self, name: &str) {
-        let Some(id) = self.focused_pane().map(Tile::id) else {
-            return;
-        };
-        self.set_leaf_config(id, &serde_json::json!({ "source": name }));
-        self.say(format!("source: {name}"), Severity::Ok);
-    }
 
     /// The focused pane's widget kind — the status bar's right-hand label, the
     /// same role a file type plays in an editor's.
@@ -1955,6 +1826,52 @@ impl App {
     }
 
 
+    /// Every layer's root — the tiling tree, then each float's.
+    ///
+    /// One iterator, because "do this to every layer" was written out four
+    /// times and one of the copies forgot the floats.
+    #[allow(dead_code)]
+    fn layer_roots_mut(&mut self) -> impl Iterator<Item = &mut Tile> {
+        std::iter::once(&mut self.tree).chain(self.floats.iter_mut().map(|f| &mut f.tile))
+    }
+
+    /// Merge `config`'s keys into a leaf's widget config.
+    ///
+    /// NO PRODUCTION CALLER right now: every writer of a pane's config was in
+    /// the deleted config editor. Kept because it is the only route by which a
+    /// pane's stored config can be changed at all, the finder still SEARCHES
+    /// that config (`description`), and the generated form of
+    /// `docs/planning/console-plugins.md` §5 is the caller that returns. Its
+    /// test — `the_finder_searches_descriptions_as_well_as_names` — is what
+    /// keeps it honest meanwhile.
+    ///
+    /// Walks BOTH layers: a floated pane still accepts config, and an edit that
+    /// silently did not apply is the worst kind of no-op.
+    #[allow(dead_code)]
+    fn set_leaf_config(&mut self, id: u64, config: &serde_json::Value) {
+        fn walk(t: &mut Tile, id: u64, config: &serde_json::Value) -> bool {
+            match t {
+                Tile::Leaf {
+                    id: lid, widget, ..
+                } if *lid == id => {
+                    if let Some(obj) = config.as_object() {
+                        for (k, v) in obj {
+                            widget.config.insert(k.clone(), v.clone());
+                        }
+                    }
+                    true
+                }
+                Tile::Split { children, .. } => children.iter_mut().any(|c| walk(c, id, config)),
+                Tile::Leaf { .. } => false,
+            }
+        }
+        // Both layers: a floated pane still accepts config, and an edit that
+        // silently did not apply is the worst kind of no-op.
+        if self.layer_roots_mut().any(|r| walk(r, id, config)) {
+            self.dirty = true;
+        }
+    }
+
     /// Read side of [`focused_layer_mut`](Self::focused_layer_mut).
     fn focused_layer(&self) -> &Tile {
         match self.float_focus {
@@ -2001,9 +1918,6 @@ impl App {
         std::iter::once(&self.tree).chain(self.floats.iter().map(|f| &f.tile))
     }
 
-    fn layer_roots_mut(&mut self) -> impl Iterator<Item = &mut Tile> {
-        std::iter::once(&mut self.tree).chain(self.floats.iter_mut().map(|f| &mut f.tile))
-    }
 
     /// Move the focused pane between the tiling layer and the floating one —
     /// i3's `floating toggle`.
@@ -3269,7 +3183,6 @@ impl App {
         if rect_contains(hit.inner, col, row) {
             let (dx, dy) = (col - hit.inner.x, row - hit.inner.y);
             let (_, _) = (dx, dy);
-            let outcome: Option<()> = None;
             // A second click on the same row within the window activates it
             // (Enter) — e.g. records opens the edit form.
             let now = Instant::now();
@@ -3277,7 +3190,9 @@ impl App {
                 lid == hit.id && ldy == dy && now.duration_since(t) < DOUBLE_CLICK
             });
             if double {
-                let outcome: Option<()> = None;
+                // WAS: the widget's chance to handle the activation. Nothing
+                // owns a pane's interior yet, so a double click only clears
+                // the click memo. A `View` gets first refusal here.
                 self.last_click = None;
             } else {
                 self.last_click = Some((hit.id, dy, now));
@@ -3337,7 +3252,6 @@ impl App {
             .copied()
             .find(|h| rect_contains(h.inner, col, row))
         {
-            let outcome: Option<()> = None;
             // The widget did not take it — it has no grid to scroll. Scroll the
             // PANE instead, so the wheel works over every widget rather than
             // only the grid-backed ones. Without this the wheel was dead over
@@ -3404,29 +3318,6 @@ impl App {
         }
     }
 
-    fn set_leaf_config(&mut self, id: u64, config: &serde_json::Value) {
-        fn walk(t: &mut Tile, id: u64, config: &serde_json::Value) -> bool {
-            match t {
-                Tile::Leaf {
-                    id: lid, widget, ..
-                } if *lid == id => {
-                    if let Some(obj) = config.as_object() {
-                        for (k, v) in obj {
-                            widget.config.insert(k.clone(), v.clone());
-                        }
-                    }
-                    true
-                }
-                Tile::Split { children, .. } => children.iter_mut().any(|c| walk(c, id, config)),
-                Tile::Leaf { .. } => false,
-            }
-        }
-        // Both layers: a floated pane still accepts config, and an edit that
-        // silently did not apply is the worst kind of no-op.
-        if self.layer_roots_mut().any(|r| walk(r, id, config)) {
-            self.dirty = true;
-        }
-    }
 
 
 
@@ -4466,6 +4357,19 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         loaded.tree
     };
     let mut app = App::new(tree);
+    // `--url` names a server the console has nothing to say to: the fetch layer
+    // that used it was deleted. Reported rather than ignored — an operator who
+    // passes a flag and gets no error reasonably concludes it took effect, and
+    // would then read an empty console as "the server is down".
+    if let Some(u) = url {
+        set_health(
+            &mut app,
+            "server",
+            super::row::Health::Degraded(format!(
+                "--url {u} ignored: the console has no data layer yet"
+            )),
+        );
+    }
     // The floating layer comes back with it. Restored AFTER the tree so a
     // recovered/sample workspace does not inherit floats that belonged to the
     // file it replaced.
@@ -4758,11 +4662,6 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
     }
 }
 
-/// Run a future to completion on the current runtime without blocking it (the
-/// UI thread briefly parks; writes are infrequent).
-fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
-}
 
 #[cfg(test)]
 mod tests {
@@ -6979,16 +6878,6 @@ mod tests {
 
 
 
-    fn schema_snapshot() -> serde_json::Value {
-        serde_json::json!({"types":[{
-            "name":"trader",
-            "properties":[
-                {"key":"name","label":"Name","type":{"kind":"Text"},"required":true},
-                {"key":"tier","label":"Tier","type":{"kind":"Enum","options":["gold","silver"]},"required":false},
-                {"key":"active","label":"Active","type":{"kind":"Bool"},"required":false}
-            ]
-        }]})
-    }
 
 
 
@@ -8770,20 +8659,19 @@ mod tests {
     /// buffer, a slice on a string shorter than the width asked for.
     #[test]
     fn no_overlay_panics_at_any_terminal_size() {
+        // WAS ALSO looped over the config editor's tabs — every overlay at
+        // every size on every tab. The editor is deleted; the owners and the
+        // sizes are the axes that remain.
         for owner in Owner::ALL {
-            for tab in [()] {
-                for (w, h) in [
-                    (1, 1), (1, 40), (40, 1), (2, 2), (3, 5), (5, 3),
-                    (9, 9), (12, 4), (20, 8), (31, 7), (80, 24),
-                ] {
-                    let mut app = sample_app();
-                    let _ = frame(&mut app, 80, 24);
-                    open_owner(&mut app, owner);
-                    let _ = tab;
-                    // The draw itself. `frame` calls sync_store + render, which
-                    // is exactly what the run loop does.
-                    let _ = frame(&mut app, w, h);
-                }
+            for (w, h) in [
+                (1, 1), (1, 40), (40, 1), (2, 2), (3, 5), (5, 3),
+                (9, 9), (12, 4), (20, 8), (31, 7), (80, 24),
+            ] {
+                let mut app = sample_app();
+                let _ = frame(&mut app, 80, 24);
+                open_owner(&mut app, owner);
+                // The draw itself — exactly what the run loop does.
+                let _ = frame(&mut app, w, h);
             }
         }
     }
@@ -8850,15 +8738,10 @@ mod tests {
                 }
                 let _ = frame(&mut app, w, h);
 
-                // In a RESPONSE line, which the log pane truncates.
-                app.activity.record(
-                    "s",
-                    "14:03:01",
-                    Severity::Ok,
-                    super::super::activity::Kind::Said,
-                    nasty.repeat(4),
-                );
-                let _ = frame(&mut app, w, h);
+                // WAS ALSO: a RESPONSE line, which the log pane truncated.
+                // `activity::Log` has no producer and no pane to draw it, so
+                // that surface cannot be exercised — restore this arm with the
+                // log pane. `activity.rs` keeps its own tests meanwhile.
 
                 // And in DATA, which the grid measures into columns.
                 seed_health(&mut app);

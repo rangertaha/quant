@@ -504,7 +504,7 @@ mod tests {
         // form that goes stale unnoticed.
         let value_of = |line: &str, key: &str| -> Option<String> {
             let (k, v) = line.split_once('=')?;
-            (k.trim() == key).then(|| ())?;
+            (k.trim() == key).then_some(())?;
             let v = v.trim_start();
             let rest = v.strip_prefix('"')?;
             let end = rest.find('"')?;

@@ -249,12 +249,48 @@ fn cell_text(v: Option<&Value>) -> String {
 /// Is this the shape [`table`] invents for a payload with NO records?
 ///
 /// One nameless column. It exists so an empty result still draws a header
-/// rather than a bare box — but it must never REPLACE a shape that was derived
-/// from real records, which is what [`super::super::source::Sink::declare`]
-/// uses this for. Defined next to the code that creates the placeholder so the
-/// two cannot drift: an sse driver learned this lesson and an http driver
-/// polling `{"orders": []}` had not, so its header collapsed and came back on
-/// every transition between flat and not.
+/// rather than a bare box.
+///
+/// # The rule
+///
+/// **A shape derived from REAL records is never replaced by this placeholder.**
+///
+/// Anything that holds a column shape ACROSS payloads — a pane, a subscription,
+/// a stream whose header was fixed by its first frame — must consult this
+/// before adopting a newly-derived shape, and keep the one it has when the new
+/// one is a placeholder. The rows still flow: an empty payload is an empty row
+/// batch, so the table empties and keeps its header, which is the whole point
+/// of the placeholder.
+///
+/// # No caller today. Deliberately kept.
+///
+/// The predicate lives next to [`columns`], which CREATES the placeholder, so
+/// the two cannot drift — that pairing is why it is here and not at the
+/// consumer. Its enforcer, `source::Sink::declare`, was deleted with the data
+/// layer (`fc57b33`), taking its regression test
+/// (`an_empty_payload_does_not_collapse_a_shape_the_source_already_has`) with
+/// it. The producer above did NOT go, so the rule is real and currently
+/// unenforced rather than obsolete — deleting the predicate would turn a
+/// temporarily-unenforced invariant into a permanently-lost one, and the check
+/// is only ever written once someone has already watched a header flicker.
+///
+/// It had to be learned twice before it was written down once. The sse driver
+/// carried a `!rows.is_empty()` guard for it; the http poller — which hit it
+/// most, since `{"orders": []}` is what a flat account returns — did not, so
+/// its header collapsed to one blank column on every empty poll and came back
+/// on the next non-empty one, the columns flickering with the data. A widget
+/// whose config named real column keys rendered nothing at all while it was
+/// collapsed. `Sink::declare` was where every driver went through, which is why
+/// the check ended up there.
+///
+/// **When the plugin bus lands** (`docs/planning/console-plugins.md`): the
+/// shape-declaring step of a pane's subscription is the successor to
+/// `Sink::declare` and is what must call this — one place every plugin's points
+/// pass through, not a guard re-written per plugin. Until then
+/// `an_empty_payloads_shape_is_recognisable_as_a_real_ones_is_not` below pins
+/// the producer/predicate pair, so a change to either is caught by the build
+/// rather than by an operator watching a header flicker.
+#[allow(dead_code)]
 pub(crate) fn is_placeholder(columns: &[super::Column]) -> bool {
     matches!(columns, [only] if only.key.is_empty())
 }
@@ -384,6 +420,32 @@ mod tests {
         assert_eq!(cols.len(), 1, "a headerless box reads as broken");
         assert!(rows.is_empty());
         assert!(table(&Value::Null).rows.is_empty());
+    }
+
+    /// The placeholder shape is TELLABLE APART from one derived from records.
+    ///
+    /// The pair, asserted together, because that is the invariant: a consumer
+    /// holding a shape across payloads keeps the real one rather than adopting
+    /// the nameless column an empty payload shapes to (see `is_placeholder`).
+    /// A predicate that said "yes" to both, or "no" to both, would let a header
+    /// collapse on every empty poll — which is what happened before the check
+    /// existed, and what its deleted enforcer was written to stop.
+    #[test]
+    fn an_empty_payloads_shape_is_recognisable_as_a_real_ones_is_not() {
+        let empty = table(&json!([])).columns;
+        assert!(
+            is_placeholder(&empty),
+            "the invented header is recognisable: {empty:?}"
+        );
+        let real = table(&json!([{"symbol": "BTC-USD", "px": 1}])).columns;
+        assert!(
+            !is_placeholder(&real),
+            "and a shape from real records is not: {real:?}"
+        );
+        // A named single column is a real shape too — the test is emptiness of
+        // the KEY, not the column count.
+        let one = table(&json!([1, 2, 3])).columns;
+        assert!(!is_placeholder(&one), "`value` is a name: {one:?}");
     }
 
     #[test]

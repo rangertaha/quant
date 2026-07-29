@@ -470,6 +470,11 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
 /// The other tones are MEANING — ok, warn, danger — and meaning does not dim
 /// because you are looking elsewhere. A breach is a breach in an unfocused
 /// pane.
+///
+/// Reached only from [`render_rows`], which is itself retained rather than
+/// called — see its note. `super::row` and `docs/architecture.md` both name
+/// this function as the ONE place a tone becomes a style, so it goes when the
+/// row vocabulary does and not before.
 fn tone_style(theme: &Theme, tone: Tone, live: bool) -> Style {
     match tone {
         Tone::Text => Style::default(),
@@ -484,6 +489,8 @@ fn tone_style(theme: &Theme, tone: Tone, live: bool) -> Style {
 
 /// A row whose cells all share one non-`Text` tone renders as a continuous bar
 /// (gutters and trailing padding toned too) — used for the cursor/selected row.
+///
+/// Reached only from [`render_rows`], and retained with it — see its note.
 fn bar_tone(cells: &[Cell]) -> Option<Tone> {
     let first = cells.first()?.tone;
     if first != Tone::Text && cells.iter().all(|c| c.tone == first) {
@@ -493,16 +500,35 @@ fn bar_tone(cells: &[Cell]) -> Option<Tone> {
     }
 }
 
-/// Content-fit table of widget rows: columns exactly as wide as their widest
-/// cell, single-space gutters; only the visible rows are built (viewport
-/// windowing — the perf requirement).
 /// Draw `rows` into `area`, windowed at `top`, with a scrollbar whenever there
-/// is more than fits.
+/// is more than fits: a content-fit table — columns exactly as wide as their
+/// widest VISIBLE cell, single-space gutters — of which only the rows on screen
+/// are ever built (viewport windowing, the perf requirement).
 ///
 /// The window and the bar are here rather than in each widget: this is the ONE
-/// row renderer, so every widget that has no grid of its own inherits scrolling
-/// by construction. Before this it clipped with `.take(area.height)` — a list of
-/// forty showed twelve and said nothing, which reads as a list of twelve.
+/// row renderer, so every producer that has no grid of its own inherits
+/// scrolling by construction. Before this it clipped with `.take(area.height)` —
+/// a list of forty showed twelve and said nothing, which reads as a list of
+/// twelve.
+///
+/// # No caller today. Deliberately kept.
+///
+/// It is the drawing half of the pane content layer, and only the *producing*
+/// half was deleted (`fc57b33`, "delete the data layer, keep the window
+/// manager"). It is shaped around [`Row`] — the semantic row vocabulary in
+/// [`super::row`], which `grid`, `render` and `table` all still speak — and not
+/// around the widget trait that was removed: it takes a slice of rows, a theme
+/// and a scroll offset, and knows nothing about where they came from. The
+/// `View` of `docs/planning/console-plugins.md` §6 renders a materialised table
+/// for a pane, and this is what it draws with; re-deriving it later would mean
+/// re-deriving the two defects the tests below pin — column widths measured in
+/// characters rather than columns, and widths measured over rows below the fold
+/// so the table jumped sideways as the wheel moved.
+///
+/// Both of those tests call this directly and would have to go with it, and
+/// with them the record of the bugs. Kept, tested, and named here so the next
+/// dead-code sweep reads this instead of guessing.
+#[allow(dead_code)]
 fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usize, live: bool) {
     if rows.is_empty() {
         f.render_widget(Paragraph::new(Line::styled("no data", theme.muted())), area);

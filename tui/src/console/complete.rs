@@ -421,7 +421,6 @@ mod tests {
             tabs: vec!["monitor".into(), "activity".into(), "markets".into()],
             focused_tab: "monitor".into(),
             focused_pane: "bots".into(),
-            ..Sources::default()
         }
     }
 
