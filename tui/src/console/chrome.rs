@@ -43,12 +43,18 @@ use super::trie::WhichKey;
 /// Work in progress, reported by a plugin or a subsystem.
 ///
 /// The status bar is the console's ONE progress surface. Anything long-running
-/// — a data source doing its first load, a widget fetching a page, a job the
-/// engine is grinding through — sends a
-/// [`Request::Progress`](crate::console::widget::Request::Progress) and appears
-/// here. There is nothing to register: a subsystem says what it is doing and how
-/// far along it is, and the console decides how that looks, which is what keeps
-/// one plugin's idea of a progress bar from drifting from another's.
+/// — a data source doing its first load, a pane fetching a page, a job the
+/// engine is grinding through — reports what it is doing and how far along it
+/// is, and appears here. There is nothing to register, and the console decides
+/// how it LOOKS, which is what keeps one plugin's idea of a progress bar from
+/// drifting from another's.
+///
+/// **Dormant, not dead.** `App::progress_view` still builds this every frame
+/// and the renderer below still draws it, but the map it reads is never filled:
+/// the widget layer that raised progress requests was deleted, so today the
+/// view is always `None`. The component is kept because it is generic — a
+/// label, a fraction and a count — and the plugin-node rebuild needs exactly
+/// this surface back.
 ///
 /// The bar is the LAST thing to get space and the first to give it up. It sits
 /// between the message and the clock, and on a narrow terminal it is dropped
@@ -564,14 +570,17 @@ const GUTTER: usize = 3;
 /// for a while the only thing, which is how its geometry ended up written into
 /// its renderer.
 ///
-/// It is a surface because more than one thing wants it. A widget — and in this
-/// console a widget IS the plugin, a Rust type implementing
-/// [`Widget`](crate::console::widget::Widget) — can raise
-/// [`Request::Drawer`](crate::console::widget::Request::Drawer) and get the same
-/// panel, the same cap and the same anchoring as the built-in overlay, rather
-/// than inventing a rectangle at the bottom of the screen and getting the edge
-/// cases wrong. There is nothing to register and no second layout path: a
-/// plugin hands over a title and some lines.
+/// It is a surface because more than one thing wants it. A plugin can ask for
+/// the drawer and get the same panel, the same cap and the same anchoring as
+/// the built-in overlay, rather than inventing a rectangle at the bottom of the
+/// screen and getting the edge cases wrong. There is nothing to register and no
+/// second layout path: a plugin hands over a title and some lines.
+///
+/// **Dormant, not dead**, in the same way [`Progress`] is: `App` still holds an
+/// `Option<Panel>` and still draws it through [`render_panel`], but nothing
+/// sets it since the widget layer was deleted. Kept because the type is two
+/// plain fields and the drawer geometry around it is the part that is expensive
+/// to get right again.
 pub struct Panel {
     /// Shown on the drawer's top edge, so the operator knows what is talking.
     pub title: String,
@@ -780,7 +789,11 @@ pub fn render_drawer(
     // Anything that did not fit is COUNTED here. A drawer that quietly listed
     // two thirds of the keys reads as "these are the keys", and the operator
     // concludes the one they wanted does not exist.
-    let hidden = entries.len().saturating_sub(l.cols * l.rows);
+    //
+    // Through `drawer_overflow`, not the same subtraction written out again:
+    // the two had drifted apart into a rule and a copy of the rule, and only
+    // the copy was on screen.
+    let hidden = drawer_overflow(entries, area.width, max_rows);
     if hidden > 0 {
         footer.push(Span::styled(
             format!(" +{hidden} more "),
@@ -1346,11 +1359,15 @@ mod tests {
 
     #[test]
     fn the_popup_lists_offers_with_the_selection_first() {
+        // A live pool: `:workspace` completes against the tab labels. It was
+        // `:new` against entity types, which is neither a command nor a pool
+        // any more — a renderer test should not be the last thing keeping a
+        // deleted completion alive.
         let src = Sources {
-            types: vec!["trader".into(), "team".into()],
+            tabs: vec!["trader".into(), "team".into()],
             ..Sources::default()
         };
-        let c = Completion::compute("new t", &src).expect("offers");
+        let c = Completion::compute("workspace t", &src).expect("offers");
         let lines = draw(40, 6, |f, area, theme| {
             let anchor = Rect::new(0, 5, area.width, 1);
             let popup = popup_area(anchor, area, &c).expect("room for a popup");
@@ -1363,7 +1380,7 @@ mod tests {
             "and the rest: {lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains('◆')),
+            lines.iter().any(|l| l.contains('▪')),
             "each offer carries its kind glyph: {lines:?}"
         );
     }
@@ -1374,10 +1391,10 @@ mod tests {
     #[test]
     fn a_popup_never_asks_for_more_room_than_there_is() {
         let src = Sources {
-            types: (0..40).map(|i| format!("type{i:02}")).collect(),
+            tabs: (0..40).map(|i| format!("tab{i:02}")).collect(),
             ..Sources::default()
         };
-        let c = Completion::compute("new ", &src).expect("offers");
+        let c = Completion::compute("workspace ", &src).expect("offers");
         let screen = Rect::new(0, 0, 80, 24);
         let area = popup_area(Rect::new(0, 23, 80, 1), screen, &c).expect("room");
         assert!(area.height as usize <= MAX_ROWS);

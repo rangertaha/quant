@@ -246,11 +246,11 @@ mod tests {
     /// A TOML config file is checked with the TOML parser.
     ///
     /// Regression: the startup health re-check called `serde_json::from_str` on
-    /// `settings`, `theme` and `sources` — all three of which are TOML and are
-    /// seeded by `ensure` — so on every run after the first all three were
-    /// reported `Down` with "not JSON: expected value at line 1 column 1" while
-    /// loading perfectly. A board that calls a working file broken trains the
-    /// operator to ignore it.
+    /// `settings` and `theme` — both of which are TOML and are seeded by
+    /// `ensure` — so on every run after the first they were reported `Down`
+    /// with "not JSON: expected value at line 1 column 1" while loading
+    /// perfectly. A board that calls a working file broken trains the operator
+    /// to ignore it.
     #[test]
     fn a_seeded_toml_file_is_readable_by_the_parser_its_name_implies() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -280,20 +280,21 @@ mod tests {
 
     /// The templates that are EMPTY ON PURPOSE contain no active setting.
     ///
-    /// Three of the seeded files exist to be read and uncommented, not to take
-    /// effect: theme, commands and actions. Their own docs say so, and the reason
-    /// is that an active line PINS the value — a later change to the built-in
-    /// default would never reach an operator who had started the console once,
-    /// and they would have no way to know why.
+    /// Four of the seeded files exist to be read and uncommented, not to take
+    /// effect: theme, commands, actions and middleware. Their own docs say so,
+    /// and the reason is that an active line PINS the value — a later change to
+    /// the built-in default would never reach an operator who had started the
+    /// console once, and they would have no way to know why.
     ///
     /// `theme.toml` shipped `border_type = "plain"` uncommented, which pinned it
     /// exactly that way. The round-trip test above could not catch it: it compares
     /// the seeded file against the built-in default, and they agreed — the pinning
     /// only bites when the default LATER changes.
     ///
-    /// `sources.toml` and `keybindings.toml` are deliberately not in this list:
-    /// the first ships the built-in sources as real entries, and the second is
-    /// asserted to bind nothing by the test above.
+    /// `keybindings.toml` and `settings.toml` are deliberately not in this
+    /// list: the first is asserted to bind nothing by the test above, and the
+    /// second ships two active keys whose values ARE the built-in defaults and
+    /// are round-tripped against them.
     #[test]
     fn the_empty_on_purpose_templates_have_no_active_setting() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -460,6 +461,136 @@ mod tests {
                  a file the console only reads as a fallback"
             );
         }
+    }
+
+    /// Every command a seeded TEMPLATE names must resolve in the real registry.
+    ///
+    /// This is the class behind a whole family of bugs, not one instance. The
+    /// templates are hand-written strings that DUPLICATE the command registry —
+    /// `keybindings.toml` names actions, `commands.toml` names commands to
+    /// describe, and every file's comments point at `:verbs` — and nothing
+    /// linked the two. So `:sources` and `:new` could be deleted from
+    /// [`super::super::command::ALL`] while a fresh install went on seeding a
+    /// keybinding for them: the operator presses the key, nothing happens, and
+    /// the file they were told to read says it should. Worse, an unknown
+    /// binding action is only reported when the KEY IS PRESSED, so the seeded
+    /// lie is silent until someone trips over it.
+    ///
+    /// Now removing a command fails the build here instead of shipping.
+    ///
+    /// Deliberately a test and not a generator: the templates are prose as much
+    /// as they are config, and prose is worth writing by hand. What must not be
+    /// by hand is the CHECK that the prose is still true.
+    #[test]
+    fn no_seeded_template_names_a_command_that_does_not_exist() {
+        // What an action may name: a `:` command (by any spelling — an alias
+        // resolves), or one of the tree verbs the window layer handles itself.
+        // The verb list is DERIVED from the built-in bindings rather than
+        // re-typed here, or this test would be a third copy of the same list
+        // and free to drift exactly like the templates did.
+        let verbs: std::collections::HashSet<String> =
+            super::super::trie::default_bindings_with("alt")
+                .into_iter()
+                .flat_map(|b| {
+                    let first = b.action.split_whitespace().next().unwrap_or("").to_string();
+                    [b.action, first]
+                })
+                .collect();
+        let is_action = |name: &str| {
+            super::super::command::resolve(name).is_some() || verbs.contains(name)
+        };
+        // `key = "value"`, with any trailing comment ignored — the templates
+        // show their examples as commented-out config, which is exactly the
+        // form that goes stale unnoticed.
+        let value_of = |line: &str, key: &str| -> Option<String> {
+            let (k, v) = line.split_once('=')?;
+            (k.trim() == key).then(|| ())?;
+            let v = v.trim_start();
+            let rest = v.strip_prefix('"')?;
+            let end = rest.find('"')?;
+            Some(rest[..end].to_string())
+        };
+
+        let dir = std::path::Path::new("/tmp");
+        let mut checked = 0usize;
+        for f in all(dir) {
+            let file = f.path.file_name().expect("a file name").to_string_lossy().to_string();
+            let mut in_descriptions = false;
+            for (n, line) in f.default.lines().enumerate() {
+                let at = format!("{file} line {}", n + 1);
+                // A commented-out example is still a claim about what exists.
+                let bare = line.trim().trim_start_matches('#').trim();
+
+                // 1. A binding's action — `action = "close"`.
+                if let Some(v) = value_of(bare, "action") {
+                    let verb = v.split_whitespace().next().unwrap_or(&v);
+                    checked += 1;
+                    assert!(
+                        is_action(verb),
+                        "{at}: action `{verb}` is neither a `:` command nor a tree verb \
+                         — this template seeds a key that does nothing"
+                    );
+                }
+
+                // 2. A pane kind — `kind = "table"`. The authoritative list is
+                //    `kind::catalog`, and a template naming anything else seeds
+                //    a pane that draws as missing.
+                if let Some(v) = value_of(bare, "kind") {
+                    checked += 1;
+                    assert!(
+                        super::super::kind::is_known(&v),
+                        "{at}: `{v}` is not a pane kind this console can place"
+                    );
+                }
+
+                // 3. `commands.toml`'s description keys, which are command
+                //    names — the loader reports an unknown one at runtime, and
+                //    a SEEDED file must never be the thing that trips it.
+                if bare.starts_with("[descriptions]") {
+                    in_descriptions = true;
+                } else if in_descriptions {
+                    if let Some((k, _)) = bare.split_once('=') {
+                        let k = k.trim();
+                        let is_name = !k.is_empty()
+                            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '!');
+                        if is_name {
+                            checked += 1;
+                            assert!(
+                                super::super::command::resolve(k).is_some(),
+                                "{at}: `{k}` is described in commands.toml but is not a command"
+                            );
+                        }
+                    }
+                }
+
+                // 4. A command named in PROSE — the templates spell one as
+                //    `` `:verb` ``, so the backtick is what makes this precise
+                //    enough to run over free text without matching every colon
+                //    in a sentence.
+                for m in line.split("`:").skip(1) {
+                    let verb: String = m
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .collect();
+                    // `` `:` `` on its own is the concept, not a command.
+                    if verb.is_empty() {
+                        continue;
+                    }
+                    checked += 1;
+                    assert!(
+                        super::super::command::resolve(&verb).is_some(),
+                        "{at}: this template tells the operator about `:{verb}`, \
+                         which is not a command"
+                    );
+                }
+            }
+        }
+        // The scan finding nothing would make every assertion above vacuous,
+        // which is the failure mode a class test has that a normal one does not.
+        assert!(
+            checked >= 8,
+            "the scan matched {checked} names — it has stopped reading the templates"
+        );
     }
 
     #[test]

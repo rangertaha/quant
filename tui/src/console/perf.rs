@@ -23,8 +23,24 @@
 //! places, and a redraw that produces a byte-identical screen is work the
 //! operator paid for and did not receive.
 //!
-//! Per-widget `view()` timing is here so a slow frame can NAME the widget
-//! rather than leaving the whole frame under suspicion.
+//! # The keyed half currently has no producer
+//!
+//! [`Perf::widget`] and [`Perf::by_widget`] break a slow frame down by SOURCE,
+//! so a stall can be NAMED rather than leaving every pane on screen under
+//! suspicion. Nothing records into it today: the widget layer that called it
+//! was deleted, and [`render::Ctx::measuring`](super::render::Ctx::measuring)
+//! still takes the handle but never times anything with it.
+//!
+//! It is kept, and kept whole, for two reasons. The reporting side is still
+//! called — `App::publish_perf` reads [`Perf::by_widget`] every heartbeat — so
+//! it cannot go without editing a caller. And the mechanism is generic: a
+//! string key and a `Duration`, with nothing about it tied to the trait that
+//! used to feed it. When the console is rebuilt on self-describing plugin
+//! nodes the same aggregation is what answers "which PANE is slow" or "which
+//! SUBSCRIPTION is slow" — a different key, not a different mechanism.
+//!
+//! The frame half above it is live and measured every frame; only the key is
+//! waiting for its next producer.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -36,7 +52,11 @@ use std::time::{Duration, Instant};
 /// hides a stall behind an hour of idle frames.
 const WINDOW: usize = 240;
 
-/// One widget's `view()` cost, aggregated.
+/// One key's render cost, aggregated.
+///
+/// The key was a widget kind; see the module docs — nothing records into it at
+/// present, and the next producer is expected to key it by pane or by
+/// subscription rather than by widget.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Stat {
     pub calls: u64,
@@ -79,7 +99,7 @@ pub struct Perf {
     /// widget rendered, and the operator saw exactly what they were already
     /// looking at.
     pub wasted: u64,
-    /// `view()` cost by widget kind.
+    /// Render cost by key. **No producer right now** — see the module docs.
     widgets: BTreeMap<String, Stat>,
     /// When the window started, for a frames-per-second figure that is measured
     /// rather than assumed.
@@ -107,7 +127,11 @@ impl Perf {
         self.frames.push_back(took);
     }
 
-    /// Record one widget `view()` call.
+    /// Record one keyed render call.
+    ///
+    /// **Currently has no caller.** The widget layer that used to call it was
+    /// deleted; the mechanism is kept because [`Perf::by_widget`] is still read
+    /// and because the key is just a string — see the module docs.
     pub fn widget(&mut self, kind: &str, took: Duration) {
         self.widgets.entry(kind.to_string()).or_default().add(took);
     }
@@ -149,8 +173,11 @@ impl Perf {
         (secs > 0.5).then(|| self.drawn as f64 / secs)
     }
 
-    /// Per-widget costs, worst mean first — the ordering an operator wants,
-    /// since the question is always "which one is slow".
+    /// Keyed costs, worst mean first — the ordering an operator wants, since
+    /// the question is always "which one is slow".
+    ///
+    /// Read live by `App::publish_perf`, and empty until something calls
+    /// [`Perf::widget`] again.
     pub fn by_widget(&self) -> Vec<(String, Stat)> {
         let mut v: Vec<(String, Stat)> = self
             .widgets

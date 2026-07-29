@@ -31,21 +31,14 @@ path = "src/lib.rs"
 name = "quantui"
 path = "src/main.rs"
 
-# The console's development server: fake data on the routes the console reads,
-# so `tui/` can be built and driven without `quant serve` — the runtime half of
-# the same independence Cargo.toml enforces at compile time. It shares the
-# crate's existing dependencies and adds none: the HTTP server it needs is a few
-# hundred lines on `std::net`, where a framework would put the server's tree back
-# into the lockfile. Development only; it serves invented data.
-
 [dependencies]
 # --- errors ---
 anyhow = "1"
 thiserror = "2"
 
 # --- async runtime & HTTP: the console's only channel to the server ---
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 # --- serialization ---
 serde = { version = "1", features = ["derive"] }
@@ -62,20 +55,11 @@ crossterm = "0.29.0"
 ratatui = "0.30"
 
 # --- cli ---
-tracing = "0.1"
-clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+clap = { version = "4", features = ["derive", "wrap_help"] }
 directories = "6"
-chrono = { version = "0.4", features = ["serde"] }
-# Session-token hashing and unique temp-file names for atomic config writes.
-sha2 = "0.10"
-# Entity ids and type names are spliced into URL paths. Encoding them is the only
-# way to be sure a value cannot retarget the request — a blocklist of dangerous
-# characters is a list somebody has to remember to extend, and the one here
-# already missed `?` and `#`. Already in the tree via reqwest, so it costs no
-# new compilation.
-percent-encoding = "2"
+chrono = "0.4"
+# Unique temp-file names for atomic config writes.
 uuid = { version = "1", features = ["v4"] }
-edtui = { version = "0.11.6", default-features = false }
 
 # Superuser (uid 0) detection for platform-aware path resolution — Unix only;
 # Windows has no uid concept and falls back to per-user paths.
@@ -83,5 +67,4 @@ edtui = { version = "0.11.6", default-features = false }
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = "3"

@@ -8,8 +8,8 @@
 //! after that it completes that command's arguments.
 //!
 //! Context-sensitivity is the whole value. A flat list of every command and
-//! every entity type would "work" and be useless: `:new ` should offer the four
-//! things you can create, not eleven verbs you cannot.
+//! every workspace name would "work" and be useless: `:workspace ` should offer
+//! the workspaces you can go to, not the verbs you cannot.
 //!
 //! Neither half touches the terminal. The popup that draws this lives in
 //! `ui.rs`; here it is a scored, sorted list of strings.
@@ -20,8 +20,6 @@ pub enum Kind {
     Command,
     /// A sub-command word, e.g. the `tab` of `:rename tab`.
     Verb,
-    /// An entity type name.
-    Type,
     /// A widget kind.
     Widget,
     /// A root tab.
@@ -36,7 +34,6 @@ impl Kind {
         match self {
             Kind::Command => "▸",
             Kind::Verb => "·",
-            Kind::Type => "◆",
             Kind::Widget => "◇",
             Kind::Tab => "▪",
         }
@@ -58,8 +55,6 @@ pub struct Candidate {
 /// the app's business.
 #[derive(Debug, Default, Clone)]
 pub struct Sources {
-    /// Entity type names, from `/entity/types`.
-    pub types: Vec<String>,
     /// Root tab labels.
     pub tabs: Vec<String>,
     /// The focused tab's STORED name, and the focused pane's — what `:rename`
@@ -197,7 +192,7 @@ pub const MAX_ROWS: usize = 10;
 
 /// The byte offset and text of the token the cursor sits in — the last
 /// whitespace-separated word, or an empty token when the line ends in a space
-/// (so `:new ` offers every type rather than re-offering `new`).
+/// (so `:rename ` offers what it can rename rather than re-offering `rename`).
 fn token_at_end(input: &str) -> (usize, &str) {
     match input.rfind(char::is_whitespace) {
         Some(i) => {
@@ -246,33 +241,67 @@ fn offer(input: &str, src: &Sources) -> Vec<Candidate> {
     scored.into_iter().map(|(_, c)| c).collect()
 }
 
-/// What a command's arguments can be. Resolving the verb through
-/// [`resolve`](super::command::resolve) means an alias completes the same as
-/// its canonical name
-/// — `:s ` offers what `:search ` offers.
+/// The words already typed after the verb, and what the console knows, to the
+/// candidates for the word being typed now.
+type ArgumentPool = fn(&[&str], &Sources) -> Vec<(String, Kind)>;
+
+/// Which commands complete their arguments, and how.
+///
+/// **A table, not match arms, because a table can be WALKED.** The first word of
+/// the line is offered straight out of [`command::ALL`](super::command::ALL), so
+/// it cannot disagree with the registry; the argument completers are the half
+/// that can, because each one names its command by hand. When a command is
+/// deleted from the registry its arm here stays behind as a rule that never
+/// fires again, and nothing says so — which is exactly what happened to `:new`'s
+/// entity-type completion, which outlived the `new` command.
+///
+/// `every_argument_completer_names_a_command` walks this table and resolves each
+/// name against the registry, so that drift is a failing test instead of dead
+/// code nobody reads.
+///
+/// Canonical names only, never aliases: [`argument_pool`] resolves the typed
+/// verb before looking here, so `:s ` offers what `:search ` offers.
+const ARGUMENT_POOLS: &[(&str, ArgumentPool)] = &[
+    ("workspace", workspace_arguments),
+    ("rename", rename_arguments),
+];
+
+/// What a command's arguments can be — nothing, unless it is in
+/// [`ARGUMENT_POOLS`].
+///
+/// A command not in the table offers nothing rather than something wrong:
+/// `:search`/`:find` take free text, and Tab overwriting what was typed with an
+/// unrelated word is worse than Tab doing nothing.
 fn argument_pool(verb: &str, rest: &[&str], src: &Sources) -> Vec<(String, Kind)> {
     let name = super::command::resolve(verb)
         .map(|c| c.name)
         .unwrap_or(verb);
-    let list = |v: &[String], k: Kind| v.iter().map(|s| (s.clone(), k)).collect();
-    match (name, rest) {
-        ("new", []) => list(&src.types, Kind::Type),
-        ("workspace", []) => list(&src.tabs, Kind::Tab),
-        // `:rename` offers what it can rename, then the CURRENT name — so the
-        // command form costs a Tab press instead of retyping a name you can see
-        // on screen. That is the whole objection to renaming by command, and it
-        // is answered by completion rather than by a second UI.
-        ("rename", []) => ["tab", "widget"]
+    ARGUMENT_POOLS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or_else(Vec::new, |(_, pool)| pool(rest, src))
+}
+
+/// `:workspace ` offers the workspaces there are to go to.
+fn workspace_arguments(rest: &[&str], src: &Sources) -> Vec<(String, Kind)> {
+    match rest {
+        [] => src.tabs.iter().map(|t| (t.clone(), Kind::Tab)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `:rename` offers what it can rename, then the CURRENT name — so the command
+/// form costs a Tab press instead of retyping a name you can see on screen. That
+/// is the whole objection to renaming by command, and it is answered by
+/// completion rather than by a second UI.
+fn rename_arguments(rest: &[&str], src: &Sources) -> Vec<(String, Kind)> {
+    match rest {
+        [] => ["tab", "widget"]
             .iter()
             .map(|s| ((*s).to_string(), Kind::Verb))
             .collect(),
-        ("rename", ["tab"]) => vec![(src.focused_tab.clone(), Kind::Tab)],
-        ("rename", ["widget"]) | ("rename", ["pane"]) => {
-            vec![(src.focused_pane.clone(), Kind::Widget)]
-        }
-        // `:search`/`:find` take free text, and everything else takes nothing.
-        // Offering a wrong list is worse than offering none: Tab would overwrite
-        // what was typed with something unrelated.
+        ["tab"] => vec![(src.focused_tab.clone(), Kind::Tab)],
+        ["widget"] | ["pane"] => vec![(src.focused_pane.clone(), Kind::Widget)],
         _ => Vec::new(),
     }
 }
@@ -291,15 +320,15 @@ fn argument_pool(verb: &str, rest: &[&str], src: &Sources) -> Vec<(String, Kind)
 ///
 /// `to_ascii_lowercase` was the whole fold, so a candidate that needs any other
 /// alphabet could never be offered although the doc says "case-insensitively" —
-/// `:new ü` matched nothing against an entity type named `Ürün`, and the popup
-/// did not appear at all.
+/// `ü` matched nothing against a workspace named `Ürün`, and the popup did not
+/// appear at all.
 ///
 /// The FIRST character of the full lowering, not the whole of it: a proper fold
 /// can change length (`İ` lowers to two characters), and `score` returns match
 /// positions into the haystack that the renderer highlights. A fold that shifted
 /// those indices would underline the wrong letters, which is a worse bug than
 /// the one being fixed. One-to-one is exact for Latin, Greek and Cyrillic, which
-/// is every alphabet a source name or an entity type here is written in.
+/// is every alphabet a workspace or pane name here is written in.
 fn fold(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
@@ -389,10 +418,10 @@ mod tests {
 
     fn sources() -> Sources {
         Sources {
-            types: vec!["trader".into(), "team".into(), "instrument".into()],
-            tabs: vec!["monitor".into(), "activity".into()],
+            tabs: vec!["monitor".into(), "activity".into(), "markets".into()],
             focused_tab: "monitor".into(),
             focused_pane: "bots".into(),
+            ..Sources::default()
         }
     }
 
@@ -429,36 +458,80 @@ mod tests {
         assert!(rank("s", "split-rows") > rank("s", "focus"));
     }
 
+    /// The first word IS the registry: every command in `command::ALL` is
+    /// offered, and typing one in full offers it first — so a command added to
+    /// or removed from the registry is completable, or not, without anyone
+    /// touching this module.
     #[test]
-    fn the_first_word_completes_commands() {
+    fn the_first_word_completes_every_command_in_the_registry() {
         let all = texts("");
-        assert!(all.contains(&"quit".to_string()));
         assert_eq!(all.len(), super::super::command::ALL.len());
+        for c in super::super::command::ALL {
+            assert!(
+                all.contains(&c.name.to_string()),
+                "`{}` is a command but Tab does not offer it",
+                c.name
+            );
+            assert_eq!(
+                texts(c.name).first().map(String::as_str),
+                Some(c.name),
+                "typing `{}` in full offers it first",
+                c.name
+            );
+        }
         // And it narrows as you type.
         assert!(texts("zzz").is_empty());
+    }
+
+    /// EVERY argument completer names a command that still exists.
+    ///
+    /// The first word comes straight from the registry and so cannot drift; the
+    /// per-command argument pools are the half that can, because each names its
+    /// command by hand. `:new` completed entity types for as long as it took
+    /// someone to notice that the `new` command had been deleted — this walks
+    /// the table so the next one fails a test instead.
+    #[test]
+    fn every_argument_completer_names_a_command_that_exists() {
+        for (name, _) in ARGUMENT_POOLS {
+            let found = super::super::command::resolve(name).unwrap_or_else(|| {
+                panic!(
+                    "complete.rs completes arguments for `:{name}`, which is not a \
+                     command in command::ALL — the completer and the command \
+                     registry have drifted"
+                )
+            });
+            assert_eq!(
+                found.name, *name,
+                "`{name}` is an alias of `{}`; argument pools are looked up by \
+                 canonical name, so this arm would never fire",
+                found.name
+            );
+        }
     }
 
     /// The reason to have sources at all: what is on offer depends on the verb.
     #[test]
     fn arguments_complete_against_the_right_pool() {
         assert_eq!(
-            texts("new "),
+            texts("workspace "),
             vec![
-                "instrument".to_string(),
-                "team".to_string(),
-                "trader".to_string()
+                "activity".to_string(),
+                "markets".to_string(),
+                "monitor".to_string()
             ]
         );
-        // Fuzzy, so `tr` also finds ins**tr**ument — but the prefix match wins
-        // the top slot, which is the one Tab takes.
-        assert_eq!(texts("new tr")[0], "trader");
-        assert!(texts("new tr").contains(&"instrument".to_string()));
+        // Fuzzy, so `mrk` finds ma**rk**ets without being its prefix.
+        assert_eq!(texts("workspace mrk"), vec!["markets".to_string()]);
         assert_eq!(texts("tab mon"), vec!["monitor".to_string()]);
         // Free-text commands offer nothing rather than something wrong.
         assert!(texts("search ").is_empty());
         assert!(texts("find any").is_empty());
         // A command that takes no argument offers nothing for a second word.
         assert!(texts("quit ").is_empty());
+        // And a word that is no longer a command offers nothing at all, rather
+        // than a pool left behind by the command that used to take it.
+        assert!(texts("new ").is_empty());
+        assert!(texts("sources ").is_empty());
     }
 
     /// An alias must complete like the command it names, or `:s` and `:search`
@@ -470,16 +543,21 @@ mod tests {
         // some other pool.
         assert_eq!(texts("s "), texts("search "));
         assert_eq!(texts("f "), texts("find "));
+        // And an alias of a command that DOES complete gets the same pool, which
+        // is what the table being keyed by canonical name buys.
+        assert_eq!(texts("ws "), texts("workspace "));
+        assert_eq!(texts("tab "), texts("workspace "));
+        assert!(!texts("ws ").is_empty(), "and it is not empty either way");
     }
 
     #[test]
     fn the_token_under_the_cursor_is_the_last_word() {
         assert_eq!(token_at_end(""), (0, ""));
-        assert_eq!(token_at_end("new"), (0, "new"));
-        // A trailing space starts a NEW, empty token — so `:new ` offers every
-        // type instead of re-offering `new`.
-        assert_eq!(token_at_end("new "), (4, ""));
-        assert_eq!(token_at_end("new tr"), (4, "tr"));
+        assert_eq!(token_at_end("rename"), (0, "rename"));
+        // A trailing space starts a NEW, empty token — so `:rename ` offers what
+        // can be renamed instead of re-offering `rename`.
+        assert_eq!(token_at_end("rename "), (7, ""));
+        assert_eq!(token_at_end("rename ta"), (7, "ta"));
     }
 
     /// Tab inserts the highlighted offer; Tab again moves to the next one and
@@ -488,21 +566,21 @@ mod tests {
     #[test]
     fn tab_cycles_through_the_offers_against_the_typed_stem() {
         let src = sources();
-        let mut c = Completion::compute("new t", &src).expect("offers");
+        let mut c = Completion::compute("workspace t", &src).expect("offers");
         let names: Vec<&str> = c.items.iter().map(|i| i.text.as_str()).collect();
-        assert_eq!(names, ["team", "trader", "instrument"]);
+        assert_eq!(names, ["activity", "markets", "monitor"]);
 
         // First Tab takes the highlighted offer rather than stepping past it.
-        assert_eq!(c.cycle("new t", 1), "new team");
+        assert_eq!(c.cycle("workspace t", 1), "workspace activity");
         assert_eq!(c.sel, 0);
         // Second Tab moves on, replacing the first insertion.
-        assert_eq!(c.cycle("new t", 1), "new trader");
+        assert_eq!(c.cycle("workspace t", 1), "workspace markets");
         assert_eq!(c.sel, 1);
-        assert_eq!(c.cycle("new t", 1), "new instrument");
+        assert_eq!(c.cycle("workspace t", 1), "workspace monitor");
         // And it wraps.
-        assert_eq!(c.cycle("new t", 1), "new team");
+        assert_eq!(c.cycle("workspace t", 1), "workspace activity");
         // Shift-Tab goes back the other way.
-        assert_eq!(c.cycle("new t", -1), "new instrument");
+        assert_eq!(c.cycle("workspace t", -1), "workspace monitor");
     }
 
     /// Browsing moves the highlight only; the line is untouched until Tab
@@ -511,7 +589,7 @@ mod tests {
     #[test]
     fn arrows_browse_the_list_and_tab_commits_what_is_highlighted() {
         let src = sources();
-        let mut c = Completion::compute("new t", &src).expect("offers");
+        let mut c = Completion::compute("workspace t", &src).expect("offers");
         assert_eq!(c.sel, 0);
 
         c.select(1);
@@ -521,11 +599,11 @@ mod tests {
         assert_eq!(c.sel, 2);
 
         // Tab now takes the highlighted one, not the one after it.
-        assert_eq!(c.cycle("new t", 1), "new instrument");
+        assert_eq!(c.cycle("workspace t", 1), "workspace monitor");
         assert_eq!(c.sel, 2);
 
         // And it wraps in both directions.
-        let mut c = Completion::compute("new t", &src).expect("offers");
+        let mut c = Completion::compute("workspace t", &src).expect("offers");
         c.select(-1);
         assert_eq!(c.sel, c.items.len() - 1, "up from the top wraps to the end");
         c.select(1);
@@ -545,6 +623,8 @@ mod tests {
         let src = sources();
         assert!(Completion::compute("zzz", &src).is_none());
         assert!(Completion::compute("search ", &src).is_none());
+        // Including for a verb the registry no longer has.
+        assert!(Completion::compute("new t", &src).is_none());
     }
 
     #[test]

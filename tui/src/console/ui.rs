@@ -19,7 +19,29 @@
 // screen that needs them is converted. Each is fully tested, so an unused one
 // is a not-yet-adopted element rather than dead weight — but it IS unused, and
 // saying so here beats letting the warning be silenced invisibly at the call
-// site. `Select`/`TextInput` editing arrives with the modal's edit stage.
+// site.
+//
+// **The currently uncalled ones, and why they are still here.** The console's
+// data/plugin layer was deleted, taking the config editor and every widget
+// with it, so the elements those screens drew are now callerless. A sweep that
+// treats "no caller" as "dead" would take the form controls with them, and the
+// replacement needs exactly those: `tui/docs/planning/console-plugins.md` §5
+// specifies a config UI GENERATED from each node's manifest — "an enum is a
+// picker", `params[]`/`fields`/`actions` rendered by one form renderer. That
+// renderer is [`FocusList`] (which row has the keyboard) over [`TextInput`] and
+// [`Select`] (the row editors) under [`buttons`] (the `actions` footer). The
+// four are one set; keeping three and dropping the fourth only guarantees it
+// gets re-invented differently.
+//
+// [`slide_reveal`] and [`slide_up_rect`] are the drawing half of an animation
+// whose OTHER half is still live and operator-visible: `settings.slide_ms` is a
+// documented knob in the generated `settings.toml`, and `App::repaint_interval`
+// still yields 16ms frames while a slide is in flight. They also carry a fix for
+// a shipped crash (see `crate::clamped`), which a re-derivation would not.
+//
+// What was NOT kept, so the reasoning is symmetrical: `rule_row` and `add_row`
+// were the deleted config editor's FILTERS/ALERTS panel rows, and `rule`/`field`
+// were one-line display helpers for detail panes that no longer exist.
 
 
 use ratatui::layout::Rect;
@@ -154,6 +176,16 @@ pub const SLIDE_MS: u128 = 140;
 /// step would run at whatever rate the terminal happens to deliver them and the
 /// same animation would take a different wall-clock time on every machine.
 /// Always reveals at least one row, so the panel is never invisible-but-open.
+///
+/// **No caller today — deliberately retained**, with [`slide_up_rect`]. The last
+/// sliding panel (the which-key drawer / find palette) became a float, but the
+/// REST of the animation is still live and operator-visible: `settings.slide_ms`
+/// is a documented knob in the generated `settings.toml`, and
+/// `App::repaint_interval` still yields 16ms frames while a slide is in flight.
+/// Only the drawing half is missing a caller. It also carries the fix for one of
+/// the three shipped `Ord::clamp` crashes named in [`crate::clamped`]'s doc —
+/// `clamp(1, height)` with `height == 0`, which aborted inside `Terminal::draw`
+/// and stranded the terminal in raw mode. A re-derivation would not carry it.
 pub fn slide_reveal(height: u16, elapsed_ms: u128, slide_ms: u128) -> u16 {
     // A zero-height panel has nothing to reveal. Checked FIRST because the
     // clamp below is `clamp(1, height)`, and `Ord::clamp` PANICS when min > max
@@ -170,6 +202,9 @@ pub fn slide_reveal(height: u16, elapsed_ms: u128, slide_ms: u128) -> u16 {
 /// The rect for a panel of `height` sliding up from the bottom of `area`, with
 /// `revealed` rows currently on screen. Anchored to the bottom edge, so the
 /// panel appears to rise out of it rather than being clipped in place.
+///
+/// **No caller today — deliberately retained**; see [`slide_reveal`] for why the
+/// animation is only half-unwired rather than gone.
 pub fn slide_up_rect(
     area: ratatui::layout::Rect,
     width: u16,
@@ -184,22 +219,6 @@ pub fn slide_up_rect(
         width: w,
         height: h,
     }
-}
-
-/// A horizontal rule the width of an area — a section divider.
-pub fn rule(theme: &Theme, width: u16) -> Line<'static> {
-    Line::from(Span::styled(
-        "─".repeat(width as usize),
-        theme.border(false),
-    ))
-}
-
-/// A `label  value` row, with the label muted so the value reads first.
-pub fn field(theme: &Theme, label: &str, value: impl Into<String>) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{label:<9} "), theme.title()),
-        Span::raw(value.into()),
-    ])
 }
 
 /// **THE block caret** — the solid mark that says "your next character lands
@@ -222,10 +241,10 @@ pub fn caret(theme: &Theme) -> Span<'static> {
 
 /// **THE text INPUT row** — a label, the buffer, a caret, on a recessed ground.
 ///
-/// Sits beside the two things this module already had and did not join up:
-/// [`field`] is a label+value DISPLAY row, and [`TextInput`] is the buffer plus
-/// the readline edits — state, no drawing. Neither of them draws an editable
-/// line, so every surface that needed one drew its own.
+/// Sits beside the thing this module already had and did not join up:
+/// [`TextInput`] is the buffer plus the readline edits — state, no drawing. It
+/// does not draw an editable line, so every surface that needed one drew its
+/// own.
 ///
 /// One line, styled so it reads as somewhere you TYPE rather than as text that
 /// happens to be on screen. Reported by an operator twice, in these words:
@@ -424,18 +443,6 @@ pub fn mnemonic_at(label: &str, key: Option<char>) -> usize {
         .find(|(_, c)| c.eq_ignore_ascii_case(&k))
         .map(|(b, _)| b)
         .unwrap_or(0)
-}
-
-/// The index a mnemonic selects, case-insensitively.
-///
-/// `keys` is the mnemonic per label. Falls back to each label's first letter
-/// when no keys are given, which is what every rail did before a tab needed a
-/// letter that was not its initial.
-pub fn rail_mnemonic_with(labels: &[&str], keys: &[char], c: char) -> Option<usize> {
-    if keys.is_empty() {
-        return rail_mnemonic(labels, c);
-    }
-    keys.iter().position(|k| k.eq_ignore_ascii_case(&c))
 }
 
 /// The index a label's FIRST letter selects, case-insensitively.
@@ -646,6 +653,14 @@ pub fn edit_end(buf: &mut String, chord: super::trie::Chord) -> bool {
 ///
 /// Owns only its buffer and caret; rendering is a pure function of them, so a
 /// caller keeps one per input and never has to reason about draw order.
+///
+/// **No production caller today — deliberately retained.** One of the four form
+/// controls (with [`Select`], [`FocusList`] and [`buttons`]) that the generated
+/// config UI in `tui/docs/planning/console-plugins.md` §5 renders a node's
+/// `params[]` with: this is the free-text param. `tiling`'s
+/// `the_same_reflexes_work_in_a_form_field` already holds it to the same
+/// `Ctrl-W` word boundary as [`edit_end`], which is the invariant a
+/// re-implementation would lose. Do not sweep it as dead.
 #[derive(Debug, Clone, Default)]
 pub struct TextInput {
     value: String,
@@ -843,6 +858,11 @@ impl TextInput {
 ///
 /// Closed it renders as `label ▾ value`; open it renders the options with the
 /// highlighted one marked, so the same element serves both states.
+///
+/// **No caller today — deliberately retained.** The generated config UI
+/// (`tui/docs/planning/console-plugins.md` §5) renders an enum param as a
+/// picker; this is that picker. Deleting it would have the form renderer
+/// re-derive open/closed state and wrapping cycle behaviour from scratch.
 #[derive(Debug, Clone, Default)]
 pub struct Select {
     options: Vec<String>,
@@ -941,80 +961,20 @@ impl Select {
     }
 }
 
-/// A **rule row** — the repeating element in `docs/dia/widget.png`.
-///
-/// The mock's FILTERS and ALERTS panels are the same shape: a row of cells
-/// (`field`, an operator, a value, and on ALERTS a severity) with a `×` to
-/// remove it. One element draws both, so the two panels cannot drift apart.
-///
-/// `widths` gives each cell its column so rows line up down the panel — the
-/// thing that makes a list of rules readable as a table rather than as text.
-pub fn rule_row(
-    theme: &Theme,
-    cells: &[&str],
-    widths: &[u16],
-    focused: bool,
-    removable: bool,
-) -> Line<'static> {
-    let mut spans = Vec::new();
-    for (i, cell) in cells.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(" │ ", theme.border(false)));
-        }
-        let w = widths.get(i).copied().unwrap_or(10) as usize;
-        // Truncate rather than wrap: a row that reflows breaks the columns. In
-        // COLUMNS, via `text::pad` — measuring and padding in characters is the
-        // mistake `text` exists to prevent, and these cells hold whatever the
-        // operator typed. A three-ideograph filter value counted as 3 was given
-        // 3 columns and drew 6, shifting the `×` and every cell after it out of
-        // line with the ASCII rows above.
-        let text = super::text::pad(cell, w, false);
-        let style = if focused && i == 0 {
-            theme.focus().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        spans.push(Span::styled(text, style));
-    }
-    if removable {
-        spans.push(Span::styled(
-            "  ×".to_string(),
-            if focused {
-                theme.status(crate::console::theme::Severity::Error)
-            } else {
-                theme.title()
-            },
-        ));
-    }
-    Line::from(spans)
-}
-
-/// The mock's **add row**: a prompt with a trailing `+`, always the last row of
-/// a rule list, so adding is where the eye already is.
-pub fn add_row(
-    theme: &Theme,
-    input: &TextInput,
-    placeholder: &str,
-    focused: bool,
-) -> Line<'static> {
-    let mut line = input.line(theme, "", placeholder, focused);
-    line.spans.push(Span::styled(
-        "  +".to_string(),
-        if focused {
-            theme.focus().add_modifier(Modifier::BOLD)
-        } else {
-            theme.title()
-        },
-    ));
-    line
-}
-
 /// A **form**: an ordered set of focusable rows with a moving selection.
 ///
 /// The console had this shape in three places already (the entity form, the
 /// picker, the grid's edit list) and each re-implemented "which row is focused,
 /// how do I move, how do I wrap". This owns only the selection — the caller
 /// supplies the rows, so it works for any content.
+///
+/// **No caller today — deliberately retained.** All three surfaces that had this
+/// shape went with the deleted data layer, but the generated config UI
+/// (`tui/docs/planning/console-plugins.md` §5) is a form over a manifest's
+/// `params[]`, and a form is exactly "an ordered set of focusable rows". This is
+/// the row cursor for it, [`set_len`](Self::set_len) included — the part a
+/// re-implementation forgets, and the reason a shrinking list used to leave the
+/// focus past its end.
 #[derive(Debug, Clone, Default)]
 pub struct FocusList {
     focused: usize,
@@ -1079,8 +1039,14 @@ impl FocusList {
 
 /// A row of buttons — `[ Save ]  [ Cancel ]` — with one focused.
 ///
-/// The mock puts Save and Cancel on every panel; this draws that row the same
-/// way wherever it appears.
+/// One drawing of that row wherever it appears, rather than one per panel.
+///
+/// **No caller today — deliberately retained.** The panels that used it were the
+/// deleted config editor's, but the generated config UI
+/// (`tui/docs/planning/console-plugins.md` §5) renders a manifest's `actions`,
+/// and this is the footer that draws them. Kept with [`FocusList`],
+/// [`TextInput`] and [`Select`]: those four ARE the form, and a set with one
+/// member missing is a set that gets re-invented inconsistently.
 pub fn buttons(theme: &Theme, labels: &[&str], focused: usize) -> Line<'static> {
     let mut spans = Vec::new();
     for (i, label) in labels.iter().enumerate() {
@@ -1213,33 +1179,37 @@ pub(crate) mod tests {
     /// again, and `popup_area` made it a third time — each in good faith,
     /// because nothing failed. A row builder that pads in `chars().count()`
     /// now fails the build.
+    ///
+    /// `rule_row` was one of the subjects here until the config editor it drew
+    /// was deleted. The rule outlives it: the builders that remain are held to
+    /// it, and a new one joins this test rather than getting its own.
     #[test]
     fn every_shared_row_builder_measures_in_columns() {
         let theme = Theme::dark();
-        let widths = [10u16, 8, 6];
         // The same shape twice: ASCII, then wide glyphs of the same CHARACTER
         // count. If a builder counts characters the two come out different
         // widths; if it counts columns they are identical.
-        let ascii = rule_row(&theme, &["abc", "de", "f"], &widths, false, true);
-        let wide = rule_row(&theme, &["比特币", "买入", "卖"], &widths, false, true);
-        assert_eq!(
-            ascii.width(),
-            wide.width(),
-            "rule_row: {:?} vs {:?}",
-            ascii.to_string(),
-            wide.to_string()
-        );
 
-        // And an over-long cell is cut to its budget rather than overrunning it
-        // — 20 ideographs are 40 columns, and a 6-column slot must stay 6.
-        let long = rule_row(&theme, &["x", "y", &"比".repeat(20)], &widths, false, true);
-        assert_eq!(long.width(), ascii.width(), "an over-long cell is cut, not spilled");
-
-        // `result_spans` — the finder / completion / action-menu row — is held to
-        // the same rule.
+        // `result_spans` — the finder / completion / action-menu row.
         let a = Line::from(result_spans(&theme, " 1 ", "abcde", &[], false, 20));
         let w = Line::from(result_spans(&theme, " 1 ", "比特币买入", &[], false, 20));
         assert_eq!(a.width(), w.width(), "result_spans");
+
+        // And an over-long value is cut to its budget rather than overrunning it
+        // — 20 ideographs are 40 columns, and a 20-column row must stay 20.
+        let long = Line::from(result_spans(&theme, " 1 ", &"比".repeat(20), &[], false, 20));
+        assert_eq!(
+            long.width(),
+            a.width(),
+            "an over-long cell is cut, not spilled"
+        );
+
+        // `input` — THE typing surface, which pads its well to the full width.
+        // A field that measured in characters would draw a well twice its
+        // column budget on the first wide glyph the operator typed.
+        let a = input(&theme, "find", "abcde", 24);
+        let w = input(&theme, "find", "比特币买入", 24);
+        assert_eq!(a.width(), w.width(), "input");
     }
     use super::*;
     use crossterm::event::KeyCode;
@@ -1474,28 +1444,6 @@ pub(crate) mod tests {
         assert_eq!(s.value(), None);
         s.cycle(1); // must not panic or divide by zero
         assert!(text_of(&s.line(&theme(), "x", false)).contains('—'));
-    }
-
-    /// The mock's repeating element: cells in fixed columns so a list of rules
-    /// reads as a table, with `×` on the focused row.
-    #[test]
-    fn a_rule_row_aligns_its_cells_and_marks_removable() {
-        let line = rule_row(&theme(), &["state", "eq", "STOP"], &[8, 4, 10], true, true);
-        let t = text_of(&line);
-        assert!(t.contains("state") && t.contains("eq") && t.contains("STOP"));
-        assert!(t.contains('×'), "focused rows show the remove affordance");
-        // Cells are padded to their column so rows align down the panel.
-        assert!(t.starts_with("state   "), "padded to width: {t:?}");
-        // An over-long cell truncates rather than reflowing and breaking columns.
-        let long = rule_row(&theme(), &["a-very-long-field-name"], &[8], false, false);
-        assert!(text_of(&long).contains('…'), "truncated");
-    }
-
-    #[test]
-    fn an_add_row_shows_the_plus() {
-        let input = TextInput::new("");
-        let t = text_of(&add_row(&theme(), &input, "add a filter…", false));
-        assert!(t.contains("add a filter…") && t.contains('+'));
     }
 
     #[test]

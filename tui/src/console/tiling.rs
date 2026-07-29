@@ -460,6 +460,19 @@ pub struct App {
     progress_seq: u64,
     panel: Option<super::chrome::Panel>,
     drawer: bool,
+    /// What is open, for the owners that have moved onto the focus stack.
+    ///
+    /// A STAGED migration, and this note is where its remaining work is
+    /// recorded — a refactor whose progress lives only in a commit message is
+    /// one nobody can pick up. `Rename` has moved. Still holding their own
+    /// state in their own field, one each: `help`, `find`, `cmdline`,
+    /// `picker`. Each of those is an owner whose "is it open" question is
+    /// answered by a different field, which is exactly the drift
+    /// [`Owner::ALL`] and `input_owner` exist to contain until they land here.
+    ///
+    /// `the_focus_doc_lists_the_owners_that_have_not_moved_yet` fails when an
+    /// owner moves into [`Focus`] and this list is not updated — which is the
+    /// moment the note would otherwise go stale.
     focus: FocusStack,
     /// Show the focused pane ALONE, filling the body — i3's `fullscreen`.
     ///
@@ -5661,113 +5674,77 @@ mod tests {
     /// `Ctrl-w h` jumping to the HELP tab — were this rule being broken by a
     /// misplaced `if`. Every owner is exercised here, so a new shortcut added
     /// above the match fails this test rather than shipping.
+    ///
+    /// Driven off `Owner::ALL` through the shared [`set_up_owner`] fixture, not
+    /// a list written out here. It DID have its own list, and the list went
+    /// stale the moment two owners were removed: it exercised `detail field`
+    /// and `dropdown`, which no longer exist, and would silently have skipped
+    /// any owner added since. One list, in the enum.
     #[test]
     fn no_shortcut_fires_while_anything_owns_the_keyboard() {
-        // Each case: put the console into a state, then press keys that are
-        // shortcuts in normal use, and prove none of them acted.
-        type Case = (&'static str, fn(&mut App));
-        let cases: Vec<Case> = vec![
-            ("rename", |app: &mut App| app.run_command("rename widget")),
-            ("detail field", |app: &mut App| {
-                app.handle_key(key(KeyCode::Char('D'), false));
-                app.handle_key(key(KeyCode::Enter, false));
-            }),
-            ("command line", |app: &mut App| {
-                app.handle_key(key(KeyCode::Char(':'), false))
-            }),
-            ("dropdown", |app: &mut App| {
-                app.handle_key(key(KeyCode::Char('S'), false));
-                app.handle_key(key(KeyCode::Enter, false));
-            }),
-        ];
-
-        for (what, enter_state) in cases {
+        let mut checked = 0;
+        for owner in Owner::ALL {
+            if owner == Owner::None {
+                continue; // nobody owns it — that is the control case, below
+            }
             let mut app = sample_app();
-            app.handle_key(key(KeyCode::Char('e'), false)); // editor open
             let _ = frame(&mut app, 80, 20);
-            enter_state(&mut app);
-            assert_ne!(app.input_owner(), Owner::None, "{what} owns the keyboard");
+            set_up_owner(&mut app, owner);
+            assert_eq!(
+                app.input_owner(),
+                owner,
+                "{owner:?}: the fixture did not put it in charge"
+            );
 
             let panes = app.leaf_hits.len();
-            // `E` detaches, `A`/`H` jump tabs, `v` splits — in normal use.
-            for c in ['E', 'A', 'H', 'v'] {
+            // `A`/`H` jump tabs, `alt-v` splits and `alt-f` zooms — in normal
+            // use. `fullscreen` is the probe that actually bites: it is one
+            // bool that flips, where a split leaves the leaf COUNT unchanged
+            // and so cannot tell a swallowed key from a key that did nothing.
+            for c in ['E', 'A', 'H'] {
                 app.handle_key(key(KeyCode::Char(c), false));
             }
+            app.handle_key(alt(KeyCode::Char('v')));
+            app.handle_key(alt(KeyCode::Char('f')));
             let _ = frame(&mut app, 80, 20);
-            assert_eq!(app.leaf_hits.len(), panes, "{what}: no split");
-            assert!(!app.quit, "{what}: nothing quit");
+            assert_eq!(app.leaf_hits.len(), panes, "{owner:?}: no split");
+            assert!(!app.fullscreen, "{owner:?}: `alt-f` was swallowed, not acted on");
+            assert!(!app.quit, "{owner:?}: nothing quit");
+            checked += 1;
         }
+        assert_eq!(
+            checked,
+            Owner::ALL.iter().filter(|o| **o != Owner::None).count(),
+            "every owner that can hold the keyboard must be exercised"
+        );
 
-        // And with nobody owning it, those same keys DO act — the guarantee is
-        // "not while typing", not "never".
+        // And with nobody owning it, `alt-f` DOES act — the guarantee is "not
+        // while typing", not "never". Without this control case the test would
+        // pass just as well against a console where `alt-f` did nothing at all.
         let mut app = sample_app();
-        app.handle_key(key(KeyCode::Char('e'), false));
+        let _ = frame(&mut app, 80, 20);
         assert_eq!(app.input_owner(), Owner::None);
-        app.handle_key(key(KeyCode::Char('E'), false));
+        app.handle_key(alt(KeyCode::Char('f')));
+        assert!(app.fullscreen, "with nobody typing, `alt-f` zooms");
     }
 
 
 
 
 
-    /// The config body must SHOW where the edit cursor is. `j`/`k` moved it and
-    /// `d` deleted the row it was on, but the redesigned tabs drew nothing for
-    /// it — the operator was deleting a rule they could not see selected.
-    #[test]
-    fn the_config_body_shows_the_row_the_cursor_is_on() {
-        // A plain grid widget: `table`/`records` spend `d` on deleting a RECORD
-        // (an operator confirm), which is a different `d` from the editor's.
-        let mut spec = WidgetSpec::new("health");
-        spec.config.insert(
-            "filters".into(),
-            serde_json::json!([
-                {"col": "state", "op": "eq", "value": "one"},
-                {"col": "state", "op": "eq", "value": "two"},
-                {"col": "state", "op": "eq", "value": "three"},
-            ]),
-        );
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: Tile::leaf("x").id(),
-                name: None,
-                widget: spec,
-            }],
-        );
-        let mut app = App::new(tree);
-        seed_health(&mut app);
-        app.handle_key(key(KeyCode::Char('e'), false)); // edit mode
-        app.handle_key(key(KeyCode::Char('F'), false)); // FILTERS
+    // REMOVED WITH THE CONFIG EDITOR: `the_config_body_shows_the_row_the_
+    // _cursor_is_on`, which opened the editor on a widget's FILTERS tab, walked
+    // the cursor down with `j` and asserted the marked row was the one `d`
+    // deleted. `config_modal.rs` is deleted and a pane has no config to edit.
+    //
+    // THE INVARIANT IS STILL LIVE and this class has already shipped twice:
+    // `j`/`k` moved an edit cursor and `d` deleted the row it was on while the
+    // body drew NOTHING for it, so the operator was deleting a rule they could
+    // not see selected. The generated form (docs/planning/console-plugins.md
+    // §5) inherits the hazard the moment its item list mixes manifest-derived
+    // rows with pane-derived ones — the cursor and the delete must index the
+    // same list. Re-test it there.
 
-        // Walk down to the filters (the flat list runs columns first) and find
-        // the marker on screen.
-        let mut marked = None;
-        for _ in 0..12 {
-            let f = frame(&mut app, 90, 26);
-            if let Some(line) = f.lines().find(|l| l.contains('\u{25b8}')) {
-                marked = Some(line.to_string());
-                break;
-            }
-            app.handle_key(key(KeyCode::Char('j'), false));
-        }
-        let line = marked.expect("a marked row appears as the cursor reaches the filters");
-        assert!(
-            line.contains("one") || line.contains("two") || line.contains("three"),
-            "the marker is ON a filter row: {line}"
-        );
-
-        // And it marks the row `d` deletes — delete, and that value is gone.
-        let which = ["one", "two", "three"]
-            .into_iter()
-            .find(|v| line.contains(v))
-            .expect("a value");
-        app.handle_key(key(KeyCode::Char('d'), false));
-        let after = frame(&mut app, 90, 26);
-        assert!(
-            !after.contains(which),
-            "{which} was the marked row and is the one that went: {after}"
-        );
-    }
 
 
     #[test]
@@ -6810,62 +6787,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_config_editor_stays_open_while_a_rule_prompt_is_typed() {
-        let tree = Tile::split(
-            SplitLayout::Tabbed,
-            vec![Tile::Leaf {
-                id: Tile::leaf("x").id(),
-                name: None,
-                widget: spec_from_pick("table:trader"),
-            }],
-        );
-        let mut app = App::new(tree);
-        app.handle_key(key(KeyCode::Char('e'), false));
-        let open = frame(&mut app, 90, 26);
-        assert!(open.contains("config"), "editor opens: {open}");
+    // REMOVED WITH THE CONFIG EDITOR: `the_config_editor_stays_open_while_a_
+    // _rule_prompt_is_typed`. It opened the editor on a `table:trader` pane,
+    // started a FILTERS rule prompt and asserted the editor stayed on screen,
+    // the grammar hint was offered before the first keystroke, the typed
+    // characters were drawn, a rule naming no real column was refused ON the
+    // line with the text kept, and Esc ended the prompt without closing the
+    // editor. `config_modal.rs` is deleted, so none of that can be exercised.
+    //
+    // THE INVARIANTS ARE LIVE and console-plugins.md §5 changes only HOW a rule
+    // is authored (a picker over the manifest's field list, not typed text) —
+    // not whether these hold:
+    //   - the surface you are editing stays visible while you type into it;
+    //     it used to vanish, leaving the operator typing a rule blind
+    //   - a refusal appears where the text is and KEEPS the text; a refusal
+    //     that looked like a success is the bug this was written for
+    //   - the shape expected is on screen before the first character
+    // The new design answers the third differently — a rule is built from the
+    // declared fields rather than typed — and answers the second with the
+    // node's error `path` marking the offending form field. Re-test both there.
 
-        // `f` starts a filter prompt. The grid reports "filter?" rather than
-        // "edit" so the title can say what is being typed — the editor used to
-        // disappear here, leaving the operator typing a rule blind.
-        // `f` opens FILTERS; a second `f` on that tab starts the rule prompt.
-        app.handle_key(key(KeyCode::Char('f'), false));
-        app.handle_key(key(KeyCode::Char('f'), false));
-        let prompting = frame(&mut app, 90, 26);
-        assert!(
-            prompting.contains("config"),
-            "the editor stays open while the rule is typed: {prompting}"
-        );
-        // The empty line offers the grammar, so the shape is on screen before
-        // the first character is.
-        assert!(
-            prompting.contains("filter?") && prompting.contains("col op value"),
-            "the prompt line says what to type: {prompting}"
-        );
-
-        // The characters LAND somewhere visible. They used to go nowhere at
-        // all: the label was in the pane title and the buffer had no renderer,
-        // so a rule was typed blind and a refusal looked like a success.
-        for ch in "zzz = 1".chars() {
-            app.handle_key(key(KeyCode::Char(ch), false));
-        }
-        let typed = frame(&mut app, 90, 26);
-        assert!(typed.contains("zzz = 1"), "the buffer is drawn: {typed}");
-
-        // Enter on a rule naming no real column refuses it, ON the line, with
-        // the text kept.
-        app.handle_key(key(KeyCode::Enter, false));
-        let refused = frame(&mut app, 90, 26);
-        assert!(
-            refused.contains("no column") && refused.contains("zzz = 1"),
-            "the refusal is shown and the text kept: {refused}"
-        );
-
-        // Esc ends the prompt, still in edit mode, still open.
-        app.handle_key(key(KeyCode::Esc, false));
-        let after = frame(&mut app, 90, 26);
-        assert!(after.contains("config"), "{after}");
-    }
 
 
 
@@ -7917,9 +7858,12 @@ mod tests {
         assert!(app.float_focus.is_some(), "floating: {}", app.status().0);
 
         // Every layer-mutating verb, in turn, each leaving a valid float.
+        // A DIFFERENT kind from the one already there — `kinds()` is how the
+        // swap below is observed, and two panes of the same kind compare equal
+        // however they are ordered, so the move assertion would be vacuous.
         app.floats[0]
             .tile
-            .add_widget(None, super::super::tile::WidgetSpec::new("health"));
+            .add_widget(None, super::super::tile::WidgetSpec::new("perf"));
         no_wrappers(&app.floats[0].tile, "add");
         assert!(
             !app.floats[0].tile.is_workspace_root(),
@@ -7993,17 +7937,26 @@ mod tests {
         assert!(!doc.is_empty(), "the note is still on the field");
 
         // An owner has moved when `Focus` has a variant for it.
+        //
+        // The pairs come from an EXHAUSTIVE match on `Owner`, not a list
+        // written out here: the list version silently kept checking four
+        // owners that had been deleted and would have skipped any owner added
+        // since. Now a new owner does not compile until it says where its
+        // state lives.
         let moved = |name: &str| prod.contains(&format!("Focus::{name}("));
-        for (owner, field) in [
-            ("Help", "help"),
-            ("Palette", "find"),
-            ("CommandLine", "cmdline"),
-            ("Form", "form"),
-            ("Picker", "picker"),
-            ("ActionMenu", "action_menu"),
-            ("Dropdown", "config_picker"),
-            ("DetailField", "detail_edit"),
-        ] {
+        let pairs: Vec<(&str, &str)> = Owner::ALL
+            .iter()
+            .filter_map(|o| match o {
+                Owner::Help => Some(("Help", "help")),
+                Owner::Palette => Some(("Palette", "find")),
+                Owner::CommandLine => Some(("CommandLine", "cmdline")),
+                Owner::Picker => Some(("Picker", "picker")),
+                Owner::Rename => Some(("Rename", "rename")),
+                Owner::None => None,
+            })
+            .collect();
+        assert!(pairs.len() >= 4, "too few owners to prove anything");
+        for (owner, field) in pairs {
             if moved(owner) {
                 assert!(
                     !doc.contains(&format!("`{field}`")),
@@ -8046,6 +7999,16 @@ mod tests {
             }
         };
 
+        // Every owner is either drawn or DELIBERATELY exempt — the `marker`
+        // match is exhaustive over `Owner`, so an owner added later cannot be
+        // skipped by omission; whoever adds it has to say which it is.
+        let expected = Owner::ALL.iter().filter(|o| marker(**o).is_some()).count();
+        assert!(
+            expected >= 4,
+            "only {expected} owners draw an overlay — if that is right the \
+             floor below is stale, and if it is not this test proves nothing"
+        );
+
         let mut checked = 0;
         for owner in Owner::ALL {
             let Some(mark) = marker(owner) else { continue };
@@ -8067,7 +8030,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert!(checked >= 8, "only {checked} owners exercised");
+        assert_eq!(checked, expected, "an owner with a marker went unexercised");
     }
 
 
@@ -8713,76 +8676,23 @@ mod tests {
  
  
 
-    /// **Only the pane holding the keyboard draws a live cursor.**
-    ///
-    /// The last and biggest instance of the selection class: a widget emits
-    /// `Tone::Focus` for its cursor row and the renderer decided what that
-    /// looked like WITHOUT knowing whether the pane was being driven. So a
-    /// two-pane layout showed two full-accent cursor bars and nothing said
-    /// which one the arrows reached — the frame said it, quietly, in a border
-    /// tint a themed terminal can make nearly invisible.
-    ///
-    /// Asserted through the CALL SITE — a real app with real rows, rendered —
-    /// because the defect was never in `tone_style`; it was in what reached it.
-    #[test]
-    fn only_the_focused_panes_cursor_is_drawn_live() {
-        let tree = Tile::split(
-            SplitLayout::Cols,
-            vec![Tile::leaf("health"), Tile::leaf("perf")],
-        );
-        let mut app = App::new(workspace(tree));
-        seed_health(&mut app);
-        let live = app.theme.cursor_on(true);
-        let quiet = app.theme.cursor_on(false);
-        assert_ne!(live, quiet, "the two states must be TELLABLE APART");
+    // REMOVED WITH THE WIDGET LAYER: `only_the_focused_panes_cursor_is_drawn_
+    // _live`. It rendered two panes side by side and counted, per column half,
+    // the cells drawn in `cursor_on(true)` versus `cursor_on(false)`, proving
+    // the focused pane's row cursor was lit, the unfocused one's was quiet but
+    // still marked, and that both followed focus rather than position. A pane
+    // has no grid and so no row cursor to draw.
+    //
+    // THE INVARIANTS ARE LIVE, and `theme::cursor_on` still exists to serve
+    // them:
+    //   - the focused pane's cursor is TELLABLE APART from an unfocused one's
+    //   - an unfocused pane still marks its row, quietly; a cursor that
+    //     vanishes when you look away loses the operator's place
+    //   - both are a property of FOCUS, not of screen position
+    // The defect this caught was never in `tone_style` but in what reached it,
+    // so re-test it through the call site — a real app, real rows, rendered —
+    // rather than as a unit test of the theme.
 
-        // The row each pane's cursor is on, by the background it was drawn in.
-        // Counted per COLUMN HALF, so the two panes are told apart.
-        let halves = |app: &mut App| -> [(usize, usize); 2] {
-            let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
-            term.draw(|f| app.render(f)).unwrap();
-            let buf = term.backend().buffer().clone();
-            let mut out = [(0usize, 0usize); 2];
-            // The status bar is the LAST row and carries a chip of its own —
-            // excluded, or every pane looks lit.
-            for y in 0..buf.area.height - 1 {
-                for x in 0..buf.area.width {
-                    let side = usize::from(x >= buf.area.width / 2);
-                    let bg = buf[(x, y)].style().bg;
-                    if bg == live.bg {
-                        out[side].0 += 1;
-                    } else if bg == quiet.bg {
-                        out[side].1 += 1;
-                    }
-                }
-            }
-            out
-        };
-
-        let [left, right] = halves(&mut app);
-        assert!(
-            left.0 > 0,
-            "the FOCUSED pane draws a live cursor — without this the test \
-             passes on a screen with no cursor at all: {left:?}"
-        );
-        assert_eq!(
-            right.0, 0,
-            "and the unfocused pane draws NONE — it had {} live cells, so both \
-             panes are claiming the keyboard",
-            right.0
-        );
-        assert!(
-            right.1 > 0,
-            "but it still MARKS its row, quietly — a cursor that vanishes when \
-             you look away loses the operator's place: {right:?}"
-        );
-
-        // And it follows the focus rather than being a property of position.
-        app.do_action("focus-right", None);
-        let [left, right] = halves(&mut app);
-        assert_eq!(left.0, 0, "the pane just left goes quiet");
-        assert!(right.0 > 0, "and the one just entered lights up");
-    }
 
 
 
