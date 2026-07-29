@@ -272,26 +272,68 @@ pub fn caret(theme: &Theme) -> Span<'static> {
 /// which has never existed. A doc that claims a guard is the worst kind of
 /// wrong: it is exactly as reassuring as the real thing and stops anyone
 /// looking.
+///
+/// # A field longer than its box SCROLLS
+///
+/// The row only ever PADDED — `if used < width` — and did nothing at all when
+/// the buffer was longer than the box. Nothing is not neutral here. The
+/// `Paragraph` these spans are handed to has no `.wrap()`, so it clips at the
+/// rect, and the caret is the LAST span: the moment `used` passed `width` the
+/// caret was the first thing cut off. On an 80-column terminal the find
+/// palette gives this 68 columns, of which `" find "` and the caret take 7, so
+/// the 62nd character typed took the caret off the row and every keystroke
+/// after it changed nothing the operator could see. That is the second
+/// complaint quoted above, word for word — "half the time when I'm typing I
+/// don't see any cursor" — and it was still true in the element written to
+/// answer it.
+///
+/// So the caret is budgeted FIRST and the buffer gets what is left, and when
+/// the buffer does not fit it is cut at the FRONT
+/// ([`text::truncate_front`](super::text::truncate_front)) rather than at the
+/// end. Cutting the tail is what a table cell wants and the exact opposite of
+/// what a field wants: the end of a buffer being typed is where the operator's
+/// attention and the caret both are. The leading `…` says the line is scrolled
+/// rather than short.
+///
+/// The whole row is therefore at most `width` columns, label included — a
+/// label too long for its own box is cut like any other cell instead of
+/// pushing the field off the end.
 pub fn input(theme: &Theme, label: &str, buf: &str, width: usize) -> Line<'static> {
+    if width == 0 {
+        // No cells to draw into, so nothing is drawn — a caret pushed into a
+        // zero-width rect is not a visible caret, it is a row one column wider
+        // than the box that was granted.
+        return Line::from(Vec::new());
+    }
     let ground = Style::default().bg(theme.bg);
     let mut spans = Vec::new();
-    if !label.is_empty() {
+    // The caret's claim on the width comes first, because it is the one span
+    // whose absence the operator reads as "the console stopped responding".
+    // Measured from the caret itself rather than assumed to be one column, so
+    // the reservation cannot drift from what `caret` draws.
+    let mark = caret(theme);
+    let mut room = width.saturating_sub(super::text::cols(&mark.content));
+    if !label.is_empty() && room > 0 {
+        let tag = super::text::truncate(&format!(" {label} "), room);
+        room -= super::text::cols(&tag);
+        spans.push(Span::styled(tag, theme.focus().bg(theme.bg)));
+    }
+    if room > 0 {
+        // One column of it is the gap between the label and the text, so the
+        // buffer itself gets the rest.
+        let shown = super::text::truncate_front(buf, room - 1);
+        room -= 1 + super::text::cols(&shown);
         spans.push(Span::styled(
-            format!(" {label} "),
-            theme.focus().bg(theme.bg),
+            format!(" {shown}"),
+            Style::default().fg(theme.text).bg(theme.bg),
         ));
     }
-    spans.push(Span::styled(
-        format!(" {buf}"),
-        Style::default().fg(theme.text).bg(theme.bg),
-    ));
-    spans.push(caret(theme));
+    spans.push(mark);
     // Padded to the full width so the WELL is a rectangle rather than ending
     // wherever the text happens to. A field that is only as wide as its content
     // reads as a sentence, which is the thing being fixed.
-    let used: usize = spans.iter().map(|s| super::text::cols(&s.content)).sum();
-    if used < width {
-        spans.push(Span::styled(" ".repeat(width - used), ground));
+    if room > 0 {
+        spans.push(Span::styled(" ".repeat(room), ground));
     }
     Line::from(spans)
 }
@@ -1286,6 +1328,70 @@ pub(crate) mod tests {
         let a = input(&theme, "find", "abcde", 24);
         let w = input(&theme, "find", "比特币买入", 24);
         assert_eq!(a.width(), w.width(), "input");
+    }
+
+    /// A buffer longer than its box SCROLLS, and the caret stays on screen.
+    ///
+    /// The row used to only pad — `if used < width` — which does nothing when
+    /// the buffer is too long, and "nothing" here means the `Paragraph` clips
+    /// the row at the rect and the caret, being the LAST span, is the first
+    /// thing lost. The find palette gets 68 columns on an 80-column terminal,
+    /// so the 62nd character typed took the caret off the row and every
+    /// keystroke after it changed nothing visible — the operator complaint
+    /// `input` was written to answer, still true inside `input`.
+    ///
+    /// Checked on the rendered CELLS, at exactly the width the caller grants,
+    /// because that is the step where the loss happened: a `Line` that is 70
+    /// columns wide still holds a caret span, and drawing it into 68 columns is
+    /// what throws it away.
+    #[test]
+    fn a_long_buffer_scrolls_so_the_caret_stays_visible() {
+        let theme = Theme::dark();
+        // The two real surfaces, at the widths `tiling` gives them on an
+        // 80-column terminal: the find palette and the add-widget picker.
+        for (label, width) in [("find", 68usize), ("add", 54)] {
+            let typed: String = ('a'..='z').cycle().take(width * 2).collect();
+            let line = input(&theme, label, &typed, width);
+            assert_eq!(
+                line.width(),
+                width,
+                "{label}: the well is exactly the box it was given"
+            );
+
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width as u16, 1))
+                    .unwrap();
+            let drawn = line.clone();
+            term.draw(|f| {
+                f.render_widget(ratatui::widgets::Paragraph::new(drawn), f.area());
+            })
+            .unwrap();
+            let cells = term.backend().buffer().clone();
+            // The caret is a SPACE on the accent — see `caret`. Anything past
+            // the rect was clipped by the draw, so finding one here means it is
+            // genuinely on screen.
+            let seen = (0..width as u16).any(|x| {
+                cells[(x, 0)].style().bg == Some(theme.accent) && cells[(x, 0)].symbol() == " "
+            });
+            let shown = text_of(&line);
+            assert!(
+                seen,
+                "{label}: nothing says where the next character lands: {shown:?}"
+            );
+
+            // And it SCROLLED rather than cut: what is on the row is the END of
+            // what was typed — where the caret is — with the front marked as
+            // elided.
+            let tail = &typed[typed.len() - 8..];
+            assert!(
+                shown.contains(tail),
+                "{label}: the last characters typed are off the row: {shown:?}"
+            );
+            assert!(
+                shown.contains('…'),
+                "{label}: nothing says the line is scrolled: {shown:?}"
+            );
+        }
     }
     use super::*;
     use crossterm::event::KeyCode;
