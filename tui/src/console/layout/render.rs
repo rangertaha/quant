@@ -392,12 +392,18 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     // The frame's edges and its line weight are the operator's (theme.json).
     // `Block::inner` accounts for `Borders::NONE`, so a borderless theme gives
     // the widget the cells the frame would have taken rather than leaving a gap.
-    let block = Block::default()
-        .title(title)
-        .title_style(title_style)
+    let mut block = Block::default()
         .borders(theme.edges(on_focus))
         .border_type(theme.border_type)
         .border_style(border_style);
+    // Only when there IS one. `Block::inner` reserves the top row for a title
+    // whether or not that title has any text in it, so setting an empty one
+    // unconditionally would cost every untagged pane a row on a borderless
+    // theme — a blank line where the frame used to be, which is the gap the
+    // comment above says this arrangement exists to avoid.
+    if !title.is_empty() {
+        block = block.title(title).title_style(title_style);
+    }
     // GEOMETRY FIRST, and the same either way. The border cells are reserved
     // whether or not the lines are drawn, so a widget keeps the same content
     // area as focus moves — a frame that appeared and disappeared while also
@@ -408,10 +414,18 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     // `borders` draws fewer lines when the pane is quiet, and measuring what is
     // drawn would have moved the content by a cell in each direction every time
     // the focus arrived — the same reflow, reintroduced through the back door.
-    let inner = Block::default()
-        .borders(theme.edges(true))
-        .border_type(theme.border_type)
-        .inner(area);
+    //
+    // Measured from the block that is actually DRAWN, widened only in its edge
+    // set. It used to be measured from a second, TITLE-LESS block — and
+    // `Block::inner` reserves the top row for a top border *or* a top title
+    // (ratatui `block.rs`, `has_title_at_position`). With `borders = "none"`
+    // the two disagreed: the drawn block still put its title on row 0, the
+    // measured one reserved nothing, and the body was rendered straight over
+    // the title. On that theme a `LIVE` pane's money-at-risk tag and a rename
+    // in progress were both painted and then immediately covered, so the
+    // operator typed a new name and saw nothing at all. One block, so the
+    // geometry cannot disagree with the drawing about what is on row 0.
+    let inner = block.clone().borders(theme.edges(true)).inner(area);
     // Only the focused pane wears its frame: once the panes are placed, the
     // frame's remaining job is to say which one has the keyboard, and one
     // drawn frame says that better than a grid of them with one tinted
@@ -879,7 +893,10 @@ mod tests {
     use ratatui::Terminal;
 
     fn draw(tile: &Tile, w: u16, h: u16) -> String {
-        let theme = Theme::dark();
+        draw_themed(tile, w, h, Theme::dark())
+    }
+
+    fn draw_themed(tile: &Tile, w: u16, h: u16, theme: Theme) -> String {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let mut hits = Vec::new();
         let mut cx = Ctx::new(theme, &mut hits);
@@ -910,6 +927,56 @@ mod tests {
         // string: a test that spells the placeholder itself passes while the
         // screen says something else.
         super::super::super::widget::kind::no_data_layer(kind)
+    }
+
+    /// **A borderless theme still shows the pane's title.**
+    ///
+    /// Regression: `inner` was measured from a second block built without the
+    /// title the drawn one carries, and `Block::inner` reserves the top row for
+    /// a top border *or* a top title. With `borders = "none"` — a documented,
+    /// parsed setting — the drawn block put the title on row 0 and the measured
+    /// one handed row 0 to the body, which was rendered afterwards and covered
+    /// it. Nothing was cut and nothing overflowed; the title was simply painted
+    /// and then erased, so the theme that removes the frame also removed the
+    /// only thing left saying what the pane was.
+    #[test]
+    fn a_borderless_theme_does_not_paint_the_body_over_the_title() {
+        let mut live = crate::console::layout::tile::WidgetSpec::new("health");
+        live.config
+            .insert("mode".into(), serde_json::Value::String("LIVE".into()));
+        let tile = Tile::Leaf {
+            id: Tile::leaf("health").id(),
+            name: None,
+            widget: live,
+        };
+        let mut theme = Theme::dark();
+        theme.borders = Borders::NONE;
+        let f = draw_themed(&tile, 40, 6, theme);
+
+        let rows: Vec<&str> = f.lines().collect();
+        assert!(rows[0].contains("LIVE"), "the tag holds row 0: {rows:?}");
+        // And the body draws BELOW it rather than over it.
+        assert!(
+            rows[1..].iter().any(|r| r.contains(&placeholder("health"))),
+            "the body draws under the tag: {rows:?}"
+        );
+    }
+
+    /// The other half of the same rule: a pane with NO tag and no rename must
+    /// not pay a row for a title it does not have. `Block::inner` reserves the
+    /// top row for an empty title just as readily as a real one, so the fix for
+    /// the test above is only correct if the title is left unset when blank.
+    #[test]
+    fn a_borderless_pane_with_no_tag_uses_every_row() {
+        let mut theme = Theme::dark();
+        theme.borders = Borders::NONE;
+        let f = draw_themed(&Tile::leaf("health"), 40, 6, theme);
+
+        let rows: Vec<&str> = f.lines().collect();
+        assert!(
+            rows[0].contains(&placeholder("health")),
+            "no tag, no reserved row: {rows:?}"
+        );
     }
 
     /// **A pane naming a kind this build does not have says so.**
