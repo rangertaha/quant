@@ -102,6 +102,65 @@ is the evidence the rule is load-bearing rather than tidiness, and it carries
 over unchanged even though the supervisor itself is gone: **`stopped` and
 `running but quiet` must never render alike.**
 
+### The console is a node
+
+**Decided.** Not a privileged host with a parallel path beside the registry —
+one kind of entry, not two. The console declares a schema, registers under a
+name, answers health checks, emits points and accepts actions, exactly as a
+plugin does. A pane subscribing to `console.perf` is doing the ordinary thing,
+and the config UI that edits console settings is the *same generated form* that
+edits a plugin's — there is no hand-written settings screen to keep in step.
+
+What is shared is the **contract**. What necessarily differs is the
+**transport**, and the difference has to be written down or it will be
+rediscovered as a bug:
+
+- **In-process, not stdio.** The console cannot be a subprocess of itself. Its
+  schema and its points go straight onto the bus. This is also the answer to the
+  objection that motivated the question: with no pipe, the perf numbers are not
+  a frame stale, and the perf pane is not measuring a loop that contains its own
+  measurement pipe.
+- **Restart policy `none` — a policy value, not an `if name == "console"`.**
+  Every node already carries a termination policy; the console's says exiting is
+  the application exiting. Supervisor `stop` on it is not a refusal, it is the
+  same path as `:q`. Expressing this as policy is what keeps the registry from
+  growing a special case that every later reader has to remember.
+- **One incarnation per process.** identity/incarnation/manifest still applies;
+  the console simply never re-incarnates. Nothing is special-cased to achieve
+  that.
+
+Three sharp edges follow, and two of them are cheap:
+
+1. **Name collision.** An operator installs a plugin called `console` and it
+   would upsert over the host's entry. This needs no new rule — "registration
+   happens once" (§5) already makes a second `console` a duplicate-name error,
+   *provided the console registers before any node is spawned*. So it must, and
+   that ordering is worth stating: registry, then the console's own entry, then
+   spawn. A pane can therefore resolve `console` on the very first frame, which
+   retires a class of empty-on-first-draw bugs rather than creating one.
+2. **Publishing an action is publishing a control path.** Anything that can
+   address a node's actions can invoke the console's. There is no auth model
+   here and deliberately so, but that is a reason to choose *what* the console
+   publishes rather than to publish everything it can do: idempotent,
+   UI-scoped actions (`perf reset`, `theme set`) yes; `quit` no. Quitting stays
+   a key and a command — reachable by the operator, not addressable over the
+   bus.
+3. **Reentrancy, and this one is not cheap.** The console publishes from inside
+   its render loop. If publishing can block on a full queue, the render loop
+   blocks, and the console freezes while reporting that it is fine. So the
+   host's publish must be **non-blocking, always**. That sharpens an existing
+   hazard rather than adding one: §9's drop-on-full policy now applies to the
+   host's own health notes, and the rule inherited from the deleted supervisor
+   is that lifecycle and health notes are **never dropped** — losing a "failed"
+   leaves a dead component reading healthy. Those two cannot both be satisfied
+   by one queue. Health notes need a reserved slot or their own lane; "block
+   until there is space" is not available to the host.
+
+One consequence worth taking as a benefit: `settings.toml` (`mod_key`,
+`slide_ms`) becomes the console node's stored config against its own declared
+params, edited by the generated form like anything else. The bespoke settings
+path retires with the bespoke config editor.
+
 ---
 
 ## 3. The wire
@@ -617,15 +676,33 @@ Each step leaves the crate green and ships something usable.
 2. **The bus.** Topics, retained series, bounded subscriber queues that count
    drops rather than blocking (the `Sink` rule, unchanged), the reserved
    namespace enforced at publish, the hop count.
+
+   Two rules from the deleted `Sink` that the sentence above does not cover, and
+   that a reimplementation gets wrong by default:
+   **lifecycle and health notes are never dropped** — losing a "failed" leaves a
+   dead component reading healthy, which is the one thing the health board
+   exists to prevent — so they need a reserved slot or their own lane, not the
+   row queue's drop policy. And **a full sink counts data loss where a closed
+   one counts nothing**: a closed sink is shutdown, not loss, and conflating
+   them makes every clean exit report as a fault.
+   The publish path must be **non-blocking for the host** (§2): the console
+   publishes from inside its render loop, so a blocking publish is a frozen
+   console that still reports itself healthy.
 3. **A node under the manager.** Spawn, pipes, schema-on-start with a deadline,
    points onto the bus. Prove it with `gen.py` — it already exists.
 4. **`grid` over a topic.** One view, one `Pane`, series key as the row key.
    This is the first screen and the debugging surface for everything after.
 5. **The registry.** Manifests retained, cached to disk, `:nodes` lists them
-   with what each declared.
+   with what each declared. **The console registers itself here first** — before
+   any node is spawned (§2), so `console` cannot be shadowed by a plugin of that
+   name and a pane can resolve it on the first frame. Its restart policy is
+   `none`, expressed as a policy value rather than a name check.
 6. **The generated form** — read only first: render `params`/`fields`/`actions`
    from a manifest without editing anything. Cheap, and it exposes every gap in
-   the vocabulary before edits can corrupt a layout file.
+   the vocabulary before edits can corrupt a layout file. The console's own
+   manifest is the first thing to point it at: its params are `settings.toml`,
+   so this step is testable against config that already exists and has a
+   defined meaning, with no node running.
 7. **Editing**, `config.set` to stdin, `id`/`ref` correlation, `path` → the
    field marked red. Drift handling and struck-through unknown keys land here.
 8. **Actions.** Enable/disable, namespaced ids, params modal, delivered to the
@@ -640,16 +717,14 @@ is a live grid.
 
 ## 11. Open questions
 
-Three, unresolved. Marked rather than guessed at because each is upstream of
-work that would have to be redone.
+One answered, two open. Marked rather than guessed at because each is upstream
+of work that would have to be redone.
 
-**1. What is the host?** The console publishes `console.perf` (frame timings
-measured inside the render loop), `console.health` and `console.activity`.
-Either it is a bus participant that is **not** a supervised node — LSP and MCP's
-answer, host ≠ plugin — or those numbers make a round trip through a pipe, in
-which case the perf pane measures a loop that now contains the perf pipe and is
-a frame stale. This decides whether the registry has one kind of entry or two,
-and the config UI has to know. **Answer this first.**
+**1. What is the host? — ANSWERED: the console is a node like any other.**
+One kind of registry entry, not two. Same contract, in-process transport; see
+§2 "The console is a node" for what that settles and the three consequences it
+carries — notably that the host's publish must be non-blocking, which collides
+with the never-drop rule for health notes and means they need their own lane.
 
 **2. The retention bounds, as numbers.** `gen.py` emits 1000 instruments; a
 windowed pane multiplies that by points-per-window. Nothing above states a cap.
