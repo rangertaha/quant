@@ -1781,6 +1781,90 @@ impl App {
             self.say(format!("unknown command: {verb} (`:commands` lists them)"), Severity::Warn);
             return;
         };
+        self.run_action(c, &rest);
+    }
+
+    /// Run a resolved command. Reached from `:` and from a key binding, so the
+    /// two can never diverge.
+    fn run_action(&mut self, c: &'static super::command::Command, rest: &[&str]) {
+        match c.name {
+            "quit" => self.quit = true,
+            "write" => self.save_layout_now(),
+            "wq" => {
+                self.save_layout_now();
+                self.quit = true;
+            }
+            "close" => self.close_focused_pane(),
+            "workspace" => self.cmd_tab(rest),
+            "rename" => self.cmd_rename(rest, c),
+            "search" => self.cmd_search(rest),
+            "find" => self.open_find(&rest.join(" ")),
+            // i3's `move container to workspace <n|next|prev|back>`. The
+            // relative ones matter because moving a pane one workspace over is
+            // the common case and naming the number is the part you have to stop
+            // and work out.
+            "move" => {
+                let here = match &self.tree {
+                    Tile::Split { focused, .. } => *focused + 1,
+                    Tile::Leaf { .. } => 1,
+                };
+                let n = match &self.tree {
+                    Tile::Split { children, .. } => children.len().max(1),
+                    Tile::Leaf { .. } => 1,
+                };
+                match rest.first().copied() {
+                    Some("next") => self.move_to_workspace(here % n + 1),
+                    Some("prev") => {
+                        self.move_to_workspace(if here == 1 { n } else { here - 1 });
+                    }
+                    Some("back") => match self.last_workspace {
+                        Some(w) => self.move_to_workspace(w),
+                        None => self.say("no workspace to go back to", Severity::Info),
+                    },
+                    _ => match rest.first().and_then(|a| a.parse::<usize>().ok()) {
+                        Some(n) => self.move_to_workspace(n),
+                        None => self.say(format!("usage: {}", c.usage()), Severity::Warn),
+                    },
+                }
+            }
+            "theme" => self.cmd_container_theme(rest, c),
+            "fixed" => self.set_container_fixed(true),
+            "dynamic" => self.set_container_fixed(false),
+            "events" => self.show_widget("health", "health"),
+            "perf" => match rest.first() {
+                Some(&"reset") => {
+                    self.perf.reset();
+                    self.publish_perf();
+                    self.say("frame counters reset", Severity::Ok);
+                    self.dirty = true;
+                }
+                _ => {
+                    self.publish_perf();
+                    self.show_widget("perf", "frame timings");
+                }
+            },
+            "keys" => {
+                self.key_echo = !self.key_echo;
+                let (m, sv): (String, Severity) = if self.key_echo {
+                    (
+                        "key echo ON — press a key to see how it arrived".into(),
+                        Severity::Ok,
+                    )
+                } else {
+                    ("key echo off".into(), Severity::Info)
+                };
+                self.say(m, sv);
+            }
+            "commands" => self.cmd_commands(),
+            "help" => self.show_keys(),
+            // Unreachable while the table and this match agree; reported rather
+            // than ignored so a command added to one and not the other is
+            // visible instead of silently doing nothing.
+            other => self.say(
+                format!("command '{other}' is registered but not implemented"),
+                Severity::Warn,
+            ),
+        }
     }
 
 
@@ -2546,6 +2630,47 @@ impl App {
         self.dirty = true;
     }
 
+    /// Focus a pane of `kind`, adding one if there is none.
+    ///
+    /// Focus-or-create rather than always-create: a command run twice should
+    /// take the operator to the thing, not litter the layout with copies of it.
+    /// That is what makes `:events` safe to reach for repeatedly, which is how
+    /// a health board is actually used.
+    fn show_widget(&mut self, kind: &str, what: &str) {
+        // Already open somewhere? Go there.
+        let existing = {
+            let mut found = None;
+            fn walk(t: &Tile, kind: &str, found: &mut Option<u64>) {
+                match t {
+                    Tile::Leaf { id, widget, .. } if widget.kind == kind && found.is_none() => {
+                        *found = Some(*id);
+                    }
+                    Tile::Split { children, .. } => {
+                        for c in children {
+                            walk(c, kind, found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk(&self.tree, kind, &mut found);
+            found
+        };
+        match existing {
+            Some(id) => {
+                self.tree.focus_leaf(id);
+                self.say(format!("{what}: here"), Severity::Info);
+            }
+            None => {
+                self.tree.add_widget(self.selected, spec_from_pick(kind));
+                self.say(format!("{what}: opened"), Severity::Ok);
+            }
+        }
+        // The board is assembled on a heartbeat; asking for it should not mean
+        // waiting up to one for the pane to fill.
+        self.heartbeat();
+        self.dirty = true;
+    }
 
     /// `:search [term]` — set the focused widget's row search; no term clears
     /// it. Global: it works on whatever is focused, via the one grid accessor

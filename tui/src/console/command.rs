@@ -47,12 +47,6 @@ pub const ALL: &[Command] = &[
         help: "leave the console",
     },
     Command {
-        name: "sources",
-        aliases: &[],
-        args: "[start|stop|restart NAME]",
-        help: "list the data-source services, or drive one",
-    },
-    Command {
         name: "write",
         aliases: &["w"],
         args: "",
@@ -85,12 +79,6 @@ pub const ALL: &[Command] = &[
         aliases: &[],
         args: "[tab|widget] [name]",
         help: "rename the focused tab or pane (Tab completes its current name)",
-    },
-    Command {
-        name: "new",
-        aliases: &[],
-        args: "<type>",
-        help: "create a record of <type>",
     },
     Command {
         name: "search",
