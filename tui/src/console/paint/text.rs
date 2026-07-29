@@ -21,9 +21,29 @@ pub fn cols(s: &str) -> usize {
     Span::raw(s).width()
 }
 
+/// The marker that says a string was cut. One column, wherever it is used.
+const CUT: char = '…';
+
 /// Cut to `max` COLUMNS, marking the cut with `…` so a truncated string never
 /// reads as a complete one. A wide character is dropped whole rather than
 /// leaving half of it (which the terminal cannot draw).
+///
+/// The candidate is measured **as a whole string, marker included**, which is
+/// how every caller's budget is measured. It used to add up PER-CHARACTER
+/// widths, and those are a different number: [`cols`] is a fold that carries
+/// context across characters, so `U+26A0 U+FE0F` — a warning sign followed by
+/// the variation selector that asks for its emoji form — is ONE two-column
+/// cluster, while the per-character sum is `1 + 0 = 1`. Cutting `⚠️ down` to 3
+/// admitted the sign, the selector and a space as "2 columns", appended the
+/// marker, and returned four columns for a three-column budget. [`pad`] and
+/// [`center`] then saw a cut that already filled the cell, added no padding,
+/// and the row ran one column long — the wide-message-pushes-the-clock-off-the-
+/// status-bar regression this module was written to end, still live for exactly
+/// the strings `chrome`'s status bar names (emoji), and invisible to tests
+/// because CJK is the one case where the two ways of counting agree.
+///
+/// The loop stops at the budget rather than at the end of the input, so the
+/// work is bounded by `max` — a terminal width — not by the length of `s`.
 pub fn truncate(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
@@ -31,20 +51,53 @@ pub fn truncate(s: &str, max: usize) -> String {
     if cols(s) <= max {
         return s.to_string();
     }
-    // Room for the marker, which is itself one column.
-    let budget = max - 1;
     let mut out = String::new();
-    let mut w = 0;
+    // Bytes of `out` that still fit ONCE THE MARKER IS ON THE END. Kept as a
+    // length rather than a width so the answer is the prefix itself, never a
+    // width that has to be trusted a second time.
+    let mut kept = 0;
     for ch in s.chars() {
-        let cw = cols(ch.encode_utf8(&mut [0u8; 4]));
-        if w + cw > budget {
+        out.push(ch);
+        out.push(CUT);
+        let fits = cols(&out) <= max;
+        out.pop();
+        if !fits {
             break;
         }
-        out.push(ch);
-        w += cw;
+        kept = out.len();
     }
-    out.push('…');
+    out.truncate(kept);
+    out.push(CUT);
     out
+}
+
+/// Cut to the LAST `max` COLUMNS, marking the cut with a LEADING `…`.
+///
+/// [`truncate`]'s mirror, for the one place where the interesting end is the
+/// far one: a text field being typed into. Cutting an input's TAIL hides what
+/// the operator just typed and the caret with it, which is the whole reason
+/// [`ui::input`](super::ui::input) scrolls instead — see its own note.
+///
+/// Measured the same way [`truncate`] is, whole-string with the marker
+/// included, for the same reason.
+pub fn truncate_front(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if cols(s) <= max {
+        return s.to_string();
+    }
+    // Grow the visible tail from the END. `start` is where it begins, in bytes;
+    // it only moves while the candidate — marker and all — still fits.
+    let mut start = s.len();
+    for (i, _) in s.char_indices().rev() {
+        let cand = format!("{CUT}{}", &s[i..]);
+        if cols(&cand) > max {
+            break;
+        }
+        start = i;
+    }
+    format!("{CUT}{}", &s[start..])
 }
 
 /// Pad to `width` columns, left- or right-aligned. Longer input is truncated,
@@ -113,6 +166,59 @@ mod tests {
         let cut = truncate("比特币", 4);
         assert_eq!(cut, "比…");
         assert!(cols(&cut) <= 4, "and it fits the budget: {cut}");
+    }
+
+    /// A cut string fits its budget even when the input is a CLUSTER, not a
+    /// character.
+    ///
+    /// The case CJK cannot catch. `cols` is a fold with context: `⚠` is one
+    /// column and `U+FE0F` is zero, but `⚠️` — the two together — is one
+    /// two-column emoji cluster. A fit loop that adds up per-character widths
+    /// therefore admits two columns' worth of glyph for one column of budget,
+    /// and the marker it appends pushes the result past `max`. For CJK the two
+    /// counts agree, which is why every other test here passes on the broken
+    /// version.
+    ///
+    /// Asserted as "never wider than asked" over a spread of budgets rather
+    /// than as one expected string: the guarantee callers rely on is the
+    /// budget, and `pad`/`center` compute their padding from it.
+    #[test]
+    fn a_cut_cluster_still_fits_the_budget() {
+        for s in ["⚠️ down", "⚠️⚠️⚠️", "🇯🇵 tokyo", "e\u{301}\u{301}xceeded"] {
+            for max in 1..=cols(s) {
+                let cut = truncate(s, max);
+                assert!(
+                    cols(&cut) <= max,
+                    "truncate({s:?}, {max}) = {cut:?} is {} columns",
+                    cols(&cut)
+                );
+                // And what it fed the padders lines up with the cell they were
+                // asked for — the overrun's actual symptom.
+                assert_eq!(cols(&pad(s, max, false)), max, "pad({s:?}, {max})");
+                assert_eq!(cols(&center(s, max)), max, "center({s:?}, {max})");
+            }
+        }
+        // The specific report: three columns, and the warning sign is kept
+        // whole with its selector rather than being counted as one column.
+        assert_eq!(truncate("⚠️ down", 3), "⚠️…");
+    }
+
+    /// Cutting from the FRONT keeps the far end and marks the near one.
+    #[test]
+    fn truncate_front_keeps_the_end_and_marks_the_cut() {
+        assert_eq!(truncate_front("abcdef", 4), "…def");
+        assert_eq!(truncate_front("abc", 4), "abc", "short enough is untouched");
+        assert_eq!(truncate_front("anything", 0), "");
+        // The marker alone is the smallest honest answer.
+        assert_eq!(truncate_front("abc", 1), "…");
+        // Columns, not characters, and never half a wide glyph: 4 columns are
+        // the marker plus ONE ideograph.
+        assert_eq!(truncate_front("比特币", 4), "…币");
+        // Clusters here too.
+        for max in 1..=cols("⚠️ down") {
+            let cut = truncate_front("⚠️ down", max);
+            assert!(cols(&cut) <= max, "{cut:?} is {} columns", cols(&cut));
+        }
     }
 
     #[test]
