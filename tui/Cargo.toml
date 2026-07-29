@@ -60,6 +60,14 @@ directories = "6"
 chrono = "0.4"
 # Unique temp-file names for atomic config writes.
 uuid = { version = "1", features = ["v4"] }
+# The widget store: which widgets are configured, and which are enabled.
+# `bundled` compiles SQLite in, so the console needs nothing installed on the
+# box. rusqlite rather than the workspace's `sqlx` because this store is small,
+# local and read synchronously — the console has an async runtime only to reach
+# the server, and a config lookup has no business borrowing it.
+# Pinned to the line that shares `libsqlite3-sys` with the workspace's `sqlx`;
+# a newer major wants a different sys crate and cargo cannot link two.
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 # Superuser (uid 0) detection for platform-aware path resolution — Unix only;
 # Windows has no uid concept and falls back to per-user paths.

@@ -6,6 +6,10 @@
 //! offers on a row and `activity` is the record of what a pane's source has
 //! been doing. `config` is the editor over all of it.
 //!
+//! `store` is which widgets are CONFIGURED — a SQLite file the `config` widget
+//! writes and the `add widget` picker reads, replacing `kind`'s compiled-in
+//! list so an operator can add one and turn one off.
+//!
 //! One substrate rather than a widget per kind, deliberately: every tabular
 //! pane that hand-rolled its own cursor was a pane whose keys drifted from the
 //! others'.
@@ -15,4 +19,5 @@ pub mod activity;
 pub mod config;
 pub mod grid;
 pub mod kind;
+pub mod store;
 pub mod table;
