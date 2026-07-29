@@ -783,8 +783,13 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-F", "float-focus", "focus float"),
         // i3's `$mod+a` — focus the PARENT container, so the next command acts
         // on the column rather than the pane in it. `alt-A` steps back down.
-        b("normal", "alt-a", "focus-parent", "select parent container"),
-        b("normal", "alt-A", "focus-child", "select child container"),
+        b(
+            "normal",
+            "alt-a",
+            "focus-parent",
+            "select the enclosing container",
+        ),
+        b("normal", "alt-A", "focus-child", "in one container"),
         // i3's `$mod+w` and `$mod+s`, exactly.
         b("normal", "alt-w", "layout-tabbed", "tabbed"),
         b("normal", "alt-s", "layout-stacked", "stacked"),
@@ -881,7 +886,7 @@ fn default_bindings() -> Vec<Binding> {
         b("pane", "j", "focus-down", "focus ↓"),
         b("pane", "k", "focus-up", "focus ↑"),
         b("pane", "l", "focus-right", "focus →"),
-        b("pane", "o", "level-out", "select the parent container"),
+        b("pane", "o", "level-out", "select the enclosing container"),
         b("pane", "i", "level-in", "into the widget"),
         // CONTAINER — a container is selected. `hjkl` move the SELECTION;
         // the layout verbs lose their `$mod` because here they are unambiguous.
@@ -892,8 +897,8 @@ fn default_bindings() -> Vec<Binding> {
         // No `esc` binding: `Esc` is reserved and `Binding::parse` refuses it
         // (`EscInSequence`), so unselecting is handled beside the other Esc
         // rule in `handle_key_inner` rather than here.
-        b("container", "o", "level-out", "out to the parent"),
-        b("container", "i", "level-in", "in to the child"),
+        b("container", "o", "level-out", "out one container"),
+        b("container", "i", "level-in", "in one container"),
         b("container", "v", "layout-rows", "rows"),
         b("container", "b", "layout-cols", "cols"),
         b("container", "w", "layout-tabbed", "tabbed"),

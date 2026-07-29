@@ -4007,24 +4007,20 @@ impl App {
             // OUT and IN, the two motions the scope stack is made of. `o`/`i`
             // at any console-owned level, and the same verbs the `$mod-a`/`$mod-A`
             // pair used to spell.
-            // OUT one level. From PANE that is this pane's OWN parent;
-            // `focus_parent` would skip it, because with nothing selected the
-            // container context is already the pane's parent and it steps one
-            // further out from there. That is right for `$mod-a`, which widens
-            // an existing selection, and wrong for the first press of `o`.
-            "level-out" => match self.selected {
-                Some(_) => self.focus_parent(),
-                None => {
-                    let path = self.focused_layer().container_path(None);
-                    match self.focused_layer().at_path(&path) {
-                        Some(node) => {
-                            self.selected = Some(node.id());
-                            self.announce_selection();
-                        }
-                        None => self.say("nothing to select", Severity::Info),
-                    }
-                }
-            },
+            // OUT one level — `focus_parent`, from every level.
+            //
+            // From PANE that lands on the pane's GRANDparent, skipping the
+            // container the pane sits in, and that is deliberate. With nothing
+            // selected the console already acts on the pane's own container:
+            // `add_widget` places into it, the layout verbs reshape it. So the
+            // first `o` has to widen BEYOND it or it would select what was
+            // already in effect and change nothing an operator can see.
+            //
+            // This was briefly "select the pane's own parent", on the reading
+            // that `o` should step exactly one container per press. It reads
+            // well and it is wrong: the step is one level of SELECTION, and the
+            // pane's own container is level zero.
+            "level-out" => self.focus_parent(),
             "level-in" => match self.selected {
                 Some(_) => self.focus_child(),
                 // Below PANE the levels belong to the WIDGET, and no widget is
@@ -8960,26 +8956,23 @@ mod tests {
             "nothing is selected at PANE level: {at_pane}"
         );
 
-        // `o` selects a container — the path says WHICH one.
+        // `o` selects a container — the path says WHICH one. It SKIPS the
+        // pane's own container: with nothing selected the console already acts
+        // on that one, so the first `o` widens beyond it. Here that is the
+        // workspace, which is labelled by its number rather than its layout.
         app.handle_key(key(KeyCode::Char('o'), false));
         let at_container = app.focused_context();
         assert!(
-            at_container.contains("[rows]"),
-            "the selected container is marked: {at_container}"
-        );
-
-        // `o` again moves the mark OUTWARD, which a border alone cannot show.
-        // The next container out is the WORKSPACE, and a workspace is labelled
-        // by its number rather than its layout — that is how it is reached.
-        app.handle_key(key(KeyCode::Char('o'), false));
-        let outer = app.focused_context();
-        assert!(
-            !outer.contains("[rows]"),
-            "the mark left the inner container: {outer}"
+            at_container.starts_with('['),
+            "the mark is on the workspace, past the pane's own container: {at_container}"
         );
         assert!(
-            outer.starts_with('['),
-            "and is on the workspace, the next one out: {outer}"
+            !at_container.contains("[rows]"),
+            "and not on the container the pane sits in: {at_container}"
+        );
+        assert!(
+            at_container.contains("› rows › health"),
+            "which is still on the path, just unmarked: {at_container}"
         );
 
         // And it is on screen, not merely computed.

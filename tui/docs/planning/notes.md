@@ -118,13 +118,23 @@ today.
 | `h` `j` `k` `l` | move focus | `$mod-h/j/k/l` |
 | `$mod-h/j/k/l` | move focus — **unchanged** | `$mod-h/j/k/l` |
 | `$mod-H/J/K/L` | move this pane — **unchanged** | `$mod-H/J/K/L` |
-| `o` | out to CONTAINER | `$mod-a` |
+| `o` | out — select the container BEYOND the pane's own | `$mod-a` |
 | `i` | in to the widget | **new** |
 | `g t` / `g T` | next / prev tab | unchanged |
 
 `$mod-h/j/k/l` keeps today's meaning exactly. It is not a courtesy alias — it is
 load-bearing, because bare `h` inside a widget belongs to the widget, so this is
 the only way to move focus without pressing `Esc` first.
+
+**`o` from PANE skips the pane's own container, deliberately.** It selects the
+GRANDparent, and that is not an off-by-one. With nothing selected the console
+already acts on the pane's own container — `add_widget` places into it, the
+layout verbs reshape it — so selecting it would select what is already in effect
+and change nothing an operator can see. The first `o` has to widen BEYOND it.
+
+The step is one level of SELECTION, and the pane's own container is level zero.
+Recorded because "one press, one container" reads well enough that it has
+already been implemented once by mistake and reverted.
 
 ## CONTAINER — a container is selected
 
@@ -135,7 +145,7 @@ Bare keys select; `$mod-` moves what is selected.
 | `h` `j` `k` `l` | move the SELECTION | **new** |
 | `$mod-h/j/k/l` | move focus — **unchanged**, same as everywhere | `$mod-h/j/k/l` |
 | `$mod-H/J/K/L` | move the container | `$mod-H/J/K/L` |
-| `o` / `i` | out / in | `$mod-a` / `$mod-A` |
+| `o` / `i` | out / in one container | `$mod-a` / `$mod-A` |
 | `$mod-o` | out one level — the only predictable way to leave a stack | **new** |
 | `Esc` | unselect → PANE | **new** |
 | `v` `b` · `w` `s` · `e` · `=` · `r` | rows/cols · tabbed/stacked · split ⇄ · equalize · resize | `$mod-` forms |
@@ -214,8 +224,20 @@ The modifier IS the reservation.
 ## The level must be on screen — a breadcrumb
 
 ```
-   monitor › cols › positions › row 14
+   1 monitor › cols › [rows] › positions › row 14
+   └─ workspace  └─ containers, selected one in brackets  └─ widget levels
 ```
+
+**A workspace is labelled by its NUMBER**, name second — that is how it is
+reached (`$mod-3` goes to workspace 3), so the number is the only label that
+always answers the question the path is asked. Deeper containers have no number
+and are named by what they are: their name if they have one, else their layout.
+
+**The selected container is bracketed.** Marking it is the point rather than a
+flourish: the border already says *a* container is selected, and only the path
+says which of the nested ones — which is exactly what `o` and `i` are moving
+between, and the only thing that makes a second `o` visibly different from the
+first.
 
 A mode badge was enough for three fixed scopes; a stack of unknown depth needs a
 path. Same status-bar row, strictly more information: it says how deep you are,
