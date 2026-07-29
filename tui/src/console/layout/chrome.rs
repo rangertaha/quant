@@ -269,6 +269,20 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
         .alarm
         .map_or(0, |a| super::super::paint::text::cols(a) + 2);
     let mode_w = super::super::paint::text::cols(&mode);
+    // The typing chip's columns, counted ONCE and spent by every budget below.
+    //
+    // There are four of them — the right group's tier test, the progress drop,
+    // the context's room and the message's — and each used to sum the left run
+    // by hand. All four forgot this chip, because it is pushed further down
+    // than any of them read. Nothing overflowed: the budgets simply promised
+    // columns the left run had already spent, and the right group (drawn last,
+    // so it wins the cells) painted over the tail of the message INCLUDING the
+    // `…` that says it was cut. The operator saw a sentence stop mid-word with
+    // nothing to say it had been shortened. A width rule summed at four call
+    // sites is four chances to forget a term; this is the term, named once.
+    let typing_w = s
+        .typing
+        .map_or(0, |t| super::super::paint::text::cols(t) + 2);
     // The layout glyph sits with the widget kind: both describe WHERE you are
     // rather than what the console just did, which is what the right group is.
     let kind = match (s.layout, s.widget.is_empty()) {
@@ -289,7 +303,7 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
     let right = if alarm_w == 0 {
         full_right
     } else {
-        let need = mode_w + alarm_w + 2;
+        let need = mode_w + typing_w + alarm_w + 2;
         if (area.width as usize) >= need + super::super::paint::text::cols(&full_right) {
             full_right
         } else if (area.width as usize) >= need + super::super::paint::text::cols(&clock_only) {
@@ -315,7 +329,7 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
         Some(_) if alarm_w > 0 => (Vec::new(), 0),
         Some(p) => {
             let (spans, w) = p.spans(theme);
-            let used = mode_w + super::super::paint::text::cols(&s.context) + 2;
+            let used = mode_w + typing_w + super::super::paint::text::cols(&s.context) + 2;
             if (area.width as usize) > used + right_w as usize + w as usize + 8 {
                 (spans, w)
             } else {
@@ -328,7 +342,7 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
     // The context gives way to the alarm too: it is where you are, which the
     // panes already show, and the alarm is a condition that stops trading.
     let context_room =
-        (area.width as usize).saturating_sub(mode_w + alarm_w + right_w as usize + 2);
+        (area.width as usize).saturating_sub(mode_w + typing_w + alarm_w + right_w as usize + 2);
     let context = if alarm_w > 0 {
         truncate(&s.context, context_room)
     } else {
@@ -368,7 +382,7 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
     // still gets its columns first; the message gets the remainder or nothing.
     let mut said = false;
     if !s.message.is_empty() {
-        let used = mode_w + super::super::paint::text::cols(&context) + alarm_w + 2;
+        let used = mode_w + typing_w + super::super::paint::text::cols(&context) + alarm_w + 2;
         let room =
             (area.width as usize).saturating_sub(used + right_w as usize + prog_w as usize + 1);
         // Below this there is no room for a message plus its cut marker, and half
@@ -1048,6 +1062,48 @@ mod tests {
         assert!(bar.trim_end().ends_with("14:03"), "clock survives: {bar:?}");
         assert!(bar.contains("server unreachable"), "{bar:?}");
         assert!(bar.contains('…'), "the cut is marked: {bar:?}");
+    }
+
+    /// The same guarantee while the operator is TYPING.
+    ///
+    /// Regression: the `RENAME`/`SEARCH`/`ADD` chip sits between the mode block
+    /// and the context, and no width budget counted it. The message was cut to a
+    /// width that had already been spent, and the right group — drawn last, so
+    /// it wins the cells — painted over the tail of it, `…` included. The
+    /// sentence stopped mid-word with nothing to say it had been shortened, and
+    /// `render_status` still reported that the message was said.
+    ///
+    /// Reachable with no setup at all: `:rename` with no argument, on a 60
+    /// column terminal.
+    #[test]
+    fn a_message_beside_a_typing_chip_keeps_its_cut_marker() {
+        let long = "rename — Enter saves, Esc cancels (the name is what the tab strip shows)";
+        let lines = draw(60, 1, |f, area, theme| {
+            render_status(
+                f,
+                area,
+                theme,
+                &Status {
+                    mode: "normal",
+                    progress: None,
+                    typing: Some("RENAME"),
+                    context: "1 MONITOR · health".into(),
+                    message: long,
+                    severity: Severity::Info,
+                    alarm: None,
+                    widget: "health".into(),
+                    layout: None,
+                    clock: "14:03".into(),
+                },
+            );
+        });
+        let bar = &lines[0];
+        assert!(bar.contains("RENAME"), "the chip is drawn: {bar:?}");
+        assert!(bar.trim_end().ends_with("14:03"), "clock survives: {bar:?}");
+        assert!(
+            bar.contains('…'),
+            "the cut marker was overdrawn by the right group: {bar:?}"
+        );
     }
 
     /// The same guarantee for a WIDE message. Truncation counted characters, so
