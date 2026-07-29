@@ -1850,18 +1850,66 @@ impl App {
     }
 
     /// Where you are: the active root tab.
+    /// **The breadcrumb** — where the keyboard is, as a path.
+    ///
+    /// `1 monitor › cols › [rows] › health`, root to leaf, with the SELECTED
+    /// container in brackets.
+    ///
+    /// A mode letter was enough while there were three fixed levels. The stack
+    /// has no fixed depth — a widget contributes as many levels as it declares
+    /// — so what an operator needs is a path: how deep they are, and therefore
+    /// how many `Esc` presses are left. "Press Esc twice" was never a promise
+    /// this design could keep; "hold Esc until the path is short" is.
+    ///
+    /// Marking the selection rather than merely showing it is the point. The
+    /// selection border says a container is selected; only the path says WHICH
+    /// of the nested ones, which is exactly the question `o` and `i` are
+    /// answering.
+    ///
+    /// Widget levels will extend this to the right when widgets are live, from
+    /// what the widget reports — the console will not name them.
     fn focused_context(&self) -> String {
-        match &self.tree {
-            Tile::Split {
-                layout: SplitLayout::Tabbed | SplitLayout::Stacked,
-                children,
-                focused,
-                ..
-            } => children
-                .get(*focused)
-                .map(|c| super::render::tab_label(c, *focused))
-                .unwrap_or_default(),
-            _ => String::new(),
+        let layer = self.focused_layer();
+        let path = layer.focus_path();
+        let mut parts: Vec<String> = Vec::new();
+        let mut node = layer;
+        for (depth, &i) in path.iter().enumerate() {
+            let Tile::Split {
+                layout, children, ..
+            } = node
+            else {
+                break;
+            };
+            let Some(child) = children.get(i) else { break };
+            // The ROOT's children are workspaces, and a workspace is named by
+            // its number — that is how it is reached. Deeper containers have no
+            // number, so they are named by what they are.
+            let mut label = if depth == 0 && layout.orientation() == super::tile::Orientation::Stack
+            {
+                super::render::tab_label(child, i)
+            } else {
+                Self::crumb(child)
+            };
+            if Some(child.id()) == self.selected {
+                label = format!("[{label}]");
+            }
+            parts.push(label);
+            node = child;
+        }
+        if parts.is_empty() {
+            parts.push(Self::crumb(node));
+        }
+        parts.join(" › ")
+    }
+
+    /// One step of the breadcrumb: a container's name or its layout, a pane's
+    /// name or its kind — bracketed when it is the selected container.
+    fn crumb(t: &Tile) -> String {
+        match t {
+            Tile::Split { name, layout, .. } => {
+                name.clone().unwrap_or_else(|| layout.as_str().to_string())
+            }
+            Tile::Leaf { name, widget, .. } => name.clone().unwrap_or_else(|| widget.kind.clone()),
         }
     }
 
@@ -3959,7 +4007,24 @@ impl App {
             // OUT and IN, the two motions the scope stack is made of. `o`/`i`
             // at any console-owned level, and the same verbs the `$mod-a`/`$mod-A`
             // pair used to spell.
-            "level-out" => self.focus_parent(),
+            // OUT one level. From PANE that is this pane's OWN parent;
+            // `focus_parent` would skip it, because with nothing selected the
+            // container context is already the pane's parent and it steps one
+            // further out from there. That is right for `$mod-a`, which widens
+            // an existing selection, and wrong for the first press of `o`.
+            "level-out" => match self.selected {
+                Some(_) => self.focus_parent(),
+                None => {
+                    let path = self.focused_layer().container_path(None);
+                    match self.focused_layer().at_path(&path) {
+                        Some(node) => {
+                            self.selected = Some(node.id());
+                            self.announce_selection();
+                        }
+                        None => self.say("nothing to select", Severity::Info),
+                    }
+                }
+            },
             "level-in" => match self.selected {
                 Some(_) => self.focus_child(),
                 // Below PANE the levels belong to the WIDGET, and no widget is
@@ -8855,6 +8920,71 @@ mod tests {
             "`i` reports why it cannot descend: {}",
             app.status().0
         );
+    }
+
+    /// **The breadcrumb says how deep you are and which container is selected.**
+    ///
+    /// A mode letter was enough for three fixed levels. The stack has no fixed
+    /// depth, so the operator needs a path — it is what makes `Esc` bounded
+    /// rather than guesswork, and the only thing that says WHICH of several
+    /// nested containers `o` and `i` are moving between.
+    #[test]
+    fn the_breadcrumb_shows_the_path_and_marks_the_selection() {
+        let tree = workspace(Tile::split(
+            SplitLayout::Cols,
+            vec![
+                Tile::split(
+                    SplitLayout::Rows,
+                    vec![Tile::leaf("health"), Tile::leaf("health")],
+                ),
+                Tile::leaf("health"),
+            ],
+        ));
+        let mut app = App::new(tree);
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+        app.handle_key(key(KeyCode::Char('h'), false));
+
+        // Root to leaf, deepest last, and no brackets while nothing is selected.
+        let at_pane = app.focused_context();
+        assert!(
+            at_pane.contains('›'),
+            "the path has more than one step: {at_pane}"
+        );
+        assert!(
+            at_pane.contains("rows"),
+            "the nested container is named: {at_pane}"
+        );
+        assert!(
+            !at_pane.contains('['),
+            "nothing is selected at PANE level: {at_pane}"
+        );
+
+        // `o` selects a container — the path says WHICH one.
+        app.handle_key(key(KeyCode::Char('o'), false));
+        let at_container = app.focused_context();
+        assert!(
+            at_container.contains("[rows]"),
+            "the selected container is marked: {at_container}"
+        );
+
+        // `o` again moves the mark OUTWARD, which a border alone cannot show.
+        // The next container out is the WORKSPACE, and a workspace is labelled
+        // by its number rather than its layout — that is how it is reached.
+        app.handle_key(key(KeyCode::Char('o'), false));
+        let outer = app.focused_context();
+        assert!(
+            !outer.contains("[rows]"),
+            "the mark left the inner container: {outer}"
+        );
+        assert!(
+            outer.starts_with('['),
+            "and is on the workspace, the next one out: {outer}"
+        );
+
+        // And it is on screen, not merely computed.
+        let f = frame(&mut app, 120, 30);
+        assert!(f.contains("› rows › health"), "the bar draws it:\n{f}");
     }
 
     /// A level claims only the keys that mean something there; everything
