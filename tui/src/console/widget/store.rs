@@ -151,10 +151,16 @@ impl Store {
     /// question the picker asks, and answering it in one place means a disabled
     /// widget cannot reach a pane through some other caller that forgot to
     /// filter.
+    /// `<> 0`, not `= 1`, because that is what the row decoder below means by
+    /// enabled. The two used to disagree: a row holding any other non-zero
+    /// value — hand-edited in a file the operator can open, or written by a
+    /// build spelling true differently — was decoded as enabled, drawn as ON by
+    /// the config widget, and silently never offered by the picker. One
+    /// question answered in one place is the point of this being a query at all.
     pub fn enabled(&self) -> rusqlite::Result<Vec<Widget>> {
         self.query(
             "SELECT name, kind, about, enabled, config
-               FROM widget WHERE enabled = 1 ORDER BY name",
+               FROM widget WHERE enabled <> 0 ORDER BY name",
         )
     }
 
@@ -328,6 +334,35 @@ mod tests {
         assert_eq!(all.len(), 2, "both rows come back");
         let broken = all.iter().find(|x| x.name == "broken").expect("present");
         assert_eq!(broken.config, Value::Null, "read as empty, not fatal");
+    }
+
+    /// **`all()` and `enabled()` mean the same thing by "enabled".**
+    ///
+    /// The listing decoded the column as `!= 0`; the picker's query asked for
+    /// `= 1`. So a row holding any other non-zero value was drawn as ON by the
+    /// config widget and silently never offered by the picker — a widget the
+    /// operator can see is enabled and cannot place, with nothing anywhere
+    /// saying why. The db is a file an operator can open, and this module's own
+    /// tests insert rows directly, so the value is not hypothetical.
+    #[test]
+    fn any_truthy_enabled_value_means_enabled_to_both_readers() {
+        let s = Store::in_memory().expect("a store");
+        s.conn
+            .execute(
+                "INSERT INTO widget (name, kind, about, enabled, config)
+                 VALUES ('odd', 'grid', '', 2, '{}')",
+                [],
+            )
+            .expect("inserted");
+
+        let listed = s.all().expect("listed");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].enabled, "the listing reads it as enabled");
+        assert_eq!(
+            s.enabled().expect("offered").len(),
+            1,
+            "and the picker offers what the listing calls enabled"
+        );
     }
 
     /// The store is created on first open, in the console's own directory.
