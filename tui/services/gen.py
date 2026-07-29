@@ -504,17 +504,21 @@ SCHEMA = {
     # `params` is what turns an entry into a FORM. `pause` has none and runs on
     # one keystroke; `rate` asks for a number first, because running it without
     # one would mean guessing what the operator meant.
+    # ONE WORD each. A menu is scanned, not read: the label is the verb, and the
+    # param it asks for says the rest. "Ticks per second" was a sentence in a
+    # column six characters wider than every other entry, for a form whose only
+    # field is already called `rate`.
     "actions": [
-        {"id": "pause", "label": "Pause the tape"},
+        {"id": "pause", "label": "Pause"},
         {"id": "resume", "label": "Resume"},
         {
             "id": "rate",
-            "label": "Ticks per second",
+            "label": "Rate",
             "params": [{"id": "rate", "type": "integer", "default": 20}],
         },
         {
             "id": "shock",
-            "label": "Shock every price",
+            "label": "Shock",
             # A market-wide move, for testing alerts. Signed: a crash and a
             # spike are the same control.
             "params": [{"id": "pct", "type": "float", "default": -8.0}],
@@ -525,7 +529,7 @@ SCHEMA = {
         },
         {
             "id": "only",
-            "label": "Emit one class",
+            "label": "Class",
             "params": [{
                 "id": "class", "type": "enum",
                 "of": ["all", "equity", "fx", "crypto", "perp",
@@ -533,7 +537,7 @@ SCHEMA = {
                 "default": "all",
             }],
         },
-        {"id": "status", "label": "Report status"},
+        {"id": "status", "label": "Status"},
     ],
     # A TAPE, read as a blotter: one row per instrument, last value wins. A
     # window would keep every tick of a 5,000/s feed to draw a grid that shows
