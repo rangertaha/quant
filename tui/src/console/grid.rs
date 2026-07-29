@@ -1802,15 +1802,26 @@ impl Grid {
     /// grid is not in edit mode.
     ///
     /// Pure arithmetic over the same layout `edit_items` builds
-    /// (columns → filters → highlights → alerts), so the two cannot disagree
-    /// about which row is selected.
+    /// (columns → filters → highlights → alerts → actions), so the two cannot
+    /// disagree about which row is selected.
+    ///
+    /// That sentence was false for the ACTIONS section, and said so confidently
+    /// enough that nobody checked: this counted `self.actions.len()` — the
+    /// pane's OWN actions — while `edit_items` builds a row per MERGED action,
+    /// own plus the defaults from `actions.toml`. Any default at all, which is
+    /// the normal case, and the two disagreed: `j` walked to a row `edit_items`
+    /// had, `Space` toggled the right action, and the config editor drew its
+    /// marker on a different section entirely — an alert, or the wrong column.
+    /// `EditSection` exists precisely because "deleting a rule you cannot see
+    /// selected" already happened once.
     pub fn edit_selection(&self) -> Option<(EditSection, usize)> {
         if self.mode != Mode::Edit {
             return None;
         }
         let (nc, nf, nh) = (self.last_ncols, self.filters.len(), self.highlights.len());
         let na = self.alerts.len();
-        let total = nc + nf + nh + na + self.actions.len();
+        // The MERGED count, exactly as `edit_items` builds it.
+        let total = nc + nf + nh + na + self.all_actions().len();
         if total == 0 {
             return None;
         }
@@ -2088,12 +2099,26 @@ impl Grid {
             while out.len() < want {
                 out.push(row_of(vec![Cell::text("")]));
             }
-            // The block cursor means "keys are going HERE". A committed query
-            // stays on screen as a filter — `showing_search` is true whenever
-            // the query is non-empty — but it is no longer capturing, so it
-            // must not advertise that it is.
+            // A TRAILING SPACE means "keys are going HERE", not a `█`.
+            //
+            // The whole row is toned `Focus`, which resolves to an inverted bar
+            // — accent background, page-ground foreground. A `█` drawn in that
+            // paints the cell entirely in the FOREGROUND, so the caret came out
+            // as a hole the colour of the page inside a blue bar. It is the
+            // fifth spelling of the caret this crate retired, at the site
+            // `ui::caret`'s own doc names, and it survived because every
+            // source-scanning guard listed its files by hand and none listed
+            // `grid.rs`.
+            //
+            // A space on the inverted bar IS the caret — the same picture
+            // `ui::caret` draws, reached through the semantic `Cell` layer,
+            // which cannot carry a per-character style.
+            //
+            // A committed query stays on screen as a filter — `showing_search`
+            // is true whenever the query is non-empty — but it is no longer
+            // capturing, so it must not advertise that it is.
             let line = if self.searching {
-                Cell::text(format!("/{}█", self.query)).toned(Tone::Focus)
+                Cell::text(format!("/{} ", self.query)).toned(Tone::Focus)
             } else {
                 Cell::text(format!("/{}", self.query)).toned(Tone::Muted)
             };
@@ -2812,7 +2837,7 @@ mod tests {
     /// A COMMITTED query keeps filtering and stays on screen, but must stop
     /// advertising that it is capturing keys.
     #[test]
-    fn a_committed_query_drops_the_block_cursor() {
+    fn a_committed_query_drops_the_caret() {
         let c = cols(&["asset"]);
         let data = rows(&[("r1", &["AAA"])]);
         let mut g = Grid::from_config(&BTreeMap::new());
@@ -2820,7 +2845,7 @@ mod tests {
         g.handle_key(chord('/'), &c, &data);
         g.handle_key(chord('a'), &c, &data);
         let typing = g.render(&c, &data).last().expect("prompt").cells[0].clone();
-        assert_eq!(typing.text, "/a█");
+        assert_eq!(typing.text, "/a ");
         assert_eq!(typing.tone, Tone::Focus);
 
         g.handle_key(
@@ -2910,8 +2935,10 @@ mod tests {
         let out = g.render(&c, &data);
         let last = out.last().expect("rows were rendered");
         assert_eq!(
-            last.cells[0].text, "/et█",
-            "the query with a block cursor, the way the `:` line draws it"
+            last.cells[0].text, "/et ",
+            "the query with a caret after it — a trailing SPACE on the inverted \
+             bar, which is what `ui::caret` draws too; a `█` here paints the \
+             cell in the page ground and reads as a hole"
         );
         assert_eq!(last.cells[0].tone, Tone::Focus);
         // And nowhere else — least of all above the header.
@@ -4068,5 +4095,56 @@ mod tests {
         assert!(out
             .iter()
             .all(|row| row.cells.iter().all(|c| c.tone != Tone::Selected)));
+    }
+
+    /// **The edit cursor and the row the editor MARKS are the same row.**
+    ///
+    /// `edit_selection` counted the pane's OWN actions while `edit_items` built
+    /// a row per MERGED action, so any default from `actions.toml` — the normal
+    /// case — put the two out of step: `Space` toggled the right action while
+    /// the config editor drew its marker on a different section entirely.
+    #[test]
+    fn the_edit_cursor_and_the_marked_row_agree_once_defaults_exist() {
+        let c = cols(&["n"]);
+        let r: Vec<GridRow> = (0..3)
+            .map(|i| GridRow {
+                key: i.to_string(),
+                cells: vec![GridCell::text(format!("row{i}"))],
+            })
+            .collect();
+        let mut g = Grid::from_config(&BTreeMap::new());
+        g.set_area(40, 20);
+        // No actions of its OWN, two inherited defaults — the state a pane is
+        // in on any console with an `actions.toml`.
+        let defaults = [
+            super::super::action::Action {
+                id: "open".into(),
+                label: None,
+                event: None,
+            },
+            super::super::action::Action {
+                id: "copy".into(),
+                label: None,
+                event: None,
+            },
+        ];
+        g.set_default_actions(&defaults);
+        assert!(g.actions.is_empty(), "none of its own");
+        assert_eq!(g.all_actions().len(), 2, "two merged");
+
+        g.handle_key(chord('e'), &c, &r); // edit mode
+        let items = g.edit_items(&c);
+        // Walk to the LAST row `edit_items` offers.
+        for _ in 0..items.len() {
+            g.handle_key(chord('j'), &c, &r);
+        }
+        let (section, i) = g.edit_selection().expect("in edit mode");
+        let last = items.last().copied().expect("a last item");
+        assert!(
+            matches!((last, section), (EditItem::Action(a), EditSection::Action) if a == i),
+            "the cursor is on the last ACTION and the editor marks that same \
+             row — got {section:?}/{i} with {} items",
+            items.len()
+        );
     }
 }

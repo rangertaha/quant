@@ -2681,10 +2681,7 @@ impl App {
             // it, while SAVE and RUN both commit first. Losing an operator's
             // work to a stray click is the worst outcome available here, and
             // committing costs nothing: the layout is not written until SAVE.
-            if let Some(sql) = self.query_edit.as_ref().map(QueryEditor::text) {
-                self.commit_query(&sql);
-            }
-            self.query_edit = None;
+            self.close_query_edit();
         }
     }
 
@@ -2867,8 +2864,7 @@ impl App {
                     // unleavable. Once the editor is in NORMAL, Esc is the
                     // console's and closes the box.
                     if k.code == crossterm::event::KeyCode::Esc && ed.at_rest() {
-                        self.query_edit = None;
-                        self.dirty = true;
+                        self.close_query_edit();
                         return;
                     }
                     // Everything else is the editor's: motions, insert, delete,
@@ -3331,10 +3327,7 @@ impl App {
                 // is pressed — and saving the STORED query while an edited one
                 // is visible would persist something the operator can see is
                 // not what they wrote.
-                if let Some(sql) = self.query_edit.as_ref().map(QueryEditor::text) {
-                    self.commit_query(&sql);
-                    self.query_edit = None;
-                }
+                self.close_query_edit();
                 self.save_layout_now();
                 self.config_picker.close();
                 let esc = Chord {
@@ -3344,6 +3337,28 @@ impl App {
                 };
                 let _ = self.route_to_widget(esc);
             }
+        }
+        self.dirty = true;
+    }
+
+    /// **Close the query box, keeping what was typed.**
+    ///
+    /// The one exit. There were four sites that took `query_edit` and three
+    /// policies between them: SAVE and RUN committed, a click that orphaned the
+    /// box committed, and Esc from vim NORMAL simply dropped it — so the key an
+    /// operator reaches for to put a box away was the one path that threw their
+    /// query on the floor.
+    ///
+    /// Committing costs nothing and cannot surprise anyone: it writes the
+    /// widget's in-memory config, and the layout is not written to disk until
+    /// SAVE. Discarding is the surprise.
+    ///
+    /// `sync_editor_focus` is deliberately NOT a caller. Parking a buffer with
+    /// its pane is a different verb from closing it, and collapsing the two
+    /// would commit on every focus change.
+    fn close_query_edit(&mut self) {
+        if let Some(sql) = self.query_edit.take().as_ref().map(QueryEditor::text) {
+            self.commit_query(&sql);
         }
         self.dirty = true;
     }
@@ -16233,9 +16248,19 @@ mod tests {
         let text = app.query_edit.as_ref().map(QueryEditor::text).unwrap();
         assert_eq!(text, "SELECT 1", "`dd` removed the second line: {text:?}");
 
-        // And Esc from NORMAL closes the box.
+        // And Esc from NORMAL closes the box — KEEPING what was written.
+        //
+        // This assertion is the one that was missing. The test checked only
+        // that the box had closed, so Esc dropping the query outright passed
+        // for as long as it existed: four exit sites, three policies, and the
+        // audit that found the other two enumerated three of the four.
         app.handle_key(key(KeyCode::Esc, false));
         assert!(app.query_edit.is_none(), "the second Esc closes it");
+        assert_eq!(
+            app.focused_sql(),
+            "SELECT 1",
+            "and Esc COMMITTED it — putting a box away is not discarding it"
+        );
     }
 
     /// A parked editor comes back with its TEXT. The vim mode and cursor belong
@@ -16591,5 +16616,81 @@ mod tests {
             app.response_scroll, before,
             "the wheel belongs to the pane again"
         );
+    }
+
+    /// A repeatable frame benchmark. `--ignored`, because a timing assertion in
+    /// the normal suite fails on a loaded CI box and teaches people to ignore
+    /// failures. Run it to compare before and after a change:
+    ///
+    /// ```text
+    /// cargo test --release --lib zz_bench -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "a benchmark, not an assertion"]
+    fn zz_bench() {
+        use std::time::Instant;
+        // A realistic workspace: four grid panes over a fat snapshot.
+        let rows: Vec<serde_json::Value> = (0..400)
+            .map(|i| {
+                serde_json::json!({"name": format!("bot{i}"), "instrument": "BTC-USD",
+                    "state": if i % 3 == 0 { "RUNNING" } else { "IDLE" },
+                    "position": format!("{}.{}", i, i % 97)})
+            })
+            .collect();
+        let tree = Tile::split(
+            SplitLayout::Cols,
+            vec![
+                Tile::leaf("bots"),
+                Tile::leaf("bots"),
+                Tile::leaf("bots"),
+                Tile::leaf("bots"),
+            ],
+        );
+        let mut app = App::new(workspace(tree));
+        app.snapshot
+            .insert("/bots", serde_json::json!({ "bots": rows }));
+
+        let mut term = Terminal::new(TestBackend::new(200, 50)).unwrap();
+        // Warm.
+        for _ in 0..20 {
+            app.sync_store();
+            app.update_selection();
+            term.draw(|f| app.render(f)).unwrap();
+        }
+        const N: usize = 300;
+        let t0 = Instant::now();
+        for _ in 0..N {
+            app.sync_store();
+            app.update_selection();
+            term.draw(|f| app.render(f)).unwrap();
+        }
+        let whole = t0.elapsed();
+
+        // The same loop, split into its phases.
+        let t1 = Instant::now();
+        for _ in 0..N {
+            app.sync_store();
+        }
+        let sync = t1.elapsed();
+        let t2 = Instant::now();
+        for _ in 0..N {
+            app.update_selection();
+        }
+        let sel = t2.elapsed();
+        let t3 = Instant::now();
+        for _ in 0..N {
+            term.draw(|f| app.render(f)).unwrap();
+        }
+        let draw = t3.elapsed();
+
+        println!("frame  {:>8.3?}  ({N} frames, 4 panes x 400 rows, 200x50)", whole / N as u32);
+        println!("  sync_store       {:>8.3?}", sync / N as u32);
+        println!("  update_selection {:>8.3?}", sel / N as u32);
+        println!("  render           {:>8.3?}", draw / N as u32);
+
+        // The console's OWN counters — it has timed every `view()` all along.
+        app.publish_perf();
+        let perf = app.snapshot.get("/console/perf").cloned().unwrap_or_default();
+        println!("{}", serde_json::to_string_pretty(&perf).unwrap_or_default());
     }
 }

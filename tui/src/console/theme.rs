@@ -737,16 +737,13 @@ mod tests {
         // and a module that draws without being listed is the gap this test
         // cannot see, which is why the list is short and named rather than
         // globbed.
-        let files: [(&str, &str); 6] = [
-            ("chrome.rs", include_str!("chrome.rs")),
-            ("config_modal.rs", include_str!("config_modal.rs")),
-            ("render.rs", include_str!("render.rs")),
-            ("tiling.rs", include_str!("tiling.rs")),
-            ("ui.rs", include_str!("ui.rs")),
-            ("table.rs", include_str!("table.rs")),
-        ];
+        // WALKED, not listed — see `ui::tests::every_source_file`. This named
+        // six files, and the two biggest drawing modules in the crate were not
+        // among them.
+        let files = crate::console::ui::tests::every_source_file();
         let mut offenders: Vec<String> = Vec::new();
-        for (name, source) in files {
+        for (name, source) in &files {
+            let (name, source) = (name.as_str(), source.as_str());
             // PRODUCTION only: a test may legitimately build the style by hand
             // to assert what `chip` returns.
             let prod = source

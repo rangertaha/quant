@@ -248,8 +248,14 @@ pub fn caret(theme: &Theme) -> Span<'static> {
 /// * a **caret** at the end of the buffer, from [`caret`], so there is exactly
 ///   one answer to "where does my next character land".
 ///
-/// New typing surfaces use this rather than assembling a line. `every_typing_surface_draws_a_caret`
-/// fails the build when one does not.
+/// New typing surfaces use this rather than assembling a line;
+/// `tiling::tests::every_typing_surface_shows_a_caret_and_names_itself` walks
+/// `Owner::ALL` and fails the build when one does not.
+///
+/// That sentence named a test called `every_typing_surface_draws_a_caret`,
+/// which has never existed. A doc that claims a guard is the worst kind of
+/// wrong: it is exactly as reassuring as the real thing and stops anyone
+/// looking.
 pub fn input(theme: &Theme, label: &str, buf: &str, width: usize) -> Line<'static> {
     let ground = Style::default().bg(theme.bg);
     let mut spans = Vec::new();
@@ -1094,7 +1100,43 @@ pub fn buttons(theme: &Theme, labels: &[&str], focused: usize) -> Line<'static> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+
+    /// Every `.rs` file under `src/`, as `(file name, contents)`.
+    ///
+    /// A WALK, so a source-scanning guard covers a module the moment it is
+    /// written. Every such test here used to enumerate its files by hand, which
+    /// meant each one silently excluded whatever was added after it — and the
+    /// two biggest producers of drawn output in this crate, `grid.rs` and
+    /// `widget/*.rs`, were in none of them.
+    pub(crate) fn every_source_file() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    if let Ok(text) = std::fs::read_to_string(&p) {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        out.push((name, text));
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = Vec::new();
+        walk(&root, &mut out);
+        assert!(
+            out.len() > 20,
+            "the walk found the source tree ({} files)",
+            out.len()
+        );
+        out
+    }
 
     /// **Every windowed list keeps its selection in view**, at any box height.
     ///
@@ -1570,15 +1612,23 @@ mod tests {
     /// Nothing draws a block caret by hand. There were two — the `:` line's
     /// (correct) and the config editor's query box (invisible) — and the drift
     /// between them WAS the bug.
+    /// **Every `.rs` under `src/`, found by WALKING it — not a list.**
+    ///
+    /// This scanned three files named in an array, and the two biggest
+    /// producers of drawn output in the crate — `grid.rs` and `widget/*.rs`,
+    /// nine thousand lines between them — were in neither this list nor any
+    /// other guard's. Not by decision: the scope of a source-scanning test is
+    /// whatever someone happened to type, and nobody types the file they are
+    /// about to add.
+    ///
+    /// `grid.rs` was carrying a hand-rolled block caret the whole time, at the
+    /// site `caret`'s own doc names as one of the spellings it retired.
     #[test]
     fn nothing_hand_rolls_a_block_caret() {
-        let files: [(&str, &str); 3] = [
-            ("chrome.rs", include_str!("chrome.rs")),
-            ("config_modal.rs", include_str!("config_modal.rs")),
-            ("tiling.rs", include_str!("tiling.rs")),
-        ];
+        let files = crate::console::ui::tests::every_source_file();
         let mut offenders = Vec::new();
-        for (name, source) in files {
+        for (name, source) in &files {
+            let (name, source) = (name.as_str(), source.as_str());
             let prod = source
                 .split_once("\n#[cfg(test)]\nmod tests {")
                 .map_or(source, |(before, _)| before);
@@ -1591,8 +1641,14 @@ mod tests {
                 // A full block in a styled span is a caret someone drew
                 // themselves. Block glyphs used as METERS are a different thing
                 // and live in `bar`.
+                // A block glyph ANYWHERE a style or a tone is attached — not
+                // only in a `Span::styled`. The semantic `Cell` layer builds
+                // `Cell::text(..).toned(Tone::Focus)`, which resolves to the
+                // same inverted style and was invisible to the old needle. The
+                // meters are the legitimate use and say so by name.
                 let block = line.contains('\u{2588}') || line.contains("\\u{2588}");
-                if block && line.contains("Span::styled") {
+                let meter = name == "ui.rs" || name.ends_with("bars.rs") || name == "render.rs";
+                if block && !meter && (line.contains("Span::styled") || line.contains("Cell::text")) {
                     offenders.push(format!("{name}:{}: {}", i + 1, line.trim()));
                 }
             }
