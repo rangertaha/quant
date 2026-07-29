@@ -272,16 +272,13 @@ impl Session {
         }
         let body = serde_json::to_vec_pretty(self)
             .map_err(|e| Error::Other(anyhow::anyhow!("serialize session: {e}")))?;
-        // Write to a temp sibling then rename, so a reader never sees a half-file.
-        // The temp is created owner-only (0600) FROM THE START on Unix — a plain
-        // create + later chmod would leave the token bytes world-readable in the
-        // window between, and for a superuser server the file sits in a 0755
-        // /run/quant, so that window is a real local-token leak.
-        let tmp = path.with_extension("json.tmp");
-        write_owner_only(&tmp, &body)?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| Error::Other(anyhow::anyhow!("rename {tmp:?} -> {path:?}: {e}")))?;
-        Ok(())
+        // Through [`write_atomic_owner_only`] rather than a staging file of its
+        // own: this used to stage through a FIXED name (`session.json.tmp`), and
+        // a fixed name is what `write_atomic` had already learned not to use.
+        // Two servers publishing at once then shared one staging path, and the
+        // loser renamed the winner's half-written file over `session.json` while
+        // reporting success — a client reading that window got no token at all.
+        write_atomic_owner_only(path, &body)
     }
 
     /// Read a session from `path`, or `None` if it is absent, unreadable, or not
@@ -321,31 +318,19 @@ impl Session {
     }
 }
 
-/// Write `body` to `path`, creating it owner-only (`0600`) from the first byte on
-/// Unix so the token is never briefly world-readable. Off Unix the per-user
-/// profile directory's ACL provides the isolation and a plain write suffices.
-pub fn write_owner_only(path: &Path, body: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // Remove any stale temp so the mode on create applies to a fresh file.
-        let _ = std::fs::remove_file(path);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| Error::Other(anyhow::anyhow!("create {path:?}: {e}")))?;
-        f.write_all(body)
-            .map_err(|e| Error::Other(anyhow::anyhow!("write {path:?}: {e}")))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, body)
-            .map_err(|e| Error::Other(anyhow::anyhow!("write {path:?}: {e}")))?;
-    }
-    Ok(())
+/// Who may read a file this module stages.
+///
+/// The distinction is applied at CREATION, never by a later `chmod`: a plain
+/// create followed by a permission change leaves the bytes readable to everyone
+/// in the window between, and for a server running as root the session file sits
+/// in a `0755` `/run/quant`, so that window is a real local-token leak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// Whatever the process umask gives — right for a layout or a node file.
+    Inherited,
+    /// `0600` on Unix. Off Unix the per-user profile directory's ACL provides
+    /// the isolation and a plain write suffices.
+    OwnerOnly,
 }
 
 /// Write `bytes` to `path` atomically: a uniquely-named temp file in the same
@@ -356,7 +341,27 @@ pub fn write_owner_only(path: &Path, body: &[u8]) -> Result<()> {
 /// good one. With this, a reader always sees either the old complete file or the
 /// new one, never a torn write. The temp name is unique so two concurrent
 /// writers cannot scribble on each other's staging file.
+///
+/// **Every file this crate writes should go through here or through
+/// [`write_atomic_owner_only`].** `Session::write` once staged through a fixed
+/// `session.json.tmp` instead, and two concurrent publishers unlinked each
+/// other's staging file — one reported success having published nothing, the
+/// other failed a rename whose source no longer existed. A staging name that is
+/// not unique is the same bug wherever it is written next.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_staged(path, bytes, Access::Inherited)
+}
+
+/// [`write_atomic`], with the file restricted to its owner from the first byte.
+///
+/// For files whose CONTENT is a secret — the session file's bytes are a bearer
+/// token. Same atomicity, same unique staging name, same fsync.
+pub fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_staged(path, bytes, Access::OwnerOnly)
+}
+
+/// The one staging implementation behind both entry points.
+fn write_staged(path: &Path, bytes: &[u8], access: Access) -> Result<()> {
     use std::io::Write as _;
     let file_name = path.file_name().and_then(|f| f.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!("{file_name}.{}.tmp", uuid::Uuid::new_v4()));
@@ -368,7 +373,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         Error::Other(anyhow::anyhow!("{what} {tmp:?}: {e}"))
     };
     {
-        let mut f = std::fs::File::create(&tmp)
+        let mut opts = std::fs::OpenOptions::new();
+        // `create_new`, not `create`: the name carries a fresh UUID, so a file
+        // already at it is not ours and must not be written through.
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if access == Access::OwnerOnly {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = access;
+        let mut f = opts
+            .open(&tmp)
             .map_err(|e| Error::Other(anyhow::anyhow!("create {tmp:?}: {e}")))?;
         f.write_all(bytes).map_err(|e| staged(e, "write"))?;
         f.sync_all().map_err(|e| staged(e, "sync"))?;
@@ -443,6 +460,80 @@ mod tests {
 
         Session::remove(&path);
         assert!(Session::read(&path).is_none(), "removed session is gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Publishing must not depend on one particular staging name being free.
+    ///
+    /// A fixed `session.json.tmp` could be squatted by anything — another
+    /// publisher mid-write, or, in the documented no-home fallback to a
+    /// world-writable temp dir, a local user who created it first. Here the
+    /// squatter is a directory, which cannot be unlinked with `remove_file` or
+    /// opened as a file, so a staging name that is not unique fails outright.
+    #[test]
+    fn a_squatted_staging_name_does_not_stop_a_session_being_published() {
+        let dir = std::env::temp_dir().join(format!("quant-session-squat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        std::fs::create_dir_all(dir.join("session.json.tmp")).unwrap();
+
+        let s = Session {
+            url: "http://127.0.0.1:8088".into(),
+            token: "tok-squat".into(),
+        };
+        s.write(&path)
+            .expect("a squatted staging name blocked the publish");
+        assert_eq!(Session::read(&path).expect("read back"), s);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two servers publishing at once — a restart overlap, or an operator
+    /// starting a second one. Every writer must either publish its own token or
+    /// say why it could not; none may report success having published nothing,
+    /// and no reader may ever be handed a half-written file.
+    #[test]
+    fn concurrent_publishers_never_report_a_success_they_did_not_have() {
+        let dir = std::env::temp_dir().join(format!("quant-session-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 40;
+        let tokens: Vec<String> = (0..WRITERS).map(|i| format!("tok-{i}")).collect();
+
+        std::thread::scope(|scope| {
+            for token in &tokens {
+                let path = path.clone();
+                scope.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        let s = Session {
+                            url: "http://127.0.0.1:8088".into(),
+                            token: token.clone(),
+                        };
+                        s.write(&path).unwrap_or_else(|e| {
+                            panic!("a publisher failed while another was writing: {e}")
+                        });
+                    }
+                });
+            }
+        });
+
+        // Whoever renamed last, the file is one writer's WHOLE session — never a
+        // staging file caught mid-write, and never empty.
+        let read = Session::read(&path).expect("the published session is readable");
+        assert!(
+            tokens.contains(&read.token),
+            "the file holds no writer's token: {read:?}"
+        );
+        // Nothing left behind: every staging name is cleaned up or renamed away.
+        let strays: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "staging files left behind: {strays:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
