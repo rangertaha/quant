@@ -255,7 +255,7 @@ pub enum Tile {
         /// Same shape as a leaf's `WidgetSpec::config` on purpose — one
         /// persisted representation and one merge rule rather than two that
         /// drift. The key the renderer reads is `theme`, holding a partial
-        /// [`super::theme::Overlay`]: a container that names `accent` re-tints
+        /// [`super::super::paint::theme::Overlay`]: a container that names `accent` re-tints
         /// its whole subtree and nothing outside it.
         config: BTreeMap<String, Value>,
         /// This Split's children are WORKSPACES — true of exactly one node in

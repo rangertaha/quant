@@ -110,7 +110,7 @@ pub fn path(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join("console").join("actions.toml")
 }
 
-/// The defaults, as a file — see [`super::config`], which writes it on first
+/// The defaults, as a file — see [`super::super::config`], which writes it on first
 /// run.
 ///
 /// COMMENTED OUT, like every other template here. Actions change what `Enter`
@@ -151,7 +151,7 @@ pub fn default_file() -> String {
 /// Load the default actions, with anything unreadable reported rather than
 /// swallowed.
 pub fn load(config_dir: &std::path::Path) -> (Vec<Action>, Vec<String>) {
-    let Some((p, text)) = super::config::read(config_dir, "actions") else {
+    let Some((p, text)) = super::super::config::read(config_dir, "actions") else {
         return (Vec::new(), Vec::new());
     };
     #[derive(Deserialize, Default)]

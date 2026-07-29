@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 
-use super::theme::Severity;
+use super::super::paint::theme::Severity;
 
 /// How many lines are kept per source.
 ///

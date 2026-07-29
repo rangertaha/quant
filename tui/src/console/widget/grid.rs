@@ -24,8 +24,8 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use super::row::{Align, Cell, Row, Tone};
-use super::trie::Chord;
+use super::super::input::trie::Chord;
+use super::super::paint::row::{Align, Cell, Row, Tone};
 use crossterm::event::KeyCode;
 
 /// A grid column: a data key plus how to present it.
@@ -1075,7 +1075,7 @@ impl Grid {
             return false;
         }
         let cursor = self.cursor_in(&vis);
-        let top = crate::console::ui::window_start(self.top, cursor, body_h, vis.len());
+        let top = crate::console::paint::ui::window_start(self.top, cursor, body_h, vis.len());
         let target = (top + offset).min(vis.len() - 1);
         // Clicking a row MARKS it, even when the cursor was already there: the
         // operator pointed at a row and the grid has to say it heard them —
@@ -1329,7 +1329,7 @@ impl Grid {
                     // to cut a word.
                     _ => {
                         if let Some(p) = &mut self.prompt {
-                            if super::ui::edit_end(&mut p.buf, chord) {
+                            if super::super::paint::ui::edit_end(&mut p.buf, chord) {
                                 p.error = None;
                             }
                         }
@@ -1404,7 +1404,7 @@ impl Grid {
                 }
                 KeyCode::Enter => self.searching = false,
                 _ => {
-                    super::ui::edit_end(&mut self.query, chord);
+                    super::super::paint::ui::edit_end(&mut self.query, chord);
                 }
             }
             self.clamp(columns, rows);
@@ -1896,6 +1896,46 @@ impl Grid {
         }
     }
 
+    /// Switch the row at `(section, i)` on or off.
+    ///
+    /// Addressed the way the CONFIG MODAL addresses a row — by the list it is
+    /// in and its index within that list — rather than by the flat `edit_cursor`
+    /// the in-widget editor walks. The two editors show the same lists through
+    /// different windows, so they share the operation and differ only in how
+    /// they name the row.
+    ///
+    /// Only ACTIONS toggle from the modal. A column is toggled in the grid's own
+    /// body, where the operator can see the column they are hiding, and a rule
+    /// is either configured or deleted — there is no "off" for one to be in.
+    pub(crate) fn toggle_at(&mut self, section: EditSection, i: usize) -> bool {
+        match section {
+            EditSection::Action => self.toggle_action(i),
+            EditSection::Column
+            | EditSection::Filter
+            | EditSection::Highlight
+            | EditSection::Alert => false,
+        }
+    }
+
+    /// Delete the row at `(section, i)` — the section-addressed half of
+    /// [`Self::toggle_at`], over the same core the in-widget editor's `d` uses.
+    ///
+    /// A DEFAULT action cannot be deleted here and correctly does nothing:
+    /// `delete_edit_item` guards on this pane's OWN actions, and the merged list
+    /// puts those first, so an index past them is a default that belongs to
+    /// `actions.toml`. Switching it off is what the operator wants and
+    /// [`Self::toggle_at`] is where they get it.
+    pub(crate) fn delete_at(&mut self, section: EditSection, i: usize) -> bool {
+        let item = match section {
+            EditSection::Filter => EditItem::Filter(i),
+            EditSection::Highlight => EditItem::Highlight(i),
+            EditSection::Alert => EditItem::Alert(i),
+            EditSection::Action => EditItem::Action(i),
+            EditSection::Column => return false,
+        };
+        self.delete_edit_item(Some(&item))
+    }
+
     /// Delete the rule at an edit item (columns are not deletable). Returns
     /// whether anything was removed.
     fn delete_edit_item(&mut self, item: Option<&EditItem>) -> bool {
@@ -1927,7 +1967,7 @@ impl Grid {
         self.col = self.col.min(vcols.saturating_sub(1));
         // Follow the cursor if it has just left the window — and no further, so
         // a filter that shortened the list cannot leave the view past its end.
-        self.top = crate::console::ui::window_start(self.top, self.cursor, self.body_h(), n);
+        self.top = crate::console::paint::ui::window_start(self.top, self.cursor, self.body_h(), n);
         self.last_ncols = columns.len();
     }
 
@@ -1961,7 +2001,7 @@ impl Grid {
         // visible. `body_h` reserves the search line so the window doesn't
         // overflow the tile and clip the bottom (cursor) row.
         let body_h = self.body_h();
-        let top = crate::console::ui::window_start(self.top, cursor, body_h, vis.len());
+        let top = crate::console::paint::ui::window_start(self.top, cursor, body_h, vis.len());
 
         let mut out = Vec::with_capacity(body_h + 2);
         // The CURRENT COLUMN is marked in the header.
@@ -2149,11 +2189,11 @@ impl Grid {
                 // COLUMNS, not characters: a CJK cell draws twice as wide as it
                 // measures by `chars()`, so the budget `window_cols` spends
                 // here has to be the budget the renderer actually fills.
-                let header = super::text::cols(&c.title);
+                let header = super::super::paint::text::cols(&c.title);
                 let data = vis
                     .iter()
                     .filter_map(|r| src.and_then(|s| r.cells.get(s)))
-                    .map(|cell| super::text::cols(&cell.text))
+                    .map(|cell| super::super::paint::text::cols(&cell.text))
                     .max()
                     .unwrap_or(0);
                 header.max(data)
@@ -2315,24 +2355,24 @@ mod tests {
         // Walking down: the view does not move until the cursor leaves it.
         let mut top = 0;
         for cursor in 0..body {
-            top = crate::console::ui::window_start(top, cursor, body, len);
+            top = crate::console::paint::ui::window_start(top, cursor, body, len);
             assert_eq!(top, 0, "row {cursor} is on screen already");
         }
         // One past the bottom scrolls by exactly one row, not by half a page.
-        top = crate::console::ui::window_start(top, body, body, len);
+        top = crate::console::paint::ui::window_start(top, body, body, len);
         assert_eq!(top, 1);
 
         // Walking back up behaves the same way in reverse.
         for cursor in (0..body).rev() {
-            top = crate::console::ui::window_start(top, cursor, body, len);
+            top = crate::console::paint::ui::window_start(top, cursor, body, len);
         }
         assert_eq!(top, 0, "back to the top, one row at a time");
 
         // The end is the end: `G` shows the last screenful, never past it.
-        let top = crate::console::ui::window_start(0, len - 1, body, len);
+        let top = crate::console::paint::ui::window_start(0, len - 1, body, len);
         assert_eq!(top, len - body);
         // A list that fits never scrolls at all.
-        assert_eq!(crate::console::ui::window_start(5, 3, body, 4), 0);
+        assert_eq!(crate::console::paint::ui::window_start(5, 3, body, 4), 0);
         let _ = h;
     }
 

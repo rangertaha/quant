@@ -85,7 +85,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             mod_key: ModKey::Alt,
-            slide_ms: super::ui::SLIDE_MS,
+            slide_ms: super::paint::ui::SLIDE_MS,
             keys_height_pct: 75,
         }
     }
@@ -213,7 +213,10 @@ mod tests {
     fn an_absent_file_is_the_defaults_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load(dir.path()), (Settings::default(), Vec::new()));
-        assert_eq!(Settings::default().slide_ms, super::super::ui::SLIDE_MS);
+        assert_eq!(
+            Settings::default().slide_ms,
+            super::super::paint::ui::SLIDE_MS
+        );
     }
 
     #[test]

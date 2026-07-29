@@ -1,10 +1,26 @@
 //! `quant console` — the i3-style tiling operator console, on ratatui.
 //!
-//! Composition, in dependency order: `theme` (semantic color tokens), `kind`
-//! (the one list of placeable pane kinds), `tile` (the container tree + verbs),
-//! `trie` (the sequence-trie keymap), `grid` (the table engine), `render` (the
-//! pure render walk), and `tiling` (the app: dispatch + live loop, the entry
-//! point [`tiling::run`]). Layout persists locally via `persist`.
+//! **Four groups, in dependency order.** Each may use the ones above it and
+//! none of the ones below:
+//!
+//! | Group | Holds | Answers |
+//! |---|---|---|
+//! | [`paint`] | `row`, `theme`, `text`, `ui` | what drawing is made OF |
+//! | [`input`] | `trie`, `command`, `complete`, `middleware` | what a keystroke MEANS |
+//! | [`widget`] | `kind`, `grid`, `table`, `action`, `activity`, `config_modal` | what a pane can BE |
+//! | [`layout`] | `tile`, `render`, `chrome`, `persist`, `tiling` | what is on screen, WHERE |
+//!
+//! Plus three that cross all of them: `config` (where the operator's files
+//! live), `settings` (what they say), `perf` (frame counters).
+//!
+//! The entry point is [`layout::tiling::run`]. The order is the real
+//! constraint, not the folders: `paint` cannot know what a pane is, `tile`
+//! cannot draw, and `render` cannot mutate the tree — so a layout verb is
+//! testable without a terminal and a drawing bug cannot corrupt the layout.
+//!
+//! They were 22 modules in one flat directory until the grouping, which said
+//! nothing about which of them could see which. A second, silently disagreeing
+//! copy of the tab mnemonics lived a thousand lines from the first.
 //!
 //! **The data layer is being replaced** — see
 //! `docs/planning/console-plugins.md`. The old one (route polling into a
@@ -22,24 +38,10 @@ pub(crate) fn oops(e: impl std::fmt::Display) -> Error {
     Error::Other(anyhow::anyhow!("console: {e}"))
 }
 
-pub mod action;
-pub mod activity;
-pub mod chrome;
-pub mod command;
-pub mod complete;
 pub mod config;
-pub mod grid;
-pub mod kind;
-pub mod middleware;
+pub mod input;
+pub mod layout;
+pub mod paint;
 pub mod perf;
-pub mod persist;
-pub mod render;
-pub mod row;
 pub mod settings;
-pub mod table;
-pub mod text;
-pub mod theme;
-pub mod tile;
-pub mod tiling;
-pub mod trie;
-pub mod ui;
+pub mod widget;

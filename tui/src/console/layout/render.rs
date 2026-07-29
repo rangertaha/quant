@@ -6,7 +6,7 @@
 //! (accent border when focused). A Rect below a pane's minimum shows a "too
 //! small" cell instead of corrupting content. Pane *content* is still to come —
 //! the data layer that fed it was deleted, so a leaf renders its kind and
-//! [`kind::no_data_layer`](super::kind::no_data_layer) as a placeholder. No
+//! [`kind::no_data_layer`](super::super::widget::kind::no_data_layer) as a placeholder. No
 //! mutation, no I/O.
 
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -15,8 +15,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::Frame;
 
-use super::row::{Align, Cell, DataMode, Row, Tone};
-use super::theme::{Severity, Theme};
+use super::super::paint::row::{Align, Cell, DataMode, Row, Tone};
+use super::super::paint::theme::{Severity, Theme};
 use super::tile::{SplitLayout, Tile, PPT};
 
 /// Below this the content can't render usefully — show a marker instead.
@@ -242,7 +242,7 @@ fn subtree_theme(base: Theme, tile: &Tile) -> Theme {
     // A `theme` that will not parse leaves the subtree with what it inherited,
     // silently — this runs every frame, and the place that REPORTS the problem
     // is `App::check_container_themes`, once, where the operator can read it.
-    match serde_json::from_value::<super::theme::Overlay>(spec.clone()) {
+    match serde_json::from_value::<super::super::paint::theme::Overlay>(spec.clone()) {
         Ok(over) => over.apply(base),
         Err(_) => base,
     }
@@ -452,8 +452,11 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     // tree — silently dropping it would rearrange a layout the operator
     // arranged on purpose — but it must not sit there looking like every other
     // pane, or a missing node reads as a quiet one.
-    let (text, style) = if super::kind::is_known(&widget.kind) {
-        (super::kind::no_data_layer(&widget.kind), theme.muted())
+    let (text, style) = if super::super::widget::kind::is_known(&widget.kind) {
+        (
+            super::super::widget::kind::no_data_layer(&widget.kind),
+            theme.muted(),
+        )
     } else {
         (
             format!("{} — no such widget in this build", widget.kind),
@@ -482,7 +485,7 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
 /// pane.
 ///
 /// Reached only from [`render_rows`], which is itself retained rather than
-/// called — see its note. `super::row` and `docs/architecture.md` both name
+/// called — see its note. `super::super::paint::row` and `docs/architecture.md` both name
 /// this function as the ONE place a tone becomes a style, so it goes when the
 /// row vocabulary does and not before.
 fn tone_style(theme: &Theme, tone: Tone, live: bool) -> Style {
@@ -526,7 +529,7 @@ fn bar_tone(cells: &[Cell]) -> Option<Tone> {
 /// It is the drawing half of the pane content layer, and only the *producing*
 /// half was deleted (`fc57b33`, "delete the data layer, keep the window
 /// manager"). It is shaped around [`Row`] — the semantic row vocabulary in
-/// [`super::row`], which `grid`, `render` and `table` all still speak — and not
+/// [`super::super::paint::row`], which `grid`, `render` and `table` all still speak — and not
 /// around the widget trait that was removed: it takes a slice of rows, a theme
 /// and a scroll offset, and knows nothing about where they came from. The
 /// `View` of `docs/planning/console-plugins.md` §6 renders a materialised table
@@ -567,7 +570,7 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usiz
         .map(|c| {
             rows.iter()
                 .filter_map(|r| r.cells.get(c))
-                .map(|cell| super::text::cols(&cell.text))
+                .map(|cell| super::super::paint::text::cols(&cell.text))
                 .max()
                 .unwrap_or(0)
         })
@@ -592,8 +595,8 @@ fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usiz
             // Padded by COLUMNS. `{:>w$}` pads by characters, so a wide cell
             // was given its own width back and then drew past it — every
             // column to the right of a CJK one shifted.
-            let text = super::text::pad(&cell.text, w, cell.align == Align::Right);
-            used += super::text::cols(&text);
+            let text = super::super::paint::text::pad(&cell.text, w, cell.align == Align::Right);
+            used += super::super::paint::text::cols(&text);
             spans.push(Span::styled(text, tone_style(theme, cell.tone, live)));
         }
         // Extend the bar to the full width so it reads as one row.
@@ -712,7 +715,7 @@ pub(crate) fn tab_hit_boxes(
             if x >= right {
                 break;
             }
-            let w = super::text::cols(&tab_label(child, i)) as u16 + 2;
+            let w = super::super::paint::text::cols(&tab_label(child, i)) as u16 + 2;
             let x1 = (x + w.saturating_sub(1)).min(right.saturating_sub(1));
             out.push((x, x1, area.y, child.id()));
             x += w + 1;
@@ -768,7 +771,7 @@ fn render_stacked(f: &mut Frame, area: Rect, t: &Tabbed, cx: &mut Ctx) {
         // floating word — that band is what distinguishes a stack on sight.
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                super::text::pad(&format!(" {label}"), strip.width as usize, false),
+                super::super::paint::text::pad(&format!(" {label}"), strip.width as usize, false),
                 style,
             ))),
             Rect::new(strip.x, strip.y + i as u16, strip.width, 1),
@@ -869,7 +872,7 @@ pub(crate) fn tab_label(t: &Tile, idx: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::tile::SplitLayout;
+    use crate::console::layout::tile::SplitLayout;
     use ratatui::backend::TestBackend;
     use ratatui::style::Color;
     use ratatui::widgets::Borders;
@@ -906,7 +909,7 @@ mod tests {
         // The SAME function `render_leaf` calls, not a second copy of the
         // string: a test that spells the placeholder itself passes while the
         // screen says something else.
-        super::super::kind::no_data_layer(kind)
+        super::super::super::widget::kind::no_data_layer(kind)
     }
 
     /// **A pane naming a kind this build does not have says so.**
@@ -1377,7 +1380,7 @@ mod tests {
     /// it safe.
     #[test]
     fn a_live_pane_keeps_its_frame_when_it_is_not_focused() {
-        let mut live = crate::console::tile::WidgetSpec::new("health");
+        let mut live = crate::console::layout::tile::WidgetSpec::new("health");
         live.config
             .insert("mode".into(), serde_json::Value::String("LIVE".into()));
         let mut t = Tile::split(
@@ -1421,14 +1424,14 @@ mod tests {
         );
 
         // The amber tint is what remains of it, and it costs no header.
-        let mut declared = crate::console::tile::WidgetSpec::new("health");
+        let mut declared = crate::console::layout::tile::WidgetSpec::new("health");
         declared
             .config
             .insert("mode".into(), serde_json::Value::String("TEST".into()));
         assert_eq!(declared_mode(&declared), Some(DataMode::Testing));
 
         // LIVE still says so, in words.
-        let mut live = crate::console::tile::WidgetSpec::new("health");
+        let mut live = crate::console::layout::tile::WidgetSpec::new("health");
         live.config
             .insert("mode".into(), serde_json::Value::String("LIVE".into()));
         let t = Tile::split(
@@ -1599,7 +1602,7 @@ mod tests {
             Tile::leaf("health").named("risk"),
         ];
         let boxes = tab_hit_boxes(&wide, area, false);
-        let drawn = super::super::text::cols(&tab_label(&wide[0], 0)) as u16 + 2;
+        let drawn = super::super::super::paint::text::cols(&tab_label(&wide[0], 0)) as u16 + 2;
         assert_eq!(
             boxes[0].1 - boxes[0].0 + 1,
             drawn,
@@ -1631,7 +1634,7 @@ mod tests {
         assert!(danger(DataMode::Paper) > danger(DataMode::Testing));
         assert!(danger(DataMode::Testing) > danger(DataMode::Other));
 
-        let mut spec = crate::console::tile::WidgetSpec::new("health");
+        let mut spec = crate::console::layout::tile::WidgetSpec::new("health");
         for (word, want) in [
             ("TRAIN", DataMode::Testing),
             ("TEST", DataMode::Testing),

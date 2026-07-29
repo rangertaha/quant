@@ -1,6 +1,6 @@
 //! **Middleware** — layers wrapped around the action-event seam.
 //!
-//! [`super::action`] gave the console a way to SAY what the operator did with a
+//! [`super::super::widget::action`] gave the console a way to SAY what the operator did with a
 //! selection; nothing consumed it. A layer here is the other half: something
 //! that sits in the path of every published event and does something with it.
 //!
@@ -154,7 +154,7 @@ pub fn path(config_dir: &Path) -> PathBuf {
     config_dir.join("console").join("middleware.toml")
 }
 
-/// The template, seeded on first run by [`super::config`].
+/// The template, seeded on first run by [`super::super::config`].
 ///
 /// Commented out, like the rest. Recording what an operator does to a file they
 /// did not ask for is a decision they should make, not one that happens to them
@@ -184,7 +184,7 @@ pub fn default_file() -> String {
 
 /// Read the config, with anything unreadable reported rather than swallowed.
 pub fn load(config_dir: &Path) -> (Config, Vec<String>) {
-    let Some((p, text)) = super::config::read(config_dir, "middleware") else {
+    let Some((p, text)) = super::super::config::read(config_dir, "middleware") else {
         return (Config::default(), Vec::new());
     };
     match text.parse::<Config>() {

@@ -16,12 +16,12 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::complete::Completion;
+use super::super::input::complete::Completion;
+use super::super::input::trie::{Chord, Keymap, Pending, Resolve};
+use super::super::paint::theme::{Severity, Theme};
 use super::persist;
 use super::render::render_tree;
-use super::theme::{Severity, Theme};
 use super::tile::{Dir, SplitLayout, Tile, WidgetSpec};
-use super::trie::{Chord, Keymap, Pending, Resolve};
 use crate::client::Result;
 
 /// The layout file: `<config>/console/tree.json`.
@@ -55,7 +55,7 @@ fn layout_path(profile: Option<&str>) -> PathBuf {
 /// `startup_health` rather than the live board because these run BEFORE the
 /// first draw: a config problem written only to the status line is overwritten
 /// by the next one before anybody sees it.
-fn set_health(app: &mut App, who: &str, health: super::row::Health) {
+fn set_health(app: &mut App, who: &str, health: super::super::paint::row::Health) {
     match app.startup_health.iter_mut().find(|(n, _)| n == who) {
         Some(slot) => slot.1 = health,
         None => app.startup_health.push((who.to_string(), health)),
@@ -86,7 +86,7 @@ fn report_config_problems(app: &mut App, who: &str, problems: Vec<String>) {
     set_health(
         app,
         who,
-        super::row::Health::Degraded(if problems.len() == 1 {
+        super::super::paint::row::Health::Degraded(if problems.len() == 1 {
             first.clone()
         } else {
             format!("{} problems: {}", problems.len(), problems.join("; "))
@@ -253,7 +253,7 @@ enum FindItem {
     },
     Widget {
         kind: String,
-        /// What the kind is for, from [`super::kind::Kind::about`]. Carried
+        /// What the kind is for, from [`super::super::widget::kind::Kind::about`]. Carried
         /// rather than looked up so the finder searches a kind's description
         /// exactly as it searches a pane's — one rule, not two.
         description: String,
@@ -316,7 +316,7 @@ struct Picker {
 impl Picker {
     /// The kinds matching the query, best first.
     ///
-    /// FUZZY, on the same [`score`](super::complete::score) the `:` line and the
+    /// FUZZY, on the same [`score`](super::super::input::complete::score) the `:` line and the
     /// finder use — one matcher in the console, so `tbtr` reaches `table:trader`
     /// wherever it is typed.
     ///
@@ -337,7 +337,7 @@ impl Picker {
             .iter()
             .enumerate()
             .filter_map(|(ord, item)| {
-                let (s, matched) = super::complete::score(q, item)?;
+                let (s, matched) = super::super::input::complete::score(q, item)?;
                 Some((s, ord, item.as_str(), matched))
             })
             .collect();
@@ -378,11 +378,11 @@ pub struct App {
     floats: Vec<Float>,
     last_body: Option<Rect>,
     float_rects: Vec<Rect>,
-    descriptions: super::command::Descriptions,
-    perf: super::perf::Perf,
-    default_actions: Vec<super::action::Action>,
+    descriptions: super::super::input::command::Descriptions,
+    perf: super::super::perf::Perf,
+    default_actions: Vec<super::super::widget::action::Action>,
     last_workspace: Option<usize>,
-    middleware: super::middleware::Stack,
+    middleware: super::super::input::middleware::Stack,
     selected: Option<u64>,
     pane_scroll: std::collections::BTreeMap<u64, usize>,
     help_tab: usize,
@@ -393,21 +393,40 @@ pub struct App {
     key_echo: bool,
     drag: Option<FloatDrag>,
     float_focus: Option<usize>,
-    startup_health: Vec<(String, super::row::Health)>,
-    health: std::collections::BTreeMap<String, (super::row::Health, Instant)>,
+    startup_health: Vec<(String, super::super::paint::row::Health)>,
+    health: std::collections::BTreeMap<String, (super::super::paint::row::Health, Instant)>,
     last_heartbeat: Instant,
     progress: std::collections::BTreeMap<String, (String, Option<f64>, u64)>,
     panel: Option<super::chrome::Panel>,
     drawer: bool,
+    /// The pane config editor, when one is open.
+    ///
+    /// One editor at a time, on the FOCUSED pane. The deleted version could
+    /// draw one per pane in edit mode, which meant several cursors on screen
+    /// with nothing saying which one the keys reached.
+    config: Option<ConfigEdit>,
     /// What is open, for the owners that have moved onto the focus stack.
     ///
     /// A STAGED migration, and this note is where its remaining work is
     /// recorded — a refactor whose progress lives only in a commit message is
     /// one nobody can pick up. `Rename` has moved. Still holding their own
-    /// state in their own field, one each: `help`, `find`, `cmdline`,
-    /// `picker`. Each of those is an owner whose "is it open" question is
-    /// answered by a different field, which is exactly the drift
-    /// [`Owner::ALL`] and `input_owner` exist to contain until they land here.
+    /// state in their own field: `App::help`, `App::find`, `App::cmdline`,
+    /// `App::picker`, one each, and `App::config`, which holds TWO — the pane
+    /// config editor and the source dropdown nested inside it, whose "am I
+    /// open" answers are one field apart rather than one variant apart. Each
+    /// of those is an owner whose "is it open" question is answered by a
+    /// different field, which is exactly the drift [`Owner::ALL`] and
+    /// `input_owner` exist to contain until they land here.
+    ///
+    /// Written as owning-type paths rather than bare names because the bare
+    /// names are NOT unique: the source dropdown is `ConfigEdit::picker`, one
+    /// word away from the widget picker's own field. A list that said only
+    /// "picker" would read as covering whichever of the two you had in mind,
+    /// and the test would take a sentence about the dropdown as proof that the
+    /// widget picker had been recorded.
+    ///
+    /// Only the paragraph naming the fields is checked, so prose after it —
+    /// this paragraph included — cannot satisfy the test on the list's behalf.
     ///
     /// `the_focus_doc_lists_the_owners_that_have_not_moved_yet` fails when an
     /// owner moves into [`Focus`] and this list is not updated — which is the
@@ -460,7 +479,65 @@ enum Owner {
     Palette,
     CommandLine,
     Picker,
+    /// The pane config editor.
+    Form,
+    /// Its source dropdown, which owns the keyboard ABOVE the form: a list that
+    /// is dropped down takes the arrows, or the operator moves the tab rail
+    /// while looking at a list they thought they were moving through.
+    Dropdown,
     None,
+}
+
+/// The pane config editor's state.
+///
+/// Held by the app rather than by the renderer because all of it survives a
+/// redraw: a dropdown that closed itself every frame would be unusable, and a
+/// scroll offset recomputed per frame is a scrollbar the operator can see and
+/// cannot move.
+/// What the config editor is doing to the row under its cursor.
+///
+/// Named rather than a `bool` parameter: `edit_config_row(true)` at the call
+/// site says nothing about which of the two it is, and the two are "switch this
+/// off" and "remove this permanently".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigOp {
+    Toggle,
+    Delete,
+}
+
+#[derive(Debug, Clone)]
+struct ConfigEdit {
+    tab: super::super::widget::config_modal::Tab,
+    side: super::super::widget::config_modal::Side,
+    scroll: usize,
+    /// Which of the tab's rows the cursor is on — an index into
+    /// [`super::super::widget::config_modal::rows`], not a line on screen, so a heading drawn
+    /// between two lists cannot be selected and the marker cannot drift off the
+    /// row `d` would delete.
+    ///
+    /// Clamped when it is READ rather than when the config changes: deleting the
+    /// last rule shortens the list under the cursor, and a stored index that
+    /// outlived its row is exactly how the wrong record gets deleted next.
+    row: usize,
+    /// Whether the body should scroll to the cursor this frame — true only just
+    /// after it moved, so the scroll keys are not overwritten before the next
+    /// draw. Same rule, and the same reason, as `View::follow_selection`.
+    follow: bool,
+    /// The source dropdown.
+    picker: super::super::widget::config_modal::Picker,
+}
+
+impl ConfigEdit {
+    fn new() -> ConfigEdit {
+        ConfigEdit {
+            tab: super::super::widget::config_modal::Tab::default(),
+            side: super::super::widget::config_modal::Side::default(),
+            scroll: 0,
+            row: 0,
+            follow: false,
+            picker: super::super::widget::config_modal::Picker::default(),
+        }
+    }
 }
 
 /// One open overlay, and its state.
@@ -606,12 +683,19 @@ impl Owner {
     /// below it, and the config editor's dropdown ranked under three overlays it
     /// was painted over. Nothing reached two of those at once, so they were
     /// latent — which is what the two shipped freezes are the reachable end of.
-    const ALL: [Owner; 5] = [
+    const ALL: [Owner; 7] = [
         Owner::Help,
         Owner::Rename,
         Owner::Palette,
         Owner::CommandLine,
         Owner::Picker,
+        // ABOVE the form: while a list is dropped down it takes the arrows.
+        // `Owner::ALL` is the precedence order `input_owner` walks, so putting
+        // `Form` first here would silently make the form answer for its own
+        // open dropdown — the two are ranked in one place precisely so they
+        // cannot disagree.
+        Owner::Dropdown,
+        Owner::Form,
     ];
 
     pub(crate) fn typing(self) -> Option<&'static str> {
@@ -624,6 +708,10 @@ impl Owner {
             // captured keys and said nothing anywhere.
             Owner::Help => Some("SEARCH"),
             Owner::Picker => Some("ADD"),
+            // The form and its dropdown are NAVIGATED, not typed into — the
+            // arrows move a rail and a list. A surface that says "typing" while
+            // the letters are shortcuts teaches the operator the wrong thing.
+            Owner::Form | Owner::Dropdown => None,
             // Nobody is typing; the bar shows the editing mode instead.
             Owner::None => None,
         }
@@ -636,6 +724,10 @@ impl Owner {
             Owner::Palette => Layer::Palette,
             Owner::CommandLine => Layer::CommandLine,
             Owner::Picker => Layer::Picker,
+            // The editor draws OVER the pane it is editing, and its dropdown
+            // over the editor. In place, not a centred float: you configure the
+            // thing you are looking at.
+            Owner::Form | Owner::Dropdown => Layer::InPlace,
             Owner::Rename | Owner::None => Layer::InPlace,
         }
     }
@@ -683,7 +775,7 @@ impl App {
             picker: None,
             keys_since: None,
             find: None,
-            slide_ms: super::ui::SLIDE_MS,
+            slide_ms: super::super::paint::ui::SLIDE_MS,
             started: Instant::now(),
             last_ok: None,
             cmdline: None,
@@ -691,12 +783,12 @@ impl App {
             floats: Vec::new(),
             last_body: None,
             float_rects: Vec::new(),
-            descriptions: super::command::Descriptions::builtin(),
-            perf: super::perf::Perf::new(),
+            descriptions: super::super::input::command::Descriptions::builtin(),
+            perf: super::super::perf::Perf::new(),
             default_actions: Vec::new(),
             fullscreen: false,
             last_workspace: None,
-            middleware: super::middleware::Stack::new(),
+            middleware: super::super::input::middleware::Stack::new(),
             selected: None,
             drag: None,
             key_echo: false,
@@ -713,6 +805,7 @@ impl App {
             progress: std::collections::BTreeMap::new(),
             panel: None,
             drawer: false,
+            config: None,
             focus: FocusStack::default(),
             // The default workspace's file. Under test it is a scratch path
             // instead: `App::new` is called by forty-odd tests, `run` overwrites
@@ -825,9 +918,9 @@ impl App {
                 list.join(" · ")
             );
             let health = if worst >= Severity::Error {
-                super::row::Health::Down(what)
+                super::super::paint::row::Health::Down(what)
             } else {
-                super::row::Health::Degraded(what)
+                super::super::paint::row::Health::Degraded(what)
             };
             self.health
                 .insert("status:overwritten".to_string(), (health, now));
@@ -838,9 +931,11 @@ impl App {
         // startup before this, which is exactly when an operator is least
         // likely to be reading the status line.
         let layout = if self.read_only {
-            super::row::Health::Degraded("read-only — another console holds this profile".into())
+            super::super::paint::row::Health::Degraded(
+                "read-only — another console holds this profile".into(),
+            )
         } else {
-            super::row::Health::Ok
+            super::super::paint::row::Health::Ok
         };
         self.health.insert("layout".into(), (layout, now));
 
@@ -854,14 +949,14 @@ impl App {
     /// STOPPED answering reads `degraded`, not `ok`: silence is the failure mode
     /// a periodic health check exists to catch, and one that is not known to be
     /// fine must not be drawn as fine.
-    pub(crate) fn health_board(&self) -> Vec<(String, super::row::Health, bool)> {
-        let mut out: Vec<(String, super::row::Health, bool)> = self
+    pub(crate) fn health_board(&self) -> Vec<(String, super::super::paint::row::Health, bool)> {
+        let mut out: Vec<(String, super::super::paint::row::Health, bool)> = self
             .health
             .iter()
             .map(|(who, (h, at))| {
                 let stale = at.elapsed() > HEALTH_STALE;
-                let shown = if stale && *h == super::row::Health::Ok {
-                    super::row::Health::Degraded(format!(
+                let shown = if stale && *h == super::super::paint::row::Health::Ok {
+                    super::super::paint::row::Health::Degraded(format!(
                         "no report for {}s",
                         at.elapsed().as_secs()
                     ))
@@ -886,7 +981,7 @@ impl App {
     /// them, so comparing the raw map would mark the screen dirty every few
     /// seconds forever — a wasted redraw the perf counters would then dutifully
     /// count. This compares what an operator can see instead.
-    fn health_fingerprint(&self) -> Vec<(String, super::row::Health)> {
+    fn health_fingerprint(&self) -> Vec<(String, super::super::paint::row::Health)> {
         self.health_board()
             .into_iter()
             .map(|(who, h, _)| (who, h))
@@ -996,16 +1091,20 @@ impl App {
         // placeable from one and invisible to the other. Panes come first
         // because finding something already open is the common case; placing a
         // new one is the fallback.
-        out.extend(super::kind::catalog().iter().map(|k| FindItem::Widget {
-            kind: k.name.to_string(),
-            description: k.about.to_string(),
-        }));
+        out.extend(
+            super::super::widget::kind::catalog()
+                .iter()
+                .map(|k| FindItem::Widget {
+                    kind: k.name.to_string(),
+                    description: k.about.to_string(),
+                }),
+        );
         out
     }
 
     /// The items matching the current query, best first.
     ///
-    /// FUZZY, on the same [`score`](super::complete::score) the `:` line's
+    /// FUZZY, on the same [`score`](super::super::input::complete::score) the `:` line's
     /// completion uses — one matcher for the console, so `ordfl` finds
     /// `order flow` in both places and ranks it the same way. A substring
     /// match, which this was, meant the operator had to know where in the name
@@ -1038,28 +1137,29 @@ impl App {
         // match on the name always wins, small enough that a strong description
         // match still beats a weak name one.
         const IN_DESCRIPTION: i32 = 12;
-        let mut scored: Vec<(i32, usize, FindHit)> = self
-            .find_items()
-            .into_iter()
-            .enumerate()
-            .filter_map(|(ord, item)| {
-                let on_label = super::complete::score(q, item.label());
-                let on_desc = match item.description() {
-                    "" => None,
-                    d => super::complete::score(q, d).map(|(s, _)| s - IN_DESCRIPTION),
-                };
-                // A match in the description lights no label positions, so it
-                // claims none — the popup would otherwise draw characters
-                // bright that the query never touched.
-                let (score, matched) = match (on_label, on_desc) {
-                    (Some((s, _)), Some(d)) if d > s => (d, Vec::new()),
-                    (Some((s, matched)), _) => (s, matched),
-                    (None, Some(d)) => (d, Vec::new()),
-                    (None, None) => return None,
-                };
-                Some((score, ord, FindHit { item, matched }))
-            })
-            .collect();
+        let mut scored: Vec<(i32, usize, FindHit)> =
+            self.find_items()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(ord, item)| {
+                    let on_label = super::super::input::complete::score(q, item.label());
+                    let on_desc = match item.description() {
+                        "" => None,
+                        d => super::super::input::complete::score(q, d)
+                            .map(|(s, _)| s - IN_DESCRIPTION),
+                    };
+                    // A match in the description lights no label positions, so it
+                    // claims none — the popup would otherwise draw characters
+                    // bright that the query never touched.
+                    let (score, matched) = match (on_label, on_desc) {
+                        (Some((s, _)), Some(d)) if d > s => (d, Vec::new()),
+                        (Some((s, matched)), _) => (s, matched),
+                        (None, Some(d)) => (d, Vec::new()),
+                        (None, None) => return None,
+                    };
+                    Some((score, ord, FindHit { item, matched }))
+                })
+                .collect();
         // Best first; ties in TREE ORDER rather than alphabetically, so a list
         // of equally-good matches does not reshuffle itself relative to the
         // layout the operator is looking at.
@@ -1112,7 +1212,7 @@ impl App {
                 // The shared line editor, so the palette answers `Ctrl-W` and
                 // `Ctrl-U` the way every other prompt in the console does.
                 _ => {
-                    if super::ui::edit_end(&mut f.query, chord) {
+                    if super::super::paint::ui::edit_end(&mut f.query, chord) {
                         // The selection is an index into the FILTERED list, so
                         // it has to reset when the filter changes or it would
                         // point at whatever now happens to sit at that position.
@@ -1231,6 +1331,11 @@ impl App {
             // A picker stands aside while a key sequence is building, so the
             // trie gets its second key rather than the picker eating it.
             Owner::Picker => self.picker.is_some() && !pending,
+            // The dropdown outranks the form: while a list is down, the arrows
+            // move the LIST. Otherwise the operator moves the tab rail while
+            // looking at a list they thought they were scrolling.
+            Owner::Dropdown => self.config.as_ref().is_some_and(|c| c.picker.open) && !pending,
+            Owner::Form => self.config.is_some() && !pending,
             Owner::None => false,
         }
     }
@@ -1309,11 +1414,132 @@ impl App {
             return;
         }
         // WHO OWNS THE KEYBOARD. Decided once, in `input_owner`, and dispatched
-        // here — so a shortcut cannot fire out of what somebody is typing. Every
-        // shortcut below this match is reachable only under `Owner::None`, which
-        // is what makes that a structural guarantee rather than a convention
-        // about the order of the code.
+        // here — so a shortcut cannot fire out of what somebody is TYPING. Every
+        // typing owner below `return`s, which is what makes that a structural
+        // guarantee rather than a convention about the order of the code.
+        //
+        // TWO arms deliberately do not: `Form` and `Dropdown` fall through to
+        // the keymap. The config editor is an inspector that FOLLOWS the focused
+        // pane, so `Alt-h`/`Alt-j`/`Alt-k`/`Alt-l` have to keep moving that
+        // focus while it is open — an inspector you cannot move the focus of
+        // inspects one pane forever — and `Alt-c`, documented as the toggle that
+        // closes it, has to reach the toggle. They claim BARE keys only, which
+        // is the same rule the rail's mnemonics follow: a modified chord is a
+        // window-manager shortcut, never form input.
+        //
+        // `no_shortcut_fires_while_anything_owns_the_keyboard` asserts both
+        // classes. It once asserted one rule over all of them and passed anyway,
+        // because its own probe keys left a key sequence half-built and the
+        // pending trie ate the chord before the editor could.
         match self.input_owner() {
+            // THE DROPDOWN, above the form: while a list is down the arrows
+            // move the LIST. Checked first because `input_owner` ranks it
+            // above `Form`, and the two must agree.
+            Owner::Dropdown => {
+                use crossterm::event::KeyCode as K;
+                let Some(c) = &mut self.config else { return };
+                let n = c.picker.options.len();
+                match k.code {
+                    K::Esc => c.picker.open = false,
+                    K::Down if n > 0 => c.picker.sel = (c.picker.sel + 1) % n,
+                    K::Up if n > 0 => c.picker.sel = (c.picker.sel + n - 1) % n,
+                    K::Enter => {
+                        let picked = c.picker.options.get(c.picker.sel).cloned();
+                        c.picker.open = false;
+                        if let Some(v) = picked {
+                            self.set_config_key("node", serde_json::Value::String(v));
+                        }
+                    }
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+
+            // THE PANE CONFIG EDITOR.
+            //
+            // Arrows only. Every letter is left alone deliberately: the rail
+            // claims BARE letters as mnemonics, and a form that also ate them
+            // would swallow the navigation keys an operator uses to get out of
+            // it. That was the `Alt-h means HELP` bug, and it is why `bare` in
+            // `handle_key_inner` exists.
+            Owner::Form => {
+                use super::super::widget::config_modal::{Side, Tab};
+                use crossterm::event::KeyCode as K;
+                let Some(c) = &mut self.config else { return };
+                match k.code {
+                    K::Esc => {
+                        self.config = None;
+                        self.say("config closed", Severity::Info);
+                    }
+                    K::Left => c.side = Side::Rail,
+                    K::Right => c.side = Side::Body,
+                    // On the RAIL the arrows walk the tabs; in the BODY they
+                    // walk the tab's ROWS. One pair of keys, two meanings
+                    // decided by which side has the keyboard — which is why the
+                    // side is drawn rather than merely tracked.
+                    K::Down if c.side == Side::Rail => c.tab = c.tab.cycle(1),
+                    K::Up if c.side == Side::Rail => c.tab = c.tab.cycle(-1),
+                    K::Down => self.move_config_row(1),
+                    K::Up => self.move_config_row(-1),
+                    K::PageDown => self.move_config_row(10),
+                    K::PageUp => self.move_config_row(-10),
+                    // SPACE switches the selected row on or off, and `d`
+                    // deletes it — the same two gestures, on the same lists,
+                    // that the grid's own edit mode spends them on. BARE keys,
+                    // which the editor may claim: a modified chord is a
+                    // window-manager shortcut and passes through.
+                    K::Char(' ') => self.edit_config_row(ConfigOp::Toggle),
+                    K::Char('d') => self.edit_config_row(ConfigOp::Delete),
+                    // An UPPERCASE mnemonic jumps to a tab, the same rule the
+                    // help page follows. Lowercase cannot: see above.
+                    //
+                    // Through [`Tab::from_key`], which is what the RAIL lights
+                    // and therefore the only correct answer to "which tab does
+                    // this letter mean". This matched the label's first letter
+                    // instead — a second, silent mnemonic table that disagreed
+                    // with the drawn one: `C` matched nothing at all, and `A`
+                    // found ALERTS first, so a`C`tions was unreachable by the
+                    // very letter the rail underlines. `M` for KEYMAP likewise.
+                    K::Char(ch) if ch.is_ascii_uppercase() => {
+                        if let Some(t) = Tab::from_key(ch) {
+                            c.tab = t;
+                            // A different tab is a different list, so a row
+                            // index into the old one means nothing.
+                            c.scroll = 0;
+                            c.row = 0;
+                            c.follow = true;
+                        }
+                    }
+                    // Enter on the SOURCE tab drops the node list down.
+                    K::Enter if c.tab == Tab::Source => {
+                        c.picker.options = Vec::new();
+                        c.picker.details = Vec::new();
+                        for (name, entry) in super::super::super::node::registry::all() {
+                            if let Ok(e) = entry {
+                                c.picker.details.push(format!(
+                                    "{} · {}",
+                                    e.kind,
+                                    if e.enabled { "enabled" } else { "disabled" }
+                                ));
+                                c.picker.options.push(name);
+                            }
+                        }
+                        if c.picker.options.is_empty() {
+                            self.say(
+                                "no nodes registered — `quantui service add <script>`",
+                                Severity::Warn,
+                            );
+                        } else {
+                            c.picker.open = true;
+                            c.picker.sel = 0;
+                            c.picker.top = 0;
+                        }
+                    }
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+
             // The overlay is dismissed by any key, as it is by any click.
             // Help SCROLLS. Any other key still dismisses it — the overlay is
             // something you glance at and leave — but a page that closed on the
@@ -1365,17 +1591,17 @@ impl App {
                     // the config editor follows.
                     K::Char(c)
                         if c.is_ascii_uppercase()
-                            && super::ui::rail_mnemonic(&HELP_TABS, c).is_some() =>
+                            && super::super::paint::ui::rail_mnemonic(&HELP_TABS, c).is_some() =>
                     {
-                        self.help_tab =
-                            super::ui::rail_mnemonic(&HELP_TABS, c).expect("just matched");
+                        self.help_tab = super::super::paint::ui::rail_mnemonic(&HELP_TABS, c)
+                            .expect("just matched");
                         self.help_scroll = 0;
                     }
                     // Everything else is the search box — the shared line
                     // editor, so `Ctrl-W` and `Ctrl-U` work here exactly as
                     // they do in every other prompt in the console.
                     _ => {
-                        if super::ui::edit_end(&mut self.help_query, chord) {
+                        if super::super::paint::ui::edit_end(&mut self.help_query, chord) {
                             // A changed filter shows a different list, so a
                             // cursor into the old one means nothing.
                             self.help_scroll = 0;
@@ -1538,7 +1764,7 @@ impl App {
             // and `Ctrl-U` mean here what they mean in the palette, in a
             // rename, and in a grid's search.
             _ => {
-                if super::ui::edit_end(buf, Chord::from_event(k)) {
+                if super::super::paint::ui::edit_end(buf, Chord::from_event(k)) {
                     self.refresh_completion();
                 }
             }
@@ -1636,7 +1862,7 @@ impl App {
 
     /// Parse and run a `:` command. Unknown verbs report to the status line.
     ///
-    /// Aliases resolve through [`resolve`](super::command::resolve) BEFORE
+    /// Aliases resolve through [`resolve`](super::super::input::command::resolve) BEFORE
     /// dispatch, so the
     /// match below only ever sees canonical names and an alias is never a
     /// second thing to keep in step.
@@ -1644,7 +1870,7 @@ impl App {
         let mut parts = cmd.split_whitespace();
         let Some(verb) = parts.next() else { return };
         let rest: Vec<&str> = parts.collect();
-        let Some(c) = super::command::resolve(verb) else {
+        let Some(c) = super::super::input::command::resolve(verb) else {
             self.say(
                 format!("unknown command: {verb} (`:commands` lists them)"),
                 Severity::Warn,
@@ -1656,7 +1882,7 @@ impl App {
 
     /// Run a resolved command. Reached from `:` and from a key binding, so the
     /// two can never diverge.
-    fn run_action(&mut self, c: &'static super::command::Command, rest: &[&str]) {
+    fn run_action(&mut self, c: &'static super::super::input::command::Command, rest: &[&str]) {
         match c.name {
             "quit" => self.quit = true,
             "write" => self.save_layout_now(),
@@ -1772,19 +1998,182 @@ impl App {
         std::iter::once(&mut self.tree).chain(self.floats.iter_mut().map(|f| &mut f.tile))
     }
 
+    /// A pane's kind and its stored config, as the editor wants them.
+    ///
+    /// The config is a `Value` because that is what a generated form will read:
+    /// `WidgetSpec` holds a map, and wrapping it here rather than changing the
+    /// spec keeps the layout file's shape stable while the editor's input
+    /// becomes manifest-shaped.
+    fn pane_config(&self, id: u64) -> (String, serde_json::Value) {
+        fn find(t: &Tile, id: u64) -> Option<&super::tile::WidgetSpec> {
+            match t {
+                Tile::Leaf {
+                    id: lid, widget, ..
+                } if *lid == id => Some(widget),
+                Tile::Split { children, .. } => children.iter().find_map(|c| find(c, id)),
+                Tile::Leaf { .. } => None,
+            }
+        }
+        let spec = find(&self.tree, id).or_else(|| {
+            // Both layers: a floated pane is configurable too, and an editor
+            // that drew an empty form for one would look like a pane with no
+            // settings rather than a lookup that missed.
+            self.floats.iter().find_map(|f| find(&f.tile, id))
+        });
+        match spec {
+            Some(w) => (
+                w.kind.clone(),
+                serde_json::Value::Object(w.config.clone().into_iter().collect()),
+            ),
+            None => (String::new(), serde_json::Value::Null),
+        }
+    }
+
+    /// Set ONE key in the editor's pane config, and persist it.
+    ///
+    /// Goes through `set_leaf_config`, which walks both layers — a floated pane
+    /// still accepts config, and an edit that silently did not apply is the
+    /// worst kind of no-op.
+    /// The pane the config editor is editing: **whichever one has focus**.
+    ///
+    /// Derived, not stored. The editor is an inspector — it floats like the help
+    /// page rather than sitting on one pane, so it follows the focus instead of
+    /// capturing a pane id when it opened. Held as an id it would go on editing
+    /// a pane the operator had moved away from, which is the same staleness
+    /// [`App::fullscreen`] is a flag rather than an id to avoid, and every
+    /// reader would need the "what if that pane is gone" branch anyway.
+    ///
+    /// `None` when nothing is focused, which the callers read as "nothing to
+    /// edit" rather than reaching for a default pane.
+    fn config_target(&self) -> Option<u64> {
+        self.focused_pane().map(Tile::id)
+    }
+
+    /// Every action the focused pane knows about, and whether it is switched on.
+    ///
+    /// Derived THROUGH the grid rather than read off the config here: the merged
+    /// set is this pane's own actions overlaid on `actions.toml`, and a second
+    /// implementation of that merge is how the editor comes to list a different
+    /// set from the menu it is configuring.
+    fn pane_actions(&self, id: u64) -> Vec<(super::super::widget::action::Action, bool)> {
+        let (_, config) = self.pane_config(id);
+        let map: std::collections::BTreeMap<String, serde_json::Value> = config
+            .as_object()
+            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        let mut g = super::super::widget::grid::Grid::from_config(&map);
+        g.set_default_actions(&self.default_actions);
+        g.all_actions()
+    }
+
+    /// Which row the config editor's cursor is on, as the list it is in and its
+    /// index within that list.
+    ///
+    /// CLAMPED here, where it is read, rather than fixed up wherever the config
+    /// changes. Deleting the last rule shortens the list under the cursor, and
+    /// an index that outlives its row is how the marker ends up on one record
+    /// while `d` deletes another.
+    fn config_selection(&self) -> Option<(super::super::widget::grid::EditSection, usize)> {
+        let c = self.config.as_ref()?;
+        let id = self.config_target()?;
+        let (_, config) = self.pane_config(id);
+        let rows = super::super::widget::config_modal::rows(c.tab, &config, &self.pane_actions(id));
+        rows.get(c.row.min(rows.len().checked_sub(1)?)).copied()
+    }
+
+    /// Move the config editor's cursor, or scroll a tab that has no rows.
+    ///
+    /// SOURCE and KEYMAP have nothing to select, so the arrows do the only
+    /// other thing they could mean there — a tab whose keys went dead because
+    /// it had no list would just read as broken.
+    fn move_config_row(&mut self, by: isize) {
+        let Some(id) = self.config_target() else {
+            return;
+        };
+        let Some(c) = self.config.as_ref() else {
+            return;
+        };
+        let (_, config) = self.pane_config(id);
+        let n =
+            super::super::widget::config_modal::rows(c.tab, &config, &self.pane_actions(id)).len();
+        let Some(c) = self.config.as_mut() else {
+            return;
+        };
+        if n == 0 {
+            c.scroll = c.scroll.saturating_add_signed(by);
+            return;
+        }
+        c.row = c.row.min(n - 1).saturating_add_signed(by).min(n - 1);
+        c.follow = true;
+    }
+
+    /// Apply one edit to the row under the config editor's cursor.
+    ///
+    /// Goes through a [`super::super::widget::grid::Grid`] built from the pane's stored config
+    /// and writes the whole of `config_json` back, so the rule arrays the
+    /// operator never touched — including the ones the console could not parse
+    /// and kept verbatim — survive the round trip. Editing the one array by hand
+    /// here would drop them.
+    fn edit_config_row(&mut self, op: ConfigOp) {
+        let Some(id) = self.config_target() else {
+            return;
+        };
+        let Some((section, i)) = self.config_selection() else {
+            return;
+        };
+        let (_, config) = self.pane_config(id);
+        let map: std::collections::BTreeMap<String, serde_json::Value> = config
+            .as_object()
+            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        let mut g = super::super::widget::grid::Grid::from_config(&map);
+        g.set_default_actions(&self.default_actions);
+        let changed = match op {
+            ConfigOp::Toggle => g.toggle_at(section, i),
+            ConfigOp::Delete => g.delete_at(section, i),
+        };
+        if !changed {
+            // Said rather than silent: a key that does nothing on the row under
+            // the marker reads as a broken editor, not as a row that has no
+            // such edit.
+            self.say(
+                match op {
+                    ConfigOp::Toggle => "nothing to switch on this row",
+                    ConfigOp::Delete => "this row is not yours to delete",
+                },
+                Severity::Warn,
+            );
+            return;
+        }
+        self.set_leaf_config(id, &g.config_json());
+        self.dirty = true;
+    }
+
+    fn set_config_key(&mut self, key: &str, value: serde_json::Value) {
+        let Some(id) = self.config.as_ref().and(self.config_target()) else {
+            return;
+        };
+        self.set_leaf_config(id, &serde_json::json!({ key: value }));
+        self.say(format!("{key} = {value}"), Severity::Ok);
+        self.dirty = true;
+    }
+
     /// Merge `config`'s keys into a leaf's widget config.
     ///
-    /// NO PRODUCTION CALLER right now: every writer of a pane's config was in
-    /// the deleted config editor. Kept because it is the only route by which a
-    /// pane's stored config can be changed at all, the finder still SEARCHES
-    /// that config (`description`), and the generated form of
-    /// `docs/planning/console-plugins.md` §5 is the caller that returns. Its
-    /// test — `the_finder_searches_descriptions_as_well_as_names` — is what
-    /// keeps it honest meanwhile.
+    /// The config editor is BACK, so this has a production caller again — the
+    /// SOURCE tab's node dropdown, through [`Self::set_config_key`]. It spent a
+    /// while with none, every writer of a pane's config having gone out with the
+    /// deleted editor, and was kept then because it is the only route by which a
+    /// pane's stored config can be changed at all and the finder still SEARCHES
+    /// that config (`description`) — `the_finder_searches_descriptions_as_well_as_names`
+    /// is what kept it honest meanwhile.
+    ///
+    /// Still the single write path, which is the point: the generated form of
+    /// `docs/planning/console-plugins.md` §5 lands as another caller here rather
+    /// than as a second way to reach a leaf's config.
     ///
     /// Walks BOTH layers: a floated pane still accepts config, and an edit that
     /// silently did not apply is the worst kind of no-op.
-    #[allow(dead_code)]
     fn set_leaf_config(&mut self, id: u64, config: &serde_json::Value) {
         fn walk(t: &mut Tile, id: u64, config: &serde_json::Value) -> bool {
             match t {
@@ -2060,7 +2449,7 @@ impl App {
     /// the container you are in. Tinting one workspace, or one column of panes,
     /// is the thing an operator actually wants — a global re-tint is what
     /// `theme.toml` is for.
-    fn cmd_container_theme(&mut self, rest: &[&str], c: &super::command::Command) {
+    fn cmd_container_theme(&mut self, rest: &[&str], c: &super::super::input::command::Command) {
         match rest {
             ["clear"] | ["reset"] | ["none"] => {
                 let had = self
@@ -2126,7 +2515,9 @@ impl App {
         merged.insert(key.to_string(), value);
         let candidate = serde_json::Value::Object(merged);
 
-        let over = match serde_json::from_value::<super::theme::Overlay>(candidate.clone()) {
+        let over = match serde_json::from_value::<super::super::paint::theme::Overlay>(
+            candidate.clone(),
+        ) {
             Ok(o) => o,
             Err(_) => {
                 self.say(
@@ -2179,7 +2570,7 @@ impl App {
                 } else {
                     format!("container {label:?}")
                 };
-                match serde_json::from_value::<super::theme::Overlay>(spec.clone()) {
+                match serde_json::from_value::<super::super::paint::theme::Overlay>(spec.clone()) {
                     Ok(o) => {
                         for p in o.apply_reporting(Theme::dark()).1 {
                             out.push(format!("{who}: {p}"));
@@ -2215,7 +2606,7 @@ impl App {
         self.health.insert(
             "config:theme".into(),
             (
-                super::row::Health::Degraded(format!(
+                super::super::paint::row::Health::Degraded(format!(
                     "{} container theme override(s) unusable",
                     problems.len()
                 )),
@@ -2640,7 +3031,7 @@ impl App {
     /// `:commands` — every command and what it does, from the registry, so the
     /// list cannot fall behind what dispatch accepts.
     fn cmd_commands(&mut self) {
-        let list = super::command::listing(&self.descriptions)
+        let list = super::super::input::command::listing(&self.descriptions)
             .into_iter()
             .map(|(usage, help)| format!("{usage} — {help}"))
             .collect::<Vec<_>>()
@@ -2648,7 +3039,7 @@ impl App {
         self.say(list, Severity::Info);
     }
 
-    fn cmd_rename(&mut self, rest: &[&str], c: &'static super::command::Command) {
+    fn cmd_rename(&mut self, rest: &[&str], c: &'static super::super::input::command::Command) {
         let (what, name) = match rest.first().copied() {
             Some("tab") | Some("widget") | Some("pane") => (rest[0], rest[1..].join(" ")),
             _ => ("widget", rest.join(" ")),
@@ -2801,7 +3192,7 @@ impl App {
             // The shared line editor: a rename is a text prompt like any other,
             // and `Ctrl-W` on a two-word name is the reflex.
             _ => {
-                if !super::ui::edit_end(&mut r.buf, Chord::from_event(k)) {
+                if !super::super::paint::ui::edit_end(&mut r.buf, Chord::from_event(k)) {
                     return true; // swallowed, but changes nothing
                 }
             }
@@ -3277,13 +3668,13 @@ impl App {
 
     /// Open the widget picker for a pending placement.
     ///
-    /// The list comes from [`super::kind::catalog`] and nowhere else — that is
+    /// The list comes from [`super::super::widget::kind::catalog`] and nowhere else — that is
     /// the one place a pane kind is declared, and it is the seam the node
     /// registry replaces. A picker that built its own list is how a kind comes
     /// to be placeable but unreachable by name, or named by a command and
     /// missing from the picker.
     fn open_picker(&mut self, place: Place) {
-        let items: Vec<String> = super::kind::catalog()
+        let items: Vec<String> = super::super::widget::kind::catalog()
             .iter()
             .map(|k| k.name.to_string())
             .collect();
@@ -3357,7 +3748,7 @@ impl App {
             // The shared line editor, so this search box answers `Ctrl-W` and
             // `Ctrl-U` exactly as every other prompt in the console does.
             _ => {
-                if super::ui::edit_end(&mut picker.query, chord) {
+                if super::super::paint::ui::edit_end(&mut picker.query, chord) {
                     // The selection indexes the FILTERED list, so it has to go
                     // back to the top when the filter changes or it would point
                     // at whatever now happens to sit at that position.
@@ -3479,6 +3870,21 @@ impl App {
             "focus-parent" => self.focus_parent(),
             "focus-child" => self.focus_child(),
             // i3's `fullscreen toggle`.
+            // Configure the FOCUSED pane — and it keeps following the focus
+            // while it is open, so this only has to decide whether the editor
+            // exists, not what it points at. See [`App::config_target`].
+            //
+            // Toggles: the key that opens it closes it, which is what an
+            // operator expects of a panel bound to one chord. Reachable while
+            // the editor holds the keyboard because `Alt-c` is a modified chord
+            // and the editor claims bare keys only.
+            "config" => match self.config {
+                Some(_) => self.config = None,
+                None => match self.config_target() {
+                    Some(_) => self.config = Some(ConfigEdit::new()),
+                    None => self.say("nothing focused to configure", Severity::Warn),
+                },
+            },
             "fullscreen" => {
                 self.fullscreen = !self.fullscreen;
                 self.say(
@@ -3538,7 +3944,7 @@ impl App {
                 let mut parts = other.split_whitespace();
                 let verb = parts.next().unwrap_or(other);
                 let rest: Vec<&str> = parts.collect();
-                match super::command::resolve(verb) {
+                match super::super::input::command::resolve(verb) {
                     // `run_action`, not `run_command(c.name)` — passing the
                     // resolved NAME back through the parser throws the
                     // arguments away, so `alt-3` ran `:workspace` with nothing
@@ -3655,7 +4061,7 @@ impl App {
             // `base`, not `panel`: a float holds the same PANES the tiling layer
             // does, so its ground is the page's. A lifted one would make the
             // same widget read differently for having been floated.
-            super::ui::clear_to(f, rect, self.theme.base());
+            super::super::paint::ui::clear_to(f, rect, self.theme.base());
             render_tree(f, rect, &fl.tile, self.float_focus == Some(i), &mut cx);
             // The resize grip, drawn on the header's right end. An invisible
             // handle is one nobody finds — and without it the top-right corner
@@ -3673,7 +4079,11 @@ impl App {
                 let x = rect.x + rect.width - GRIP_W;
                 f.render_widget(
                     Paragraph::new(Line::from(ratatui::text::Span::styled(
-                        super::text::pad(&self.theme.grip.to_string(), GRIP_W as usize, true),
+                        super::super::paint::text::pad(
+                            &self.theme.grip.to_string(),
+                            GRIP_W as usize,
+                            true,
+                        ),
                         if self.float_focus == Some(i) {
                             self.theme.focus()
                         } else {
@@ -3774,6 +4184,71 @@ impl App {
         // whoever has the KEYBOARD ends up on top. This used to be a hand-kept
         // sequence of `if …is_some()` calls whose order was the z-order, sitting
         // beside a precedence list it never read — and the two disagreed.
+        // THE WIDGET CONFIG EDITOR — a centred float, like the help page.
+        //
+        // It used to be drawn OVER the pane it edits, positioned from
+        // `leaf_hits`, which tied "is the editor visible" to "was that pane
+        // painted this frame". Fullscreen another pane, or switch workspace,
+        // and the editor had nowhere to land — so it closed itself mid-edit,
+        // and the only alternative on offer was worse: an [`Owner::Form`] that
+        // holds the keyboard while drawing nothing is a frozen console.
+        // Centred, it is on screen whenever it is open, and the pane it edits
+        // is NAMED in its title rather than implied by where it sits.
+        //
+        // `body`, not the whole frame — the rule the help page follows: the
+        // command line and the status bar stay readable underneath it.
+        //
+        // After the tree and the floats, before the overlays, so the command
+        // line, the palette and the help page all still draw on top of it.
+        if self.config.is_some() {
+            // The FOCUSED pane, re-resolved every frame — the editor follows
+            // the focus rather than holding the pane it opened on, so moving
+            // focus retargets it and the title says which one it landed on.
+            let (title, config) = match self.config_target() {
+                Some(id) => self.pane_config(id),
+                None => (String::new(), serde_json::Value::Null),
+            };
+            // Nothing focused, or the pane went away under the editor. Close
+            // rather than edit a config that belongs to nothing, which
+            // `set_leaf_config` would drop anyway.
+            if config.is_null() {
+                self.config = None;
+            } else {
+                let id = self.config_target().unwrap_or_default();
+                let actions = self.pane_actions(id);
+                let selection = self.config_selection();
+                let Some(c) = &self.config else { return };
+                let view = super::super::widget::config_modal::View {
+                    title: &title,
+                    config: &config,
+                    picker: &c.picker,
+                    side: Some(c.side),
+                    response_scroll: 0,
+                    follow_response: false,
+                    activity: &[],
+                    query: None,
+                    actions: &actions,
+                    scroll: c.scroll,
+                    selection,
+                    follow_selection: c.follow,
+                    prompt: None,
+                };
+                let rect = super::super::paint::ui::centered(
+                    body,
+                    super::super::widget::config_modal::FLOAT_W,
+                    super::super::widget::config_modal::FLOAT_H,
+                );
+                let hits =
+                    super::super::widget::config_modal::render(f, &self.theme, c.tab, &view, rect);
+                // The offset the renderer actually USED, stored back: an offset
+                // into a list that has since shrunk snaps to the end instead of
+                // showing an empty box.
+                if let Some(cfg) = &mut self.config {
+                    cfg.scroll = hits.body_top;
+                }
+            }
+        }
+
         for layer in self.overlay_layers() {
             self.render_overlay(f, layer, body, cmd, bar);
         }
@@ -3858,9 +4333,9 @@ impl App {
             .max(6)
             .min(area.height.saturating_sub(2))
             .min(area.height);
-        let rect = super::ui::centered(area, w, h);
+        let rect = super::super::paint::ui::centered(area, w, h);
         f.render_widget(Clear, rect);
-        let inner = super::ui::modal_frame(
+        let inner = super::super::paint::ui::modal_frame(
             f,
             &self.theme,
             rect,
@@ -3871,7 +4346,7 @@ impl App {
         }
 
         let mut lines: Vec<Line> = Vec::new();
-        lines.push(super::ui::input(
+        lines.push(super::super::paint::ui::input(
             &self.theme,
             "find",
             &find.query,
@@ -3880,7 +4355,7 @@ impl App {
         // Window the list so the selection is always on screen — a selection
         // scrolled out of view is indistinguishable from no selection at all.
         let rows = inner.height.saturating_sub(1) as usize;
-        let top = super::ui::window_start(find.top, find.sel, rows, matches.len());
+        let top = super::super::paint::ui::window_start(find.top, find.sel, rows, matches.len());
         if let Some(fi) = self.find.as_mut() {
             fi.top = top;
         }
@@ -3896,14 +4371,19 @@ impl App {
             let text = if d.is_empty() {
                 hit.item.label().to_string()
             } else {
-                let room = text_w.saturating_sub(super::text::cols(hit.item.label()) + 3);
+                let room =
+                    text_w.saturating_sub(super::super::paint::text::cols(hit.item.label()) + 3);
                 if room > 3 {
-                    format!("{}   {}", hit.item.label(), super::text::truncate(d, room))
+                    format!(
+                        "{}   {}",
+                        hit.item.label(),
+                        super::super::paint::text::truncate(d, room)
+                    )
                 } else {
                     hit.item.label().to_string()
                 }
             };
-            lines.push(Line::from(super::ui::result_spans(
+            lines.push(Line::from(super::super::paint::ui::result_spans(
                 &self.theme,
                 &format!("{:<7} ", hit.item.kind_str()),
                 &text,
@@ -3922,8 +4402,8 @@ impl App {
     /// One place, because the RENDERER and the Enter key must agree about which
     /// row is which — a second derivation is how "Enter runs the highlighted
     /// row" comes to run the row above it once a filter is on.
-    fn help_rows(&self) -> (&'static str, Vec<super::trie::HelpRow>) {
-        use super::trie::HelpRow;
+    fn help_rows(&self) -> (&'static str, Vec<super::super::input::trie::HelpRow>) {
+        use super::super::input::trie::HelpRow;
         let keymap_sections = self.keymap.help_sections(&self.mode);
         let by_layer = |modified: bool| -> Vec<HelpRow> {
             keymap_sections
@@ -3937,7 +4417,7 @@ impl App {
             1 => ("TABS · vi — motions between root tabs", by_layer(false)),
             2 => (
                 "WIDGETS · vi — act inside the focused pane",
-                super::grid::help_keys()
+                super::super::widget::grid::help_keys()
                     .iter()
                     .map(|(k, v)| HelpRow {
                         keys: (*k).to_string(),
@@ -3951,7 +4431,7 @@ impl App {
             ),
             _ => (
                 "COMMANDS · the `:` line",
-                super::command::listing(&self.descriptions)
+                super::super::input::command::listing(&self.descriptions)
                     .into_iter()
                     .map(|(usage, help)| HelpRow {
                         keys: format!(":{usage}"),
@@ -3968,8 +4448,8 @@ impl App {
         let q = self.help_query.trim();
         if !q.is_empty() {
             rows.retain(|r| {
-                super::complete::score(q, &r.keys).is_some()
-                    || super::complete::score(q, &r.help).is_some()
+                super::super::input::complete::score(q, &r.keys).is_some()
+                    || super::super::input::complete::score(q, &r.help).is_some()
             });
         }
         (title, rows)
@@ -4037,13 +4517,13 @@ impl App {
         // keep your place.
         let w = (area.width as u32 * 3 / 4) as u16;
         let h = (area.height as u32 * 3 / 4) as u16;
-        let rect = super::ui::centered(area, w.max(20), h.max(6));
+        let rect = super::super::paint::ui::centered(area, w.max(20), h.max(6));
         // Just "help". The mode was in the title because the page used to list
         // one mode's bindings and nothing else; it now has a rail naming four
         // layers, and a title that also named a mode was the only thing on the
         // page claiming to scope what was below it — while the rail actually
         // does.
-        let inner = super::ui::modal_frame(f, &self.theme, rect, "help");
+        let inner = super::super::paint::ui::modal_frame(f, &self.theme, rect, "help");
         if inner.height == 0 {
             return;
         }
@@ -4059,7 +4539,7 @@ impl App {
         let q = self.help_query.trim().to_string();
         let key_w = rows
             .iter()
-            .map(|r| super::text::cols(&r.keys))
+            .map(|r| super::super::paint::text::cols(&r.keys))
             .max()
             .unwrap_or(6)
             .max(6);
@@ -4086,8 +4566,12 @@ impl App {
         let width = inner.width.saturating_sub(1) as usize;
         for (i, r) in rows.iter().enumerate() {
             let on = i == self.help_row.min(rows.len().saturating_sub(1));
-            let text = format!("{}  {}", super::text::pad(&r.keys, key_w, false), r.help);
-            lines.push(Line::from(super::ui::result_spans(
+            let text = format!(
+                "{}  {}",
+                super::super::paint::text::pad(&r.keys, key_w, false),
+                r.help
+            );
+            lines.push(Line::from(super::super::paint::ui::result_spans(
                 &self.theme,
                 if on { "▸" } else { " " },
                 &text,
@@ -4101,14 +4585,14 @@ impl App {
         // and the footer at its bottom — the widget config editor's shape,
         // because it is the same kind of page.
         let labels: Vec<&str> = HELP_TABS.to_vec();
-        let span = super::ui::rail_span(&labels);
+        let span = super::super::paint::ui::rail_span(&labels);
         if inner.width <= span + 10 {
             return; // no room for a rail and a body both
         }
-        super::ui::rail(
+        super::super::paint::ui::rail(
             f,
             &self.theme,
-            &super::ui::Rail {
+            &super::super::paint::ui::Rail {
                 labels: &labels,
                 // The help rail's tabs all start with distinct letters, so
                 // their mnemonics are their initials.
@@ -4129,7 +4613,7 @@ impl App {
         let hits: usize = rows.len();
         f.render_widget(
             Paragraph::new(Line::from({
-                let mut spans = super::ui::input(
+                let mut spans = super::super::paint::ui::input(
                     &self.theme,
                     "search",
                     &self.help_query,
@@ -4207,9 +4691,9 @@ impl App {
         let h = (matches.len() as u16 + 4)
             .max(7)
             .min(area.height.saturating_sub(2));
-        let rect = super::ui::centered(area, w, h);
+        let rect = super::super::paint::ui::centered(area, w, h);
         f.render_widget(Clear, rect);
-        let inner = super::ui::modal_frame(
+        let inner = super::super::paint::ui::modal_frame(
             f,
             &self.theme,
             rect,
@@ -4219,7 +4703,7 @@ impl App {
             return;
         }
 
-        let mut lines: Vec<Line> = vec![super::ui::input(
+        let mut lines: Vec<Line> = vec![super::super::paint::ui::input(
             &self.theme,
             "add",
             &picker.query,
@@ -4230,13 +4714,14 @@ impl App {
         // The query line and the hint row are chrome, so neither is a row the
         // list may use.
         let rows = inner.height.saturating_sub(2) as usize;
-        let top = super::ui::window_start(picker.top, picker.sel, rows, matches.len());
+        let top =
+            super::super::paint::ui::window_start(picker.top, picker.sel, rows, matches.len());
         for (i, (kind, matched)) in matches.iter().enumerate().skip(top).take(rows) {
             let on = i == picker.sel;
             // The shared ranked-list row: a full-width bar when selected, the
             // matched characters lit. One element behind this, the finder and
             // the completion popup, so a highlighted row means one thing.
-            lines.push(Line::from(super::ui::result_spans(
+            lines.push(Line::from(super::super::paint::ui::result_spans(
                 &self.theme,
                 if on { "▸ " } else { "  " },
                 kind,
@@ -4259,7 +4744,7 @@ impl App {
         // left unused. This is the modal footer it was for.
         if inner.height >= 2 {
             f.render_widget(
-                Paragraph::new(super::ui::hints(
+                Paragraph::new(super::super::paint::ui::hints(
                     &self.theme,
                     &[
                         ("type", "filter"),
@@ -4320,7 +4805,7 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         set_health(
             &mut app,
             "server",
-            super::row::Health::Degraded(format!(
+            super::super::paint::row::Health::Degraded(format!(
                 "--url {u} ignored: the console has no data layer yet"
             )),
         );
@@ -4346,10 +4831,10 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
     // first, so the files the operator will want to edit exist and already work.
     // Seeding never changes behaviour: what is written IS what would have been
     // used (`config::every_seeded_file_parses_back_to_the_built_in_defaults`).
-    let seeded = super::config::ensure(&crate::client::paths::config_dir());
+    let seeded = super::super::config::ensure(&crate::client::paths::config_dir());
     {
         let dir = crate::client::paths::config_dir();
-        let (s, settings_problems) = super::settings::load(&dir);
+        let (s, settings_problems) = super::super::settings::load(&dir);
         // On the BOARD, not only on stderr — see `settings::load`. A settings
         // file that is being ignored is exactly the thing an operator needs to
         // be able to look up later, and stderr before the alternate screen is
@@ -4359,19 +4844,20 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // The window layer's modifier is the operator's. Rebuilt from the
         // setting BEFORE the keybindings overlay, so their own bindings still
         // win over whichever modifier the defaults ended up on.
-        app.keymap = super::trie::Keymap::with_mod_key(s.mod_key.token());
+        app.keymap = super::super::input::trie::Keymap::with_mod_key(s.mod_key.token());
         // The palette and container border style are the operator's too.
-        app.theme = super::theme::load(&dir);
+        app.theme = super::super::paint::theme::load(&dir);
         // The row actions every grid offers.
-        let (actions, action_problems) = super::action::load(&dir);
+        let (actions, action_problems) = super::super::widget::action::load(&dir);
         app.default_actions = actions;
         report_config_problems(&mut app, "config:actions", action_problems);
         // And the layers that do something with the events those actions emit.
-        let (mw, mw_problems) = super::middleware::load(&dir);
-        app.middleware = super::middleware::build(&mw, &crate::client::paths::data_dir(None));
+        let (mw, mw_problems) = super::super::input::middleware::load(&dir);
+        app.middleware =
+            super::super::input::middleware::build(&mw, &crate::client::paths::data_dir(None));
         report_config_problems(&mut app, "config:middleware", mw_problems);
         // And the operator's own words for what each command does.
-        let (descriptions, problems) = super::command::load(&dir);
+        let (descriptions, problems) = super::super::input::command::load(&dir);
         app.descriptions = descriptions;
         // A name that is not a command is a line in a config file that does
         // NOTHING — the operator looks at the command it was meant to describe
@@ -4389,7 +4875,7 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
             app.health.insert(
                 "config:commands".into(),
                 (
-                    super::row::Health::Degraded(format!(
+                    super::super::paint::row::Health::Degraded(format!(
                         "{} description(s) name no command",
                         problems.len()
                     )),
@@ -4405,7 +4891,7 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         // Every file in the REGISTRY, not three of them by hand. The list was
         // copied here and into two class tests, and each copy stopped at the
         // files that existed when it was written.
-        for (who, stem) in super::config::all(&dir)
+        for (who, stem) in super::super::config::all(&dir)
             .into_iter()
             .map(|f| (format!("config:{}", f.stem), f.stem))
         {
@@ -4418,23 +4904,27 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
             // perfectly. A health board that says a working file is broken is
             // worse than one that says nothing: it trains the operator to ignore
             // it.
-            let Some((_, text)) = super::config::read(&dir, stem) else {
+            let Some((_, text)) = super::super::config::read(&dir, stem) else {
                 continue; // absent is not broken: absent means defaults
             };
             if let Err(e) = text.parse::<toml::Value>() {
                 set_health(
                     &mut app,
                     who,
-                    super::row::Health::Down(format!("unreadable: {e} — defaults in use")),
+                    super::super::paint::row::Health::Down(format!(
+                        "unreadable: {e} — defaults in use"
+                    )),
                 );
             }
         }
     }
     // Overlay the operator's local keybindings (tiling.md §9a).
-    if let Some((_, text)) = super::config::read(&crate::client::paths::config_dir(), "keybindings")
+    if let Some((_, text)) =
+        super::super::config::read(&crate::client::paths::config_dir(), "keybindings")
     {
-        let is_toml = matches!(text, super::config::Text::Toml(_));
-        let (bindings, problems) = super::trie::load_bindings_from(text.raw(), is_toml);
+        let is_toml = matches!(text, super::super::config::Text::Toml(_));
+        let (bindings, problems) =
+            super::super::input::trie::load_bindings_from(text.raw(), is_toml);
         let n = bindings.len();
         app.keymap.overlay(bindings);
         // A keybinding the console could not read is one the operator will
@@ -4443,11 +4933,11 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         app.startup_health.push((
             "config:keybindings".into(),
             if problems.is_empty() {
-                super::row::Health::Ok
+                super::super::paint::row::Health::Ok
             } else if n == 0 {
-                super::row::Health::Down(problems.join("; "))
+                super::super::paint::row::Health::Down(problems.join("; "))
             } else {
-                super::row::Health::Degraded(format!(
+                super::super::paint::row::Health::Degraded(format!(
                     "{} of {} unreadable: {}",
                     problems.len(),
                     problems.len() + n,
@@ -4549,7 +5039,7 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
 ///   as a one-row sliver and only reached full height when an unrelated redraw
 ///   happened to land.
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
-    let oops = super::oops;
+    let oops = super::super::oops;
     // The previous frame's screen, for the wasted-redraw count.
     let mut last_screen: Option<ratatui::buffer::Buffer> = None;
     loop {
@@ -4629,11 +5119,15 @@ mod tests {
     /// these are: a pane that needs a server route to draw a row makes every
     /// layout test depend on a fetch.
     fn seed_health(app: &mut App) {
-        set_health(app, "widget:monitor", super::super::row::Health::Ok);
+        set_health(
+            app,
+            "widget:monitor",
+            super::super::super::paint::row::Health::Ok,
+        );
         set_health(
             app,
             "server",
-            super::super::row::Health::Degraded("slow".into()),
+            super::super::super::paint::row::Health::Degraded("slow".into()),
         );
     }
     use super::*;
@@ -4690,11 +5184,15 @@ mod tests {
         // widgets were removed — the tests here are about the TILING, and a
         // fixture that needs a server route to draw a row is a fixture that
         // makes every one of them depend on a fetch.
-        set_health(&mut app, "widget:monitor", super::super::row::Health::Ok);
+        set_health(
+            &mut app,
+            "widget:monitor",
+            super::super::super::paint::row::Health::Ok,
+        );
         set_health(
             &mut app,
             "server",
-            super::super::row::Health::Degraded("slow".into()),
+            super::super::super::paint::row::Health::Degraded("slow".into()),
         );
         app
     }
@@ -4710,9 +5208,9 @@ mod tests {
     /// Calls the same function `render_leaf` does rather than spelling the
     /// string again: a test holding its own copy passes while the screen says
     /// something else. When panes draw real rows again, follow the callers of
-    /// [`super::super::kind::no_data_layer`] back to real content.
+    /// [`super::super::super::widget::kind::no_data_layer`] back to real content.
     fn placeholder(kind: &str) -> String {
-        super::super::kind::no_data_layer(kind)
+        super::super::super::widget::kind::no_data_layer(kind)
     }
 
     fn frame(app: &mut App, w: u16, h: u16) -> String {
@@ -4907,18 +5405,18 @@ mod tests {
     /// The same reflexes work in a form field, where there IS a caret.
     #[test]
     fn control_chords_edit_a_form_field_rather_than_typing_into_it() {
-        let mut t = super::super::ui::TextInput::new("delta neutral bot");
+        let mut t = super::super::super::paint::ui::TextInput::new("delta neutral bot");
         assert!(t.handle_key(&key(KeyCode::Char('w'), true)));
         assert_eq!(t.value(), "delta neutral ");
         assert!(t.handle_key(&key(KeyCode::Char('u'), true)));
         assert_eq!(t.value(), "");
 
-        let mut t = super::super::ui::TextInput::new("abc");
+        let mut t = super::super::super::paint::ui::TextInput::new("abc");
         assert!(t.handle_key(&key(KeyCode::Char('a'), true)), "to the start");
         assert!(t.handle_key(&key(KeyCode::Char('k'), true)), "kill to end");
         assert_eq!(t.value(), "");
 
-        let mut t = super::super::ui::TextInput::new("keep");
+        let mut t = super::super::super::paint::ui::TextInput::new("keep");
         assert!(
             !t.handle_key(&key(KeyCode::Char('x'), true)),
             "an unbound control chord is refused"
@@ -5529,7 +6027,8 @@ mod tests {
     }
 
     /// THE input-ownership rule, asserted directly rather than one bug at a
-    /// time: while anything owns the keyboard, NO shortcut fires.
+    /// time: while anything owns the keyboard, no shortcut fires **out of what
+    /// somebody is typing**.
     ///
     /// Both of the bugs this refactor was for — `E` detaching mid-rename and
     /// `Ctrl-w h` jumping to the HELP tab — were this rule being broken by a
@@ -5541,8 +6040,34 @@ mod tests {
     /// stale the moment two owners were removed: it exercised `detail field`
     /// and `dropdown`, which no longer exist, and would silently have skipped
     /// any owner added since. One list, in the enum.
+    ///
+    /// **Two classes of owner**, because they are two different rules and one
+    /// assertion over both was passing for the wrong reason. A TYPING owner
+    /// claims the keyboard outright. The config editor claims only the BARE
+    /// keys: it is an inspector that follows the focused pane, so the
+    /// window-manager chords have to keep working while it is open, or an
+    /// operator could never move the focus it follows — and `Alt-c`, the toggle
+    /// documented to close it, could not reach the toggle either.
+    ///
+    /// The probe used to press `E`/`A`/`H` before the `Alt` chords. Under the
+    /// editor those bare letters leave a key SEQUENCE half-built, and a pending
+    /// sequence swallows what follows — so `alt-f` was eaten by the trie, the
+    /// assertion held, and it proved nothing about the editor at all. Each
+    /// probe now starts from a clean `pending`.
     #[test]
     fn no_shortcut_fires_while_anything_owns_the_keyboard() {
+        // Owners that claim BARE keys only, and deliberately pass modified
+        // chords through to the keymap. Exhaustive over `Owner`, so a new owner
+        // has to declare which rule it follows rather than defaulting into one.
+        let bare_only = |o: Owner| match o {
+            Owner::Form | Owner::Dropdown => true,
+            Owner::Help
+            | Owner::Rename
+            | Owner::Palette
+            | Owner::CommandLine
+            | Owner::Picker
+            | Owner::None => false,
+        };
         let mut checked = 0;
         for owner in Owner::ALL {
             if owner == Owner::None {
@@ -5558,22 +6083,31 @@ mod tests {
             );
 
             let panes = app.leaf_hits.len();
-            // `A`/`H` jump tabs, `alt-v` splits and `alt-f` zooms — in normal
-            // use. `fullscreen` is the probe that actually bites: it is one
-            // bool that flips, where a split leaves the leaf COUNT unchanged
-            // and so cannot tell a swallowed key from a key that did nothing.
+            // `A`/`H` jump tabs — in normal use. BARE keys, so no owner may
+            // turn one into a window action.
             for c in ['E', 'A', 'H'] {
                 app.handle_key(key(KeyCode::Char(c), false));
             }
-            app.handle_key(alt(KeyCode::Char('v')));
-            app.handle_key(alt(KeyCode::Char('f')));
             let _ = frame(&mut app, 80, 20);
             assert_eq!(app.leaf_hits.len(), panes, "{owner:?}: no split");
-            assert!(
-                !app.fullscreen,
-                "{owner:?}: `alt-f` was swallowed, not acted on"
-            );
             assert!(!app.quit, "{owner:?}: nothing quit");
+
+            // The MODIFIED probe, from a clean pending: `alt-f` zooms. One
+            // bool that flips, where a split leaves the leaf COUNT unchanged
+            // and so cannot tell a swallowed key from a key that did nothing.
+            app.pending.reset();
+            assert!(!app.fullscreen, "{owner:?}: the probe starts un-zoomed");
+            app.handle_key(alt(KeyCode::Char('f')));
+            assert_eq!(
+                app.fullscreen,
+                bare_only(owner),
+                "{owner:?}: `alt-f` must {} while it owns the keyboard",
+                if bare_only(owner) {
+                    "still act — it claims bare keys only"
+                } else {
+                    "be swallowed"
+                }
+            );
             checked += 1;
         }
         assert_eq!(
@@ -5838,9 +6372,10 @@ mod tests {
     #[test]
     fn a_key_binding_can_name_a_command() {
         let mut app = sample_app();
-        app.keymap.overlay(super::super::trie::load_bindings(
-            r#"[{"mode":"normal","keys":"ctrl-f","action":"search"}]"#,
-        ));
+        app.keymap
+            .overlay(super::super::super::input::trie::load_bindings(
+                r#"[{"mode":"normal","keys":"ctrl-f","action":"search"}]"#,
+            ));
         app.handle_key(KeyEvent::new(
             KeyCode::Char('f'),
             crossterm::event::KeyModifiers::CONTROL,
@@ -5853,9 +6388,10 @@ mod tests {
 
         // A binding naming nothing is REPORTED — a silent no-op key would look
         // like a broken keyboard.
-        app.keymap.overlay(super::super::trie::load_bindings(
-            r#"[{"mode":"normal","keys":"ctrl-g","action":"nonsense"}]"#,
-        ));
+        app.keymap
+            .overlay(super::super::super::input::trie::load_bindings(
+                r#"[{"mode":"normal","keys":"ctrl-g","action":"nonsense"}]"#,
+            ));
         app.handle_key(KeyEvent::new(
             KeyCode::Char('g'),
             crossterm::event::KeyModifiers::CONTROL,
@@ -5875,7 +6411,7 @@ mod tests {
         assert!(app.status().0.contains(":commands"), "{}", app.status().0);
         // ...and the listing itself covers the whole registry.
         app.run_command("commands");
-        for c in super::super::command::ALL {
+        for c in super::super::super::input::command::ALL {
             assert!(app.status().0.contains(c.name), "{} listed", c.name);
         }
     }
@@ -5913,7 +6449,7 @@ mod tests {
     /// remembering, which is the kind this codebase converts into a test.
     #[test]
     fn every_registered_command_is_actually_implemented() {
-        for c in super::super::command::ALL {
+        for c in super::super::super::input::command::ALL {
             let mut app = sample_app();
             app.run_command(c.name);
             assert!(
@@ -6024,7 +6560,7 @@ mod tests {
         let all = app.picker.as_ref().expect("open").matches().len();
         assert_eq!(
             all,
-            super::super::kind::catalog().len(),
+            super::super::super::widget::kind::catalog().len(),
             "the whole catalogue to start: {all}"
         );
         assert!(
@@ -6835,7 +7371,7 @@ mod tests {
         assert!(!kinds.is_empty(), "the sample layout places panes");
         for k in &kinds {
             assert!(
-                super::super::kind::is_known(k),
+                super::super::super::widget::kind::is_known(k),
                 "the sample layout places `{k}`, which is not in the catalogue"
             );
         }
@@ -7848,10 +8384,20 @@ mod tests {
         let prod = source
             .split_once("\n#[cfg(test)]\nmod tests {")
             .map_or(source, |(before, _)| before);
+        // ONLY the paragraph that names the fields, not the whole doc comment.
+        //
+        // Reading to the end of the comment let any later paragraph answer for
+        // the list: the paragraph explaining why the names are qualified spells
+        // those names out, so deleting an owner from the list still passed.
+        // A test that its own subject can satisfy by talking about itself is
+        // not a test, so the window stops at the blank `///` that ends the
+        // list — the marker line and the blank under it are skipped first.
         let doc: String = prod
             .lines()
             .skip_while(|l| !l.contains("What is open, for the owners that have moved"))
-            .take_while(|l| l.trim_start().starts_with("///"))
+            .skip(1)
+            .skip_while(|l| l.trim() == "///")
+            .take_while(|l| l.trim_start().starts_with("///") && l.trim() != "///")
             .collect::<Vec<_>>()
             .join(" ");
         assert!(!doc.is_empty(), "the note is still on the field");
@@ -7863,15 +8409,24 @@ mod tests {
         // owners that had been deleted and would have skipped any owner added
         // since. Now a new owner does not compile until it says where its
         // state lives.
+        // Fields are named by their OWNING TYPE, `App::picker` and not `picker`,
+        // because the bare names collide: `App::picker` is the widget picker and
+        // `ConfigEdit::picker` is the config editor's source dropdown. Matching
+        // the bare word, this test would have taken the note's sentence about the
+        // dropdown as proof that `Owner::Picker` was recorded, and passed while
+        // the widget picker went unmentioned. A field path is unique per type,
+        // so the qualified form cannot alias another owner's state.
         let moved = |name: &str| prod.contains(&format!("Focus::{name}("));
         let pairs: Vec<(&str, &str)> = Owner::ALL
             .iter()
             .filter_map(|o| match o {
-                Owner::Help => Some(("Help", "help")),
-                Owner::Palette => Some(("Palette", "find")),
-                Owner::CommandLine => Some(("CommandLine", "cmdline")),
-                Owner::Picker => Some(("Picker", "picker")),
-                Owner::Rename => Some(("Rename", "rename")),
+                Owner::Help => Some(("Help", "App::help")),
+                Owner::Palette => Some(("Palette", "App::find")),
+                Owner::CommandLine => Some(("CommandLine", "App::cmdline")),
+                Owner::Picker => Some(("Picker", "App::picker")),
+                Owner::Rename => Some(("Rename", "App::rename")),
+                Owner::Form => Some(("Form", "App::config")),
+                Owner::Dropdown => Some(("Dropdown", "App::config")),
                 Owner::None => None,
             })
             .collect();
@@ -7914,6 +8469,14 @@ mod tests {
                 Owner::Palette => Some("find ·"),
                 Owner::CommandLine => Some(":"),
                 Owner::Picker => Some("add widget ·"),
+                // The editor is a centred float, titled with the pane's kind
+                // and carrying its tab rail down the left.
+                Owner::Form => Some("SOURCE"),
+                // The dropdown draws INSIDE the editor, so what proves it is up
+                // is the editor still being there with a list over it — there
+                // is no marker of its own to look for that the form does not
+                // already put on screen.
+                Owner::Dropdown => None,
                 // Not an overlay: a rename is drawn in place on the tab strip.
                 Owner::Rename | Owner::None => None,
             }
@@ -7953,6 +8516,134 @@ mod tests {
         assert_eq!(checked, expected, "an owner with a marker went unexercised");
     }
 
+    /// **The list tabs EDIT.** `Space` switches a row off, `d` deletes one.
+    ///
+    /// They rendered and accepted nothing for a while: the editor drew the
+    /// merged action list, the filters and the alerts, and every key that would
+    /// have changed one did nothing. A settings panel that only displays is a
+    /// settings panel an operator stops opening.
+    ///
+    /// Asserted against the pane's PERSISTED config rather than the editor's
+    /// own state, because the editor holds no copy — the write goes through the
+    /// grid to `set_leaf_config`, and anything short of that is an edit the
+    /// layout file never hears about.
+    #[test]
+    fn the_list_tabs_switch_a_row_off_and_delete_one() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+        let id = app.config_target().expect("a pane");
+        app.set_leaf_config(
+            id,
+            &serde_json::json!({
+                "filters": [
+                    {"col": "sym", "op": "=", "value": "BTC"},
+                    {"col": "sym", "op": "=", "value": "ETH"},
+                ],
+                "actions": [{"id": "open"}, {"id": "copy"}],
+            }),
+        );
+
+        app.handle_key(alt(KeyCode::Char('c')));
+        assert!(app.config.is_some(), "Alt-c opened the editor");
+
+        // ACTIONS, into the body, down one row, and switch it off. `C` is the
+        // mnemonic the rail underlines for a`C`tions.
+        app.handle_key(key(KeyCode::Char('C'), false));
+        assert_eq!(
+            app.config.as_ref().map(|c| c.tab),
+            Some(super::super::super::widget::config_modal::Tab::Actions),
+            "`C` reaches ACTIONS"
+        );
+        app.handle_key(key(KeyCode::Right, false));
+        app.handle_key(key(KeyCode::Down, false));
+        assert_eq!(
+            app.config_selection(),
+            Some((super::super::super::widget::grid::EditSection::Action, 1)),
+            "the cursor is on the second action"
+        );
+        app.handle_key(key(KeyCode::Char(' '), false));
+
+        let (_, cfg) = app.pane_config(id);
+        assert_eq!(
+            cfg["actions_off"],
+            serde_json::json!(["copy"]),
+            "the second action is switched off in the stored config: {cfg}"
+        );
+
+        // And ON again — a toggle that only goes one way is a switch that
+        // cannot be undone without editing the file by hand.
+        app.handle_key(key(KeyCode::Char(' '), false));
+        let (_, cfg) = app.pane_config(id);
+        assert_eq!(
+            cfg["actions_off"],
+            serde_json::json!([]),
+            "and back on: {cfg}"
+        );
+
+        // FILTERS: delete the row under the cursor.
+        app.handle_key(key(KeyCode::Char('F'), false));
+        app.handle_key(key(KeyCode::Right, false));
+        assert_eq!(
+            app.config_selection(),
+            Some((super::super::super::widget::grid::EditSection::Filter, 0)),
+            "the cursor starts on the first filter"
+        );
+        app.handle_key(key(KeyCode::Char('d'), false));
+
+        let (_, cfg) = app.pane_config(id);
+        let left = cfg["filters"].as_array().expect("filters").len();
+        assert_eq!(left, 1, "one filter deleted, one left: {cfg}");
+        assert_eq!(
+            cfg["filters"][0]["value"], "ETH",
+            "and it is the one that was NOT under the cursor: {cfg}"
+        );
+    }
+
+    /// **The config editor follows the focused pane.**
+    ///
+    /// It is an INSPECTOR, not a dialog bound to one pane: it floats like the
+    /// help page, so it has no pane to sit on and no reason to keep editing the
+    /// one that happened to be focused when it opened. Move the focus and it
+    /// retargets — [`App::config_target`] derives the pane every frame rather
+    /// than storing an id that would go stale the moment the operator moved.
+    ///
+    /// The move is `Alt-h`, delivered while the editor OWNS the keyboard. That
+    /// is the point: the editor claims bare keys only, so window-manager chords
+    /// still reach the keymap. Were it to swallow them, an operator could never
+    /// move the focus it follows and the editor would inspect one pane forever
+    /// — see `no_shortcut_fires_while_anything_owns_the_keyboard`.
+    #[test]
+    fn the_config_editor_follows_the_focused_pane() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+        // A second pane, so there is somewhere else for the focus to be.
+        app.handle_key(alt(KeyCode::Char('b')));
+        app.handle_key(key(KeyCode::Enter, false));
+        let _ = frame(&mut app, 120, 30);
+        assert_eq!(app.tree.pane_count(), 2, "two panes to move between");
+
+        app.handle_key(alt(KeyCode::Char('c')));
+        assert!(app.config.is_some(), "Alt-c opened the editor");
+        let opened_on = app.config_target().expect("a focused pane");
+        let open = frame(&mut app, 120, 30);
+        assert!(open.contains("SOURCE"), "and it is drawn: {open}");
+
+        // Alt-h is MODIFIED, so it reaches the keymap through the open editor.
+        app.handle_key(alt(KeyCode::Char('h')));
+        let now = app.config_target().expect("still a focused pane");
+        assert_ne!(now, opened_on, "the focus moved to the other pane");
+        assert!(app.config.is_some(), "and the editor is still open");
+        let moved = frame(&mut app, 120, 30);
+        assert!(moved.contains("SOURCE"), "and still drawn: {moved}");
+        assert_eq!(
+            app.input_owner(),
+            Owner::Form,
+            "and still has the keyboard, which is why it must be drawn"
+        );
+    }
+
     /// Put the console into the state that gives `owner` the keyboard.
     fn set_up_owner(app: &mut App, owner: Owner) {
         match owner {
@@ -7967,6 +8658,15 @@ mod tests {
             Owner::Palette => app.open_find(""),
             Owner::CommandLine => app.handle_key(key(KeyCode::Char(':'), false)),
             Owner::Picker => app.open_picker(Place::Add),
+            Owner::Form => {
+                app.config = Some(ConfigEdit::new());
+            }
+            Owner::Dropdown => {
+                let mut c = ConfigEdit::new();
+                c.picker.open = true;
+                c.picker.options = vec!["gen".into()];
+                app.config = Some(c);
+            }
             // Nobody owns it — nothing to set up.
             Owner::None => {}
         }
@@ -8069,7 +8769,7 @@ mod tests {
     /// before the first draw.
     #[test]
     fn a_message_that_loses_the_status_line_is_buried_rather_than_destroyed() {
-        use super::super::row::Health;
+        use super::super::super::paint::row::Health;
         // Through the heartbeat, which is how the board is actually filled.
         let board = |app: &mut App| -> Option<String> {
             app.heartbeat();
@@ -8485,7 +9185,7 @@ mod tests {
             assert!(!seen.contains(&c), "{c} is the mnemonic for two tabs");
             seen.push(c);
             assert_eq!(
-                super::super::ui::rail_mnemonic(&HELP_TABS, c),
+                super::super::super::paint::ui::rail_mnemonic(&HELP_TABS, c),
                 HELP_TABS.iter().position(|x| *x == t)
             );
         }

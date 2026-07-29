@@ -30,8 +30,8 @@
 //! second place for a rule that already has a home.
 use serde_json::Value;
 
+use super::super::paint::row::Align;
 use super::grid::{Column, GridCell, GridRow};
-use super::row::Align;
 
 pub(crate) mod json;
 

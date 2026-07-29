@@ -56,7 +56,7 @@ pub struct Theme {
     /// grid of them, and the eye lands on it rather than searching a lattice
     /// for the one line that is tinted differently.
     ///
-    /// The border CELLS are reserved either way — see [`super::render`] — so
+    /// The border CELLS are reserved either way — see [`super::super::layout::render`] — so
     /// nothing reflows as focus moves; an unfocused pane is inset by the gap its
     /// frame would have occupied.
     pub border_focus_only: bool,
@@ -278,7 +278,7 @@ pub struct Overlay {
     grip: Option<String>,
 }
 
-/// The defaults, as a file — see [`super::config`], which writes it on first
+/// The defaults, as a file — see [`super::super::config`], which writes it on first
 /// run.
 ///
 /// EMPTY on purpose. Every field here is optional and absent means "the built-in
@@ -341,7 +341,7 @@ pub fn path(config_dir: &Path) -> std::path::PathBuf {
 
 /// Load the theme, falling back to the built-in palette for anything not set.
 pub fn load(config_dir: &Path) -> Theme {
-    let Some((p, text)) = super::config::read(config_dir, "theme") else {
+    let Some((p, text)) = super::super::config::read(config_dir, "theme") else {
         return Theme::dark();
     };
     match text.parse::<Overlay>() {
@@ -536,7 +536,7 @@ fn parse_color(s: &str) -> Option<Color> {
 ///
 /// ORDERED, quietest first. The status line is ONE slot, so two messages
 /// between draws means one of them is destroyed; deciding which needs a
-/// comparison, and a comparison needs an order. See [`super::tiling::App::say`].
+/// comparison, and a comparison needs an order. See [`super::super::layout::tiling::App::say`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Severity {
     Info,
@@ -734,7 +734,7 @@ mod tests {
         // WALKED, not listed — see `ui::tests::every_source_file`. This named
         // six files, and the two biggest drawing modules in the crate were not
         // among them.
-        let files = crate::console::ui::tests::every_source_file();
+        let files = crate::console::paint::ui::tests::every_source_file();
         let mut offenders: Vec<String> = Vec::new();
         for (name, source) in &files {
             let (name, source) = (name.as_str(), source.as_str());

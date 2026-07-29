@@ -91,7 +91,7 @@ pub struct Completion {
     pub rows: Option<usize>,
 }
 
-impl super::ui::Windowed for Completion {
+impl super::super::paint::ui::Windowed for Completion {
     fn top(&self) -> usize {
         self.top
     }
@@ -176,7 +176,8 @@ impl Completion {
     /// list appeared to do nothing, no row was highlighted, and `Tab` then
     /// inserted an offer the operator never saw.
     pub fn scroll_into_view(&mut self, rows: usize) {
-        self.top = super::ui::window_start(self.top, self.sel, rows, self.items.len());
+        self.top =
+            super::super::paint::ui::window_start(self.top, self.sel, rows, self.items.len());
     }
 
     /// How many rows the popup will draw — [`MAX_ROWS`] until it has been drawn

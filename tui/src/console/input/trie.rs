@@ -211,7 +211,7 @@ pub fn path(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join("console").join("keybindings.toml")
 }
 
-/// The defaults, as a file — see [`super::config`], which writes it on first
+/// The defaults, as a file — see [`super::super::config`], which writes it on first
 /// run.
 ///
 /// An EMPTY overlay. This file does not restate the built-in bindings: it is
@@ -726,6 +726,7 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-B", "layout-cols", "cols"),
         b("normal", "alt-q", "close", "close"),
         b("normal", "alt-d", "add", "add widget"),
+        b("normal", "alt-c", "config", "configure pane"),
         // A DATA GRID with no questions asked. `alt-d` opens the picker to
         // choose among kinds; this key already knows which kind it wants, and a
         // grid is the one an operator adds most. Modified, so it is a WINDOW
@@ -1427,7 +1428,7 @@ mod tests {
     /// it would have passed even on the ctrl one.
     #[test]
     fn every_mod_key_yields_a_conflict_free_map() {
-        for modifier in super::super::settings::ModKey::ALL {
+        for modifier in super::super::super::settings::ModKey::ALL {
             let token = modifier.token();
             let bindings = default_bindings_with(token);
             for (i, a) in bindings.iter().enumerate() {

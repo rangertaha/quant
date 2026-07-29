@@ -18,7 +18,7 @@
 //! work, so a filtered test run no longer has to name a binary target.
 //!
 //! The binary is thin: `quantui` parses arguments and calls
-//! [`console::tiling::run`].
+//! [`console::layout::tiling::run`].
 
 pub mod client;
 pub mod console;

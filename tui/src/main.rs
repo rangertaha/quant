@@ -191,7 +191,7 @@ async fn main() {
     // The console owns the alternate screen and restores it on every exit path,
     // so by the time an error surfaces here the terminal is usable again and a
     // plain stderr line is readable.
-    if let Err(e) = console::tiling::run(cli.url.as_deref(), cli.profile.as_deref()).await {
+    if let Err(e) = console::layout::tiling::run(cli.url.as_deref(), cli.profile.as_deref()).await {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
@@ -520,7 +520,7 @@ fn set_enabled(kind: Kind, name: &str, enabled: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::KEYS_HELP;
-    use quantui::console::trie::{default_bindings_with, Chord};
+    use quantui::console::input::trie::{default_bindings_with, Chord};
 
     /// **`--help` only advertises chords that are actually bound.**
     ///

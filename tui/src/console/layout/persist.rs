@@ -540,7 +540,7 @@ mod tests {
         {
             children.push(dynamic);
             children.push(pinned);
-            *weights = vec![crate::console::tile::PPT / 2; 2];
+            *weights = vec![crate::console::layout::tile::PPT / 2; 2];
         }
 
         let json = to_json(&root);
@@ -574,7 +574,7 @@ mod tests {
         {
             children.push(tinted);
             children.push(Tile::split(SplitLayout::Cols, vec![Tile::leaf("runs")]));
-            *weights = vec![crate::console::tile::PPT / 2; 2];
+            *weights = vec![crate::console::layout::tile::PPT / 2; 2];
         }
 
         let json = to_json(&root);

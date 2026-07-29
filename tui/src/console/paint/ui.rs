@@ -624,7 +624,7 @@ pub fn word_back(s: &str) -> usize {
 /// Backspace on an EMPTY buffer is consumed here as a no-op. A caller for which
 /// that means something else — the `:` line closes on it, vim-style — checks
 /// before delegating.
-pub fn edit_end(buf: &mut String, chord: super::trie::Chord) -> bool {
+pub fn edit_end(buf: &mut String, chord: super::super::input::trie::Chord) -> bool {
     use crossterm::event::KeyCode;
     match chord.code {
         KeyCode::Char('w') if chord.ctrl => {
@@ -1064,6 +1064,74 @@ pub fn buttons(theme: &Theme, labels: &[&str], focused: usize) -> Line<'static> 
     Line::from(spans)
 }
 
+/// A **rule row** — the repeating element in `docs/dia/widget.png`.
+///
+/// The mock's FILTERS and ALERTS panels are the same shape: a row of cells
+/// (`field`, an operator, a value, and on ALERTS a severity) with a `×` to
+/// remove it. One element draws both, so the two panels cannot drift apart.
+///
+/// `widths` gives each cell its column so rows line up down the panel — the
+/// thing that makes a list of rules readable as a table rather than as text.
+pub fn rule_row(
+    theme: &Theme,
+    cells: &[&str],
+    widths: &[u16],
+    focused: bool,
+    removable: bool,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" │ ", theme.border(false)));
+        }
+        let w = widths.get(i).copied().unwrap_or(10) as usize;
+        // Truncate rather than wrap: a row that reflows breaks the columns. In
+        // COLUMNS, via `text::pad` — measuring and padding in characters is the
+        // mistake `text` exists to prevent, and these cells hold whatever the
+        // operator typed. A three-ideograph filter value counted as 3 was given
+        // 3 columns and drew 6, shifting the `×` and every cell after it out of
+        // line with the ASCII rows above.
+        let text = super::text::pad(cell, w, false);
+        let style = if focused && i == 0 {
+            theme.focus().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(text, style));
+    }
+    if removable {
+        spans.push(Span::styled(
+            "  ×".to_string(),
+            if focused {
+                theme.status(crate::console::paint::theme::Severity::Error)
+            } else {
+                theme.title()
+            },
+        ));
+    }
+    Line::from(spans)
+}
+
+/// The mock's **add row**: a prompt with a trailing `+`, always the last row of
+/// a rule list, so adding is where the eye already is.
+pub fn add_row(
+    theme: &Theme,
+    input: &TextInput,
+    placeholder: &str,
+    focused: bool,
+) -> Line<'static> {
+    let mut line = input.line(theme, "", placeholder, focused);
+    line.spans.push(Span::styled(
+        "  +".to_string(),
+        if focused {
+            theme.focus().add_modifier(Modifier::BOLD)
+        } else {
+            theme.title()
+        },
+    ));
+    line
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
 
@@ -1247,8 +1315,8 @@ pub(crate) mod tests {
         assert_eq!((r.x, r.y, r.width, r.height), (3, 1, 4, 2));
     }
 
-    fn chord(c: char, ctrl: bool) -> super::super::trie::Chord {
-        super::super::trie::Chord {
+    fn chord(c: char, ctrl: bool) -> super::super::super::input::trie::Chord {
+        super::super::super::input::trie::Chord {
             code: KeyCode::Char(c),
             ctrl,
             alt: false,
@@ -1352,7 +1420,7 @@ pub(crate) mod tests {
         assert!(!edit_end(&mut buf, chord('x', true)));
         assert_eq!(buf, "");
         // Nor is an alt chord a character.
-        let alt = super::super::trie::Chord {
+        let alt = super::super::super::input::trie::Chord {
             code: KeyCode::Char('b'),
             ctrl: false,
             alt: true,
@@ -1362,7 +1430,7 @@ pub(crate) mod tests {
 
         // Backspace on an empty buffer is consumed as a no-op; a caller for
         // which it means something else checks before delegating.
-        let bs = super::super::trie::Chord {
+        let bs = super::super::super::input::trie::Chord {
             code: KeyCode::Backspace,
             ctrl: false,
             alt: false,
@@ -1370,7 +1438,7 @@ pub(crate) mod tests {
         assert!(edit_end(&mut buf, bs));
         assert_eq!(buf, "");
         // And nothing this does not understand is consumed.
-        let enter = super::super::trie::Chord {
+        let enter = super::super::super::input::trie::Chord {
             code: KeyCode::Enter,
             ctrl: false,
             alt: false,
@@ -1581,7 +1649,7 @@ pub(crate) mod tests {
     /// site `caret`'s own doc names as one of the spellings it retired.
     #[test]
     fn nothing_hand_rolls_a_block_caret() {
-        let files = crate::console::ui::tests::every_source_file();
+        let files = crate::console::paint::ui::tests::every_source_file();
         let mut offenders = Vec::new();
         for (name, source) in &files {
             let (name, source) = (name.as_str(), source.as_str());

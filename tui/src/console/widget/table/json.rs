@@ -35,8 +35,8 @@
 use serde_json::{Map, Value};
 
 use super::Table;
-use crate::console::grid::{Column, GridRow};
-use crate::console::row::Align;
+use crate::console::paint::row::Align;
+use crate::console::widget::grid::{Column, GridRow};
 
 /// The keys tried, in order, as a row's stable identity. A grid needs one so
 /// the cursor and any selection survive a refresh; falling back to the row's

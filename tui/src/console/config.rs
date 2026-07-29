@@ -8,11 +8,11 @@
 //! | File | Holds | Written by |
 //! |---|---|---|
 //! | `settings.toml` | console behaviour | [`super::settings`] |
-//! | `theme.toml` | colours and the frame | [`super::theme`] |
-//! | `keybindings.toml` | key → action overlay | [`super::trie`] |
-//! | `commands.toml` | the operator's words for what a command does | [`super::command`] |
-//! | `actions.toml` | what `Enter` offers on a grid's selection | [`super::action`] |
-//! | `middleware.toml` | layers in the path of every action event | [`super::middleware`] |
+//! | `theme.toml` | colours and the frame | [`super::paint::theme`] |
+//! | `keybindings.toml` | key → action overlay | [`super::input::trie`] |
+//! | `commands.toml` | the operator's words for what a command does | [`super::input::command`] |
+//! | `actions.toml` | what `Enter` offers on a grid's selection | [`super::widget::action`] |
+//! | `middleware.toml` | layers in the path of every action event | [`super::input::middleware`] |
 //!
 //! **They are SEEDED on first run.** A console whose defaults live only in the
 //! binary offers nothing to open: the operator's first move is to invent a file
@@ -119,8 +119,8 @@ pub fn all(config_dir: &Path) -> Vec<File> {
             template: false,
         },
         File {
-            path: super::theme::path(config_dir),
-            default: super::theme::default_file(),
+            path: super::paint::theme::path(config_dir),
+            default: super::paint::theme::default_file(),
             stem: "theme",
             template: true,
         },
@@ -136,26 +136,26 @@ pub fn all(config_dir: &Path) -> Vec<File> {
         // Not a template — it is asserted elsewhere to bind nothing, which is a
         // stronger statement than being commented out.
         File {
-            path: super::trie::path(config_dir),
-            default: super::trie::default_file(),
+            path: super::input::trie::path(config_dir),
+            default: super::input::trie::default_file(),
             stem: "keybindings",
             template: false,
         },
         File {
-            path: super::command::path(config_dir),
-            default: super::command::default_file(),
+            path: super::input::command::path(config_dir),
+            default: super::input::command::default_file(),
             stem: "commands",
             template: true,
         },
         File {
-            path: super::action::path(config_dir),
-            default: super::action::default_file(),
+            path: super::widget::action::path(config_dir),
+            default: super::widget::action::default_file(),
             stem: "actions",
             template: true,
         },
         File {
-            path: super::middleware::path(config_dir),
-            default: super::middleware::default_file(),
+            path: super::input::middleware::path(config_dir),
+            default: super::input::middleware::default_file(),
             stem: "middleware",
             template: true,
         },
@@ -231,8 +231,8 @@ mod tests {
         );
         // The theme's fields are all optional, so the seeded file must leave the
         // built-in palette exactly as it was.
-        let seeded = super::super::theme::load(dir.path());
-        let built_in = super::super::theme::Theme::dark();
+        let seeded = super::super::paint::theme::load(dir.path());
+        let built_in = super::super::paint::theme::Theme::dark();
         assert_eq!(seeded.accent, built_in.accent);
         assert_eq!(seeded.bg, built_in.bg);
         assert_eq!(seeded.border_type, built_in.border_type);
@@ -240,9 +240,10 @@ mod tests {
 
         // The keybindings file is an OVERLAY: seeding one that rebound anything
         // would be the scaffold quietly changing the keys.
-        let text = std::fs::read_to_string(super::super::trie::path(dir.path())).expect("read");
+        let text =
+            std::fs::read_to_string(super::super::input::trie::path(dir.path())).expect("read");
         assert!(
-            super::super::trie::load_bindings(&text).is_empty(),
+            super::super::input::trie::load_bindings(&text).is_empty(),
             "the seeded overlay binds nothing: {text}"
         );
     }
@@ -476,7 +477,7 @@ mod tests {
     /// `keybindings.toml` names actions, `commands.toml` names commands to
     /// describe, and every file's comments point at `:verbs` — and nothing
     /// linked the two. So `:sources` and `:new` could be deleted from
-    /// [`super::super::command::ALL`] while a fresh install went on seeding a
+    /// [`super::super::input::command::ALL`] while a fresh install went on seeding a
     /// keybinding for them: the operator presses the key, nothing happens, and
     /// the file they were told to read says it should. Worse, an unknown
     /// binding action is only reported when the KEY IS PRESSED, so the seeded
@@ -495,15 +496,16 @@ mod tests {
         // re-typed here, or this test would be a third copy of the same list
         // and free to drift exactly like the templates did.
         let verbs: std::collections::HashSet<String> =
-            super::super::trie::default_bindings_with("alt")
+            super::super::input::trie::default_bindings_with("alt")
                 .into_iter()
                 .flat_map(|b| {
                     let first = b.action.split_whitespace().next().unwrap_or("").to_string();
                     [b.action, first]
                 })
                 .collect();
-        let is_action =
-            |name: &str| super::super::command::resolve(name).is_some() || verbs.contains(name);
+        let is_action = |name: &str| {
+            super::super::input::command::resolve(name).is_some() || verbs.contains(name)
+        };
         // `key = "value"`, with any trailing comment ignored — the templates
         // show their examples as commented-out config, which is exactly the
         // form that goes stale unnoticed.
@@ -548,7 +550,7 @@ mod tests {
                 if let Some(v) = value_of(bare, "kind") {
                     checked += 1;
                     assert!(
-                        super::super::kind::is_known(&v),
+                        super::super::widget::kind::is_known(&v),
                         "{at}: `{v}` is not a pane kind this console can place"
                     );
                 }
@@ -567,7 +569,7 @@ mod tests {
                         if is_name {
                             checked += 1;
                             assert!(
-                                super::super::command::resolve(k).is_some(),
+                                super::super::input::command::resolve(k).is_some(),
                                 "{at}: `{k}` is described in commands.toml but is not a command"
                             );
                         }
@@ -589,7 +591,7 @@ mod tests {
                     }
                     checked += 1;
                     assert!(
-                        super::super::command::resolve(&verb).is_some(),
+                        super::super::input::command::resolve(&verb).is_some(),
                         "{at}: this template tells the operator about `:{verb}`, \
                          which is not a command"
                     );

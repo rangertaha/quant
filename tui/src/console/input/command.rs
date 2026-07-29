@@ -227,7 +227,7 @@ pub fn path(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join("console").join("commands.toml")
 }
 
-/// The defaults, as a file — see [`super::config`], which writes it on first
+/// The defaults, as a file — see [`super::super::config`], which writes it on first
 /// run. Every command listed, commented out, with its built-in text: an
 /// operator editing this file wants to see what they are changing from, and a
 /// list they have to go and find elsewhere is one they will not edit.
@@ -254,7 +254,7 @@ pub fn default_file() -> String {
 /// Load the operator's descriptions, with anything unreadable reported rather
 /// than swallowed.
 pub fn load(config_dir: &std::path::Path) -> (Descriptions, Vec<String>) {
-    let Some((p, text)) = super::config::read(config_dir, "commands") else {
+    let Some((p, text)) = super::super::config::read(config_dir, "commands") else {
         return (Descriptions::builtin(), Vec::new());
     };
     #[derive(serde::Deserialize, Default)]

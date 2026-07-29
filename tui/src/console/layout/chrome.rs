@@ -34,9 +34,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
-use super::complete::{Completion, MAX_ROWS};
-use super::theme::{Severity, Theme};
-use super::trie::WhichKey;
+use super::super::input::complete::{Completion, MAX_ROWS};
+use super::super::input::trie::WhichKey;
+use super::super::paint::theme::{Severity, Theme};
 
 // --- the status bar ---------------------------------------------------------
 
@@ -104,21 +104,21 @@ impl Progress {
         // not drawn truncated "connecting to 127.0.0.1:7878" down to
         // "connecting to…", which is the half that says nothing.
         let room = (PROGRESS_W as usize).saturating_sub(
-            super::text::cols(&extra)
+            super::super::paint::text::cols(&extra)
                 + match self.frac {
                     Some(_) => PROGRESS_BAR_W + 6,
                     None => 4,
                 },
         );
-        let label = super::text::truncate(&self.label, room);
+        let label = super::super::paint::text::truncate(&self.label, room);
 
         let mut spans = Vec::new();
         match self.frac {
             Some(f) => {
                 spans.push(Span::styled(format!(" {label} "), base.fg(theme.muted)));
                 let f = f.clamp(0.0, 1.0);
-                let filled = super::ui::meter(f, PROGRESS_BAR_W);
-                let pad = PROGRESS_BAR_W.saturating_sub(super::text::cols(&filled));
+                let filled = super::super::paint::ui::meter(f, PROGRESS_BAR_W);
+                let pad = PROGRESS_BAR_W.saturating_sub(super::super::paint::text::cols(&filled));
                 spans.push(Span::styled(filled, base.fg(theme.accent)));
                 // The unfilled part is DRAWN, not left blank: a bar with no
                 // track behind it gives the eye nothing to judge the fill
@@ -142,7 +142,10 @@ impl Progress {
         if !extra.is_empty() {
             spans.push(Span::styled(extra, base.fg(theme.muted)));
         }
-        let w: usize = spans.iter().map(|s| super::text::cols(&s.content)).sum();
+        let w: usize = spans
+            .iter()
+            .map(|s| super::super::paint::text::cols(&s.content))
+            .sum();
         (spans, w as u16)
     }
 }
@@ -262,8 +265,10 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
     // The width DRAWN, padding included — `format!(" {alarm} ")` below. Measured
     // without it, every budget here was two columns optimistic, and the clock
     // (drawn last, so it wins its cells) took the alarm's tail.
-    let alarm_w = s.alarm.map_or(0, |a| super::text::cols(a) + 2);
-    let mode_w = super::text::cols(&mode);
+    let alarm_w = s
+        .alarm
+        .map_or(0, |a| super::super::paint::text::cols(a) + 2);
+    let mode_w = super::super::paint::text::cols(&mode);
     // The layout glyph sits with the widget kind: both describe WHERE you are
     // rather than what the console just did, which is what the right group is.
     let kind = match (s.layout, s.widget.is_empty()) {
@@ -285,9 +290,9 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
         full_right
     } else {
         let need = mode_w + alarm_w + 2;
-        if (area.width as usize) >= need + super::text::cols(&full_right) {
+        if (area.width as usize) >= need + super::super::paint::text::cols(&full_right) {
             full_right
-        } else if (area.width as usize) >= need + super::text::cols(&clock_only) {
+        } else if (area.width as usize) >= need + super::super::paint::text::cols(&clock_only) {
             clock_only
         } else {
             String::new()
@@ -296,7 +301,7 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
     // COLUMNS, not characters. The widget kind can be an entity type the
     // operator named, and a wide-script one measured by character reserved half
     // the cells it drew — pushing the clock off the row it is pinned to.
-    let right_w = super::text::cols(&right) as u16;
+    let right_w = super::super::paint::text::cols(&right) as u16;
 
     // Progress is the LAST thing to get space and the first to give it up: on a
     // row too narrow for all of it, the bar is dropped rather than the mode
@@ -310,7 +315,7 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
         Some(_) if alarm_w > 0 => (Vec::new(), 0),
         Some(p) => {
             let (spans, w) = p.spans(theme);
-            let used = mode_w + super::text::cols(&s.context) + 2;
+            let used = mode_w + super::super::paint::text::cols(&s.context) + 2;
             if (area.width as usize) > used + right_w as usize + w as usize + 8 {
                 (spans, w)
             } else {
@@ -363,7 +368,7 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
     // still gets its columns first; the message gets the remainder or nothing.
     let mut said = false;
     if !s.message.is_empty() {
-        let used = mode_w + super::text::cols(&context) + alarm_w + 2;
+        let used = mode_w + super::super::paint::text::cols(&context) + alarm_w + 2;
         let room =
             (area.width as usize).saturating_sub(used + right_w as usize + prog_w as usize + 1);
         // Below this there is no room for a message plus its cut marker, and half
@@ -417,12 +422,12 @@ pub fn render_status(f: &mut Frame, area: Rect, theme: &Theme, s: &Status) -> bo
 /// Cut to `max` display columns, marking the cut with `…` so a truncated
 /// message never reads as a complete one.
 ///
-/// Measured in COLUMNS by [`text::truncate`](super::text::truncate). It counted
+/// Measured in COLUMNS by [`text::truncate`](super::super::paint::text::truncate). It counted
 /// characters, so a wide (CJK/emoji) message cut to `max` still drew up to
 /// twice that and pushed the clock off the status bar — the regression this
 /// function exists to prevent.
 fn truncate(s: &str, max: usize) -> String {
-    super::text::truncate(s, max)
+    super::super::paint::text::truncate(s, max)
 }
 
 // --- the `:` command line ---------------------------------------------------
@@ -440,7 +445,7 @@ pub fn render_cmdline(f: &mut Frame, area: Rect, theme: &Theme, input: &str) {
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(format!(":{input}"), accent),
-            super::ui::caret(theme),
+            super::super::paint::ui::caret(theme),
         ]))
         .style(Style::default().bg(theme.bg)),
         area,
@@ -463,7 +468,7 @@ pub fn popup_area(anchor: Rect, screen: Rect, c: &Completion) -> Option<Rect> {
     let widest = c
         .items
         .iter()
-        .map(|i| super::text::cols(&i.text))
+        .map(|i| super::super::paint::text::cols(&i.text))
         .max()
         .unwrap_or(0);
     // glyph + space + text + a padding column each side, plus the scrollbar.
@@ -498,7 +503,7 @@ pub fn render_completion(f: &mut Frame, area: Rect, theme: &Theme, c: &Completio
     // stored `top` meant a terminal shrunk with a late offer selected drew rows
     // 0..n with nothing highlighted, and `Tab` then inserted an offer the
     // operator had never seen.
-    let win = super::ui::Windowed::window(c, rows);
+    let win = super::super::paint::ui::Windowed::window(c, rows);
     let top = win.start;
     for (row, idx) in win.enumerate() {
         let item = &c.items[idx];
@@ -506,7 +511,7 @@ pub fn render_completion(f: &mut Frame, area: Rect, theme: &Theme, c: &Completio
         // The shared ranked-list row — one element behind this popup, the pane
         // finder and the add-widget picker, so a selected row is the same bar
         // in all three.
-        let mut spans = super::ui::result_spans(
+        let mut spans = super::super::paint::ui::result_spans(
             theme,
             &format!(" {} ", item.kind.glyph()),
             &item.text,
@@ -647,7 +652,7 @@ pub fn render_panel(f: &mut Frame, area: Rect, theme: &Theme, panel: &Panel) {
         .take(inner.height as usize)
         .map(|l| {
             Line::from(Span::styled(
-                super::text::truncate(l, text_w),
+                super::super::paint::text::truncate(l, text_w),
                 Style::default().fg(theme.text).bg(theme.panel),
             ))
         })
@@ -674,12 +679,12 @@ pub fn drawer_layout(entries: &[WhichKey], width: u16, max_rows: usize) -> Drawe
     // `fits` bound below exists to prevent.
     let key_w = entries
         .iter()
-        .map(|e| super::text::cols(&e.key))
+        .map(|e| super::super::paint::text::cols(&e.key))
         .max()
         .unwrap_or(1);
     let label_w = entries
         .iter()
-        .map(|e| super::text::cols(&e.display()))
+        .map(|e| super::super::paint::text::cols(&e.display()))
         .max()
         .unwrap_or(1);
     // `key → label`
@@ -738,7 +743,7 @@ pub fn render_drawer(
     let l = drawer_layout(entries, area.width, max_rows);
     let key_w = entries
         .iter()
-        .map(|e| super::text::cols(&e.key))
+        .map(|e| super::super::paint::text::cols(&e.key))
         .max()
         .unwrap_or(1);
 
@@ -749,7 +754,7 @@ pub fn render_drawer(
             let Some(e) = entries.get(col * l.rows + row) else {
                 continue;
             };
-            let pad = key_w.saturating_sub(super::text::cols(&e.key));
+            let pad = key_w.saturating_sub(super::super::paint::text::cols(&e.key));
             spans.push(Span::styled(
                 format!("{}{}", " ".repeat(pad), e.key),
                 Style::default()
@@ -762,7 +767,7 @@ pub fn render_drawer(
                 Style::default().bg(theme.panel).fg(theme.muted),
             ));
             let label = e.display();
-            let shown = super::text::cols(&label);
+            let shown = super::super::paint::text::cols(&label);
             // A group reads as a folder, an action as itself — told apart by
             // colour, since both are just words.
             spans.push(Span::styled(
@@ -875,9 +880,9 @@ mod tests {
         Completion {
             items: texts
                 .iter()
-                .map(|t| super::super::complete::Candidate {
+                .map(|t| super::super::super::input::complete::Candidate {
                     text: (*t).to_string(),
-                    kind: super::super::complete::Kind::Command,
+                    kind: super::super::super::input::complete::Kind::Command,
                     matched: Vec::new(),
                 })
                 .collect(),
@@ -933,7 +938,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    use crate::console::complete::{Completion, Sources};
+    use crate::console::input::complete::{Completion, Sources};
 
     fn keys(n: usize) -> Vec<WhichKey> {
         (0..n)
