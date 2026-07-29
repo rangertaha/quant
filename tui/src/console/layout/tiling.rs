@@ -1543,93 +1543,21 @@ impl App {
 
             // THE PANE CONFIG EDITOR — a widget, in a pane.
             //
-            // Arrows and bare letters. Nothing reaches the keymap from here:
-            // the editor is pinned to the pane it opened on, so a window chord
-            // that moved the focus would only strand it editing a pane the
-            // operator is no longer looking at. `Alt-c` is the exception it
-            // answers itself, because a toggle whose key cannot close it is not
-            // a toggle.
+            // Arrows and bare letters, in [`Self::form_key`], which SAYS
+            // whether it took the key. A key it answered stops here: the editor
+            // is pinned to the pane it opened on, so a window chord that moved
+            // the focus would only strand it editing a pane the operator is no
+            // longer looking at, and a key acted on twice — once by the editor
+            // and once by the keymap underneath it — is the same bug wearing a
+            // different hat.
+            //
+            // What it does NOT answer falls through, which is how `Alt-c`, its
+            // own toggle, still closes it: a toggle whose key cannot close it is
+            // not a toggle.
             Owner::Form => {
-                use super::super::widget::config::{Side, Tab};
-                use crossterm::event::KeyCode as K;
-                let close = k.code == K::Esc;
-                let Some(c) = self.focused_config_mut() else {
+                if self.form_key(&k) {
                     return;
-                };
-                match k.code {
-                    // Closing goes through the `config` ACTION, which closes
-                    // the editor's PANE. Dropping the state here instead left
-                    // the pane behind — an empty config widget nothing owned,
-                    // and the exact bug that having two ways to dismiss it
-                    // caused when it was an overlay.
-                    _ if close => self.do_action("config", None),
-                    K::Left => c.side = Side::Rail,
-                    K::Right => c.side = Side::Body,
-                    // On the RAIL the arrows walk the tabs; in the BODY they
-                    // walk the tab's ROWS. One pair of keys, two meanings
-                    // decided by which side has the keyboard — which is why the
-                    // side is drawn rather than merely tracked.
-                    K::Down if c.side == Side::Rail => c.tab = c.tab.cycle(1),
-                    K::Up if c.side == Side::Rail => c.tab = c.tab.cycle(-1),
-                    K::Down => self.move_config_row(1),
-                    K::Up => self.move_config_row(-1),
-                    K::PageDown => self.move_config_row(10),
-                    K::PageUp => self.move_config_row(-10),
-                    // SPACE switches the selected row on or off, and `d`
-                    // deletes it — the same two gestures, on the same lists,
-                    // that the grid's own edit mode spends them on. BARE keys,
-                    // which the editor may claim: a modified chord is a
-                    // window-manager shortcut and passes through.
-                    K::Char(' ') => self.edit_config_row(ConfigOp::Toggle),
-                    K::Char('d') => self.edit_config_row(ConfigOp::Delete),
-                    // An UPPERCASE mnemonic jumps to a tab, the same rule the
-                    // help page follows. Lowercase cannot: see above.
-                    //
-                    // Through [`Tab::from_key`], which is what the RAIL lights
-                    // and therefore the only correct answer to "which tab does
-                    // this letter mean". This matched the label's first letter
-                    // instead — a second, silent mnemonic table that disagreed
-                    // with the drawn one: `C` matched nothing at all, and `A`
-                    // found ALERTS first, so a`C`tions was unreachable by the
-                    // very letter the rail underlines. `M` for KEYMAP likewise.
-                    K::Char(ch) if ch.is_ascii_uppercase() => {
-                        if let Some(t) = Tab::from_key(ch) {
-                            c.tab = t;
-                            // A different tab is a different list, so a row
-                            // index into the old one means nothing.
-                            c.scroll = 0;
-                            c.row = 0;
-                            c.follow = true;
-                        }
-                    }
-                    // Enter on the SOURCE tab drops the node list down.
-                    K::Enter if c.tab == Tab::Source => {
-                        c.picker.options = Vec::new();
-                        c.picker.details = Vec::new();
-                        for (name, entry) in super::super::super::node::registry::all() {
-                            if let Ok(e) = entry {
-                                c.picker.details.push(format!(
-                                    "{} · {}",
-                                    e.kind,
-                                    if e.enabled { "enabled" } else { "disabled" }
-                                ));
-                                c.picker.options.push(name);
-                            }
-                        }
-                        if c.picker.options.is_empty() {
-                            self.say(
-                                "no nodes registered — `quantui service add <script>`",
-                                Severity::Warn,
-                            );
-                        } else {
-                            c.picker.open = true;
-                            c.picker.sel = 0;
-                            c.picker.top = 0;
-                        }
-                    }
-                    _ => {}
                 }
-                self.dirty = true;
             }
 
             // The overlay is dismissed by any key, as it is by any click.
@@ -2386,6 +2314,173 @@ impl App {
         let (_, config) = self.pane_config(id);
         let rows = super::super::widget::config::rows(c.tab, &config, &self.pane_actions(id));
         rows.get(c.row.min(rows.len().checked_sub(1)?)).copied()
+    }
+
+    /// One key at the pane config editor. **`true` when the editor took it.**
+    ///
+    /// The return value is the point. This was the `Owner::Form` arm's body,
+    /// inline in `handle_key_inner`, ending in `_ => {}` — so from the outside
+    /// the editor swallowed every key and answered no question about any of
+    /// them. That is what let [`config::KEYMAP`] publish `F5`, `e`, `^E`, `E`
+    /// and `+ -` for years after the query box those keys belonged to was
+    /// deleted: there was nothing to ask.
+    ///
+    /// Now the caller returns on `true` (so a key the editor answered is not
+    /// also acted on by the keymap beneath it) and the class test in this
+    /// module's tests presses every published label and requires `true`.
+    /// Publishing a key without an arm here fails the build.
+    ///
+    /// [`config::KEYMAP`]: super::super::widget::config::KEYMAP
+    fn form_key(&mut self, k: &KeyEvent) -> bool {
+        use super::super::widget::config::{Side, Tab};
+        use crossterm::event::KeyCode as K;
+        // BARE KEYS ONLY — which the arms below have always claimed to mean and
+        // never checked. Each of them matched on the CODE alone, so `Ctrl-d`
+        // deleted a row and `Alt-d` (add a widget) did too, and every window
+        // chord the operator's mod key spells with a letter this editor uses
+        // was swallowed by the editor instead. SHIFT is not a modifier here: it
+        // is how an uppercase tab mnemonic arrives.
+        const CLAIMED_BY_THE_WINDOW_LAYER: crossterm::event::KeyModifiers =
+            crossterm::event::KeyModifiers::CONTROL
+                .union(crossterm::event::KeyModifiers::ALT)
+                .union(crossterm::event::KeyModifiers::SUPER);
+        if k.modifiers.intersects(CLAIMED_BY_THE_WINDOW_LAYER) {
+            return false;
+        }
+        let close = k.code == K::Esc;
+        // No editor state means no editor: the key is not this surface's.
+        if self.focused_config_mut().is_none() {
+            return false;
+        }
+        let c = self.focused_config_mut().expect("just checked");
+        let consumed = match k.code {
+            // Closing goes through the `config` ACTION, which closes
+            // the editor's PANE. Dropping the state here instead left
+            // the pane behind — an empty config widget nothing owned,
+            // and the exact bug that having two ways to dismiss it
+            // caused when it was an overlay.
+            _ if close => {
+                self.do_action("config", None);
+                true
+            }
+            K::Left => {
+                c.side = Side::Rail;
+                true
+            }
+            K::Right => {
+                c.side = Side::Body;
+                true
+            }
+            // On the RAIL the arrows walk the tabs; in the BODY they
+            // walk the tab's ROWS. One pair of keys, two meanings
+            // decided by which side has the keyboard — which is why the
+            // side is drawn rather than merely tracked.
+            K::Down if c.side == Side::Rail => {
+                c.tab = c.tab.cycle(1);
+                true
+            }
+            K::Up if c.side == Side::Rail => {
+                c.tab = c.tab.cycle(-1);
+                true
+            }
+            K::Down => {
+                self.move_config_row(1);
+                true
+            }
+            K::Up => {
+                self.move_config_row(-1);
+                true
+            }
+            // `j`/`k` move the body cursor FROM EITHER SIDE, which is what the
+            // KEYMAP tab has always said they do and what the tab mnemonics are
+            // chosen around — KEYMAP is reached by `M` and not `K` precisely
+            // because `k` is this. The arms went missing with the old data
+            // layer and nothing noticed, because the list that promised them
+            // was prose.
+            K::Char('j') => {
+                self.move_config_row(1);
+                true
+            }
+            K::Char('k') => {
+                self.move_config_row(-1);
+                true
+            }
+            K::PageDown => {
+                self.move_config_row(10);
+                true
+            }
+            K::PageUp => {
+                self.move_config_row(-10);
+                true
+            }
+            // SPACE switches the selected row on or off, and `d`
+            // deletes it — the same two gestures, on the same lists,
+            // that the grid's own edit mode spends them on. BARE keys,
+            // which the editor may claim: a modified chord is a
+            // window-manager shortcut and passes through.
+            K::Char(' ') => {
+                self.edit_config_row(ConfigOp::Toggle);
+                true
+            }
+            K::Char('d') => {
+                self.edit_config_row(ConfigOp::Delete);
+                true
+            }
+            // An UPPERCASE mnemonic jumps to a tab, the same rule the
+            // help page follows. Lowercase cannot: see above.
+            //
+            // Through [`Tab::from_key`], which is what the RAIL lights
+            // and therefore the only correct answer to "which tab does
+            // this letter mean". This matched the label's first letter
+            // instead — a second, silent mnemonic table that disagreed
+            // with the drawn one: `C` matched nothing at all, and `A`
+            // found ALERTS first, so a`C`tions was unreachable by the
+            // very letter the rail underlines. `M` for KEYMAP likewise.
+            //
+            // An uppercase letter that names NO tab is not consumed. It used to
+            // be — the arm matched every uppercase char and then did nothing
+            // with the ones `from_key` refused — which is a handler reporting
+            // that it answers keys it does not answer, and would have let this
+            // table publish any capital letter at all.
+            K::Char(ch) if ch.is_ascii_uppercase() && Tab::from_key(ch).is_some() => {
+                c.tab = Tab::from_key(ch).expect("just matched");
+                // A different tab is a different list, so a row
+                // index into the old one means nothing.
+                c.scroll = 0;
+                c.row = 0;
+                c.follow = true;
+                true
+            }
+            // Enter on the SOURCE tab drops the node list down.
+            K::Enter if c.tab == Tab::Source => {
+                c.picker.options = Vec::new();
+                c.picker.details = Vec::new();
+                for (name, entry) in super::super::super::node::registry::all() {
+                    if let Ok(e) = entry {
+                        c.picker.details.push(format!(
+                            "{} · {}",
+                            e.kind,
+                            if e.enabled { "enabled" } else { "disabled" }
+                        ));
+                        c.picker.options.push(name);
+                    }
+                }
+                if c.picker.options.is_empty() {
+                    self.say(
+                        "no nodes registered — `quantui service add <script>`",
+                        Severity::Warn,
+                    );
+                } else {
+                    c.picker.open = true;
+                    c.picker.sel = 0;
+                    c.picker.top = 0;
+                }
+                true
+            }
+            _ => false,
+        };
+        self.dirty = true;
+        consumed
     }
 
     /// Move the config editor's cursor, or scroll a tab that has no rows.
@@ -9587,6 +9682,23 @@ mod tests {
         }
     }
 
+    /// A published label, pressed at the app as a real key event.
+    fn as_event(c: Chord) -> KeyEvent {
+        let mut modifiers = KeyModifiers::NONE;
+        if c.ctrl {
+            modifiers |= KeyModifiers::CONTROL;
+        }
+        if c.alt {
+            modifiers |= KeyModifiers::ALT;
+        }
+        KeyEvent {
+            code: c.code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
     /// Labels that are genuinely NOT a keystroke, and why.
     ///
     /// The opt-out is a NAMED LIST, not a `continue` in the parser: a class
@@ -9594,7 +9706,12 @@ mod tests {
     /// stopped testing, and this one exists precisely because the tests it
     /// replaces had stopped testing. Anything unreadable that is not written
     /// down here fails.
-    const NOT_A_KEYSTROKE: &[(&str, &str)] = &[];
+    const NOT_A_KEYSTROKE: &[(&str, &str)] = &[
+        // `:` opens the command line and `w` is then typed INTO it, so this is
+        // two surfaces and neither of them is the config editor. The command
+        // itself is covered by `input::command` (`write`, alias `w`).
+        (":w", "a command line, not a key the editor handles"),
+    ];
 
     /// Every key a handler answers to, as chords — the sweep the reverse class
     /// test presses.
@@ -9742,15 +9859,18 @@ mod tests {
     ///
     /// A key surface has a list an operator READS and a `match` that ANSWERS,
     /// and written as prose they drift silently — the operator presses the key
-    /// the console told them to press and nothing happens. The grid's help page
-    /// offered `i` to configure a pane; the handler had bound `e` for as long as
-    /// anyone could remember, and had never bound `i` at all.
+    /// the console told them to press and nothing happens. It had happened
+    /// three times: the grid's help page offered `i` to configure a pane when
+    /// the handler had bound `e`; the config editor's KEYMAP tab still listed
+    /// `F5`, `e`, `^E`, `E`, `+ -` and a `D` tab long after the query box and
+    /// the `D` tab were deleted; and its status row named seven more that
+    /// nothing had handled in as long.
     ///
-    /// There WAS a test for that page. It compared the page's text to the help
-    /// screen's text, which a lie satisfies as well as the truth. So this one
-    /// PRESSES the keys: every entry of every published `KeyTable` is parsed
-    /// back into the events it names and fed to that surface's handler, which
-    /// must say it consumed it.
+    /// Each of those had a test named for the invariant. Each compared the
+    /// list's TEXT to some other text, which a lie satisfies as well as the
+    /// truth. So this one PRESSES the keys: every entry of every published
+    /// `KeyTable` is parsed back into the events it names and fed to that
+    /// surface's handler, which must say it consumed it.
     ///
     /// **Adding a key surface means adding it here.** Publish a `KeyTable`,
     /// render the help from it, give the handler a consumed/not-consumed
@@ -9793,6 +9913,45 @@ mod tests {
                 );
             }
         }
+
+        // ---- THE PANE CONFIG EDITOR -----------------------------------
+        //
+        // Both of its published tables: the KEYMAP tab's full list, and the
+        // per-tab status row. Each key is pressed at a FRESHLY opened editor on
+        // the tab whose row named it, because `Esc` closes the editor and a
+        // shared one would leave every later key pressed at nothing.
+        use super::super::super::input::keys::KeyTable;
+        use super::super::super::widget::config::{self, Tab};
+        let mut tables: Vec<(String, Tab, KeyTable)> = vec![(
+            "the config editor's KEYMAP tab".into(),
+            Tab::Source,
+            config::KEYMAP,
+        )];
+        for tab in Tab::ALL {
+            tables.push((
+                format!("the config editor's {} status row", tab.as_str()),
+                tab,
+                config::tab_keys(tab),
+            ));
+        }
+        for (surface, tab, table) in tables {
+            for (label, chords) in chords_of(&surface, table) {
+                for c in chords {
+                    let mut app = sample_app();
+                    set_up_owner(&mut app, Owner::Form);
+                    let pane = app.focused_pane().map(Tile::id).expect("the editor's pane");
+                    app.configs.get_mut(&pane).expect("editor state").tab = tab;
+                    assert!(
+                        app.form_key(&as_event(c)),
+                        "{surface} publishes `{label}`, and the editor's handler \
+                         does not consume {} on the {} tab — the list names a key \
+                         that does nothing",
+                        c.display(),
+                        tab.as_str()
+                    );
+                }
+            }
+        }
     }
 
     /// **The class test, run backwards: a handler may not answer a key its
@@ -9800,15 +9959,17 @@ mod tests {
     ///
     /// The forwards test catches a list that promises too much. This catches a
     /// list that promises too little, which is the same drift and just as
-    /// silent — the operator never learns the key exists. It was already true:
-    /// the grid answered `PgUp`/`PgDn`/`Home`/`End` while its help page named
-    /// only the vim spellings, so the operator those keys exist for — the one
-    /// who has not learned vim — was the one not told about them. It also
-    /// answered every MODIFIED spelling of its own letters, so a focused grid
-    /// took `Alt-j`, `Alt-e` and `Alt-v` away from the window layer.
+    /// silent — the operator never learns the key exists. It was already true
+    /// twice over: the grid answered `PgUp`/`PgDn`/`Home`/`End` while its help
+    /// page named only the vim spellings, so the operator those keys exist for
+    /// — the one who has not learned vim — was the one not told about them; and
+    /// the config editor answered `d` and its KEYMAP tab did not say so. Both
+    /// also answered every MODIFIED spelling of their own letters, so a focused
+    /// pane took `Alt-j`, `Alt-d` and `Alt-e` away from the window layer.
     ///
-    /// Swept in NORMAL and VISUAL, the two modes `help_keys` documents. EDIT
-    /// mode is a separate surface with its own list and is not covered here.
+    /// The grid is swept in NORMAL and VISUAL, the two modes `help_keys`
+    /// documents. Its EDIT mode is a separate surface with its own list and is
+    /// not covered here.
     #[test]
     fn every_key_a_handler_consumes_is_one_its_surface_published() {
         use super::super::super::input::keys::{parse_label, KeyTable};
@@ -9846,6 +10007,51 @@ mod tests {
                     "the grid answers {} in {mode} mode and its help page never \
                      says so — a binding an operator can only find by accident",
                     c.display()
+                );
+            }
+        }
+
+        // ---- THE PANE CONFIG EDITOR -----------------------------------
+        use super::super::super::widget::config::{Tab, KEYMAP};
+        let form_published = published(KEYMAP);
+        for tab in Tab::ALL {
+            for c in every_pressable_chord() {
+                let mut app = sample_app();
+                set_up_owner(&mut app, Owner::Form);
+                let pane = app.focused_pane().map(Tile::id).expect("the editor's pane");
+                app.configs.get_mut(&pane).expect("editor state").tab = tab;
+                if !app.form_key(&as_event(c)) {
+                    continue;
+                }
+                assert!(
+                    form_published.contains(&c),
+                    "the config editor answers {} on the {} tab and its KEYMAP \
+                     tab never says so",
+                    c.display(),
+                    tab.as_str()
+                );
+            }
+        }
+    }
+
+    /// The status row and the KEYMAP tab are two views of ONE list.
+    ///
+    /// Checked over the TABLES, not over the rendered strings. The test this
+    /// sits beside looked for each key as a SUBSTRING of the KEYMAP text, so
+    /// `f` was "satisfied" by the `f` in "often" and `a` by the `a` in "a tab"
+    /// — it passed while the row named seven keys the KEYMAP tab did not list
+    /// and no handler answered.
+    #[test]
+    fn the_status_line_names_only_keys_the_keymap_tab_lists() {
+        use super::super::super::widget::config::{tab_keys, Tab, KEYMAP};
+        for tab in Tab::ALL {
+            for (label, what) in tab_keys(tab) {
+                assert!(
+                    KEYMAP.iter().any(|(k, _)| k == label),
+                    "the {} status row offers `{label}` ({what}) and the KEYMAP \
+                     tab does not list it — the two places that document this \
+                     editor disagree",
+                    tab.as_str()
                 );
             }
         }

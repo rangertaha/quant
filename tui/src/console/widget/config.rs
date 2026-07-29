@@ -53,6 +53,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use serde_json::Value;
 
+use super::super::input::keys::KeyTable;
 use super::super::paint::theme::Theme;
 use super::super::paint::ui;
 
@@ -1592,18 +1593,11 @@ fn render_footer(
     // reported as a missing feature, because from the outside that is what it
     // is.
     //
-    // Every key named here is asserted to exist, by
-    // `the_status_line_names_only_keys_that_work`.
-    let hint = match tab {
-        // Terser than the other tabs' because the RUN button sits to its left
-        // and takes columns from it. The button carries the affordance; this
-        // carries the key, which a button cannot say.
-        Tab::Source => " F5 run · e write query · ^E $EDITOR · Enter source",
-        Tab::Filters => " f add a filter · d delete · j k move",
-        Tab::Alerts => " a add an alert · h add a highlight · d delete · j k move",
-        Tab::Actions => " Space switch on/off · c add · d delete · j k move",
-        Tab::Keymap => " every key this editor answers to",
-    };
+    // Every key named here is one the editor answers to, because the row is
+    // RENDERED FROM `tab_keys` rather than written out as a string — see that
+    // table, and the class test that presses every entry of it.
+    let hint_text = hint_line(tab);
+    let hint = hint_text.as_str();
     // RUN sits at the LEFT of the status bar, ahead of the hints, on SOURCE.
     //
     // Here rather than in the rail: the rail is the MENU — five tabs and SAVE,
@@ -1639,47 +1633,101 @@ fn render_footer(
     hits
 }
 
+/// THE keys this editor answers to — the one published table, and the only
+/// place they are written down.
+///
+/// Data, not a rendered string, for two reasons. It is what the KEYMAP tab
+/// draws AND what the per-tab status row is built from (`hint_line`), so the two
+/// surfaces cannot disagree; and it is testable without a [`Theme`], which is
+/// what lets the class test in `layout::tiling`
+/// (`every_published_key_is_one_its_handler_consumes`) press every entry and
+/// require the handler to consume it.
+///
+/// That test is why this list is now short. It used to publish the whole
+/// query-box keymap — `F5` to run, `e` to write a query, `^E` for `$EDITOR`,
+/// `E` to detach, `+ -` for the poll interval, `Esc Esc` to leave insert — long
+/// after the query box was deleted with the old data layer. Every one of those
+/// was a key an operator could read here, press, and watch do nothing. It also
+/// listed `D` as a tab mnemonic, and there is no `D` tab. Nothing caught any of
+/// it, because the tests compared this list's TEXT to other text.
+///
+/// Adding a key here without adding it to the `Owner::Form` arm now fails the
+/// build. See [`crate::console::input::keys`] for the shape.
+pub const KEYMAP: KeyTable = &[
+    // Every mnemonic, including `C` for ACTIONS, which this list used to
+    // omit — the only way to reach that tab by key, missing from the one
+    // place that documents the keys.
+    ("S F A C M", "jump straight to a tab"),
+    ("← →", "move between the menu and the body"),
+    ("↑ ↓", "move within whichever has the keyboard"),
+    ("j k", "move the cursor in the body, from either side"),
+    ("Enter", "open the data-source list (SOURCE)"),
+    // The ACTIONS list is the second place space means "switch this", after
+    // the columns list — one gesture, two lists.
+    ("Space", "switch a column or an action on/off"),
+    ("d", "delete the row the cursor is on"),
+    ("PgUp PgDn", "a page of rows at a time"),
+    // NOT `s`. Nothing binds it, and because no tab claims it the key falls
+    // through to the rail and jumps to SOURCE — so an operator following
+    // this list thought they had saved, got a tab change, and closed with
+    // Esc. Saving the layout is `:w`.
+    (":w", "save the layout"),
+    ("Esc", "close the editor"),
+];
+
+/// The keys the STATUS ROW names for one tab — the two or three that act on
+/// what that tab is showing.
+///
+/// A second view of [`KEYMAP`], not a second source of truth: every entry here
+/// is required to appear in `KEYMAP` too
+/// (`the_status_line_names_only_keys_the_keymap_tab_lists`), and the class test
+/// presses these as well. The row used to be a formatted string per tab, and it
+/// named `F5`, `e`, `^E`, `f`, `a`, `h` and `c` — seven keys that no handler
+/// had answered since the old data layer was deleted.
+pub fn tab_keys(tab: Tab) -> KeyTable {
+    match tab {
+        // Terser than the other tabs' because the RUN button sits to its left
+        // and takes columns from it. The button carries the affordance; this
+        // carries the key, which a button cannot say.
+        Tab::Source => &[("Enter", "data source"), ("j k", "move")],
+        Tab::Filters | Tab::Alerts => &[("j k", "move"), ("d", "delete")],
+        Tab::Actions => &[("Space", "switch on/off"), ("j k", "move"), ("d", "delete")],
+        // The tab that IS the key list has no keys of its own to name.
+        Tab::Keymap => &[],
+    }
+}
+
+/// The status row for `tab`, built from [`tab_keys`].
+fn hint_line(tab: Tab) -> String {
+    let keys = tab_keys(tab);
+    if keys.is_empty() {
+        return " every key this editor answers to".into();
+    }
+    let mut s = String::new();
+    for (k, what) in keys {
+        s.push_str(if s.is_empty() { " " } else { " · " });
+        s.push_str(k);
+        s.push(' ');
+        s.push_str(what);
+    }
+    s
+}
+
 /// KEYMAP: the keys that work in here. A tab rather than a legend crammed into the
 /// footer, because there are more of them than a footer can hold.
 fn keymap_lines(theme: &Theme) -> Vec<Line<'static>> {
-    [
-        // Every mnemonic, including `C` for ACTIONS, which this list used to
-        // omit — the only way to reach that tab by key, missing from the one
-        // place that documents the keys.
-        ("D S F A C M", "jump straight to a tab"),
-        ("← →", "move between the menu and the body"),
-        ("↑ ↓", "move within whichever has the keyboard"),
-        ("j k", "move the cursor in the body, from either side"),
-        ("Enter", "open the data-source list"),
-        // The ACTIONS list is the second place space means "switch this", after
-        // the columns list — one gesture, two lists.
-        ("Space", "switch a column or an action on/off"),
-        ("+ -", "how often the source is re-read"),
-        ("PgUp PgDn", "scroll this box (also ^u / ^d)"),
-        ("e", "write the query in place (SOURCE) — a vim editor"),
-        ("Esc Esc", "leave insert, then close the query box"),
-        // NOT `^R`. That is the fixed find-a-pane alias, and an editor claiming
-        // it would swallow a navigation key whenever one happened to be open —
-        // the same shape as `Ctrl-w h` meaning "HELP tab" and `E` eating a
-        // rename. F5 is what every query tool runs on and nothing else uses it.
-        ("F5", "run the query now (SOURCE) — or the RUN button"),
-        ("^E", "open the source SQL in $EDITOR"),
-        ("E", "detach the editor into a float, and back"),
-        // NOT `s`. Nothing binds it, and because no tab claims it the key falls
-        // through to the rail and jumps to SOURCE — so an operator following
-        // this list thought they had saved, got a tab change, and closed with
-        // Esc. Saving is the SAVE button and `:w`.
-        (":w", "save (or the SAVE button)"),
-        ("Esc", "close without saving"),
-    ]
-    .iter()
-    .map(|(k, h)| {
-        Line::from(vec![
-            Span::styled(format!(" {k:<9}"), theme.focus()),
-            Span::styled((*h).to_string(), theme.muted()),
-        ])
-    })
-    .collect()
+    KEYMAP
+        .iter()
+        .map(|(k, h)| {
+            Line::from(vec![
+                // Wide enough for the longest label the table holds — the
+                // column was sized for the old list and `S F A C M` ran
+                // straight into its description with no gap at all.
+                Span::styled(format!(" {k:<10}"), theme.focus()),
+                Span::styled((*h).to_string(), theme.muted()),
+            ])
+        })
+        .collect()
 }
 
 /// Mark the row the edit cursor is on, in a list of `section` rows.
@@ -2806,9 +2854,23 @@ mod tests {
         assert!(alerts.contains("Visual Actions"), "the highlight section");
         assert!(alerts.contains("danger"), "a highlight rule");
 
+        // The KEYMAP tab draws the keys — from `KEYMAP`, so this asserts the
+        // TABLE reached the screen rather than naming particular keys.
+        //
+        // It used to require `$EDITOR` and `detach` here. Both were entries for
+        // the deleted query box that no handler had answered in a long time, so
+        // this test's effect was to hold the drift in place: correcting the list
+        // broke it. An assertion that pins a specific key to a help page is an
+        // assertion that has to be edited every time the keys change, and the
+        // one thing it cannot check is the thing that matters — whether the key
+        // works. `every_published_key_is_one_its_handler_consumes` does that.
         let help = draw(Tab::Keymap, &cfg);
-        assert!(help.contains("$EDITOR"), "how to edit the SQL: {help}");
-        assert!(help.contains("detach"), "{help}");
+        for (label, _) in KEYMAP.iter().take(3) {
+            assert!(
+                help.contains(label),
+                "the KEYMAP tab draws `{label}`: {help}"
+            );
+        }
     }
 
     /// An unconfigured LIST is EMPTY. Placeholder prose ("no filters", "no
