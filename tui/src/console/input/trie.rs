@@ -77,15 +77,33 @@ impl Chord {
                 (rest, *last)
             }
         };
+        let mut shift = false;
         for m in mods {
             match m.to_ascii_lowercase().as_str() {
                 "ctrl" | "c" => ctrl = true,
                 "alt" | "a" | "meta" | "m" => alt = true,
-                "shift" | "s" => {} // shift rides in the char case
+                "shift" | "s" => shift = true,
                 _ => return None,
             }
         }
         let code = parse_code(key)?;
+        // Shift rides in the CHAR case — `shift-a` is `A`, and that is the only
+        // place a `Chord` can carry it. For a NAMED key it used to be dropped on
+        // the floor, so `keys = "shift-tab"` parsed clean, reported no problem,
+        // and bound plain `Tab` — silently REPLACING whatever `Tab` did, since
+        // `overlay` matches on `(mode, seq)`. The operator's Shift-Tab still did
+        // nothing and their Tab did something new.
+        //
+        // Terminals send Shift-Tab as its own code, which this console already
+        // matches elsewhere, so that one is spellable and is translated here.
+        // Every other `shift-<named>` arrives as the plain key plus a modifier a
+        // `Chord` has no room for, so it is REFUSED and reported as a bad key
+        // rather than quietly becoming a different binding.
+        let code = match (shift, code) {
+            (true, KeyCode::Tab) => KeyCode::BackTab,
+            (true, KeyCode::Char(_)) | (false, _) => code,
+            (true, _) => return None,
+        };
         Some(Chord { code, ctrl, alt })
     }
 
@@ -107,6 +125,7 @@ fn parse_code(key: &str) -> Option<KeyCode> {
     Some(match key.to_ascii_lowercase().as_str() {
         "esc" | "escape" => KeyCode::Esc,
         "tab" => KeyCode::Tab,
+        "backtab" | "shifttab" => KeyCode::BackTab,
         "enter" | "cr" | "return" => KeyCode::Enter,
         "space" => KeyCode::Char(' '),
         "up" => KeyCode::Up,
@@ -127,6 +146,7 @@ fn code_name(code: KeyCode) -> String {
     match code {
         KeyCode::Esc => "Esc".into(),
         KeyCode::Tab => "Tab".into(),
+        KeyCode::BackTab => "S-Tab".into(),
         KeyCode::Enter => "Enter".into(),
         KeyCode::Up => "↑".into(),
         KeyCode::Down => "↓".into(),
@@ -499,10 +519,7 @@ impl Keymap {
             return out;
         }
 
-        let is_prefix = self
-            .for_mode(mode)
-            .any(|b| b.seq.len() > seq.len() && b.seq[..seq.len()] == seq[..]);
-        if is_prefix {
+        if self.is_prefix(mode, seq) {
             return Resolve::Pending;
         }
 
@@ -529,14 +546,28 @@ impl Keymap {
         if let Some(b) = self.for_mode(mode).find(|b| b.seq == seq) {
             return Some(b.action.clone());
         }
-        if self
-            .all()
-            .iter()
-            .any(|b| b.seq.len() > seq.len() && b.seq.starts_with(&seq))
-        {
+        if self.is_prefix(mode, &seq) {
             return Some("(prefix — waiting)".into());
         }
         None
+    }
+
+    /// Does `seq` begin a longer binding **in this mode**?
+    ///
+    /// The one answer, because there were two and they disagreed. `resolve`
+    /// asked `for_mode`; `resolve_preview` asked `all()`, over every binding in
+    /// every mode. So `:keys` — the diagnostic whose entire job is to say
+    /// whether a key is bound HERE — reported `(prefix — waiting)` for a key
+    /// whose only continuation lives in another mode, while the real resolver
+    /// found nothing, reset the pending sequence and passed the key to the
+    /// widget. The report and the behaviour said opposite things.
+    ///
+    /// The mode rule is the most re-implemented rule in this file (see
+    /// `bindings_resolve_modes_through_one_helper`). Ask this rather than
+    /// writing the comparison again.
+    fn is_prefix(&self, mode: &str, seq: &[Chord]) -> bool {
+        self.for_mode(mode)
+            .any(|b| b.seq.len() > seq.len() && b.seq[..seq.len()] == seq[..])
     }
 
     pub fn which_key_entries(&self, mode: &str, pending: &Pending) -> Vec<WhichKey> {
@@ -650,8 +681,14 @@ impl Keymap {
         out
     }
 
-    /// Every binding, defaults and overlay. Used by the which-key listing and
-    /// by `:keys`, which previews what a chord would do without firing it.
+    /// Every binding, defaults and overlay — **tests only**.
+    ///
+    /// It used to be reachable from production, and `:keys` used it for its
+    /// prefix test: a mode-BLIND accessor sitting beside the mode-scoped one,
+    /// which is the affordance that made this file's most-repeated bug
+    /// expressible. Production asks `for_mode` or `is_prefix`; a test that
+    /// wants to survey every mode at once asks this.
+    #[cfg(test)]
     fn all(&self) -> &[Binding] {
         &self.bindings
     }
@@ -977,6 +1014,82 @@ fn fold_families(entries: Vec<WhichKey>) -> Vec<WhichKey> {
 
 #[cfg(test)]
 mod tests {
+    /// **A `shift-` binding on a named key is honoured or refused, never
+    /// silently turned into a different key.**
+    ///
+    /// `shift` was dropped for every key, on the grounds that it rides in the
+    /// char case — true for `a`/`A`, false for `Tab`. So `keys = "shift-tab"`
+    /// parsed clean, reported no problem, and bound plain `Tab`: the operator's
+    /// Shift-Tab still did nothing, and their `Tab` quietly started doing the
+    /// new action, because `overlay` replaces by `(mode, seq)`. A typo like
+    /// `ctl-w` is reported; this was green all the way through, which is worse.
+    #[test]
+    fn a_shift_binding_on_a_named_key_is_never_silently_another_key() {
+        use super::*;
+
+        // Terminals send Shift-Tab as its own code, so this one is spellable.
+        let shift_tab = Chord::parse("shift-tab").expect("shift-tab is a key");
+        assert_eq!(
+            shift_tab.code,
+            KeyCode::BackTab,
+            "shift-tab bound plain Tab, stealing whatever Tab did"
+        );
+        assert_ne!(shift_tab.code, Chord::parse("tab").expect("tab").code);
+
+        // Shift on a char is still the char's case, as before.
+        assert_eq!(
+            Chord::parse("shift-a").expect("shift-a").code,
+            KeyCode::Char('a')
+        );
+
+        // And a shift that cannot be represented is REFUSED, so `load_entries`
+        // reports it instead of binding the unshifted key.
+        assert!(
+            Chord::parse("shift-left").is_none(),
+            "an unrepresentable shift must be reported, not silently dropped"
+        );
+    }
+
+    /// **`:keys` says what the resolver will actually do.**
+    ///
+    /// The preview's exact-match half asked `for_mode`; its PREFIX half asked
+    /// `all()`, over every binding in every mode. So a multi-chord sequence
+    /// bound in one mode made its first key report `(prefix — waiting)` in
+    /// every other mode, while `resolve` found nothing there, reset the pending
+    /// sequence and passed the key through to the widget. The diagnostic whose
+    /// only job is to answer "is this key bound here" answered the opposite.
+    ///
+    /// Asserted against `resolve` itself rather than against an expected
+    /// string: the property is that the two AGREE, and a test naming the answer
+    /// would have to be edited into agreement with whichever one changed.
+    #[test]
+    fn the_key_preview_agrees_with_the_resolver_about_what_is_pending() {
+        use super::*;
+
+        let mut km = Keymap::default();
+        // A two-chord sequence that exists in `resize` and nowhere else.
+        km.overlay(vec![
+            parse_binding("resize", "z x", "close", "close it").expect("valid")
+        ]);
+
+        let z = Chord {
+            code: KeyCode::Char('z'),
+            ctrl: false,
+            alt: false,
+        };
+        for mode in ["normal", "pane", "resize"] {
+            let preview_pending = km
+                .resolve_preview(mode, &Pending::default(), z)
+                .is_some_and(|s| s.contains("prefix"));
+            let mut pending = Pending::default();
+            let really_pending = matches!(km.resolve(mode, &mut pending, z), Resolve::Pending);
+            assert_eq!(
+                preview_pending, really_pending,
+                "{mode}: `:keys` and the resolver disagree about whether z is waiting"
+            );
+        }
+    }
+
     /// **Every reader of the mode rule goes through one helper.**
     ///
     /// A source guard, because Rust cannot express this: `Binding::mode` is a
