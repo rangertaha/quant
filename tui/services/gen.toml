@@ -1,0 +1,76 @@
+# A synthetic market-data feed — 1000 instruments, every asset class, every
+# currency. The reference SERVICE for the task manager, and the thing that lets
+# the console be developed against a busy tape with no engine and no exchange.
+#
+# The name is the FILE STEM: this is `gen`. See docs/planning/task-manager.md.
+
+kind  = "service"                 # runs until stopped; a "task" would exit
+cmd   = ["python3", "gen.py"]
+cwd   = "."                       # relative to this file's directory
+group = "generators"              # parallelism lane
+
+# Nothing. It is a source, not a sink — it answers to its ACTIONS below rather
+# than to console events, so a busy console does not change what the tape does.
+on = []
+
+pipe_to = []
+after   = []
+
+# Standard library only, so there is nothing to install and nothing to go stale.
+env = { PYTHONUNBUFFERED = "1" }
+env_from = []
+
+# --- what an operator can do to it while it runs ---------------------------
+#
+# Each of these becomes a row action on the grids it names and a `:` command,
+# and choosing one writes its `command` plus arguments to gen.py's STDIN. The
+# mechanism is `actions.toml`'s, unchanged.
+
+[[action]]
+id      = "pause"
+label   = "Pause the feed"
+grids   = ["data", "sources"]
+command = "pause"
+
+[[action]]
+id      = "resume"
+label   = "Resume the feed"
+grids   = ["data", "sources"]
+command = "resume"
+
+# `:gen rate 200` — the knob worth having, because the interesting bugs are at
+# the ends. A slow tape is for reading; a fast one is for finding out what the
+# console does when it cannot keep up.
+[[action]]
+id      = "rate"
+label   = "Ticks per second"
+grids   = ["data"]
+command = "rate"
+
+# A market-wide move on demand, so alerts and highlight rules can be tested
+# without waiting for the random walk to wander into one. `:gen shock -8`.
+[[action]]
+id      = "shock"
+label   = "Shock every price by N%"
+grids   = ["data"]
+command = "shock"
+
+# Narrow the tape to one asset class — `:gen only fx`, `:gen only all`.
+[[action]]
+id      = "only"
+label   = "Emit one asset class"
+grids   = ["data"]
+command = "only"
+
+# A new universe from a new seed, without restarting the service.
+[[action]]
+id      = "reseed"
+label   = "New random universe"
+grids   = ["data"]
+command = "reseed"
+
+[[action]]
+id      = "status"
+label   = "What is it doing"
+grids   = ["data", "sources"]
+command = "status"
