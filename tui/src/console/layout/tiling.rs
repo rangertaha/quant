@@ -99,10 +99,15 @@ fn default_layout() -> Tile {
     Tile::split(
         Tabbed,
         vec![
+            // The first workspace LEADS WITH A TABLE, because `table` is the
+            // kind that draws a feed and a default layout containing none is a
+            // console that shows nothing on a machine where something is
+            // running. It used to be a third `health` pane, from when no pane
+            // could draw rows at all.
             Tile::split(
                 Cols,
                 vec![
-                    Tile::leaf("health"),
+                    Tile::leaf("table"),
                     Tile::split(Rows, vec![Tile::leaf("health"), Tile::leaf("perf")]),
                 ],
             ),
@@ -463,6 +468,18 @@ pub struct App {
     /// next pane rather than silently dropping out.
     pub fullscreen: bool,
     layout_path: PathBuf,
+    /// Every node's points, as the manager lands them.
+    ///
+    /// Shared with the reader threads, which is the whole design: they publish
+    /// and the render loop reads, and neither waits on the other. The console
+    /// takes this lock ONCE per frame — see `App::render` — so a feed is
+    /// delayed by at most one frame's drawing and never loses a point.
+    ///
+    /// An `Arc<Mutex<_>>` on `App` rather than a channel because the bus keeps
+    /// STATE, not a stream: a pane that opens after a thousand ticks wants the
+    /// current value of every series, which a queue it never subscribed to
+    /// cannot give it.
+    pub bus: std::sync::Arc<std::sync::Mutex<super::super::super::node::Bus>>,
     tab_hits: Vec<(u16, u16, u16, u64)>,
     leaf_hits: Vec<super::render::LeafHit>,
     /// Where each config editor's controls landed this frame, by pane id.
@@ -892,6 +909,7 @@ impl App {
                     N.fetch_add(1, Ordering::Relaxed)
                 ))
             },
+            bus: std::sync::Arc::new(std::sync::Mutex::new(super::super::super::node::Bus::new())),
             tab_hits: Vec::new(),
             leaf_hits: Vec::new(),
             config_hits: Vec::new(),
@@ -4770,11 +4788,18 @@ impl App {
             .container_at(self.selected)
             .map(Tile::id)
             .filter(|id| Some(*id) == self.selected);
+        // ONE lock for the whole walk. Cloned first so the guard does not borrow
+        // `self` — every other field the walk needs is borrowed mutably below.
+        let bus = std::sync::Arc::clone(&self.bus);
+        let feed = bus.lock().ok();
         let mut cx = super::render::Ctx::new(self.theme, &mut self.leaf_hits)
             .renaming(self.focus.rename())
             .scrolled(&self.pane_scroll)
             .selecting(selected)
             .tabbing(&mut self.tab_hits);
+        if let Some(f) = feed.as_deref() {
+            cx = cx.feeding(f);
+        }
         // The tiling layer first, then the floating one ON TOP of it. Drawing
         // order IS z-order, and `leaf_hits` is appended in the same order, so a
         // click resolved from the END finds the topmost float before the pane
@@ -5554,7 +5579,7 @@ impl App {
 /// first run), drives the event loop with the async fetch layer, and saves the
 /// layout on exit. Each profile has its own file + single-instance lock, so
 /// several consoles can run side by side.
-pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
+pub async fn run(url: Option<&str>, profile: Option<&str>, dev: bool) -> Result<()> {
     // Before anything takes the screen: `ratatui::init()` panics without a tty,
     // and it would do so after the lock and layout below were already claimed.
     crate::term::require_terminal("the console")?;
@@ -5776,12 +5801,36 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         prev_hook(info);
     }));
 
+    // THE SERVICE MANAGER. Started before the screen is taken, so a node that
+    // will not start reports on the status bar of the first frame rather than
+    // after the operator has wondered why a pane is empty.
+    //
+    // It publishes onto `app.bus`, which the render walk reads once a frame.
+    // Nothing here waits on a node: `start_enabled` spawns a thread each and
+    // returns.
+    let mut manager = super::super::super::node::Manager::new(std::sync::Arc::clone(&app.bus));
+    for line in manager.start_enabled() {
+        app.startup_health.push((
+            "node".into(),
+            super::super::paint::row::Health::Degraded(line),
+        ));
+    }
+    if dev {
+        for (name, entry) in dev_services() {
+            manager.start(&name, &entry);
+        }
+    }
+
     let mut terminal = ratatui::init();
     // Capture mouse events (tab clicks); disabled again on restore.
     let _ = crossterm::execute!(std::io::stdout(), event::EnableMouseCapture);
     let result = event_loop(&mut terminal, &mut app);
     let _ = crossterm::execute!(std::io::stdout(), event::DisableMouseCapture);
     ratatui::restore();
+    // KILL, having said so — `task-manager.md`'s open question 3. Before the
+    // layout is written, so a slow node cannot delay the one thing an operator
+    // would mind losing.
+    manager.shutdown();
 
     // Persist the layout on exit unless read-only; release the lock if held.
     if !app.read_only {
@@ -5799,6 +5848,67 @@ pub async fn run(url: Option<&str>, profile: Option<&str>) -> Result<()> {
         persist::release(&lock);
     }
     result
+}
+
+/// The bundled synthetic feeds, for `--dev`.
+///
+/// Built here rather than written into the registry: `--dev` is a property of
+/// this RUN, and a flag that permanently registered a fake price generator
+/// would be one an operator ran once and then wondered about for a week.
+///
+/// The scripts are found relative to the running binary and to the current
+/// directory, because both are how they are actually reached — `cargo run` from
+/// the crate root, and an installed binary beside a checkout. A path that does
+/// not exist yields nothing rather than a node that fails to spawn, so the flag
+/// is a no-op where the scripts are absent instead of an error about a file the
+/// operator never asked for.
+fn dev_services() -> Vec<(String, super::super::super::node::registry::Entry)> {
+    use super::super::super::node::registry;
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        // `target/debug/quantui` → the workspace root, and the crate beside it.
+        for up in [3, 4] {
+            if let Some(p) = exe.ancestors().nth(up) {
+                roots.push(p.to_path_buf());
+                roots.push(p.join("tui"));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.clone());
+        roots.push(cwd.join("tui"));
+    }
+
+    // `gen` ALONE. Starting every bundled script would put two feeds on the
+    // bus, and an unbound pane rightly refuses to guess between them — so a
+    // flag whose whole purpose is "show me data" would show an instruction
+    // instead. `news` is registered the ordinary way when it is wanted:
+    //
+    //     quantui service add services/news.py
+    let mut out = Vec::new();
+    for stem in ["gen"] {
+        let Some(script) = roots
+            .iter()
+            .map(|r| r.join("services").join(format!("{stem}.py")))
+            .find(|p| p.is_file())
+        else {
+            continue;
+        };
+        let script = script.to_string_lossy().to_string();
+        out.push((
+            stem.to_string(),
+            registry::Entry {
+                kind: registry::Kind::Service,
+                // Through `command_for`, the SAME function `service add`
+                // records with, so a dev run and a registered one spawn
+                // identically — including which interpreter is chosen.
+                command: registry::command_for(&script, &[]),
+                enabled: true,
+                params: toml::Table::new(),
+            },
+        ));
+    }
+    out
 }
 
 /// The input and render loop.
@@ -5826,6 +5936,8 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
     let oops = super::super::oops;
     // The previous frame's screen, for the wasted-redraw count.
     let mut last_screen: Option<ratatui::buffer::Buffer> = None;
+    // What the bus had said last time we drew. See the comparison below.
+    let mut last_seq = 0u64;
     loop {
         if app.dirty {
             let started = Instant::now();
@@ -5871,6 +5983,23 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
                 Event::Resize(..) => app.dirty = true,
                 _ => {}
             }
+        }
+        // THE FEED MOVED — redraw.
+        //
+        // `Bus::seq` is one number summarising whether anything anywhere
+        // changed, and reading it touches no point. That is what makes redraw
+        // amplification unrepresentable rather than a rule to be careful about:
+        // a 5,000/s feed cannot cause 5,000 redraws, because the only thing
+        // that causes one is this comparison coming out different once per
+        // pass round the loop.
+        //
+        // Compared rather than "redraw if any node is running": an idle feed
+        // must cost the console nothing, and a console that repainted at its
+        // poll rate whatever the data did would burn a core on a quiet market.
+        let seq = app.bus.lock().map(|b| b.seq()).unwrap_or(last_seq);
+        if seq != last_seq {
+            last_seq = seq;
+            app.dirty = true;
         }
         // The periodic health check. This was the ONLY caller: without it the
         // board only ever updated when `:events` happened to open a pane, so a
@@ -9473,6 +9602,128 @@ mod tests {
             app.input_owner(),
             Owner::Form,
             "and it takes keys, which is the half a default-drawn pane never had"
+        );
+    }
+
+    /// **A `table` pane draws what the service manager put on the bus.**
+    ///
+    /// The end-to-end shape of the data path, at the seam that matters: points
+    /// land on `App::bus` from a reader thread, and the next frame draws them.
+    /// Every other test in this file proves the window manager works without a
+    /// data layer; this one proves the data layer arrives.
+    ///
+    /// Published DIRECTLY rather than through a subprocess, so the assertion is
+    /// about the console and not about python being installed. That the real
+    /// scripts agree with this shape is `node::manager`'s to prove.
+    #[test]
+    fn a_table_pane_draws_the_points_on_the_bus() {
+        use crate::node::schema::Schema;
+
+        let mut app = App::new(Tile::split(
+            SplitLayout::Tabbed,
+            vec![Tile::split(SplitLayout::Cols, vec![Tile::leaf("table")]).named("w")],
+        ));
+        app.slide_ms = 0;
+
+        // Before anything is published: the pane is UNBOUND and keeps the
+        // placeholder. An empty bus must not make every pane report a fault.
+        let f = frame(&mut app, 120, 20);
+        assert!(
+            f.contains("no data layer"),
+            "an empty bus should leave the placeholder alone:\n{f}"
+        );
+
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "market",
+            "tags": [{"id": "symbol"}],
+            "fields": [
+                {"id": "px", "type": "decimal"},
+                {"id": "venue", "type": "text"},
+            ],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            for (sym, px) in [("AAPL", "184.90"), ("MSFT", "412.05")] {
+                let p = schema
+                    .decode_point(&serde_json::json!({
+                        "tags": {"symbol": sym},
+                        "fields": {"px": px, "venue": "XNAS"},
+                        "time": 1,
+                    }))
+                    .expect("a decodable point");
+                bus.publish("gen", p).expect("landed");
+            }
+        }
+
+        let f = frame(&mut app, 120, 20);
+        assert!(
+            f.contains("AAPL") && f.contains("MSFT"),
+            "the rows never reached the pane:\n{f}"
+        );
+        // CANONICAL form: `Decimal::parse` trims trailing zeros, so `184.90`
+        // is stored and drawn as `184.9`. That is the type behaving as
+        // designed — the canonical form is what makes two decimals comparable
+        // digitwise — and it is asserted here so the behaviour is recorded
+        // rather than rediscovered.
+        //
+        // It does mean a price column is not padded to its currency's minor
+        // units on screen. Fixing that needs a per-ROW scale (a JPY quote has
+        // none, a KWD has three), and `FieldSpec::scale` is per FIELD, so it
+        // cannot say it. Left as a display question, not patched here.
+        assert!(f.contains("184.9"), "the price never arrived:\n{f}");
+        assert!(
+            f.contains("412.05"),
+            "a decimal lost digits on the way to the screen:\n{f}"
+        );
+        assert!(
+            f.contains("SYMBOL") && f.contains("PX"),
+            "the columns come from the manifest:\n{f}"
+        );
+        assert!(
+            f.contains("gen.market"),
+            "a pane showing the only feed must say WHICH feed:\n{f}"
+        );
+        assert!(
+            !f.contains("no data layer"),
+            "the placeholder outlived the data:\n{f}"
+        );
+    }
+
+    /// **A pane that is not a `table` keeps its own content.**
+    ///
+    /// `health` computes its rows from what the console knows. A pane of it
+    /// that drew market data because a feed happened to be the only one running
+    /// would be showing the operator something they did not ask for, under a
+    /// label saying otherwise.
+    #[test]
+    fn a_feed_does_not_leak_into_panes_that_are_not_tables() {
+        use crate::node::schema::Schema;
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "measurement": "market",
+            "tags": [{"id": "symbol"}],
+            "fields": [{"id": "px", "type": "decimal"}],
+        }))
+        .expect("a well-formed schema");
+        {
+            let mut bus = app.bus.lock().expect("the bus");
+            bus.declare("gen", schema.clone()).expect("declared");
+            let p = schema
+                .decode_point(&serde_json::json!({
+                    "tags": {"symbol": "AAPL"},
+                    "fields": {"px": "1"},
+                    "time": 1,
+                }))
+                .expect("a decodable point");
+            bus.publish("gen", p).expect("landed");
+        }
+        let f = frame(&mut app, 120, 20);
+        assert!(
+            !f.contains("AAPL"),
+            "market data leaked into a health pane:\n{f}"
         );
     }
 

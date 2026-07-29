@@ -1,6 +1,17 @@
 # A task and service manager for the console
 
-**Status: design, and still live.** Nothing here is built.
+**Status: steps 1–3 BUILT (`src/node/manager.rs`); the rest is design, and still
+live.** Spawning, the state machine, backoff, cancellation, JSONL framing and
+fan-in onto the bus all exist and are tested — `cargo run -- --dev` runs
+`services/gen.py` and draws its points in a pane. Everything below about the DAG
+(`After`/`Pipe`), groups and parallelism, stash/enqueue, custom command and
+action registration, and the `tasks`/`task-log` views is unbuilt.
+
+Two deliberate departures from this document, both recorded where they happen:
+the manager reads the built `node::registry` (one file per node under
+`<config>/console/nodes/`) rather than the richer `services/<name>.toml` shape
+described below, which stays the target for the DAG steps; and open question 3
+is answered — the console KILLS its nodes on exit, having said so.
 `docs/planning/console-plugins.md` assumes this document's process supervision,
 its DAG and its JSONL framing rather than restating them, and adds the fourth
 participant it does not cover — the data model on the wire, the registry, and

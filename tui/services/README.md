@@ -109,42 +109,47 @@ Two details worth knowing, both of which exist to catch a real bug:
 - **Standard library only.** A service that needs `pip install` before it starts
   is one that will be found broken on the machine where it matters.
 
-## Where this diverges from the plan
+## The wire these scripts speak
 
-`console-plugins.md` calls these two scripts the reference implementations of the
-producing side. On the four rules it states for node authors they are — stdout is
-data, stderr is diagnostics, stdlib only, seeded and printing the seed — but on
-the **envelope** they are not, and the gap is recorded here rather than papered
-over, because a reader who copies `gen.py` as a template will otherwise write a
-node that the bus cannot read.
+Both scripts speak the envelope `console-plugins.md` §3–§4 specifies, and the
+service manager reads them with no adapter. **This section used to record four
+divergences and a warning not to copy `gen.py` as a template; they are closed.**
 
-Four differences, none of them decided here:
+    {"event":"schema","data":{measurement, tags[], fields[], retain}}   ← first
+    {"event":"tick","data":{tags{}, fields{}, time}}                    ← then
 
-- **No `schema` line.** `console-plugins.md` §3 makes the first line a node
-  writes its schema — measurement, tags, fields, params, actions, retain — and it
-  is what the registry and the generated config form are built from. Neither
-  script emits one, and neither has a `.toml` field standing in for it.
-- **Flat records, not points.** §4's payload is
-  `{measurement, tags{}, fields{}, time}` inside an
-  `{event, source, data}` envelope. Both scripts emit a flat JSON object with the
-  tags and the fields at the same level and no envelope at all. Which of `symbol`
-  / `venue` / `class` is a **tag** (low cardinality, part of the row's identity)
-  and which is a **field** is exactly what the point model exists to state, and a
-  flat record cannot state it.
-- **`ts` is float epoch seconds.** §11's smaller open question recommends epoch
-  **nanoseconds**, with RFC 3339 accepted on input. `gen.py` writes a float;
-  `news.py` writes RFC 3339 with the offset spelled out, which is the accepted
-  form. The two scripts do not even agree with each other.
-- **stdin is plain text, not JSON.** The tables above document one-word commands
-  — `rate 200`, `only fx`, `breaking`. §3 says every inbound line is a JSON
-  object carrying an **`id`**, and that id is what lets the console attach an
-  error to the pane and the field that caused it instead of leaving it as a
-  floating log line. `task-manager.md`'s custom actions arrive as JSONL for the
-  same reason.
+What closing them changed, and why each mattered:
 
-Two ways to close it, and it is a real choice: change the scripts to speak the
-envelope, or have the manager adapt a declared "flat" encoding into points. The
-second is defensible — §9 already contemplates line protocol as an alternative
-encoding for hot topics — but it costs a second decoder and a way to declare
-which one a node uses. **Do not resolve this by editing this file.** Whichever
-way it goes, `console-plugins.md` is where it gets written down.
+- **A `schema` line comes first.** It is the console's whole knowledge of the
+  feed: the columns a grid draws, the types a filter compares with, and the
+  identity a row keeps between ticks. Without it every point is refused as
+  undeclared — a pane that is empty for a reason nothing on screen states.
+- **Points, not flat records.** Which of `symbol` / `venue` / `class` is a TAG
+  (identity) and which is a FIELD (measurement) is exactly what a flat record
+  cannot say, and it is what the console needs in order to know what a row is.
+- **Decimals are STRINGS, at the currency's own minor units.** A JSON number has
+  already been through a float and cannot be made exact again. This is where the
+  minor-unit work above finally pays: `_dec` formats a JPY quote with no decimals
+  and a KWD with three, and the console compares them digitwise.
+- **`time` is epoch nanoseconds in both scripts.** They used to disagree with
+  each other — `gen.py` sent a float, `news.py` RFC 3339 — which is two clocks
+  for one console. An instant with no timezone in it cannot have the
+  naive-timestamp bug the RFC 3339 spelling was chosen to avoid, and the console
+  renders it in the operator's own zone.
+
+Verify either against the contract rather than by eye:
+
+```sh
+python3 services/gen.py  --once --count 200 | quantui validate -n 400
+python3 services/news.py --count 5         | quantui validate
+```
+
+`quantui validate` and the manager classify a line through the same function, so
+a script that validates clean behaves the same way when the console runs it.
+
+**Still open: stdin.** The control channels documented above are plain text
+(`rate 200`, `only fx`, `breaking`), and §3 says every inbound line is a JSON
+object carrying an `id` so an error can be attached to the pane and the field
+that caused it. Nothing writes to these scripts' stdin yet — custom actions are
+`task-manager.md` build step 8 — so the gap costs nothing today. It is the next
+thing to close, and it closes in `console-plugins.md`, not here.

@@ -14,16 +14,21 @@
 //!
 //! # What is here, and what is not
 //!
-//! This module is build-order step 1: **the types and the line format, with no
-//! bus and no UI.** It is deliberately inert — nothing here spawns a process,
-//! holds state between lines, or draws anything. That makes every rule in it
-//! testable without a subprocess or a terminal, which is the seam the old data
-//! layer never had.
+//! This module is the types, the line format, the bus, and — since the service
+//! manager landed — the process supervision that fills it. What is still absent
+//! is the UI: nothing here draws.
+//!
+//! Everything except [`manager`] is inert and stays that way: it holds no state
+//! between lines and spawns nothing, so every rule in it is testable without a
+//! subprocess or a terminal. That is the seam the old data layer never had, and
+//! it is why the manager could be built against rules that were already proven.
 //!
 //! - [`bus`] — shared state on a clock: last-per-series plus a bounded log
 //!   with cursors. No subscriber queues.
 //! - [`config`] — a node's stored answers to its own declared params, with the
 //!   manifest as their schema.
+//! - [`manager`] — the service manager: runs registered nodes and streams what
+//!   they say onto the [`bus`]. `task-manager.md` build steps 1–3.
 //! - [`point`] — the point model, the derived row key, exact decimals.
 //! - [`registry`] — what nodes exist, how to start them, and whether they are
 //!   wanted. One file per node.
@@ -36,6 +41,7 @@
 
 pub mod bus;
 pub mod config;
+pub mod manager;
 pub mod point;
 pub mod registry;
 pub mod schema;
@@ -44,6 +50,7 @@ pub mod wire;
 
 pub use bus::{Bus, Cursor, Topic};
 pub use config::NodeConfig;
+pub use manager::{Manager, State, Status};
 pub use point::{Decimal, FieldValue, Point};
 pub use registry::{Entry, Kind};
 pub use schema::{ActionSpec, FieldSpec, FieldType, ParamSpec, ParamType, Schema, View};

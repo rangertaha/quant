@@ -26,6 +26,41 @@ use serde_json::Value;
 /// meaning, because the console dispatches on them.
 pub const RESERVED_EVENTS: &[&str] = &["schema", "error", "log"];
 
+/// What an event name MEANS to the console.
+///
+/// The three reserved names, and "everything else is a point".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Schema,
+    Error,
+    Log,
+    Point,
+}
+
+/// Which of the four an event name is.
+///
+/// **One rule, two readers.** `quantui validate` checks a node against the
+/// contract and [`super::manager`] runs it for real; if they disagreed about
+/// what a line means, a node could validate clean and then behave differently
+/// under the manager — which would make the validator worse than useless,
+/// because it would be confidently wrong.
+///
+/// Kept beside [`RESERVED_EVENTS`] because they are the same fact stated twice:
+/// the list says which names are reserved, this says what each one does, and a
+/// name added to one without the other is the drift this exists to prevent.
+/// `the_reserved_names_and_their_meanings_agree` asserts they cannot.
+pub fn classify(event: &str) -> Class {
+    match event {
+        "schema" => Class::Schema,
+        "error" => Class::Error,
+        "log" => Class::Log,
+        // Anything a node names itself is a point. There is no registry of
+        // permitted event names on purpose: a node's own vocabulary is its
+        // business, and the schema it declared is what types the payload.
+        _ => Class::Point,
+    }
+}
+
 /// Measurement prefixes nothing on the bus may emit into.
 ///
 /// The money path. `plugin-framework` invariant 2 has been a promise up to now;
@@ -341,5 +376,33 @@ mod tests {
     #[test]
     fn the_reserved_event_names_are_the_documented_three() {
         assert_eq!(RESERVED_EVENTS, &["schema", "error", "log"]);
+    }
+
+    /// **The reserved list and the dispatch agree, in both directions.**
+    ///
+    /// Two statements of one fact: `RESERVED_EVENTS` says which names are
+    /// reserved and `classify` says what each does. A name added to one and not
+    /// the other is exactly the drift that would let a node validate clean and
+    /// then behave differently when the manager ran it.
+    #[test]
+    fn the_reserved_names_and_their_meanings_agree() {
+        for name in RESERVED_EVENTS {
+            assert_ne!(
+                classify(name),
+                Class::Point,
+                "`{name}` is reserved but dispatches as an ordinary point"
+            );
+        }
+        // And nothing else is reserved. A node's own vocabulary is its own.
+        for name in ["tick", "story", "bar.close", "schema.v2", "logs", ""] {
+            assert_eq!(
+                classify(name),
+                Class::Point,
+                "`{name}` is not reserved and must be a point"
+            );
+        }
+        assert_eq!(classify("schema"), Class::Schema);
+        assert_eq!(classify("error"), Class::Error);
+        assert_eq!(classify("log"), Class::Log);
     }
 }

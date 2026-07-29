@@ -54,6 +54,20 @@ struct Cli {
     #[arg(long, short = 'p', value_name = "NAME")]
     profile: Option<String>,
 
+    /// Run the bundled synthetic feed `services/gen.py`, for development.
+    ///
+    /// A flag rather than a registered node, because a generator of invented
+    /// prices starting by itself is right on a laptop and wrong everywhere
+    /// else. Nothing fake ever appears in a normal run: without this, the
+    /// console starts only the nodes an operator registered and enabled.
+    ///
+    /// Registered nodes start either way — this ADDS the bundled one for the
+    /// life of the process without writing it to the registry. `services/news.py`
+    /// is registered the ordinary way when it is wanted, with
+    /// `quantui service add`.
+    #[arg(long)]
+    dev: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -191,7 +205,9 @@ async fn main() {
     // The console owns the alternate screen and restores it on every exit path,
     // so by the time an error surfaces here the terminal is usable again and a
     // plain stderr line is readable.
-    if let Err(e) = console::layout::tiling::run(cli.url.as_deref(), cli.profile.as_deref()).await {
+    if let Err(e) =
+        console::layout::tiling::run(cli.url.as_deref(), cli.profile.as_deref(), cli.dev).await
+    {
         eprintln!("error: {e}");
         std::process::exit(1);
     }

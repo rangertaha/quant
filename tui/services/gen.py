@@ -5,10 +5,35 @@ Written for the console's task/service manager (`docs/planning/task-manager.md`)
 The contract is a process, a pipe and a line format; this is the reference
 implementation of the producing side.
 
-    stdout  one JSON object per line (NDJSON), flushed every line
+    stdout  one JSON ENVELOPE per line (NDJSON), flushed every line: a `schema`
+            first, then a `tick` per instrument. See THE WIRE below.
     stdin   one command per line — the service manager writes the custom
             actions declared in `gen.toml` here
     stderr  human-readable notices; the manager shows these as task-log rows
+
+THE WIRE
+--------
+The first line declares the SHAPE, and every line after it is a point of that
+shape. That order is the contract, not a convention: the console types every
+value against the declared manifest, so a point arriving before the schema
+cannot be typed and is refused.
+
+    {"event":"schema","data":{measurement, tags[], fields[], retain}}
+    {"event":"tick","data":{tags{}, fields{}, time}}
+
+Two rules worth stating because they are the ones a node author gets wrong by
+default in every language with JSON numbers:
+
+- **A tag is a string, always.** Tags are the row's identity, and `1` and `"1"`
+  stringify alike — accepting both would merge two series into one row.
+- **A decimal is a STRING, never a JSON number.** A price that has been through
+  a float cannot be made exact again. `_dec` formats at the currency's own
+  minor units, which is why a JPY quote comes out `"152"` and a KWD `"0.311"`
+  rather than both arriving as the same lie with different rounding.
+
+This file emitted FLAT records with no schema line until the manager was built
+to read it; `services/README.md` documented the gap. It is closed here rather
+than by teaching the console a second decoder.
 
 Nothing is imported that is not in the standard library, on purpose: a service
 that needs `pip install` before it will start is a service that will be found
@@ -225,9 +250,46 @@ def _round(px: float, minor: int) -> float:
     return round(px, minor)
 
 
+def _dec(px: float, minor: int) -> str:
+    """A price as an EXACT decimal string, at the currency's own precision.
+
+    Decimals go on the wire as strings. A JSON number has already been through
+    a float by the time anything downstream sees it and cannot be made exact
+    again — which for a price is the difference between a blotter and a rumour.
+
+    Fixed-point, never an exponent: `1e-07` is a float's spelling of a number,
+    and the reader refuses it rather than make a rounding decision silently.
+    Python's `f"{x:.Nf}"` never produces one, which is why this is a format and
+    not a `repr`.
+    """
+    return f"{px:.{minor}f}"
+
+
 def build_universe(n: int, rng: random.Random) -> list[Instrument]:
     """Compose `n` instruments across every class, venue and currency."""
     out: list[Instrument] = []
+    seen: set[str] = set()
+
+    def add(inst: Instrument) -> None:
+        """Keep an instrument unless its symbol is already taken.
+
+        Every quota below indexes a fixed list with `i % len(list)`, so a quota
+        larger than its list wraps and proposes the same symbol again. Those
+        duplicates are not extra instruments: they carry identical tags, so the
+        console keys them to one row and the second silently overwrites the
+        first. A 1000-instrument feed drew 902 rows, which from the outside is
+        indistinguishable from a console dropping data.
+
+        Skipped rather than made unique with a suffix: `ADA-USD.2` is not a
+        symbol any venue would print, and the whole value of this generator is
+        that the SHAPES are real. The top-up loop at the end fills the shortfall
+        with properly-formed unique equities, so `--count` still means what it
+        says.
+        """
+        if inst.symbol in seen:
+            return
+        seen.add(inst.symbol)
+        out.append(inst)
     total_weight = sum(w for _, w in CLASSES)
     quota = {name: max(1, n * w // total_weight) for name, w in CLASSES}
 
@@ -238,7 +300,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
         root = EQUITY_ROOTS[i % len(EQUITY_ROOTS)]
         mic, _, ccy = VENUES[i % 29]
         suffix = "" if i < len(EQUITY_ROOTS) else str(i // len(EQUITY_ROOTS))
-        out.append(Instrument(
+        add(Instrument(
             symbol=f"{root}{suffix}.{mic}", name=f"{root} {suffix}".strip(),
             asset_class="equity", venue=mic, currency=ccy,
             minor=CURRENCIES.get(ccy, 2),
@@ -256,7 +318,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
         if term == base:
             term = codes[(i + 1) % len(codes)]
         minor = 0 if CURRENCIES[term] == 0 else 5
-        out.append(Instrument(
+        add(Instrument(
             symbol=f"{base}/{term}", name=f"{base}/{term}",
             asset_class="fx", venue="FX", currency=term, minor=minor,
             px=_round(rng.uniform(0.4, 160.0), minor),
@@ -267,7 +329,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
     for i in range(quota["crypto"]):
         base = CRYPTO[i % len(CRYPTO)]
         mic, _, ccy = VENUES[-5 + (i % 5)]
-        out.append(Instrument(
+        add(Instrument(
             symbol=f"{base}-{ccy}", name=f"{base}/{ccy}",
             asset_class="crypto", venue=mic, currency=ccy.replace("USDT", "USD"),
             minor=2 if base in ("BTC", "ETH") else 4,
@@ -277,7 +339,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
     for i in range(quota["perp"]):
         base = CRYPTO[i % len(CRYPTO)]
         mic, _, _ = VENUES[-5 + (i % 5)]
-        out.append(Instrument(
+        add(Instrument(
             symbol=f"{base}-PERP", name=f"{base} perpetual",
             asset_class="perp", venue=mic, currency="USD", minor=2,
             px=_round(rng.uniform(0.05, 90000), 2),
@@ -292,7 +354,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
         root, desc = FUTURE_ROOTS[i % len(FUTURE_ROOTS)]
         month = MONTH_CODES[(i // len(FUTURE_ROOTS)) % 12]
         mic = "XCME" if root in ("ES", "NQ", "YM", "RTY") else "XCBT"
-        out.append(Instrument(
+        add(Instrument(
             symbol=f"{root}{month}{year}", name=desc,
             asset_class="future", venue=mic, currency="USD", minor=2,
             px=_round(rng.uniform(20, 6000), 2), vol=rng.uniform(0.01, 0.05),
@@ -306,7 +368,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
         right = "C" if i % 2 == 0 else "P"
         strike = float(rng.choice([50, 100, 150, 200, 250, 300, 400, 500]))
         exp = f"20{20 + year}-{((i % 12) + 1):02d}-{15:02d}"
-        out.append(Instrument(
+        add(Instrument(
             symbol=f"{root} {exp} {strike:.0f}{right}",
             name=f"{root} {exp} {strike:.0f} {'call' if right == 'C' else 'put'}",
             asset_class="option", venue="OPRA", currency="USD", minor=2,
@@ -317,7 +379,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
     for i in range(quota["etf"]):
         root = ETF_ROOTS[i % len(ETF_ROOTS)]
         mic, _, ccy = VENUES[i % 25]
-        out.append(Instrument(
+        add(Instrument(
             symbol=f"{root}.{mic}", name=f"{root} ETF",
             asset_class="etf", venue=mic, currency=ccy,
             minor=CURRENCIES.get(ccy, 2),
@@ -330,7 +392,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
     for i in range(quota["bond"]):
         code, issuer, ccy = BOND_ISSUERS[i % len(BOND_ISSUERS)]
         tenor = [2, 5, 10, 30][i % 4]
-        out.append(Instrument(
+        add(Instrument(
             symbol=f"{code}{tenor}Y", name=f"{issuer} {tenor}Y",
             asset_class="bond", venue="OTC", currency=ccy,
             minor=3, px=_round(rng.uniform(88, 108), 3),
@@ -340,7 +402,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
 
     for i in range(quota["commodity"]):
         metal = ["XAU", "XAG", "XPT", "XPD"][i % 4]
-        out.append(Instrument(
+        add(Instrument(
             symbol=f"{metal}/USD", name=f"{metal} spot",
             asset_class="commodity", venue="OTC", currency="USD", minor=2,
             px=_round(rng.uniform(20, 3000), 2), vol=rng.uniform(0.008, 0.030),
@@ -348,7 +410,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
 
     for i in range(quota["index"]):
         code, name, ccy = INDICES[i % len(INDICES)]
-        out.append(Instrument(
+        add(Instrument(
             symbol=code, name=name, asset_class="index", venue="IDX",
             currency=ccy, minor=CURRENCIES.get(ccy, 2),
             px=_round(rng.uniform(1000, 40000), 2), vol=rng.uniform(0.005, 0.025),
@@ -359,7 +421,7 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
     while len(out) < n:
         root = EQUITY_ROOTS[i % len(EQUITY_ROOTS)]
         mic, _, ccy = VENUES[i % len(VENUES)]
-        out.append(Instrument(
+        add(Instrument(
             symbol=f"{root}.{mic}.{i}", name=f"{root} {i}",
             asset_class="equity", venue=mic, currency=ccy,
             minor=CURRENCIES.get(ccy, 2),
@@ -370,16 +432,99 @@ def build_universe(n: int, rng: random.Random) -> list[Instrument]:
     return out[:n]
 
 
+# --- the manifest ----------------------------------------------------------
+#
+# What this node emits, declared once so the console can type every value it
+# sends. This is the whole of the console's knowledge of this feed: the columns
+# a grid draws, the types a filter compares with, and the identity a row keeps
+# between ticks all come from here and from nowhere else.
+
+MEASUREMENT = "market"
+
+# The IDENTITY of a row. Everything else is a measurement of it.
+#
+# `symbol` alone would do — it is unique across the universe — but a console
+# filtering to one venue or one asset class should not have to parse a symbol to
+# do it, and a tag is what a filter is cheap on. The four together still yield
+# exactly one series per instrument, because the other three are functions of
+# the symbol: adding them costs no cardinality.
+#
+# `name` is deliberately NOT here. It is 1:1 with `symbol` and would add nothing
+# to the identity, and a long human string in a series key makes every log line
+# that carries one harder to read.
+TAGS = ("symbol", "class", "venue", "ccy")
+
+# Money is `decimal`, counts are `integer`, ratios are `float`.
+#
+# The split is not decoration. A `decimal` is carried as an exact string and
+# compared digitwise, so a price sorts and filters correctly; a `float` is fine
+# for a percentage nobody reconciles. Getting this wrong is the one mistake that
+# makes fake data teach a renderer a real lesson wrongly.
+SCHEMA = {
+    "version": 1,
+    "measurement": MEASUREMENT,
+    "tags": [{"id": t} for t in TAGS],
+    "fields": [
+        {"id": "name", "type": "text"},
+        # The book and the day, all exact.
+        {"id": "px", "type": "decimal"},
+        {"id": "bid", "type": "decimal"},
+        {"id": "ask", "type": "decimal"},
+        {"id": "open", "type": "decimal"},
+        {"id": "high", "type": "decimal"},
+        {"id": "low", "type": "decimal"},
+        {"id": "change", "type": "decimal"},
+        # Sizes are counts of lots — integers, and never a float.
+        {"id": "bid_size", "type": "integer"},
+        {"id": "ask_size", "type": "integer"},
+        {"id": "last_size", "type": "integer"},
+        {"id": "volume", "type": "integer"},
+        {"id": "trades", "type": "integer"},
+        {"id": "change_pct", "type": "float", "unit": "%"},
+        # An enum rather than text, so a filter on it is a picker.
+        {"id": "side", "type": "enum", "of": ["buy", "sell"]},
+        # The per-class extras. Declared always, sent only where they mean
+        # something: a null `strike` on an equity is noise in every row of every
+        # grid, and a field that is absent draws as empty rather than as zero.
+        {"id": "sector", "type": "text"},
+        {"id": "expiry", "type": "text"},
+        {"id": "strike", "type": "decimal"},
+        {"id": "right", "type": "enum", "of": ["C", "P"]},
+        {"id": "coupon", "type": "float", "unit": "%"},
+        {"id": "yield", "type": "float", "unit": "%"},
+        {"id": "funding", "type": "float"},
+    ],
+    # A TAPE, read as a blotter: one row per instrument, last value wins. A
+    # window would keep every tick of a 5,000/s feed to draw a grid that shows
+    # only the newest — memory spent for nothing.
+    "retain": {"mode": "last", "series_max": 2000},
+}
+
+
+def envelope(event: str, data: dict) -> str:
+    """One line of the wire, compactly encoded.
+
+    Separators without spaces because this is a hot path — at 5,000 ticks a
+    second the spaces are megabytes an hour of pipe for nothing.
+    """
+    return json.dumps({"event": event, "data": data}, separators=(",", ":"))
+
+
 # --- the walk --------------------------------------------------------------
 
 
 def step(inst: Instrument, rng: random.Random, dt: float) -> dict:
-    """Advance one instrument and return the tick it produced.
+    """Advance one instrument and return the POINT it produced.
 
     Geometric brownian motion, which is the standard toy and is right enough:
     prices stay positive, moves scale with the price, and volatility means what
     it says. A uniform random walk goes negative, and a console fed a negative
     price will draw it rather than argue.
+
+    Returns the `data` half of a `tick` envelope — `{tags, fields, time}` — not
+    a flat record. Which of `symbol` / `venue` / `class` is identity and which
+    is measurement is exactly what a flat record cannot state, and the console
+    needs it stated to know what a ROW is.
     """
     # Per-tick sigma from the daily figure. 6.5h of trading, in seconds.
     sigma = inst.vol * math.sqrt(dt / (6.5 * 3600))
@@ -400,51 +545,64 @@ def step(inst: Instrument, rng: random.Random, dt: float) -> dict:
     bid = _round(inst.px - half, inst.minor)
     ask = _round(inst.px + half, inst.minor)
 
-    row: dict = {
-        "ts": time.time(),
-        "symbol": inst.symbol,
+    m = inst.minor
+    fields: dict = {
         "name": inst.name,
-        "class": inst.asset_class,
-        "venue": inst.venue,
-        "ccy": inst.currency,
-        "px": inst.px,
-        "bid": bid,
-        "ask": ask,
+        "px": _dec(inst.px, m),
+        "bid": _dec(bid, m),
+        "ask": _dec(ask, m),
         "bid_size": inst.lot * rng.randint(1, 200),
         "ask_size": inst.lot * rng.randint(1, 200),
         "last_size": size,
-        "open": inst.day_open,
-        "high": inst.high,
-        "low": inst.low,
+        "open": _dec(inst.day_open, m),
+        "high": _dec(inst.high, m),
+        "low": _dec(inst.low, m),
         "volume": inst.volume,
         "trades": inst.trades,
         # Both, deliberately: a console should be able to sort by the number
         # and show the sign, and computing one from the other at the far end is
         # how a percentage comes to disagree with the absolute it was made from.
-        "change": _round(inst.px - inst.day_open, inst.minor),
+        "change": _dec(_round(inst.px - inst.day_open, m), m),
         "change_pct": round((inst.px / inst.day_open - 1.0) * 100.0, 4)
         if inst.day_open
         else 0.0,
         "side": "buy" if rng.random() < 0.5 else "sell",
     }
     # The per-class extras, present only where they mean something. A null
-    # `strike` on an equity is noise in every row of every grid.
+    # `strike` on an equity is noise in every row of every grid — and an ABSENT
+    # field draws as empty, where a zero would draw as a real strike of nought.
     if inst.sector:
-        row["sector"] = inst.sector
+        fields["sector"] = inst.sector
     if inst.expiry:
-        row["expiry"] = inst.expiry
+        fields["expiry"] = inst.expiry
     if inst.strike is not None:
-        row["strike"] = inst.strike
-        row["right"] = inst.right
+        fields["strike"] = _dec(inst.strike, m)
+        fields["right"] = inst.right
     if inst.coupon is not None:
-        row["coupon"] = inst.coupon
+        fields["coupon"] = inst.coupon
         # A bond's yield moves opposite its price; showing them agreeing is the
         # one mistake a bond blotter cannot make.
-        row["yield"] = round(max(0.0, inst.coupon + (100.0 - inst.px) * 0.06), 4)
+        fields["yield"] = round(max(0.0, inst.coupon + (100.0 - inst.px) * 0.06), 4)
     if inst.funding is not None:
         inst.funding += rng.gauss(0, 2e-5)
-        row["funding"] = round(inst.funding, 6)
-    return row
+        fields["funding"] = round(inst.funding, 6)
+
+    return {
+        # Every tag a STRING. They are the row's identity, and `1` and `"1"`
+        # stringify alike — a reader that accepted both would merge two series
+        # into one row and neither would be right.
+        "tags": {
+            "symbol": inst.symbol,
+            "class": inst.asset_class,
+            "venue": inst.venue,
+            "ccy": inst.currency,
+        },
+        "fields": fields,
+        # Epoch NANOSECONDS, which is what the point model stores. Seconds as a
+        # float was this file's old spelling and disagreed with `news.py`'s
+        # RFC 3339 — two producers, two clocks, one console.
+        "time": time.time_ns(),
+    }
 
 
 # --- the service contract --------------------------------------------------
@@ -554,10 +712,14 @@ def main() -> int:
          f"{len(classes)} classes · {len(ccys)} currencies · "
          f"{len({i.venue for i in ctl.universe})} venues")
 
+    # THE SCHEMA FIRST, always, and before any tick. The console types every
+    # value against it, so a point that arrives ahead of it cannot be typed and
+    # is refused — which looks exactly like a feed that does not work.
+    print(envelope("schema", SCHEMA), flush=True)
+
     if args.once:
         for inst in ctl.universe:
-            print(json.dumps(step(inst, rng, 1.0), separators=(",", ":")),
-                  flush=False)
+            print(envelope("tick", step(inst, rng, 1.0)), flush=False)
         sys.stdout.flush()
         return 0
 
@@ -598,10 +760,10 @@ def main() -> int:
             i += 1
             if ctl.only and inst.asset_class != ctl.only:
                 continue
-            row = step(inst, rng, max(1e-3, dt * len(ctl.universe)))
+            point = step(inst, rng, max(1e-3, dt * len(ctl.universe)))
             # One line, flushed. A block-buffered pipe makes a live feed arrive
             # in bursts of four thousand rows, which reads as a stall.
-            print(json.dumps(row, separators=(",", ":")), flush=True)
+            print(envelope("tick", point), flush=True)
             time.sleep(max(0.0, 1.0 / ctl.rate))
     except (BrokenPipeError, KeyboardInterrupt):
         # The manager went away. Not an error, and not worth a traceback.

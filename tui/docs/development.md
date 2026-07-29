@@ -38,38 +38,57 @@ What that means in practice when you run the console:
 - The window manager works. Splits, tabs, floats, focus movement, renaming,
   the `:` line and its completion, the which-key drawer, the help screen, the
   theme, `:perf` — all of it is live and all of it is testable.
-- **Every pane draws its frame, its label, and the line `<kind> — no data
-  layer`.** That is deliberate rather than a bug you have found. A blank pane is
+- **A `table` pane draws rows from the bus.** The service manager runs a node,
+  the node's points land on the bus, and the pane draws them with columns taken
+  from the node's own manifest. `cargo run -- --dev` is a console with a
+  1000-instrument tape in it.
+- **Every OTHER pane draws its frame, its label, and `<kind> — no data layer`.**
+  `health` and `perf` compute their own rows and are not yet wired to it; that
+  placeholder is deliberate rather than a bug you have found. A blank pane is
   indistinguishable from a producer that is working and has nothing to say, and
   refusing to be ambiguous about that is one of the replacement design's stated
-  goals — so the placeholder states it outright.
+  goals — so the placeholder states it outright. The same rule is why a pane
+  bound to a topic that is not there says which, and why a pane with two feeds
+  and no instruction asks instead of guessing.
 - The `--url` flag and the session-file discovery behind it are still in place
   (`src/client/`), but nothing polls the server: the code that turned routes into
-  rows went with the rest of the data layer.
+  rows went with the rest of the data layer. **Rows no longer come from the
+  server at all** — they come from nodes, which is the point of the replacement.
 
-So the honest summary is that this is currently a window manager you can develop
-against, not a console you can watch data in. Layout, interaction and drawing
-work are unblocked; anything that needs rows is blocked on
-`console-plugins.md` steps 1–4.
+So the honest summary is that data flows: `console-plugins.md` steps 1–4 and
+`task-manager.md` steps 1–3 are built, and a pane can watch a live feed. What is
+still missing is everything an operator does TO that data — a pane's own cursor,
+filters and alerts over a topic, and the config form generated from a node's
+manifest — plus the manager's DAG half (groups, `After`/`Pipe`, custom actions
+on stdin).
 
-**There is no mock server either.** `quantui-mock` — a second binary that spoke
-the console's side of the contract with invented data — was removed along with
-the routes it faked. It existed because this crate deliberately does not depend
-on `quant`, so without a stand-in there was nothing to point a widget at. Its one
-genuinely valuable test went with it:
-`payloads_carry_exactly_the_keys_the_widgets_read` asserted the fake server's
-payloads against what the widgets parsed, since two binaries cannot check each
-other at compile time, and it had caught two real contract bugs. Under the new
-design that check has a better home, because a node declares its schema on the
-wire instead of the console inferring it.
+**There is no mock server, and there no longer needs to be one.** `quantui-mock`
+— a second binary that spoke the console's side of the contract with invented
+data — was removed along with the routes it faked. Its replacement is not another
+binary but the ordinary path: `services/gen.py` is a NODE, the service manager
+runs it exactly as it would run a real feed, and the console has no idea the
+prices are invented.
+
+Its one genuinely valuable test came back with it. That test —
+`payloads_carry_exactly_the_keys_the_widgets_read` — asserted the fake server's
+payloads against what the widgets parsed, because two binaries cannot check each
+other at compile time, and it had caught two real contract bugs. The equivalent
+is `the_bundled_services_land_real_points_on_the_bus` in `node::manager`, which
+runs the actual scripts through the actual supervisor and fails if a single line
+is refused. It is a better test than the one it replaces, because a node declares
+its schema on the wire instead of the console inferring it.
+
+```sh
+cargo run -- --dev          # the console, with a 1000-instrument tape running
+```
 
 ## What you can drive today: `services/`
 
 `services/gen.py` and `services/news.py` are standard-library Python producers
-that already speak the outbound half of the wire the new design specifies, and
-neither is compiled into anything. Nothing in the console reads them yet — the
-manager that would run them is `docs/planning/task-manager.md`, also unbuilt —
-but they run on their own and they are the reference shape:
+that speak the outbound half of the wire, and neither is compiled into anything.
+**The console runs them now:** `--dev` starts `gen`, and any node registered with
+`quantui service add` starts on its own. They also still run standalone, which is
+the fastest way to look at what they emit:
 
 ```sh
 python3 services/gen.py  --count 1000 --seed 7 --rate 50 | head

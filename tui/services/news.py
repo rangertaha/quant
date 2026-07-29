@@ -242,6 +242,75 @@ def note(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+# --- the manifest ----------------------------------------------------------
+#
+# What this node emits, declared once so the console can type every value it
+# sends. See `gen.py` for the same block and the reasoning behind the split
+# between tags and fields.
+
+MEASUREMENT = "news"
+
+# The IDENTITY of a story, as far as a grid is concerned.
+#
+# A headline is an EVENT, not a series — no tag set makes two stories about BTC
+# from the same source distinct, and none should: that is what `retain =
+# window` below is for. These four are the axes an operator narrows a wire by,
+# and they are what a filter is cheap on.
+TAGS = ("asset", "asset_class", "source", "slant")
+
+SCHEMA = {
+    "version": 1,
+    "measurement": MEASUREMENT,
+    "tags": [{"id": t} for t in TAGS],
+    "fields": [
+        {"id": "title", "type": "text"},
+        {"id": "description", "type": "text"},
+        {"id": "byline", "type": "text"},
+        # The list beside the joined string. A grid wants one cell; anything
+        # doing real work wants the list, and deriving either from the other at
+        # the far end is how the two come to disagree.
+        {"id": "authors", "type": "json"},
+        {"id": "sentiment", "type": "float"},
+        {"id": "age", "type": "text"},
+        {"id": "age_secs", "type": "integer", "unit": "s"},
+        # Epoch NANOSECONDS, not the RFC 3339 strings this file used to send.
+        #
+        # That change keeps the property the strings were chosen for and
+        # strengthens it. The worry was the naive-timestamp bug that only shows
+        # up when the operator is in another timezone; an instant with no
+        # timezone in it at all cannot have that bug, and the console renders it
+        # in the operator's own zone. It is also what the point model stores, so
+        # nothing re-parses a date on the hot path.
+        {"id": "pubdate", "type": "timestamp"},
+        {"id": "moddate", "type": "timestamp"},
+        # A distribution over the six named topics, summing to 1.
+        {"id": "topic1", "type": "float"},
+        {"id": "topic2", "type": "float"},
+        {"id": "topic3", "type": "float"},
+        {"id": "topic4", "type": "float"},
+        {"id": "topic5", "type": "float"},
+        {"id": "topic6", "type": "float"},
+        # What the six numbers are OVER, shipped once per row so a consumer
+        # never has to hardcode the order — the thing that rots first.
+        {"id": "topics", "type": "json"},
+    ],
+    # A WIRE, read as a feed: every story matters and none replaces another.
+    # `last` would keep one row per (asset, source, slant) and throw the rest
+    # away, which for a news feed is the whole content.
+    "retain": {"mode": "window", "window": 500},
+}
+
+
+def envelope(event: str, data: dict) -> str:
+    """One line of the wire, compactly encoded."""
+    return json.dumps({"event": event, "data": data}, separators=(",", ":"))
+
+
+def _nanos(t: datetime) -> int:
+    """An aware datetime as epoch nanoseconds."""
+    return int(t.timestamp() * 1_000_000_000)
+
+
 def make(rng: random.Random, now: datetime) -> dict:
     """One story, with every column drawn consistently with the others."""
     story = rng.choice(STORIES)
@@ -262,37 +331,36 @@ def make(rng: random.Random, now: datetime) -> dict:
     authors = rng.sample(AUTHORS, k=rng.choice([1, 1, 1, 2]))
 
     return {
-        # AGE is derived and shipped, because the consumer that renders it and
-        # the consumer that filters on it must agree — and `age_secs` is the
-        # one a rule can compare numerically.
-        "age": humanise(now - published),
-        "age_secs": int((now - published).total_seconds()),
-        "asset": asset,
-        "asset_class": asset_class,
-        "sentiment": sentiment,
-        "slant": story.slant,
-        "source": source,
-        "title": title,
-        "description": story.body,
-        # A LIST, and a joined string beside it. The console's grid wants one
-        # cell; anything doing real work wants the list, and deriving either
-        # from the other at the far end is how the two come to disagree.
-        "authors": authors,
-        "byline": ", ".join(authors),
-        # RFC 3339, UTC, with the offset spelled out. A bare naive timestamp is
-        # the bug that only appears when the operator is in another timezone.
-        "pubdate": published.isoformat(),
-        "moddate": modified.isoformat(),
-        "time": now.isoformat(),
-        "topic1": w[0],
-        "topic2": w[1],
-        "topic3": w[2],
-        "topic4": w[3],
-        "topic5": w[4],
-        "topic6": w[5],
-        # What the six numbers are OVER. Shipped once per row so a consumer
-        # never has to hardcode the order — the thing that rots first.
-        "topics": TOPICS,
+        # Every tag a STRING — they are the row's identity, and `1` and `"1"`
+        # stringify alike.
+        "tags": {
+            "asset": asset,
+            "asset_class": asset_class,
+            "source": source,
+            "slant": story.slant,
+        },
+        "fields": {
+            "title": title,
+            "description": story.body,
+            "authors": authors,
+            "byline": ", ".join(authors),
+            "sentiment": sentiment,
+            # AGE is derived and shipped, because the consumer that renders it
+            # and the consumer that filters on it must agree — and `age_secs`
+            # is the one a rule can compare numerically.
+            "age": humanise(now - published),
+            "age_secs": int((now - published).total_seconds()),
+            "pubdate": _nanos(published),
+            "moddate": _nanos(modified),
+            "topic1": w[0],
+            "topic2": w[1],
+            "topic3": w[2],
+            "topic4": w[3],
+            "topic5": w[4],
+            "topic6": w[5],
+            "topics": TOPICS,
+        },
+        "time": _nanos(now),
     }
 
 
@@ -370,10 +438,13 @@ def main() -> int:
     note(f"news: seed {seed} · {len(STORIES)} stories · {len(ASSETS)} assets · "
          f"{len(SOURCES)} sources · topics {TOPICS}")
 
+    # THE SCHEMA FIRST, always. The console types every value against it, so a
+    # story arriving ahead of it cannot be typed and is refused.
+    print(envelope("schema", SCHEMA), flush=True)
+
     if args.count:
         for _ in range(args.count):
-            print(json.dumps(make(rng, datetime.now(timezone.utc)),
-                             separators=(",", ":")))
+            print(envelope("story", make(rng, datetime.now(timezone.utc))))
         sys.stdout.flush()
         return 0
 
@@ -405,11 +476,11 @@ def main() -> int:
             # The filters are applied AFTER the draw so the rng stream does not
             # depend on them — the same seed gives the same wire whether or not
             # the operator narrowed it.
-            if ctl.slant and row["slant"] != ctl.slant:
+            if ctl.slant and row["tags"]["slant"] != ctl.slant:
                 continue
-            if ctl.asset and row["asset"] != ctl.asset:
+            if ctl.asset and row["tags"]["asset"] != ctl.asset:
                 continue
-            print(json.dumps(row, separators=(",", ":")), flush=True)
+            print(envelope("story", row), flush=True)
             ctl.published += 1
             time.sleep(max(0.0, 1.0 / ctl.rate))
     except (BrokenPipeError, KeyboardInterrupt):

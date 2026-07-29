@@ -90,6 +90,22 @@ pub fn about(name: &str) -> Option<&'static str> {
     KINDS.iter().find(|k| k.name == base).map(|k| k.about)
 }
 
+/// Does a pane of this kind draw rows from a bus topic?
+///
+/// **`table` alone, today.** `health` and `perf` compute their own rows from
+/// what the console already knows, and a pane of either that drew market data
+/// because a feed happened to be the only one running would be showing the
+/// operator something they did not ask for under a label that says otherwise.
+///
+/// This is the seam the node registry replaces: when a kind comes from a node's
+/// manifest, whether it takes a subscription is something the manifest states
+/// rather than something this function knows. Until then it is one list, in the
+/// module that already owns the kinds.
+pub fn takes_a_feed(name: &str) -> bool {
+    let base = name.split_once(':').map_or(name, |(b, _)| b);
+    base == "table"
+}
+
 /// What a pane of `kind` draws while there is no data layer to feed it.
 ///
 /// The data layer was deleted and its replacement — the event bus and the

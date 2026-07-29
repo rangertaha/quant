@@ -93,6 +93,30 @@ fn command_for(argv: &[String]) -> std::process::Command {
     cmd
 }
 
+/// Start a node with every pipe captured, its stored config already sent.
+///
+/// **The one place a node is started.** [`super::manager`] runs nodes for real
+/// and this module checks them; if the two spawned differently — a different
+/// interpreter, a different config, stderr captured in one and inherited in the
+/// other — then `quantui validate` would be checking something other than what
+/// the console runs, which is the one thing it must never do.
+///
+/// stderr is PIPED rather than inherited: a node's diagnostics belong on its own
+/// health board attributed to it, and a service writing to the console's real
+/// stderr would paint over the terminal the UI is drawing in.
+pub(crate) fn spawn_for(
+    argv: &[String],
+    config: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> std::io::Result<std::process::Child> {
+    let mut child = command_for(argv)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    send_config(&mut child, config);
+    Ok(child)
+}
+
 /// Start a node and stream its stdout straight through to ours.
 ///
 /// **Streaming, not collected.** `run` is how an operator watches a feed, so a
@@ -141,7 +165,7 @@ pub fn stream(
 ///
 /// Closing stdin matters: a node blocking on a read that will never come is
 /// indistinguishable from one that has hung.
-fn send_config(
+pub(crate) fn send_config(
     child: &mut std::process::Child,
     config: &std::collections::BTreeMap<String, serde_json::Value>,
 ) {

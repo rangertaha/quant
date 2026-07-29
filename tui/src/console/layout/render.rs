@@ -150,6 +150,13 @@ pub(crate) struct Ctx<'a> {
     /// to reach the rest. The wheel did nothing over those panes because there
     /// was nothing for it to move.
     scroll: Option<&'a std::collections::BTreeMap<u64, usize>>,
+    /// The live bus, for the frame being drawn.
+    ///
+    /// Borrowed for the whole walk from ONE lock taken in `App::render`, rather
+    /// than locked per pane: eight panes would otherwise take and drop the lock
+    /// eight times a frame, and two of them could draw different instants of the
+    /// same feed — a total that did not match the rows above it.
+    feed: Option<&'a crate::node::bus::Bus>,
 }
 
 impl<'a> Ctx<'a> {
@@ -161,7 +168,14 @@ impl<'a> Ctx<'a> {
             scroll: None,
             selected: None,
             tabs: None,
+            feed: None,
         }
+    }
+
+    /// Draw panes from `bus` this frame.
+    pub(crate) fn feeding(mut self, bus: &'a crate::node::bus::Bus) -> Ctx<'a> {
+        self.feed = Some(bus);
+        self
     }
 
     /// Collect tab hit boxes into `into` as the strips are drawn.
@@ -494,6 +508,81 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     // tree — silently dropping it would rearrange a layout the operator
     // arranged on purpose — but it must not sit there looking like every other
     // pane, or a missing node reads as a quiet one.
+    // A FEED, if this pane is bound to one and it has rows.
+    //
+    // Checked before the placeholder rather than instead of it: a pane whose
+    // node is not running, or which names a topic nothing declared, still falls
+    // through to a line that says which of those it is. Silence would make "no
+    // node" and "a node producing nothing" identical on screen, and telling
+    // those two apart is most of what an operator does with this pane.
+    if let Some(bus) = cx
+        .feed
+        .filter(|_| super::super::widget::kind::takes_a_feed(&widget.kind))
+    {
+        use super::super::widget::feed;
+        let config = serde_json::Value::Object(widget.config.clone().into_iter().collect());
+        let bound = feed::bind(bus, &config);
+        match bound.topic().and_then(|t| bus.topic(t).map(|top| (t, top))) {
+            Some((name, topic)) => {
+                let rows = feed::rows(topic);
+                // One row is the header alone: the shape is known and no point
+                // has landed. That is a real state — a node that declared and
+                // has not ticked — and it reads correctly as an empty table.
+                let top = cx.scroll.and_then(|s| s.get(id)).copied().unwrap_or(0);
+                // The topic NAME on the first line when the pane did not choose
+                // it. A pane showing the only feed on the bus is convenient; a
+                // pane showing it without saying which it is would be a pane
+                // that lies quietly the moment a second feed appears.
+                let (head, body_area) = match bound {
+                    feed::Bound::OnlyOne(_) if inner.height > 1 => {
+                        f.render_widget(
+                            Paragraph::new(Line::styled(
+                                format!("{name} — the only feed running"),
+                                theme.muted(),
+                            )),
+                            Rect::new(inner.x, inner.y, inner.width, 1),
+                        );
+                        (
+                            1,
+                            Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1),
+                        )
+                    }
+                    _ => (0, inner),
+                };
+                let _ = head;
+                render_rows(f, body_area, &rows, &theme, top, on_focus);
+                return;
+            }
+            // The pane ASKED for a topic and did not get it. Said, because the
+            // operator chose that binding and is owed the reason it did not
+            // work. An UNBOUND pane says nothing here and falls through to the
+            // placeholder below — it never asked for anything.
+            None => {
+                let say = match &bound {
+                    feed::Bound::Missing(why) => Some((*why).to_string()),
+                    // Feeds ARE running; the console is declining to guess
+                    // which. Naming them makes the message actionable — the
+                    // config editor's source picker writes exactly this key.
+                    feed::Bound::Ambiguous(names) => Some(format!(
+                        "several feeds — set `topic` to one of: {}",
+                        names.join(", ")
+                    )),
+                    _ => None,
+                };
+                if let Some(why) = say {
+                    f.render_widget(
+                        Paragraph::new(Line::styled(
+                            format!("{} — {why}", widget.kind),
+                            theme.muted(),
+                        )),
+                        inner,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     let (text, style) = if super::super::widget::kind::is_known(&widget.kind) {
         (
             super::super::widget::kind::no_data_layer(&widget.kind),
@@ -583,7 +672,9 @@ fn bar_tone(cells: &[Cell]) -> Option<Tone> {
 /// Both of those tests call this directly and would have to go with it, and
 /// with them the record of the bugs. Kept, tested, and named here so the next
 /// dead-code sweep reads this instead of guessing.
-#[allow(dead_code)]
+///
+/// **It has a production caller again** — `render_leaf`, once a pane is bound to
+/// a bus topic. The producing half it was waiting for is the service manager.
 fn render_rows(f: &mut Frame, area: Rect, rows: &[Row], theme: &Theme, top: usize, live: bool) {
     if rows.is_empty() {
         f.render_widget(Paragraph::new(Line::styled("no data", theme.muted())), area);
