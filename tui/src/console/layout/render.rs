@@ -12,7 +12,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 
 use super::super::paint::row::{Align, Cell, DataMode, Row, Tone};
@@ -222,7 +222,16 @@ pub(crate) fn render_tree(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool
     if cx.selected == Some(tile.id()) && matches!(tile, Tile::Split { .. }) {
         f.render_widget(
             Block::default()
-                .borders(cx.theme.edges(true))
+                // ALL, not `theme.edges` — this is a transient MODE indicator,
+                // not the pane lattice the operator styled. `edges` answers
+                // `Borders::NONE` on a borderless theme, and a container has no
+                // chrome of its own to hang the selection on, so `borders =
+                // "none"` made `focus parent` draw nothing whatsoever: exactly
+                // "a mode you cannot see", which is the thing this frame exists
+                // to prevent (see `Ctx::selected`). An operator's taste in pane
+                // edges is not a request to hide which container the next key
+                // will act on.
+                .borders(Borders::ALL)
                 .border_type(BorderType::Double)
                 .border_style(cx.theme.focus()),
             area,
@@ -952,6 +961,39 @@ mod tests {
         // string: a test that spells the placeholder itself passes while the
         // screen says something else.
         super::super::super::widget::kind::no_data_layer(kind)
+    }
+
+    /// **`focus parent` shows the container it selected, on every theme.**
+    ///
+    /// The selection frame was drawn with `theme.edges(true)`, which answers
+    /// `Borders::NONE` on a borderless theme. A container has no chrome of its
+    /// own to carry the mark instead, so `borders = "none"` left `focus parent`
+    /// changing what the next key does and showing nothing — the precise thing
+    /// `Ctx::selected`'s doc says the frame exists to prevent.
+    #[test]
+    fn a_selected_container_is_marked_even_on_a_borderless_theme() {
+        let tree = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("health"), Tile::leaf("bots")],
+        );
+        let mut theme = Theme::dark();
+        theme.borders = Borders::NONE;
+
+        let mut term = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        let mut hits = Vec::new();
+        let mut cx = Ctx::new(theme, &mut hits).selecting(Some(tree.id()));
+        term.draw(|f| render_tree(f, f.area(), &tree, true, &mut cx))
+            .unwrap();
+        let buf = term.backend().buffer().clone();
+        let screen: String = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+
+        assert!(
+            screen.contains('║') || screen.contains('═'),
+            "the selection is drawn: {screen:?}"
+        );
     }
 
     /// **A pane too small for its content is still a pane you can click.**
