@@ -1178,40 +1178,96 @@ impl Tile {
                 let n = children.len();
                 let floor = i32::from(MIN_PPT);
                 let cur = i32::from(weights[chosen]);
-                let other = if chosen + 1 < n {
-                    chosen + 1
-                } else {
-                    chosen - 1
-                };
-                // The weight comes out of ONE neighbour, so the ceiling is what
-                // THAT neighbour can spare — not what every sibling could spare
-                // between them. Budgeting against all of them let the pair's
-                // sum exceed PPT; `.max(floor)` then broke the sum, and
-                // `renormalize` scaled the whole row down (with no floor of its
-                // own), so a keypress both under-delivered and pushed a third
-                // sibling below MIN_PPT — the invariant this function's own
-                // doc-comment promises.
-                let other_w = i32::from(weights[other]);
-                let headroom = (other_w - floor).max(0);
+                let others: Vec<usize> = (0..n).filter(|i| *i != chosen).collect();
+
+                // EVERY sibling gives way, not just the next one along.
+                //
+                // The weight used to come out of ONE neighbour, which made a
+                // resize depend on which side of the split you happened to be
+                // on: growing the first of three panes shrank only the second,
+                // and the third never moved however far you pushed. It also put
+                // a hard ceiling on the gesture at whatever that single
+                // neighbour could spare, so a pane beside a small one could not
+                // grow past it even with room elsewhere in the row.
+                //
+                // Budgeting against ALL of them is what broke before: the
+                // ceiling was computed over every sibling while the weight was
+                // taken from one, so the pair's sum exceeded PPT, `.max(floor)`
+                // broke the total, and `renormalize` scaled the row down past
+                // MIN_PPT. The fix is not to budget narrowly — it is to take
+                // from everyone you budgeted against, which is what happens
+                // below. The sum is preserved exactly because the shares are
+                // distributed by largest remainder rather than rounded
+                // independently.
+                let spare: i32 = others
+                    .iter()
+                    .map(|&i| (i32::from(weights[i]) - floor).max(0))
+                    .sum();
+
                 // The low bound is `floor` OR `cur`, whichever is smaller.
                 //
                 // `Ord::clamp` PANICS when its min exceeds its max, and it did:
                 // `equal_weights(21)` gives every child 47, below `MIN_PPT`, so
-                // a neighbour with nothing to spare made the ceiling `cur` — 47
-                // — against a floor of 50, and one `alt-l` on a 21-pane split
+                // a row with nothing to spare made the ceiling `cur` — 47 —
+                // against a floor of 50, and one `alt-l` on a 21-pane split
                 // took the whole console down. A loaded layout with a skewed
                 // weight vector (`[990, 5, 5]`) did it with three panes.
                 //
                 // Taking the smaller also gets the SEMANTICS right for a pane
-                // that is already under the floor: it may still grow into what
-                // its neighbour can spare, but shrinking it further is refused
-                // rather than snapping it UP to 50, which is what clamping to a
-                // floor above `cur` would have done had it not panicked first.
+                // already under the floor: it may still grow into what the rest
+                // can spare, but shrinking it further is refused rather than
+                // snapping it UP to 50.
                 let low = floor.min(cur);
-                let want = crate::clamped(cur + i32::from(delta), low, cur + headroom);
+                let want = crate::clamped(cur + i32::from(delta), low, cur + spare);
                 let diff = want - cur;
+                if diff == 0 {
+                    return true;
+                }
                 weights[chosen] = want as u16;
-                weights[other] = (other_w - diff) as u16;
+
+                // GROWING takes from each sibling in proportion to what it can
+                // spare, so a pane already at the floor gives nothing and one
+                // with room gives most. SHRINKING hands the weight back in
+                // proportion to what each already has, which keeps the rest of
+                // the row's relative shape intact.
+                let basis: Vec<i32> = others
+                    .iter()
+                    .map(|&i| {
+                        if diff > 0 {
+                            (i32::from(weights[i]) - floor).max(0)
+                        } else {
+                            i32::from(weights[i]).max(1)
+                        }
+                    })
+                    .collect();
+                let total: i32 = basis.iter().sum();
+                let mag = diff.abs();
+                let mut shares = vec![0i32; others.len()];
+                if total > 0 {
+                    let mut dealt = 0;
+                    for (k, b) in basis.iter().enumerate() {
+                        shares[k] = mag * b / total;
+                        dealt += shares[k];
+                    }
+                    // LARGEST REMAINDER for what integer division dropped.
+                    // Rounding each share on its own is what lets a row stop
+                    // summing to PPT — a pixel here is a column of terminal
+                    // that belongs to somebody.
+                    let mut order: Vec<usize> = (0..others.len()).collect();
+                    order.sort_by_key(|&k| std::cmp::Reverse(mag * basis[k] % total));
+                    let mut left = mag - dealt;
+                    for &k in &order {
+                        if left == 0 {
+                            break;
+                        }
+                        shares[k] += 1;
+                        left -= 1;
+                    }
+                }
+                let sign = if diff > 0 { 1 } else { -1 };
+                for (k, &i) in others.iter().enumerate() {
+                    weights[i] = (i32::from(weights[i]) - sign * shares[k]) as u16;
+                }
                 return true;
             }
         }
@@ -2469,13 +2525,20 @@ mod tests {
         }
     }
 
-    /// With three or more children the budget is what the ONE neighbour the
-    /// weight comes from can spare. Budgeting against every sibling let the
-    /// pair's sum exceed PPT; the clamp then broke the sum and `renormalize`
-    /// scaled the whole row down, so the keypress under-delivered AND pushed an
-    /// untouched sibling below MIN_PPT.
+    /// **A resize moves EVERY sibling, in proportion to what each can spare.**
+    ///
+    /// It used to take the whole amount from one neighbour, which made the
+    /// gesture depend on which side of the split you were on — growing the
+    /// first of three panes shrank only the second, and the third never moved —
+    /// and capped it at whatever that one neighbour had, however much room lay
+    /// further along the row.
+    ///
+    /// The invariants are the part that broke last time this was attempted:
+    /// budgeting against all siblings while taking from one let the pair's sum
+    /// exceed PPT, and `renormalize` then scaled the row past MIN_PPT. So the
+    /// sum and the floor are asserted here, not just the new behaviour.
     #[test]
-    fn resize_takes_only_what_the_neighbour_can_spare() {
+    fn resize_spreads_across_every_sibling() {
         let mut t = split(
             SplitLayout::Cols,
             vec![Tile::leaf("a"), Tile::leaf("b"), Tile::leaf("c")],
@@ -2502,14 +2565,23 @@ mod tests {
             weights.iter().all(|&w| w >= MIN_PPT),
             "no sibling is squeezed below the floor: {weights:?}"
         );
-        assert_eq!(
-            weights[2], 583,
-            "the untouched sibling is untouched: {weights:?}"
+        // BOTH siblings gave way, and the one with room to spare gave most:
+        // `b` was squeezed near the floor and can only contribute a little.
+        assert!(
+            weights[1] < 83 && weights[2] < 583,
+            "every sibling contributed, not just the neighbour: {weights:?}"
         );
+        assert!(
+            583 - u32::from(weights[2]) > 83 - u32::from(weights[1]),
+            "and the one with more room gave more: {weights:?}"
+        );
+        // The grow DELIVERED in full — the old rule capped it at what the one
+        // neighbour could spare, so asking for 300 next to a squeezed pane got
+        // you a fraction of it with room going begging further along the row.
         assert_eq!(
-            u32::from(weights[0]) + u32::from(weights[1]),
-            417,
-            "the pair traded only between themselves: {weights:?}"
+            u32::from(weights[0]),
+            759,
+            "the full 300 landed, taken from the row rather than one pane: {weights:?}"
         );
     }
 
