@@ -399,19 +399,41 @@ pub struct App {
     progress: std::collections::BTreeMap<String, (String, Option<f64>, u64)>,
     panel: Option<super::chrome::Panel>,
     drawer: bool,
-    /// The pane config editor, when one is open.
+    /// The pane config editors — **one state per config pane**, keyed by the id
+    /// of the pane the editor is DRAWN IN.
     ///
-    /// One editor at a time, on the FOCUSED pane. The deleted version could
-    /// draw one per pane in edit mode, which meant several cursors on screen
-    /// with nothing saying which one the keys reached.
-    config: Option<ConfigEdit>,
+    /// This was a single `Option<ConfigEdit>` while `config` was already a
+    /// placeable kind, and the two facts could not both be true. `$mod-d` put a
+    /// config pane anywhere, but only whichever one happened to hold the slot
+    /// had live state or took a single key; every other one drew a hard-coded
+    /// default and was inert. A pane that looks placed and answers nothing is
+    /// worse than a kind that cannot be placed at all — the operator has no way
+    /// to tell the dead one from the live one, because they draw identically.
+    /// The slot cost the other direction too: `$mod-c` with an editor already
+    /// open overwrote its state rather than giving the new pane its own, so the
+    /// first editor's tab, cursor and open dropdown vanished under a second one.
+    ///
+    /// Keyed by the EDITOR's pane and not by its target, because that is the
+    /// identity both input and drawing already resolve through: the keyboard
+    /// goes to the editor in the FOCUSED pane, and each pane draws from the
+    /// entry under its own id. Two editors may perfectly well configure the same
+    /// target, and keying by target would silently merge them.
+    /// [`ConfigEdit`] has carried both ids since it stopped being an overlay —
+    /// it was per-pane in everything but storage.
+    ///
+    /// Nothing inserts or removes outside [`reconcile_configs`](Self::reconcile_configs)
+    /// and the `config` action, so an entry cannot outlive its pane. As one slot
+    /// that outliving was a live [`Owner::Form`] holding the keyboard with
+    /// nothing on screen — a frozen console, and the reason the guard that
+    /// cleared the slot existed at all.
+    configs: std::collections::BTreeMap<u64, ConfigEdit>,
     /// What is open, for the owners that have moved onto the focus stack.
     ///
     /// A STAGED migration, and this note is where its remaining work is
     /// recorded — a refactor whose progress lives only in a commit message is
     /// one nobody can pick up. `Rename` has moved. Still holding their own
     /// state in their own field: `App::help`, `App::find`, `App::cmdline`,
-    /// `App::picker`, one each, and `App::config`, which holds TWO — the pane
+    /// `App::picker`, one each, and `App::configs`, which holds TWO — the pane
     /// config editor and the source dropdown nested inside it, whose "am I
     /// open" answers are one field apart rather than one variant apart. Each
     /// of those is an owner whose "is it open" question is answered by a
@@ -488,12 +510,6 @@ enum Owner {
     None,
 }
 
-/// The pane config editor's state.
-///
-/// Held by the app rather than by the renderer because all of it survives a
-/// redraw: a dropdown that closed itself every frame would be unusable, and a
-/// scroll offset recomputed per frame is a scrollbar the operator can see and
-/// cannot move.
 /// What the config editor is doing to the row under its cursor.
 ///
 /// Named rather than a `bool` parameter: `edit_config_row(true)` at the call
@@ -505,6 +521,23 @@ enum ConfigOp {
     Delete,
 }
 
+/// ONE pane config editor's state.
+///
+/// Held by the app rather than by the renderer because all of it survives a
+/// redraw: a dropdown that closed itself every frame would be unusable, and a
+/// scroll offset recomputed per frame is a scrollbar the operator can see and
+/// cannot move.
+///
+/// One VALUE per config pane, in [`App::configs`] under the pane's own id. It
+/// hung off a single `Option` for a while, which is what made a second config
+/// pane inert — see that field for what that cost. Nothing here changed to fix
+/// it: `pane` and `target` were already the two ids a per-pane editor needs, so
+/// the type was per-pane in everything but where it was kept.
+///
+/// This paragraph and the two above it used to sit on [`ConfigOp`], which is a
+/// two-variant verb and not state at all — a doc block one blank line short of
+/// its item, so rustdoc silently gave the editor's whole rationale to the enum
+/// above it and left `ConfigEdit` undocumented.
 #[derive(Debug, Clone)]
 struct ConfigEdit {
     /// The config widget's OWN pane — where it is drawn, and what focusing it
@@ -817,7 +850,7 @@ impl App {
             progress: std::collections::BTreeMap::new(),
             panel: None,
             drawer: false,
-            config: None,
+            configs: std::collections::BTreeMap::new(),
             focus: FocusStack::default(),
             // The default workspace's file. Under test it is a scratch path
             // instead: `App::new` is called by forty-odd tests, `run` overwrites
@@ -1373,8 +1406,13 @@ impl App {
             // The dropdown outranks the form: while a list is down, the arrows
             // move the LIST. Otherwise the operator moves the tab rail while
             // looking at a list they thought they were scrolling.
-            Owner::Dropdown => self.config.as_ref().is_some_and(|c| c.picker.open) && !pending,
-            Owner::Form => self.config.is_some() && !pending,
+            //
+            // Both ask the FOCUSED pane, not a global slot. Asked of the slot,
+            // an editor in some pane the operator was not even looking at owned
+            // every bare key — and with several config panes placed, whichever
+            // one held the slot answered for all of them.
+            Owner::Dropdown => self.focused_config().is_some_and(|c| c.picker.open) && !pending,
+            Owner::Form => self.focused_config().is_some() && !pending,
             Owner::None => false,
         }
     }
@@ -1470,13 +1508,22 @@ impl App {
         // every owner. It once passed while `Form` broke the rule, because its
         // own probe keys left a key sequence half-built and the pending trie ate
         // the chord before the editor was ever asked.
+        //
+        // BEFORE ownership is decided, because `Owner::Form` is now "the focused
+        // pane is a config pane with state", and a config pane placed since the
+        // last frame has no state yet. Deciding first would hand the key to
+        // `Owner::None`, and the operator's first keystroke into a freshly
+        // placed editor would be a window-manager shortcut instead.
+        self.reconcile_configs();
         match self.input_owner() {
             // THE DROPDOWN, above the form: while a list is down the arrows
             // move the LIST. Checked first because `input_owner` ranks it
             // above `Form`, and the two must agree.
             Owner::Dropdown => {
                 use crossterm::event::KeyCode as K;
-                let Some(c) = &mut self.config else { return };
+                let Some(c) = self.focused_config_mut() else {
+                    return;
+                };
                 let n = c.picker.options.len();
                 match k.code {
                     K::Esc => c.picker.open = false,
@@ -1506,7 +1553,9 @@ impl App {
                 use super::super::widget::config::{Side, Tab};
                 use crossterm::event::KeyCode as K;
                 let close = k.code == K::Esc;
-                let Some(c) = &mut self.config else { return };
+                let Some(c) = self.focused_config_mut() else {
+                    return;
+                };
                 match k.code {
                     // Closing goes through the `config` ACTION, which closes
                     // the editor's PANE. Dropping the state here instead left
@@ -2137,7 +2186,91 @@ impl App {
         }
     }
 
-    /// The pane the config editor is editing: **the one it was opened on**.
+    /// Every pane holding a config editor, across BOTH layers, in tree order.
+    ///
+    /// One walk, because "which panes are config panes" is asked by the
+    /// reconciler, by the painter and by the `config` action, and three
+    /// recursions that each decide what counts is how one of them comes to miss
+    /// the floats — which `set_leaf_config` and `pane_config` had both already
+    /// been caught doing.
+    fn config_panes(&self) -> Vec<u64> {
+        fn walk(t: &Tile, out: &mut Vec<u64>) {
+            match t {
+                Tile::Leaf { id, widget, .. } if widget.kind == "config" => out.push(*id),
+                Tile::Leaf { .. } => {}
+                Tile::Split { children, .. } => {
+                    for c in children {
+                        walk(c, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.tree, &mut out);
+        for f in &self.floats {
+            walk(&f.tile, &mut out);
+        }
+        out
+    }
+
+    /// Bring [`App::configs`] back in line with the tree: **a state for every
+    /// config pane, and no state for anything else.**
+    ///
+    /// The generalisation of a guard that used to sit in `render` and clear the
+    /// single slot when its pane was gone. That guard existed because state
+    /// outliving its pane is an [`Owner::Form`] holding the keyboard with
+    /// nothing on screen — a console the operator can only leave with Ctrl-C.
+    /// One slot needed one guard; a map keyed by pane needs this, or every
+    /// closed editor leaks an entry that the next pane to reuse the id would
+    /// inherit.
+    ///
+    /// It CREATES too, which is the half the slot could not have. A config pane
+    /// may arrive by any route that puts a widget in the tree — the picker,
+    /// `$mod-d`, a layout file loaded from disk, a workspace coming back — and
+    /// only one of those went through the `config` action. Every other route
+    /// used to produce a pane with no state, which drew a default and answered
+    /// no keys. Created lazily HERE rather than at each of those call sites, so
+    /// a route added later cannot forget.
+    ///
+    /// A pane created here targets ITSELF, which is the only honest answer when
+    /// nothing said otherwise: the alternative is an editor pointed at whatever
+    /// pane happened to be focused when a layout file was read. `$mod-c` knows
+    /// better and inserts its own entry with the pane it was opened on.
+    fn reconcile_configs(&mut self) {
+        let panes = self.config_panes();
+        self.configs.retain(|id, _| panes.contains(id));
+        for id in panes {
+            self.configs
+                .entry(id)
+                .or_insert_with(|| ConfigEdit::new(id, id));
+        }
+    }
+
+    /// The editor in the FOCUSED pane, if the focused pane is one.
+    ///
+    /// The read side of the per-pane rule: input ownership, the cursor, the
+    /// target and every edit resolve through here rather than through a slot
+    /// that answered for whichever editor last wrote to it. With several config
+    /// panes placed, the slot meant the keys reached one editor while the
+    /// operator was looking at another — and nothing on screen said which.
+    fn focused_config(&self) -> Option<&ConfigEdit> {
+        let id = self.focused_pane().map(Tile::id)?;
+        self.configs.get(&id)
+    }
+
+    /// The write side of [`focused_config`](Self::focused_config).
+    ///
+    /// Deliberately does NOT create: a pane that is not a config pane must not
+    /// grow editor state just because a key arrived while it was focused.
+    /// Creation is [`reconcile_configs`](Self::reconcile_configs)' job alone, so
+    /// there is one answer to "which panes have state" instead of two.
+    fn focused_config_mut(&mut self) -> Option<&mut ConfigEdit> {
+        let id = self.focused_pane().map(Tile::id)?;
+        self.configs.get_mut(&id)
+    }
+
+    /// The pane the focused config editor is editing: **the one it was opened
+    /// on**.
     ///
     /// Captured when the editor opens and fixed for its lifetime. It briefly
     /// followed the FOCUS instead — a roving inspector — which meant the panel
@@ -2145,16 +2278,16 @@ impl App {
     /// Configuring a pane is a job you finish, not a view you sweep, and nothing
     /// else in the console changes what it acts on without being told to.
     ///
-    /// Pinning alone would not be enough: the operator could still focus another
-    /// pane and leave the editor writing into one they were no longer looking
-    /// at. So the editor is a MODAL — it claims the keyboard outright and the
-    /// focus cannot move underneath it, which is what keeps the pinned id
-    /// honest. See [`App::modal_open`] and the [`Owner`] dispatch.
+    /// Read off the FOCUSED editor, because with several config panes placed
+    /// there is no such thing as "the" target — each pane carries its own, and a
+    /// single answer would have `d` delete a row out of a list the operator is
+    /// not looking at.
     ///
-    /// `None` when the editor is closed. The pane going away WHILE it is open is
-    /// handled where it is drawn, by closing it.
+    /// `None` when the focused pane is not a config pane. The TARGET going away
+    /// while an editor is open is handled where it is drawn, by falling back to
+    /// the editor's own pane.
     fn config_target(&self) -> Option<u64> {
-        self.config.as_ref().map(|c| c.target)
+        self.focused_config().map(|c| c.target)
     }
 
     /// Every action the focused pane knows about, and whether it is switched on.
@@ -2182,8 +2315,24 @@ impl App {
     /// an index that outlives its row is how the marker ends up on one record
     /// while `d` deletes another.
     fn config_selection(&self) -> Option<(super::super::widget::grid::EditSection, usize)> {
-        let c = self.config.as_ref()?;
-        let id = self.config_target()?;
+        let pane = self.focused_pane().map(Tile::id)?;
+        self.config_selection_of(pane)
+    }
+
+    /// [`config_selection`](Self::config_selection) for ANY config pane, not
+    /// only the focused one.
+    ///
+    /// Split out because the painter draws every config pane and each shows its
+    /// own cursor. Drawn from one selection they all marked the focused pane's
+    /// row — the marker sitting on a row of a list that editor was not even
+    /// showing, which is how the wrong record gets deleted by an operator who
+    /// trusted the marker.
+    fn config_selection_of(
+        &self,
+        pane: u64,
+    ) -> Option<(super::super::widget::grid::EditSection, usize)> {
+        let c = self.configs.get(&pane)?;
+        let id = c.target;
         let (_, config) = self.pane_config(id);
         let rows = super::super::widget::config::rows(c.tab, &config, &self.pane_actions(id));
         rows.get(c.row.min(rows.len().checked_sub(1)?)).copied()
@@ -2195,15 +2344,18 @@ impl App {
     /// other thing they could mean there — a tab whose keys went dead because
     /// it had no list would just read as broken.
     fn move_config_row(&mut self, by: isize) {
+        let Some(pane) = self.focused_pane().map(Tile::id) else {
+            return;
+        };
         let Some(id) = self.config_target() else {
             return;
         };
-        let Some(c) = self.config.as_ref() else {
+        let Some(c) = self.configs.get(&pane) else {
             return;
         };
         let (_, config) = self.pane_config(id);
         let n = super::super::widget::config::rows(c.tab, &config, &self.pane_actions(id)).len();
-        let Some(c) = self.config.as_mut() else {
+        let Some(c) = self.configs.get_mut(&pane) else {
             return;
         };
         if n == 0 {
@@ -2256,13 +2408,18 @@ impl App {
         self.dirty = true;
     }
 
-    /// Set ONE key in the editor's pane config, and persist it.
+    /// Set ONE key in the FOCUSED editor's target config, and persist it.
     ///
     /// Goes through `set_leaf_config`, which walks both layers — a floated pane
     /// still accepts config, and an edit that silently did not apply is the
     /// worst kind of no-op.
+    ///
+    /// The target comes from the focused editor, so the pane the operator is
+    /// looking at is the pane that changes. Off a single slot this wrote into
+    /// whichever editor last claimed it, which with two config panes placed is
+    /// an edit landing in a pane nobody asked about.
     fn set_config_key(&mut self, key: &str, value: serde_json::Value) {
-        let Some(id) = self.config.as_ref().and(self.config_target()) else {
+        let Some(id) = self.config_target() else {
             return;
         };
         self.set_leaf_config(id, &serde_json::json!({ key: value }));
@@ -4066,12 +4223,18 @@ impl App {
             // still works because the second press finds the editor already
             // open and closes its pane, which is what closing a pane means for
             // every other widget too.
-            "config" => match self.config.take() {
-                Some(c) => {
-                    // Focus it, then close it — the same two steps an operator
-                    // takes by hand, so the editor's pane goes away by the one
-                    // path every other pane uses rather than a private one.
-                    if self.focused_layer_mut().focus_leaf(c.pane) {
+            // Toggled against the FOCUSED pane, not against a global slot.
+            // Asked of the slot, a second `$mod-c` closed whichever editor
+            // happened to hold it — so with two config panes placed, the key
+            // pressed on one of them shut the other, and the operator watched a
+            // pane they were not looking at disappear.
+            "config" => match self.focused_config().map(|c| c.pane) {
+                Some(pane) => {
+                    // Already focused — `focused_config` is what said so — but
+                    // gone through anyway, so the editor's pane closes by the
+                    // one path every other pane closes by rather than a private
+                    // one. Its state is reaped by `reconcile_configs`.
+                    if self.focused_layer_mut().focus_leaf(pane) {
                         self.close_focused_pane();
                     }
                     self.say("config closed", Severity::Info);
@@ -4082,7 +4245,14 @@ impl App {
                             .add_widget(self.selected, super::tile::WidgetSpec::new("config"));
                         match self.focused_pane().map(Tile::id) {
                             Some(pane) => {
-                                self.config = Some(ConfigEdit::new(pane, target));
+                                // Inserted HERE rather than left to
+                                // `reconcile_configs`, which would default the
+                                // target to the editor's own pane. `$mod-c`
+                                // means "configure what I am looking at", and
+                                // this is the one moment that pane is still
+                                // known — the placement has already moved the
+                                // focus onto the editor.
+                                self.configs.insert(pane, ConfigEdit::new(pane, target));
                                 self.dirty = true;
                             }
                             None => self.say("could not place the editor", Severity::Warn),
@@ -4182,6 +4352,12 @@ impl App {
     }
 
     pub fn render(&mut self, f: &mut Frame) {
+        // FIRST, before anything reads who owns the keyboard. The status bar
+        // names the owner, and `Owner::Form` is "the focused pane is a config
+        // pane with state" — a config pane that arrived with a layout file has
+        // none until this runs, so reconciling further down left the bar saying
+        // nothing was typing for the frame in which it plainly was.
+        self.reconcile_configs();
         f.render_widget(
             ratatui::widgets::Block::default().style(self.theme.base()),
             f.area(),
@@ -4392,131 +4568,94 @@ impl App {
         // whoever has the KEYBOARD ends up on top. This used to be a hand-kept
         // sequence of `if …is_some()` calls whose order was the z-order, sitting
         // beside a precedence list it never read — and the two disagreed.
-        // THE WIDGET CONFIG EDITOR — a centred float, like the help page.
+        // EVERY CONFIG PANE, each from ITS OWN state.
         //
-        // It used to be drawn OVER the pane it edits, positioned from
-        // `leaf_hits`, which tied "is the editor visible" to "was that pane
-        // painted this frame". Fullscreen another pane, or switch workspace,
-        // and the editor had nowhere to land — so it closed itself mid-edit,
-        // and the only alternative on offer was worse: an [`Owner::Form`] that
-        // holds the keyboard while drawing nothing is a frozen console.
-        // Centred, it is on screen whenever it is open, and the pane it edits
-        // is NAMED in its title rather than implied by where it sits.
+        // The editor used to be a centred float drawn OVER the pane it edits,
+        // positioned from `leaf_hits`, which tied "is the editor visible" to
+        // "was that pane painted this frame". Fullscreen another pane, or switch
+        // workspace, and the editor had nowhere to land — so it closed itself
+        // mid-edit, and the only alternative on offer was worse: an
+        // [`Owner::Form`] that holds the keyboard while drawing nothing is a
+        // frozen console. It is a widget in a pane now, so the tiling layer
+        // answers where it lives, what covers it and how it closes.
         //
-        // `body`, not the whole frame — the rule the help page follows: the
-        // command line and the status bar stay readable underneath it.
+        // ONE loop, where there were two. The second was a special case that
+        // drew every config pane the single slot did not hold — from a
+        // hard-coded default, with no cursor and no keyboard, because there was
+        // no state for it to draw from. Two loops meant two answers to what a
+        // config pane looks like, and the difference between them was invisible:
+        // an operator could not tell the live editor from the dead one until
+        // they pressed a key and nothing happened. With state per pane there is
+        // nothing left for the special case to do.
         //
         // After the tree and the floats, before the overlays, so the command
-        // line, the palette and the help page all still draw on top of it.
-        // The editor's own pane can be closed as a PANE — `$mod-q`, or a
-        // workspace going away under it. Its state has to follow, or
-        // `input_owner` keeps handing the keyboard to a widget that is gone.
-        if let Some(c) = &self.config {
-            if self.pane_config(c.pane).0.is_empty() {
-                self.config = None;
-            }
-        }
-        if self.config.is_some() {
-            // The FOCUSED pane, re-resolved every frame — the editor follows
-            // the focus rather than holding the pane it opened on, so moving
-            // focus retargets it and the title says which one it landed on.
-            let (title, config) = match self.config_target() {
-                Some(id) => self.pane_config(id),
-                None => (String::new(), serde_json::Value::Null),
-            };
-            // Nothing focused, or the pane went away under the editor. Close
-            // rather than edit a config that belongs to nothing, which
-            // `set_leaf_config` would drop anyway.
-            if config.is_null() {
-                self.config = None;
-            } else {
-                let id = self.config_target().unwrap_or_default();
-                let actions = self.pane_actions(id);
-                let selection = self.config_selection();
-                let Some(c) = &self.config else { return };
-                let view = super::super::widget::config::View {
-                    title: &title,
-                    config: &config,
-                    picker: &c.picker,
-                    side: Some(c.side),
-                    response_scroll: 0,
-                    follow_response: false,
-                    activity: &[],
-                    query: None,
-                    actions: &actions,
-                    scroll: c.scroll,
-                    selection,
-                    follow_selection: c.follow,
-                    prompt: None,
-                };
-                // IN ITS OWN PANE, from `leaf_hits` — where the tree just drew
-                // it, like every other widget. It spent a while as a centred
-                // float, which meant a second set of rules for where it lived,
-                // what dismissed it and what it covered. A widget in a pane
-                // needs none of those: the tiling layer already answers all
-                // three.
-                // Its pane may be off screen (another workspace, behind a
-                // fullscreen) — nothing to draw, and nothing to close: it comes
-                // back with its workspace.
-                //
-                // NOT a `return`. Bailing out of the whole render here skipped
-                // every overlay below — the help page, the palette and the
-                // command line — for as long as the editor's pane was away.
-                if let Some(hit) = self.leaf_hits.iter().find(|h| h.id == c.pane) {
-                    let rect = hit.outer;
-                    let hits =
-                        super::super::widget::config::render(f, &self.theme, c.tab, &view, rect);
-                    // The offset the renderer actually USED, stored back: an
-                    // offset into a list that has since shrunk snaps to the end
-                    // instead of showing an empty box.
-                    if let Some(cfg) = &mut self.config {
-                        cfg.scroll = hits.body_top;
-                    }
-                }
-            }
-        }
-
-        // EVERY OTHER config pane draws too.
+        // line, the palette and the help page all still draw on top.
         //
-        // `config` is a placeable kind, so `$mod-d` can put one anywhere — but
-        // live editor state hangs off a single slot that only `$mod-c` fills. A
-        // pane whose kind says "config" and which draws nothing looks placed
-        // and is broken, which is the worst of both.
-        //
-        // These draw from a DEFAULT state: they show what the widget is and
-        // what it would edit. Only one editor holds live state, so only one
-        // takes keys — the single slot is the real limit here, and the honest
-        // fix is per-pane state. Drawing them is what stops that limit reading
-        // as a dead pane.
-        let others: Vec<(u64, ratatui::layout::Rect)> = self
+        // A pane may be off screen (another workspace, behind a fullscreen) —
+        // it is simply not in `leaf_hits`, so nothing draws and nothing closes:
+        // it comes back with its workspace. NOT a `return`, either. Bailing out
+        // of the whole render here skipped every overlay below — the help page,
+        // the palette and the command line — for as long as the pane was away.
+        let focused_pane = self.focused_pane().map(Tile::id);
+        let sites: Vec<(u64, ratatui::layout::Rect)> = self
             .leaf_hits
             .iter()
-            .filter(|h| Some(h.id) != self.config.as_ref().map(|c| c.pane))
-            .filter(|h| self.pane_config(h.id).0 == "config")
+            .filter(|h| self.configs.contains_key(&h.id))
             .map(|h| (h.id, h.outer))
             .collect();
-        for (id, rect) in others {
-            let (title, config) = self.pane_config(id);
-            let actions = self.pane_actions(id);
-            let c = ConfigEdit::new(id, id);
+        for (pane, rect) in sites {
+            // The TARGET may have gone away under the editor — closed, or its
+            // workspace deleted — while the editor's own pane is still right
+            // there. Fall back to configuring itself rather than drawing a form
+            // over a `Null` config: an empty editor reads as a pane with no
+            // settings instead of one whose subject is gone, and every write
+            // through `set_leaf_config` would silently land nowhere.
+            let mut target = self.configs.get(&pane).map_or(pane, |c| c.target);
+            if self.pane_config(target).0.is_empty() {
+                target = pane;
+                if let Some(c) = self.configs.get_mut(&pane) {
+                    c.target = pane;
+                    c.row = 0;
+                    c.scroll = 0;
+                }
+            }
+            let (title, config) = self.pane_config(target);
+            let actions = self.pane_actions(target);
+            // Its OWN cursor, not the focused editor's: every editor marks a row
+            // of the list it is actually showing, or the marker sits on a record
+            // the operator never selected and `d` deletes that one.
+            let selection = self.config_selection_of(pane);
+            let focused = Some(pane) == focused_pane;
+            let Some(c) = self.configs.get(&pane) else {
+                continue;
+            };
             let view = super::super::widget::config::View {
                 title: &title,
                 config: &config,
                 picker: &c.picker,
-                // No keyboard: this one is drawn, not driven. `None` is what
-                // says so — the same value an unfocused editor has always used.
-                side: None,
+                // WHICH SIDE HAS THE KEYBOARD, and `None` for every editor that
+                // does not have it. Exactly one config pane can be focused, so
+                // exactly one lights a side — which is what tells the operator
+                // where their keys are going when several are on screen.
+                side: focused.then_some(c.side),
                 response_scroll: 0,
                 follow_response: false,
                 activity: &[],
                 query: None,
                 actions: &actions,
                 scroll: c.scroll,
-                selection: None,
-                follow_selection: false,
+                selection,
+                follow_selection: c.follow && focused,
                 prompt: None,
             };
-            let _ = super::super::widget::config::render(f, &self.theme, c.tab, &view, rect);
+            let tab = c.tab;
+            let hits = super::super::widget::config::render(f, &self.theme, tab, &view, rect);
+            // The offset the renderer actually USED, stored back: an offset into
+            // a list that has since shrunk snaps to the end instead of showing
+            // an empty box.
+            if let Some(c) = self.configs.get_mut(&pane) {
+                c.scroll = hits.body_top;
+            }
         }
 
         for layer in self.overlay_layers() {
@@ -6342,6 +6481,12 @@ mod tests {
                 "{owner:?}: the fixture did not put it in charge"
             );
 
+            // Counted from a FRESH frame, after the fixture has run. `leaf_hits`
+            // is last frame's, and `Owner::Form` is now set up by placing a real
+            // config pane rather than by filling a slot — so the stale count was
+            // one short and the probe below would have read the fixture's own
+            // pane as a split it caused.
+            let _ = frame(&mut app, 80, 20);
             let panes = app.leaf_hits.len();
             // `A`/`H` jump tabs — in normal use. BARE keys, so no owner may
             // turn one into a window action.
@@ -8690,8 +8835,8 @@ mod tests {
                 Owner::CommandLine => Some(("CommandLine", "App::cmdline")),
                 Owner::Picker => Some(("Picker", "App::picker")),
                 Owner::Rename => Some(("Rename", "App::rename")),
-                Owner::Form => Some(("Form", "App::config")),
-                Owner::Dropdown => Some(("Dropdown", "App::config")),
+                Owner::Form => Some(("Form", "App::configs")),
+                Owner::Dropdown => Some(("Dropdown", "App::configs")),
                 Owner::None => None,
             })
             .collect();
@@ -8813,13 +8958,16 @@ mod tests {
         );
 
         app.handle_key(alt(KeyCode::Char('c')));
-        assert!(app.config.is_some(), "Alt-c opened the editor");
+        // Asserted through `focused_config`, not against a slot: state is
+        // per-pane, and what makes an editor the one the keys reach is that its
+        // pane has the focus.
+        assert!(app.focused_config().is_some(), "Alt-c opened the editor");
 
         // ACTIONS, into the body, down one row, and switch it off. `C` is the
         // mnemonic the rail underlines for a`C`tions.
         app.handle_key(key(KeyCode::Char('C'), false));
         assert_eq!(
-            app.config.as_ref().map(|c| c.tab),
+            app.focused_config().map(|c| c.tab),
             Some(super::super::super::widget::config::Tab::Actions),
             "`C` reaches ACTIONS"
         );
@@ -8905,15 +9053,28 @@ mod tests {
         // `$mod-c` again closes it — which for a pane means closing the pane.
         app.handle_key(alt(KeyCode::Char('c')));
         assert_eq!(app.tree.pane_count(), before, "the pane went away");
-        assert!(app.config.is_none(), "and the editor with it");
+        // The state went with the pane. Reaped by `reconcile_configs`, which the
+        // next key or frame runs — asserted here through a frame, because a
+        // state that outlives its pane is an `Owner::Form` with nothing on
+        // screen.
+        let _ = frame(&mut app, 120, 30);
+        assert!(
+            app.configs.is_empty(),
+            "and the editor's state with it: {:?}",
+            app.configs.keys().collect::<Vec<_>>()
+        );
     }
 
     /// **A config pane placed through the PICKER is a real editor.**
     ///
-    /// `config` is a placeable kind now, so `$mod-d` can put one anywhere — but
-    /// the editor's state hangs off a single slot that only `$mod-c` filled. A
-    /// pane whose kind says "config" and which draws nothing is the worst of
-    /// both: it looks placed and it does not work.
+    /// `config` is a placeable kind, so `$mod-d` can put one anywhere — and the
+    /// editor's state used to hang off a single slot that only `$mod-c` filled.
+    /// A pane whose kind says "config" and which draws a default and answers no
+    /// keys is the worst of both: it looks placed and it does not work.
+    ///
+    /// State is created by `reconcile_configs` for every config pane in the
+    /// tree, whatever route put it there, so the picker's pane is an editor like
+    /// any other — targeting ITSELF, because nothing told it otherwise.
     #[test]
     fn a_config_pane_from_the_picker_draws_an_editor() {
         let mut app = sample_app();
@@ -8927,6 +9088,131 @@ mod tests {
         assert!(
             f.contains("SOURCE"),
             "a config pane draws the editor however it was placed:\n{f}"
+        );
+
+        let pane = app.focused_pane().map(Tile::id).expect("the placed pane");
+        assert_eq!(
+            app.configs.get(&pane).map(|c| c.target),
+            Some(pane),
+            "and it has state of its own, targeting itself for want of a better answer"
+        );
+        assert_eq!(
+            app.input_owner(),
+            Owner::Form,
+            "and it takes keys, which is the half a default-drawn pane never had"
+        );
+    }
+
+    /// **TWO config panes, each with its own state, each taking keys when it has
+    /// the focus.**
+    ///
+    /// The state was a single `Option<ConfigEdit>` on `App`. `config` was
+    /// already a placeable kind, so a second config pane could always be put on
+    /// screen — and only whichever one held the slot had a tab, a cursor, a
+    /// target or a keystroke. The other drew a hard-coded default and was inert,
+    /// indistinguishable on screen from the live one.
+    ///
+    /// It failed in both directions and this covers both. Placing a second
+    /// editor OVERWROTE the first one's state, so the tab and cursor an operator
+    /// had set up vanished; and once two were placed, keys pressed on one editor
+    /// were applied to the other, because the slot answered for every pane.
+    #[test]
+    fn two_config_panes_each_keep_their_own_state_and_take_their_own_keys() {
+        use super::super::super::widget::config::Tab;
+
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // A second subject, so the two editors have DIFFERENT targets — with one
+        // target between them the "wrong editor took the key" half of the bug is
+        // invisible.
+        app.tree
+            .add_widget(app.selected, super::super::tile::WidgetSpec::new("table"));
+        let _ = frame(&mut app, 160, 40);
+        let mut subjects = Vec::new();
+        app.tree.leaf_ids(&mut subjects);
+        assert_eq!(subjects.len(), 2, "two panes to configure");
+        let (p1, p2) = (subjects[0], subjects[1]);
+
+        // Editor A, opened on the first subject.
+        assert!(app.focused_layer_mut().focus_leaf(p1));
+        app.handle_key(alt(KeyCode::Char('c')));
+        let a = app.focused_pane().map(Tile::id).expect("editor A's pane");
+
+        // Editor B, opened on the second. As a slot this ASSIGNMENT was the bug:
+        // it replaced A's state outright.
+        assert!(app.focused_layer_mut().focus_leaf(p2));
+        app.handle_key(alt(KeyCode::Char('c')));
+        let b = app.focused_pane().map(Tile::id).expect("editor B's pane");
+        assert_ne!(a, b, "two editors, in two panes");
+        let _ = frame(&mut app, 160, 40);
+
+        assert_eq!(
+            app.configs.len(),
+            2,
+            "one state per config pane, not one between them: {:?}",
+            app.configs.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            (
+                app.configs.get(&a).map(|c| c.target),
+                app.configs.get(&b).map(|c| c.target)
+            ),
+            (Some(p1), Some(p2)),
+            "and each still configures the pane it was opened on"
+        );
+
+        // A takes the keys while A has the focus. `C` is the mnemonic the rail
+        // underlines for a`C`tions.
+        assert!(app.focused_layer_mut().focus_leaf(a));
+        assert_eq!(app.input_owner(), Owner::Form, "A has the keyboard");
+        assert_eq!(app.config_target(), Some(p1), "and reports A's target");
+        app.handle_key(key(KeyCode::Char('C'), false));
+        assert_eq!(
+            (
+                app.configs.get(&a).map(|c| c.tab),
+                app.configs.get(&b).map(|c| c.tab)
+            ),
+            (Some(Tab::Actions), Some(Tab::default())),
+            "`C` moved A's tab and left B where it was"
+        );
+
+        // And B takes its own while B has the focus — without disturbing A.
+        assert!(app.focused_layer_mut().focus_leaf(b));
+        assert_eq!(app.input_owner(), Owner::Form, "B has the keyboard");
+        assert_eq!(app.config_target(), Some(p2), "and reports B's target");
+        app.handle_key(key(KeyCode::Char('F'), false));
+        assert_eq!(
+            (
+                app.configs.get(&a).map(|c| c.tab),
+                app.configs.get(&b).map(|c| c.tab)
+            ),
+            (Some(Tab::Actions), Some(Tab::Filters)),
+            "`F` moved B's tab and A kept the one it was left on"
+        );
+
+        // Both are on screen, each drawing ITS OWN tab. A slot could only ever
+        // have drawn one of them from real state.
+        let f = frame(&mut app, 160, 40);
+        assert_eq!(
+            f.matches("SOURCE").count(),
+            2,
+            "both editors drew their rail:\n{f}"
+        );
+
+        // Closing one leaves the other alone — including its state, which as a
+        // slot was the only state there was.
+        assert!(app.focused_layer_mut().focus_leaf(a));
+        app.handle_key(alt(KeyCode::Char('c')));
+        let _ = frame(&mut app, 160, 40);
+        assert_eq!(
+            app.configs.keys().copied().collect::<Vec<_>>(),
+            vec![b],
+            "A's pane and A's state went, B's stayed"
+        );
+        assert_eq!(
+            app.configs.get(&b).map(|c| c.tab),
+            Some(Tab::Filters),
+            "and B is still on the tab it was left on"
         );
     }
 
@@ -9004,7 +9290,7 @@ mod tests {
         let before = app.tree.pane_count();
 
         app.handle_key(alt(KeyCode::Char('c')));
-        assert!(app.config.is_some(), "the editor is open");
+        assert!(app.focused_config().is_some(), "the editor is open");
         let _ = frame(&mut app, 120, 30);
 
         // Close it as a PANE, not as an editor — the route a widget has that an
@@ -9014,8 +9300,9 @@ mod tests {
 
         assert_eq!(app.tree.pane_count(), before, "the pane went away");
         assert!(
-            app.config.is_none(),
-            "and the editor state went with it, or it owns the keyboard forever"
+            app.configs.is_empty(),
+            "and the editor state went with it, or it owns the keyboard forever: {:?}",
+            app.configs.keys().collect::<Vec<_>>()
         );
         assert_eq!(
             app.input_owner(),
@@ -9231,16 +9518,19 @@ mod tests {
             Owner::Palette => app.open_find(""),
             Owner::CommandLine => app.handle_key(key(KeyCode::Char(':'), false)),
             Owner::Picker => app.open_picker(Place::Add),
-            Owner::Form => {
-                let id = app.focused_pane().map(Tile::id).expect("a pane");
-                app.config = Some(ConfigEdit::new(id, id));
-            }
+            // A config PANE, placed and focused — which is what gives the form
+            // the keyboard now that state is per-pane. It used to fill a slot,
+            // and a slot could be filled without any config pane existing at
+            // all: the fixture put the console into a state production could
+            // not reach, and every owner test that leaned on it was asserting
+            // about a shape that only the fixture built.
+            Owner::Form => app.do_action("config", None),
             Owner::Dropdown => {
-                let id = app.focused_pane().map(Tile::id).expect("a pane");
-                let mut c = ConfigEdit::new(id, id);
+                app.do_action("config", None);
+                let id = app.focused_pane().map(Tile::id).expect("the editor's pane");
+                let c = app.configs.get_mut(&id).expect("the editor's own state");
                 c.picker.open = true;
                 c.picker.options = vec!["gen".into()];
-                app.config = Some(c);
             }
             // Nobody owns it — nothing to set up.
             Owner::None => {}
