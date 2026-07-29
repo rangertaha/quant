@@ -887,6 +887,46 @@ impl App {
         for (who, health) in std::mem::take(&mut self.startup_health) {
             self.health.insert(who, (health, now));
         }
+
+        // Messages that LOST THE STATUS LINE before anyone read them. `bury`
+        // collects them for exactly this; when this block was cut, `buried`
+        // kept collecting and nothing ever read it, so a diagnosis displaced by
+        // the next message was gone for good — which is the failure the burial
+        // was written to prevent. One entry for the lot, not one per message:
+        // the board is a summary, and this is bounded either way.
+        if !self.buried.is_empty() {
+            let worst = self
+                .buried
+                .iter()
+                .map(|(_, s)| *s)
+                .max()
+                .unwrap_or(Severity::Warn);
+            let list: Vec<&str> = self.buried.iter().map(|(m, _)| m.as_str()).collect();
+            let what = format!(
+                "{} message{} you did not see: {}",
+                list.len(),
+                if list.len() == 1 { "" } else { "s" },
+                list.join(" · ")
+            );
+            let health = if worst >= Severity::Error {
+                super::row::Health::Down(what)
+            } else {
+                super::row::Health::Degraded(what)
+            };
+            self.health.insert("status:overwritten".to_string(), (health, now));
+        }
+
+        // The LAYOUT: a second console on the same profile runs read-only, so
+        // every `:w` it does silently changes nothing. Announced once at
+        // startup before this, which is exactly when an operator is least
+        // likely to be reading the status line.
+        let layout = if self.read_only {
+            super::row::Health::Degraded("read-only — another console holds this profile".into())
+        } else {
+            super::row::Health::Ok
+        };
+        self.health.insert("layout".into(), (layout, now));
+
         self.last_heartbeat = now;
     }
 
@@ -920,6 +960,20 @@ impl App {
 
     pub(crate) fn heartbeat_due(&self) -> bool {
         self.last_heartbeat.elapsed() >= HEARTBEAT
+    }
+
+    /// What the board would DRAW, as one comparable value.
+    ///
+    /// The run loop redraws after a heartbeat only when this changes. The
+    /// timestamps move every beat and the staleness verdict is derived from
+    /// them, so comparing the raw map would mark the screen dirty every few
+    /// seconds forever — a wasted redraw the perf counters would then dutifully
+    /// count. This compares what an operator can see instead.
+    fn health_fingerprint(&self) -> Vec<(String, super::row::Health)> {
+        self.health_board()
+            .into_iter()
+            .map(|(who, h, _)| (who, h))
+            .collect()
     }
 
 
@@ -1690,12 +1744,6 @@ impl App {
             Some(Tile::Leaf { widget, .. }) => widget.kind.clone(),
             _ => String::new(),
         }
-    }
-
-    /// Unused shim kept out of the way while the data layer is absent.
-    #[allow(dead_code)]
-    fn focused_kind_unused(&self) {
-        let kind = String::new();
     }
 
     /// Where you are: the active root tab.
@@ -3286,15 +3334,19 @@ impl App {
         }
     }
 
-    /// Move a pane's own scroll offset, clamped to what the widget has to show.
+    /// Move a pane's own scroll offset, clamped to what the pane has to show.
     ///
     /// Clamped HERE rather than only at render, so the stored offset cannot
     /// wander past the end while the wheel keeps turning — a pane that then
     /// needed twenty scrolls back before it moved would read as stuck.
+    ///
+    /// **`content_rows` is 0 for every pane while there is no data layer**, so
+    /// `max` is 0 and the wheel is inert — correctly, since a pane currently
+    /// draws one line. When panes draw rows again this reads the row count and
+    /// the clamp starts doing its job; the arithmetic below is what it was.
     fn scroll_pane(&mut self, id: u64, up: bool) {
         const STEP: usize = 3;
-        let rows = 0usize;
-        let _ = id;
+        let rows = self.content_rows(id);
         let height = self
             .leaf_hits
             .iter()
@@ -3312,6 +3364,16 @@ impl App {
             self.pane_scroll.insert(id, next);
             self.dirty = true;
         }
+    }
+
+    /// How many rows the pane's body would draw if the viewport were unbounded.
+    ///
+    /// The one place that answers it, so the wheel's clamp and the scrollbar
+    /// cannot disagree about how far down a pane goes. Zero for every pane
+    /// while the data layer is missing — a body is currently one placeholder
+    /// line, which always fits.
+    fn content_rows(&self, _id: u64) -> usize {
+        0
     }
 
 
@@ -4662,6 +4724,19 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
                 },
                 Event::Resize(..) => app.dirty = true,
                 _ => {}
+            }
+        }
+        // The periodic health check. This was the ONLY caller: without it the
+        // board only ever updated when `:events` happened to open a pane, so a
+        // config file that failed to load at startup never reached the live
+        // board, and a component that went quiet was still drawn as `ok`
+        // forever — silence being precisely the failure a periodic check is
+        // there to catch. A redraw only when it actually reported something.
+        if app.heartbeat_due() {
+            let before = app.health_fingerprint();
+            app.heartbeat();
+            if app.health_fingerprint() != before {
+                app.dirty = true;
             }
         }
         if app.quit {
@@ -6117,21 +6192,26 @@ mod tests {
         let mut app = sample_app();
         app.open_picker(Place::Add);
         let all = app.picker.as_ref().expect("open").matches().len();
-        assert!(all > 5, "the whole catalogue to start: {all}");
+        assert_eq!(
+            all,
+            super::super::kind::catalog().len(),
+            "the whole catalogue to start: {all}"
+        );
+        assert!(all > 1, "a one-entry picker cannot narrow, so this proves nothing");
 
         // A SCATTERED query, not a prefix — the same matcher the `:` line and
-        // the finder use, so `nws` reaches `news` wherever it is typed.
-        for c in "nws".chars() {
+        // the finder use, so `hlt` reaches `health` wherever it is typed.
+        for c in "hlt".chars() {
             app.handle_key(key(KeyCode::Char(c), false));
         }
         let p = app.picker.as_ref().expect("still open");
-        assert_eq!(p.query, "nws", "the letters went into the query");
+        assert_eq!(p.query, "hlt", "the letters went into the query");
         assert_eq!(p.matches()[0].0, "health", "a subsequence found it");
         assert!(p.matches().len() < all, "and the list narrowed");
         // The matched positions come back with it, so the list can light them.
         let (kind, matched) = &p.matches()[0];
         let chars: Vec<char> = kind.chars().collect();
-        for (q, at) in "nws".chars().zip(matched) {
+        for (q, at) in "hlt".chars().zip(matched) {
             assert_eq!(chars[*at], q);
         }
 
@@ -6912,10 +6992,28 @@ mod tests {
             assert!(strip.contains(n), "workspace {n} on the strip: {strip:?}");
         }
         assert!(
-            f.contains("NAME") || f.contains("INSTRUMENT"),
-            "and it renders widgets: {f}"
+            f.contains(&placeholder("health")),
+            "and it renders its panes: {f}"
         );
         assert!(!f.contains("add widget"), "not the blank splash: {f}");
+        // Every kind the sample layout places must be one the picker can
+        // place too — otherwise a first-run operator sees a pane they cannot
+        // recreate after closing it.
+        let mut kinds = Vec::new();
+        fn walk(t: &Tile, out: &mut Vec<String>) {
+            match t {
+                Tile::Leaf { widget, .. } => out.push(widget.kind.clone()),
+                Tile::Split { children, .. } => children.iter().for_each(|c| walk(c, out)),
+            }
+        }
+        walk(&app.tree, &mut kinds);
+        assert!(!kinds.is_empty(), "the sample layout places panes");
+        for k in &kinds {
+            assert!(
+                super::super::kind::is_known(k),
+                "the sample layout places `{k}`, which is not in the catalogue"
+            );
+        }
     }
 
     #[test]
