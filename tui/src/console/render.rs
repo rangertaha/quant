@@ -1,12 +1,13 @@
-//! Rendering the Tile tree — a pure function of the tree (tiling.md §5).
+//! Rendering the Tile tree — a pure function of the tree.
 //!
 //! Walk the tree each frame: `Rows`/`Cols` divide the Rect by ppt weights;
 //! `Tabbed` draws a one-line strip of titles and `Stacked` one title per row,
 //! both giving the body to the focused child; leaves draw a bordered box
-//! (accent border when focused). A Rect
-//! below a widget's minimum shows a "too small" cell instead of corrupting
-//! content. Widget *content* is a later stage — a leaf renders its kind as a
-//! placeholder for now. No mutation, no I/O.
+//! (accent border when focused). A Rect below a pane's minimum shows a "too
+//! small" cell instead of corrupting content. Pane *content* is still to come —
+//! the data layer that fed it was deleted, so a leaf renders its kind and
+//! [`kind::no_data_layer`](super::kind::no_data_layer) as a placeholder. No
+//! mutation, no I/O.
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -136,11 +137,6 @@ pub(crate) struct Ctx<'a> {
     /// it only ever asked about the ROOT, a nested `Tabbed` container's titles
     /// were drawn and were not clickable at all.
     tabs: Option<&'a mut Vec<(u16, u16, u16, u64)>>,
-    /// Frame/widget timings. Always collecting — see [`super::perf`].
-    ///
-    /// Here rather than measured around the whole draw, so a slow frame can
-    /// NAME the widget instead of leaving every pane on screen under suspicion.
-    perf: Option<&'a mut super::perf::Perf>,
     /// The container selected with `focus parent`, drawn around its whole area.
     ///
     /// A selection that changes what the next key does and shows nothing is a
@@ -164,7 +160,6 @@ impl<'a> Ctx<'a> {
             rename: None,
             scroll: None,
             selected: None,
-            perf: None,
             tabs: None,
         }
     }
@@ -175,12 +170,17 @@ impl<'a> Ctx<'a> {
         self
     }
 
-    /// Collect per-widget timings into `p`. A builder because the render tests
-    /// measure nothing.
-    pub(crate) fn measuring(mut self, p: &'a mut super::perf::Perf) -> Ctx<'a> {
-        self.perf = Some(p);
-        self
-    }
+    // REMOVED: `measuring`, which handed the renderer a `&mut Perf` to record
+    // per-widget draw cost into. The recording CALLS were inside the widget
+    // renderers and went with them, so the handle was stored and never used —
+    // a seam with nothing on either side of it.
+    //
+    // `perf::Perf`'s keyed half (`widget`/`by_widget`) survives for the same
+    // reason it was written: a slow frame should NAME what was slow instead of
+    // leaving every pane on screen under suspicion. When a `View` draws real
+    // content, time it here and key it by PANE rather than by widget kind —
+    // two panes of one kind on different subscriptions cost differently, and
+    // keying by kind would average exactly the case worth finding.
 
     /// Mark the container an operator selected with `focus parent`.
     pub(crate) fn selecting(mut self, id: Option<u64>) -> Ctx<'a> {
@@ -444,10 +444,23 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     // topic plus a view over the materialised table, and neither exists. Until
     // then a leaf draws its frame and says what it is bound to, which is more
     // than the blank box the operator would otherwise be looking at.
-    let body = Paragraph::new(Line::styled(
-        super::kind::no_data_layer(&widget.kind),
-        theme.muted(),
-    ));
+    //
+    // A kind this build does not KNOW is a different thing from one that is
+    // merely unfed, and it says so in the console's error colour. A layout file
+    // outlives the build that wrote it: it can name a pane whose node is not
+    // installed here, or one removed since. That pane keeps its place in the
+    // tree — silently dropping it would rearrange a layout the operator
+    // arranged on purpose — but it must not sit there looking like every other
+    // pane, or a missing node reads as a quiet one.
+    let (text, style) = if super::kind::is_known(&widget.kind) {
+        (super::kind::no_data_layer(&widget.kind), theme.muted())
+    } else {
+        (
+            format!("{} — no such widget in this build", widget.kind),
+            Style::default().fg(theme.danger),
+        )
+    };
+    let body = Paragraph::new(Line::styled(text, style));
     f.render_widget(body, inner);
 }
 
@@ -894,6 +907,45 @@ mod tests {
         // string: a test that spells the placeholder itself passes while the
         // screen says something else.
         super::super::kind::no_data_layer(kind)
+    }
+
+    /// **A pane naming a kind this build does not have says so.**
+    ///
+    /// A layout file outlives the build that wrote it: it can name a pane whose
+    /// node is not installed here, or one removed since. Two things must both
+    /// hold, and they pull in opposite directions — the pane KEEPS ITS PLACE
+    /// (dropping it would silently rearrange a layout the operator arranged on
+    /// purpose) and it must NOT look like every other pane, or a missing node
+    /// reads as a merely quiet one.
+    ///
+    /// `kind::is_known` existed with no caller before this: an unknown kind
+    /// rendered identically to a known one, so the guard was a guard nobody
+    /// asked.
+    #[test]
+    fn a_pane_of_an_unknown_kind_draws_as_missing_and_keeps_its_place() {
+        let known = Tile::leaf("health");
+        let unknown = Tile::leaf("nosuchthing");
+        let tree = Tile::split(SplitLayout::Cols, vec![known, unknown]);
+        let f = draw(&tree, 100, 8);
+
+        // It says what is wrong, naming the kind so the operator can go and
+        // install it or fix the layout file.
+        assert!(
+            f.contains("nosuchthing") && f.contains("no such widget"),
+            "the unknown kind is named and called out: {f}"
+        );
+        // And it is NOT drawn as the ordinary "waiting for data" placeholder,
+        // which is the state it would be indistinguishable from.
+        assert!(
+            !f.contains(&placeholder("nosuchthing")),
+            "a missing widget must not read as an unfed one: {f}"
+        );
+        // The known pane beside it is unaffected — one bad entry does not take
+        // the layout with it.
+        assert!(
+            f.contains(&placeholder("health")),
+            "the pane beside it still draws normally: {f}"
+        );
     }
 
     /// A wide cell occupies the columns it draws, so the cell beside it lands

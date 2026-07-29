@@ -1,10 +1,10 @@
 //! `quant console` — the i3-style tiling operator console, on ratatui.
 //!
-//! Composition, in dependency order: `theme` (semantic color tokens), `tile`
-//! (the container tree + verbs), `trie` (the sequence-trie keymap), `grid` (the
-//! table engine), `render` (the pure render walk), and `tiling` (the app:
-//! dispatch + live loop, the entry point [`tiling::run`]). Layout persists
-//! locally via `persist`.
+//! Composition, in dependency order: `theme` (semantic color tokens), `kind`
+//! (the one list of placeable pane kinds), `tile` (the container tree + verbs),
+//! `trie` (the sequence-trie keymap), `grid` (the table engine), `render` (the
+//! pure render walk), and `tiling` (the app: dispatch + live loop, the entry
+//! point [`tiling::run`]). Layout persists locally via `persist`.
 //!
 //! **The data layer is being replaced** — see
 //! `docs/planning/console-plugins.md`. The old one (route polling into a

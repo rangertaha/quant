@@ -1,7 +1,7 @@
 //! Severity: the alerting policy attached to a status code.
 //!
-//! docs/reference/status-codes.md makes one demand of alerting — it is a **lookup on the
-//! code, never a regex on the message**. `VENUE.UNAVAILABLE` retries silently;
+//! The status-code contract makes one demand of alerting — it is a **lookup on
+//! the code, never a regex on the message**. `VENUE.UNAVAILABLE` retries silently;
 //! `RISK.DAILY_LOSS_HALT` reaches your phone. That decision is made once, here,
 //! so no call site re-derives it and no two call sites disagree.
 //!
@@ -78,7 +78,7 @@ impl std::str::FromStr for Severity {
 /// `Warn`, never `Info`, so a failure mode nobody classified is still seen.
 pub fn severity_of(code: &str) -> Severity {
     // Specific codes whose severity is not their family's default. These are
-    // the ones docs/reference/status-codes.md calls out by name.
+    // the ones the status-code contract calls out by name.
     match code {
         // Capital or correctness at risk — these page.
         "RISK.DAILY_LOSS_HALT"
@@ -126,7 +126,7 @@ mod tests {
         assert!(Severity::Error < Severity::Critical);
     }
 
-    /// The two examples docs/reference/status-codes.md uses to define the policy.
+    /// The two examples the status-code contract uses to define the policy.
     #[test]
     fn a_daily_loss_halt_pages_and_an_unavailable_venue_does_not() {
         assert_eq!(severity_of("RISK.DAILY_LOSS_HALT"), Severity::Critical);

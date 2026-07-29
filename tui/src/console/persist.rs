@@ -1,13 +1,13 @@
-//! Layout persistence — the console's Tile tree ⇄ local `tree.json`
-//! (tiling.md §6). The console is self-contained: layout lives on the local
+//! Layout persistence — the console's Tile tree ⇄ local `tree.json`.
+//! The console is self-contained: layout lives on the local
 //! machine, not the server. Serialization is via a DTO so the runtime node
 //! ids never hit disk and unknown (newer) fields are TOLERATED rather than
 //! rejected — a file carrying keys this build has never heard of still loads.
 //! They are not carried back out: a rewrite emits what this build knows, so
 //! what actually protects a newer file is the version policy, which refuses to
-//! overwrite it at all (6.2). A malformed file is set aside as
-//! `tree.json.bad-<n>` rather than lost, and if it cannot be set aside the
-//! console runs read-only so nothing overwrites it (6.2).
+//! overwrite it at all. A malformed file is set aside as `tree.json.bad-<n>`
+//! rather than lost, and if it cannot be set aside the console runs read-only
+//! so nothing overwrites it.
 
 use std::path::{Path, PathBuf};
 
@@ -400,7 +400,7 @@ pub fn lock_path(tree: &Path) -> PathBuf {
     tree.with_extension("lock")
 }
 
-/// Try to acquire the layout write-lock (tiling.md §6). Returns `true` if this
+/// Try to acquire the layout write-lock. Returns `true` if this
 /// process now owns writes; `false` when another live console holds it (the
 /// caller then runs read-only). A stale lock from a dead process is taken over.
 pub fn try_acquire(lock: &Path) -> bool {

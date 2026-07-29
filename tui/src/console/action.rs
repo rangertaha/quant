@@ -10,15 +10,20 @@
 //!
 //! Two places, merged by `id`:
 //!
-//! * `console/actions.toml` — the DEFAULTS, offered on every grid.
-//! * a widget's own `actions` config key — this pane's, edited on the ACTIONS
-//!   tab of its config editor.
+//! * `console/actions.toml` — the DEFAULTS, offered on every grid. This half is
+//!   live: the app loads it at startup.
+//! * a pane's own `actions` config key — read by the grid from the pane's
+//!   persisted config, so it survives a restart. There is no UI for it at the
+//!   moment: the config editor that wrote that key was deleted with the data
+//!   layer, and its replacement is a form GENERATED from a node's manifest
+//!   (`docs/planning/console-plugins.md` §5). Until then the key is reachable
+//!   only by editing the layout file.
 //!
-//! The widget's win. An operator who wants the standard "open" on most panes
-//! and a different one here should not have to restate the rest, and an id that
+//! The pane's win. An operator who wants the standard "open" on most panes and
+//! a different one here should not have to restate the rest, and an id that
 //! appears in both is the natural way to say "not that one, this one".
 //!
-//! The merge is done by the app at menu time rather than baked into the widget
+//! The merge is done by the app at menu time rather than baked into the pane
 //! when it is built, so editing `actions.toml` reaches panes that are already
 //! open.
 

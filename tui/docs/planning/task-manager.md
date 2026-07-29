@@ -139,8 +139,9 @@ enum Kind {
 ```
 
 A **Task** is pueue's unit: queued, run, finished, with an exit code that means
-something. A **Service** is what `source::Supervisor` already runs: no natural
-end, and "it exited" is a fault to retry rather than a result. Conflating them
+something. A **Service** is what the deleted `source::Supervisor` ran (see below, and
+`docs/architecture.md` §3): no natural end, and "it exited" is a fault to retry
+rather than a result. Conflating them
 is why a service manager that only understands tasks reports every restart as a
 failure, and why a task runner that only understands services never tells you a
 backfill finished.

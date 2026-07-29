@@ -3625,7 +3625,6 @@ impl App {
             .renaming(self.focus.rename())
             .scrolled(&self.pane_scroll)
             .selecting(selected)
-            .measuring(&mut self.perf)
             .tabbing(&mut self.tab_hits);
         // The tiling layer first, then the floating one ON TOP of it. Drawing
         // order IS z-order, and `leaf_hits` is appended in the same order, so a

@@ -1,19 +1,30 @@
 //! **What a data source has been DOING** — a small per-source ring of
 //! timestamped lines.
 //!
-//! The console could say what a source is right now and nothing about how it
-//! got there. `SourceView` carries one `state` and one `error`, and
-//! `Service::state` overwrites: retry 3's message replaces retry 2's, a
-//! recovery erases the failure that preceded it, and the operator watching a
-//! query that works every other poll sees a pane that is empty, then full, then
-//! empty, with no record anywhere of which.
+//! # Nothing fills this today, and nothing draws it
 //!
-//! Route errors had it worse — one slot on the `Fetcher`, drained to the status
+//! Read that first, because otherwise the next reader goes looking for the
+//! producer. The data layer that wrote these lines is deleted, the pane that
+//! drew them is deleted, and the field that held a [`Log`] on the app was
+//! removed with them. What is here is the ring and its folding rule, kept
+//! because the problem it solves comes back the moment a source does — see
+//! `docs/planning/console-plugins.md`, where a node's health is explicitly
+//! three signals over time and not one current state.
+//!
+//! # The problem it solves
+//!
+//! The console could say what a source was right now and nothing about how it
+//! got there. A source's view carried one `state` and one `error`, and each
+//! update overwrote: retry 3's message replaced retry 2's, a recovery erased
+//! the failure that preceded it, and the operator watching a query that worked
+//! every other poll saw a pane that was empty, then full, then empty, with no
+//! record anywhere of which.
+//!
+//! Route errors had it worse — one slot on the fetcher, drained to the status
 //! line, where the next message overwrote it.
 //!
-//! So this keeps the last few lines PER SOURCE, and the SOURCE tab of the
-//! config editor draws them under the query box: you write a query above and
-//! read what came back below.
+//! So this keeps the last few lines PER SOURCE, to be drawn beside the thing
+//! that produced them: you write a query above and read what came back below.
 //!
 //! **Timestamps are formatted by the CALLER**, exactly as `chrome::Status`
 //! takes its clock as a `String`. Nothing here calls `now()`, so a test hands it

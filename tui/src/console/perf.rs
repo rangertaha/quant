@@ -27,13 +27,12 @@
 //!
 //! [`Perf::widget`] and [`Perf::by_widget`] break a slow frame down by SOURCE,
 //! so a stall can be NAMED rather than leaving every pane on screen under
-//! suspicion. Nothing records into it today: the widget layer that called it
-//! was deleted, and [`render::Ctx::measuring`](super::render::Ctx::measuring)
-//! still takes the handle but never times anything with it.
+//! suspicion. Nothing records into it today: the recording calls lived inside
+//! the widget renderers and went with them, and the seam that carried the
+//! handle into the renderer (`render::Ctx::measuring`) has been removed rather
+//! than left connected to nothing at one end.
 //!
-//! It is kept, and kept whole, for two reasons. The reporting side is still
-//! called — `App::publish_perf` reads [`Perf::by_widget`] every heartbeat — so
-//! it cannot go without editing a caller. And the mechanism is generic: a
+//! It is kept, and kept whole, because the mechanism is generic: a
 //! string key and a `Duration`, with nothing about it tied to the trait that
 //! used to feed it. When the console is rebuilt on self-describing plugin
 //! nodes the same aggregation is what answers "which PANE is slow" or "which

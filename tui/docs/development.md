@@ -1,9 +1,15 @@
 # Developing the console
 
 `quantui` is one crate with one binary, and it is deliberately not part of the
-engine's dependency tree. That is what makes it pleasant to work on: 185
-dependencies against the engine's 604, and none of DataFusion, Arrow, Parquet or
-SurrealDB. A change to a border style does not rebuild a query planner.
+engine's dependency tree. That is what makes it pleasant to work on: **174
+dependencies against the engine's 604**, and none of DataFusion, Arrow, Parquet
+or SurrealDB. A change to a border style does not rebuild a query planner.
+
+Both numbers are the unique packages in
+`cargo tree -p <crate> --edges normal --prefix none | sed 's/ (\*)$//' | sort -u`
+— normal edges only, so dev- and build-dependencies are out, and a subtree cargo
+prints once and then abbreviates counts once. Re-measure rather than trust the
+number; it moves.
 
 ```sh
 cargo check -p quantui        # from anywhere in the workspace

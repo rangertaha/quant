@@ -2,7 +2,7 @@
 //! construction, the five normalization invariants (with the root exemption),
 //! per-container focus markers re-derived by node identity, and i3 directional
 //! focus. No rendering, no I/O, no widget behaviour — those arrive in later
-//! stages. Spec: docs/planning/console/tiling.md §1-§3.
+//! stages.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +11,7 @@ use serde_json::Value;
 
 /// Monotonic node identity, runtime-only (never serialized). Focus is a
 /// *reference to the focused node* (its id), re-derived after any structural
-/// mutation — the spec's "pointer path, not a bare index" (tiling.md §2).
+/// mutation — a "pointer path, not a bare index".
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 fn fresh_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
@@ -235,7 +235,7 @@ pub enum Tile {
         id: u64,
         layout: SplitLayout,
         name: Option<String>,
-        /// Display hint only, never authorization (tiling.md §7).
+        /// Display hint only, never authorization.
         hide_unless_permission: Option<String>,
         /// FIXED containers refuse layout changes; DYNAMIC ones allow them.
         ///
@@ -763,7 +763,7 @@ impl Tile {
         }
     }
 
-    /// Apply the normalization invariants (tiling.md §3), preserving the
+    /// Apply the normalization invariants, preserving the
     /// focused node's identity. Any root is exempt from flatten/empty-drop: it
     /// stays a `Split` even with 0 or 1 children.
     ///
@@ -809,7 +809,7 @@ impl Tile {
     }
 
     // --- mutation verbs (TileCmd) — each acts on the focused node, then
-    //     normalizes; every one keeps the tree valid (tiling.md §4) ----------
+    //     normalizes; every one keeps the tree valid ---------------------
 
     /// Add a widget beside the focused leaf (or as the root's first child on a
     /// blank start); focus the new leaf.

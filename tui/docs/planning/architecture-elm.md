@@ -38,7 +38,7 @@
 > inline correction below says so; overlays stack. That correction is the
 > document's most load-bearing paragraph and it came out of building the thing.
 
-A target architecture for `quant-tui`: one unidirectional data flow, effects as
+A target architecture for `quantui`: one unidirectional data flow, effects as
 data, and extension points that are types rather than edits. Written to be built
 toward incrementally — every step below leaves the crate green.
 
@@ -349,7 +349,7 @@ they are opt-in, ordered, individually testable, and removable.
 - **`Guard`** — the safety layer. Refuses `Cmd`s that write while `read_only`,
   and is the natural home for anything money-path-adjacent that must be checked
   in exactly one place rather than at each call site.
-- **`Chords`** — key sequences (`Ctrl-w h`, `g t`) resolved before `update` sees
+- **`Chords`** — key sequences (`g t`, `g ,`) resolved before `update` sees
   them, so `update` never handles a partial state. This is the layer that would
   have made the `Ctrl-w h → HELP tab` bug impossible rather than fixable.
 - **`Metrics`** — per-`Msg` update time and frame time, drawn by a widget. Free

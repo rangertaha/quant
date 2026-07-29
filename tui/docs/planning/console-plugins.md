@@ -11,40 +11,47 @@ DAG and its JSONL framing are assumed here, not restated.
 
 ---
 
-## 1. What is wrong with what exists
+## 1. What was wrong with what existed
 
-The console has three extension points that were designed separately and cost
+**This section describes the console as it stood *before* the data layer was
+deleted** (`fc57b33`, "console: delete the data layer, keep the window manager",
+following `a3e6728`). None of the code named below is in the tree any more. It is
+kept in the present because it is the motivating argument for everything after
+it: the design in §2 onwards is an answer to these three costs, and a reader who
+cannot see what was being paid for cannot judge whether the answer is worth it.
+
+The console had three extension points that were designed separately and cost
 three times what one would.
 
-**A widget kind conflates three things.** `kind` names where rows come from,
-what shape they have, and how they are drawn — so every new data feed cost a
+**A widget kind conflated three things.** `kind` named where rows came from,
+what shape they had, and how they were drawn — so every new data feed cost a
 Rust type, and every such type had to re-inherit the grid contract by hand. That
-is why `Widget` has 22 methods of which 19 are defaults, and why the doc comment
-on each default is a list of what broke when one widget forgot it: the mouse
+is why `Widget` had 22 methods of which 19 were defaults, and why the doc comment
+on each default was a list of what broke when one widget forgot it: the mouse
 dead over three panes, a search buffer eaten by the app's key leaders, a widget
-reporting `edit` mode with no config to draw. The working tree has already
-deleted eleven of those widgets. The remaining four are the same shape.
+reporting `edit` mode with no config to draw. Every widget in the tree was the
+same shape, which is why the deletion could take all of them and the trait
+together in one commit rather than one at a time.
 
-**There are two ingress paths that do the same job.** `fetch.rs` polls routes
-into a `Snapshot`; `source::Supervisor` runs drivers that produce rows. A widget
-declares `DataKey::Route` or `DataKey::Source` and the console keeps two maps
-that must never share a key space. One of the two is redundant.
+**There were two ingress paths that did the same job.** `fetch.rs` polled routes
+into a `Snapshot`; `source::Supervisor` ran drivers that produced rows. A widget
+declared `DataKey::Route` or `DataKey::Source` and the console kept two maps
+that had to never share a key space. One of the two was redundant.
 
-**The config editor is written by hand, per feature.** `config_modal.rs` is
+**The config editor was written by hand, per feature.** `config_modal.rs` was
 ~3,400 lines of tabs — SOURCE, FILTERS, ALERTS, ACTIONS, KEYMAP — each knowing
-the shape of what it edits. A new kind of configurable thing costs a new tab.
+the shape of what it edited. A new kind of configurable thing cost a new tab.
 
-Underneath all three is one missing idea: **nothing declares itself.** The
-console knows what a source can do because a Rust author wrote it down in the
-console.
+Underneath all three was one missing idea: **nothing declared itself.** The
+console knew what a source could do because a Rust author had written it down in
+the console.
 
-### The consequence: every new feed is a recompile
+### The consequence: every new feed was a recompile
 
-That is the practical cost, and it is the argument for the whole design. Adding
-a data feed today means editing `build`/`catalog`, writing a widget type,
-possibly adding a config tab, adding a cargo feature for its driver's
-dependency — and shipping a new binary. Everyone who wants that feed waits for
-a release.
+That was the practical cost, and it is the argument for the whole design. Adding
+a data feed meant editing `build`/`catalog`, writing a widget type, possibly
+adding a config tab, adding a cargo feature for its driver's dependency — and
+shipping a new binary. Everyone who wanted that feed waited for a release.
 
 Under this design a feed is **a file and a process**. The console does not
 change, does not recompile, and does not need to know the feed exists: the node
@@ -90,9 +97,10 @@ a week or for four seconds.
 
 It also creates one obligation. A pane fed by a *completed* task holds real data
 that has stopped being live, which on screen looks exactly like a wedged
-service. `source::Supervisor`'s `State` exists for precisely this reason and the
-rule carries over unchanged: **`stopped` and `running but quiet` must never
-render alike.**
+service. `source::Supervisor`'s `State` existed for precisely this reason — that
+is the evidence the rule is load-bearing rather than tidiness, and it carries
+over unchanged even though the supervisor itself is gone: **`stopped` and
+`running but quiet` must never render alike.**
 
 ---
 
@@ -334,7 +342,7 @@ than what it replaced.
 
 | Tab today | After |
 |---|---|
-| SOURCE | `params[]`, rendered by the form renderer — including the existing edtui box for a `query` param |
+| SOURCE | `params[]`, rendered by the form renderer — including a multi-line box for a `query` param, the one part of the old SOURCE tab worth rebuilding (it was an `edtui` editor; that dependency went with the tab) |
 | FIELDS | checkbox list from `tags[] + fields[]`; order and visibility are the pane's |
 | ACTIONS | enable/disable from `actions[]`, ids namespaced by node |
 | FILTERS / ALERTS | built from the known field list with a **picker**, not typed as text |
@@ -484,7 +492,11 @@ their order, filters, sort, cursor, alerts, and the view itself.
 
 ## 7. What this retires
 
-| Today | After |
+The left column is the pre-deletion tree (see §1); the deletion removed it
+without building the right column, so this is still the list of what has to come
+back in a different shape, not a list of work already done.
+
+| Before (`fc57b33`) | After |
 |---|---|
 | `fetch.rs` `Fetcher` + `Snapshot` (two maps) | one bus with retained series |
 | `DataKey::Route` \| `DataKey::Source` | a topic subscription |
@@ -544,19 +556,22 @@ nobody spends time on them.
 **Redraw amplification.** If a published point can trigger a redraw, a 5,000
 points/second feed is 5,000 tile-tree walks per second, each calling every
 pane's `render`. This is the failure mode that makes a TUI unusable, and it is
-not hypothetical — it is why `fetch.rs` drains on a tick today and why the perf
-widget counts "redrawn unchanged" at all.
+not hypothetical — it is why `fetch.rs` drained on a tick rather than on arrival,
+and why `perf.rs` counts "redrawn unchanged" at all. That counter survived the
+deletion, so the evidence will still be there the first time a node publishes.
 
 **The rule: the bus never triggers a redraw.** It accepts points and updates
 state; the run loop drains on its own cadence and draws at most one frame,
 only if something changed. A node's rate then affects CPU spent parsing and
 nothing else — the draw cost is bounded by the frame rate, not by the feed.
 
-**Per-frame re-projection.** This is the bigger one and it is inherited: today
-every grid-backed widget rebuilds its columns and rows from the snapshot on
-*every frame*, in `grid_data`. That is fine for a route returning 40 rows and
-ruinous for 2,000 retained series across six panes at 60fps — roughly 720,000
-row constructions per second before anything is drawn.
+**Per-frame re-projection.** This is the bigger one, and it is the trap the old
+data layer fell into rather than a hypothetical: every grid-backed widget rebuilt
+its columns and rows from the snapshot on *every frame*, in `grid_data`. That was
+fine for a route returning 40 rows and would be ruinous for 2,000 retained series
+across six panes at 60fps — roughly 720,000 row constructions per second before
+anything is drawn. A replacement that reprojects per frame reintroduces it at a
+scale the old one never reached.
 
 **The fix is §6's fan-out.** The bus materialises **one `Table` per topic**,
 updated incrementally as points arrive, and carries a **version counter**. A
@@ -641,8 +656,9 @@ windowed pane multiplies that by points-per-window. Nothing above states a cap.
 Invariant 6 is "bounded everywhere" and this codebase's notes say it has found
 that class four times. Starting points, to be argued with: `series_max` 2,000
 per topic (declared in `retain`, capped by the console regardless of what a node
-asks for), window 5,000 points — which is what `source::WINDOW` already is — and
-a global byte budget above both, since the per-topic caps multiply.
+asks for), window 5,000 points — the figure the deleted `source::WINDOW` had
+settled on, so it is a number with a season of use behind it rather than a guess —
+and a global byte budget above both, since the per-topic caps multiply.
 
 **3. `decimal` as a wire type.** §4 recommends a string with a declared scale.
 It needs to be settled before the first node emits a price, because changing it

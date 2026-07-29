@@ -1,9 +1,10 @@
 //! [`Table`] — the one shape tabular data takes in the console.
 //!
-//! Every grid-backed widget answers the same question ("what are the columns
-//! and rows this frame?") and every one of them used to answer it as a bare
-//! `(Vec<Column>, Vec<GridRow>)`. Seven of those, plus the data sources, plus
-//! the grid on the receiving end. A tuple is a type with no name, which means:
+//! Everything grid-backed answers the same question ("what are the columns and
+//! rows this frame?") and every one of them used to answer it as a bare
+//! `(Vec<Column>, Vec<GridRow>)` — seven widgets and the data sources behind
+//! them, plus the grid on the receiving end. A tuple is a type with no name,
+//! which means:
 //!
 //! - the rules that hold BETWEEN the two halves — every row has one cell per
 //!   column, a row's `key` is unique — have nowhere to live, so each producer
@@ -13,9 +14,14 @@
 //! - and the two halves can be swapped at a call site with no complaint from
 //!   the compiler beyond a type error if they happen to differ.
 //!
-//! So: one named type, one set of constructors, one set of invariants. A widget
-//! builds a `Table`, a data source produces a `Table`, the grid renders a
-//! `Table`.
+//! So: one named type, one set of constructors, one set of invariants —
+//! whatever builds rows builds a `Table`, and the grid renders a `Table`.
+//!
+//! Those seven widgets and their sources are deleted; the type outlived them on
+//! purpose, because it is the contract the replacement is written against. The
+//! planned `View::render(&self, t: &Table)` of
+//! `docs/planning/console-plugins.md` §6 takes exactly this, so the argument
+//! above is about the NEXT set of producers as much as the last.
 //!
 //! The type deliberately stays *dumb*: it is presentation-ready text plus tones,
 //! not a query engine. Filtering, search, highlight rules and sorting belong to
@@ -227,10 +233,13 @@ impl From<(Vec<Column>, Vec<GridRow>)> for Table {
 /// on that row. `Gt`/`Lt` survived on a text fallback, which is why it went
 /// unnoticed — half of an operator's rules worked.
 ///
-/// ONE definition, used by every row builder: `widget::gnum` for server routes,
-/// `json::row` for JSON sources, and the sqlite driver. It was fixed in
-/// `gnum` alone first, which left the source path — the one every data source
-/// actually uses — still broken.
+/// ONE definition, for every row builder there is. There were three when this
+/// was written — `widget::gnum` for server routes, `json::row` for JSON
+/// sources, and the sqlite driver — and it was fixed in `gnum` alone first,
+/// which left the source path, the one every data source actually used, still
+/// broken. Two of the three are deleted; the rule stays here rather than
+/// folding back into `json`, so the next producer inherits it instead of
+/// re-deriving it.
 pub fn number_of(v: Option<&Value>) -> Option<f64> {
     match v? {
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),

@@ -1,4 +1,4 @@
-//! The keymap as a sequence trie — vim-nested key resolution (tiling.md §4).
+//! The keymap as a sequence trie — vim-nested key resolution.
 //!
 //! # The rule: i3 for the tiling system, vi for everything inside it
 //!
@@ -6,7 +6,7 @@
 //!
 //! | Layer | Feel | Keys |
 //! |---|---|---|
-//! | Windows — navigate and arrange panes | **i3** | `Alt`-modified: `alt-hjkl` focus, `alt-HJKL` move, `alt-v`/`alt-s` split, `alt-e` toggle, `alt-f` float, `alt-1..9` workspaces |
+//! | Windows — navigate and arrange panes | **i3** | `Alt`-modified: `alt-hjkl` focus, `alt-HJKL` move, `alt-v`/`alt-b` split, `alt-e` split-toggle, `alt-f` fullscreen, `alt-space` float, `alt-1..9` workspaces |
 //! | Content — act inside the focused widget | **vi** | bare keys: `hjkl`, `e`, `v`, `/`, `y`, `dd`, `g t` |
 //! | Application — tell the console to do something | **vi** | the `:` line: `:w`, `:q`, `:events` |
 //!
@@ -24,11 +24,12 @@
 //! into a [`Pending`] state; each returns [`Resolve::Pending`] (a prefix of
 //! some binding — keep waiting, show which-key), [`Resolve::Action`] (a
 //! sequence completed, with any leading vim count), or [`Resolve::None`] (no
-//! binding — reset). `Ctrl-w` is just one branch; `dd`/`gt` are ordinary
-//! sequences; leading digits are counts. Bindings are data: defaults here,
-//! overlaid by the local keybinding file (precedence: user > defaults). The
-//! insert/normal boundary is the app's
-//! call — in insert state it does not consult the trie at all.
+//! binding — reset). Nothing here privileges a leader key: the defaults bind
+//! single Alt chords, `dd`/`gt` are ordinary sequences, a leader an operator
+//! adds is just a longer one, and leading digits are counts. Bindings are data:
+//! defaults here, overlaid by the local keybinding file (precedence: user >
+//! defaults). The insert/normal boundary is the app's call — in insert state it
+//! does not consult the trie at all.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -194,7 +195,7 @@ pub fn parse_binding(
     })
 }
 
-/// One entry of the local `keybindings.toml` (tiling.md §9a): the operator's
+/// One entry of the local `keybindings.toml`: the operator's
 /// bindings, which win over the defaults.
 #[derive(serde::Deserialize)]
 struct BindingEntry {
@@ -392,7 +393,7 @@ impl Default for Keymap {
 
 impl Keymap {
     /// Overlay user bindings: a user entry with the same (mode, seq) replaces a
-    /// default; otherwise it is added. User always wins (tiling.md §9a).
+    /// default; otherwise it is added. User always wins.
     pub fn overlay(&mut self, user: Vec<Binding>) {
         for b in user {
             if let Some(existing) = self
@@ -725,7 +726,7 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-B", "layout-cols", "cols"),
         b("normal", "alt-q", "close", "close"),
         b("normal", "alt-d", "add", "add widget"),
-        // A DATA GRID with no questions asked. `alt-n` opens the picker to
+        // A DATA GRID with no questions asked. `alt-d` opens the picker to
         // choose among kinds; this key already knows which kind it wants, and a
         // grid is the one an operator adds most. Modified, so it is a WINDOW
         // command by the hybrid's rule — adding a pane is arranging the console,
@@ -735,11 +736,11 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-=", "equalize", "equalize"),
         b("normal", "alt-+", "resize-grow", "grow"),
         b("normal", "alt--", "resize-shrink", "shrink"),
-        // i3 binds `$mod+e` to `layout toggle split`, so the same letter under
-        // the window leader means the same thing here.
+        // i3 binds `$mod+e` to `layout toggle split`, so the same letter on
+        // the window layer means the same thing here.
         b("normal", "alt-e", "layout-toggle-split", "split ⇄"),
         // i3: `$mod+Shift+space` floats a window, `$mod+space` moves focus
-        // between the layers. Same idea under the window leader.
+        // between the layers. Same idea on the window layer.
         // i3's `$mod+f`.
         b("normal", "alt-f", "fullscreen", "fullscreen ⇄"),
         // i3 puts floating toggle on `$mod+Shift+space`; space is the console's
@@ -754,18 +755,20 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-w", "layout-tabbed", "tabbed"),
         b("normal", "alt-s", "layout-stacked", "stacked"),
         // Rename, in place. `,` on each leader, the way `tmux` spells
-        // rename-window: the leader says WHAT is being renamed, so the same
-        // finger movement means "name this pane" under the window leader and
-        // "name this tab" under the tab leader.
+        // rename-window: the prefix says WHAT is being renamed, so the same
+        // finger movement means "name this pane" on the window layer (`alt-,`)
+        // and "name this tab" under the `g` tab leader.
         b("normal", "alt-,", "rename widget", "rename pane"),
-        // The fuzzy finder over what is open, on its own key rather than under
-        // the `ctrl-w` window leader: it is how you GET to a pane, which is
-        // reached far more often than any of the commands that rearrange them,
-        // and a two-key sequence for the most-used motion is one key too many.
+        // The fuzzy finder over what is open, on its own key rather than behind
+        // a leader: it is how you GET to a pane, which is reached far more often
+        // than any of the commands that rearrange them, and a two-key sequence
+        // for the most-used motion is one key too many. That reasoning is why
+        // the window layer took single Alt chords in the first place — see the
+        // MOD KEY note at the top of this list.
         //
         // `ctrl-r` because it is the reverse-search reflex — the chord every
         // shell binds to "find me the thing I am thinking of", which is exactly
-        // what this does. `ctrl-w r` (resize mode) is a different key and stays
+        // what this does. Resize mode is `alt-r`, a different key, and stays
         // where it is.
         b("normal", "ctrl-r", "find", "find a pane"),
         // tabs

@@ -1,6 +1,6 @@
 //! The pane kinds the console can place.
 //!
-//! ONE list. The `Ctrl-w n` picker offers these, the finder searches them,
+//! ONE list. The `alt-d` picker offers these, the finder searches them,
 //! `:events` and `:perf` name them, and the default layout is built from them.
 //! Before this existed the picker built its list one way, the commands named
 //! kinds as string literals a second way, and the default layout a third — so a

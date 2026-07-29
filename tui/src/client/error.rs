@@ -1,4 +1,5 @@
-//! Typed errors, each mapping to a status code from docs/reference/status-codes.md.
+//! Typed errors, each mapping to a stable status code — the same vocabulary the
+//! server uses, because this module is a copy of the server's.
 //!
 //! TEACHES (Rust): `thiserror` derives `std::error::Error` and `Display` from
 //! attributes. Errors are *values* with a type, not strings — which is what
@@ -80,7 +81,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// The status code from docs/reference/status-codes.md, for exit codes and alerting.
+    /// The stable status code, for exit codes and alerting.
     pub fn code(&self) -> &'static str {
         match self {
             Error::InvalidSymbol(_) => "VALIDATION.UNKNOWN_INSTRUMENT",

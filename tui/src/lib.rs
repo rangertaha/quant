@@ -1,17 +1,20 @@
-//! `quant-tui` — the operator console, as a library.
+//! `quantui` — the operator console, as a library.
 //!
 //! A client, not an engine. It reads and writes through the control plane of a
-//! running `quant serve`, or reads a database or stream directly through a data
-//! source ([`console::source`]); nothing here can open the catalogue, the event
-//! store, or the auth database, because the crate that knows how to do those
-//! things is not a dependency (see Cargo.toml).
+//! running `quant serve`; nothing here can open the catalogue, the event store,
+//! or the auth database, because the crate that knows how to do those things is
+//! not a dependency (see Cargo.toml). The data sources that once read a
+//! database or a stream directly are deleted; their replacement — plugin
+//! processes speaking a point model over stdio — is designed but not built (see
+//! `docs/planning/console-plugins.md`), and it keeps the same property: the
+//! console talks to something else, it does not open storage itself.
 //!
 //! **Why a library at all**, for a crate whose product is a binary: without
 //! one, `dead_code` cannot see `#[cfg(test)]` usage. Every item a module exposes
 //! and only its own tests exercise reads as dead, which forces blanket
 //! `allow(dead_code)` markers — and a blanket allow is a place a genuinely
 //! unused item can hide. As a library, the public surface is public and the
-//! lint means what it says again. It also makes `cargo test -p quant-tui --lib`
+//! lint means what it says again. It also makes `cargo test -p quantui --lib`
 //! work, so a filtered test run no longer has to name a binary target.
 //!
 //! The binary is thin: `quantui` parses arguments and calls

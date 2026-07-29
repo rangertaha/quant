@@ -1,13 +1,16 @@
 # The console's architecture
 
-`quant-tui` is a **client**, not an engine. It reads and writes through the
+`quantui` is a **client**, not an engine. It reads and writes through the
 control plane of a running `quant serve` and cannot open the catalogue, the
 event store or the auth database — the crate that knows how to do those things
 is deliberately not a dependency. That single constraint is why the crate has
-185 dependencies against the engine's 604, and it is worth defending in review: a
-`use quant::…` in this crate is an architectural regression, not a convenience.
-The number was 219 until recently and fell because the data layer was deleted —
-`rusqlite` and the `sqlite` cargo feature went with the driver that needed them.
+**174 dependencies against the engine's 604** — counted as the unique packages in
+`cargo tree -p <crate> --edges normal --prefix none | sed 's/ (\*)$//' | sort -u`,
+so dev- and build-dependencies are excluded and a repeated subtree is one entry —
+and it is worth defending in review: a `use quant::…` in this crate is an
+architectural regression, not a convenience. The count fell again when the data
+layer was deleted: `surrealdb` left the tree entirely, and `rusqlite` and the
+`sqlite` cargo feature went with the driver that needed them.
 
 One binary, `quantui` — the operator console (`src/console/`). The crate is also
 a library, so `#[cfg(test)]` usage is visible to `dead_code` and a blanket
@@ -34,6 +37,14 @@ no data layer at all, on purpose.
   Pure data; every layout operation is a method on it. A leaf holds a
   `WidgetSpec` — a `kind` string plus a config map — which is what a pane's
   binding is *saved* as, whatever ends up reading it.
+- **`kind.rs`** — the catalogue of placeable pane kinds (`health`, `perf`,
+  `table`, `empty`), and the *only* place that list exists. `config.rs` validates
+  a template's `kind` against it, `tiling.rs` builds the picker and the finder
+  from it, and `render.rs` asks it what a kind with no producer should say. Three
+  places used to enumerate the kinds separately, so a kind could be placeable but
+  unreachable by name, or named by a `:` command and absent from the picker. It
+  is also the seam for §3's replacement: when nodes declare themselves, `catalog`
+  reads the registry instead of a compiled-in array and the array goes away.
 - **`tiling.rs`** — the App. Owns the tree, all transient UI state, and the event
   loop. It is by far the largest module in the crate; §5 says what that costs.
 - **`render.rs`** — the draw walk. A function of the tree plus a `Ctx`, which
@@ -52,8 +63,11 @@ no data layer at all, on purpose.
 - **`chrome.rs`** — status bar, `:` line, completion popup, which-key drawer.
 - **`ui.rs`** — the shared drawing primitives everything above composes from:
   modal frames, rails, text inputs, selects, windowing arithmetic, the meter.
-- **`trie.rs`** — the sequence-trie keymap (`Ctrl-w h`, `g t`) and the
-  `keybindings.toml` overlay on it.
+- **`trie.rs`** — the sequence-trie keymap (`g t`, `g ,`) and the
+  `keybindings.toml` overlay on it. Only the vim-side tab motions are actual
+  sequences; the window commands are single `Alt` chords, i3-style (`alt-h`,
+  `alt-v`, `alt-1`), because a leader made the most-used motion in a tiling
+  console two keystrokes for no benefit.
 - **`command.rs` / `complete.rs`** — the `:` command table and its
   context-sensitive completion.
 - **`action.rs`** — row actions: what `Enter` offers on a grid's selection,
@@ -161,11 +175,14 @@ derived from the data itself, and that half is currently missing along with the
 rest of the data layer.
 
 **Input ownership is a VALUE, not an ordering.** `Owner::ALL` is the precedence
-list — `Help`, `Rename`, `Palette`, `CommandLine`, `Form`, `Relations`, `Picker`,
-`ActionMenu`, `Dropdown`, `TextField`, `WidgetRaw` — `overlay_active` is the
-per-owner predicate, and `App::input_owner()` is the first active entry (or
+list — `Help`, `Rename`, `Palette`, `CommandLine`, `Picker` — `overlay_active` is
+the per-owner predicate, and `App::input_owner()` is the first active entry (or
 `Owner::None`). `handle_key` dispatches on it. **Every shortcut lives under
 `Owner::None`**, so it is structurally unable to fire while anything is typing.
+The list was twice this long before the data layer went: the owners that belonged
+to the widget layer and its config editor (a form, a relations pane, a row-action
+menu, a dropdown, a raw-capturing pane) went with them. The rule is unchanged and
+the list is the thing that grows back, one entry per owner, as surfaces return.
 
 **And the PAINTER reads the same list.** `overlay_layers()` is `Owner::ALL`
 reversed, so whoever holds the keyboard is painted last and nothing covers them.
@@ -174,8 +191,9 @@ whose order *was* the z-order, with nothing tying it to the precedence list — 
 the two disagreed in three places. An owner active but not drawn is a frozen
 console, and an owner drawn under something else is a keystroke going somewhere
 the operator cannot see; both have shipped. `Owner::layer` maps owners to what
-draws them, which is not one-to-one: a rename and a raw-capturing pane draw in
-place rather than as overlays.
+draws them, which is not one-to-one: `Rename` and `None` both map to
+`Layer::InPlace`, because a rename is drawn *inside* the pane's border rather
+than as an overlay over it.
 
 This used to be a chain of twenty `if … { return }` blocks whose correctness was
 the order they happened to sit in, with nothing anywhere stating what the order
@@ -187,9 +205,10 @@ owner never saw the key, the compiler was happy and every test passed.
 
 Two things it does not cover, on purpose:
 
-- A **pending key sequence** is not ownership — it is a leader mid-flight, so
-  `Dropdown` and `WidgetRaw` stand aside while one is building and the trie gets
-  its second key.
+- A **pending key sequence** is not ownership — it is a leader mid-flight, so an
+  owner that would otherwise swallow the second key stands aside while one is
+  building. `Picker` is the only one left that does (`overlay_active`); the
+  others that had to were the widget layer's, and went with it.
 - Anything an in-pane editor binds checks the same "am I editing" predicate, for
   the same reason.
 
@@ -370,7 +389,7 @@ Per-leaf editor state, swapped on focus, was the fix; the hand-written editor it
 belonged to has since been deleted with the rest of the data layer. The lesson is
 worth carrying into whatever replaces it: the swap had to happen at the start
 AND end of both `handle_key` and `handle_mouse`, because the key just handled may
-be *what moved focus* (`Ctrl-w l`), and the next reader must not see the state of
+be *what moved focus* (`alt-l` today), and the next reader must not see the state of
 the pane that was left. Parked state had to be dropped when a leaf stopped
 editing, so a leaf id reused by a later pane could not inherit an editor.
 
@@ -399,11 +418,16 @@ longer land on the status bar or the danger banner riding in it. Held by
 
 ### 6f. Doc references in the source outlived the docs
 
-Several module headers cite documents that no longer exist — `widget-interaction.md`,
-`tiling.md`, `docs/dia/widget.png`, and the repository-level
-`docs/reference/status-codes.md` that `src/client/` was copied alongside. The
-claims those headers make are still accurate; the pointers are not. This is worth
-a sweep, not a rewrite.
+Three module headers still cite documents that no longer exist:
+`widget-interaction.md` (`grid.rs`), `tiling.md` (`trie.rs`, `persist.rs`), and
+the repository-level `docs/reference/status-codes.md` that `src/client/` was
+copied alongside (`client/error.rs`, `client/status.rs`). The claims those
+headers make are still accurate; the pointers are not. This is worth a sweep, not
+a rewrite.
+
+The fourth pointer this section used to list, `docs/dia/widget.png`, is gone —
+the widget module that cited it was deleted, and no file under `src/` names it
+any more.
 
 ## 7. Testing
 

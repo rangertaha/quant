@@ -1,13 +1,24 @@
-//! The **Grid** — the shared interaction substrate every data widget embeds
-//! (widget-interaction.md). A widget hands the grid its columns and rows each
-//! frame; the grid owns all interaction: modes, cursor, scroll, search, column
-//! visibility, and highlight rules — so every widget behaves the same.
+//! The **Grid** — the shared interaction substrate for anything tabular.
 //!
-//! State split: the host rebuilds `columns`/`rows` from the snapshot each call
-//! (pure), while the grid keeps the *interaction* state (mode, cursor, search,
-//! config) across refreshes. `handle_key` mutates it, `render` reads it. Scroll
-//! offsets are derived from the cursor + area each render, so there is no scroll
-//! state to keep in sync.
+//! The grid owns all interaction over a table: modes, cursor, scroll, search,
+//! column visibility, and highlight rules. It is deliberately the ONLY place
+//! those live, because that is what makes every tabular pane behave the same —
+//! when each producer of rows carried its own cursor and its own search, they
+//! disagreed, and an operator learned the console one pane at a time.
+//!
+//! **Nothing drives it right now.** The widget layer that used to hand it
+//! columns and rows each frame was deleted with the rest of the data layer; the
+//! `Pane` + `View` of `docs/planning/console-plugins.md` §6 is what will hand
+//! them over next, and it is designed, not built. The grid is kept whole and
+//! kept tested in the meantime: it never depended on where rows came from, and
+//! it is the piece the replacement is meant to plug into rather than re-derive.
+//!
+//! State split, and it is the reason the grid survives a producer swap: whoever
+//! drives it rebuilds `columns`/`rows` from scratch each call (pure), while the
+//! grid keeps the *interaction* state (mode, cursor, search, config) across
+//! refreshes. `handle_key` mutates it, `render` reads it. Scroll offsets are
+//! derived from the cursor + area each render, so there is no scroll state to
+//! keep in sync.
 
 use std::collections::BTreeSet;
 
@@ -93,7 +104,7 @@ pub struct GridRow {
     pub cells: Vec<GridCell>,
 }
 
-/// The interaction mode of a grid (widget-interaction.md).
+/// The interaction mode of a grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -1922,12 +1933,15 @@ impl Grid {
 
     /// Render the grid to semantic rows: a header, then the visible row window,
     /// with the cursor row toned `Focus` and highlight rules applied elsewhere.
-    /// The pane keeps showing its DATA in every mode, including edit. The
-    /// config editor is the floating modal
-    /// ([`super::config_modal`]), which draws over the layout — so an operator
-    /// editing a filter can still see the rows it applies to. The grid used to
-    /// replace its own content with a sectioned editor here, which hid exactly
-    /// the data being configured.
+    /// The pane keeps showing its DATA in every mode, including edit — the
+    /// grid never replaces its own content with an editor. It used to, with a
+    /// sectioned editor drawn here in place of the rows, which hid exactly the
+    /// data being configured; the fix was to put the editor in a floating modal
+    /// over the layout instead. That modal (`config_modal.rs`) is deleted along
+    /// with the rest of the data layer and its generated replacement is
+    /// designed, not built (`docs/planning/console-plugins.md` §5) — but the
+    /// constraint it was built to satisfy belongs to the grid, so it is
+    /// recorded here rather than travelling with the editor.
     pub fn render(&self, columns: &[Column], rows: &[GridRow]) -> Vec<Row> {
         let vcols = self.visible_columns(columns);
         if vcols.is_empty() {

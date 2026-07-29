@@ -236,7 +236,7 @@
   <rect class="note" x="24" y="666" width="1112" height="76" rx="6"/>
   <text class="t-box"  x="34" y="686">§9  WHY THE PROJECTION HAPPENS ONCE</text>
   <text class="t-note" x="34" y="704">A design that projects per pane makes the second view of a feed cost as much as the first: every grid-backed widget rebuilding its columns and rows every frame is</text>
-  <text class="t-note" x="34" y="717">roughly 2 000 retained series × 6 panes × 60 fps ≈ 720 000 row constructions per second before anything is drawn — which is what grid_data does today. With one</text>
+  <text class="t-note" x="34" y="717">roughly 2 000 retained series × 6 panes × 60 fps ≈ 720 000 row constructions per second before anything is drawn — which is what grid_data used to do. With one</text>
   <text class="t-note" x="34" y="730">Table per topic plus a version counter, the second, third and fourth view are nearly free. Measure it with :perf against gen.py at a hostile rate before steps 5–10.</text>
 
   <!-- ============ legend ============ -->

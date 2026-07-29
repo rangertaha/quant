@@ -153,7 +153,7 @@
 
   <rect class="field" x="730" y="248" width="410" height="34" rx="3"/>
   <text class="t-mono" x="738" y="266">query    [ SELECT … ]</text>
-  <text class="t-note" x="900" y="266">query param ⇒ the existing edtui box</text>
+  <text class="t-note" x="900" y="266">query param ⇒ a multi-line query box</text>
 
   <rect class="field" x="730" y="290" width="410" height="46" rx="3"/>
   <text class="t-mono" x="738" y="308">fields   ☑ last  ☑ bid  ☐ size</text>

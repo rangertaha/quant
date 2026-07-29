@@ -1,10 +1,14 @@
 //! Turning arbitrary JSON into a table.
 //!
-//! Three drivers need the same answer to the same question — an HTTP endpoint,
-//! an SSE frame and an InfluxDB response all hand back JSON that has to become
-//! columns and rows — so the rule lives here once. Written separately in each
-//! driver it would drift: three slightly different ideas of where the records
-//! are, and three different column orders for the same payload.
+//! Anything that hands the console JSON needs the same answer to the same
+//! question — where are the records, and what are the columns — so the rule
+//! lives here once. It was written for three drivers at once (an HTTP endpoint,
+//! an SSE frame, an InfluxDB response), and the reason for one copy is what the
+//! three of them showed: written separately they drift, into slightly different
+//! ideas of where the records are and different column orders for the same
+//! payload. Those drivers are gone with the rest of the data layer; the planned
+//! plugin nodes speak JSONL (`docs/planning/console-plugins.md`), so the same
+//! question is asked again by more callers, not fewer.
 //!
 //! The shape rule, in order:
 //!
@@ -24,7 +28,7 @@
 //! by default but an `IndexMap` under the `preserve_order` feature — and features
 //! unify across a workspace, so another crate turning it on would silently
 //! change this console's column order. Relying on the map's own iteration order
-//! made `cargo test -p quant-tui` and `cargo test --workspace` disagree. Column
+//! made `cargo test -p quantui` and `cargo test --workspace` disagree. Column
 //! order is presentation this module owns; it must not be a function of who else
 //! is in the build graph.
 
