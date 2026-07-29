@@ -52,6 +52,46 @@ struct Cli {
     /// [default: the unnamed default layout]
     #[arg(long, short = 'p', value_name = "NAME")]
     profile: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+/// Subcommands. Absent means "run the console", which is what the binary is
+/// for — a tool that made its main job a subcommand would be one every operator
+/// types four extra characters into forever.
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Check a node against the plugin contract and report what is wrong.
+    ///
+    /// With no arguments it reads stdin, so a node can be piped at it. Given a
+    /// `.jsonl`/`.ndjson` file it replays a capture. Given anything else it
+    /// RUNS it — `quantui validate gen.py --count 5` — because the point is to
+    /// check a node you are writing.
+    Validate {
+        /// A capture to replay, or a node to run and its arguments.
+        #[arg(
+            value_name = "FILE | COMMAND",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<String>,
+
+        /// Stop after this many lines.
+        ///
+        /// A service is defined by not exiting, so reading to EOF would only
+        /// ever terminate for nodes that are already well behaved.
+        #[arg(long, short = 'n', value_name = "N", default_value_t = 200)]
+        limit: usize,
+
+        /// The node's config file [default: <config>/console/nodes/<name>.toml].
+        #[arg(long, value_name = "FILE")]
+        node_config: Option<std::path::PathBuf>,
+
+        /// Ignore any stored config and validate the node as it starts bare.
+        #[arg(long, conflicts_with = "node_config")]
+        no_config: bool,
+    },
 }
 
 #[tokio::main]
@@ -64,6 +104,16 @@ async fn main() {
         client::paths::set_config_dir(dir);
     }
 
+    if let Some(Command::Validate {
+        args,
+        limit,
+        node_config,
+        no_config,
+    }) = cli.command
+    {
+        std::process::exit(validate(&args, limit, node_config, no_config));
+    }
+
     // The console owns the alternate screen and restores it on every exit path,
     // so by the time an error surfaces here the terminal is usable again and a
     // plain stderr line is readable.
@@ -71,6 +121,73 @@ async fn main() {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
+}
+
+/// `quantui validate` — returns the process exit code.
+///
+/// Non-zero when anything FATAL was found, so this is usable in CI and in a
+/// pre-commit hook. Warnings do not fail it: a node printing a banner on stdout
+/// is worth telling someone about and is not a reason to break their build.
+fn validate(
+    args: &[String],
+    limit: usize,
+    node_config: Option<std::path::PathBuf>,
+    no_config: bool,
+) -> i32 {
+    use quantui::node::{config, validate as v};
+
+    let source = v::Source::from_args(args);
+
+    // The node's stored config, by the node's NAME — `gen.py`, `./bin/gen.py`
+    // and `/usr/local/bin/gen.py` are one node with one configuration, so the
+    // path it was launched by must not decide which file is read.
+    let (config, config_from) = if no_config {
+        (config::NodeConfig::default(), None)
+    } else {
+        let path = node_config.unwrap_or_else(|| {
+            let name = match &source {
+                v::Source::Run(a) => a.first().cloned().unwrap_or_default(),
+                v::Source::File(p) => p.display().to_string(),
+                v::Source::Stdin => String::new(),
+            };
+            config::path_for(&name)
+        });
+        match config::NodeConfig::load(&path) {
+            Ok(c) => {
+                let found = path.exists().then(|| path.display().to_string());
+                (c, found)
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        }
+    };
+    if let Some(p) = &config_from {
+        eprintln!("config: {p}");
+    }
+
+    // The STORED values, not the effective ones: declared defaults cannot be
+    // applied yet, because the manifest that declares them has not arrived.
+    // That is the real order and the console will follow it too — send what is
+    // stored, learn what was declared, then reconcile.
+    let lines = match v::read_lines(&source, limit, &config.values) {
+        Ok(l) => l,
+        Err(e) => {
+            // Name what it tried to do. "No such file or directory" on its own
+            // does not say whether it looked for a capture or a program.
+            let what = match &source {
+                v::Source::Stdin => "read stdin".to_string(),
+                v::Source::File(p) => format!("read {}", p.display()),
+                v::Source::Run(a) => format!("run `{}`", a.join(" ")),
+            };
+            eprintln!("error: could not {what}: {e}");
+            return 2;
+        }
+    };
+    let report = v::validate(lines, &config);
+    print!("{}", v::render(&report));
+    i32::from(!report.ok())
 }
 
 #[cfg(test)]

@@ -22,6 +22,7 @@
 
 pub mod client;
 pub mod console;
+pub mod node;
 pub mod term;
 
 /// `v` held between `lo` and `hi`, whichever way round they arrive.
