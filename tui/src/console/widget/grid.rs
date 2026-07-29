@@ -1977,7 +1977,7 @@ impl Grid {
     /// grid never replaces its own content with an editor. It used to, with a
     /// sectioned editor drawn here in place of the rows, which hid exactly the
     /// data being configured; the fix was to put the editor in a floating modal
-    /// over the layout instead. That modal (`config_modal.rs`) is deleted along
+    /// over the layout instead. That modal (`config.rs`) is deleted along
     /// with the rest of the data layer and its generated replacement is
     /// designed, not built (`docs/planning/console-plugins.md` §5) — but the
     /// constraint it was built to satisfy belongs to the grid, so it is

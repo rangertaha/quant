@@ -7,11 +7,18 @@
 //! |---|---|---|
 //! | [`paint`] | `row`, `theme`, `text`, `ui` | what drawing is made OF |
 //! | [`input`] | `trie`, `command`, `complete`, `middleware` | what a keystroke MEANS |
-//! | [`widget`] | `kind`, `grid`, `table`, `action`, `activity`, `config_modal` | what a pane can BE |
+//! | [`widget`] | `kind`, `grid`, `table`, `action`, `activity`, `config` | what a pane can BE |
 //! | [`layout`] | `tile`, `render`, `chrome`, `persist`, `tiling` | what is on screen, WHERE |
 //!
-//! Plus three that cross all of them: `config` (where the operator's files
-//! live), `settings` (what they say), `perf` (frame counters).
+//! Plus three that cross all of them: [`config`] (where the operator's files
+//! live), [`settings`] (what they say), [`perf`] (frame counters).
+//!
+//! **Two modules are called `config`** and they are not the same thing.
+//! [`widget::config`] is the editor for ONE pane's settings — the panel
+//! `Alt-c` opens. This module's own [`config`] is the operator's files on
+//! disk, `settings.toml` and its siblings, which belong to no pane. The
+//! folder is what tells them apart at a glance, which is the argument for
+//! the folders: `widget::config` needs no suffix to say what it configures.
 //!
 //! The entry point is [`layout::tiling::run`]. The order is the real
 //! constraint, not the folders: `paint` cannot know what a pane is, `tile`

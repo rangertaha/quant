@@ -59,7 +59,7 @@ use super::theme::Theme;
 /// CONTAINS the selection. Three of them computed it correctly and one iterated
 /// from the raw `top`, which is exactly the shape that keeps producing this bug:
 ///
-/// * `config_modal::render_picker_list` had it, and its fix carries a comment
+/// * `config::render_picker_list` had it, and its fix carries a comment
 ///   calling itself "the last hand-rolled copy of the rule". It was not.
 /// * `chrome::render_completion` still iterated from `c.top`. Shrink the
 ///   terminal with the ninth offer selected and the box drops to four rows: the
@@ -343,7 +343,7 @@ pub struct Rail<'a> {
 /// again, which is how a strip comes to look right and click one row off.
 ///
 /// Takes its four descriptive pieces as one [`Rail`] rather than four
-/// parameters, for the reason `config_modal::View` gives: they describe the same
+/// parameters, for the reason `config::View` gives: they describe the same
 /// menu and travel together, so a caller cannot pass one rail's labels beside
 /// another's mnemonics.
 pub fn rail(

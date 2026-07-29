@@ -507,11 +507,11 @@ enum ConfigOp {
 
 #[derive(Debug, Clone)]
 struct ConfigEdit {
-    tab: super::super::widget::config_modal::Tab,
-    side: super::super::widget::config_modal::Side,
+    tab: super::super::widget::config::Tab,
+    side: super::super::widget::config::Side,
     scroll: usize,
     /// Which of the tab's rows the cursor is on — an index into
-    /// [`super::super::widget::config_modal::rows`], not a line on screen, so a heading drawn
+    /// [`super::super::widget::config::rows`], not a line on screen, so a heading drawn
     /// between two lists cannot be selected and the marker cannot drift off the
     /// row `d` would delete.
     ///
@@ -524,18 +524,18 @@ struct ConfigEdit {
     /// draw. Same rule, and the same reason, as `View::follow_selection`.
     follow: bool,
     /// The source dropdown.
-    picker: super::super::widget::config_modal::Picker,
+    picker: super::super::widget::config::Picker,
 }
 
 impl ConfigEdit {
     fn new() -> ConfigEdit {
         ConfigEdit {
-            tab: super::super::widget::config_modal::Tab::default(),
-            side: super::super::widget::config_modal::Side::default(),
+            tab: super::super::widget::config::Tab::default(),
+            side: super::super::widget::config::Side::default(),
             scroll: 0,
             row: 0,
             follow: false,
-            picker: super::super::widget::config_modal::Picker::default(),
+            picker: super::super::widget::config::Picker::default(),
         }
     }
 }
@@ -1463,7 +1463,7 @@ impl App {
             // it. That was the `Alt-h means HELP` bug, and it is why `bare` in
             // `handle_key_inner` exists.
             Owner::Form => {
-                use super::super::widget::config_modal::{Side, Tab};
+                use super::super::widget::config::{Side, Tab};
                 use crossterm::event::KeyCode as K;
                 let Some(c) = &mut self.config else { return };
                 match k.code {
@@ -2077,7 +2077,7 @@ impl App {
         let c = self.config.as_ref()?;
         let id = self.config_target()?;
         let (_, config) = self.pane_config(id);
-        let rows = super::super::widget::config_modal::rows(c.tab, &config, &self.pane_actions(id));
+        let rows = super::super::widget::config::rows(c.tab, &config, &self.pane_actions(id));
         rows.get(c.row.min(rows.len().checked_sub(1)?)).copied()
     }
 
@@ -2094,8 +2094,7 @@ impl App {
             return;
         };
         let (_, config) = self.pane_config(id);
-        let n =
-            super::super::widget::config_modal::rows(c.tab, &config, &self.pane_actions(id)).len();
+        let n = super::super::widget::config::rows(c.tab, &config, &self.pane_actions(id)).len();
         let Some(c) = self.config.as_mut() else {
             return;
         };
@@ -4218,7 +4217,7 @@ impl App {
                 let actions = self.pane_actions(id);
                 let selection = self.config_selection();
                 let Some(c) = &self.config else { return };
-                let view = super::super::widget::config_modal::View {
+                let view = super::super::widget::config::View {
                     title: &title,
                     config: &config,
                     picker: &c.picker,
@@ -4235,11 +4234,10 @@ impl App {
                 };
                 let rect = super::super::paint::ui::centered(
                     body,
-                    super::super::widget::config_modal::FLOAT_W,
-                    super::super::widget::config_modal::FLOAT_H,
+                    super::super::widget::config::FLOAT_W,
+                    super::super::widget::config::FLOAT_H,
                 );
-                let hits =
-                    super::super::widget::config_modal::render(f, &self.theme, c.tab, &view, rect);
+                let hits = super::super::widget::config::render(f, &self.theme, c.tab, &view, rect);
                 // The offset the renderer actually USED, stored back: an offset
                 // into a list that has since shrunk snaps to the end instead of
                 // showing an empty box.
@@ -6129,7 +6127,7 @@ mod tests {
     // REMOVED WITH THE CONFIG EDITOR: `the_config_body_shows_the_row_the_
     // _cursor_is_on`, which opened the editor on a widget's FILTERS tab, walked
     // the cursor down with `j` and asserted the marked row was the one `d`
-    // deleted. `config_modal.rs` is deleted and a pane has no config to edit.
+    // deleted. `config.rs` is deleted and a pane has no config to edit.
     //
     // THE INVARIANT IS STILL LIVE and this class has already shipped twice:
     // `j`/`k` moved an edit cursor and `d` deleted the row it was on while the
@@ -7217,7 +7215,7 @@ mod tests {
     // the grammar hint was offered before the first keystroke, the typed
     // characters were drawn, a rule naming no real column was refused ON the
     // line with the text kept, and Esc ended the prompt without closing the
-    // editor. `config_modal.rs` is deleted, so none of that can be exercised.
+    // editor. `config.rs` is deleted, so none of that can be exercised.
     //
     // THE INVARIANTS ARE LIVE and console-plugins.md §5 changes only HOW a rule
     // is authored (a picker over the manifest's field list, not typed text) —
@@ -8552,7 +8550,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('C'), false));
         assert_eq!(
             app.config.as_ref().map(|c| c.tab),
-            Some(super::super::super::widget::config_modal::Tab::Actions),
+            Some(super::super::super::widget::config::Tab::Actions),
             "`C` reaches ACTIONS"
         );
         app.handle_key(key(KeyCode::Right, false));
