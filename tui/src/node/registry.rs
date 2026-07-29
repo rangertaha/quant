@@ -97,7 +97,11 @@ impl Entry {
 
 /// Where a node's file lives.
 pub fn path_for(name: &str) -> PathBuf {
-    dir().join(format!("{}.toml", sanitize(name)))
+    // `segment`, NOT `sanitize`: the argument is already a name, and `sanitize`
+    // would strip anything after a dot as an extension. `path_for("gen.v2")`
+    // returned `gen.toml`, so removing a node listed as `gen.v2` deleted a
+    // different one. See `super::config::segment`.
+    dir().join(format!("{}.toml", super::config::segment(name)))
 }
 
 /// The directory holding every node's file.
@@ -201,6 +205,46 @@ pub fn command_for(script: &str, args: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// **Addressing a node never resolves to a DIFFERENT node's file.**
+    ///
+    /// `path_for` used `sanitize`, which strips what looks like an extension —
+    /// right for deriving a name from a script path, destructive for mapping a
+    /// name back to a file. A node listed as `gen.v2` (from `gen.v2.toml`,
+    /// whose stem really is `gen.v2`) mapped to `gen`, so
+    /// `service remove gen.v2` deleted `gen.toml`, reported success, and named
+    /// the file it destroyed in the confirmation.
+    ///
+    /// The property is not "the round trip works" — `gen.v2` still has no file
+    /// of its own, and addressing it now simply finds nothing. It is that a
+    /// name never resolves to a file belonging to something else, which is the
+    /// difference between an operation that fails and one that loses data.
+    #[test]
+    fn a_dotted_name_never_addresses_another_nodes_file() {
+        assert_ne!(
+            super::path_for("gen.v2"),
+            super::path_for("gen"),
+            "a dotted name must not collide with the node it is a variant of"
+        );
+        assert_ne!(
+            super::path_for("gen.old"),
+            super::path_for("gen"),
+            "nor with anything else that shares its first segment"
+        );
+        // Ordinary names are untouched — the fix must not rename every node.
+        assert_eq!(
+            super::path_for("gen"),
+            super::dir().join("gen.toml"),
+            "a plain name still maps to its own file"
+        );
+        // And a name that could escape the directory still cannot.
+        let evil = super::path_for("../../authorized_keys");
+        assert_eq!(
+            evil.parent(),
+            Some(super::dir().as_path()),
+            "traversal is still contained: {evil:?}"
+        );
+    }
+
     use super::*;
 
     fn entry() -> Entry {

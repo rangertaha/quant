@@ -31,10 +31,29 @@ use super::schema::{ParamSpec, ParamType, Schema};
 /// console writes. The console already learned this for layout profiles; the
 /// rule is the same one.
 pub fn sanitize(name: &str) -> String {
-    let cleaned: String = Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name)
+    segment(
+        Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(name),
+    )
+}
+
+/// One safe path segment from a string that is ALREADY a name.
+///
+/// The character rule alone — no `file_stem`. That distinction is the whole
+/// point of this existing separately, and getting it wrong deleted the wrong
+/// node: [`sanitize`] strips what looks like an extension, which is correct
+/// when deriving a name from a SCRIPT PATH (`services/gen.py` → `gen`) and
+/// destructive when mapping a NAME back to its file. A node listed as `gen.v2`
+/// (from `gen.v2.toml`, whose stem really is `gen.v2`) mapped through
+/// `sanitize` to `gen`, so `service remove gen.v2` deleted `gen.toml` — a
+/// different node — and reported success.
+///
+/// Anything addressing an existing name uses this. Anything deriving a name
+/// from a path uses [`sanitize`].
+pub fn segment(name: &str) -> String {
+    let cleaned: String = name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
