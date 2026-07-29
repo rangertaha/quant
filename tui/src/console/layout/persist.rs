@@ -21,6 +21,19 @@ pub const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 struct TreeFile {
+    /// ABSENT MEANS 0 — older, not corrupt.
+    ///
+    /// Without the default, a layout file with no `version` key failed to
+    /// deserialize, and `load` routes a parse failure to `unreadable`: the
+    /// operator's layout was renamed `tree.json.bad-1` and the console booted
+    /// blank. The version gate twenty lines below already says this is the
+    /// intended reading — "a file with no version … falls through to the body"
+    /// — and it was the only half that believed it.
+    ///
+    /// The test that claimed to cover it asserted `!load(&p).read_only`, which
+    /// passes precisely BECAUSE the set-aside succeeded, so the wrong behaviour
+    /// was green.
+    #[serde(default)]
     version: u32,
     tree: NodeDto,
     /// The FLOATING layer, saved beside the tiling tree rather than inside it.
@@ -518,6 +531,43 @@ fn set_aside(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// **A layout file with no `version` LOADS — it is older, not corrupt.**
+    ///
+    /// Absent meant a failed deserialize, and `load` routes that to
+    /// `unreadable`: the operator's layout was renamed `tree.json.bad-1` and the
+    /// console booted blank. Losing a layout to a missing key is the worst
+    /// outcome available here, and the version gate already documented the
+    /// opposite intent.
+    ///
+    /// Asserts the TREE came back, not merely that loading did not set the file
+    /// aside. The old test checked `!read_only`, which is true precisely BECAUSE
+    /// the set-aside succeeded — green for the wrong reason, which is how this
+    /// survived.
+    #[test]
+    fn a_layout_with_no_version_loads_rather_than_being_set_aside() {
+        let dir = std::env::temp_dir().join(format!("quantui-ver-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let p = dir.join("tree.json");
+        std::fs::write(
+            &p,
+            r#"{"tree":{"split":"tabbed","children":[{"widget":"health"}]}}"#,
+        )
+        .expect("write");
+
+        let got = load(&p);
+        // The saved tree, not the default layout: one workspace holding one
+        // `health` pane is what was written.
+        assert_eq!(got.tree.pane_count(), 1, "the saved tree came back");
+        let mut ids = Vec::new();
+        got.tree.leaf_ids(&mut ids);
+        assert_eq!(ids.len(), 1, "with its one pane");
+        assert!(
+            !dir.join("tree.json.bad-1").exists(),
+            "and the file was NOT set aside as corrupt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use tempfile::tempdir;
 
