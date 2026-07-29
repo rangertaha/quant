@@ -1967,10 +1967,60 @@ impl App {
     /// commentary on what you are typing — which is what makes it teach the
     /// command set rather than merely save keystrokes.
     fn refresh_completion(&mut self) {
+        let src = self.completion_sources();
         self.completion = match &self.cmdline {
-            Some(line) => Completion::compute(line, &Default::default()),
+            Some(line) => Completion::compute(line, &src),
             None => None,
         };
+    }
+
+    /// **What the console knows, for the completer to offer.**
+    ///
+    /// The one production caller of `Completion::compute` passed
+    /// `&Default::default()` — an EMPTY `Sources` — so every context-sensitive
+    /// pool in `complete.rs` was fed nothing, and the module's own tests could
+    /// not see it because they build a `Sources` by hand. `:workspace ` then
+    /// offered `src.tabs`, which was `[]`: `compute` returned `None`, no popup
+    /// was drawn and Tab did nothing on a console with workspaces on screen.
+    /// `:rename tab ` was worse — the pool is `vec![focused_tab]` unconditionally,
+    /// so it offered ONE BLANK ROW (`score("", "")` matches) and Tab replaced the
+    /// token with the empty string.
+    ///
+    /// Every field the app can answer is answered here, and each answer is the
+    /// one the corresponding command DISPATCHES on, so nothing Tab inserts can
+    /// fail to resolve:
+    ///
+    /// * `tabs` — what `:workspace <name>` matches, which is a workspace's
+    ///   stored name; an unnamed one is reachable only by its NUMBER, so that is
+    ///   what it is offered as. Never a blank, which would be an offer that
+    ///   inserts nothing and resolves to nothing.
+    /// * `focused_tab` / `focused_pane` — through `current_name`, the same
+    ///   answer the in-place rename editor seeds from, so `:rename` by command
+    ///   and `:rename` by editor start from identical text.
+    fn completion_sources(&self) -> super::super::input::complete::Sources {
+        let tabs: Vec<String> = match &self.tree {
+            Tile::Split { children, .. } => children
+                .iter()
+                .enumerate()
+                .map(|(i, c)| match super::render::tab_name(c, i) {
+                    n if n.is_empty() => (i + 1).to_string(),
+                    n => n,
+                })
+                .collect(),
+            Tile::Leaf { .. } => Vec::new(),
+        };
+        super::super::input::complete::Sources {
+            tabs,
+            focused_tab: self
+                .focused_root_tab()
+                .map(|id| self.current_name(super::render::RenameTarget::Tab(id)))
+                .unwrap_or_default(),
+            focused_pane: self
+                .focused_pane()
+                .map(Tile::id)
+                .map(|id| self.current_name(super::render::RenameTarget::Pane(id)))
+                .unwrap_or_default(),
+        }
     }
 
     /// Keys while the which-key drawer is open. The drawer does not have its own
@@ -10112,6 +10162,98 @@ mod tests {
         // send `:ws 0` somewhere the operator did not ask for.
         app.run_command("workspace 0");
         assert!(app.status().0.contains("1-9"), "{}", app.status().0);
+    }
+
+    /// **Tab on the `:` line offers what the console actually has.**
+    ///
+    /// Regression: the one production caller of `Completion::compute` passed
+    /// `&Default::default()`, so every context-sensitive pool in `complete.rs`
+    /// was handed an EMPTY `Sources` — and that module's own tests build a
+    /// `Sources` by hand, so nothing there could see it. `:workspace ` offered
+    /// `src.tabs`, which was `[]`: `compute` returned `None`, no popup was drawn
+    /// and Tab did nothing on a console with three workspaces on screen.
+    /// `:rename tab ` was worse — its pool is the focused tab's name
+    /// unconditionally, so it offered ONE BLANK ROW (`score("", "")` matches)
+    /// and Tab replaced the token with the empty string.
+    #[test]
+    fn tab_completion_is_fed_the_console_the_operator_is_looking_at() {
+        let tree = Tile::split(
+            SplitLayout::Tabbed,
+            vec![
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("health")]).named("monitor"),
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("perf")]).named("markets"),
+                // Never named — reachable by its NUMBER, which is what it must
+                // be offered as. A blank offer inserts nothing and resolves to
+                // nothing.
+                Tile::split(SplitLayout::Cols, vec![Tile::leaf("perf")]),
+            ],
+        );
+        let mut app = App::new(tree);
+        let type_line = |app: &mut App, s: &str| {
+            app.handle_key(key(KeyCode::Char(':'), false));
+            for c in s.chars() {
+                app.handle_key(key(KeyCode::Char(c), false));
+            }
+        };
+        let offers = |app: &App| -> Vec<String> {
+            app.completion
+                .as_ref()
+                .map(|c| c.items.iter().map(|i| i.text.clone()).collect())
+                .unwrap_or_default()
+        };
+
+        type_line(&mut app, "workspace ");
+        assert_eq!(
+            offers(&app),
+            vec![
+                "3".to_string(),
+                "markets".to_string(),
+                "monitor".to_string()
+            ],
+            "every workspace is on offer — the named ones by name, the unnamed \
+             one by the number that reaches it"
+        );
+        // And Tab puts one on the line, which is the whole point of the popup.
+        app.handle_key(key(KeyCode::Tab, false));
+        assert_eq!(app.cmdline.as_deref(), Some("workspace 3"));
+        // What it inserted RESOLVES — an offer the command refuses would be
+        // worse than no offer.
+        app.handle_key(key(KeyCode::Enter, false));
+        assert!(
+            !app.status().0.starts_with("no tab"),
+            "the completed workspace resolves: {}",
+            app.status().0
+        );
+
+        // `:rename tab` seeds the current name, so it is edited rather than
+        // retyped. Workspace 3 has no name, so there is nothing to seed — and
+        // nothing offered, rather than a blank row that Tab would "complete" to
+        // the empty string.
+        type_line(&mut app, "rename tab ");
+        assert!(
+            app.completion.is_none(),
+            "a nameless workspace offers nothing: {:?}",
+            offers(&app)
+        );
+        app.handle_key(key(KeyCode::Tab, false));
+        assert_eq!(
+            app.cmdline.as_deref(),
+            Some("rename tab "),
+            "and Tab leaves the line alone rather than emptying the token"
+        );
+        app.handle_key(key(KeyCode::Esc, false));
+
+        // Back on a named workspace, it seeds that name — and the pane's.
+        app.run_command("workspace monitor");
+        type_line(&mut app, "rename tab ");
+        assert_eq!(offers(&app), vec!["monitor".to_string()]);
+        app.handle_key(key(KeyCode::Esc, false));
+        type_line(&mut app, "rename widget ");
+        assert_eq!(
+            offers(&app),
+            vec!["health".to_string()],
+            "the focused pane, named by its widget kind when it has no name"
+        );
     }
 
     #[test]

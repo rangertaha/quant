@@ -55,7 +55,9 @@ pub struct Candidate {
 /// the app's business.
 #[derive(Debug, Default, Clone)]
 pub struct Sources {
-    /// Root tab labels.
+    /// The workspaces, AS `:workspace` ADDRESSES THEM — a stored name, or the
+    /// number for one that has never been named. Not the drawn label (`1
+    /// MONITOR`), which is not something the command resolves.
     pub tabs: Vec<String>,
     /// The focused tab's STORED name, and the focused pane's — what `:rename`
     /// offers so the operator edits the current name instead of retyping it.
@@ -301,10 +303,24 @@ fn rename_arguments(rest: &[&str], src: &Sources) -> Vec<(String, Kind)> {
             .iter()
             .map(|s| ((*s).to_string(), Kind::Verb))
             .collect(),
-        ["tab"] => vec![(src.focused_tab.clone(), Kind::Tab)],
-        ["widget"] | ["pane"] => vec![(src.focused_pane.clone(), Kind::Widget)],
+        ["tab"] => named(&src.focused_tab, Kind::Tab),
+        ["widget"] | ["pane"] => named(&src.focused_pane, Kind::Widget),
         _ => Vec::new(),
     }
+}
+
+/// The current name as an offer — and NOTHING when there is no current name.
+///
+/// A name is the one candidate here, and it can legitimately be empty: a
+/// workspace nobody has named has none. Offered unconditionally it became a
+/// BLANK ROW in the popup — `score("", "")` matches, so the row was real — and
+/// Tab then "completed" the token to the empty string. An offer that inserts
+/// nothing is worse than no popup at all, which is what a nameless thing gets.
+fn named(name: &str, kind: Kind) -> Vec<(String, Kind)> {
+    if name.is_empty() {
+        return Vec::new();
+    }
+    vec![(name.to_string(), kind)]
 }
 
 /// Fuzzy-match `needle` against `haystack`, case-insensitively.
