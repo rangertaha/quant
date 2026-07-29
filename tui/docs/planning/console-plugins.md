@@ -669,3 +669,32 @@ second concept if it does not.
 - **No dependency on `quant`.** Unchanged and non-negotiable: the wire is a
   contract, not a code dependency. This design *reduces* the dependency tree,
   since `rusqlite` and every future driver's crate leave it.
+
+---
+
+## Diagrams
+
+Four hand-written SVGs in `docs/diagrams/`. They share one visual language:
+amber = a node (an OS process), blue = the bus or the host, teal = data derived
+from points, purple = a pane and its view, grey = middleware or the manager,
+rose = the registry, manifest and generated form, dashed sand = state on disk,
+red = the error path.
+
+- **[`console-bus.svg`](../diagrams/console-bus.svg)** — the overall shape. Look
+  at it for what flows on each pipe (schema + points out, commands + events in),
+  what a topic holds (retained series plus one materialised `Table`), where the
+  publish guard and `middleware::Stack` sit, and how panes subscribe. §2, §3, §6, §9.
+- **[`console-node-lifecycle.svg`](../diagrams/console-node-lifecycle.svg)** — one
+  node's life. Look at it for the schema-on-start deadline, the
+  `Starting / Running / Lagging / Retrying / Failed / Stopped` machine, where the
+  three health signals attach and how they fold into one verdict, and why a task
+  terminating is a RESULT while a service terminating is a FAULT. §2, §5.
+- **[`console-registry.svg`](../diagrams/console-registry.svg)** — registration
+  and the generated config UI. Look at it for identity vs incarnation vs
+  manifest, the on-disk manifest cache that keeps the editor usable when the node
+  is down, what the pane saves in the layout file, and the red loop where an
+  invalid param comes back as an error whose `path` marks the field. §5, §6, §3.
+- **[`console-pane.svg`](../diagrams/console-pane.svg)** — the point → row path.
+  Look at it for how a point becomes a series key becomes a row, what is shared
+  (the projection, once, at the bus) versus what is per pane (visible fields,
+  filters, sort, cursor, the view), and the arithmetic behind §9. §4, §6, §8, §9.

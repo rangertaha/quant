@@ -844,10 +844,8 @@ mod tests {
     fn draw(tile: &Tile, w: u16, h: u16) -> String {
         let theme = Theme::dark();
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        let snap = Snapshot::default();
-        let mut store = Store::new();
         let mut hits = Vec::new();
-        let mut cx = Ctx::new(theme, &snap, &mut store, &mut hits);
+        let mut cx = Ctx::new(theme, &mut hits);
         term.draw(|f| render_tree(f, f.area(), tile, true, &mut cx))
             .unwrap();
         let buf = term.backend().buffer().clone();
@@ -970,11 +968,9 @@ mod tests {
     /// Draw and hand back the BUFFER, so a test can ask what colour a cell was.
     fn draw_buf(tile: &Tile, theme: Theme, w: u16, h: u16) -> ratatui::buffer::Buffer {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        let snap = Snapshot::default();
-        let mut store = Store::new();
         let mut hits = Vec::new();
         {
-            let mut cx = Ctx::new(theme, &snap, &mut store, &mut hits);
+            let mut cx = Ctx::new(theme, &mut hits);
             term.draw(|f| render_tree(f, f.area(), tile, true, &mut cx))
                 .unwrap();
         }
@@ -1173,11 +1169,9 @@ mod tests {
     /// each pane was actually given.
     fn draw_hits(tile: &Tile, theme: &Theme, w: u16, h: u16) -> (String, Vec<LeafHit>) {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        let snap = Snapshot::default();
-        let mut store = Store::new();
         let mut hits = Vec::new();
         {
-            let mut cx = Ctx::new(*theme, &snap, &mut store, &mut hits);
+            let mut cx = Ctx::new(*theme, &mut hits);
             term.draw(|f| render_tree(f, f.area(), tile, true, &mut cx))
                 .unwrap();
         }
@@ -1425,11 +1419,9 @@ mod tests {
                 let ids: Vec<u64> = children.iter().map(Tile::id).collect();
                 let mut hits = Vec::new();
                 let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
-                let snap = Snapshot::default();
-                let mut store = Store::new();
                 let mut leaf = Vec::new();
                 {
-                    let mut cx = Ctx::new(theme, &snap, &mut store, &mut leaf).tabbing(&mut hits);
+                    let mut cx = Ctx::new(theme, &mut leaf).tabbing(&mut hits);
                     term.draw(|f| render_tree(f, f.area(), &t, true, &mut cx)).unwrap();
                 }
                 let got: Vec<u64> = hits.iter().map(|&(.., id)| id).collect();

@@ -103,15 +103,15 @@
   <text class="t-note"  x="34" y="380">construction — and the cursor is a row, not a position.</text>
 
   <!-- ============ author rules ============ -->
-  <rect class="note" x="24" y="402" width="270" height="116" rx="6"/>
+  <rect class="note" x="24" y="402" width="270" height="118" rx="6"/>
   <text class="t-box"  x="34" y="422">THE TWO RULES THIS DEPENDS ON</text>
   <text class="t-note" x="34" y="440">Tags are low cardinality, always. Ids go in</text>
   <text class="t-note" x="34" y="452">FIELDS, never tags: an order id or a timestamp</text>
   <text class="t-note" x="34" y="464">in a tag is unbounded series ⇒ unbounded rows</text>
   <text class="t-note" x="34" y="476">⇒ unbounded memory in a weeks-long process.</text>
-  <text class="t-note" x="34" y="494">A field's declared type is stable and</text>
-  <text class="t-note" x="34" y="506">authoritative: a conflicting point is rejected</text>
-  <text class="t-note" x="34" y="518">and reported, never silently mixed into a column.</text>
+  <text class="t-note" x="34" y="490">A field's declared type is stable and</text>
+  <text class="t-note" x="34" y="502">authoritative: a conflicting point is rejected</text>
+  <text class="t-note" x="34" y="514">and reported, never silently mixed into a column.</text>
 
   <path class="edge" d="M296,330 H346"/>
   <text class="t-edge mid" x="321" y="324">upsert</text>
@@ -214,7 +214,7 @@
   <text class="t-note"  x="890" y="456">No cursor, no sort — the view decides.</text>
 
   <!-- ============ shared vs per pane ============ -->
-  <text class="t-sect" x="24" y="536">4 · WHERE THE WORK HAPPENS</text>
+  <text class="t-sect" x="24" y="538">4 · WHERE THE WORK HAPPENS</text>
 
   <rect class="data" x="24" y="546" width="540" height="106" rx="6"/>
   <text class="t-box"  x="34" y="566">SHARED — done ONCE, at the bus</text>
@@ -230,7 +230,7 @@
   <text class="t-note" x="594" y="597">· filters and alerts, built from the declared field list with a picker and validated at write time</text>
   <text class="t-note" x="594" y="610">· sort direction and its index                                      · the cursor — a series key, so it survives re-sorts</text>
   <text class="t-note" x="594" y="623">All of it saved in the layout file, and independent of the node's lifecycle.</text>
-  <text class="t-note" x="594" y="641">A pane fed by a completed task keeps its rows and says they have stopped being live — it never renders like a live feed.</text>
+  <text class="t-note" x="594" y="641">A pane fed by a completed task keeps its rows and says they have stopped being live.</text>
 
   <!-- ============ the performance argument ============ -->
   <rect class="note" x="24" y="666" width="1112" height="76" rx="6"/>

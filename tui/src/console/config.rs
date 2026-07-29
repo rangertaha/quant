@@ -1,7 +1,7 @@
 //! The console's **config files** — where they live, and what they say when
 //! nobody has said otherwise.
 //!
-//! Seven files under `<config>/console/`, all optional and all following the same
+//! Six files under `<config>/console/`, all optional and all following the same
 //! contract: read if present, defaults if not, and a malformed one warns rather
 //! than refusing to start.
 //!
@@ -9,7 +9,6 @@
 //! |---|---|---|
 //! | `settings.toml` | console behaviour | [`super::settings`] |
 //! | `theme.toml` | colours and the frame | [`super::theme`] |
-//! | `sources.toml` | the data sources a grid can read | [`super::sources`] |
 //! | `keybindings.toml` | key → action overlay | [`super::trie`] |
 //! | `commands.toml` | the operator's words for what a command does | [`super::command`] |
 //! | `actions.toml` | what `Enter` offers on a grid's selection | [`super::action`] |
@@ -204,7 +203,7 @@ mod tests {
     fn a_fresh_config_directory_is_scaffolded_once() {
         let dir = tempfile::tempdir().expect("tempdir");
         let made = ensure(dir.path());
-        assert_eq!(made.len(), all(dir.path()).len(), "all four written");
+        assert_eq!(made.len(), all(dir.path()).len(), "every file in the registry written");
         for f in all(dir.path()) {
             assert!(f.path.exists(), "{} exists", f.path.display());
         }
@@ -225,10 +224,6 @@ mod tests {
         assert_eq!(
             super::super::settings::load(dir.path()).0,
             super::super::settings::Settings::default()
-        );
-        assert_eq!(
-            super::super::sources::load(dir.path()),
-            super::super::sources::builtin()
         );
         // The theme's fields are all optional, so the seeded file must leave the
         // built-in palette exactly as it was.
