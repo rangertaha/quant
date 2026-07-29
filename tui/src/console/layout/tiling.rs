@@ -1299,12 +1299,7 @@ impl App {
     fn modal_open(&self) -> bool {
         matches!(
             self.input_owner(),
-            Owner::Rename
-                | Owner::Palette
-                | Owner::CommandLine
-                | Owner::Picker
-                | Owner::Form
-                | Owner::Dropdown
+            Owner::Rename | Owner::Palette | Owner::CommandLine | Owner::Picker
         )
         // `Form` and `Dropdown` are here for the same reason they no longer
         // fall through to the keymap: the config editor is pinned to ONE pane,
@@ -1497,10 +1492,9 @@ impl App {
                     _ => {}
                 }
                 self.dirty = true;
-                return;
             }
 
-            // THE PANE CONFIG EDITOR — a MODAL on ONE pane.
+            // THE PANE CONFIG EDITOR — a widget, in a pane.
             //
             // Arrows and bare letters. Nothing reaches the keymap from here:
             // the editor is pinned to the pane it opened on, so a window chord
@@ -1511,9 +1505,7 @@ impl App {
             Owner::Form => {
                 use super::super::widget::config::{Side, Tab};
                 use crossterm::event::KeyCode as K;
-                let close = k.code == K::Esc
-                    || (k.code == K::Char('c')
-                        && k.modifiers.contains(crossterm::event::KeyModifiers::ALT));
+                let close = k.code == K::Esc;
                 let Some(c) = &mut self.config else { return };
                 match k.code {
                     // Closing goes through the `config` ACTION, which closes
@@ -1589,7 +1581,6 @@ impl App {
                     _ => {}
                 }
                 self.dirty = true;
-                return;
             }
 
             // The overlay is dismissed by any key, as it is by any click.
@@ -4410,6 +4401,14 @@ impl App {
         //
         // After the tree and the floats, before the overlays, so the command
         // line, the palette and the help page all still draw on top of it.
+        // The editor's own pane can be closed as a PANE — `$mod-q`, or a
+        // workspace going away under it. Its state has to follow, or
+        // `input_owner` keeps handing the keyboard to a widget that is gone.
+        if let Some(c) = &self.config {
+            if self.pane_config(c.pane).0.is_empty() {
+                self.config = None;
+            }
+        }
         if self.config.is_some() {
             // The FOCUSED pane, re-resolved every frame — the editor follows
             // the focus rather than holding the pane it opened on, so moving
@@ -4449,19 +4448,23 @@ impl App {
                 // what dismissed it and what it covered. A widget in a pane
                 // needs none of those: the tiling layer already answers all
                 // three.
-                let Some(hit) = self.leaf_hits.iter().find(|h| h.id == c.pane) else {
-                    // Its pane is not on screen — another workspace, or behind
-                    // a fullscreen. Nothing to draw, and nothing to close: the
-                    // pane still exists and comes back with its workspace.
-                    return;
-                };
-                let rect = hit.outer;
-                let hits = super::super::widget::config::render(f, &self.theme, c.tab, &view, rect);
-                // The offset the renderer actually USED, stored back: an offset
-                // into a list that has since shrunk snaps to the end instead of
-                // showing an empty box.
-                if let Some(cfg) = &mut self.config {
-                    cfg.scroll = hits.body_top;
+                // Its pane may be off screen (another workspace, behind a
+                // fullscreen) — nothing to draw, and nothing to close: it comes
+                // back with its workspace.
+                //
+                // NOT a `return`. Bailing out of the whole render here skipped
+                // every overlay below — the help page, the palette and the
+                // command line — for as long as the editor's pane was away.
+                if let Some(hit) = self.leaf_hits.iter().find(|h| h.id == c.pane) {
+                    let rect = hit.outer;
+                    let hits =
+                        super::super::widget::config::render(f, &self.theme, c.tab, &view, rect);
+                    // The offset the renderer actually USED, stored back: an
+                    // offset into a list that has since shrunk snaps to the end
+                    // instead of showing an empty box.
+                    if let Some(cfg) = &mut self.config {
+                        cfg.scroll = hits.body_top;
+                    }
                 }
             }
         }
@@ -6258,11 +6261,12 @@ mod tests {
     /// and `dropdown`, which no longer exist, and would silently have skipped
     /// any owner added since. One list, in the enum.
     ///
-    /// ONE rule over every owner, again. The config editor spent a while as an
-    /// exception — it followed the focused pane, so the window chords had to
-    /// keep working through it — and this test asserted two classes to cover
-    /// that. It is pinned to one pane and fully modal now, so the exception is
-    /// gone and the invariant is whole.
+    /// TWO classes, and the split is the design rather than an exception. A
+    /// TYPING owner claims the keyboard outright. The config editor is a widget
+    /// in a pane, so it claims BARE keys only and the window chords pass
+    /// through — without that its own pane could not be closed, moved or split,
+    /// and a widget you cannot manage as a pane is an overlay wearing a pane's
+    /// clothes.
     ///
     /// The probe used to press `E`/`A`/`H` before the `Alt` chords. Under the
     /// editor those bare letters leave a key SEQUENCE half-built, and a pending
@@ -6302,9 +6306,20 @@ mod tests {
             app.pending.reset();
             assert!(!app.fullscreen, "{owner:?}: the probe starts un-zoomed");
             app.handle_key(alt(KeyCode::Char('f')));
-            assert!(
-                !app.fullscreen,
-                "{owner:?}: `alt-f` was acted on, not swallowed"
+            // The config editor is a WIDGET IN A PANE, so the window chords
+            // have to keep working through it — otherwise its own pane could
+            // not be closed, moved or split, which is the whole difference
+            // between a widget and the overlay it used to be. It claims bare
+            // keys only; `$mod` is the window manager's at every level.
+            assert_eq!(
+                app.fullscreen,
+                matches!(owner, Owner::Form | Owner::Dropdown),
+                "{owner:?}: `alt-f` must {} while it owns the keyboard",
+                if matches!(owner, Owner::Form | Owner::Dropdown) {
+                    "still act — a widget claims bare keys only"
+                } else {
+                    "be swallowed"
+                }
             );
             checked += 1;
         }
@@ -8839,6 +8854,45 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('c')));
         assert_eq!(app.tree.pane_count(), before, "the pane went away");
         assert!(app.config.is_none(), "and the editor with it");
+    }
+
+    /// **Closing the editor's pane by any other route must not capture the
+    /// console.**
+    ///
+    /// `$mod-q` closes the focused pane. If that pane is the config editor's,
+    /// the editor's state outlives it — and a state that says "a config editor
+    /// is open" while its pane is gone is an `Owner::Form` holding the keyboard
+    /// with nothing on screen, which is the frozen console every owner test
+    /// exists to prevent.
+    #[test]
+    fn closing_the_editors_pane_any_other_way_releases_the_keyboard() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+        let before = app.tree.pane_count();
+
+        app.handle_key(alt(KeyCode::Char('c')));
+        assert!(app.config.is_some(), "the editor is open");
+        let _ = frame(&mut app, 120, 30);
+
+        // Close it as a PANE, not as an editor — the route a widget has that an
+        // overlay did not.
+        app.handle_key(alt(KeyCode::Char('q')));
+        let f = frame(&mut app, 120, 30);
+
+        assert_eq!(app.tree.pane_count(), before, "the pane went away");
+        assert!(
+            app.config.is_none(),
+            "and the editor state went with it, or it owns the keyboard forever"
+        );
+        assert_eq!(
+            app.input_owner(),
+            Owner::None,
+            "nothing is capturing the keyboard"
+        );
+        // The overlays still draw — the status bar is the cheapest proof the
+        // render did not bail out early.
+        assert!(!f.trim().is_empty(), "the frame is not blank:\n{f}");
     }
 
     /// **The scope stack: bare keys mean what the LEVEL says, and `$mod` means
