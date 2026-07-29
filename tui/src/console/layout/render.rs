@@ -267,11 +267,16 @@ fn render_tree_inner(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx:
         // column terminal the narrowest float is 7 columns — below `MIN_W` — so
         // clicking the float the operator can see focused, and dispatched to,
         // the pane it was covering. Anything this function paints registers.
-        if let Tile::Leaf { id, .. } = tile {
+        // Through `focused_leaf`, not a `Tile::Leaf` match: a float can hold a
+        // SPLIT (`alt-v` inside one splits it), and a split root matched
+        // nothing, so the whole case this guard exists for came back for any
+        // float the operator had split. The focused leaf is the pane a click on
+        // an unreadably small tile should land on.
+        if let Some(leaf) = tile.focused_leaf() {
             cx.hits.push(LeafHit {
                 outer: area,
                 inner: area,
-                id: *id,
+                id: leaf.id(),
             });
         }
         return;
@@ -1023,6 +1028,15 @@ mod tests {
                 "a drawn pane registered no hit box: {hit_ids:?}"
             );
         }
+
+        // And the same when the too-small tile is a SPLIT rather than a leaf —
+        // a float holding two panes is one `alt-v` away, and matching only
+        // `Tile::Leaf` brought the whole defect back for exactly that case.
+        let split_hits = hits_of(&tree, 6, 6);
+        assert!(
+            !split_hits.is_empty(),
+            "a too-small SPLIT registered nothing, so clicks fall through it"
+        );
     }
 
     /// **A borderless theme still shows the pane's title.**

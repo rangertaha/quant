@@ -4798,7 +4798,12 @@ impl App {
             // The offset the renderer actually USED, stored back: an offset into
             // a list that has since shrunk snaps to the end instead of showing
             // an empty box.
-            if let Some(c) = self.configs.get_mut(&pane) {
+            //
+            // ONLY when it drew. A rect too small for the editor reports no
+            // offset rather than an offset of zero, and writing that back threw
+            // the operator's position away: shrinking a pane past the minimum
+            // and growing it again used to return the editor to the top.
+            if let (Some(hits), Some(c)) = (hits, self.configs.get_mut(&pane)) {
                 c.scroll = hits.body_top;
             }
         }
@@ -9245,6 +9250,37 @@ mod tests {
             app.input_owner(),
             Owner::Form,
             "and it takes keys, which is the half a default-drawn pane never had"
+        );
+    }
+
+    /// **A pane too small to draw the editor reports no scroll offset, and the
+    /// operator's position survives.**
+    ///
+    /// The renderer stores the offset it actually used back onto the pane, so
+    /// an offset into a list that has since shrunk snaps to the end. But a rect
+    /// too small for the editor bailed out returning a DEFAULT `Hits`, whose
+    /// `body_top` is `0` — indistinguishable from "drew, at the top". So the
+    /// bail-out wrote a zero over the position: shrink a pane past the minimum
+    /// and grow it back, and forty rows of scrolling were gone.
+    #[test]
+    fn a_pane_too_small_to_draw_the_editor_keeps_its_scroll_position() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        app.do_action("config", None);
+        let pane = app.focused_pane().map(Tile::id).expect("the editor's pane");
+        app.configs
+            .get_mut(&pane)
+            .expect("the editor's own state")
+            .scroll = 40;
+
+        // Too small for the editor's rail, header, body and footer, so `render`
+        // draws nothing and has no offset to report.
+        let _ = frame(&mut app, 12, 5);
+
+        assert_eq!(
+            app.configs.get(&pane).map(|c| c.scroll),
+            Some(40),
+            "a frame that could not draw threw the operator's position away"
         );
     }
 

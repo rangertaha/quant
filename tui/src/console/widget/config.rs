@@ -567,13 +567,20 @@ pub struct View<'a> {
 /// ONE editor, two hosts: the caller decides whether `rect` is the widget's own
 /// pane or a centred float, and everything below this line is identical either
 /// way — so the two placements cannot drift into two different forms.
+///
+/// `None` means the rect was too small to draw the editor at all. It is not the
+/// same answer as an editor drawn at the top, and the caller must not treat it
+/// as one: `Hits::body_top` is stored back as the operator's scroll position,
+/// so a bailed-out frame reporting a default `0` silently threw that position
+/// away. Shrinking a pane past the minimum and growing it again used to lose an
+/// offset of forty rows.
 pub fn render(
     f: &mut Frame,
     theme: &Theme,
     tab: Tab,
     v: &View,
     rect: ratatui::layout::Rect,
-) -> Hits {
+) -> Option<Hits> {
     let View {
         title,
         config,
@@ -585,7 +592,7 @@ pub fn render(
     // there is nowhere to put them and a partial draw would be misleading.
     // Header, rule, one body row, and the status line.
     if inner.height < FOOTER_H + 3 || inner.width < rail_span() + 8 {
-        return Hits::default();
+        return None;
     }
 
     let rail_w = rail_width();
@@ -776,7 +783,7 @@ pub fn render(
         let over = Rect::new(right.x, field.y, right.width, 1);
         options = render_picker_list(f, theme, picker, over, footer_y);
     }
-    Hits {
+    Some(Hits {
         tabs,
         buttons,
         dropdown,
@@ -785,7 +792,7 @@ pub fn render(
         response_top,
         response_rect,
         query_rect,
-    }
+    })
 }
 
 /// The open dropdown: the choices, over the body, anchored under the field.
@@ -2331,7 +2338,7 @@ mod tests {
                 follow_selection: false,
                 prompt: None,
             };
-            hits = render(f, &theme, tab, &v, r);
+            hits = render(f, &theme, tab, &v, r).expect("the rect is big enough to draw");
         })
         .unwrap();
         hits
@@ -2651,7 +2658,7 @@ mod tests {
                 follow_selection: false,
                 prompt: None,
             };
-            hits = render(f, &theme, Tab::Source, &v, r);
+            hits = render(f, &theme, Tab::Source, &v, r).expect("the rect is big enough to draw");
         })
         .unwrap();
         let buf = term.backend().buffer().clone();
