@@ -410,6 +410,36 @@ impl Keymap {
 
     /// Feed one key into `pending`. Leading digits become a vim count; then the
     /// chord extends the sequence and we resolve exact → prefix → none.
+    /// Does this binding apply in `mode`?
+    ///
+    /// **`normal` is the fallback every mode inherits.** The console resolves
+    /// keys at a LEVEL — `pane`, `container` — and a level claims only the bare
+    /// keys that mean something there. Everything global (`$mod-` chords, the
+    /// `:` leader, help, quit) stays declared once, in `normal`, and reaches
+    /// every level from there.
+    ///
+    /// Without the fallback each level would need its own copy of the global
+    /// table, which is the drift `command`'s single registry exists to prevent —
+    /// and an operator's `keybindings.toml` would have to say everything twice.
+    ///
+    /// A level binding WINS over the `normal` one for the same sequence, because
+    /// the exact-mode lookup runs first: that is how bare `h` means "focus left"
+    /// at PANE and "move the selection" at CONTAINER while `$mod-h` means the
+    /// same thing at both.
+    fn in_mode(&self, b: &Binding, mode: &str) -> bool {
+        if b.mode == mode {
+            return true;
+        }
+        b.mode == "normal" && mode != "normal" && !self.shadowed(b, mode)
+    }
+
+    /// Is this `normal` binding overridden by one in `mode`?
+    fn shadowed(&self, b: &Binding, mode: &str) -> bool {
+        self.bindings
+            .iter()
+            .any(|o| o.mode == mode && o.seq == b.seq)
+    }
+
     pub fn resolve(&self, mode: &str, pending: &mut Pending, chord: Chord) -> Resolve {
         // Count: digits only while no chords have accumulated. `0` is a count
         // digit only once a count has begun (else it is an ordinary chord).
@@ -442,7 +472,7 @@ impl Keymap {
         if let Some(b) = self
             .bindings
             .iter()
-            .find(|b| b.mode == mode && b.seq == *seq)
+            .find(|b| self.in_mode(b, mode) && b.seq == *seq)
         {
             let out = Resolve::Action {
                 name: b.action.clone(),
@@ -452,10 +482,9 @@ impl Keymap {
             return out;
         }
 
-        let is_prefix = self
-            .bindings
-            .iter()
-            .any(|b| b.mode == mode && b.seq.len() > seq.len() && b.seq[..seq.len()] == seq[..]);
+        let is_prefix = self.bindings.iter().any(|b| {
+            self.in_mode(b, mode) && b.seq.len() > seq.len() && b.seq[..seq.len()] == seq[..]
+        });
         if is_prefix {
             return Resolve::Pending;
         }
@@ -480,13 +509,17 @@ impl Keymap {
         let mut seq = pending.chords.clone();
         seq.push(chord);
         // An exact match fires; a prefix is still waiting.
-        if let Some(b) = self.all().iter().find(|b| b.mode == mode && b.seq == seq) {
+        if let Some(b) = self
+            .all()
+            .iter()
+            .find(|b| self.in_mode(b, mode) && b.seq == seq)
+        {
             return Some(b.action.clone());
         }
         if self
             .all()
             .iter()
-            .any(|b| b.mode == mode && b.seq.len() > seq.len() && b.seq.starts_with(&seq))
+            .any(|b| self.in_mode(b, mode) && b.seq.len() > seq.len() && b.seq.starts_with(&seq))
         {
             return Some("(prefix — waiting)".into());
         }
@@ -542,7 +575,7 @@ impl Keymap {
     pub fn help_sections(&self, mode: &str) -> Vec<(&'static str, Vec<HelpRow>)> {
         let mut windows = Vec::new();
         let mut content = Vec::new();
-        for b in self.bindings.iter().filter(|b| b.mode == mode) {
+        for b in self.bindings.iter().filter(|b| self.in_mode(b, mode)) {
             let keys = b
                 .seq
                 .iter()
@@ -586,7 +619,7 @@ impl Keymap {
         let mut out: Vec<(String, String)> = self
             .bindings
             .iter()
-            .filter(|b| b.mode == mode)
+            .filter(|b| self.in_mode(b, mode))
             .map(|b| {
                 let keys = b
                     .seq
@@ -832,6 +865,42 @@ fn default_bindings() -> Vec<Binding> {
         b("normal", "alt-Q", "quit", "quit"),
         // enter the i3-style resize sub-mode; Enter/Esc leaves it.
         b("normal", "alt-r", "mode:resize", "resize mode"),
+        // ─── LEVELS ────────────────────────────────────────────────────────
+        //
+        // Bare keys, spent at last. Everything above is `$mod`-prefixed because
+        // until there was a console-owned LEVEL there was nowhere a bare key
+        // could mean anything — the focused widget owned them all. A level
+        // claims only the keys that mean something there and inherits the rest
+        // from `normal`, so the globals above reach every level unchanged.
+        //
+        // PANE — the resting level. `hjkl` move the FOCUS, which is exactly
+        // what `$mod-hjkl` does: the modified form stays because it is the only
+        // one that survives being inside a widget, where bare `h` is the
+        // widget's.
+        b("pane", "h", "focus-left", "focus ←"),
+        b("pane", "j", "focus-down", "focus ↓"),
+        b("pane", "k", "focus-up", "focus ↑"),
+        b("pane", "l", "focus-right", "focus →"),
+        b("pane", "o", "level-out", "select the parent container"),
+        b("pane", "i", "level-in", "into the widget"),
+        // CONTAINER — a container is selected. `hjkl` move the SELECTION;
+        // the layout verbs lose their `$mod` because here they are unambiguous.
+        b("container", "h", "select-left", "select ←"),
+        b("container", "j", "select-down", "select ↓"),
+        b("container", "k", "select-up", "select ↑"),
+        b("container", "l", "select-right", "select →"),
+        // No `esc` binding: `Esc` is reserved and `Binding::parse` refuses it
+        // (`EscInSequence`), so unselecting is handled beside the other Esc
+        // rule in `handle_key_inner` rather than here.
+        b("container", "o", "level-out", "out to the parent"),
+        b("container", "i", "level-in", "in to the child"),
+        b("container", "v", "layout-rows", "rows"),
+        b("container", "b", "layout-cols", "cols"),
+        b("container", "w", "layout-tabbed", "tabbed"),
+        b("container", "s", "layout-stacked", "stacked"),
+        b("container", "e", "layout-toggle-split", "split ⇄"),
+        b("container", "=", "equalize", "equalize"),
+        b("container", "r", "mode:resize", "resize mode"),
         b("resize", "h", "shrink-width", "width −"),
         b("resize", "l", "grow-width", "width +"),
         b("resize", "j", "grow-height", "height +"),
@@ -1365,9 +1434,14 @@ mod tests {
     #[test]
     fn a_window_command_wins_a_chord_from_a_fixed_alias() {
         let ctrl = default_bindings_with("ctrl");
+        // The WINDOW LAYER only — `normal`, where the `$mod` chords live. The
+        // level modes bind some of the same actions to bare keys (`r` reaches
+        // resize from CONTAINER), and those are not what this test is about:
+        // it asserts which CHORD the window layer gives an action when the mod
+        // key moves, not how many ways there are to reach it.
         let on = |action: &str| -> Vec<String> {
             ctrl.iter()
-                .filter(|b| b.action == action)
+                .filter(|b| b.action == action && b.mode == "normal")
                 .map(|b| {
                     b.seq
                         .iter()
@@ -1396,7 +1470,7 @@ mod tests {
         let alt = default_bindings_with("alt");
         let alt_on = |action: &str| -> Vec<String> {
             alt.iter()
-                .filter(|b| b.action == action)
+                .filter(|b| b.action == action && b.mode == "normal")
                 .map(|b| {
                     b.seq
                         .iter()

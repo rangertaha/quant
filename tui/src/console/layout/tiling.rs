@@ -507,6 +507,11 @@ enum ConfigOp {
 
 #[derive(Debug, Clone)]
 struct ConfigEdit {
+    /// The pane being configured, by ID and fixed for the editor's lifetime —
+    /// see [`App::config_target`]. By id rather than by path so that rearranging
+    /// the layout around it does not retarget it, and closing that pane closes
+    /// the editor rather than leaving it writing into something gone.
+    pane: u64,
     tab: super::super::widget::config::Tab,
     side: super::super::widget::config::Side,
     scroll: usize,
@@ -528,8 +533,9 @@ struct ConfigEdit {
 }
 
 impl ConfigEdit {
-    fn new() -> ConfigEdit {
+    fn new(pane: u64) -> ConfigEdit {
         ConfigEdit {
+            pane,
             tab: super::super::widget::config::Tab::default(),
             side: super::super::widget::config::Side::default(),
             scroll: 0,
@@ -1287,19 +1293,51 @@ impl App {
     fn modal_open(&self) -> bool {
         matches!(
             self.input_owner(),
-            Owner::Rename | Owner::Palette | Owner::CommandLine | Owner::Picker
+            Owner::Rename
+                | Owner::Palette
+                | Owner::CommandLine
+                | Owner::Picker
+                | Owner::Form
+                | Owner::Dropdown
         )
-        // NOT `Owner::TextField`. The query box is INSIDE the config editor,
-        // not an overlay above it, so the editor's own controls have to stay
-        // clickable while it is open — and since Enter became a newline the box
-        // is normally still open when SAVE or RUN is pressed. Listing it here
-        // made every click a no-op: the button was drawn, had a hit box, and
-        // did nothing.
+        // `Form` and `Dropdown` are here for the same reason they no longer
+        // fall through to the keymap: the config editor is pinned to ONE pane,
+        // and a click that landed on the tree behind it would move the focus
+        // underneath an editor that cannot follow it. The mouse must not reach
+        // a state the keyboard is now unable to.
         //
-        // The editor's click handler already scopes what it claims, and
-        // `drop_orphaned_detail_edit` already handles a click that closes the
-        // editor out from under a live buffer — the machinery for the
-        // consequences was in place before this was the rule.
+        // It costs nothing today — the editor returns tab and button hit boxes
+        // from its render and NOTHING routes clicks to them yet, so there is no
+        // click behaviour to lose. Whoever wires that up claims the click
+        // BEFORE this guard, the way the painter draws the editor before the
+        // tree; the comment that used to sit here described exactly that order
+        // for a handler that has since been deleted.
+    }
+
+    /// **Which LEVEL the keyboard is resolving at** — the console's half of the
+    /// scope stack, as a keymap mode.
+    ///
+    /// DERIVED, never stored. The level is a reading of state that already
+    /// exists — a container is selected, or it is not — and a second field
+    /// saying the same thing is a second field to disagree. That is the same
+    /// reason `fullscreen` is a flag rather than a pane id.
+    ///
+    /// An explicit mode (`resize`) outranks the level: it was entered
+    /// deliberately and leaves deliberately, so it is not something the
+    /// selection should silently change out from under.
+    ///
+    /// Every level inherits `normal`, which is where the global `$mod` chords
+    /// live — see `Keymap::in_mode`. So this decides only what the BARE keys
+    /// mean.
+    fn level(&self) -> String {
+        if self.mode != "normal" {
+            return self.mode.clone();
+        }
+        if self.selected.is_some() {
+            "container".to_string()
+        } else {
+            "pane".to_string()
+        }
     }
 
     /// Decide who owns the keyboard. The ORDER of this function is the console's
@@ -1388,7 +1426,7 @@ impl App {
             let chord = Chord::from_event(&k);
             let bound = match self
                 .keymap
-                .resolve_preview(&self.mode, &self.pending, chord)
+                .resolve_preview(&self.level(), &self.pending, chord)
             {
                 Some(action) => format!("→ {action}"),
                 None => "(no binding)".to_string(),
@@ -1414,23 +1452,23 @@ impl App {
             return;
         }
         // WHO OWNS THE KEYBOARD. Decided once, in `input_owner`, and dispatched
-        // here — so a shortcut cannot fire out of what somebody is TYPING. Every
-        // typing owner below `return`s, which is what makes that a structural
-        // guarantee rather than a convention about the order of the code.
+        // here — so a shortcut cannot fire out of what somebody is typing. EVERY
+        // arm `return`s, which is what makes that a structural guarantee rather
+        // than a convention about the order of the code.
         //
-        // TWO arms deliberately do not: `Form` and `Dropdown` fall through to
-        // the keymap. The config editor is an inspector that FOLLOWS the focused
-        // pane, so `Alt-h`/`Alt-j`/`Alt-k`/`Alt-l` have to keep moving that
-        // focus while it is open — an inspector you cannot move the focus of
-        // inspects one pane forever — and `Alt-c`, documented as the toggle that
-        // closes it, has to reach the toggle. They claim BARE keys only, which
-        // is the same rule the rail's mnemonics follow: a modified chord is a
-        // window-manager shortcut, never form input.
+        // `Form` and `Dropdown` briefly did not, while the config editor
+        // followed the focused pane and therefore had to let the focus keys
+        // past. It is pinned to one pane now, so there is nothing left for a
+        // window chord to usefully do through it — moving the focus underneath
+        // an open editor only creates the state where it is writing into a pane
+        // the operator is not looking at. The one chord it still answers is
+        // `Alt-c`, its own toggle, handled INSIDE the arm rather than by falling
+        // through to the keymap.
         //
-        // `no_shortcut_fires_while_anything_owns_the_keyboard` asserts both
-        // classes. It once asserted one rule over all of them and passed anyway,
-        // because its own probe keys left a key sequence half-built and the
-        // pending trie ate the chord before the editor could.
+        // `no_shortcut_fires_while_anything_owns_the_keyboard` asserts this over
+        // every owner. It once passed while `Form` broke the rule, because its
+        // own probe keys left a key sequence half-built and the pending trie ate
+        // the chord before the editor was ever asked.
         match self.input_owner() {
             // THE DROPDOWN, above the form: while a list is down the arrows
             // move the LIST. Checked first because `input_owner` ranks it
@@ -1453,21 +1491,26 @@ impl App {
                     _ => {}
                 }
                 self.dirty = true;
+                return;
             }
 
-            // THE PANE CONFIG EDITOR.
+            // THE PANE CONFIG EDITOR — a MODAL on ONE pane.
             //
-            // Arrows only. Every letter is left alone deliberately: the rail
-            // claims BARE letters as mnemonics, and a form that also ate them
-            // would swallow the navigation keys an operator uses to get out of
-            // it. That was the `Alt-h means HELP` bug, and it is why `bare` in
-            // `handle_key_inner` exists.
+            // Arrows and bare letters. Nothing reaches the keymap from here:
+            // the editor is pinned to the pane it opened on, so a window chord
+            // that moved the focus would only strand it editing a pane the
+            // operator is no longer looking at. `Alt-c` is the exception it
+            // answers itself, because a toggle whose key cannot close it is not
+            // a toggle.
             Owner::Form => {
                 use super::super::widget::config::{Side, Tab};
                 use crossterm::event::KeyCode as K;
+                let close = k.code == K::Esc
+                    || (k.code == K::Char('c')
+                        && k.modifiers.contains(crossterm::event::KeyModifiers::ALT));
                 let Some(c) = &mut self.config else { return };
                 match k.code {
-                    K::Esc => {
+                    _ if close => {
                         self.config = None;
                         self.say("config closed", Severity::Info);
                     }
@@ -1538,6 +1581,7 @@ impl App {
                     _ => {}
                 }
                 self.dirty = true;
+                return;
             }
 
             // The overlay is dismissed by any key, as it is by any click.
@@ -1666,6 +1710,18 @@ impl App {
             self.mode = "normal".into();
             return;
         }
+        // Esc at CONTAINER level drops the selection — the same "go outward"
+        // rule one step further in, and the only way back to PANE. Here rather
+        // than in the keymap because `Esc` is reserved: `Binding::parse` refuses
+        // it outright, so every Esc rule in the console lives in code.
+        if self.mode == "normal"
+            && self.selected.is_some()
+            && k.code == crossterm::event::KeyCode::Esc
+            && !self.pending.is_active()
+        {
+            self.do_action("level-clear", None);
+            return;
+        }
         let chord = Chord::from_event(&k);
         // The `:` command-line leader (fixed, i3/vim-style) when idle in a
         // normal mode and no key sequence is mid-build.
@@ -1689,7 +1745,7 @@ impl App {
             self.drawer_key(chord);
             return;
         }
-        match self.keymap.resolve(&self.mode, &mut self.pending, chord) {
+        match self.keymap.resolve(&self.level(), &mut self.pending, chord) {
             Resolve::Action { name, count } => self.do_action(&name, count),
             Resolve::Pending => {}
             // A key the tile layer didn't claim goes to the focused widget.
@@ -2029,24 +2085,24 @@ impl App {
         }
     }
 
-    /// Set ONE key in the editor's pane config, and persist it.
+    /// The pane the config editor is editing: **the one it was opened on**.
     ///
-    /// Goes through `set_leaf_config`, which walks both layers — a floated pane
-    /// still accepts config, and an edit that silently did not apply is the
-    /// worst kind of no-op.
-    /// The pane the config editor is editing: **whichever one has focus**.
+    /// Captured when the editor opens and fixed for its lifetime. It briefly
+    /// followed the FOCUS instead — a roving inspector — which meant the panel
+    /// changed subject underneath whatever the operator was part-way through.
+    /// Configuring a pane is a job you finish, not a view you sweep, and nothing
+    /// else in the console changes what it acts on without being told to.
     ///
-    /// Derived, not stored. The editor is an inspector — it floats like the help
-    /// page rather than sitting on one pane, so it follows the focus instead of
-    /// capturing a pane id when it opened. Held as an id it would go on editing
-    /// a pane the operator had moved away from, which is the same staleness
-    /// [`App::fullscreen`] is a flag rather than an id to avoid, and every
-    /// reader would need the "what if that pane is gone" branch anyway.
+    /// Pinning alone would not be enough: the operator could still focus another
+    /// pane and leave the editor writing into one they were no longer looking
+    /// at. So the editor is a MODAL — it claims the keyboard outright and the
+    /// focus cannot move underneath it, which is what keeps the pinned id
+    /// honest. See [`App::modal_open`] and the [`Owner`] dispatch.
     ///
-    /// `None` when nothing is focused, which the callers read as "nothing to
-    /// edit" rather than reaching for a default pane.
+    /// `None` when the editor is closed. The pane going away WHILE it is open is
+    /// handled where it is drawn, by closing it.
     fn config_target(&self) -> Option<u64> {
-        self.focused_pane().map(Tile::id)
+        self.config.as_ref().map(|c| c.pane)
     }
 
     /// Every action the focused pane knows about, and whether it is switched on.
@@ -2148,6 +2204,11 @@ impl App {
         self.dirty = true;
     }
 
+    /// Set ONE key in the editor's pane config, and persist it.
+    ///
+    /// Goes through `set_leaf_config`, which walks both layers — a floated pane
+    /// still accepts config, and an edit that silently did not apply is the
+    /// worst kind of no-op.
     fn set_config_key(&mut self, key: &str, value: serde_json::Value) {
         let Some(id) = self.config.as_ref().and(self.config_target()) else {
             return;
@@ -2727,6 +2788,33 @@ impl App {
             return;
         };
         self.selected = Some(node.id());
+        self.announce_selection();
+    }
+
+    /// Move the SELECTION directionally — CONTAINER level's `hjkl`.
+    ///
+    /// Moves the FOCUS with `focus_dir` and then re-selects at the same DEPTH.
+    /// That is not a shortcut: `container_path` finds the selection by walking
+    /// the focus path, so a selection that is not an ancestor of the focused
+    /// pane is not a selection the rest of the console can resolve. Moving the
+    /// two independently would let them come apart, and every container verb —
+    /// `add_widget` included — reads the pair.
+    ///
+    /// So the selection keeps its depth and the focus finds the neighbour,
+    /// which is also what an operator means: "the container beside this one, at
+    /// the level I am working at".
+    fn select_dir(&mut self, dir: super::tile::Dir) {
+        let depth = self.focused_layer().container_path(self.selected).len();
+        if !self.focused_layer_mut().focus_dir(dir) {
+            self.say("nothing that way", Severity::Info);
+            return;
+        }
+        let path = self.focused_layer().focus_path();
+        let depth = depth.min(path.len());
+        self.selected = self
+            .focused_layer()
+            .at_path(&path[..depth])
+            .map(super::tile::Tile::id);
         self.announce_selection();
     }
 
@@ -3868,19 +3956,48 @@ impl App {
             // i3's `floating toggle` and `focus mode_toggle`.
             "focus-parent" => self.focus_parent(),
             "focus-child" => self.focus_child(),
+            // OUT and IN, the two motions the scope stack is made of. `o`/`i`
+            // at any console-owned level, and the same verbs the `$mod-a`/`$mod-A`
+            // pair used to spell.
+            "level-out" => self.focus_parent(),
+            "level-in" => match self.selected {
+                Some(_) => self.focus_child(),
+                // Below PANE the levels belong to the WIDGET, and no widget is
+                // live yet — the data layer that fed them was deleted. Said
+                // plainly rather than silently doing nothing, because "i does
+                // nothing" and "there is nothing to enter" are different facts
+                // and only one of them is a bug.
+                None => self.say(
+                    "no widget to enter — panes have no data layer yet",
+                    Severity::Info,
+                ),
+            },
+            // Esc at CONTAINER drops the selection entirely rather than
+            // stepping down one: `i` is the step down, and an Esc that took
+            // several presses to leave a deep selection would be the unbounded
+            // unwinding the breadcrumb exists to bound.
+            "level-clear" => {
+                self.selected = None;
+                self.say("selection cleared", Severity::Info);
+            }
+            "select-left" => self.select_dir(super::tile::Dir::Left),
+            "select-right" => self.select_dir(super::tile::Dir::Right),
+            "select-up" => self.select_dir(super::tile::Dir::Up),
+            "select-down" => self.select_dir(super::tile::Dir::Down),
             // i3's `fullscreen toggle`.
-            // Configure the FOCUSED pane — and it keeps following the focus
-            // while it is open, so this only has to decide whether the editor
-            // exists, not what it points at. See [`App::config_target`].
+            // Configure the FOCUSED pane — captured HERE, once, and pinned for
+            // the editor's lifetime. Which pane is being configured is decided
+            // at the moment it opens and never again; see
+            // [`App::config_target`].
             //
             // Toggles: the key that opens it closes it, which is what an
-            // operator expects of a panel bound to one chord. Reachable while
-            // the editor holds the keyboard because `Alt-c` is a modified chord
-            // and the editor claims bare keys only.
+            // operator expects of a panel bound to one chord. The CLOSING half
+            // is answered inside the `Owner::Form` arm, since the editor is a
+            // modal and no chord reaches this table while it is open.
             "config" => match self.config {
                 Some(_) => self.config = None,
-                None => match self.config_target() {
-                    Some(_) => self.config = Some(ConfigEdit::new()),
+                None => match self.focused_pane().map(Tile::id) {
+                    Some(id) => self.config = Some(ConfigEdit::new(id)),
                     None => self.say("nothing focused to configure", Severity::Warn),
                 },
             },
@@ -6039,33 +6156,20 @@ mod tests {
     /// and `dropdown`, which no longer exist, and would silently have skipped
     /// any owner added since. One list, in the enum.
     ///
-    /// **Two classes of owner**, because they are two different rules and one
-    /// assertion over both was passing for the wrong reason. A TYPING owner
-    /// claims the keyboard outright. The config editor claims only the BARE
-    /// keys: it is an inspector that follows the focused pane, so the
-    /// window-manager chords have to keep working while it is open, or an
-    /// operator could never move the focus it follows — and `Alt-c`, the toggle
-    /// documented to close it, could not reach the toggle either.
+    /// ONE rule over every owner, again. The config editor spent a while as an
+    /// exception — it followed the focused pane, so the window chords had to
+    /// keep working through it — and this test asserted two classes to cover
+    /// that. It is pinned to one pane and fully modal now, so the exception is
+    /// gone and the invariant is whole.
     ///
     /// The probe used to press `E`/`A`/`H` before the `Alt` chords. Under the
     /// editor those bare letters leave a key SEQUENCE half-built, and a pending
     /// sequence swallows what follows — so `alt-f` was eaten by the trie, the
-    /// assertion held, and it proved nothing about the editor at all. Each
-    /// probe now starts from a clean `pending`.
+    /// assertion held, and it proved nothing about the editor at all. That is
+    /// how the editor broke this rule for as long as it did without the test
+    /// noticing. Each probe now starts from a clean `pending`.
     #[test]
     fn no_shortcut_fires_while_anything_owns_the_keyboard() {
-        // Owners that claim BARE keys only, and deliberately pass modified
-        // chords through to the keymap. Exhaustive over `Owner`, so a new owner
-        // has to declare which rule it follows rather than defaulting into one.
-        let bare_only = |o: Owner| match o {
-            Owner::Form | Owner::Dropdown => true,
-            Owner::Help
-            | Owner::Rename
-            | Owner::Palette
-            | Owner::CommandLine
-            | Owner::Picker
-            | Owner::None => false,
-        };
         let mut checked = 0;
         for owner in Owner::ALL {
             if owner == Owner::None {
@@ -6096,15 +6200,9 @@ mod tests {
             app.pending.reset();
             assert!(!app.fullscreen, "{owner:?}: the probe starts un-zoomed");
             app.handle_key(alt(KeyCode::Char('f')));
-            assert_eq!(
-                app.fullscreen,
-                bare_only(owner),
-                "{owner:?}: `alt-f` must {} while it owns the keyboard",
-                if bare_only(owner) {
-                    "still act — it claims bare keys only"
-                } else {
-                    "be swallowed"
-                }
+            assert!(
+                !app.fullscreen,
+                "{owner:?}: `alt-f` was acted on, not swallowed"
             );
             checked += 1;
         }
@@ -8530,7 +8628,10 @@ mod tests {
         let mut app = sample_app();
         app.slide_ms = 0;
         let _ = frame(&mut app, 120, 30);
-        let id = app.config_target().expect("a pane");
+        // The FOCUSED pane, not `config_target` — there is no editor open yet,
+        // and its target is now the pane it was opened on rather than whatever
+        // has focus, so it has nothing to report until it exists.
+        let id = app.focused_pane().map(Tile::id).expect("a pane");
         app.set_leaf_config(
             id,
             &serde_json::json!({
@@ -8598,48 +8699,203 @@ mod tests {
         );
     }
 
-    /// **The config editor follows the focused pane.**
+    /// **The config editor is pinned to the pane it was opened on, and is a
+    /// modal that keeps the focus from moving out from under it.**
     ///
-    /// It is an INSPECTOR, not a dialog bound to one pane: it floats like the
-    /// help page, so it has no pane to sit on and no reason to keep editing the
-    /// one that happened to be focused when it opened. Move the focus and it
-    /// retargets — [`App::config_target`] derives the pane every frame rather
-    /// than storing an id that would go stale the moment the operator moved.
+    /// It briefly did the opposite — followed the focus, retargeting as the
+    /// operator moved — which meant the panel changed subject underneath
+    /// whatever they were part-way through. Configuring a pane is a job you
+    /// finish, not a view you sweep.
     ///
-    /// The move is `Alt-h`, delivered while the editor OWNS the keyboard. That
-    /// is the point: the editor claims bare keys only, so window-manager chords
-    /// still reach the keymap. Were it to swallow them, an operator could never
-    /// move the focus it follows and the editor would inspect one pane forever
-    /// — see `no_shortcut_fires_while_anything_owns_the_keyboard`.
+    /// The two halves are ONE property and are asserted together. Pinning
+    /// without the modal would leave the editor writing into a pane the
+    /// operator had focused away from; the modal without pinning would be a
+    /// target that cannot change because nothing can reach it, which is the
+    /// right behaviour resting on an accident. So: `Alt-h` must not move the
+    /// focus, AND the target must be what it opened on.
     #[test]
-    fn the_config_editor_follows_the_focused_pane() {
+    fn the_config_editor_is_pinned_to_one_pane() {
         let mut app = sample_app();
         app.slide_ms = 0;
         let _ = frame(&mut app, 120, 30);
-        // A second pane, so there is somewhere else for the focus to be.
-        app.handle_key(alt(KeyCode::Char('b')));
-        app.handle_key(key(KeyCode::Enter, false));
+        // A second pane, so there is somewhere else the focus could go. Placed
+        // through the tree rather than through `Alt-b`: what is under test is
+        // the editor, and a fixture built out of keybindings fails whenever one
+        // of them is renamed, which says nothing about the editor.
+        app.tree
+            .add_widget(app.selected, super::super::tile::WidgetSpec::new("health"));
         let _ = frame(&mut app, 120, 30);
         assert_eq!(app.tree.pane_count(), 2, "two panes to move between");
 
+        let focused = app.focused_pane().map(Tile::id).expect("a pane");
         app.handle_key(alt(KeyCode::Char('c')));
-        assert!(app.config.is_some(), "Alt-c opened the editor");
-        let opened_on = app.config_target().expect("a focused pane");
-        let open = frame(&mut app, 120, 30);
-        assert!(open.contains("SOURCE"), "and it is drawn: {open}");
-
-        // Alt-h is MODIFIED, so it reaches the keymap through the open editor.
-        app.handle_key(alt(KeyCode::Char('h')));
-        let now = app.config_target().expect("still a focused pane");
-        assert_ne!(now, opened_on, "the focus moved to the other pane");
-        assert!(app.config.is_some(), "and the editor is still open");
-        let moved = frame(&mut app, 120, 30);
-        assert!(moved.contains("SOURCE"), "and still drawn: {moved}");
         assert_eq!(
-            app.input_owner(),
-            Owner::Form,
-            "and still has the keyboard, which is why it must be drawn"
+            app.config_target(),
+            Some(focused),
+            "the editor opened on the focused pane"
         );
+
+        // `Alt-h` would move the focus with no editor open. It is swallowed.
+        app.handle_key(alt(KeyCode::Char('h')));
+        assert_eq!(
+            app.focused_pane().map(Tile::id),
+            Some(focused),
+            "the focus did not move underneath the modal"
+        );
+        assert_eq!(
+            app.config_target(),
+            Some(focused),
+            "and the editor is still on the pane it opened on"
+        );
+        assert!(app.config.is_some(), "and is still open");
+
+        // `Alt-c` is the one chord it answers: its own toggle, handled inside
+        // the arm because nothing reaches the keymap through it.
+        app.handle_key(alt(KeyCode::Char('c')));
+        assert!(app.config.is_none(), "Alt-c closed it");
+        assert_eq!(
+            app.config_target(),
+            None,
+            "and it targets nothing when shut"
+        );
+
+        // With the modal gone, that same chord moves the focus again — the
+        // control case, without which this would pass against a console where
+        // `Alt-h` did nothing at all.
+        app.handle_key(alt(KeyCode::Char('h')));
+        assert_ne!(
+            app.focused_pane().map(Tile::id),
+            Some(focused),
+            "the focus moves once the editor is closed"
+        );
+    }
+
+    /// **The scope stack: bare keys mean what the LEVEL says, and `$mod` means
+    /// the same thing at every level.**
+    ///
+    /// The whole of `docs/planning/notes.md` in one test. `o` goes out, `i`
+    /// comes back, `Esc` drops the selection, and bare `hjkl` moves the focus at
+    /// PANE and the SELECTION at CONTAINER — while `$mod-h` moves the focus from
+    /// either, which is what makes it the one motion that survives being inside
+    /// a widget.
+    #[test]
+    fn levels_decide_what_a_bare_key_means() {
+        // A tree with a real INTERMEDIATE container: the workspace holds a
+        // Cols, and one of its children is a Rows of two panes. `sample_app`'s
+        // pane sits directly in the workspace, which `focus_parent` treats as
+        // the floor — so there would be nothing for `o` to select.
+        let tree = workspace(Tile::split(
+            SplitLayout::Cols,
+            vec![
+                Tile::split(
+                    SplitLayout::Rows,
+                    vec![Tile::leaf("health"), Tile::leaf("health")],
+                ),
+                Tile::leaf("health"),
+            ],
+        ));
+        let mut app = App::new(tree);
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+        assert_eq!(app.tree.pane_count(), 3, "three panes to move between");
+
+        // PANE rests: nothing selected, bare `hjkl` move the focus.
+        assert_eq!(app.level(), "pane");
+        let first = app.focused_pane().map(Tile::id).expect("a pane");
+        app.handle_key(key(KeyCode::Char('h'), false));
+        let after_h = app.focused_pane().map(Tile::id).expect("a pane");
+        app.handle_key(key(KeyCode::Char('l'), false));
+        let after_l = app.focused_pane().map(Tile::id).expect("a pane");
+        assert!(
+            after_h != first || after_l != after_h,
+            "bare hjkl moved the focus at PANE level"
+        );
+
+        // Into the NESTED container, so there is a parent to select that is not
+        // the workspace — `focus_parent` treats the workspace as the floor.
+        app.handle_key(key(KeyCode::Char('h'), false));
+        assert_eq!(
+            app.tree.focus_path().len(),
+            3,
+            "focus is inside the nested container"
+        );
+
+        // `o` goes OUT — a container is selected, so the level changes and the
+        // same letters now mean something else.
+        app.handle_key(key(KeyCode::Char('o'), false));
+        assert!(app.selected.is_some(), "`o` selected the parent container");
+        assert_eq!(app.level(), "container", "which changes the level");
+
+        // `$mod-j` still moves the FOCUS from here — unchanged from today, and
+        // the reason the modified form is not merely an alias for the bare one.
+        // Down, because the nested container is Rows and there is a sibling
+        // that way.
+        let focused = app.focused_pane().map(Tile::id);
+        app.handle_key(alt(KeyCode::Char('j')));
+        assert_ne!(
+            app.focused_pane().map(Tile::id),
+            focused,
+            "$mod-j reaches the focus through a level"
+        );
+        assert!(
+            app.selected.is_some(),
+            "and the selection is still up, so the level did not change"
+        );
+
+        // Esc drops the selection and lands back at PANE.
+        app.handle_key(key(KeyCode::Esc, false));
+        assert!(app.selected.is_none(), "Esc unselected");
+        assert_eq!(app.level(), "pane", "and we are back where we rest");
+
+        // `i` at PANE would enter the widget. There is no data layer, so it
+        // says so rather than doing nothing silently.
+        app.handle_key(key(KeyCode::Char('i'), false));
+        assert!(
+            app.status().0.contains("no widget to enter"),
+            "`i` reports why it cannot descend: {}",
+            app.status().0
+        );
+    }
+
+    /// A level claims only the keys that mean something there; everything
+    /// global still resolves through it.
+    ///
+    /// The inheritance rule, asserted directly — without it each level would
+    /// need its own copy of the global table, which is the drift a single
+    /// registry exists to prevent.
+    #[test]
+    fn every_level_inherits_the_global_chords() {
+        let map = super::super::super::input::trie::Keymap::default();
+        for level in ["pane", "container", "resize"] {
+            let mut p = super::super::super::input::trie::Pending::default();
+            let got = map.resolve_preview(level, &p, alt_chord(KeyCode::Char('f')));
+            assert_eq!(got.as_deref(), Some("fullscreen"), "$mod-f reaches {level}");
+            p.reset();
+        }
+        // And a level binding WINS over the inherited one for the same key.
+        let p = super::super::super::input::trie::Pending::default();
+        assert_eq!(
+            map.resolve_preview("container", &p, bare_chord(KeyCode::Char('v')))
+                .as_deref(),
+            Some("layout-rows"),
+            "bare `v` is the container's, not normal's"
+        );
+    }
+
+    fn alt_chord(code: KeyCode) -> super::super::super::input::trie::Chord {
+        super::super::super::input::trie::Chord {
+            code,
+            ctrl: false,
+            alt: true,
+        }
+    }
+
+    fn bare_chord(code: KeyCode) -> super::super::super::input::trie::Chord {
+        super::super::super::input::trie::Chord {
+            code,
+            ctrl: false,
+            alt: false,
+        }
     }
 
     /// Put the console into the state that gives `owner` the keyboard.
@@ -8657,10 +8913,12 @@ mod tests {
             Owner::CommandLine => app.handle_key(key(KeyCode::Char(':'), false)),
             Owner::Picker => app.open_picker(Place::Add),
             Owner::Form => {
-                app.config = Some(ConfigEdit::new());
+                let id = app.focused_pane().map(Tile::id).expect("a pane");
+                app.config = Some(ConfigEdit::new(id));
             }
             Owner::Dropdown => {
-                let mut c = ConfigEdit::new();
+                let id = app.focused_pane().map(Tile::id).expect("a pane");
+                let mut c = ConfigEdit::new(id);
                 c.picker.open = true;
                 c.picker.options = vec!["gen".into()];
                 app.config = Some(c);
