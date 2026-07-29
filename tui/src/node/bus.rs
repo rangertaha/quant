@@ -165,16 +165,28 @@ pub struct Topic {
 
 impl Topic {
     fn new(schema: Schema) -> Topic {
-        let series_cap = schema
-            .retain
-            .series_max
-            .unwrap_or(SERIES_CAP)
-            .min(SERIES_CAP);
+        // A FLOOR as well as a ceiling, through the shared clamp. Only the
+        // ceiling was applied, so a manifest declaring `series_max = 0` — which
+        // nothing validates — produced a topic that refused every point it was
+        // ever offered, and said so in the words written for a node with runaway
+        // tag cardinality: "the topic already holds 0 series". A dead feed,
+        // blaming a cause that does not exist. Zero series is not a smaller
+        // request than one; it is a request for a topic that cannot work.
+        let series_cap = crate::clamped(
+            schema.retain.series_max.unwrap_or(SERIES_CAP),
+            1,
+            SERIES_CAP,
+        );
         let log_cap = match schema.retain.mode {
             // `last` keeps no history: the grid reading needs only the latest,
             // and a ring nobody reads is memory spent for nothing.
             RetainMode::Last => 0,
-            RetainMode::Window => schema.retain.window.unwrap_or(LOG_CAP).min(LOG_CAP),
+            // Same floor, same reason: a declared `window = 0` is a windowed
+            // topic that keeps nothing, so every reader of it gets nothing back
+            // for points that really landed.
+            RetainMode::Window => {
+                crate::clamped(schema.retain.window.unwrap_or(LOG_CAP), 1, LOG_CAP)
+            }
         };
         Topic {
             schema,
@@ -205,9 +217,21 @@ impl Topic {
         self.latest.iter()
     }
 
-    /// The oldest sequence still in the log, or the head if the log is empty.
+    /// The oldest sequence still READABLE from the log.
+    ///
+    /// With an empty log that is `seq + 1` — the next point that will land —
+    /// because nothing already landed can still be read. It used to answer
+    /// `seq`, the last point that DID land, which reads as "that one is still
+    /// available" and it is not.
+    ///
+    /// The difference is invisible while a topic keeps a window and fatal when
+    /// it keeps none: `retain = "last"` gives `log_cap == 0`, so points land,
+    /// bump `seq`, and are never logged. A reader holding the previous sequence
+    /// was then told `lost = 0` with nothing to read — a silent drop, which the
+    /// module header says this type makes unrepresentable. From a fresh cursor
+    /// it under-reported by one on every topic.
     fn oldest_seq(&self) -> u64 {
-        self.log.front().map_or(self.seq, |l| l.seq)
+        self.log.front().map_or(self.seq + 1, |l| l.seq)
     }
 
     /// Everything since `cursor`, and how much was missed.
@@ -497,6 +521,62 @@ mod tests {
             10,
             "the sequence still moves, so a tick still sees it"
         );
+    }
+
+    /// **A point that landed and was not kept is REPORTED lost, never silent.**
+    ///
+    /// `retain = "last"` keeps no log, so every point that lands is immediately
+    /// unreadable. `oldest_seq` answered `seq` — the last point that landed —
+    /// for an empty log, which claims that point is still available. A reader
+    /// one behind was told "nothing new, nothing lost" for a point it never
+    /// saw: exactly the silent drop this module's header says the type makes
+    /// unrepresentable.
+    #[test]
+    fn a_topic_that_keeps_no_log_still_reports_what_it_dropped() {
+        let mut bus = Bus::new();
+        bus.declare("gen", schema(RetainMode::Last, None)).unwrap();
+
+        // Three land, and a reader catches up to them.
+        for i in 0..3 {
+            bus.publish("gen", point("BTC", i as f64)).unwrap();
+        }
+        let caught_up = bus.topic("gen.quote").unwrap().head();
+
+        // A fourth lands and is discarded.
+        bus.publish("gen", point("BTC", 4.0)).unwrap();
+        let since = bus.topic("gen.quote").unwrap().since(caught_up);
+        assert_eq!(
+            since.lost, 1,
+            "a point landed and was dropped; the reader must be told"
+        );
+
+        // And from a fresh cursor, all four are accounted for rather than three.
+        let fresh = bus.topic("gen.quote").unwrap().since(Cursor::default());
+        assert_eq!(fresh.lost, 4, "every dropped point is counted");
+    }
+
+    /// **A topic cannot be declared into a state where nothing works.**
+    ///
+    /// Only the ceiling was clamped. `series_max = 0` — which nothing validates
+    /// — made `latest.len() >= 0` true forever, so every point was refused and
+    /// blamed on runaway tag cardinality: a dead feed pointing the operator at
+    /// a cause that does not exist. `window = 0` is the same shape.
+    #[test]
+    fn a_zero_retain_bound_is_a_floor_not_a_dead_topic() {
+        let mut bus = Bus::new();
+        let mut s = schema(RetainMode::Last, None);
+        s.retain.series_max = Some(0);
+        bus.declare("gen", s).unwrap();
+        bus.publish("gen", point("BTC", 1.0))
+            .expect("a topic that refuses everything is not a smaller topic");
+        assert_eq!(bus.topic("gen.quote").unwrap().series_len(), 1);
+
+        let mut bus = Bus::new();
+        bus.declare("gen", schema(RetainMode::Window, Some(0)))
+            .unwrap();
+        bus.publish("gen", point("BTC", 1.0)).unwrap();
+        let t = bus.topic("gen.quote").unwrap();
+        assert_eq!(t.since(Cursor::default()).iter().count(), 1, "kept");
     }
 
     /// The windowed reading: a reader sees every point, without a queue.
