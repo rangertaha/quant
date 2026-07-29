@@ -13,9 +13,28 @@
 //! one, `dead_code` cannot see `#[cfg(test)]` usage. Every item a module exposes
 //! and only its own tests exercise reads as dead, which forces blanket
 //! `allow(dead_code)` markers — and a blanket allow is a place a genuinely
-//! unused item can hide. As a library, the public surface is public and the
-//! lint means what it says again. It also makes `cargo test -p quantui --lib`
-//! work, so a filtered test run no longer has to name a binary target.
+//! unused item can hide. It also makes `cargo test -p quantui --lib` work, so a
+//! filtered test run no longer has to name a binary target.
+//!
+//! **Know what that costs.** This block used to claim the lib makes the lint
+//! "mean what it says again". It does the opposite, and the difference has
+//! already hidden a real defect. For a library, `dead_code` treats every `pub`
+//! item reachable from the crate root as live — nothing downstream has to exist
+//! for that to hold — so making this a lib silenced the lint for the whole
+//! public surface. It is the blanket allow it was written to avoid, spelled
+//! differently.
+//!
+//! What that hid: the config editor computed a full map of click targets every
+//! frame — tabs, buttons, the dropdown and its options — and the one caller
+//! read a single field of it, so a config pane was mouse-dead from the day it
+//! was placeable. The fields were `pub`, so nothing said a word. Narrowing two
+//! of them to `pub(crate)` makes rustc name the defect outright.
+//!
+//! Measured, so the size of the gap is on record rather than a guess: making
+//! `console` private and re-exporting what `main.rs` needs surfaces 98 distinct
+//! dead-code warnings with tests compiled. Some are genuinely dead, some are
+//! work built and not yet wired. Until that is triaged, treat "it compiles
+//! without warnings" as saying nothing about whether a `pub` item is used.
 //!
 //! The binary is thin: `quantui` parses arguments and calls
 //! [`console::layout::tiling::run`].
