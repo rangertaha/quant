@@ -4469,6 +4469,49 @@ impl App {
             }
         }
 
+        // EVERY OTHER config pane draws too.
+        //
+        // `config` is a placeable kind, so `$mod-d` can put one anywhere — but
+        // live editor state hangs off a single slot that only `$mod-c` fills. A
+        // pane whose kind says "config" and which draws nothing looks placed
+        // and is broken, which is the worst of both.
+        //
+        // These draw from a DEFAULT state: they show what the widget is and
+        // what it would edit. Only one editor holds live state, so only one
+        // takes keys — the single slot is the real limit here, and the honest
+        // fix is per-pane state. Drawing them is what stops that limit reading
+        // as a dead pane.
+        let others: Vec<(u64, ratatui::layout::Rect)> = self
+            .leaf_hits
+            .iter()
+            .filter(|h| Some(h.id) != self.config.as_ref().map(|c| c.pane))
+            .filter(|h| self.pane_config(h.id).0 == "config")
+            .map(|h| (h.id, h.outer))
+            .collect();
+        for (id, rect) in others {
+            let (title, config) = self.pane_config(id);
+            let actions = self.pane_actions(id);
+            let c = ConfigEdit::new(id, id);
+            let view = super::super::widget::config::View {
+                title: &title,
+                config: &config,
+                picker: &c.picker,
+                // No keyboard: this one is drawn, not driven. `None` is what
+                // says so — the same value an unfocused editor has always used.
+                side: None,
+                response_scroll: 0,
+                follow_response: false,
+                activity: &[],
+                query: None,
+                actions: &actions,
+                scroll: c.scroll,
+                selection: None,
+                follow_selection: false,
+                prompt: None,
+            };
+            let _ = super::super::widget::config::render(f, &self.theme, c.tab, &view, rect);
+        }
+
         for layer in self.overlay_layers() {
             self.render_overlay(f, layer, body, cmd, bar);
         }
@@ -8854,6 +8897,86 @@ mod tests {
         app.handle_key(alt(KeyCode::Char('c')));
         assert_eq!(app.tree.pane_count(), before, "the pane went away");
         assert!(app.config.is_none(), "and the editor with it");
+    }
+
+    /// **A config pane placed through the PICKER is a real editor.**
+    ///
+    /// `config` is a placeable kind now, so `$mod-d` can put one anywhere — but
+    /// the editor's state hangs off a single slot that only `$mod-c` filled. A
+    /// pane whose kind says "config" and which draws nothing is the worst of
+    /// both: it looks placed and it does not work.
+    #[test]
+    fn a_config_pane_from_the_picker_draws_an_editor() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        let _ = frame(&mut app, 120, 30);
+
+        // Place it the way any other widget is placed.
+        app.tree
+            .add_widget(app.selected, super::super::tile::WidgetSpec::new("config"));
+        let f = frame(&mut app, 120, 30);
+        assert!(
+            f.contains("SOURCE"),
+            "a config pane draws the editor however it was placed:\n{f}"
+        );
+    }
+
+    /// **The pane being CONFIGURED going away must not take the editor's own
+    /// pane with it.**
+    ///
+    /// Two panes, two lifetimes. As an overlay those were one — it was drawn on
+    /// its subject, so the subject vanishing meant the editor had nowhere to
+    /// be. A widget in its own pane outlives its target, and closing the target
+    /// must leave a pane that says so rather than one that silently edits
+    /// nothing, or half-writes into an id that no longer resolves.
+    #[test]
+    fn the_target_going_away_does_not_close_the_editors_pane() {
+        let mut app = sample_app();
+        app.slide_ms = 0;
+        // A second pane, so closing the target is not closing the last one.
+        app.tree
+            .add_widget(app.selected, super::super::tile::WidgetSpec::new("health"));
+        let _ = frame(&mut app, 120, 30);
+
+        app.handle_key(alt(KeyCode::Char('c')));
+        let editor = app.focused_pane().map(Tile::id).expect("a pane");
+        let target = app.config_target().expect("a target");
+        assert_ne!(editor, target, "two panes, two lifetimes");
+        let panes = app.tree.pane_count();
+
+        // Close the TARGET, from its own pane.
+        assert!(app.focused_layer_mut().focus_leaf(target));
+        app.handle_key(alt(KeyCode::Char('q')));
+        let f = frame(&mut app, 120, 30);
+
+        assert_eq!(app.tree.pane_count(), panes - 1, "the target went away");
+        let mut ids = Vec::new();
+        app.tree.leaf_ids(&mut ids);
+        assert!(ids.contains(&editor), "and the editor's own pane did not");
+        assert!(!f.trim().is_empty(), "the frame still draws:\n{f}");
+    }
+
+    /// **A config pane survives any terminal size.**
+    ///
+    /// It used to be a centred float, whose rect the console chose and could
+    /// keep sane. In a PANE the rect is whatever the tiling gives it, which on
+    /// a small terminal with several panes is a very few columns — and every
+    /// widget has to survive that, because an operator resizing a terminal is
+    /// not asking to be told it cannot be done.
+    #[test]
+    fn a_config_pane_does_not_panic_at_any_terminal_size() {
+        for (w, h) in [(20, 6), (30, 8), (40, 10), (60, 14), (100, 30)] {
+            let mut app = sample_app();
+            app.slide_ms = 0;
+            app.tree
+                .add_widget(app.selected, super::super::tile::WidgetSpec::new("config"));
+            app.tree
+                .add_widget(app.selected, super::super::tile::WidgetSpec::new("health"));
+            // Both the driven editor and the drawn-only pass, at each size.
+            let _ = frame(&mut app, w, h);
+            app.handle_key(alt(KeyCode::Char('c')));
+            let _ = frame(&mut app, w, h);
+        }
     }
 
     /// **Closing the editor's pane by any other route must not capture the
