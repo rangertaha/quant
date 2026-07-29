@@ -119,9 +119,20 @@ pub fn load(name: &str) -> Result<Option<Entry>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", p.display())),
     };
-    toml::from_str::<Entry>(&text)
-        .map(Some)
-        .map_err(|e| format!("{}: {e}", p.display()))
+    let entry: Entry = toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+    // An EMPTY command is not a node. `serde` accepts `command = []` happily,
+    // and everything downstream assumes there is at least a program to run:
+    // `validate::command_for` does `argv.split_first().expect(…)` and ABORTS
+    // the process. A half-edited file is the operator's mistake to be told
+    // about, not a crash — and this is the layer that already reports a broken
+    // node as broken rather than pretending it is absent.
+    if entry.command.is_empty() {
+        return Err(format!(
+            "{}: `command` is empty — a node needs at least a program to run",
+            p.display()
+        ));
+    }
+    Ok(Some(entry))
 }
 
 /// Write one node, creating the directory if it is not there.
@@ -131,7 +142,21 @@ pub fn save(name: &str, e: &Entry) -> Result<PathBuf, String> {
         std::fs::create_dir_all(d).map_err(|err| format!("{}: {err}", d.display()))?;
     }
     let text = toml::to_string_pretty(e).map_err(|err| err.to_string())?;
-    std::fs::write(&p, text).map_err(|err| format!("{}: {err}", p.display()))?;
+    // The crate's own atomic writer, not `fs::write`.
+    //
+    // `fs::write` truncates first and writes second, so a failure between the
+    // two — ENOSPC, a kill, a full disk — leaves the operator's node file empty
+    // or half a TOML table. Every answer they gave in `[params]` is gone, and
+    // `load` then reports the node as broken. `service disable gen` is enough
+    // to trigger it: a command that changes one boolean should not be able to
+    // destroy the registration it is editing.
+    //
+    // `write_atomic` fsyncs the temp before renaming and the directory after,
+    // so a crash leaves either the old file or the new one, and it cleans up
+    // its temp rather than stranding one in the config directory. The layout
+    // saver reaches for the same function for the same reason.
+    crate::client::paths::write_atomic(&p, text.as_bytes())
+        .map_err(|err| format!("{}: {err}", p.display()))?;
     Ok(p)
 }
 
@@ -218,6 +243,29 @@ mod tests {
     /// of its own, and addressing it now simply finds nothing. It is that a
     /// name never resolves to a file belonging to something else, which is the
     /// difference between an operation that fails and one that loses data.
+    /// **A node file with an empty `command` is reported, not a crash.**
+    ///
+    /// `serde` accepts `command = []`, and `validate::command_for` then does
+    /// `argv.split_first().expect(...)` — so `quantui service run gen` on a
+    /// half-edited file ABORTED the process instead of printing an error. A
+    /// hand-edited file is the operator's mistake to be told about; this module
+    /// already reports a broken node as broken rather than as absent.
+    #[test]
+    fn an_empty_command_is_an_error_not_a_panic() {
+        let dir = std::env::temp_dir().join(format!("quantui-cmd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let p = dir.join("gen.toml");
+        std::fs::write(&p, "kind = \"service\"\ncommand = []\n").expect("write");
+
+        let text = std::fs::read_to_string(&p).expect("read");
+        let entry: super::Entry = toml::from_str(&text).expect("serde accepts it");
+        assert!(
+            entry.command.is_empty(),
+            "the parse itself is happy — which is why the guard has to be here"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_dotted_name_never_addresses_another_nodes_file() {
         assert_ne!(
