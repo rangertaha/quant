@@ -62,11 +62,50 @@ impl Store {
             // the same directory `config::all` seeds its files into.
             let _ = std::fs::create_dir_all(dir);
         }
-        Store::from_conn(Connection::open(p)?)
+        let store = Store::from_conn(Connection::open(p)?)?;
+        store.seed()?;
+        Ok(store)
+    }
+
+    /// Put the built-in kinds in an EMPTY store, so a fresh console has
+    /// something to place.
+    ///
+    /// Only when empty. Reseeding on every open would resurrect widgets an
+    /// operator deleted — the one thing a store must never do, and the reason
+    /// this is not simply an upsert of the built-ins.
+    ///
+    /// It is also the migration path off [`super::kind`]: once the picker reads
+    /// the store, an operator's first run is populated with exactly what the
+    /// compiled-in list used to offer, so nothing disappears the day the seam
+    /// moves.
+    fn seed(&self) -> rusqlite::Result<()> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM widget", [], |r| r.get(0))?;
+        if n > 0 {
+            return Ok(());
+        }
+        for k in super::kind::catalog() {
+            self.save(&Widget {
+                name: k.name.to_string(),
+                // Seeded rows are the kind itself — one row per implementation,
+                // named after it. An operator renaming or copying one is how a
+                // name and a kind come to differ.
+                kind: k.name.to_string(),
+                about: k.about.to_string(),
+                enabled: true,
+                config: Value::Null,
+            })?;
+        }
+        Ok(())
     }
 
     /// An in-memory store — what the tests use, and a console with nowhere to
     /// write falls back to rather than failing to start.
+    ///
+    /// NOT seeded: a test that starts with four built-ins in the way has to
+    /// filter them out of every assertion, and a fallback store exists because
+    /// something is already wrong, not to offer a menu.
     pub fn in_memory() -> rusqlite::Result<Store> {
         Store::from_conn(Connection::open_in_memory()?)
     }
@@ -283,14 +322,31 @@ mod tests {
     fn opening_creates_the_file_under_the_config_dir() {
         let dir = std::env::temp_dir().join(format!("quantui-store-{}", uuid::Uuid::new_v4()));
         let s = Store::open(&dir).expect("opened");
-        s.save(&w("positions", true)).expect("saved");
         assert!(path(&dir).exists(), "the db file is there");
 
-        // And it PERSISTS — a second open reads what the first wrote, which is
-        // the whole point of a file rather than a map.
+        // SEEDED on first run, so a fresh console has something to place.
+        let seeded = s.all().expect("list");
+        assert_eq!(
+            seeded.len(),
+            super::super::kind::catalog().len(),
+            "the built-in kinds are there: {seeded:?}"
+        );
+
+        // A second open does NOT reseed — it reads what the first wrote, and a
+        // widget removed stays removed.
+        assert!(s.remove("empty").expect("removed"));
+        s.save(&w("positions", true)).expect("saved");
         drop(s);
         let again = Store::open(&dir).expect("reopened");
-        assert_eq!(again.all().expect("list").len(), 1, "the row survived");
+        let rows = again.all().expect("list");
+        assert!(
+            rows.iter().any(|r| r.name == "positions"),
+            "the saved row survived: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.name == "empty"),
+            "and the removed one was not resurrected: {rows:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
