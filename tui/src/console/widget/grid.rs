@@ -1635,12 +1635,19 @@ impl Grid {
                 self.cursor = n.saturating_sub(1);
                 true
             }
+            // Both MOVE from `cur_col`, not from the raw field. `self.col` is
+            // kept unclamped on purpose (see its doc) and is only meaningful
+            // once measured against the column set being read. Stepping from
+            // the raw value meant that after a column was hidden — leaving
+            // `self.col` past the end — the first press recomputed a value that
+            // clamped straight back to where the cursor already was, so the
+            // first left-arrow moved nothing and the operator pressed it twice.
             KeyCode::Char('l') | KeyCode::Right => {
-                self.col = (self.col + 1).min(vcols.saturating_sub(1));
+                self.col = (self.cur_col(vcols) + 1).min(vcols.saturating_sub(1));
                 true
             }
             KeyCode::Char('h') | KeyCode::Left => {
-                self.col = self.col.saturating_sub(1);
+                self.col = self.cur_col(vcols).saturating_sub(1);
                 true
             }
             // Search only makes sense in normal mode.
@@ -3864,6 +3871,96 @@ mod tests {
             },
             "the marked column is the column the action menu opens on"
         );
+    }
+
+    /// **Every published column-mover steps from where the mark IS.**
+    ///
+    /// The companion to the test above, and the half it did not cover. `Enter`,
+    /// the header mark and the horizontal window were routed through `cur_col`;
+    /// the movers themselves still stepped from the raw `self.col`. So from the
+    /// state above — cursor parked past the end of a shortened column set — the
+    /// first `h` recomputed a value that clamped straight back to where the mark
+    /// already was. The arrow key did nothing, and the operator pressed it
+    /// twice. Hiding two columns swallowed two presses.
+    ///
+    /// Driven from the PUBLISHED table rather than a hand-written key list: the
+    /// entry that says it moves the column cursor is parsed for the keys it
+    /// names, and each one is pressed. A spelling added to that entry is covered
+    /// the day it is published, without anyone remembering to add it here.
+    #[test]
+    fn every_published_column_mover_steps_from_the_clamped_column() {
+        let moved = help_keys()
+            .iter()
+            .find(|(_, what)| what.contains("column cursor"))
+            .expect("the grid publishes a column-mover");
+        let chords = crate::console::input::keys::parse_label(moved.0)
+            .expect("the published label names pressable keys");
+        // `h l ← →` — the leftward spellings are what the defect swallowed, and
+        // the rightward ones share the arithmetic.
+        assert!(chords.len() >= 2, "more than one spelling: {chords:?}");
+
+        for c in chords {
+            let cols_ = cols(&["a", "b", "c", "d", "e"]);
+            let rows_ = rows(&[("r1", &["1", "2", "3", "4", "5"])]);
+            let mut g = Grid::from_config(&BTreeMap::new());
+            g.set_area(80, 10);
+
+            // Park the cursor on the last column, then hide it, exactly as the
+            // test above does — leaving `self.col` pointing past the end.
+            for _ in 0..4 {
+                g.handle_key(chord('l'), &cols_, &rows_);
+            }
+            g.handle_key(chord('e'), &cols_, &rows_);
+            for _ in 0..4 {
+                g.handle_key(chord('j'), &cols_, &rows_);
+            }
+            g.handle_key(chord(' '), &cols_, &rows_);
+            g.handle_key(
+                Chord {
+                    code: KeyCode::Esc,
+                    ctrl: false,
+                    alt: false,
+                },
+                &cols_,
+                &rows_,
+            );
+
+            let marked = |g: &Grid| -> String {
+                let drawn = g.render(&cols_, &rows_);
+                drawn[0]
+                    .cells
+                    .iter()
+                    .filter(|cell| cell.tone != Tone::Muted)
+                    .map(|cell| cell.text.clone())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let before = marked(&g);
+            assert_eq!(before, "D", "the mark starts on the last visible column");
+
+            g.handle_key(
+                Chord {
+                    code: c.code,
+                    ctrl: c.ctrl,
+                    alt: c.alt,
+                },
+                &cols_,
+                &rows_,
+            );
+            let after = marked(&g);
+            // Left moves off `D`; right is already at the end and stays. Either
+            // way the ONE thing that must not happen is a press that clamps back
+            // to where it started while claiming to have moved.
+            let leftward = matches!(c.code, KeyCode::Char('h') | KeyCode::Left);
+            if leftward {
+                assert_eq!(
+                    after, "C",
+                    "{c:?} stepped from the stale index instead of the mark"
+                );
+            } else {
+                assert_eq!(after, "D", "{c:?} at the end stays put");
+            }
+        }
     }
 
     /// **The ACTIONS list is everything the pane knows about**, and each entry
