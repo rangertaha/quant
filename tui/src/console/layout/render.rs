@@ -251,6 +251,20 @@ fn subtree_theme(base: Theme, tile: &Tile) -> Theme {
 fn render_tree_inner(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut Ctx) {
     if area.width < MIN_W || area.height < MIN_H {
         f.render_widget(Paragraph::new("▢").style(cx.theme.muted()), area);
+        // Drawn, so clickable. Returning without a hit box left cells painted by
+        // this tile answering for whatever is UNDERNEATH them: a float is drawn
+        // over a tiled pane whose hit box still covers those cells, and clicks
+        // are resolved from the end of a list the float never joined. On a 50
+        // column terminal the narrowest float is 7 columns — below `MIN_W` — so
+        // clicking the float the operator can see focused, and dispatched to,
+        // the pane it was covering. Anything this function paints registers.
+        if let Tile::Leaf { id, .. } = tile {
+            cx.hits.push(LeafHit {
+                outer: area,
+                inner: area,
+                id: *id,
+            });
+        }
         return;
     }
     match tile {
@@ -896,6 +910,17 @@ mod tests {
         draw_themed(tile, w, h, Theme::dark())
     }
 
+    /// The hit boxes a draw produced, for asking "is what was painted also
+    /// clickable" without going through the whole app.
+    fn hits_of(tile: &Tile, w: u16, h: u16) -> Vec<LeafHit> {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let mut hits = Vec::new();
+        let mut cx = Ctx::new(Theme::dark(), &mut hits);
+        term.draw(|f| render_tree(f, f.area(), tile, true, &mut cx))
+            .unwrap();
+        hits
+    }
+
     fn draw_themed(tile: &Tile, w: u16, h: u16, theme: Theme) -> String {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let mut hits = Vec::new();
@@ -927,6 +952,35 @@ mod tests {
         // string: a test that spells the placeholder itself passes while the
         // screen says something else.
         super::super::super::widget::kind::no_data_layer(kind)
+    }
+
+    /// **A pane too small for its content is still a pane you can click.**
+    ///
+    /// Regression: the below-minimum branch drew its `▢` marker and returned
+    /// before any hit box was pushed, so the cells it painted still answered
+    /// for whatever was underneath them. Inside the tiled layer that only made
+    /// the pane unclickable; over a FLOAT it meant clicking the thing on screen
+    /// focused the pane it was covering, which the operator cannot see.
+    #[test]
+    fn a_pane_drawn_too_small_is_still_clickable() {
+        let tree = Tile::split(
+            SplitLayout::Cols,
+            vec![Tile::leaf("health"), Tile::leaf("bots")],
+        );
+        let ids: Vec<u64> = match &tree {
+            Tile::Split { children, .. } => children.iter().map(Tile::id).collect(),
+            _ => unreachable!(),
+        };
+        // 10 columns across two panes: each lands below `MIN_W`, so both draw
+        // the marker rather than their content.
+        let hits = hits_of(&tree, 10, 6);
+        let hit_ids: Vec<u64> = hits.iter().map(|h| h.id).collect();
+        for id in ids {
+            assert!(
+                hit_ids.contains(&id),
+                "a drawn pane registered no hit box: {hit_ids:?}"
+            );
+        }
     }
 
     /// **A borderless theme still shows the pane's title.**
