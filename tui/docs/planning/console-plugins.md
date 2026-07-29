@@ -145,16 +145,17 @@ Three sharp edges follow, and two of them are cheap:
    UI-scoped actions (`perf reset`, `theme set`) yes; `quit` no. Quitting stays
    a key and a command — reachable by the operator, not addressable over the
    bus.
-3. **Reentrancy, and this one is not cheap.** The console publishes from inside
-   its render loop. If publishing can block on a full queue, the render loop
-   blocks, and the console freezes while reporting that it is fine. So the
-   host's publish must be **non-blocking, always**. That sharpens an existing
-   hazard rather than adding one: §9's drop-on-full policy now applies to the
-   host's own health notes, and the rule inherited from the deleted supervisor
-   is that lifecycle and health notes are **never dropped** — losing a "failed"
-   leaves a dead component reading healthy. Those two cannot both be satisfied
-   by one queue. Health notes need a reserved slot or their own lane; "block
-   until there is space" is not available to the host.
+3. **Reentrancy — raised here, resolved in §9.** The console publishes from
+   inside its render loop, so a publish that can block is a console that can
+   freeze while reporting itself healthy. Requiring "non-blocking, always"
+   collided with the inherited rule that lifecycle and health notes are **never
+   dropped** — losing a "failed" leaves a dead component reading healthy — and
+   one queue cannot satisfy both.
+
+   **The answer was to delete the queues.** §9 "There is no fan-out" makes the
+   bus shared state on a global refresh rate: there is nothing to block on and
+   nothing to drop, so the host's publish is safe by construction rather than by
+   a carve-out somebody has to remember.
 
 One consequence worth taking as a benefit: `settings.toml` (`mod_key`,
 `slide_ms`) becomes the console node's stored config against its own declared
@@ -638,6 +639,59 @@ pane re-projects only when the topic's version changed or its own config did;
 otherwise it renders what it already has. So the second, third and fourth view
 of a feed are nearly free, which is exactly the case the design says is normal.
 
+### There is no fan-out. There is shared state and a global refresh rate
+
+**Decided.** The word "fan-out" above is a leftover from a queue-per-subscriber
+design that is not what this should be. A console does not need every point
+delivered to every reader; it needs to draw what is currently true, on a clock.
+So:
+
+- **The bus is state, not a set of channels.** Publishing is: take the lock,
+  update the series, bump the sequence. `O(1)` in the number of readers. A
+  queue-per-subscriber design pays `O(readers)` per point *and* keeps N copies
+  of the data — and pays it hardest in the case §6 calls normal, many panes on
+  one node.
+- **The clock is the only thing that triggers a redraw.** One `refresh_ms` for
+  the whole console. Redraw amplification stops being a rule to be careful
+  about and becomes unrepresentable: a 5,000/s feed cannot cause 5,000 redraws
+  when nothing but the tick can cause one. It also gives the operator a real
+  number — the console's CPU cost is bounded by the refresh rate regardless of
+  what any node does, which is a promise that can actually be kept.
+- **The publish/drop collision (§2) dissolves rather than being solved.** There
+  are no subscriber queues, so there is nothing to drop and nothing to block on.
+  The host publishing from inside its own render loop is safe by construction,
+  and health notes are not "never dropped" by a carve-out but because they are
+  state that gets overwritten, not messages that get queued.
+
+**What this costs, stated plainly:** intermediate values. Between two ticks a
+series that changed forty times shows the last. For a price grid that is not a
+loss, it is the correct reading. For two cases it *is* a loss — an **alert** on
+a threshold crossed and reverted inside one tick, and an **append-only feed**
+(news, logs, trades) where every row is the point and "the latest" means
+nothing.
+
+So the state is not last-value-only. It is **one bounded ring per series, with a
+sequence, and readers hold a cursor**:
+
+| `retain` | the ring | the reading |
+|---|---|---|
+| `last` | 1 per series | the tabular view — last value wins |
+| `window` | N per series | the windowed view — charts, logs, alerts |
+
+A reader ticks, walks from its cursor to the head, and sees **every point still
+in the ring** — no per-reader queue, no copies. A reader that falls further
+behind than the ring loses the oldest, and *knows it did*, because its cursor is
+behind the ring's start. That is strictly better than a queue silently dropping:
+it can say "480 points were lost" instead of quietly showing less than happened.
+
+This is the log-with-offsets shape (journald, Kafka), not the queue-fanout
+shape. Latency to display is up to one tick, which at 100ms is not a cost worth
+avoiding for a console an operator is reading.
+
+The "draw only if something changed" rule survives and still earns
+`perf.rs`'s wasted-redraw counter: the tick checks sequences, and a tick where
+no topic moved draws nothing.
+
 ### Smaller, with the mitigation
 
 | Cost | At what scale | Mitigation |
@@ -673,9 +727,21 @@ Each step leaves the crate green and ships something usable.
 
 1. **`Point` and `Schema`.** The types, the closed vocabularies, JSONL
    encode/decode, the not-JSON counting rule. No bus, no UI.
-2. **The bus.** Topics, retained series, bounded subscriber queues that count
-   drops rather than blocking (the `Sink` rule, unchanged), the reserved
-   namespace enforced at publish, the hop count.
+2. **The bus.** Topics, retained series as **bounded rings with a sequence**,
+   reader cursors, the reserved namespace enforced at publish, the hop count.
+
+   **No subscriber queues** — see §9 "There is no fan-out". Publishing is
+   `O(1)` in readers: take the lock, update the series, bump the sequence. This
+   is what makes the host's publish safe from inside its own render loop, and it
+   is why the never-drop rule for health notes needs no carve-out: health is
+   state that is overwritten, not a message that is queued.
+
+   Two rules from the deleted `Sink` still apply to what a READER observes:
+   a reader that has fallen behind the ring must be able to tell that it has
+   (cursor behind the ring's start) and say how much it lost — silently showing
+   less than happened is the failure being avoided. And a closed reader counts
+   nothing: that is shutdown, not loss, and conflating them makes every clean
+   exit report as a fault.
 
    Two rules from the deleted `Sink` that the sentence above does not cover, and
    that a reimplementation gets wrong by default:
