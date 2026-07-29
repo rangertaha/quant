@@ -92,14 +92,26 @@ fn records(v: &Value) -> Vec<Value> {
             //
             // Lowest key still decides BETWEEN arrays of objects, so the choice
             // stays deterministic (see the module note on `preserve_order`).
-            let objects = |v: &&Value| {
+            // An EMPTY array qualifies too. A query that matched nothing is an
+            // everyday answer, and `{"columns": [...], "rows": []}` is how
+            // several engines spell it — with `rows` empty, this filter used to
+            // reject it and the fallback below picked `columns`, whose two
+            // strings became two fabricated DATA rows reading `ts` and `price`.
+            // That is the very failure the note above says this filter exists to
+            // prevent, reached through the back door by an empty result.
+            let records_array = |v: &&Value| {
                 matches!(v, Value::Array(items)
-                    if items.iter().any(|i| matches!(i, Value::Object(_))))
+                    if items.is_empty() || items.iter().any(|i| matches!(i, Value::Object(_))))
             };
+            let is_empty = |v: &Value| matches!(v, Value::Array(i) if i.is_empty());
             let chosen = map
                 .iter()
-                .filter(|(_, v)| objects(v))
-                .min_by(|(a, _), (b, _)| a.cmp(b))
+                .filter(|(_, v)| records_array(v))
+                // One that HAS records beats one that does not, and only then
+                // does the lowest key decide. Without the first term the
+                // sidecar `{"errors": [], "data": [...]}` would resolve to
+                // `errors` — empty, lowest-keyed, and not the records.
+                .min_by(|(a, va), (b, vb)| is_empty(va).cmp(&is_empty(vb)).then_with(|| a.cmp(b)))
                 .map(|(_, v)| v)
                 // Nothing holds records: fall back to any array, so a payload
                 // of bare scalars still shows something.
@@ -160,6 +172,27 @@ fn columns(records: &[Value]) -> Vec<Column> {
         .collect()
 }
 
+/// The value a record carries for `key`.
+///
+/// An object answers by field. A SCALAR record — a bare number or string in the
+/// records array — IS its single column, the one [`table`] names `value`, so it
+/// answers for that key and for nothing else.
+///
+/// **Both the cell builder and the alignment rule ask through here**, because
+/// the scalar half used to live in `row`'s TEXT branch alone: the number behind
+/// the cell was still fetched with `record.get(&key)`, which answers `None` for
+/// anything that is not an object. So a payload of bare numbers drew its digits
+/// and carried no quantity — `price eq 70000` matched nothing while the operator
+/// read `70000.00` on screen, and the column left-aligned as if it were text.
+/// A rule about what a record IS belongs in one place, not once per consumer.
+fn field<'a>(record: &'a Value, key: &str) -> Option<&'a Value> {
+    match record {
+        Value::Object(_) => record.get(key),
+        other if key == "value" || key.is_empty() => Some(other),
+        _ => None,
+    }
+}
+
 /// Numbers right-align; everything else left-aligns.
 ///
 /// Decided per COLUMN from the records, not per cell: a column whose values
@@ -168,7 +201,7 @@ fn columns(records: &[Value]) -> Vec<Column> {
 fn align_of(records: &[Value], key: &str) -> Align {
     let mut saw_number = false;
     for r in records {
-        match r.get(key) {
+        match field(r, key) {
             Some(Value::Number(_)) => saw_number = true,
             // A string, bool or array anywhere in the column makes it text.
             Some(Value::String(_) | Value::Bool(_) | Value::Array(_) | Value::Object(_)) => {
@@ -189,17 +222,11 @@ fn row(record: &Value, columns: &[Column], index: usize) -> GridRow {
     let cells = columns
         .iter()
         .map(|c| {
-            let text = match record {
-                Value::Object(_) => cell_text(record.get(&c.key)),
-                // A scalar record fills its single column and nothing else.
-                other => {
-                    if c.key == "value" || c.key.is_empty() {
-                        cell_text(Some(other))
-                    } else {
-                        String::new()
-                    }
-                }
-            };
+            // ONE lookup, feeding both the text and the number below it. They
+            // used to be fetched separately, and only this one knew what a
+            // scalar record is — see `field`.
+            let raw = field(record, &c.key);
+            let text = cell_text(raw);
             // Alignment is a property of the COLUMN, not the cell — the grid
             // reads it from the header, so a cell carries only its text and,
             // for a JSON number, the value behind it (so `price gt 100` on a
@@ -208,7 +235,7 @@ fn row(record: &Value, columns: &[Column], index: usize) -> GridRow {
             // (its wire format for money and decimals) carried no quantity here,
             // so an `eq` rule on any http/sse source matched nothing while the
             // number was on screen.
-            super::figure(text, record.get(&c.key))
+            super::figure(text, raw)
         })
         .collect();
     GridRow {
@@ -413,6 +440,56 @@ mod tests {
         assert_eq!(texts(&rows[2]), ["3"]);
         let Table { rows: one, .. } = table(&json!(42));
         assert_eq!(texts(&one[0]), ["42"]);
+    }
+
+    /// **A scalar record carries its NUMBER, not just its digits.**
+    ///
+    /// The text came from the scalar itself and the number from
+    /// `record.get(&key)`, which answers `None` for anything that is not an
+    /// object — so every cell of a scalar payload was built with no quantity
+    /// behind it. `value eq 70000` then matched nothing while `70000` was on
+    /// screen, and `value ne 70000` fired on that very row: the half-working
+    /// signature this module's own notes say has shipped twice already.
+    #[test]
+    fn a_scalar_record_is_a_number_the_grid_can_compare() {
+        let Table {
+            columns: cols,
+            rows,
+        } = table(&json!([70000, 70001]));
+        assert_eq!(titles(&cols), ["value"]);
+        assert_eq!(
+            rows[0].cells[0].num,
+            Some(70000.0),
+            "the digits on screen carry the quantity behind them"
+        );
+        // And the column knows it is numeric, so it right-aligns like every
+        // other number column.
+        assert_eq!(cols[0].align, Align::Right, "numbers right-align");
+
+        // The wire format for money is a STRING, and it must compare too.
+        let Table { rows: money, .. } = table(&json!(["70000.00"]));
+        assert_eq!(money[0].cells[0].num, Some(70000.0));
+    }
+
+    /// **A query that matched nothing draws nothing — not the column names.**
+    ///
+    /// `{"columns": [...], "rows": []}` is how several engines spell an empty
+    /// result. The records filter demanded an array *containing an object*, so
+    /// an empty `rows` failed it and the scalar fallback picked the
+    /// lowest-keyed array instead: `columns`, whose strings became fabricated
+    /// DATA rows. The operator read `ts` and `price` as results.
+    #[test]
+    fn an_empty_result_does_not_turn_its_column_names_into_rows() {
+        let Table { rows, .. } = table(&json!({"columns": ["ts", "price"], "rows": []}));
+        assert!(
+            rows.is_empty(),
+            "no rows matched, so no rows are drawn: {:?}",
+            rows.iter().map(texts).collect::<Vec<_>>()
+        );
+        // The sidecar shape must not regress the other way: an empty `errors`
+        // sorts first, and the records are still what is shown.
+        let Table { rows: data, .. } = table(&json!({"errors": [], "data": [{"id": "a"}]}));
+        assert_eq!(data.len(), 1, "the records win over an empty sidecar");
     }
 
     #[test]
