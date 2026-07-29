@@ -448,7 +448,7 @@ fn render_leaf(f: &mut Frame, area: Rect, tile: &Tile, on_focus: bool, cx: &mut 
     // then a leaf draws its frame and says what it is bound to, which is more
     // than the blank box the operator would otherwise be looking at.
     let body = Paragraph::new(Line::styled(
-        format!("{} — no data layer", widget.kind),
+        super::kind::no_data_layer(&widget.kind),
         theme.muted(),
     ));
     f.render_widget(body, inner);
@@ -859,6 +859,22 @@ mod tests {
         out
     }
 
+    /// What a leaf draws where its widget's content used to be.
+    ///
+    /// TEMPORARY — see `render_leaf`. The widget layer was deleted rather than
+    /// migrated, so a pane's only content is this placeholder naming the kind
+    /// it is bound to. Tests that need to say "this pane drew, that one did
+    /// not" identify a pane by this string, because it is the one thing a body
+    /// still puts on screen and it differs per kind. When the plugin data layer
+    /// lands, these assertions move back onto real widget content (column
+    /// headers, rows) and this helper goes away.
+    fn placeholder(kind: &str) -> String {
+        // The SAME function `render_leaf` calls, not a second copy of the
+        // string: a test that spells the placeholder itself passes while the
+        // screen says something else.
+        super::super::kind::no_data_layer(kind)
+    }
+
     /// A wide cell occupies the columns it draws, so the cell beside it lands
     /// where the header says it does.
     ///
@@ -927,16 +943,18 @@ mod tests {
             "tab strip (uppercase): {frame}"
         );
         // Panes are identified by the CONTENT they draw, not by a name on the
-        // border — the border no longer carries one.
+        // border — the border no longer carries one. That content is currently
+        // the per-kind placeholder (see `placeholder`), which still tells the
+        // two tabs apart because their kinds differ.
         // The focused tab's two panes both drew…
         assert_eq!(
-            frame.matches("COMPONENT").count(),
+            frame.matches(&placeholder("health")).count(),
             2,
             "both panes of the focused tab: {frame}"
         );
         // …and the INACTIVE tab's body did not.
         assert!(
-            !frame.contains("VALUE"),
+            !frame.contains(&placeholder("perf")),
             "the unfocused tab's body is not drawn: {frame}"
         );
     }
@@ -952,12 +970,25 @@ mod tests {
         }
         let frame = draw(&t, 100, 12);
         // BOTH leaves rendered as bordered boxes. The two panes are the same
-        // kind, so they are counted rather than named — the header appearing
-        // twice is what says the split drew two of them.
+        // kind, so they are counted rather than named — the body appearing
+        // twice is what says the split drew two of them. (That body is the
+        // temporary placeholder of the missing data layer; see `placeholder`.)
         assert_eq!(
-            frame.matches("COMPONENT").count(),
+            frame.matches(&placeholder("health")).count(),
             2,
             "both halves of the split drew: {frame}"
+        );
+        // And they drew in DIFFERENT halves — the split divided the space
+        // rather than stacking both panes on top of each other.
+        let body = placeholder("health");
+        let bodies: Vec<usize> = frame
+            .lines()
+            .flat_map(|l| l.match_indices(&body).map(|(x, _)| x))
+            .collect();
+        assert_eq!(bodies.len(), 2, "one body per half: {frame}");
+        assert!(
+            bodies[0] < 50 && bodies[1] >= 50,
+            "one body in each half of the 100-column frame: {bodies:?}\n{frame}"
         );
         assert!(
             frame.contains('┌') || frame.contains('│'),
@@ -1214,8 +1245,10 @@ mod tests {
             .find_map(|l| l.find('┌'))
             .expect("a corner is drawn");
         assert!(corner >= 50, "the FOCUSED pane is the framed one: {frame}");
-        // Both panes still drew their content.
-        assert_eq!(frame.matches("COMPONENT").count(), 2, "{frame}");
+        // Both panes still drew their content — dropping the frame does not
+        // drop the body. (That body is the temporary placeholder of the
+        // missing data layer; see `placeholder`.)
+        assert_eq!(frame.matches(&placeholder("health")).count(), 2, "{frame}");
 
         // Turning it off puts a frame back around every pane, for an operator
         // who wants the lattice.
@@ -1389,11 +1422,13 @@ mod tests {
             rows.windows(2).all(|w| w[0] < w[1]),
             "one per row, in order: {rows:?}"
         );
+        // The body is the temporary placeholder of the missing data layer; see
+        // `placeholder`.
         assert!(
             stacked_frame
                 .lines()
                 .skip(rows[2] + 1)
-                .any(|l| l.contains("COMPONENT")),
+                .any(|l| l.contains(&placeholder("health"))),
             "the focused child's body is below the stack: {stacked_frame}"
         );
     }

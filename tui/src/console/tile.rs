@@ -659,8 +659,12 @@ impl Tile {
         }
     }
 
-    /// Every leaf id, in tree order (test/util).
-    #[cfg(test)]
+    /// Every leaf id, in tree order.
+    ///
+    /// The one leaf walk. Callers that want "which pane is new after an
+    /// insert" take it before and after and diff, rather than each writing
+    /// their own recursion — three copies of this walk had already drifted
+    /// into asking `self.tree` when they meant the focused LAYER.
     pub(crate) fn leaf_ids(&self, out: &mut Vec<u64>) {
         match self {
             Tile::Leaf { id, .. } => out.push(*id),

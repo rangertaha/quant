@@ -306,7 +306,13 @@ enum FindItem {
         label: String,
         description: String,
     },
-    Widget { kind: String },
+    Widget {
+        kind: String,
+        /// What the kind is for, from [`super::kind::Kind::about`]. Carried
+        /// rather than looked up so the finder searches a kind's description
+        /// exactly as it searches a pane's — one rule, not two.
+        description: String,
+    },
 }
 
 impl FindItem {
@@ -314,7 +320,7 @@ impl FindItem {
     fn label(&self) -> &str {
         match self {
             FindItem::Pane { label, .. } => label,
-            FindItem::Widget { kind } => kind,
+            FindItem::Widget { kind, .. } => kind,
         }
     }
 
@@ -323,7 +329,7 @@ impl FindItem {
     fn description(&self) -> &str {
         match self {
             FindItem::Pane { description, .. } => description,
-            FindItem::Widget { .. } => "",
+            FindItem::Widget { description, .. } => description,
         }
     }
 
@@ -836,40 +842,32 @@ impl App {
 
 
 
-    /// Mirror the frame counters into the snapshot, so the `perf` widget reads
-    /// them the way every widget reads its data.
+    /// The frame counters as one line, for the status bar.
     ///
-    /// Published on the heartbeat rather than per frame: the numbers are a
-    /// rolling window, so a board that updated inside the frame it is measuring
-    /// would be measuring itself — and a redraw triggered by the counters
-    /// changing is a redraw the counters then count.
-    fn publish_perf(&mut self) {
+    /// Collection is ALWAYS on; displaying it is what `:perf` does. This used
+    /// to publish the numbers into the snapshot for a `perf` widget to read,
+    /// and when the widget layer was deleted the publish became a `let _ =`
+    /// over a freshly-built JSON object: `:perf` still cost the work and showed
+    /// nothing. The status line is the one surface that still draws, so the
+    /// numbers go there rather than nowhere.
+    ///
+    /// Read off a rolling window, so the value is the recent past rather than
+    /// the frame being drawn — a readout that updated inside the frame it is
+    /// measuring would be measuring itself.
+    fn perf_summary(&self) -> String {
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-        let widgets: Vec<serde_json::Value> = self
-            .perf
-            .by_widget()
-            .into_iter()
-            .map(|(kind, s)| {
-                serde_json::json!({
-                    "kind": kind,
-                    "calls": s.calls,
-                    "mean_ms": ms(s.mean()),
-                    "worst_ms": ms(s.worst),
-                })
-            })
-            .collect();
-        let mut body = serde_json::json!({
-            "p50_ms": ms(self.perf.p50()),
-            "p99_ms": ms(self.perf.p99()),
-            "drawn": self.perf.drawn,
-            "wasted": self.perf.wasted,
-            "sampled": self.perf.sampled(),
-            "widgets": widgets,
-        });
-        if let (Some(fps), Some(obj)) = (self.perf.fps(), body.as_object_mut()) {
-            obj.insert("fps".into(), serde_json::json!(fps));
+        let mut s = format!(
+            "frames: p50 {:.1}ms · p99 {:.1}ms · drawn {} · wasted {} · sampled {}",
+            ms(self.perf.p50()),
+            ms(self.perf.p99()),
+            self.perf.drawn,
+            self.perf.wasted,
+            self.perf.sampled(),
+        );
+        if let Some(fps) = self.perf.fps() {
+            s.push_str(&format!(" · {fps:.0} fps"));
         }
-        let _ = body;
+        s
     }
 
     /// Ask every component how it is doing, on a fixed cadence.
@@ -1029,9 +1027,15 @@ impl App {
             }
         }
         walk(&self.tree, &mut out);
-        // No view kinds to offer yet — the registry that replaces the widget
-        // catalog does not exist. The palette still finds PANES, which is the
-        // half that never depended on the data layer.
+        // Placeable KINDS, after the open panes. From `kind::catalog` and
+        // nowhere else — the same list the picker offers, so a kind cannot be
+        // placeable from one and invisible to the other. Panes come first
+        // because finding something already open is the common case; placing a
+        // new one is the fallback.
+        out.extend(super::kind::catalog().iter().map(|k| FindItem::Widget {
+            kind: k.name.to_string(),
+            description: k.about.to_string(),
+        }));
         out
     }
 
@@ -1175,32 +1179,27 @@ impl App {
                     self.say(format!("focused {label}"), Severity::Info);
                 }
             }
-            FindItem::Widget { kind } => {
+            FindItem::Widget { kind, .. } => {
                 // Selecting always NAVIGATES to the thing selected: an existing
                 // pane is focused, and a new one is focused after being placed.
                 // Adding a widget and leaving the operator somewhere else would
                 // make the palette feel like it had ignored them.
-                let before: Vec<u64> = self
-                    .find_items()
-                    .into_iter()
-                    .filter_map(|i| match i {
-                        FindItem::Pane { id, .. } => Some(id),
-                        _ => None,
-                    })
-                    .collect();
-                self.tree.add_widget(self.selected, spec_from_pick(&kind));
+                //
+                // In the FOCUSED LAYER: a floated pane is not in the tree, so
+                // placing into `self.tree` while a float has focus puts the new
+                // pane behind the one the operator is looking at and then
+                // reports success.
+                let mut before = Vec::new();
+                self.focused_layer().leaf_ids(&mut before);
+                let selected = self.selected;
+                self.focused_layer_mut()
+                    .add_widget(selected, spec_from_pick(&kind));
                 // Focus whichever pane is new — found by diffing, so it does
                 // not depend on where `add_widget` chose to put it.
-                let new_id = self
-                    .find_items()
-                    .into_iter()
-                    .filter_map(|i| match i {
-                        FindItem::Pane { id, .. } => Some(id),
-                        _ => None,
-                    })
-                    .find(|id| !before.contains(id));
-                if let Some(id) = new_id {
-                    self.tree.focus_leaf(id);
+                let mut after = Vec::new();
+                self.focused_layer().leaf_ids(&mut after);
+                if let Some(id) = after.into_iter().find(|id| !before.contains(id)) {
+                    self.focused_layer_mut().focus_leaf(id);
                 }
                 self.say(format!("added {kind}"), Severity::Info);
             }
@@ -1834,13 +1833,12 @@ impl App {
             "perf" => match rest.first() {
                 Some(&"reset") => {
                     self.perf.reset();
-                    self.publish_perf();
                     self.say("frame counters reset", Severity::Ok);
                     self.dirty = true;
                 }
                 _ => {
-                    self.publish_perf();
-                    self.show_widget("perf", "frame timings");
+                    let s = self.perf_summary();
+                    self.say(s, Severity::Info);
                 }
             },
             "keys" => {
@@ -2636,8 +2634,17 @@ impl App {
     /// take the operator to the thing, not litter the layout with copies of it.
     /// That is what makes `:events` safe to reach for repeatedly, which is how
     /// a health board is actually used.
+    /// Searches and places in the FOCUSED LAYER, not `self.tree`.
+    ///
+    /// A floated pane is not in the tree. Addressing the tree directly meant
+    /// that with a float focused, `:events` could not see a `health` pane
+    /// inside it, so it opened a second one behind the float and reported
+    /// "opened" — and in the mirror case it focused a pane in the layer the
+    /// operator was not looking at and reported "here" while nothing visible
+    /// changed. Every other window verb goes through `focused_layer_mut`; this
+    /// one was restored from a baseline written before that accessor existed.
     fn show_widget(&mut self, kind: &str, what: &str) {
-        // Already open somewhere? Go there.
+        // Already open somewhere in this layer? Go there.
         let existing = {
             let mut found = None;
             fn walk(t: &Tile, kind: &str, found: &mut Option<u64>) {
@@ -2653,16 +2660,18 @@ impl App {
                     _ => {}
                 }
             }
-            walk(&self.tree, kind, &mut found);
+            walk(self.focused_layer(), kind, &mut found);
             found
         };
+        let selected = self.selected;
         match existing {
             Some(id) => {
-                self.tree.focus_leaf(id);
+                self.focused_layer_mut().focus_leaf(id);
                 self.say(format!("{what}: here"), Severity::Info);
             }
             None => {
-                self.tree.add_widget(self.selected, spec_from_pick(kind));
+                self.focused_layer_mut()
+                    .add_widget(selected, spec_from_pick(kind));
                 self.say(format!("{what}: opened"), Severity::Ok);
             }
         }
@@ -2672,37 +2681,27 @@ impl App {
         self.dirty = true;
     }
 
-    /// `:search [term]` — set the focused widget's row search; no term clears
-    /// it. Global: it works on whatever is focused, via the one grid accessor
-    /// on the widget trait rather than a per-widget command.
-    fn cmd_search(&mut self, rest: &[&str]) {
-        let term = rest.join(" ");
-        let Some(id) = self.focused_pane().map(Tile::id) else {
+    /// `:search [term]` — set the focused pane's row search; no term clears it.
+    ///
+    /// **Currently inoperative.** It set the query on the focused pane's grid,
+    /// reached through the widget trait's one grid accessor; the widget layer
+    /// was deleted, so there is no grid behind a pane to set it on. It says so
+    /// rather than reporting a search it did not perform — a `:search` that
+    /// answered `search: btc` while showing every row is worse than one that
+    /// admits it did nothing.
+    ///
+    /// Restore the body when a pane owns a grid again: take the focused pane,
+    /// `set_query(&term)`, and report what the GRID holds rather than what was
+    /// typed, so the status line shows the truth if the two ever differ.
+    fn cmd_search(&mut self, _rest: &[&str]) {
+        if self.focused_pane().is_none() {
             self.say("nothing focused", Severity::Warn);
             return;
-        };
-        let _ = id;
-        match None::<&mut super::grid::Grid> {
-            Some(g) => {
-                g.set_query(&term);
-                // Report what the GRID holds, not what was typed — if the two
-                // ever differ, the status line should show the truth.
-                {
-                    let (m, sv): (String, Severity) = if g.query().is_empty() {
-                    ("search cleared".into(), Severity::Info)
-                } else {
-                    (format!("search: {}", g.query()), Severity::Info)
-                };
-                    self.say(m, sv);
-                }
-            }
-            None => {
-                self.say(
-                    "the focused widget has nothing to search",
-                    Severity::Warn,
-                )
-            }
         }
+        self.say(
+            "search needs the data layer, which is not built yet",
+            Severity::Warn,
+        );
     }
 
     /// `:commands` — every command and what it does, from the registry, so the
@@ -3356,22 +3355,18 @@ impl App {
 
 
 
-    /// Open the widget picker for a pending placement. Offers the built-in
-    /// catalog plus a `records:<type>` entry per entity type known to the
-    /// snapshot (so new schema types are instantly placeable).
+    /// Open the widget picker for a pending placement.
+    ///
+    /// The list comes from [`super::kind::catalog`] and nowhere else — that is
+    /// the one place a pane kind is declared, and it is the seam the node
+    /// registry replaces. A picker that built its own list is how a kind comes
+    /// to be placeable but unreachable by name, or named by a command and
+    /// missing from the picker.
     fn open_picker(&mut self, place: Place) {
-        // ONE entry until there are views to offer.
-        //
-        // The picker itself survives — it is how a pane gets placed, and the
-        // whole window layer depends on being able to place one. What it LISTS
-        // comes from the view registry that replaces the widget catalog, and
-        // that does not exist yet, so it offers the only kind that currently
-        // means anything.
-        //
-        // Not an empty list: an empty picker cannot place a pane at all, which
-        // would take splits, floats and workspaces down with it — the half of
-        // the console that never depended on the data layer.
-        let items: Vec<String> = vec!["empty".to_string()];
+        let items: Vec<String> = super::kind::catalog()
+            .iter()
+            .map(|k| k.name.to_string())
+            .collect();
         self.picker = Some(Picker {
             items,
             sel: 0,
@@ -3598,7 +3593,14 @@ impl App {
                 let verb = parts.next().unwrap_or(other);
                 let rest: Vec<&str> = parts.collect();
                 match super::command::resolve(verb) {
-                    Some(c) => self.run_command(c.name),
+                    // `run_action`, not `run_command(c.name)` — passing the
+                    // resolved NAME back through the parser throws the
+                    // arguments away, so `alt-3` ran `:workspace` with nothing
+                    // after it and answered with a usage line, and `g ,`
+                    // ("rename tab") fell to `rename`'s default and renamed the
+                    // PANE. Both halves of "one behaviour, two ways to reach
+                    // it" have to hand over the same `rest`.
+                    Some(c) => self.run_action(c, &rest),
                     None => {
                         self.say(
                             format!("binding '{other}' names no action or command"),
@@ -4755,6 +4757,22 @@ mod tests {
         app
     }
 
+    /// What a pane of `kind` currently draws for a body.
+    ///
+    /// The widget layer was deleted and its replacement is not built, so a
+    /// pane's whole body is this line. Tests that need to say "this pane drew
+    /// and that one did not", or "these two panes are different", identify a
+    /// pane by it — it is the only thing a body puts on screen, and it names
+    /// the kind, so it distinguishes panes exactly as their content used to.
+    ///
+    /// Calls the same function `render_leaf` does rather than spelling the
+    /// string again: a test holding its own copy passes while the screen says
+    /// something else. When panes draw real rows again, follow the callers of
+    /// [`super::super::kind::no_data_layer`] back to real content.
+    fn placeholder(kind: &str) -> String {
+        super::super::kind::no_data_layer(kind)
+    }
+
     fn frame(app: &mut App, w: u16, h: u16) -> String {
         // EXACTLY what the run loop does before a draw (see `run`): the widget
         // instances are re-synced from the tree, then the frame is rendered.
@@ -4772,7 +4790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_pane_shows_the_columns_that_fit_rather_than_a_placeholder() {
+    fn every_pane_of_a_crowded_split_still_draws_a_body() {
         let tree = Tile::split(
             SplitLayout::Cols,
             vec![
@@ -4789,15 +4807,18 @@ mod tests {
             !f.contains('\u{25a2}'),
             "no pane gave up and drew a placeholder: {f}"
         );
+        // Four panes in 80 columns is 20 each. Every one of them draws,
+        // rather than the narrow ones being skipped.
         assert_eq!(
-            f.matches("band1").count(),
+            f.matches(&placeholder("health")[..12]).count(),
             4,
-            "every pane shows its row: {f}"
+            "every pane drew a body: {f}"
         );
-        // Only the columns that FIT are drawn — the rest are windowed away
-        // rather than overflowing into the neighbouring pane.
-        assert!(f.contains("NAME"), "the first column: {f}");
-        assert!(!f.contains("POSITION"), "the last column does not fit: {f}");
+        // WAS ALSO: that a pane too narrow for all its columns windows them
+        // away rather than overflowing into its neighbour. That assertion
+        // needed a grid inside the pane, and the widget layer is deleted —
+        // `grid.rs` still tests the windowing itself. Restore the integration
+        // half of this test when a pane draws rows again.
     }
 
     /// `:rename` with no name edits IN PLACE — the new text appears on the tab
@@ -5125,13 +5146,17 @@ mod tests {
                 SplitLayout::Cols,
                 vec![
                     Tile::leaf("health").named("ALPHA"),
-                    Tile::leaf("health").named("BETA"),
+                    Tile::leaf("perf").named("BETA"),
                 ],
             )],
         );
-        // By what each widget DRAWS: an unfocused pane has no frame to carry a
-        // title, since the theme frames only the focused one.
-        let (alpha, beta) = ("INSTRUMENT", "RETURN");
+        // By what each pane DRAWS: an unfocused pane has no frame to carry a
+        // title, since the theme frames only the focused one. Two different
+        // KINDS, so the two bodies differ — while the data layer is gone a
+        // body is its kind's placeholder, and two `health` panes would be
+        // indistinguishable, which would make every assertion below vacuous.
+        let (alpha, beta) = (placeholder("health"), placeholder("perf"));
+        let (alpha, beta) = (alpha.as_str(), beta.as_str());
         let f = frame(&mut app, 100, 24);
         assert!(f.contains(alpha) && f.contains(beta), "both panes:\n{f}");
 
@@ -5671,13 +5696,17 @@ mod tests {
 
 
     #[test]
-    fn renders_tab_and_widget_rows() {
+    fn renders_tab_strip_and_pane_body() {
         let mut app = sample_app();
         let f = frame(&mut app, 100, 16);
         assert!(f.contains("MONITOR"), "tab strip (uppercase): {f}");
+        // The BODY draws too — a frame with a strip and nothing under it is
+        // the failure this test was written to catch. It asserted on the rows
+        // a widget drew; while the data layer is gone the body is the kind's
+        // placeholder, so that is what it checks.
         assert!(
-            f.contains("band1") && f.contains("RUNNING"),
-            "widget rows: {f}"
+            f.contains(&placeholder("health")),
+            "the pane drew a body: {f}"
         );
     }
 
@@ -5805,37 +5834,22 @@ mod tests {
 
 
 
+    // REMOVED WITH THE WIDGET LAYER: `a_widgets_interaction_mode_is_visible_in_
+    // _the_status_bar`, which pressed `v` and asserted `VISUAL` appeared on the
+    // status bar. A pane has no interaction mode to show while there is no
+    // widget inside it, so the test asserted on a screen the console can no
+    // longer draw.
+    //
+    // THE INVARIANT IS STILL LIVE and must be re-tested when panes gain modes
+    // again: taking the mode off the pane border (3c3258d) left it displayed
+    // NOWHERE — the status bar's mode block is the KEYMAP's mode, not the
+    // pane's — so `v` changed nothing on screen while `y`, `d` and `e` all
+    // silently did something different. A mode that is entered must be visible.
+
     /// Help is a centred PAGE, not a drawer. It is something you stop and read,
     /// so it takes the middle of the body rather than rising from the bottom
     /// edge clipped to a fraction of the height — which cut off the very list
     /// it exists to show.
-    /// Visual mode has to be VISIBLE somewhere.
-    ///
-    /// Taking the mode off the border (3c3258d) left it nowhere: the status
-    /// bar's mode block is the KEYMAP's mode, not the widget's. Pressing `v`
-    /// changed nothing on screen while `y`, `d` and `e` all silently did
-    /// something else.
-    #[test]
-    fn a_widgets_interaction_mode_is_visible_in_the_status_bar() {
-        use crossterm::event::KeyCode;
-        let mut app = sample_app();
-        let plain = frame(&mut app, 100, 30);
-        assert!(!plain.contains("VISUAL"), "not in a mode yet: {plain}");
-
-        app.handle_key(key(KeyCode::Char('v'), false));
-        let visual = frame(&mut app, 100, 30);
-        assert!(
-            visual.contains("VISUAL"),
-            "pressing `v` must change something on screen: {visual}"
-        );
-        // And it goes away again.
-        app.handle_key(key(KeyCode::Esc, false));
-        assert!(!frame(&mut app, 100, 30).contains("VISUAL"));
-    }
-
-
-
-
     #[test]
     fn the_help_page_is_centred_and_never_covers_the_bars() {
         let mut app = sample_app();
@@ -6477,22 +6491,26 @@ mod tests {
         assert_eq!(app.tree.parent_layout(None), before);
     }
 
-    /// `:events` opens the health board, and shows it filled rather than empty.
+    /// `:events` opens the health board, and opening it twice goes BACK to the
+    /// one that is open rather than littering the layout with copies.
+    ///
+    /// The board's CONTENT — a `COMPONENT`/`STATE` table listing the server and
+    /// every open pane, filled on open rather than after the next heartbeat —
+    /// was asserted here too and cannot be while the widget layer is deleted.
+    /// The health data itself is still assembled (`App::heartbeat`, tested by
+    /// `the_health_board_is_ordered_worst_first`); what is missing is the pane
+    /// that draws it. Put those assertions back when it exists.
     #[test]
-    fn events_shows_every_components_health() {
+    fn events_opens_the_health_board_and_reopening_returns_to_it() {
         let mut app = sample_app();
         app.slide_ms = 0;
         let _ = frame(&mut app, 110, 20);
 
         app.run_command("events");
         let f = frame(&mut app, 110, 20);
-        assert!(f.contains("COMPONENT") && f.contains("STATE"), "the board: {f}");
-        // Filled on open — the heartbeat is every few seconds and asking for the
-        // board should not mean waiting one out in front of an empty pane.
-        assert!(f.contains("server"), "the connection is listed: {f}");
         assert!(
-            f.contains("widget:"),
-            "and every open widget reports without opting in: {f}"
+            f.contains(&placeholder("health")),
+            "a health pane is open and drawing: {f}"
         );
 
         // Run twice: it goes BACK to the board rather than opening a second.
@@ -6542,7 +6560,7 @@ mod tests {
             .expect("the finder is drawn");
         assert!(top > 1, "it floats over the layout, not off the bottom: {top}");
         assert!(
-            rows[..top].iter().any(|l| l.contains("INSTRUMENT")),
+            rows[..top].iter().any(|l| l.contains(&placeholder("health"))),
             "the layout is still drawn above it: {shown}"
         );
     }

@@ -29,6 +29,7 @@ pub mod command;
 pub mod complete;
 pub mod config;
 pub mod grid;
+pub mod kind;
 pub mod persist;
 pub mod middleware;
 pub mod perf;
