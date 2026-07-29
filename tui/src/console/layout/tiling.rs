@@ -507,11 +507,16 @@ enum ConfigOp {
 
 #[derive(Debug, Clone)]
 struct ConfigEdit {
-    /// The pane being configured, by ID and fixed for the editor's lifetime —
-    /// see [`App::config_target`]. By id rather than by path so that rearranging
-    /// the layout around it does not retarget it, and closing that pane closes
-    /// the editor rather than leaving it writing into something gone.
+    /// The config widget's OWN pane — where it is drawn, and what focusing it
+    /// means. It is a widget in the tree like any other, not an overlay with a
+    /// private draw site.
     pane: u64,
+    /// The pane it is configuring. Separate from `pane` because a widget that
+    /// lives somewhere and a widget that acts on something are two facts, and
+    /// collapsing them is what made this an overlay: an editor drawn ON its
+    /// subject can imply its target from where it sits, and one in its own pane
+    /// cannot.
+    target: u64,
     tab: super::super::widget::config::Tab,
     side: super::super::widget::config::Side,
     scroll: usize,
@@ -533,9 +538,10 @@ struct ConfigEdit {
 }
 
 impl ConfigEdit {
-    fn new(pane: u64) -> ConfigEdit {
+    fn new(pane: u64, target: u64) -> ConfigEdit {
         ConfigEdit {
             pane,
+            target,
             tab: super::super::widget::config::Tab::default(),
             side: super::super::widget::config::Side::default(),
             scroll: 0,
@@ -1510,10 +1516,12 @@ impl App {
                         && k.modifiers.contains(crossterm::event::KeyModifiers::ALT));
                 let Some(c) = &mut self.config else { return };
                 match k.code {
-                    _ if close => {
-                        self.config = None;
-                        self.say("config closed", Severity::Info);
-                    }
+                    // Closing goes through the `config` ACTION, which closes
+                    // the editor's PANE. Dropping the state here instead left
+                    // the pane behind — an empty config widget nothing owned,
+                    // and the exact bug that having two ways to dismiss it
+                    // caused when it was an overlay.
+                    _ if close => self.do_action("config", None),
                     K::Left => c.side = Side::Rail,
                     K::Right => c.side = Side::Body,
                     // On the RAIL the arrows walk the tabs; in the BODY they
@@ -2150,7 +2158,7 @@ impl App {
     /// `None` when the editor is closed. The pane going away WHILE it is open is
     /// handled where it is drawn, by closing it.
     fn config_target(&self) -> Option<u64> {
-        self.config.as_ref().map(|c| c.pane)
+        self.config.as_ref().map(|c| c.target)
     }
 
     /// Every action the focused pane knows about, and whether it is switched on.
@@ -4055,10 +4063,35 @@ impl App {
             // operator expects of a panel bound to one chord. The CLOSING half
             // is answered inside the `Owner::Form` arm, since the editor is a
             // modal and no chord reaches this table while it is open.
-            "config" => match self.config {
-                Some(_) => self.config = None,
+            // PLACE a config widget beside the focused pane, targeting it.
+            //
+            // It is a pane now, not an overlay, so this is `add` with the kind
+            // decided — the same path `$mod-Enter` takes for a table. Toggling
+            // still works because the second press finds the editor already
+            // open and closes its pane, which is what closing a pane means for
+            // every other widget too.
+            "config" => match self.config.take() {
+                Some(c) => {
+                    // Focus it, then close it — the same two steps an operator
+                    // takes by hand, so the editor's pane goes away by the one
+                    // path every other pane uses rather than a private one.
+                    if self.focused_layer_mut().focus_leaf(c.pane) {
+                        self.close_focused_pane();
+                    }
+                    self.say("config closed", Severity::Info);
+                }
                 None => match self.focused_pane().map(Tile::id) {
-                    Some(id) => self.config = Some(ConfigEdit::new(id)),
+                    Some(target) => {
+                        self.tree
+                            .add_widget(self.selected, super::tile::WidgetSpec::new("config"));
+                        match self.focused_pane().map(Tile::id) {
+                            Some(pane) => {
+                                self.config = Some(ConfigEdit::new(pane, target));
+                                self.dirty = true;
+                            }
+                            None => self.say("could not place the editor", Severity::Warn),
+                        }
+                    }
                     None => self.say("nothing focused to configure", Severity::Warn),
                 },
             },
@@ -4410,11 +4443,19 @@ impl App {
                     follow_selection: c.follow,
                     prompt: None,
                 };
-                let rect = super::super::paint::ui::centered(
-                    body,
-                    super::super::widget::config::FLOAT_W,
-                    super::super::widget::config::FLOAT_H,
-                );
+                // IN ITS OWN PANE, from `leaf_hits` — where the tree just drew
+                // it, like every other widget. It spent a while as a centred
+                // float, which meant a second set of rules for where it lived,
+                // what dismissed it and what it covered. A widget in a pane
+                // needs none of those: the tiling layer already answers all
+                // three.
+                let Some(hit) = self.leaf_hits.iter().find(|h| h.id == c.pane) else {
+                    // Its pane is not on screen — another workspace, or behind
+                    // a fullscreen. Nothing to draw, and nothing to close: the
+                    // pane still exists and comes back with its workspace.
+                    return;
+                };
+                let rect = hit.outer;
                 let hits = super::super::widget::config::render(f, &self.theme, c.tab, &view, rect);
                 // The offset the renderer actually USED, stored back: an offset
                 // into a list that has since shrunk snaps to the end instead of
@@ -8760,75 +8801,44 @@ mod tests {
         );
     }
 
-    /// **The config editor is pinned to the pane it was opened on, and is a
-    /// modal that keeps the focus from moving out from under it.**
+    /// **The config editor is a WIDGET in its own pane, pinned to its target.**
     ///
-    /// It briefly did the opposite — followed the focus, retargeting as the
-    /// operator moved — which meant the panel changed subject underneath
-    /// whatever they were part-way through. Configuring a pane is a job you
-    /// finish, not a view you sweep.
+    /// It was a floating modal: its own draw site, its own input owner, its own
+    /// rules for what dismissed it. Being a pane costs none of that — the
+    /// tiling layer already answers where it lives, what covers it and how it
+    /// closes, and it answers them the same way for every other widget.
     ///
-    /// The two halves are ONE property and are asserted together. Pinning
-    /// without the modal would leave the editor writing into a pane the
-    /// operator had focused away from; the modal without pinning would be a
-    /// target that cannot change because nothing can reach it, which is the
-    /// right behaviour resting on an accident. So: `Alt-h` must not move the
-    /// focus, AND the target must be what it opened on.
+    /// Two facts are now separate and both matter: the pane it LIVES in, and
+    /// the pane it CONFIGURES. An overlay drawn on its subject could imply the
+    /// second from the first; a pane cannot, so it carries the target.
     #[test]
-    fn the_config_editor_is_pinned_to_one_pane() {
+    fn the_config_editor_is_a_pane_pinned_to_its_target() {
         let mut app = sample_app();
         app.slide_ms = 0;
         let _ = frame(&mut app, 120, 30);
-        // A second pane, so there is somewhere else the focus could go. Placed
-        // through the tree rather than through `Alt-b`: what is under test is
-        // the editor, and a fixture built out of keybindings fails whenever one
-        // of them is renamed, which says nothing about the editor.
-        app.tree
-            .add_widget(app.selected, super::super::tile::WidgetSpec::new("health"));
-        let _ = frame(&mut app, 120, 30);
-        assert_eq!(app.tree.pane_count(), 2, "two panes to move between");
+        let subject = app.focused_pane().map(Tile::id).expect("a pane");
+        let before = app.tree.pane_count();
 
-        let focused = app.focused_pane().map(Tile::id).expect("a pane");
+        // `$mod-c` PLACES it, like adding any other widget — the pane count
+        // grows and focus lands on what was just placed.
         app.handle_key(alt(KeyCode::Char('c')));
+        assert_eq!(app.tree.pane_count(), before + 1, "a pane was placed");
+        let editor = app.focused_pane().map(Tile::id).expect("a pane");
+        assert_ne!(editor, subject, "focus moved to the editor's own pane");
         assert_eq!(
             app.config_target(),
-            Some(focused),
-            "the editor opened on the focused pane"
+            Some(subject),
+            "and it configures the pane it was opened on, not itself"
         );
 
-        // `Alt-h` would move the focus with no editor open. It is swallowed.
-        app.handle_key(alt(KeyCode::Char('h')));
-        assert_eq!(
-            app.focused_pane().map(Tile::id),
-            Some(focused),
-            "the focus did not move underneath the modal"
-        );
-        assert_eq!(
-            app.config_target(),
-            Some(focused),
-            "and the editor is still on the pane it opened on"
-        );
-        assert!(app.config.is_some(), "and is still open");
+        // It draws where the tree put it, not centred over everything.
+        let f = frame(&mut app, 120, 30);
+        assert!(f.contains("SOURCE"), "the editor is on screen:\n{f}");
 
-        // `Alt-c` is the one chord it answers: its own toggle, handled inside
-        // the arm because nothing reaches the keymap through it.
+        // `$mod-c` again closes it — which for a pane means closing the pane.
         app.handle_key(alt(KeyCode::Char('c')));
-        assert!(app.config.is_none(), "Alt-c closed it");
-        assert_eq!(
-            app.config_target(),
-            None,
-            "and it targets nothing when shut"
-        );
-
-        // With the modal gone, that same chord moves the focus again — the
-        // control case, without which this would pass against a console where
-        // `Alt-h` did nothing at all.
-        app.handle_key(alt(KeyCode::Char('h')));
-        assert_ne!(
-            app.focused_pane().map(Tile::id),
-            Some(focused),
-            "the focus moves once the editor is closed"
-        );
+        assert_eq!(app.tree.pane_count(), before, "the pane went away");
+        assert!(app.config.is_none(), "and the editor with it");
     }
 
     /// **The scope stack: bare keys mean what the LEVEL says, and `$mod` means
@@ -9037,11 +9047,11 @@ mod tests {
             Owner::Picker => app.open_picker(Place::Add),
             Owner::Form => {
                 let id = app.focused_pane().map(Tile::id).expect("a pane");
-                app.config = Some(ConfigEdit::new(id));
+                app.config = Some(ConfigEdit::new(id, id));
             }
             Owner::Dropdown => {
                 let id = app.focused_pane().map(Tile::id).expect("a pane");
-                let mut c = ConfigEdit::new(id);
+                let mut c = ConfigEdit::new(id, id);
                 c.picker.open = true;
                 c.picker.options = vec!["gen".into()];
                 app.config = Some(c);
